@@ -12,10 +12,10 @@ from typing import BinaryIO
 
 
 @contextmanager
-def _private_directory(path: Path | str, *, dir_fd: int | None = None) -> Iterator[int]:
+def _directory(path: Path | str, *, write: bool, dir_fd: int | None = None) -> Iterator[int]:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
-        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+        if write and stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
             os.fchmod(fd, 0o700)
         yield fd
     finally:
@@ -29,7 +29,7 @@ def open_regular(dir_fd: int, name: str, flags: int = os.O_RDONLY) -> Iterator[i
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError(f"Expected a regular ledger file with one link: {name}")
-        if stat.S_IMODE(info.st_mode) != 0o600:
+        if flags & os.O_ACCMODE != os.O_RDONLY and stat.S_IMODE(info.st_mode) != 0o600:
             os.fchmod(fd, 0o600)
         yield fd
     finally:
@@ -48,29 +48,29 @@ def _enter_lock_file(stack: ExitStack, root_fd: int) -> int:
 
 
 @contextmanager
-def locked_events(log_dir: Path, *, write: bool = False, create: bool = False) -> Iterator[int | None]:
-    if create:
+def events_directory(log_dir: Path, *, write: bool = False) -> Iterator[int | None]:
+    if write:
         log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ExitStack() as stack:
         try:
-            root_fd = stack.enter_context(_private_directory(log_dir))
+            root_fd = stack.enter_context(_directory(log_dir, write=write))
         except FileNotFoundError:
-            if create:
+            if write:
                 raise
             yield None
             return
-        lock_fd = _enter_lock_file(stack, root_fd)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
-        if create:
+        if write:
+            lock_fd = _enter_lock_file(stack, root_fd)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
             try:
                 os.mkdir("events", mode=0o700, dir_fd=root_fd)
             except FileExistsError:
                 pass
             os.fsync(root_fd)
         try:
-            events_fd = stack.enter_context(_private_directory("events", dir_fd=root_fd))
+            events_fd = stack.enter_context(_directory("events", write=write, dir_fd=root_fd))
         except FileNotFoundError:
-            if create:
+            if write:
                 raise
             events_fd = None
         yield events_fd
@@ -119,6 +119,13 @@ def _truncate_tail(fd: int) -> None:
         end = start
     if end != size:
         os.ftruncate(fd, end)
+
+
+def sync_record_file(dir_fd: int, name: str) -> None:
+    """A replay can see a complete line even when the previous fsync failed."""
+    with open_regular(dir_fd, name, os.O_RDWR) as fd:
+        os.fsync(fd)
+    os.fsync(dir_fd)
 
 
 def append_record(dir_fd: int, name: str, record: dict) -> None:

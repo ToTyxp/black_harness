@@ -1,8 +1,10 @@
 """Contract exams for local fact persistence and path-free outbound allowlist projection."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,9 +12,11 @@ import stat
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
 from contracts.ledger_contract import FactEventInput, FactLedgerPort
+from vocab import BbxError
 
 
 class FactLedgerTests(unittest.TestCase):
@@ -84,6 +88,92 @@ class FactLedgerTests(unittest.TestCase):
         followup = FactEventInput("runtime_hook", "post_tool_bbx", 1, preflight_event_id=ids[0])
         self.assertEqual(reopened.append_event(followup), ids[0])
         self.assertEqual(reopened.summarize_recent().total_events, 1)
+
+    def test_phase_key_wins_over_shared_references_and_survives_rotation(self):
+        reserve = FactEventInput(
+            "codex_runner", "turn_preflight", 0, preflight_event_id="shared",
+            idempotency_key="scope:1:1:reserve", correlation_id="attempt-1",
+        )
+        complete = replace(reserve, action="turn_complete", idempotency_key="scope:1:1:complete")
+        first = self.ledger.append_event(reserve)
+        (daily,) = self.events.glob("*.jsonl")
+        daily.rename(self.events / "2000-01-01.jsonl")
+        second = self.ledger.append_event(complete)
+        self.assertNotEqual(first, second)
+        for event, expected in ((reserve, first), (complete, second)):
+            self.assertEqual(FactLedger(self.root).append_event(event), expected)
+        records = [json.loads(path.read_bytes()) for path in sorted(self.events.glob("*.jsonl"))]
+        for event, record in zip((reserve, complete), records, strict=True):
+            self.assertEqual(record["idempotency_key"], event.idempotency_key)
+            self.assertEqual(record["correlation_id"], "attempt-1")
+            projected = to_outbound_allowlist_record(record)
+            self.assertNotIn("idempotency_key", projected)
+            self.assertNotIn("correlation_id", projected)
+
+    def test_concurrent_keyed_writers_refresh_after_partial_tail(self):
+        event = FactEventInput("codex_runner", "turn_preflight", 0, idempotency_key="scope:1:1:reserve")
+        first = self.ledger.append_event(event)
+        (daily,) = self.events.glob("*.jsonl")
+        with daily.open("ab") as stream:
+            stream.write(b'{"idempotency_key":"partial')
+        self.assertEqual(self.ledger.append_event(event), first)
+        next_event = replace(event, idempotency_key="scope:1:2:reserve")
+        ready = Barrier(4)
+
+        def append(_):
+            ready.wait(timeout=5)
+            return FactLedger(self.root).append_event(next_event)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            ids = list(pool.map(append, range(4)))
+        self.assertEqual(len(set(ids)), 1)
+        self.assertNotEqual(ids[0], first)
+        self.assertEqual(self.ledger.append_event(next_event), ids[0])
+        self.assertEqual(self.ledger.summarize_recent().total_events, 2)
+
+    def test_reservation_requires_durable_write_even_on_replay(self):
+        event = FactEventInput("codex_runner", "turn_preflight", 0, idempotency_key="scope:1:1:reserve")
+        for operation, code in (("open", errno.EACCES), ("write", errno.ENOSPC)):
+            with self.subTest(operation=operation), patch.object(os, operation, side_effect=OSError(code, operation)):
+                with self.assertRaises(BbxError) as caught:
+                    self.ledger.append_event(event)
+                self.assertEqual(caught.exception.code, "LEDGER_WRITE_FAILED")
+                self.assertEqual(caught.exception.__cause__.errno, code)
+
+        sync = os.fsync
+
+        def fail_file_sync(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "fsync")
+            sync(fd)
+
+        with patch.object(os, "fsync", side_effect=fail_file_sync):
+            preflight = replace(event, idempotency_key=None, preflight_event_id="preflight")
+            for attempt in (event, event, preflight, preflight):
+                with self.assertRaises(BbxError) as caught:
+                    self.ledger.append_event(attempt)
+                self.assertEqual(caught.exception.code, "LEDGER_WRITE_FAILED")
+        ids = [self.ledger.append_event(attempt) for attempt in (event, preflight)]
+        (daily,) = self.events.glob("*.jsonl")
+        self.assertEqual([json.loads(line)["event_id"] for line in daily.read_bytes().splitlines()], ids)
+
+    def test_readers_never_create_locks_or_change_modes(self):
+        self.assertEqual(self.ledger.summarize_recent().total_events, 0)
+        self.assertFalse(self.ledger.has_preflight_event("ref"))
+        self.assertFalse(self.root.exists())
+        self.events.mkdir(parents=True)
+        daily = self.events / "2000-01-01.jsonl"
+        daily.write_bytes(b'{"event_id":"ref"}\n')
+        for path, mode in ((self.root, 0o755), (self.events, 0o750), (daily, 0o640)):
+            path.chmod(mode)
+
+        def snapshot():
+            return {p: p.stat().st_mode for p in (self.root, *self.root.rglob("*"))}
+
+        before = snapshot()
+        self.assertEqual(self.ledger.summarize_recent().total_events, 1)
+        self.assertTrue(self.ledger.has_preflight_event("ref"))
+        self.assertEqual(snapshot(), before)
 
     def test_local_diagnostics_and_strict_outbound_allowlist(self):
         path = "/private/workspace/secret-project"
