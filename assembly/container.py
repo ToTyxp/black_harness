@@ -108,9 +108,14 @@ class RuntimeContainer:
         pool = binding.get("pool_instance_id")
         lease = binding.get("lease_id")
         generation = binding.get("generation")
-        if not isinstance(lease, str) or not lease.strip() or type(generation) is not int or generation < 1:
+        request, attempt = binding.get("request_id"), binding.get("attempt_id")
+        if (not all(isinstance(value, str) and value.strip() for value in (request, attempt, lease))
+                or type(generation) is not int or generation < 1):
             return StopConfirmation(False, "binding_unknown")
         thread, turn = binding.get("thread_id"), binding.get("turn_id")
+        proof = self.runner.recorded_stop(request, attempt, lease, generation, pool, thread, turn)
+        if proof.confirmed:
+            return proof
         if pool is None:
             # The host may still be waiting for its first TurnResult.
             matches = [row for row in self.runner.read_pool_live_status().live_turns
@@ -126,7 +131,7 @@ class RuntimeContainer:
             return StopConfirmation(False, "binding_unknown")
         # interrupt_turn waits for pool-side detach and returns a validated StopConfirmation.
         return self.runner.interrupt_turn(pool_instance_id=pool, lease_id=lease, generation=generation,
-                                          thread_id=thread, turn_id=turn)
+                                          thread_id=thread, turn_id=turn, request_id=request, attempt_id=attempt)
 
 
 def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
@@ -238,7 +243,7 @@ def build_runtime(
         ))
 
     occ = WorktreeOccEngine(
-        worker_turn=lambda request: runner.run_turn(request),
+        worker_turn=lambda request: runner.run_turn(request, request_id=occ.worker_request_id(request)),
         worker_events=WorkerEvents(preflight, partial(record_codex_turn_event, ledger)),
         git_fence=guard.check_git_fence, hooks_dir=hooks,
     )

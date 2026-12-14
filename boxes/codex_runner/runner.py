@@ -25,6 +25,7 @@ from ._defaults import (
     CANCEL_POLL_SEC, CONTROL_TIMEOUT, DRAIN_CONTROL_TIMEOUT_FLOOR_SEC, DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC,
     STARTUP_TIMEOUT,
 )
+from ._stops import read_stop
 from .home import ProxyCheck, executable, native_config_digest, private_directory, proxy_digest, proxy_preflight
 from .transport import (
     LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
@@ -83,17 +84,26 @@ class CodexRunner:
             pool_instance_id, thread_id, turn_id, lease_id, generation,
         ))
 
+    def recorded_stop(self, request_id, attempt_id, lease_id, generation, pool, thread, turn) -> StopConfirmation:
+        return read_stop(self.config_dir, request_id, attempt_id, PoolBinding(
+            pool, thread, turn, lease_id, generation,
+        ))
+
     def interrupt_turn(
         self, *, pool_instance_id: str, lease_id: str, generation: int,
         thread_id: str | None = None, turn_id: str | None = None,
+        request_id: str | None = None, attempt_id: str | None = None,
     ) -> StopConfirmation:
-        return self._turn_control("interrupt", PoolBinding(
-            pool_instance_id, thread_id, turn_id, lease_id, generation,
-        ))
+        binding = PoolBinding(pool_instance_id, thread_id, turn_id, lease_id, generation)
+        if request_id is None and attempt_id is None:
+            return self._turn_control("interrupt", binding)
+        if not all(isinstance(value, str) and value.strip() for value in (request_id, attempt_id)):
+            return StopConfirmation(False, "binding_unknown")
+        return self._turn_control("interrupt", binding, request_id=request_id, attempt_id=attempt_id)
 
-    def _turn_control(self, action: str, binding: PoolBinding) -> StopConfirmation:
+    def _turn_control(self, action: str, binding: PoolBinding, **identity: str) -> StopConfirmation:
         try:
-            request = {"action": action, **asdict(binding)}
+            request = {"action": action, **asdict(binding), **identity}
             with exchange(self.transport, self.config_dir, request) as (_, stream):
                 result = StopConfirmation(**stream.read(CONTROL_TIMEOUT))
         except (OSError, ValueError, KeyError, TypeError):
@@ -146,12 +156,13 @@ class CodexRunner:
                 return False
             time.sleep(min(remaining, POOL_LOCK_POLL_SEC))
 
-    def run_turn(self, req: TurnRequest) -> TurnResult:
+    def run_turn(self, req: TurnRequest, *, request_id: str | None = None) -> TurnResult:
         starts = _StartReport()
         try:
             check_cancelled(req.cancel_check)
             try:
                 turn = _request(req)
+                turn["request_id"] = request_id
                 proxy = proxy_preflight(self.proxy_check)
                 identity = {
                     "codex": executable(),

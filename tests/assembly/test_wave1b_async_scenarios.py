@@ -230,13 +230,21 @@ raise SystemExit(bbx_cli.main())
         self.assertTrue(replay["replayed"])
         ticket, = replay["tickets"]
         self.assertEqual((ticket["lease_id"], ticket["attempt_id"]), (lease.lease_id, lease.attempt_id))
-        self.assert_parked(ticket)
+        self.submit("result", request="replacement", error="SCOPE_CONFLICT")
+        result = self.cli("abort", *self.options, "--lease-id", lease.lease_id)
+        self.assertEqual(result["state"], "ABORTED")
+        self.assertFalse(self.leases())
+        self.release.touch()
+        self.wait(self.submit("result", request="replacement")["tickets"][0])
 
     def assert_parked(self, ticket):
         key = ticket["lease_id"]
         code, result = self._run_bbx("abort", str(self.repo), *self.options, "--lease-id", key)
         self.assertEqual((code, result.get("state")), (1, "UNKNOWN"), result)
         self.submit("result", request="replacement", error="SCOPE_CONFLICT")
+        with self.bridge() as session:
+            retry = self.call(session, "abort", branch=self.branch, lease_id=key, error=True)
+        self.assertEqual(retry["state"], "UNKNOWN")
 
     def test_s3_sigkill_requires_bound_stop_confirmation(self):
         self.configure()
@@ -260,6 +268,41 @@ raise SystemExit(bbx_cli.main())
         self.assertFalse(self.leases())
         self.release.touch()
         self.wait(self.submit("result", request="replacement")["tickets"][0])
+
+    def test_s3_mcp_unseals_after_confirmed_detach_and_pool_exit(self):
+        self.configure()
+        ticket, = self.submit("result")["tickets"]
+        self.ready(1)
+        self.until(lambda: bool(self.leases()[0].turn_id))
+        lease, = self.leases()
+        os.kill(lease.job_pid, signal.SIGKILL)
+        self.until(lambda: self.leases()[0].state == "UNKNOWN")
+        self.assertTrue(self.runtime.runner.drain_pool(10))
+        self.assertFalse(self.runtime.runner.read_pool_live_status().running)
+        binding = {key: getattr(lease, key) for key in ticket["binding"]}
+        for key in ("request_id", "attempt_id", "lease_id", "generation", "pool_instance_id", "thread_id", "turn_id"):
+            wrong = {**binding, key: lease.generation + 1 if key == "generation" else "wrong"}
+            self.assertFalse(self.runtime.confirm_stopped(wrong).confirmed, key)
+        receipt, = (self.cfg_dir / "turn-stops").glob("*.json")
+        saved = receipt.read_bytes()
+        damaged = json.loads(saved)
+        del damaged["generation"]
+        receipt.write_text(json.dumps(damaged))
+        self.assert_parked(ticket)
+        receipt.write_bytes(saved)
+        with self.bridge() as session:
+            result = self.call(session, "abort", branch=self.branch, lease_id=lease.lease_id)
+        self.assertEqual(result["state"], "ABORTED")
+        self.assertFalse(self.leases())
+
+    def test_s3_cli_interrupts_bound_live_turn(self):
+        self.configure()
+        ticket, = self.submit("result")["tickets"]
+        self.ready(1)
+        self.until(lambda: bool(self.leases()[0].turn_id))
+        result = self.cli("abort", *self.options, "--lease-id", ticket["lease_id"])
+        self.assertEqual(result["state"], "ABORTED")
+        self.assertFalse(self.leases())
 
     def test_s3_interrupt_rejection_preserves_scope(self):
         self.configure()

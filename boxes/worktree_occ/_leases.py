@@ -164,6 +164,20 @@ class LeaseKernel:
                     state.save_run(run)
             raise
 
+    def worker_request_id(self, request):
+        """Join a worker authorization to its immutable request before pool dispatch."""
+        _, state = g.repository(request.repo)
+        run_id, sid = _locate(state, request.lease_id)
+        with state.slice_transaction(run_id, sid):
+            _, item, row = _load(state, run_id, sid, request.lease_id)
+            attempt = latest(item)
+            if (row["state"] != "ACTIVE" or row["generation"] != request.generation
+                    or row["attempt_id"] != request.budget.attempt_id or not attempt
+                    or attempt.get("owner_pid") != os.getpid()
+                    or attempt["attempt_states"].get(row["attempt_id"]) != "authorized"):
+                raise BbxError("lease", "LEASE_MISMATCH", sid)
+            return row["request_id"]
+
     def bind_lease(self, repo, binding: PoolBinding, *, attempt_id=None):
         """Persist pool evidence as soon as the host knows the live turn."""
         _, state = g.repository(repo)
@@ -194,7 +208,12 @@ class LeaseKernel:
                     return completed
             if row["state"] not in OPEN_LEASE_STATES:
                 return {"ok": row["state"] == "ABORTED", **row}
-            if row["state"] == "SUBMITTED":
+            # Claim and abort serialize on this same lock. The original WAL ticket
+            # plus an untouched reservation excludes both past and future dispatch.
+            unclaimed = ("request" in run and "recovery" not in item and "claimed" not in item
+                         and not item["rounds"] and item.get("reservation", {}).get("attempt_id") == row["attempt_id"]
+                         and all(row[k] is None for k in ("pool_instance_id", "thread_id", "turn_id")))
+            if row["state"] == "SUBMITTED" or unclaimed:
                 leases.transition(row, "ABORTED", reason)
                 state.save_run(run)
                 return {"ok": True, **row}
@@ -202,6 +221,11 @@ class LeaseKernel:
             leases.transition(row, "UNKNOWN", reason)
             state.save_run(run)
             binding = _binding(row)
+            if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
+                # JSON keys are sorted on disk. Reservations use consecutive numeric suffixes.
+                count = len(attempt["attempt_states"])
+                if count > 1:
+                    binding["attempt_id"] = f"{row['attempt_id']}:{count}"
         try:
             proof = confirm_stopped(dict(binding)) if confirm_stopped else None
         except Exception:
@@ -215,6 +239,7 @@ class LeaseKernel:
             run, item, current = _load(state, run_id, sid, lease_id)
             if current != row:
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
+            leases.bind(current, proof.pool_instance_id, proof.thread_id, proof.turn_id)
             leases.transition(current, "ABORTED", reason)
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
                 attempt.pop("owner_pid", None)

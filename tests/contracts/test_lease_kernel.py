@@ -492,9 +492,8 @@ class LeaseKernelExam(OccTestBase):
         self.assertEqual(self.wait(key)["state"], "ABSORBED")
         self.assertNotIn("leases", query(self.repo))
         ticket, = self.submit("stop", spec("two"))["tickets"]
-        self.abort(ticket["lease_id"])
-        self.assertEqual(query(self.repo)["leases"][0]["state"], "UNKNOWN")
-        self.abort(ticket["lease_id"], lambda _: StopConfirmation(True))
+        self.assertEqual(self.abort(ticket["lease_id"])["state"], "ABORTED")
+        self.check_error("LEASE_MISMATCH", self.job, ticket["lease_id"])
         self.assertNotIn("leases", query(self.repo))
 
     def test_abort_reconciles_unpublished_checkout_after_contract_change(self):

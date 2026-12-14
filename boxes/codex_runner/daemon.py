@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import count
 import os
@@ -16,6 +16,7 @@ import time
 from contracts.runner_contract import MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, PoolBinding, StopConfirmation
 
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC
+from ._stops import record_stop
 from .app_server import AppServer, RpcRejected
 from .catalog import PoolCatalog, parse_model_catalog as parse_model_catalog
 from .home import (
@@ -30,6 +31,13 @@ from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, dec
 
 SessionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 PoolListener = Callable[[SessionHandler], AbstractAsyncContextManager[dict[str, str]]]
+
+
+@dataclass(frozen=True)
+class StoppedTurn:
+    binding: PoolBinding
+    request_id: str | None
+    attempt_id: str | None
 
 
 class TurnConnection:
@@ -96,7 +104,7 @@ class Pool(PoolCatalog):
         self.pool_instance_id = secrets.token_hex(16)
         self.turns: dict[Turn, asyncio.Task] = {}
         # Reserve before the catalog await. Retain only immutable stop evidence after detach.
-        self.bindings: dict[tuple[str, int], Turn | PoolBinding | None] = {}
+        self.bindings: dict[tuple[str, int], Turn | StoppedTurn | None] = {}
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
         self.stopping = False
@@ -122,7 +130,16 @@ class Pool(PoolCatalog):
             return StopConfirmation(False, "binding_mismatch")
         key = (lease, generation)
         entry = self.bindings.get(key)
-        binding = entry.binding() if isinstance(entry, Turn) else entry
+        if isinstance(entry, Turn):
+            binding = entry.binding()
+            identity = entry.request.get("request_id"), entry.attempt_id
+        elif isinstance(entry, StoppedTurn):
+            binding = entry.binding
+            identity = entry.request_id, entry.attempt_id
+        else:
+            return StopConfirmation(False, "binding_unknown")
+        if "request_id" in request and (request["request_id"], request.get("attempt_id")) != identity:
+            return StopConfirmation(False, "binding_mismatch")
         if not binding or not binding.thread_id or not binding.turn_id:
             return StopConfirmation(False, "binding_unknown")
         if (request.get("thread_id") not in (None, binding.thread_id)
@@ -134,7 +151,7 @@ class Pool(PoolCatalog):
             if not task.cancelling():
                 task.cancel()
             await entry.detached.wait()
-        confirmed = self.bindings.get(key) == binding
+        confirmed = self.bindings.get(key) == StoppedTurn(binding, *identity)
         return StopConfirmation(confirmed, "stopped" if confirmed else "stop_unconfirmed",
                                 self.pool_instance_id, binding.thread_id, binding.turn_id)
 
@@ -197,7 +214,7 @@ class Pool(PoolCatalog):
             if not valid_lease(lease, generation):
                 raise PoolProtocolError("Invalid lease binding")
             key = (lease, generation)
-            if key in self.bindings and not isinstance(self.bindings[key], PoolBinding):
+            if key in self.bindings and not isinstance(self.bindings[key], StoppedTurn):
                 await connection.send({"status": 74, "reason": "lease_busy", "start_unknown": False,
                                        "pool_instance_id": self.pool_instance_id})
                 return
@@ -205,7 +222,7 @@ class Pool(PoolCatalog):
         try:
             result = await self._run_turn(turn_request, connection, key)
         finally:
-            if key is not None and not isinstance(self.bindings[key], PoolBinding):
+            if key is not None and not isinstance(self.bindings[key], StoppedTurn):
                 del self.bindings[key]
         if result is not None:
             await connection.send(result)
@@ -266,7 +283,10 @@ class Pool(PoolCatalog):
                     self._stop_app()
                 if (key is not None and stopped and not turn.pool_exited and not turn.route.active
                         and (turn.sid, turn.turn_id) in turn.route.completed):
-                    self.bindings[key] = turn.binding()
+                    receipt = StoppedTurn(turn.binding(), turn.request.get("request_id"), turn.attempt_id)
+                    self.bindings[key] = receipt
+                    if receipt.request_id and receipt.attempt_id:
+                        record_stop(self.config, receipt.request_id, receipt.attempt_id, receipt.binding)
             finally:
                 del self.turns[turn]
                 turn.detached.set()

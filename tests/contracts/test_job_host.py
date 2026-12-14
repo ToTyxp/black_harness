@@ -118,11 +118,12 @@ class JobHostTests(RuntimeTestBase):
         args = self.occ.abort_lease.call_args.kwargs
         self.assertEqual((args["branch"], args["lease_id"], args["reason"]), ("feat/jobs", "l1", "stop"))
         confirm = args["confirm_stopped"]
-        binding = dict(pool_instance_id="pool", thread_id="thread", turn_id="turn", lease_id="l1", generation=2)
+        binding = dict(pool_instance_id="pool", thread_id="thread", turn_id="turn", lease_id="l1",
+                       generation=2, request_id="req", attempt_id="a")
         with patch.object(self.rt.runner, "interrupt_turn", return_value=StopConfirmation(False)) as interrupt:
             self.assertFalse(confirm({"lease_id": "l1"}).confirmed)
             interrupt.assert_not_called()
-            self.assertFalse(confirm({**binding, "request_id": "req"}).confirmed)
+            self.assertFalse(confirm(binding).confirmed)
             interrupt.assert_called_once_with(**binding)
         self.assertEqual([row["action"] for row in ledger_rows(self.log_dir) if row["component"] == "worktree_occ"],
                          ["wait", "wait", "abort"])
@@ -131,14 +132,15 @@ class JobHostTests(RuntimeTestBase):
         live = {"pool_instance_id": "p", "session_id": "thread", "turn_id": "turn",
                 "lease_id": "l1", "generation": 2}
         snapshot = PoolLiveSnapshot(True, live_turns=(live,))
+        identity = dict(request_id="req", attempt_id="a", lease_id="l1")
         evidence = StopConfirmation(True, "stopped", "p", "thread", "turn")
         with (patch.object(self.rt.runner, "read_pool_live_status", return_value=snapshot),
               patch.object(self.rt.runner, "interrupt_turn", return_value=evidence) as interrupt):
-            self.assertFalse(self.rt.confirm_stopped({"lease_id": "l1", "generation": 1}).confirmed)
+            self.assertFalse(self.rt.confirm_stopped({**identity, "generation": 1}).confirmed)
             interrupt.assert_not_called()
-            self.assertEqual(self.rt.confirm_stopped({"lease_id": "l1", "generation": 2}), evidence)
+            self.assertEqual(self.rt.confirm_stopped({**identity, "generation": 2}), evidence)
             interrupt.assert_called_once_with(pool_instance_id="p", thread_id="thread", turn_id="turn",
-                                              lease_id="l1", generation=2)
+                                              lease_id="l1", generation=2, request_id="req", attempt_id="a")
 
     def test_strict_first_decode_for_inline_stdin_and_files(self):
         path = self.tmp / "slices.json"
