@@ -169,6 +169,12 @@ def _leases(directory):
         yield row
 
 
+def _total(samples, field):
+    # A partial sum would understate usage when a response lacks this measurement.
+    values = [item.get(field) for item in samples]
+    return sum(values) if all(type(v) is int and v >= 0 for v in values) else None
+
+
 def _usage(events):
     rows = []
     for provider, actions in (("codex", ("turn_complete", "turn_failed")), ("agy", ("agy_response",))):
@@ -178,11 +184,12 @@ def _usage(events):
             continue
         row = {"provider": provider, "count": len(samples)}
         metrics = [event["metrics"] if isinstance(event.get("metrics"), dict) else {} for event in samples]
-        for field in (*_TOKEN_FIELDS, "duration_ms"):
-            source = samples if field == "duration_ms" else metrics
-            values = [item.get(field) for item in source]
-            # A partial sum would understate usage when a response lacks this measurement.
-            row[field] = sum(values) if all(type(v) is int and v >= 0 for v in values) else None
+        for field in _TOKEN_FIELDS:
+            row[field] = _total(metrics, field)
+        if provider == "agy":
+            row["duration_ms"] = _total(metrics, "response_duration_ms")
+        else:
+            row["duration_ms"] = _total(samples, "duration_ms")
         rows.append(row)
     return rows
 

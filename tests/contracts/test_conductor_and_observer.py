@@ -355,11 +355,12 @@ class ObserverTests(unittest.TestCase):
                      "duration_ms": 25, "metrics": {"input_tokens": 10, "cached_input_tokens": 0,
                                                     "output_tokens": 2, "reasoning_tokens": 1}}
             agy = {"repo_hash": repo_hash, "provider": "agy", "action": "agy_response",
-                   "duration_ms": None, "metrics": {"input_tokens": 8, "cached_input_tokens": 3,
-                                                     "output_tokens": 1, "private": "secret"}}
+                   "duration_ms": 0, "metrics": {"input_tokens": 8, "cached_input_tokens": 3,
+                                                 "output_tokens": 1, "reasoning_tokens": None,
+                                                 "response_duration_ms": None, "private": "secret"}}
             _write_records(logs / "events/2026-01-03.jsonl", codex, *([{"repo_hash": repo_hash}] * 14),
                            codex, {**codex, "action": "turn_failed"}, agy,
-                           {**agy, "metrics": {**agy["metrics"], "output_tokens": None}},
+                           {**agy, "metrics": {**agy["metrics"], "output_tokens": None, "response_duration_ms": 12}},
                            {**agy, "action": "post_tool_bbx"}, {**codex, "provider": "other"},
                            {**agy, "repo_hash": "repo_other"}, tail=json.dumps(agy))
             before = _snapshot(repo)
@@ -373,6 +374,16 @@ class ObserverTests(unittest.TestCase):
             ])
             self.assertNotIn("secret", json.dumps(status))
             self.assertEqual(_snapshot(repo), before)
+
+    def test_agy_usage_sums_native_response_durations(self):
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            logs = repo / "logs"
+            repo_hash = "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12]
+            agy = {"repo_hash": repo_hash, "provider": "agy", "action": "agy_response", "duration_ms": 0}
+            _write_records(logs / "events/2026-01-03.jsonl",
+                           *({**agy, "metrics": {"response_duration_ms": ms}} for ms in (0, 12, 7)))
+            self.assertEqual(self._query(repo, logs)["usage"][0]["duration_ms"], 19)
 
     def test_linked_workspace_projects_only_open_lease_metadata(self):
         with TemporaryDirectory() as tmp:
