@@ -4,9 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import write_json
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -148,6 +149,52 @@ class OccMergeCleanupExam(OccTestBase):
             engine.merge_main(self.repo, "unregistered", verified)
         self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
+    def test_gc_rechecks_all_runs_before_removing_the_shared_graph(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        state = self.repo_state
+        for sid in ("first", "second"):
+            run = self.init(engine, sid, run_id=sid)
+            self.run_and_stage(engine, sid, run_id=sid)
+            landed = engine.land_batch(self.repo, sid)
+        self.approve_delivery(engine)
+        engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
+        graph = state.workspace_root / ".branches" / run["instance_id"] / "branch_jj"
+        journal = state.subdir("jj") / f"{run['instance_id']}.json"
+        dirty = Path(state.run("first")["slices"]["first"]["wt_real"]) / "untracked"
+        dirty.touch()
+        collected = engine.gc(self.repo, apply=True)
+        self.assertEqual(collected["removed_clones"], [run["slices"]["second"]["wt_real"]])
+        self.assertFalse(collected["graphs"][0]["reclaimable"])
+        self.assertEqual(_git.head(dirty.parent), self.base)
+        self.assertTrue(journal.is_file())
+
+        dirty.unlink()
+        preview = engine.gc(self.repo)
+        self.assertTrue(preview["graphs"][0]["reclaimable"])
+        self.assertEqual(preview["removed_graphs"], [])
+        self.assertTrue(dirty.parent.exists())
+        remove_worker = _jj_backend.remove_worker
+
+        def interrupt_before_graph_cleanup(*args):
+            remove_worker(*args)
+            other = state.run("second")
+            other["slices"]["second"]["pending_recast"] = {"archive": None}
+            state.save_run(other)
+
+        with patch.object(_jj_backend, "remove_worker", side_effect=interrupt_before_graph_cleanup):
+            self.assertEqual(engine.gc(self.repo, apply=True)["removed_graphs"], [])
+        self.assertFalse(dirty.parent.exists())
+        self.assertEqual(engine.gc(self.repo, apply=True)["removed_graphs"], [])
+        self.assertTrue((graph / ".git/objects").is_dir())
+        self.assertTrue(journal.is_file())
+        other = state.run("second")
+        other["slices"]["second"]["pending_recast"] = None
+        state.save_run(other)
+        self.assertEqual(engine.gc(self.repo, apply=True)["removed_graphs"], [str(graph)])
+        self.assertFalse(graph.exists())
+        self.assertFalse(journal.exists())
+        self.assertEqual(engine.gc(self.repo, apply=True)["graphs"], [])
+
     def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_workspaces(self):
         engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "landed", "resolved", "dirty", "moved")
@@ -184,6 +231,8 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertEqual(preview["removed_refs"], [])
         self.assertTrue(paths["resolved"].is_dir())
         collected = engine.gc(self.repo, apply=True)
+        self.assertEqual(collected["removed_graphs"], [])
+        self.assertTrue((self.repo_state.subdir("jj") / f"{run['instance_id']}.json").is_file())
         self.assertEqual(set(collected["removed_clones"]), {str(paths["landed"]), str(paths["resolved"])})
         self.assertIn(keep, collected["removed_refs"])
         self.assertIn(staged["staged_ref"], collected["removed_refs"])

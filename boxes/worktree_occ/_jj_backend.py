@@ -122,8 +122,8 @@ def _mutate(graph, journal, *args):
     write_json(journal, {"expected_op_id": _operation(graph)})
 
 
-def _journal(state, run):
-    return state.subdir("jj", create=True) / f"{run['instance_id']}.json"
+def _journal(state, run, *, create=False):
+    return state.subdir("jj", create=create) / f"{run['instance_id']}.json"
 
 
 def create_worker(repo, state, run, item, fence):
@@ -134,7 +134,7 @@ def create_worker(repo, state, run, item, fence):
     waiting = monotonic()
     with state.policy_lock():
         lock_ms = (monotonic() - waiting) * 1000
-        journal = _journal(state, run)
+        journal = _journal(state, run, create=True)
         directory(graph.parent.parent, create=True)
         directory(graph.parent, create=True)
         if not directory(graph).exists():
@@ -168,13 +168,16 @@ def create_worker(repo, state, run, item, fence):
             "worker_ready_ms": (monotonic() - started) * 1000}
 
 
+def _workspace_names(graph):
+    return set(_jj(graph, "--ignore-working-copy", "workspace", "list", "-T", 'name ++ "\\n"').splitlines())
+
+
 def forget(state, run, item, fence):
     graph = _graph(state, run)
     name = workspace_name(run, item)
     with state.policy_lock():
         _check_store(graph, fence)
-        names = _jj(graph, "--ignore-working-copy", "workspace", "list", "-T", 'name ++ "\\n"')
-        if name in names.splitlines():
+        if name in _workspace_names(graph):
             _mutate(graph, _journal(state, run), "--ignore-working-copy", "workspace", "forget", name)
 
 
@@ -202,3 +205,39 @@ def remove_worker(state, run, item, fence):
     path = validate_worker_directory(state, run, item)
     forget(state, run, item, fence)
     shutil.rmtree(path)
+
+
+def collect_graph(state, runs, fence, inventory, *, eligible, apply):
+    """Collect the shared store and its operation journal while holding policy_lock."""
+    owner = runs[0]
+    identity = owner["instance_id"]
+    if not identity or Path(identity).name != identity or identity in (".", ".."):
+        raise BbxError("gc", "BAD_BRANCH_SNAPSHOT", identity)
+    graph = _graph(state, owner)
+    journal = _journal(state, owner)
+    if graph.resolve() != graph:
+        raise BbxError("gc", "WORKER_PATH_DENY", str(graph))
+    if not directory(graph).exists() and not journal.exists():
+        return
+    if eligible and graph.exists():
+        _check_store(graph, fence)
+        _require_operation(graph, journal)
+        paths = {graph}
+        names = {"default"}
+        for run in runs:
+            for item in run["slices"].values():
+                path = validate_worker_directory(state, run, item)
+                if path.exists():
+                    paths.add(path)
+                    names.add(workspace_name(run, item))
+        eligible = ((not apply or paths == {graph}) and _workspace_names(graph) == names
+                    and {entry.path for entry in g.worktrees(graph)} == paths)
+    inventory["graphs"].append({"instance_id": identity, "graph": str(graph), "journal": str(journal),
+                                "reclaimable": eligible})
+    if apply and eligible:
+        if graph.exists():
+            shutil.rmtree(graph)
+            sync_directory(graph.parent)
+        journal.unlink(missing_ok=True)
+        sync_directory(journal.parent)
+        inventory["removed_graphs"].append(str(graph))

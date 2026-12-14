@@ -179,10 +179,17 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                 for side, args in branch_args.items()
             ])
         workers = set()
+        graphs = set()
+        journals = set()
         heads = {work["branch"]: work["head_sha"] for work in results}
         for work in results:
             run = self.cli("status", str(repo), work["run_id"])["run"]
-            workers.add(Path(run["slices"]["s1"]["wt_real"]))
+            worker = Path(run["slices"]["s1"]["wt_real"])
+            workers.add(worker)
+            store = git(worker, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+            graphs.add(Path(store).parent)
+            journals.add(repo / ".git/bbx/jj" / f"{run['instance_id']}.json")
+        self.assertEqual(len(graphs), 2)
 
         def review_child(request: TurnRequest) -> TurnResult:
             prompt = json.loads(request.prompt)
@@ -257,6 +264,8 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(checkouts["right"].exists())
         self.assertEqual(git(trunk_wt, "rev-parse", "HEAD").stdout.strip(), final_head)
         self.assertEqual(self.cli("gc", str(repo), "--apply")["removed_clones"], [])
+        self.assertTrue(all((graph / ".git/objects").is_dir() for graph in graphs))
+        self.assertTrue(all(journal.is_file() for journal in journals))
 
         with patch.object(self.runtime.runner, "run_turn") as model:
             aggregate = self.cli("review", *trunk_args)
@@ -295,8 +304,10 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(trunk_wt.exists())
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final_head)
         self.assertEqual(self.cli("status", str(repo))["branches"], [])
-        self.assertEqual(set(map(Path, self.cli("gc", str(repo), "--apply")["removed_clones"])), workers)
-        self.assertFalse(any(worker.exists() for worker in workers))
+        collected = self.cli("gc", str(repo), "--apply")
+        self.assertEqual(set(map(Path, collected["removed_clones"])), workers)
+        self.assertEqual(set(map(Path, collected["removed_graphs"])), graphs)
+        self.assertFalse(any(path.exists() for path in workers | graphs | journals))
         actions = [row["action"] for row in ledger_rows(self.log_dir) if row["action"].startswith("merge_")]
         self.assertEqual(actions, ["merge_branch", "merge_branch", "merge_main"])
 
