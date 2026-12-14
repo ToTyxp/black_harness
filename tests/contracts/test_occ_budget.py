@@ -8,7 +8,7 @@ from time import time
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.runner_contract import TurnResult
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, complete
+from tests.contracts._occ_test_base import OccTestBase, command, complete
 from vocab import BbxError
 
 
@@ -23,7 +23,7 @@ class OccBudgetExam(OccTestBase):
         self.assertEqual(changed.exception.code, "BRANCH_BUDGET_CHANGED")
         self.assertEqual(self.repo_state.run("batch")["slices"]["one"]["attempts_used"], 0)
 
-    def test_preflight_and_execution_use_durable_generation_quota(self):
+    def test_preflight_and_execution_use_durable_slice_quota_across_recast(self):
         calls = []
 
         def worker(request):
@@ -64,9 +64,24 @@ class OccBudgetExam(OccTestBase):
             recovered.run_slice(self.repo, "batch", "one")
         self.assertEqual(denied.exception.code, "BUDGET_ATTEMPTS_EXHAUSTED")
         recovered.recast_slice(self.repo, "batch", "one")
-        third = recovered.run_slice(self.repo, "batch", "one")
-        self.assertEqual((third["generation"], third["attempt_no"]), (2, 1))
-        self.assertEqual(len({call.budget.attempt_id for call in calls}), 3)
+        with self.assertRaises(BbxError) as exhausted:
+            recovered.run_slice(self.repo, "batch", "one")
+        self.assertEqual(exhausted.exception.code, "BUDGET_ATTEMPTS_EXHAUSTED")
+        item = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual((item["generation"], item["attempts_used"], len(calls)), (2, 1, 2))
+
+    def test_rebase_target_cannot_reopen_exhausted_slice_quota(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1))
+        run = self.init(engine, "one")
+        self.run_and_stage(engine, "one")
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance target")
+        recovered = WorktreeOccEngine(self.unexpected_worker)
+        with self.assertRaises(BbxError) as exhausted:
+            recovered.run_slice(self.repo, "batch", "one", rebase_target=True)
+        self.assertEqual(exhausted.exception.code, "BUDGET_ATTEMPTS_EXHAUSTED")
+        item = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual((item["generation"], item["attempts_used"], len(item["rounds"])), (2, 1, 1))
 
     def test_two_attempts_cap_effort_and_reverification_is_free(self):
         calls = []

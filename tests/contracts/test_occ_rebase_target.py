@@ -67,6 +67,8 @@ class OccTargetRebaseExam(OccTestBase):
                 self.assertTrue((wt / "src/post-rebase.txt").exists())
                 item = state.run(mode)["slices"]["one"]
                 self.assertIsNone(item["pending_rebase"])
+                self.assertEqual((recovered["generation"], recovered["attempt_no"], item["attempts_used"]), (2, 2, 2))
+                self.assertNotEqual(calls[0].budget.attempt_id, calls[1].budget.attempt_id)
                 self.assertEqual([row["base_sha"] for row in item["rounds"]], [self.base, target])
                 self.assertEqual(len(recovered["full_commits"]), 1)
                 landed = engine.land_batch(self.repo, mode)

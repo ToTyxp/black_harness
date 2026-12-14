@@ -312,7 +312,7 @@ class SliceRounds:
             if previous and previous["state"] == "started":
                 previous.update(state="finished", ok=False, reason="SLICE_REBASED")
             item.update(base_sha=target, head_sha=target, pending_rebase=None, session_id=pending["session_id"],
-                        attempts_used=0, **replacement)
+                        **replacement)
             item.setdefault("rebases", []).append(pending)
             state.save_run(run)
             note = f"Target rebased from {pending['old_base_sha']} to {target}. Review the new base."

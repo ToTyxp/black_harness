@@ -1,4 +1,4 @@
-"""Frozen branch limits and recoverable per-generation worker attempts."""
+"""Frozen branch limits and recoverable per-slice worker attempts."""
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
