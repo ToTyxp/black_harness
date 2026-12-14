@@ -26,8 +26,11 @@ def validate(contract):
     return contract
 
 
-def envelope(run, item, model, effort, requested):
+def envelope(run, item, model, effort, requested, contract):
     limits = run["branch_contract"]
+    for key in ("frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts"):
+        if limits[key] != getattr(contract, key):
+            raise BbxError("budget", "BRANCH_BUDGET_CHANGED", run["target_ref"])
     frozen = limits["frozen_model"]
     cap = limits["max_effort"] or AUTO_ESCALATE_MAX_EFFORT
     deadline = limits["deadline_ts"]
@@ -65,7 +68,7 @@ def slot(state, run):
         yield
 
 
-def reserve(run, item, attempt, budget):
+def reserve(item, attempt, budget):
     # A crash after the durable reservation counts as an unknown execution.
     item["attempts_used"] += 1
     attempt.update(generation=item["generation"], attempt_no=item["attempts_used"],

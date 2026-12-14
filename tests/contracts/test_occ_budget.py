@@ -13,6 +13,16 @@ from vocab import BbxError
 
 
 class OccBudgetExam(OccTestBase):
+    def test_existing_run_cannot_dispatch_under_a_replaced_budget(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2))
+        self.init(engine, "one")
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1))
+        with self.assertRaises(BbxError) as changed:
+            engine.run_slice(self.repo, "batch", "one")
+        self.assertEqual(changed.exception.code, "BRANCH_BUDGET_CHANGED")
+        self.assertEqual(self.repo_state.run("batch")["slices"]["one"]["attempts_used"], 0)
+
     def test_preflight_and_execution_use_durable_generation_quota(self):
         calls = []
 

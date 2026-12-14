@@ -1,6 +1,6 @@
 """Slice specification, round execution, recovery and staging."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from contracts.runner_contract import (
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS
 from vocab import BbxError
 
-from . import _budget, _candidate_tree as candidate, _jj_backend as jj, _git as g, _verify
+from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
 from ._spec import _require_run_open, item_for, latest, missing_spec, require_open, slice_base, spec_fields
 from ._state import State, directory, write_bytes_atomic
 
@@ -160,13 +160,14 @@ class SliceRounds:
         self.worker_turn = worker_turn
         self.fence = fence
 
-    def _start(self, repo, state, run_id, sid, expect_round, continuation, reverify, *, resume, fresh,
-               request, effort, work_retry=False):
+    def _start(self, request: RoundRequest, *, resume):
+        repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
+        reverify, work_retry = request.reverify, request.work_retry
         with state.run_lock(run_id):
             run = state.run(run_id)
             item = item_for(run, sid)
             require_open(run, item)
-            number = _validate_round_preflight(item, expect_round, continuation)
+            number = _validate_round_preflight(item, request.expect_round, request.continuation)
             previous = latest(item)
             interrupted = previous and previous["state"] == "started"
             can_reverify = reverify and previous and (
@@ -199,14 +200,17 @@ class SliceRounds:
                 "round_id": f"r{number + 1}", "state": "started", "spec_version": item["spec_version"],
                 "spec": item["spec"], "expected_head_sha": item["head_sha"], "base_sha": base,
                 "dispatch_kind": "reverify" if reverify else "worker",
-                "session_id": item["session_id"] if (resume or reverify) and not fresh else None,
+                "session_id": item["session_id"] if (resume or reverify) and not request.fresh_session else None,
             }
             if work_findings is not None:
                 attempt["findings"] = work_findings
             if not reverify:
-                effective = resolve_worker_effort(effort, item["spec"].get("effort"))
-                budget = _budget.envelope(run, item, request.model, effective, request.max_attempts)
-                _budget.reserve(run, item, attempt, budget)
+                effective = resolve_worker_effort(request.effort, item["spec"].get("effort"))
+                with state.policy_lock():
+                    snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+                    budget = _budget.envelope(run, item, request.model, effective, request.max_attempts,
+                                              snapshot.contract)
+                _budget.reserve(item, attempt, budget)
                 attempt["effort"] = effective
             item["rounds"].append(attempt)
             state.save_run(run)
@@ -331,10 +335,10 @@ class SliceRounds:
 
     def run(self, request: RoundRequest):
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
-        model, effort, max_attempts = request.model, request.effort, request.max_attempts
+        effort, max_attempts = request.effort, request.max_attempts
         continuation, reverify, auto_stage = request.continuation, request.reverify, request.auto_stage
         note, findings, expect_round = request.note, request.findings, request.expect_round
-        fresh_session, rebase_target, work_retry = request.fresh_session, request.rebase_target, request.work_retry
+        rebase_target = request.rebase_target
         if type(max_attempts) is not int or max_attempts < 1:
             raise BbxError("run", "INVALID_MAX_ATTEMPTS", "Expected a positive integer")
         explicit_effort = None
@@ -363,9 +367,7 @@ class SliceRounds:
                 rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
                 note = "\n".join(filter(None, (note, rebase_note)))
             resume = bool(continuation or findings or rebase_target)
-            run, item, attempt = self._start(repo, state, run_id, sid, expect_round, continuation, reverify,
-                                             resume=resume, fresh=fresh_session, work_retry=work_retry,
-                                             request=request, effort=explicit_effort)
+            run, item, attempt = self._start(request, resume=resume)
             attempt["note"] = note
             attempt.setdefault("findings", findings)
             result = self._run_attempt(repo, state, run, item, attempt)
@@ -380,9 +382,9 @@ class SliceRounds:
                 first = result
                 raised = escalate_effort(first["turn"]["metrics"].get("effort") or first["effort"],
                                          max_effort=first["budget"]["max_effort"])
-                run, item, attempt = self._start(repo, state, run_id, sid, len(item["rounds"]), timed_out, False,
-                                                 resume=True, fresh=fresh_session and not timed_out,
-                                                 request=request, effort=raised)
+                retry = replace(request, expect_round=len(item["rounds"]), continuation=timed_out,
+                                fresh_session=request.fresh_session and not timed_out, effort=raised, work_retry=False)
+                run, item, attempt = self._start(retry, resume=True)
                 attempt.update(note=note, findings=_retry_findings(first), auto_heal_from=first["round_id"])
                 result = self._run_attempt(repo, state, run, item, attempt)
             return self._receipt(repo, state, run_id, sid, result, auto_stage)
@@ -400,6 +402,9 @@ class SliceRounds:
             with _budget.slot(state, run):
                 try:
                     return self.worker_turn(request)
+                except BbxError as exc:
+                    return TurnResult(False, exc.exit_code, session_id=request.session_id,
+                                      phase=exc.phase, reason=exc.code, detail=str(exc))
                 except Exception as exc:
                     return TurnResult(False, 75, session_id=request.session_id, reason="TURN_INTERRUPTED",
                                       detail=str(exc), can_retry_salvage=True)

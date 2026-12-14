@@ -1,6 +1,7 @@
 """Branch-local colocated jj graphs and generation-bound draft workspaces."""
 
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
