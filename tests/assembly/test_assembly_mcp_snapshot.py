@@ -64,7 +64,8 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         env = self._env()
         env.pop("BBX_RUNTIME_BIN", None)
         with mcp_session(runtime / "bin/bbx-mcp", env) as session:
-            session.call("bbx_submit", repo=str(repo), branch="feat/jobs", request_id="req", verify_cmd="true")
+            session.call("bbx_submit", repo=str(repo), branch="feat/jobs", request_id="req", verify_cmd="true",
+                         allow=["result"])
             result = session.receive()["result"]
             self.assertFalse(result["isError"], result)
             self.assertEqual(json.loads(result["content"][0]["text"])["tickets"][0]["lease_id"], "lease")
@@ -160,7 +161,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         arguments = {
             "repo": str(repo), "branch": "feat/large-submit", "intent": "SLICE_TARGET=large.txt",
-            "verify_cmd": "test -s large.txt", "request_id": "large-1",
+            "verify_cmd": "test -s large.txt", "request_id": "large-1", "allow": ["large.txt"],
         }
         with mcp_session(entry, self._env({"BBX_RUNTIME_BIN": str(target)})) as session:
             session.call("bbx_submit", **arguments)

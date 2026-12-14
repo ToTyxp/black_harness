@@ -59,6 +59,18 @@ class JobHostTests(RuntimeTestBase):
         self.occ.work.assert_not_called()
         self.occ.wait_any.assert_not_called()
 
+    def test_single_submit_requires_explicit_write_scope_before_registration(self):
+        args = (*self.submit, "--verify-cmd=true")
+        for flags in ((), ("--allow=[]",)):
+            with self.subTest(flags=flags):
+                error = self._local_bbx(self.rt, *args, *flags, expected_code=2)
+                self.assertEqual(error["code"], "INVALID_ARGUMENTS")
+                self.assertIn("--allow", error["error"])
+        self.occ.submit.assert_not_called()
+        self.occ.submit.return_value = {"tickets": self.tickets[:1], "replayed": True}
+        self._local_bbx(self.rt, *args, "--allow=**")
+        self.assertEqual(self.occ.submit.call_args.kwargs["slices"][0]["scope"]["allowed"], ["**"])
+
     def test_launch_failure_retains_wal_tickets_without_abort(self):
         self.occ.submit.return_value = {"tickets": self.tickets[:1], "replayed": False}
         with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("spawn failed")):

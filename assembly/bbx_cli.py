@@ -252,11 +252,11 @@ def _submit_slices(args: Namespace) -> list[dict[str, Any]]:
     if args.slices is None and args.slices_file is None:
         if not (args.verify_cmd or "").strip():
             raise BbxError("cli", "INVALID_ARGUMENTS", "Single-slice submit requires --verify-cmd", exit_code=2)
+        if not args.allow:
+            raise BbxError("cli", "INVALID_ARGUMENTS", "Single-slice submit requires nonempty --allow", exit_code=2)
         return [{
             "slice_id": "s1",
-            "scope": {
-                "allowed": args.allow if args.allow is not None else ["**"],
-            },
+            "scope": {"allowed": args.allow},
             "context_refs": args.context_refs or [],
             "read_pins": args.read_pins or [],
         }]

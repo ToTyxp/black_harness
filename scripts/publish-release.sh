@@ -27,7 +27,7 @@ from assembly.build_release import build_release_snapshot, validate_release_snap
 from assembly.container import OCC_WRITERS_LOCK
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import LAUNCH_LOCK
-from vocab import BbxError, parse_commit_oid
+from vocab import BbxError, COMMIT_OID_RE, parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
 UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
@@ -100,6 +100,22 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
         )
 
 
+def _legacy_entries(current: Path, plugins: Path) -> tuple[Path, ...]:
+    # BBX_RUNTIME_BIN can pin a historical snapshot even when current uses the writer lock.
+    roots = {
+        root for root in current.parent.iterdir()
+        if COMMIT_OID_RE.fullmatch(root.name) and (root / "bbx-runtime").is_dir()
+        and not (root / "bbx-runtime/assembly/bbx_job_host.py").is_file()
+    }
+    if current.is_symlink() and not (current / "bbx-runtime/assembly/bbx_job_host.py").is_file():
+        roots.update((current.resolve(), current, plugins))
+    return tuple(
+        root / "bbx-runtime" / script
+        for root in roots
+        for script in ("bin/bbx", "runtime/bbx.py", "assembly/bbx_cli.py")
+    )
+
+
 def _legacy_writers(entries: tuple[Path, ...]) -> list[str]:
     # Historical V10 processes do not participate in the writer lock. Inspect only
     # the current user's runtime entries and never expose command arguments in errors.
@@ -134,13 +150,8 @@ def _drain_occ(cfg_dir: Path, current: Path, plugins: Path):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("OCC writers failed to drain before cutover")
                 time.sleep(0.1)
-        entries = ()
-        if current.is_symlink() and not (current / "bbx-runtime/assembly/bbx_job_host.py").is_file():
-            entries = tuple(
-                root / "bbx-runtime" / script
-                for root in (current.resolve(), current, plugins)
-                for script in ("bin/bbx", "runtime/bbx.py", "assembly/bbx_cli.py")
-            )
+        entries = _legacy_entries(current, plugins)
+        if entries:
             while writers := _legacy_writers(entries):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"V10 OCC writers still active: {writers}")

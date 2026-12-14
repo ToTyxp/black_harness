@@ -36,17 +36,21 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         (child / "done.txt").write_text("done\n")
         git(child, "add", "done.txt")
         verified_sha = commit(child, "-m", "Deliver done.txt")
+        state = repo / ".git/bbx"
+        (state / "runs").mkdir(exist_ok=True)
+        (state / "runs" / f"{run_id}.json").write_text(json.dumps({
+            "run_id": run_id, "target_ref": registered["target_ref"], "instance_id": registered["instance_id"],
+            "planned_slices": ["one"], "pending_landing": None,
+            "landed": {"landed_oid": verified_sha, "slice_heads": {"one": verified_sha}},
+        }))
         review_for_merge(self, repo, branch, verified_sha)
         merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
+        self.assertEqual(merged["run_ids"], [run_id])
 
-        # Project a persisted run and an unresolved lease without dispatching a worker.
-        state = repo / ".git/bbx"
-        for directory, name, record in (
-            ("runs", run_id, {"run_id": run_id, "landed": {"landed_oid": verified_sha}}),
-            ("leases", "busy", {"lease_id": "busy", "state": "UNKNOWN", "generation": 1}),
-        ):
-            (state / directory).mkdir(exist_ok=True)
-            (state / directory / f"{name}.json").write_text(json.dumps(record))
+        (state / "leases").mkdir(exist_ok=True)
+        (state / "leases/busy.json").write_text(json.dumps({
+            "lease_id": "busy", "state": "UNKNOWN", "generation": 1,
+        }))
         transcript = self.tmp / "transcript.jsonl"
         row = {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-14T01:19:37Z",
                "input_tokens": 21, "cache_read_tokens": 7, "output_tokens": 2, "content": "private planner text"}
@@ -94,7 +98,7 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(out["runs"][0]["last_event"], "batch_landed")
         self.assertEqual(
             [(row["verified_sha"], row["main_after"], row["run_ids"]) for row in out["merges"]],
-            [(verified_sha, verified_sha, [])],
+            [(verified_sha, verified_sha, [run_id])],
         )
         self.assertEqual(datetime.fromisoformat(out["runs"][0]["updated_at"]).utcoffset(), timedelta(0))
         self.assertEqual(datetime.fromisoformat(out["merges"][0]["merged_at"]).utcoffset(), timedelta(0))
