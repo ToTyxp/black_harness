@@ -37,11 +37,13 @@ from contracts.cli_contract import (
     mcp_args_to_cli_argv,
     subcommand_from_mcp_tool,
 )
+from contracts.json_strict import load_json_strict
+from vocab import BbxError
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 _RESULT_METADATA = frozenset({
     "ok", "exit_code", "preflight_event_id", "run_id", "child_wt", "head_sha", "branch",
-    "reason", "code", "error", "summary",
+    "reason", "code", "error", "summary", "request_id", "lease_id", "ticket", "tickets",
 })
 _JSON_TOKEN = re.compile(rb'[{\[}\],:"]')
 _JSON_STRING_TOKEN = re.compile(rb'\\.|"', re.DOTALL)
@@ -469,8 +471,14 @@ def main() -> int:
     bridge = _Bridge()
     for line in sys.stdin.buffer:
         try:
-            message = json.loads(line.decode("utf-8"))
-        except (ValueError, RecursionError):
+            message = load_json_strict(line.decode("utf-8"), phase="mcp")
+        except BbxError as exc:
+            from assembly.container import record_rejection
+
+            record_rejection(exc.code)
+            bridge._send(_rpc_error(-32700, f"Parse error ({exc.code})"))
+            continue
+        except UnicodeDecodeError:
             bridge._send(_rpc_error(-32700, "Parse error"))
             continue
         bridge.receive(message)

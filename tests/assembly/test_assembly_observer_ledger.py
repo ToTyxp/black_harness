@@ -15,11 +15,9 @@ from unittest.mock import patch
 
 from boxes.fact_ledger import to_outbound_allowlist_record
 from contracts.ledger_contract import FactEventInput
-from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import ledger_rows
+from tests.assembly.fixtures import commit, git, ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
-from tests.contracts._occ_test_base import complete
 
 
 class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
@@ -27,25 +25,40 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         super().setUp()
         self.enterContext(patch.dict(os.environ, self._env()))
 
-    @staticmethod
-    def _seed_file(request: TurnRequest, filename: str) -> TurnResult:
-        target = Path(request.cwd) / filename
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("delivered\n", encoding="utf-8")
-        return complete(request, filename)
-
     def test_readonly_observer_ledger_end_to_end(self) -> None:
         repo = self.tmp / "observer-ledger"
         self.init_repo(repo)
         run_id, branch = "observer-run", "feat/observer"
         args = (str(repo), "--branch", branch)
         gate = "test -s done.txt"
-        self._local_bbx(self.runtime, "branch", *args, "--goal", "Deliver done.txt", "--gate", gate)
-        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request: self._seed_file(request, "done.txt")):
-            work = self._local_bbx(self.runtime, "work", *args, "--run-id", run_id, "--verify-cmd", gate)
-        verified_sha = work["head_sha"]
+        registered = self._local_bbx(self.runtime, "branch", *args, "--goal", "Deliver done.txt", "--gate", gate)
+        child = Path(registered["child_wt"])
+        (child / "done.txt").write_text("done\n")
+        git(child, "add", "done.txt")
+        verified_sha = commit(child, "-m", "Deliver done.txt")
         review_for_merge(self, repo, branch, verified_sha)
         merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, verified_sha)
+
+        # Project a persisted run and an unresolved lease without dispatching a worker.
+        state = repo / ".git/bbx"
+        for directory, name, record in (
+            ("runs", run_id, {"run_id": run_id, "landed": {"landed_oid": verified_sha}}),
+            ("leases", "busy", {"lease_id": "busy", "state": "UNKNOWN", "generation": 1}),
+        ):
+            (state / directory).mkdir(exist_ok=True)
+            (state / directory / f"{name}.json").write_text(json.dumps(record))
+        transcript = self.tmp / "transcript.jsonl"
+        row = {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-14T01:19:37Z",
+               "input_tokens": 21, "cache_read_tokens": 7, "output_tokens": 2, "content": "private planner text"}
+        transcript.write_text(json.dumps(row) + "\n")
+        original = transcript.stat().st_mtime_ns
+        payload = json.dumps({"conversationId": "planner", "transcriptPath": str(transcript), "workspace": str(repo)})
+        for _ in range(2):
+            self.assertEqual(self._run_hook("Stop", payload), (0, ""))
+        self.assertEqual(transcript.stat().st_mtime_ns, original)
+        agy, = [event for event in ledger_rows(self.log_dir) if event.get("provider") == "agy"]
+        self.assertEqual(agy["action"], "agy_response")
+        self.assertNotIn(row["content"], json.dumps(agy))
         (local_merge,) = [
             row for row in ledger_rows(self.log_dir) if row["event_id"] == merged["preflight_event_id"]
         ]
@@ -69,12 +82,19 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
             cwd=self.tmp, env=self._env(), text=True, timeout=15,
         ))
         self.assertEqual(ledger_state(), before)
-        self.assertEqual(set(out), {"runs", "merges", "events"})
+        self.assertEqual(set(out), {"runs", "merges", "events", "leases", "usage"})
+        self.assertEqual(out["leases"], [{"lease_id": "busy", "state": "UNKNOWN", "generation": 1}])
+        usage = {row["provider"]: row for row in out["usage"]}
+        self.assertEqual(usage["codex"]["count"], 1)
+        self.assertEqual(usage["agy"], {
+            "provider": "agy", "count": 1, "input_tokens": 21, "cached_input_tokens": 7,
+            "output_tokens": 2, "reasoning_tokens": None, "duration_ms": None,
+        })
         self.assertEqual([row["run_id"] for row in out["runs"]], [run_id])
         self.assertEqual(out["runs"][0]["last_event"], "batch_landed")
         self.assertEqual(
             [(row["verified_sha"], row["main_after"], row["run_ids"]) for row in out["merges"]],
-            [(verified_sha, verified_sha, [run_id])],
+            [(verified_sha, verified_sha, [])],
         )
         self.assertEqual(datetime.fromisoformat(out["runs"][0]["updated_at"]).utcoffset(), timedelta(0))
         self.assertEqual(datetime.fromisoformat(out["merges"][0]["merged_at"]).utcoffset(), timedelta(0))
@@ -126,27 +146,14 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
     def test_run_preflight_event_distinguishes_proxy_and_verifier_failures(self) -> None:
         repo = self.tmp / "run-receipts"
         self.init_repo(repo)
-        self.runtime.occ.batch_init(
-            repo, branch="feat/vfail", goal="Check run receipts", run_id="vfail-run",
-            slices=[
-                {"slice_id": "verify", "intent": "Deliver a/f.py",
-                 "scope": {"allowed": ["a/**"]}, "verify_cmd": "false"},
-                {"slice_id": "proxy", "intent": "Deliver b/f.py",
-                 "scope": {"allowed": ["b/**"]}, "verify_cmd": "true"},
-            ],
-        )
-        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request: self._seed_file(request, "a/f.py")):
-            failed = self._local_bbx(
-                self.runtime, "run", str(repo), "vfail-run", "verify", "--auto-stage", expected_code=1,
-            )
-        self.assertEqual(failed["reason"], "VERIFY_NONZERO_EXIT")
-        self.assertNotIn("preflight_event_id", failed)
-
-        code, failed_probe = self._run_bbx(
-            "run", str(repo), "vfail-run", "proxy", extra_env={"BBX_PROXY_HOST": "not-an-ip"},
-        )
-        self.assertNotEqual(code, 0)
-        self.assertTrue(failed_probe.get("preflight_event_id"))
+        for turn_ok, reason in ((True, "VERIFY_NONZERO_EXIT"), (False, "proxy_preflight")):
+            turn = {"ok": turn_ok, "preflight_event_id": "evt-turn"}
+            outcome = {"ok": False, "reason": reason, "turn": turn}
+            with (patch.object(self.runtime.occ, "status", return_value={"run": {"branch_contract": {}}}),
+                  patch.object(self.runtime.occ, "run_slice", return_value=outcome)):
+                failed = self._local_bbx(self.runtime, "run", str(repo), "vfail-run", "one", expected_code=1)
+            self.assertEqual(failed["reason"], reason)
+            self.assertEqual(failed.get("preflight_event_id"), None if turn_ok else "evt-turn")
 
 
 class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):

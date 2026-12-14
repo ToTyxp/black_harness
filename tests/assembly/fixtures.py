@@ -141,8 +141,8 @@ class StdioMcp:
     def receive(self, timeout=10):
         return json.loads(self.responses.get(timeout=timeout))
 
-    def call(self, name, request_id=1, **arguments):
-        self.send("tools/call", request_id=request_id, name=name, arguments=arguments)
+    def call(self, name, rpc_id=1, **arguments):
+        self.send("tools/call", request_id=rpc_id, name=name, arguments=arguments)
 
 
 @contextmanager

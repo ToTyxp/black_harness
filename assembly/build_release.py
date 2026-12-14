@@ -13,6 +13,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
+from assembly.bbx_mcp import _read_contract_version
 from boxes.security_guard import RELEASE_RULE_FILES
 from contracts.cli_contract import MCP_HOST_TIMEOUT_SEC
 from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
@@ -225,7 +226,8 @@ def build_release_snapshot(
                 if (src_root / "boxes/agy_relay").is_dir():
                     _copy_clean_tree(src_root / "boxes/agy_relay", rt_dir / "boxes/agy_relay")
                 (rt_dir / "assembly").mkdir(parents=True, exist_ok=True)
-                for mod in ("__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "runtime_hook.py"):
+                for mod in ("__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "bbx_job_host.py",
+                            "runtime_hook.py"):
                     if not (src_root / "assembly" / mod).is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing assembly/{mod} in {oid}")
                     shutil.copyfile(src_root / "assembly" / mod, rt_dir / "assembly" / mod)
@@ -315,8 +317,13 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
 
-    # Pre-policy V10 snapshots contain neither file. A partial pair is always invalid.
     runtime = root / "bbx-runtime"
+    # Only a historical V10 CLI may be rolled back without a detached job host.
+    version = _read_contract_version(runtime / "bin/bbx")
+    if not (rollback and version and version.startswith("10.")):
+        if not (runtime / "assembly/bbx_job_host.py").is_file():
+            raise ValueError("Missing release file: bbx-runtime/assembly/bbx_job_host.py")
+    # Pre-policy V10 snapshots contain neither file. A partial pair is always invalid.
     contract = runtime / "contracts/model_policy.py"
     policy = runtime / MODEL_POLICY_PATH.name
     if not rollback or contract.exists() or policy.exists():

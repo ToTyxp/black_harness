@@ -21,19 +21,22 @@ from uuid import uuid4
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly.bbx_job_host import launch_jobs
 from assembly.confirmation import confirm_merge
 from assembly.container import (
-    TURN_BUDGET_REJECTIONS, RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key,
-    record_codex_turn_event, record_rejection, safe_append_event,
+    RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key,
+    occ_writer, record_codex_turn_event, record_rejection, safe_append_event,
 )
 from contracts.cli_contract import (
-    CLI_CONTRACT_VERSION, build_bbx_parser, decode_bbx_namespace, extract_mcp_verify_cmds, validate_bbx_decoded_options,
+    CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
+    extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
+from contracts.json_strict import load_json_strict
 from contracts.ledger_contract import FactEventInput
 from contracts.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import (
-    BranchContract, DEFAULT_BATCH_MAX_ATTEMPTS, DEFAULT_SLICE_MAX_ATTEMPTS,
+    BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC,
 )
 from vocab import BbxError, parse_commit_oid
 
@@ -87,14 +90,14 @@ def _attempt_limit(rt: RuntimeContainer, args: Namespace, contract: BranchContra
 
 def _read_stdin_json(*, phase: str) -> Any:
     try:
-        return json.load(sys.stdin)
+        return load_json_strict(sys.stdin.read(), phase=phase)
     except (ValueError, RecursionError) as exc:
         raise BbxError(phase, "INVALID_JSON", f"Malformed JSON argument: {exc}", exit_code=2) from exc
 
 
 def _read_json_file(path: Path, *, phase: str) -> Any:
     try:
-        return json.loads(path.expanduser().read_text(encoding="utf-8"))
+        return load_json_strict(path.expanduser().read_text(encoding="utf-8"), phase=phase)
     except (OSError, ValueError, RecursionError) as exc:
         raise BbxError(phase, "INVALID_JSON_FILE", f"{path}: {exc}", exit_code=2) from exc
 
@@ -143,12 +146,6 @@ def _write_exec_output(path: Path, content: str) -> None:
 def _emit(payload: Mapping[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
-
-
-_WORK_METRICS = (
-    "batch_wall_ms", "critical_path_ms", "parallel_speedup_ratio", "coordinator_wakeups",
-    "auto_healed_slices", "loop_breakers_tripped",
-)
 
 
 def _resolve_agy_session(raw: str | None) -> str | None:
@@ -251,47 +248,39 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     }, 0
 
 
-def _work_slices(args: Namespace) -> list[dict[str, Any]]:
+def _submit_slices(args: Namespace) -> list[dict[str, Any]]:
     if args.slices is None and args.slices_file is None:
         if not (args.verify_cmd or "").strip():
-            raise BbxError("cli", "INVALID_ARGUMENTS", "Single-slice work requires --verify-cmd", exit_code=2)
+            raise BbxError("cli", "INVALID_ARGUMENTS", "Single-slice submit requires --verify-cmd", exit_code=2)
         return [{
             "slice_id": "s1",
             "scope": {
                 "allowed": args.allow if args.allow is not None else ["**"],
             },
             "context_refs": args.context_refs or [],
+            "read_pins": args.read_pins or [],
         }]
     if args.slices_file is not None:
-        slices = _read_json_file(Path(args.slices_file), phase="work")
+        slices = _read_json_file(Path(args.slices_file), phase="submit")
     elif args.slices == "-":
-        slices = _read_stdin_json(phase="work")
+        slices = _read_stdin_json(phase="submit")
     else:
         return args.slices
     if not isinstance(slices, list) or any(not isinstance(item, dict) for item in slices):
-        raise BbxError("work", "INVALID_SLICES", "Expected a JSON array of slices", exit_code=2)
+        raise BbxError("submit", "INVALID_SLICES", "Expected a JSON array of slices", exit_code=2)
     return slices
 
 
-def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
-    _check_host_paths(rt, "work", {
+def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    _check_host_paths(rt, "submit", {
         "repo": str(args.repo), "plan": args.plan, "prior_review": args.prior_review, "slices_file": args.slices_file,
     })
-    plan = _source_file(args.plan, "--plan", "work")
-    prior = _source_file(args.prior_review, "--prior-review", "work")
+    plan = _source_file(args.plan, "--plan", "submit")
+    prior = _source_file(args.prior_review, "--prior-review", "submit")
     agy_session_dir = _session_from_plan(plan, args.agy_session)
     batch_protect = args.protect or []
-    slices = _work_slices(args)
-    _check_verifiers(rt, "work", args.repo, {"verify_cmd": args.verify_cmd, "slices": slices})
-    frozen_run = {}
-    if args.run_id is not None:
-        try:
-            frozen_run = rt.occ.status(args.repo, args.run_id)["run"]
-        except BbxError as exc:
-            if exc.code != "RUN_NOT_FOUND":
-                raise
-    requested_goal = frozen_run.get("requested_goal", frozen_run.get("goal"))
-    frozen_manifest = frozen_run.get("manifest", {})
+    slices = _submit_slices(args)
+    _check_verifiers(rt, "submit", args.repo, {"verify_cmd": args.verify_cmd, "slices": slices})
     for item in slices:
         spec = item.get("spec", item)
         if not isinstance(spec, dict):
@@ -301,78 +290,73 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
         if not isinstance(protected, list) or any(not isinstance(glob, str) for glob in protected):
             raise BbxError("spec", "BAD_SLICE_SPEC", "Expected a scope with a protected path array")
         spec["scope"] = {**scope, "protected": list(dict.fromkeys([*protected, *batch_protect]))}
-        _check_host_paths(rt, "work", {key: spec.get(key) for key in ("plan", "prior_review")})
+        _check_host_paths(rt, "submit", {key: spec.get(key) for key in ("plan", "prior_review")})
         for key, value in (("plan", plan), ("prior_review", prior)):
             if raw := spec.get(key):
-                spec[key] = _source_file(raw, "--" + key.replace("_", "-"), "work")
+                spec[key] = _source_file(raw, "--" + key.replace("_", "-"), "submit")
             elif value is not None:
                 spec[key] = value
         if args.intent is not None:
             spec.setdefault("intent", args.intent)
-        slice_id = item.get("slice_id")
-        if requested_goal and isinstance(slice_id, str) and not (spec.get("plan") or spec.get("intent")):
-            # Restore the slice default recorded by work --goal.
-            frozen_spec = frozen_manifest.get(slice_id, {})
-            if frozen_spec.get("goal") == requested_goal.strip():
-                spec.setdefault("goal", requested_goal)
         if spec.get("agy_session_dir") or spec.get("plan"):
             session = _session_from_plan(spec.get("plan"), spec.get("agy_session_dir") or agy_session_dir)
             if session:
                 spec["agy_session_dir"] = session
         command = spec.get("verify_cmd")
         if not args.verify_cmd and (command is None or isinstance(command, str) and not command.strip()):
-            _check_verifiers(rt, "work", args.repo, {"verify_cmd": ""})
-    first = slices[0] if slices else {}
-    first_spec = first.get("spec", first)
-    first_intent = first_spec.get("intent") if isinstance(first_spec, Mapping) else None
-    goal = requested_goal if requested_goal is not None else first_intent or args.branch
+            _check_verifiers(rt, "submit", args.repo, {"verify_cmd": ""})
     requested = _positive_limit(args.max_attempts, "--max-attempts")
-    if frozen_run:
-        contract = BranchContract(**frozen_run["branch_contract"])
-    else:
-        try:
-            contract = rt.occ.active_branch(args.repo, args.branch).contract
-        except BbxError as exc:
-            if exc.code != "CHILD_WORKTREE_REQUIRED":
-                raise
-            contract = BranchContract()
-    attempts = _attempt_limit(rt, args, contract, requested, DEFAULT_BATCH_MAX_ATTEMPTS)
-    res = dict(rt.occ.work(
-        args.repo, branch=args.branch, goal=goal, slices=slices,
-        run_id=args.run_id, model=args.model, effort=args.effort,
-        max_attempts=attempts,
+    started = time.monotonic()
+    result = rt.occ.submit(
+        args.repo, branch=args.branch, request_id=args.request_id, slices=slices,
+        run_id=args.run_id, model=args.model, effort=args.effort, max_attempts=requested,
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
-    ))
-    ok = bool(res.get("ok"))
-    exit_code = 0 if ok else 1
-    anomaly = "NONE" if ok else "VERIFY_CMD_FAILED"
-    for row in res["results"]:
-        # OCC returns pre-dispatch errors as rows. Worker turns already have a finish event.
-        phase = row.get("phase")
-        if "turn" not in row and phase in ("budget", "spec"):
-            record_rejection(row["code"], ledger=rt.ledger, repo=str(args.repo), exit_code=exit_code,
-                             budget=phase == "budget")
-        if phase == "budget" or row.get("reason") in TURN_BUDGET_REJECTIONS:
-            anomaly = "BUDGET_REJECTED"
-        elif phase == "spec" and anomaly == "VERIFY_CMD_FAILED":
-            anomaly = "TOOL_EXEC_ERROR"
-    evt_id = safe_append_event(
-        rt.ledger,
-        FactEventInput(
-            component="worktree_occ",
-            action="work",
-            exit_code=exit_code,
-            is_anomaly=not ok,
-            anomaly_type=anomaly,
-            workspace=str(args.repo),
-            repo=str(args.repo),
-            duration_ms=int(res.get("batch_wall_ms", 0)),
-            metrics={key: res[key] for key in _WORK_METRICS if key in res} or None,
-        ),
     )
-    if evt_id:
-        res["preflight_event_id"] = evt_id
-    return res, exit_code
+    launch_jobs(rt, args.repo, result)
+    return _lease_receipt(rt, args, result, started)
+
+
+def _handle_wait(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    _check_host_paths(rt, "wait", {"repo": str(args.repo)})
+    try:
+        timeout = float(args.timeout_sec) if args.timeout_sec is not None else DEFAULT_WAIT_TIMEOUT_SEC
+    except ValueError:
+        timeout = -1
+    # Leave room for verification after wait_any selects a candidate.
+    limit = MCP_CALL_TIMEOUT_SEC - VERIFY_TIMEOUT_SEC
+    if not 0 <= timeout < limit:
+        raise BbxError("cli", "INVALID_ARGUMENTS", f"--timeout-sec must be in [0, {limit})", exit_code=2)
+    started = time.monotonic()
+    result = rt.occ.wait_any(
+        args.repo, branch=args.branch, lease_ids=tuple(args.lease_ids or ()), timeout_sec=timeout,
+    )
+    return _lease_receipt(rt, args, result, started)
+
+
+def _handle_abort(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    _check_host_paths(rt, "abort", {"repo": str(args.repo)})
+    started = time.monotonic()
+    result = rt.occ.abort_lease(
+        args.repo, branch=args.branch, lease_id=args.lease_id, reason=args.reason,
+        confirm_stopped=rt.confirm_stopped,
+    )
+    return _lease_receipt(rt, args, result, started)
+
+
+def _lease_receipt(
+    rt: RuntimeContainer, args: Namespace, result: Mapping[str, Any], started: float,
+) -> tuple[dict[str, Any], int]:
+    receipt = {"ok": True, **result}
+    code = 0 if receipt["ok"] else 1
+    event_id = safe_append_event(rt.ledger, FactEventInput(
+        component="worktree_occ", action=args.command, exit_code=code,
+        workspace=str(args.repo), repo=str(args.repo), duration_ms=int((time.monotonic() - started) * 1000),
+        is_anomaly=bool(code), anomaly_type="TOOL_EXEC_ERROR" if code else "NONE",
+        correlation_id=getattr(args, "request_id", None) or getattr(args, "lease_id", None),
+    ))
+    if event_id:
+        receipt["preflight_event_id"] = event_id
+    return receipt, code
 
 
 def _turn_policy(role: str, args: Namespace) -> RoleTurnPolicy:
@@ -568,7 +552,7 @@ def _handle_update_spec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str
         if error := validate_bbx_decoded_options("update-spec", {"--patch": patch}):
             raise BbxError("cli", "INVALID_ARGUMENTS", error, exit_code=2)
     _check_host_paths(rt, "update-spec", {"repo": str(args.repo)})
-    _check_host_paths(rt, "work", {key: patch.get(key) for key in ("plan", "prior_review")})
+    _check_host_paths(rt, "submit", {key: patch.get(key) for key in ("plan", "prior_review")})
     _check_verifiers(rt, "update-spec", args.repo, {"patch": patch})
     for key in ("plan", "prior_review"):
         if isinstance(raw := patch.get(key), str) and raw:
@@ -776,7 +760,9 @@ def _handle_gc(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], i
 _HANDLERS = {
     "branch": _handle_branch,
     "lead": _handle_lead,
-    "work": _handle_work,
+    "submit": _handle_submit,
+    "wait": _handle_wait,
+    "abort": _handle_abort,
     "review": _handle_review,
     "run": _handle_run,
     "reverify": _handle_reverify,
@@ -805,9 +791,12 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         try:
             args = decode_bbx_namespace(parsed)
         except ValueError as exc:
+            if isinstance(exc.__cause__, BbxError):
+                raise exc.__cause__
             raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
         rt = container if container is not None else build_runtime()
-        payload, code = args.handler(rt, args)
+        with nullcontext() if args.command in ("status", "exec") else occ_writer(rt.config_dir):
+            payload, code = args.handler(rt, args)
         _emit(payload)
         return code
     except BbxError as exc:

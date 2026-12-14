@@ -1,0 +1,141 @@
+"""Detached host launch, lease routing and raw CLI decoding at the OCC boundary."""
+
+from dataclasses import replace
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import Mock, create_autospec, patch
+
+from assembly import bbx_job_host
+from contracts.runner_contract import PoolLiveSnapshot, StopConfirmation
+from contracts.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, WorktreeOccPort
+from tests.assembly._assembly_test_base import RuntimeTestBase
+from tests.assembly.fixtures import ledger_rows
+from vocab import BbxError
+
+
+class JobHostTests(RuntimeTestBase):
+    def setUp(self):
+        super().setUp()
+        self.occ = create_autospec(WorktreeOccPort, instance=True)
+        self.rt = replace(self.runtime, occ=self.occ)
+        self.common = (str(self.tmp), "--branch=feat/jobs")
+        self.submit = ("submit", *self.common, "--request-id=req")
+        self.tickets = [{"lease_id": "l1", "generation": 2}, {"lease_id": "l2", "generation": 1}]
+
+    def test_fresh_batch_launches_detached_once_and_replay_returns_tickets(self):
+        slices = [
+            {"slice_id": "one", "scope": {"allowed": ["src/**"], "protected": ["docs/**"]},
+             "read_pins": ["contracts/api.py"]},
+            {"slice_id": "two", "scope": {"allowed": ["lib/**"]}},
+        ]
+        args = (*self.submit, "--verify-cmd=true", "--slices", json.dumps(slices), "--protect=README.md")
+        self.occ.submit.side_effect = [
+            {"tickets": self.tickets, "replayed": replayed} for replayed in (False, True)
+        ]
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
+            for _ in range(2):
+                result = self._local_bbx(self.rt, *args)
+                self.assertEqual(result["tickets"], self.tickets)
+                self.assertEqual(spawn.call_count, 2)
+            spawn.return_value.wait.assert_not_called()
+        sent = self.occ.submit.call_args.kwargs
+        self.assertEqual(sent["request_id"], "req")
+        self.assertEqual(sent["slices"][0]["scope"]["protected"], ["docs/**", "README.md"])
+        self.assertEqual(sent["slices"][0]["read_pins"], ["contracts/api.py"])
+        for call, ticket in zip(spawn.call_args_list, self.tickets):
+            self.assertEqual(call.args[0], [
+                sys.executable, "-B", str(Path(bbx_job_host.__file__).resolve()), "--",
+                str(self.tmp), ticket["lease_id"], str(ticket["generation"]),
+            ])
+            self.assertTrue(call.kwargs["start_new_session"])
+            self.assertTrue(call.kwargs["close_fds"])
+            for stream in ("stdin", "stdout", "stderr"):
+                self.assertEqual(call.kwargs[stream], subprocess.DEVNULL)
+            self.assertEqual(call.kwargs["env"]["BBX_CONFIG_DIR"], str(self.cfg_dir))
+            self.assertEqual(call.kwargs["env"]["BBX_LOG_DIR"], str(self.log_dir))
+        self.occ.work.assert_not_called()
+        self.occ.wait_any.assert_not_called()
+
+    def test_launch_failure_retains_wal_tickets_without_abort(self):
+        self.occ.submit.return_value = {"tickets": self.tickets[:1], "replayed": False}
+        with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            error = self._local_bbx(self.rt, *self.submit, "--verify-cmd=true", "--allow=src/**",
+                                    "--read-pins=a,b", "--max-attempts=2", expected_code=1)
+        self.assertEqual(error["code"], "JOB_HOST_START_FAILED")
+        self.assertEqual(error["tickets"], self.tickets[:1])
+        self.occ.abort_lease.assert_not_called()
+        sent = self.occ.submit.call_args.kwargs
+        self.assertEqual(sent["slices"][0]["read_pins"], ["a", "b"])
+        self.assertEqual(sent["max_attempts"], 2)
+
+    def test_ambiguous_launch_authority_rejects_the_entire_batch(self):
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
+            for receipt in ({"tickets": self.tickets}, {"replayed": False, "tickets": self.tickets * 2},
+                            {"replayed": False, "tickets": [*self.tickets, {"lease_id": "bad"}]}):
+                with self.subTest(receipt=receipt), self.assertRaises(BbxError):
+                    bbx_job_host.launch_jobs(self.rt, self.tmp, receipt)
+            spawn.assert_not_called()
+
+    def test_host_claims_one_generation_and_never_publishes(self):
+        occ = Mock()
+        with patch.object(bbx_job_host, "build_runtime", return_value=replace(self.rt, occ=occ)):
+            self.assertEqual(bbx_job_host.main([str(self.tmp), "l1", "2"]), 0)
+            occ.run_job.assert_called_once_with(self.tmp, lease_id="l1", generation=2)
+            occ.run_job.side_effect = BbxError("job", "STALE_GENERATION")
+            self.assertEqual(bbx_job_host.main([str(self.tmp), "l1", "2"]), 1)
+        occ.wait_any.assert_not_called()
+        occ.land_batch.assert_not_called()
+
+    def test_wait_is_bounded_and_abort_requires_bound_pool_evidence(self):
+        self.occ.wait_any.return_value = {"ready": False}
+        self._local_bbx(self.rt, "wait", *self.common)
+        self.occ.wait_any.assert_called_once_with(
+            self.tmp, branch="feat/jobs", lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC,
+        )
+        self._local_bbx(self.rt, "wait", *self.common, "--lease-ids=l1,l2", "--timeout-sec=0")
+        self.occ.wait_any.assert_called_with(self.tmp, branch="feat/jobs", lease_ids=("l1", "l2"), timeout_sec=0)
+        for bad in ("-1", "NaN", "inf", "930", "no"):
+            self._local_bbx(self.rt, "wait", *self.common, "--timeout-sec=" + bad, expected_code=2)
+        self.assertEqual(self.occ.wait_any.call_count, 2)
+        self.occ.abort_lease.return_value = {"ok": False, "state": "UNKNOWN"}
+        result = self._local_bbx(self.rt, "abort", *self.common, "--lease-id=l1", "--reason=stop", expected_code=1)
+        self.assertEqual(result["state"], "UNKNOWN")
+        args = self.occ.abort_lease.call_args.kwargs
+        self.assertEqual((args["branch"], args["lease_id"], args["reason"]), ("feat/jobs", "l1", "stop"))
+        confirm = args["confirm_stopped"]
+        binding = dict(pool_instance_id="pool", thread_id="thread", turn_id="turn", lease_id="l1", generation=2)
+        with patch.object(self.rt.runner, "interrupt_turn", return_value=StopConfirmation(False)) as interrupt:
+            self.assertFalse(confirm({"lease_id": "l1"}).confirmed)
+            interrupt.assert_not_called()
+            self.assertFalse(confirm({**binding, "request_id": "req"}).confirmed)
+            interrupt.assert_called_once_with(**binding)
+        self.assertEqual([row["action"] for row in ledger_rows(self.log_dir) if row["component"] == "worktree_occ"],
+                         ["wait", "wait", "abort"])
+
+    def test_abort_during_execution_resolves_only_the_same_live_generation(self):
+        live = {"pool_instance_id": "p", "session_id": "thread", "turn_id": "turn",
+                "lease_id": "l1", "generation": 2}
+        snapshot = PoolLiveSnapshot(True, live_turns=(live,))
+        evidence = StopConfirmation(True, "stopped", "p", "thread", "turn")
+        with (patch.object(self.rt.runner, "read_pool_live_status", return_value=snapshot),
+              patch.object(self.rt.runner, "interrupt_turn", return_value=evidence) as interrupt):
+            self.assertFalse(self.rt.confirm_stopped({"lease_id": "l1", "generation": 1}).confirmed)
+            interrupt.assert_not_called()
+            self.assertEqual(self.rt.confirm_stopped({"lease_id": "l1", "generation": 2}), evidence)
+            interrupt.assert_called_once_with(pool_instance_id="p", thread_id="thread", turn_id="turn",
+                                              lease_id="l1", generation=2)
+
+    def test_strict_first_decode_for_inline_stdin_and_files(self):
+        path = self.tmp / "slices.json"
+        for raw, code in (('[{"scope":{"allowed":[],"allowed":["**"]}}]', "DUPLICATE_KEY"),
+                          ('[{"value":1e999}]', "INVALID_JSON"), ('[{"value":NaN}]', "INVALID_JSON")):
+            path.write_text(raw)
+            for flags in (("--slices", raw), ("--slices", "-"), ("--slices-file", str(path))):
+                with self.subTest(raw=raw, flags=flags), patch("sys.stdin", StringIO(raw)):
+                    result = self._local_bbx(self.rt, *self.submit, *flags, expected_code=2)
+                    self.assertEqual(result["code"], code)
+        self.occ.submit.assert_not_called()
+        self.assertEqual([row["action"] for row in ledger_rows(self.log_dir)], ["cli_rejected"] * 9)

@@ -6,13 +6,16 @@ exec python3 -B - "$REPO_ROOT" "$@" <<'PY_PUBLISH'
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from typing import Any
 
 REPO_ROOT = Path(sys.argv[1]).resolve()
@@ -21,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from assembly._defaults import DEFAULT_CONFIG_DIR
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
+from assembly.container import OCC_WRITERS_LOCK
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import LAUNCH_LOCK
 from vocab import BbxError, parse_commit_oid
@@ -94,6 +98,56 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
             f"but the publisher selected {str(cfg_dir)!r}. "
             "Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR to the same directory as the publisher."
         )
+
+
+def _legacy_writers(entries: tuple[Path, ...]) -> list[str]:
+    # Historical V10 processes do not participate in the writer lock. Inspect only
+    # the current user's runtime entries and never expose command arguments in errors.
+    processes = subprocess.run(
+        ["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,command="],
+        capture_output=True, check=True, timeout=5,
+    )
+    entry = re.compile(
+        rb"(?:^|\s)(?:" + b"|".join(re.escape(os.fsencode(path)) for path in entries) + rb")\s+"
+        rb"(?:branch|work|review|run|reverify|recast|update-spec|land-batch|merge-main|merge-branch|gc)(?:\s|$)"
+    )
+    writers = []
+    for line in processes.stdout.splitlines():
+        fields = line.split(None, 1)
+        if len(fields) == 2 and entry.search(fields[1]):
+            writers.append(fields[0].decode("ascii"))
+    return writers
+
+
+@contextmanager
+def _drain_occ(cfg_dir: Path, current: Path, plugins: Path):
+    # Writers can launch a pool, so always drain them before taking LAUNCH_LOCK.
+    cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(cfg_dir / OCC_WRITERS_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("OCC writers failed to drain before cutover")
+                time.sleep(0.1)
+        entries = ()
+        if current.is_symlink() and not (current / "bbx-runtime/assembly/bbx_job_host.py").is_file():
+            entries = tuple(
+                root / "bbx-runtime" / script
+                for root in (current.resolve(), current, plugins)
+                for script in ("bin/bbx", "runtime/bbx.py", "assembly/bbx_cli.py")
+            )
+            while writers := _legacy_writers(entries):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"V10 OCC writers still active: {writers}")
+                time.sleep(0.1)
+        yield entries
+    finally:
+        os.close(fd)
 
 
 def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
@@ -208,8 +262,6 @@ def main(argv: list[str]) -> int:
         print(f"Release preparation failed: {exc}", file=sys.stderr)
         return 1
 
-    prev_state = _capture_host_state(releases_dir, plugins_dir)
-
     def _swap_pointers() -> None:
         _atomic_symlink(str(snap_dir), current_link)
         for bundle in PLUGIN_BUNDLES:
@@ -219,14 +271,19 @@ def main(argv: list[str]) -> int:
             if stale_link.is_symlink():
                 stale_link.unlink()
 
-    swapped = False
     try:
-        _drain_under_launch_lock(cfg_dir, _swap_pointers)
-        swapped = True
-        _run_smoke_checks(plugins_dir)
+        with _drain_occ(cfg_dir, current_link, plugins_dir) as legacy:
+            prev_state = _capture_host_state(releases_dir, plugins_dir)
+            try:
+                _drain_under_launch_lock(cfg_dir, _swap_pointers)
+                # Catch V10 writers entering between the last scan and pointer replacement.
+                if legacy and (writers := _legacy_writers(legacy)):
+                    raise RuntimeError(f"V10 OCC writers entered during cutover: {writers}")
+                _run_smoke_checks(plugins_dir)
+            except Exception:
+                _restore_host_state(prev_state, releases_dir, plugins_dir)
+                raise
     except Exception as exc:
-        if swapped:
-            _restore_host_state(prev_state, releases_dir, plugins_dir)
         print(f"Release cutover failed (rolled back): {exc}", file=sys.stderr)
         return 1
 
