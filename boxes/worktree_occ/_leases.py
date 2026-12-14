@@ -23,6 +23,33 @@ def _binding(row):
                                       "slice_id", "attempt_id", "pool_instance_id", "thread_id", "turn_id")}
 
 
+def _never_dispatched(run, item, row):
+    # Claim, authorization and abort serialize on the same slice lock. Once an
+    # attempt is authorized, a missing binding cannot exclude an in-flight RPC.
+    if ("request" not in run or "recovery" in item
+            or item.get("reservation", {}).get("attempt_id") != row["attempt_id"]
+            or any(row[k] is not None for k in ("pool_instance_id", "thread_id", "turn_id"))):
+        return False
+    if "claimed" not in item:
+        return not item["rounds"]
+    if item["claimed"] is not True:
+        return False
+    if item["rounds"]:
+        attempt = latest(item)
+        if (len(item["rounds"]) != 1 or attempt.get("lease_id") != row["lease_id"]
+                or attempt.get("generation") != row["generation"] or attempt.get("attempt_states") != {}):
+            return False
+    pid = row["job_pid"]
+    if type(pid) is int and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (OSError, OverflowError):
+            pass
+    return False
+
+
 def _ticket(row):
     return asdict(LeaseTicket(**{key: row[key] for key in (
         "lease_id", "request_id", "branch", "instance_id", "run_id", "slice_id", "generation", "state",
@@ -208,12 +235,9 @@ class LeaseKernel:
                     return completed
             if row["state"] not in OPEN_LEASE_STATES:
                 return {"ok": row["state"] == "ABORTED", **row}
-            # Claim and abort serialize on this same lock. The original WAL ticket
-            # plus an untouched reservation excludes both past and future dispatch.
-            unclaimed = ("request" in run and "recovery" not in item and "claimed" not in item
-                         and not item["rounds"] and item.get("reservation", {}).get("attempt_id") == row["attempt_id"]
-                         and all(row[k] is None for k in ("pool_instance_id", "thread_id", "turn_id")))
-            if row["state"] == "SUBMITTED" or unclaimed:
+            if row["state"] == "SUBMITTED" or _never_dispatched(run, item, row):
+                if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
+                    attempt.pop("owner_pid", None)
                 leases.transition(row, "ABORTED", reason)
                 state.save_run(run)
                 return {"ok": True, **row}

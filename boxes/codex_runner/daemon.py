@@ -16,7 +16,7 @@ import time
 from contracts.runner_contract import MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, PoolBinding, StopConfirmation
 
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC
-from ._stops import record_stop
+from ._stops import record_start, record_stop
 from .app_server import AppServer, RpcRejected
 from .catalog import PoolCatalog, parse_model_catalog as parse_model_catalog
 from .home import (
@@ -242,6 +242,13 @@ class Pool(PoolCatalog):
             self.model_tiers,
             self.active_unsupported_tiers(),
         )
+
+        async def confirm_start(attempt_id: str, binding: PoolBinding | None) -> None:
+            # Persist both processes before the host can publish the binding.
+            if binding and (request_id := turn_request.get("request_id")):
+                record_start(self.config, request_id, attempt_id, binding, self.app.process.pid)
+            await connection.confirm_start(attempt_id, binding)
+
         turn = Turn(
             self.app,
             turn_request,
@@ -251,7 +258,7 @@ class Pool(PoolCatalog):
             pool_instance_id=self.pool_instance_id,
             tier_candidates=tier_candidates,
             reserve_attempt=connection.reserve_attempt,
-            confirm_start=connection.confirm_start,
+            confirm_start=confirm_start,
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )

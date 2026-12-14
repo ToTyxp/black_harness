@@ -361,6 +361,22 @@ class LeaseKernelExam(OccTestBase):
         self.engine.branch_configure(self.repo, "delivery", replace(contract, goal="Changed"))
         fail(ticket, "BRANCH_CONTRACT_CHANGED")
 
+    def test_claimed_before_workspace_requires_proven_host_exit(self):
+        ticket, = self.submit("claim", spec("one"))["tickets"]
+        key = ticket["lease_id"]
+
+        def before_workspace(*args):
+            self.assertEqual(self.abort(key)["state"], "UNKNOWN")
+            with patch.object(os, "kill", side_effect=PermissionError):
+                self.assertEqual(self.abort(key)["state"], "UNKNOWN")
+            raise KeyboardInterrupt
+
+        with (patch.object(_jj_backend, "create_worker", side_effect=before_workspace),
+              self.assertRaises(KeyboardInterrupt)):
+            self.job(key)
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.abort(key)["state"], "ABORTED")
+
     def test_interruption_after_authorization_keeps_scope(self):
         def interrupted(request):
             raise KeyboardInterrupt
@@ -370,6 +386,8 @@ class LeaseKernelExam(OccTestBase):
         with self.assertRaises(KeyboardInterrupt):
             self.job(ticket["lease_id"])
         self.assertEqual(self.wait(ticket["lease_id"])["state"], "UNKNOWN")
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.abort(ticket["lease_id"])["state"], "UNKNOWN")
         self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
 
     def test_confirm_start_write_failure_keeps_charge_and_scope_until_verified_stop(self):

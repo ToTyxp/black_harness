@@ -237,11 +237,54 @@ raise SystemExit(bbx_cli.main())
         self.release.touch()
         self.wait(self.submit("result", request="replacement")["tickets"][0])
 
-    def assert_parked(self, ticket):
+    def test_s3_cli_unseals_claimed_host_lost_before_worker(self):
+        self.configure()
+        script = """
+import os
+from assembly import bbx_cli
+from boxes.worktree_occ import _jj_backend
+_jj_backend.create_worker = lambda *args: os._exit(75)
+def claim(rt, repo, receipt):
+    ticket, = receipt["tickets"]
+    rt.occ.run_job(repo, lease_id=ticket["lease_id"], generation=ticket["generation"])
+bbx_cli.launch_jobs = claim
+raise SystemExit(bbx_cli.main())
+"""
+        crashed = subprocess.run([sys.executable, "-B", "-c", script, "submit", str(self.repo), *self.options,
+                                  "--request-id", "lost", "--allow", "result", "--verify-cmd", "true",
+                                  "--intent", "SLICE_TARGET=result"], env=self._env(),
+                                 cwd=self.snap_a / "bbx-runtime", timeout=15)
+        self.assertEqual(crashed.returncode, 75)
+        lease, = self.leases()
+        self.assertEqual((lease.state, lease.pool_instance_id), ("UNKNOWN", None))
+        self.submit("result", request="replacement", error="SCOPE_CONFLICT")
+        result = self.cli("abort", *self.options, "--lease-id", lease.lease_id)
+        self.assertEqual(result["state"], "ABORTED")
+        self.assertFalse(self.leases())
+
+    def test_s3_unreachable_live_pool_cannot_prove_exit(self):
+        self.configure()
+        ticket, = self.submit("result")["tickets"]
+        self.ready(1)
+        self.until(lambda: bool(self.leases()[0].turn_id))
+        state = self.cfg_dir / "pool-state.json"
+        saved = state.read_bytes()
+        try:
+            state.write_bytes(b"{}")
+            self.assertFalse(self.runtime.runner.read_pool_live_status().running)
+            self.assert_parked(ticket)
+        finally:
+            state.write_bytes(saved)
+
+    def assert_first_abort_parked(self, ticket):
         key = ticket["lease_id"]
         code, result = self._run_bbx("abort", str(self.repo), *self.options, "--lease-id", key)
         self.assertEqual((code, result.get("state")), (1, "UNKNOWN"), result)
         self.submit("result", request="replacement", error="SCOPE_CONFLICT")
+
+    def assert_parked(self, ticket):
+        self.assert_first_abort_parked(ticket)
+        key = ticket["lease_id"]
         with self.bridge() as session:
             retry = self.call(session, "abort", branch=self.branch, lease_id=key, error=True)
         self.assertEqual(retry["state"], "UNKNOWN")
@@ -308,13 +351,13 @@ raise SystemExit(bbx_cli.main())
         self.configure()
         ticket, = self.submit("result", extra="REJECT_INTERRUPT")["tickets"]
         self.ready(1)
-        self.assert_parked(ticket)
+        self.assert_first_abort_parked(ticket)
 
     def test_s3_interrupt_timeout_preserves_scope(self):
         self.configure()
         ticket, = self.submit("result", extra="TIMEOUT_INTERRUPT")["tickets"]
         self.ready(1)
-        self.assert_parked(ticket)
+        self.assert_first_abort_parked(ticket)
 
     def test_s3_shared_server_crash_parks_all_jobs(self):
         self.configure()
@@ -325,8 +368,21 @@ raise SystemExit(bbx_cli.main())
         self.assertEqual(len({row.pool_instance_id for row in self.leases()}), 1)
         (self.tmp / "crash").touch()
         self.until(lambda: [row.state for row in self.leases()] == ["UNKNOWN", "UNKNOWN"])
-        self.assert_parked(first["tickets"][0])
         self.submit("peer", request="another", error="SCOPE_CONFLICT")
+        self.assertTrue(self.runtime.runner.drain_pool(10))
+        self.assertFalse(list((self.cfg_dir / "turn-stops").glob("*.json")))
+        key = first["tickets"][0]["lease_id"]
+        self.assertEqual(self.cli("abort", *self.options, "--lease-id", key)["state"], "ABORTED")
+        peer, = self.leases()
+        (self.tmp / "crash").unlink()
+        replacement, = self.submit("result", request="replacement")["tickets"]
+        self.until(lambda: any(row.turn_id and row.pool_instance_id != peer.pool_instance_id
+                               for row in self.leases()))
+        self.assertEqual(self.cli("abort", *self.options, "--lease-id", peer.lease_id)["state"], "ABORTED")
+        live, = self.leases()
+        self.assertEqual(live.lease_id, replacement["lease_id"])
+        self.release.touch()
+        self.wait(replacement)
 
     def test_s4_agy_delivery_review_fence_and_provider_usage(self):
         with self.bridge() as session:

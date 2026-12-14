@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
+from boxes.codex_runner._stops import record_start
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.home import inherited_effort, prepare_home
@@ -28,7 +29,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ._state import State
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
-from contracts.runner_contract import PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
+from contracts.runner_contract import PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
 from tests.contracts._occ_test_base import OccTestBase, command
@@ -36,6 +37,33 @@ from vocab import BbxError
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_missing_stop_requires_matching_start_dead_processes_and_released_lock(self):
+        with TemporaryDirectory() as tmp:
+            runner = CodexRunner(config_dir=Path(tmp))
+            binding = PoolBinding("original", "thread", "turn", "lease", 1)
+            record_start(Path(tmp), "request", "attempt", binding, 123)
+            args = ("request", "attempt", "lease", 1, "original", "thread", "turn")
+
+            def confirmed(*values):
+                return runner.recorded_stop(*values).confirmed
+
+            with patch.object(os, "kill", side_effect=ProcessLookupError):
+                self.assertFalse(confirmed(*args))  # Missing lock file.
+                lock = runner._lock_pool(create=True)
+                try:
+                    with patch("boxes.codex_runner.runner.control", return_value={"running": False}):
+                        self.assertFalse(confirmed(*args))
+                finally:
+                    os.close(lock)
+                self.assertTrue(confirmed(*args))
+                for index, value in enumerate(args):
+                    wrong = list(args)
+                    wrong[index] = 2 if index == 3 else "wrong"
+                    self.assertFalse(confirmed(*wrong), value)
+            for outcome in (PermissionError, None, [ProcessLookupError, None]):
+                with patch.object(os, "kill", side_effect=outcome):
+                    self.assertFalse(confirmed(*args))
+
     def test_role_models_stay_independent_when_review_delegates_to_codex(self) -> None:
         models = {"review": None, "exec": "exec-model", "worker": "worker-model"}
         defaults = {role: replace(resolve_role_turn_policy(role), model=model)

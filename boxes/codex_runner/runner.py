@@ -87,7 +87,18 @@ class CodexRunner:
     def recorded_stop(self, request_id, attempt_id, lease_id, generation, pool, thread, turn) -> StopConfirmation:
         return read_stop(self.config_dir, request_id, attempt_id, PoolBinding(
             pool, thread, turn, lease_id, generation,
-        ))
+        ), self._pool_released)
+
+    def _pool_released(self, pool_instance_id: str) -> bool:
+        # A transport failure says nothing about the lifetime of the lock holder.
+        fd = self._lock_pool(create=False)
+        if fd is not None:
+            os.close(fd)
+            return True
+        status = control(self.transport, self.config_dir, "status")
+        current = status.get("pool_instance_id")
+        return (status.get("running") is True and isinstance(current, str)
+                and bool(current.strip()) and current != pool_instance_id)
 
     def interrupt_turn(
         self, *, pool_instance_id: str, lease_id: str, generation: int,
