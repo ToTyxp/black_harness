@@ -63,6 +63,20 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
         self.assertIn(relative, str(raised.exception))
 
+    def test_release_snapshot_excludes_isolated_workspaces(self) -> None:
+        self._use_local_snapshot()
+        self.assertFalse((self.snap_a / "鱼群模式探索").exists())
+        for bundle in ("bbx-runtime", "bbx-conductor", "bbx-observer"):
+            self.assertFalse((self.snap_a / bundle / "鱼群模式探索").exists())
+
+        self.snap_a.chmod(0o755)
+        leaked = self.snap_a / "鱼群模式探索"
+        leaked.mkdir(mode=0o555)
+        self.snap_a.chmod(0o555)
+        with self.assertRaises(ValueError) as raised:
+            validate_release_snapshot(self.snap_a)
+        self.assertIn("Unexpected release snapshot entries outside three bundles: 鱼群模式探索", str(raised.exception))
+
     def test_publish_rejects_rollback_to_four_bundle_snapshot(self) -> None:
         self._use_local_snapshot()
         target = self._copy_shared_snapshot("b" * 40)

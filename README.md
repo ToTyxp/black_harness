@@ -17,6 +17,7 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 - `boxes/`：物理隔离黑盒实现群（`boxes/security_guard`、`boxes/worktree_occ`、`boxes/codex_runner`、`boxes/fact_ledger`、`boxes/conductor`、`boxes/observer_ui`）
 - `assembly/` · `scripts/`：主流程总装根 [bbx_cli.py](assembly/bbx_cli.py)、MCP 桥 [bbx_mcp.py](assembly/bbx_mcp.py)、分槽钩子 [runtime_hook.py](assembly/runtime_hook.py)、快照构建器 [build_release.py](assembly/build_release.py)、原子切流脚本 [publish-release.sh](scripts/publish-release.sh) 与静态围栏 `scripts/checks/`
 - `tests/`：第 1 级单盒契约考卷 `tests/contracts/` 与第 2 级只读快照总装冒烟测试 `tests/assembly/`
+- [鱼群模式探索/](鱼群模式探索/)：仓内独立隔离探索工作区（[README.md](鱼群模式探索/README.md) · [AGENTS.md](鱼群模式探索/AGENTS.md) · [2026-12-03-swarm-research.md](鱼群模式探索/docs/2026-12-03-swarm-research.md)），承载高吞吐“鱼群”派遣与确定性验证靶场探索，由静态围栏与四层主干双向隔离且不进入三件套发布包
 
 ## `bbx` 子命令参数速查（自动生成）
 
@@ -37,6 +38,10 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 | `land-batch` | `<repo>` `<run_id>` | `--handoff` |
 | `gc` | `<repo>` | `--apply` |
 <!-- END GENERATED: bbx-cli-subcommands -->
+
+## 仓内隔离探索工作区
+
+- **[鱼群模式探索/](鱼群模式探索/)**：纳入本仓 Git 与 [repo-layout.json](repo-layout.json) 统一托管，但与 `vocab/`、`contracts/`、`boxes/`、`assembly/` 保持双向零导入依赖（由 [check_box_boundaries.py](scripts/checks/check_box_boundaries.py) 静态强拦）、永不进入 [build_release.py](assembly/build_release.py) 三件套只读快照，且仅改该目录时由 [route_affected_tests.py](scripts/route_affected_tests.py) 自动走轻量围栏路由；详细规范与调研基线见 [鱼群模式探索/AGENTS.md](鱼群模式探索/AGENTS.md) 与 [鱼群模式探索/README.md](鱼群模式探索/README.md)。
 
 ## 常用门禁与发布命令
 

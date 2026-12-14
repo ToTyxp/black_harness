@@ -278,6 +278,9 @@ def validate_release_snapshot(release_dir: Path) -> None:
         bdir = root / bundle
         if bdir.is_symlink() or not bdir.is_dir():
             raise ValueError(f"Missing release bundle directory: {bundle}")
+    extra_entries = sorted({p.name for p in root.iterdir()} - set(BUNDLES))
+    if extra_entries:
+        raise ValueError(f"Unexpected release snapshot entries outside three bundles: {', '.join(extra_entries)}")
 
     for dirpath, dirnames, filenames in os.walk(root):
         for entry in (Path(dirpath), *(Path(dirpath) / n for n in dirnames + filenames)):

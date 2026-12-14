@@ -11,9 +11,9 @@ import subprocess
 import sys
 
 if __package__:
-    from .checks._common import COMMIT_SHA_RE
+    from .checks._common import COMMIT_SHA_RE, ISOLATED_WORKSPACES
 else:
-    from checks._common import COMMIT_SHA_RE
+    from checks._common import COMMIT_SHA_RE, ISOLATED_WORKSPACES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +46,7 @@ SHARED_FIXTURES = {
 }
 DOC_FILES = {"AGENTS.md", "README.md", "CLAUDE.md", "TODO.md", "IDEAS.md", "LEARNINGS.md"}
 DOC_PREFIXES = (".agents/notes/", "docs/")
+ISOLATED_WORKSPACE_PREFIXES = tuple(f"{name}/" for name in ISOLATED_WORKSPACES)
 ARCHIVED_NOTES = ".agents/notes/archived"
 HISTORY_FILES = {ARCHIVED_NOTES, "scripts/checks/docs_history.py"}
 CORE_FILES = {"Makefile", "doc-budgets.json"}
@@ -193,8 +194,12 @@ def _select_route(root, base, paths, removed):
 
     boxes = set()
     core_reason = ""
+    has_isolated = False
     for path in paths:
         if path in DOC_FILES or (path.startswith(DOC_PREFIXES) and path.lower().endswith(".md")):
+            continue
+        if path.startswith(ISOLATED_WORKSPACE_PREFIXES):
+            has_isolated = True
             continue
         if path.startswith("boxes/"):
             parts = path.split("/", 2)
@@ -221,6 +226,8 @@ def _select_route(root, base, paths, removed):
                 return Route("release-full", base, paths, history, f"configured test path missing {target!r}")
         modules = tuple(sorted(_test_module(target) for target in targets))
         return Route("box-local", base, paths, history, f"test consumers of boxes/{box}", modules)
+    if has_isolated:
+        return Route("docs-only", base, paths, history, "isolated workspace changes only")
     return Route("docs-only", base, paths, history, "documentation changes only" if paths else "no changes")
 
 

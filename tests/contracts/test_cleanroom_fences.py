@@ -264,6 +264,44 @@ class CleanroomFenceTests(unittest.TestCase):
             [("continued.sh", 5, "forbidden retired import 'contracts.atlas_contract'")],
         )
 
+    def test_isolated_workspace_import_boundaries(self) -> None:
+        root = self._boundary_root()
+        ws = root / "鱼群模式探索"
+        ws.mkdir()
+        (ws / "ok.py").write_text("import os\nimport httpx\n", encoding="utf-8")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        (ws / "bad.py").write_text(
+            "import vocab\nfrom contracts import cli_contract\nfrom ..boxes.worktree_occ import engine\n"
+            "from ...vocab import ids\n",
+            encoding="utf-8",
+        )
+        (ws / "run.sh").write_text(
+            "#!/bin/sh\npython3 - <<'PY'\nimport assembly.bbx_cli\nPY\n",
+            encoding="utf-8",
+        )
+        (root / "scripts").mkdir()
+        (root / "scripts/tool.py").write_text("from 鱼群模式探索 import ok\n", encoding="utf-8")
+        (root / "assembly/app.py").write_text("import 鱼群模式探索.ok\n", encoding="utf-8")
+
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual(
+            [(item.file, item.line, item.invariant) for item in issues],
+            [
+                ("鱼群模式探索/bad.py", 1, "isolated workspace '鱼群模式探索' cannot import BBX layer 'vocab'"),
+                ("鱼群模式探索/bad.py", 2, "isolated workspace '鱼群模式探索' cannot import BBX layer 'contracts'"),
+                (
+                    "鱼群模式探索/bad.py",
+                    3,
+                    "isolated workspace '鱼群模式探索' cannot import BBX layer 'boxes.worktree_occ'",
+                ),
+                ("鱼群模式探索/bad.py", 4, "relative import escapes isolated workspace '鱼群模式探索'"),
+                ("鱼群模式探索/run.sh", 3, "isolated workspace '鱼群模式探索' cannot import BBX layer 'assembly.bbx_cli'"),
+                ("scripts/tool.py", 1, "cannot import isolated workspace '鱼群模式探索'"),
+                ("assembly/app.py", 1, "cannot import isolated workspace '鱼群模式探索.ok'"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

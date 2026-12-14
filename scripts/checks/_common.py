@@ -7,6 +7,7 @@ import subprocess
 
 
 LAYERS = ("vocab", "contracts", "boxes", "assembly")
+ISOLATED_WORKSPACES = ("鱼群模式探索",)
 LOCAL_NOTES = frozenset({"TODO.md", "IDEAS.md", "LEARNINGS.md"})
 NOTES_DIR = ".agents/notes"
 ARCHIVED_NOTES_DIR = NOTES_DIR + "/archived"

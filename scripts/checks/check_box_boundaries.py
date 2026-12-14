@@ -14,9 +14,9 @@ import sys
 import tokenize
 
 if __package__:
-    from ._common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git
+    from ._common import BASE_IGNORED_DIRS, Finding, ISOLATED_WORKSPACES, LAYERS, nul_paths, run_git
 else:
-    from _common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git
+    from _common import BASE_IGNORED_DIRS, Finding, ISOLATED_WORKSPACES, LAYERS, nul_paths, run_git
 
 
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__", "typing_extensions"}
@@ -276,7 +276,33 @@ def _layer_import_finding(filename, line, module, layer, box_name, siblings):
     return Finding(filename, line, f"{layer}/ cannot import {module!r}", LAYER_IMPORT_FIXES[layer])
 
 
-def _check_imports(python_sources, rel, layer, box_name, siblings, findings):
+def _isolated_workspace_finding(filename, line, module, workspace):
+    if workspace:
+        if module == "<invalid-relative-import>":
+            return Finding(
+                filename, line,
+                f"relative import escapes isolated workspace {workspace!r}",
+                f"keep imports inside {workspace}/ self-contained",
+            )
+        top = module.partition(".")[0]
+        if top in LAYERS:
+            return Finding(
+                filename, line,
+                f"isolated workspace {workspace!r} cannot import BBX layer {module!r}",
+                f"keep {workspace}/ decoupled from BBX layers; call the public bbx CLI or read ledger files",
+            )
+        return None
+    top = module.partition(".")[0]
+    if top in ISOLATED_WORKSPACES:
+        return Finding(
+            filename, line,
+            f"cannot import isolated workspace {module!r}",
+            f"remove imports of isolated workspace {top}/ from BBX core, scripts, or tests",
+        )
+    return None
+
+
+def _check_imports(python_sources, rel, layer, workspace, box_name, siblings, findings):
     filename = rel.as_posix()
     for source, offset in python_sources:
         for module, line in _python_imports(source, rel, offset, findings):
@@ -285,6 +311,8 @@ def _check_imports(python_sources, rel, layer, box_name, siblings, findings):
                     filename, line, f"forbidden retired import {module!r}",
                     "remove the import of the retired post-hoc module",
                 ))
+            elif issue := _isolated_workspace_finding(filename, line, module, workspace):
+                findings.append(issue)
             elif layer and (issue := _layer_import_finding(filename, line, module, layer, box_name, siblings)):
                 findings.append(issue)
 
@@ -294,6 +322,7 @@ def _scan_file(root, path, sibling_modules, findings):
     filename = rel.as_posix()
     parts = rel.parts
     layer = parts[0] if len(parts) > 1 else ""
+    workspace = parts[0] if len(parts) > 1 and parts[0] in ISOLATED_WORKSPACES else ""
     suffix = path.suffix
     vendored = layer == "boxes" and "vendor" in parts[2:-1]
     check_layer_imports = layer in LAYERS and suffix == ".py" and not vendored
@@ -334,7 +363,9 @@ def _scan_file(root, path, sibling_modules, findings):
             if path.parent != box_root:
                 siblings |= sibling_modules(path.parent, packages=False)
         python_sources = ((source, 0),) if is_python else _python_heredocs(source)
-        _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings)
+        _check_imports(
+            python_sources, rel, layer if check_layer_imports else "", workspace, box_name, siblings, findings
+        )
     return check_layer_imports
 
 

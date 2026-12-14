@@ -72,6 +72,25 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(route.history)
         self.assertFalse(route.modules)
 
+    def test_isolated_workspace_changes_route_without_core_tests(self):
+        self.write("鱼群模式探索/README.md")
+        self.write("鱼群模式探索/experiments/probe.py")
+        route = router.route_changes(self.root, self.base)
+        self.assertEqual(route.tier, "docs-only")
+        self.assertEqual(route.reason, "isolated workspace changes only")
+        self.assertFalse(route.history)
+        self.assertFalse(route.modules)
+
+        for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS["fact_ledger"]):
+            for name in names:
+                self.write(f"{directory}/{name}.py")
+        base = self.commit("fact ledger consumers")
+        self.write("鱼群模式探索/experiments/probe.py", "updated\n")
+        self.write("boxes/fact_ledger/ledger.py", "updated\n")
+        mixed = router.route_changes(self.root, base)
+        self.assertEqual(mixed.tier, "box-local")
+        self.assertIn("tests.contracts.test_fact_ledger", mixed.modules)
+
     def test_archived_note_edit_routes_to_history_without_tests(self):
         archive = ".agents/notes/archived/a.md"
         self.write(archive)
