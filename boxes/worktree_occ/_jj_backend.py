@@ -139,7 +139,8 @@ def create_worker(repo, state, run, item, fence):
         directory(graph.parent, create=True)
         if not directory(graph).exists():
             cold = monotonic()
-            _jj(graph.parent, "git", "init", "--colocate", str(graph))
+            object_format = g.line(repo, "rev-parse", "--show-object-format")
+            _jj(graph.parent, "git", "init", "--colocate", "--object-hash", object_format, str(graph))
             write_json(journal, {"expected_op_id": _operation(graph)})
             cold_ms = (monotonic() - cold) * 1000
         try:

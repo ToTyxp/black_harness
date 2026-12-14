@@ -3,14 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
 from tests.assembly import _assembly_test_base
+from tests.assembly.fixtures import git
 from tests.contracts._occ_test_base import complete
 
 
 class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
+    def test_workspace_inherits_repository_hash_even_when_default_changes(self) -> None:
+        for algorithm, default in (("sha1", "sha256"), ("sha256", "sha1")):
+            with self.subTest(algorithm=algorithm):
+                repo = self.tmp / algorithm
+                with patch.dict(os.environ, GIT_DEFAULT_HASH=algorithm):
+                    base = self.init_repo(repo, {"format.txt": algorithm})
+                with patch.dict(os.environ, GIT_DEFAULT_HASH=default):
+                    run = self.runtime.occ.batch_init(repo, branch="feat/hash", slices=[
+                        {"slice_id": "one", "verify_cmd": "true", "scope": {"allowed": ["format.txt"]}},
+                    ])["run"]
+                draft = Path(run["slices"]["one"]["wt_real"])
+                self.assertEqual(git(draft, "rev-parse", "--show-object-format").stdout.strip(), algorithm)
+                self.assertEqual(git(draft, "rev-parse", "HEAD").stdout.strip(), base)
+
     def test_old_batches_land_by_actual_changes_after_protection_upsert(self) -> None:
         repo = self.tmp / "upsert"
         self.init_repo(repo, {"README.md": "locked\n", "held.txt": "held\n", "frozen.txt": "reserved\n"})
