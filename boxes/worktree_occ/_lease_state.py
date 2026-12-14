@@ -113,24 +113,42 @@ def require_owner(run, item, lease_id, expected="ACTIVE"):
             or row["branch"] != run["target_ref"].removeprefix("refs/heads/")
             or list(row["write_scope"]) != item["spec"]["scope"]["allowed"]):
         raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
-    if request := run.get("request"):
+    if "request" in run and "recovery" not in item:
+        request = run["request"]
         ticket = next((t for t in request["receipt"]["tickets"] if t["lease_id"] == lease_id), None)
         if (not ticket or request["request_id"] != row["request_id"]
-                or any(row[key] != ticket["binding"].get(key) for key in (
+                or any(row[key] != ticket.get(key) or row[key] != ticket["binding"].get(key) for key in (
                     "request_id", "lease_id", "instance_id", "run_id", "slice_id", "generation", "attempt_id",
                 ))):
             raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
     return row
 
 
-def require_manual(run, item=None):
-    if "request" in run or (item and item.get("lease", {}).get("state") in OPEN_LEASE_STATES):
+def prepare_manual(run, item):
+    """Retire only a settled escalation. The original request and tickets stay immutable."""
+    row = item.get("lease")
+    if "reservation" in item:
+        if not row or row["state"] != "ESCALATED":
+            raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])
+        require_owner(run, item, row["lease_id"], "ESCALATED")
+        item["workspace_generation"] = item["generation"]
+        item["recovery"] = item.pop("lease")
+        del item["reservation"], item["preflight_reserved"], item["reserved_effort"]
+    elif (row and row["state"] in OPEN_LEASE_STATES) or ("request" in run and "recovery" not in item):
+        raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])
+
+
+def require_manual_publication(run):
+    if "request" in run and (
+        not any("recovery" in item for item in run["slices"].values())
+        or any(item.get("lease", {}).get("state") in OPEN_LEASE_STATES for item in run["slices"].values())
+    ):
         raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])
 
 
 def check_publication(state, run):
     """Reacquire write scopes under policy_lock for the staged batch CAS."""
-    require_manual(run)
+    require_manual_publication(run)
     prior = (run.get("partial_landed") or {}).get("slice_heads", {})
     owned = {row["lease_id"] for row in run.get("publication_leases", ())}
     occupied = [pattern for lease in open_for(state, run["target_ref"]) if lease.lease_id not in owned
@@ -139,6 +157,8 @@ def check_publication(state, run):
     for sid, item in run["slices"].items():
         if not item["staged_oid"] or sid in prior:
             continue
+        if "request" in run and "recovery" not in item:
+            raise BbxError("lease", "LEASE_REQUIRED", sid)
         attempt = next((r for r in item["rounds"] if r["round_id"] == item["staged_round_id"]), None)
         if not attempt or not attempt.get("lease_id") or attempt.get("generation") != item["generation"]:
             raise BbxError("lease", "LEASE_REQUIRED", sid)
@@ -177,11 +197,18 @@ def pool_lost(state, pool, origin):
                     state.save_run(run)
 
 
+def result_unknown(turn):
+    # A lost client connection after acknowledgement has no terminal pool reply.
+    return (turn["start_unknown"] or turn["pool_exited"]
+            or (turn["reason"] in ("pool_unavailable", "turn_cancelled")
+                and bool(turn["metrics"].get("started_attempt_ids"))))
+
+
 def finish(item, attempt):
     row = item["lease"]
     turn = attempt["turn"]
     bind(row, turn.get("pool_instance_id"), turn["session_id"], turn.get("turn_id"))
-    if turn.get("start_unknown") or turn.get("pool_exited"):
+    if result_unknown(turn):
         transition(row, "UNKNOWN", attempt["reason"])
     elif "reservation" not in item:
         # The synchronous round relinquishes its scope. Publication rechecks

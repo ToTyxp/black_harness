@@ -1,6 +1,7 @@
 """Git plumbing for shared repositories and checked-out compare-and-swap."""
 
 from hashlib import sha256
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import subprocess
@@ -218,13 +219,8 @@ def needs_checkout_update(checkout, ref, old, new, *, recovering):
     raise BbxError("land", "DIRTY_WORKTREE", str(checkout))
 
 
-def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkout=False, record=None):
-    """Prepare and hold the ref CAS while updating its linked checkout."""
-    if ref_oid(repo, ref) != old:
-        raise BbxError("land", "BRANCH_CAS_FAILED", ref)
-    if not ancestor(repo, old, new):
-        raise BbxError("land", "NON_FAST_FORWARD", ref)
-    checkout = checkout_for_update(repo, ref, required=require_checkout)
+@contextmanager
+def _prepared_transaction(repo, ref, commands):
     with subprocess.Popen(git_command(repo, "update-ref", "--no-deref", "--stdin"),
                           env=git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as transaction:
@@ -240,20 +236,39 @@ def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkou
 
         try:
             request("start\n", "start: ok")
-            checks = "".join(f"verify {name} {oid}\n" for name, oid in verify)
-            request(f"update {ref} {new} {old}\n{checks}prepare\n", "prepare: ok")
-            needs_checkout = checkout is not None and needs_checkout_update(
-                checkout, ref, old, new, recovering=recovering,
-            )
-            if record is not None:
-                record()
-            if needs_checkout:
-                git(checkout, "read-tree", "-m", "-u", old, new)
-            try:
-                request("commit\n", "commit: ok")
-            except BbxError:
-                if checkout is not None and old != new and ref_oid(repo, ref) == old:
-                    git(checkout, "read-tree", "-m", "-u", new, old)
-                raise
+            request(commands + "prepare\n", "prepare: ok")
+            yield request
         finally:
             transaction.stdin.close()
+
+
+def restore_checkout(repo, checkout, ref, tip, prepared):
+    """Undo only the exact unpublished checkout while Git holds the target ref lock."""
+    with _prepared_transaction(repo, ref, f"verify {ref} {tip}\n") as request:
+        if not needs_checkout_update(checkout, ref, tip, prepared, recovering=True) and tip != prepared:
+            git(checkout, "read-tree", "-m", "-u", prepared, tip)
+        request("abort\n", "abort: ok")
+
+
+def advance(repo, ref, old, new, *, verify=(), recovering=False, require_checkout=False, record=None):
+    """Prepare and hold the ref CAS while updating its linked checkout."""
+    if ref_oid(repo, ref) != old:
+        raise BbxError("land", "BRANCH_CAS_FAILED", ref)
+    if not ancestor(repo, old, new):
+        raise BbxError("land", "NON_FAST_FORWARD", ref)
+    checkout = checkout_for_update(repo, ref, required=require_checkout)
+    checks = "".join(f"verify {name} {oid}\n" for name, oid in verify)
+    with _prepared_transaction(repo, ref, f"update {ref} {new} {old}\n{checks}") as request:
+        needs_checkout = checkout is not None and needs_checkout_update(
+            checkout, ref, old, new, recovering=recovering,
+        )
+        if record is not None:
+            record()
+        if needs_checkout:
+            git(checkout, "read-tree", "-m", "-u", old, new)
+        try:
+            request("commit\n", "commit: ok")
+        except BbxError:
+            if checkout is not None and old != new and ref_oid(repo, ref) == old:
+                git(checkout, "read-tree", "-m", "-u", new, old)
+            raise

@@ -9,40 +9,13 @@ from uuid import uuid4
 
 from contracts.runner_contract import PoolBinding, StopConfirmation
 from contracts.worktree_contract import (
-    DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, ReadPin,
+    DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket,
 )
 from vocab import BbxError, parse_run_id
 
 from . import _budget, _candidate_tree, _delivery, _git as g, _jj_backend as jj, _lease_state as leases, _verify
 from ._rounds import RoundRequest, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
-from .hooks.rules import repo_path
-
-
-def _pins(repo, tip, inputs):
-    if not isinstance(inputs, (list, tuple)):
-        raise BbxError("lease", "INVALID_READ_PIN")
-    pins = []
-    for entry in inputs:
-        try:
-            if isinstance(entry, str):
-                entry = ReadPin(entry)
-            elif isinstance(entry, Mapping):
-                entry = ReadPin(**entry)
-            if not isinstance(entry, ReadPin) or not isinstance(entry.blob_oid, str):
-                raise ValueError("Expected a path or read pin")
-            path = repo_path(entry.path)
-        except (TypeError, ValueError) as exc:
-            raise BbxError("lease", "INVALID_READ_PIN", str(exc)) from exc
-        data = g.output(repo, "--literal-pathspecs", "ls-tree", "-z", tip, "--", path)
-        metadata, _, name = data.partition(b"\t")
-        if name != os.fsencode(path) + b"\0" or b" blob " not in metadata:
-            raise BbxError("lease", "API_PIN_DRIFT", path)
-        oid = metadata.split()[2].decode()
-        if entry.blob_oid and entry.blob_oid != oid:
-            raise BbxError("lease", "API_PIN_DRIFT", path)
-        pins.append(ReadPin(path, oid))
-    return pins
 
 
 def _binding(row):
@@ -91,7 +64,7 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
         scope = item["spec"]["scope"]["allowed"]
         leases.check_scope(scope, occupied)
         occupied.extend(scope)
-        pins = _pins(repo, run["base_sha"], inputs[sid])
+        pins = _delivery.read_pins(repo, run["base_sha"], inputs[sid])
         request = RoundRequest(repo, state, run["run_id"], sid, model=model, effort=effort)
         policy = _worker_policy(request, run, item)
         _budget.check_budget(contract, policy.model, policy.effort, maximum)
@@ -108,7 +81,7 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
 
 
 class LeaseKernel:
-    """The composition root starts one detached host per ticket via job_launcher."""
+    """The composition root launches hosts only for a fresh registration."""
 
     def submit(self, repo, *, branch, request_id, slices, run_id=None, model=None, effort=None,
                max_attempts=None, default_verify_cmd=None, agy_session_dir=None):
@@ -128,9 +101,8 @@ class LeaseKernel:
                 if prior and prior["request_id"] == request_id:
                     if prior["sha256"] != fingerprint:
                         raise BbxError("lease", "REQUEST_CONFLICT", request_id)
-                    return prior["receipt"]
-            if self._job_launcher is None:
-                raise BbxError("lease", "JOB_LAUNCHER_REQUIRED")
+                    state.project_leases(other)
+                    return {**prior["receipt"], "replayed": True}
             maximum = 1 if max_attempts is None else max_attempts
             if type(maximum) is not int or maximum < 1:
                 raise BbxError("lease", "INVALID_MAX_ATTEMPTS")
@@ -146,50 +118,23 @@ class LeaseKernel:
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
             state.save_run(run)
 
-        for index, ticket in enumerate(tickets):
-            try:
-                self._launch(repo, state, ticket)
-            except BaseException:
-                # The process may have started before its PID could be recorded.
-                # Never submit any of these tickets again on request replay.
-                with state.policy_lock(), state.run_lock(run_id):
-                    current = state.run(run_id)
-                    for pending in tickets[index:]:
-                        item = current["slices"][pending["slice_id"]]
-                        if item["lease"]["state"] == "ACTIVE" and not item.get("claimed"):
-                            leases.transition(item["lease"], "UNKNOWN", "LAUNCH_INTERRUPTED")
-                    state.save_run(current)
-                raise
-        return receipt
-
-    def _launch(self, repo, state, ticket):
-        run_id, sid = ticket["run_id"], ticket["slice_id"]
-        try:
-            pid = self._job_launcher(repo, LeaseTicket(**ticket))
-            if type(pid) is not int or pid <= 0:
-                raise ValueError("Job launcher must return the host PID")
-        except Exception as exc:
-            pid, error = None, str(exc)
-        with state.slice_transaction(run_id, sid):
-            current, item, row = _load(state, run_id, sid, ticket["lease_id"])
-            if row["state"] == "ACTIVE" and not item.get("claimed"):
-                if pid is None:
-                    leases.transition(row, "UNKNOWN", error)
-                else:
-                    row["job_pid"] = pid
-                state.save_run(current)
+        return {**receipt, "replayed": False}
 
     def open_leases(self, repo, branch):
         _, state = g.repository(repo)
         return leases.open_for(state, _delivery.child_ref(branch))
 
-    def run_lease_job(self, repo, lease_id):
+    def run_job(self, repo, *, lease_id, generation):
         """Claim once, before creating the workspace or authorizing a turn."""
+        if not isinstance(lease_id, str) or not lease_id.strip() or type(generation) is not int or generation < 1:
+            raise BbxError("lease", "LEASE_MISMATCH")
         repo, state = g.repository(repo)
         run_id, sid = _locate(state, lease_id)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, lease_id)
-            if "request" not in run or leases.projected(row).state != "ACTIVE" or item.get("claimed"):
+            # Until claim the recorded PID belongs to the submitting CLI, which may already have exited.
+            if ("request" not in run or "reservation" not in item or row["state"] != "ACTIVE"
+                    or item.get("claimed") or row["generation"] != generation):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             item["claimed"] = True
             row["job_pid"] = os.getpid()
@@ -222,13 +167,14 @@ class LeaseKernel:
             state.save_run(run)
 
     def abort_lease(self, repo, *, branch, lease_id, reason="", confirm_stopped=None):
-        _, state = g.repository(repo)
+        repo, state = g.repository(repo)
         target = _delivery.child_ref(branch)
         run_id, sid = _locate(state, lease_id, target)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, lease_id)
-            if run["pending_landing"]:
-                raise BbxError("lease", "LANDING_PENDING", run_id)
+            if (run["pending_landing"] or {}).get("lease_id") == lease_id:
+                if completed := _recover_landing(repo, state, run, row):
+                    return completed
             if row["state"] not in OPEN_LEASE_STATES:
                 return {"ok": row["state"] == "ABORTED", **row}
             if row["state"] == "SUBMITTED":
@@ -273,7 +219,8 @@ class LeaseKernel:
                 if run["target_ref"] != target or "request" not in run:
                     continue
                 for item in run["slices"].values():
-                    row = item["lease"]
+                    if not (row := item.get("lease")):
+                        continue
                     unreported = row["state"] == "ESCALATED" and not item.get("reported")
                     if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
                         if (run["pending_landing"] or {}).get("lease_id") == row["lease_id"]:
@@ -329,7 +276,7 @@ def _validate(repo, state, run, item, row):
     checkout = _delivery.registered_child(repo, state, target)
     if not checkout or str(checkout) != run["child_wt"]:
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
-    _pins(repo, tip, row["read_pins"])
+    _delivery.read_pins(repo, tip, row["read_pins"])
     return tip, snapshot.contract.protect
 
 
@@ -339,22 +286,29 @@ def _finish(repo, state, run, row, prepared):
     return {"ok": True, **row, "landed_oid": prepared["landed_oid"], "verify": prepared["verify"]}
 
 
+def _recover_landing(repo, state, run, row):
+    """Resolve the WAL before applying today's branch contract to any new publication."""
+    pending = run["pending_landing"]
+    if pending.get("lease_id") != row["lease_id"]:
+        raise BbxError("lease", "LANDING_PENDING", run["run_id"])
+    if (row["state"] != "SUBMITTED"
+            or pending["slice_heads"].get(row["slice_id"]) != pending["landed_oid"]):
+        raise BbxError("lease", "LEASE_MISMATCH", row["slice_id"])
+    if _delivery.reconcile_landing(repo, state, run):
+        return _finish(repo, state, run, row, pending)
+    return None
+
+
 def _absorb(repo, state, lease):
     run_id, sid, key = lease.run_id, lease.slice_id, lease.lease_id
     with state.slice_transaction(run_id, sid):
         run, item, row = _load(state, run_id, sid, key)
         if leases.projected(row) != lease:
             raise BbxError("lease", "LEASE_MISMATCH", sid)
-        pending = run["pending_landing"]
-        if pending:
-            if pending["lease_id"] != key:
-                raise BbxError("lease", "LANDING_PENDING", run_id)
-            target_oid = g.ref_oid(repo, run["target_ref"])
-            if target_oid and g.ancestor(repo, pending["landed_oid"], target_oid):
-                return _finish(repo, state, run, row, pending)
+        if run["pending_landing"] and (completed := _recover_landing(repo, state, run, row)):
+            return completed
         tip, protect = _validate(repo, state, run, item, row)
-        if not pending or pending["current_tip"] != tip:
-            g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
+        g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
 
     attempt = latest(item)
     source = row["candidate_oid"]
@@ -372,24 +326,27 @@ def _absorb(repo, state, lease):
     }
     _delivery._check_landing_protection(repo, run, prepared, protect)
     verified = _verify.verify(repo, merged, attempt["spec"]["verify_cmd"])
-    if not verified["ok"]:
-        return {"ok": False, **row, "verify": verified, "reason": verified["reason"]}
     prepared["verify"] = verified
 
     with state.slice_transaction(run_id, sid):
         current, draft, owned = _load(state, run_id, sid, key)
-        if (draft != item or current["pending_landing"] != pending or current["partial_landed"] != run["partial_landed"]
+        if (draft != item or current["pending_landing"] or current["partial_landed"] != run["partial_landed"]
                 or current["target_ref"] != run["target_ref"] or current["landed"]):
             raise BbxError("lease", "LEASE_MISMATCH", sid)
         if _validate(repo, state, current, draft, owned) != (tip, protect):
             raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
+
+        if not verified["ok"]:
+            leases.transition(owned, "ESCALATED", verified["reason"])
+            draft["reported"] = True
+            state.save_run(current)
+            return {"ok": False, **owned, "verify": verified, "reason": verified["reason"]}
 
         def record():
             current.update(pending_landing=prepared, prepared_oid=merged)
             state.save_run(current)
             g.publish_ref(repo, _delivery.prepared_ref(current), merged)
 
-        recovering = bool(pending and pending["current_tip"] == tip and pending["landed_oid"] == merged)
         g.advance(repo, run["target_ref"], tip, merged, verify=((ref, source),), require_checkout=True,
-                  record=record, recovering=recovering)
+                  record=record)
         return _finish(repo, state, current, owned, prepared)

@@ -159,10 +159,9 @@ class SliceRounds:
         self.worker_turn = worker_turn
         self.fence = fence
 
-    def _start(self, request: RoundRequest, *, resume):
+    def _start(self, request: RoundRequest, run, *, resume):
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
         reverify, work_retry = request.reverify, request.work_retry
-        run = state.run(run_id)
         item = item_for(run, sid)
         require_open(run, item)
         number = _validate_round_preflight(item, request.expect_round, request.continuation)
@@ -199,6 +198,9 @@ class SliceRounds:
         }
         if work_findings is not None:
             attempt["findings"] = work_findings
+        if "recovery" in item:
+            # A stopped worker's draft stays bound to its original workspace name.
+            item["generation"] += 1
         if not reverify:
             policy = _worker_policy(request, run, item)
             snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
@@ -217,7 +219,8 @@ class SliceRounds:
         if request.lease_id is None and not attempt.get("reason"):
             leases.require_available(state, run, item["spec"]["scope"]["allowed"])
             key = f"{run_id}:{sid}:{number + 1}" if reverify else budget.attempt_id
-            leases.new_lease(run, item, key, key)
+            pins = item.get("recovery", {}).get("read_pins", ())
+            leases.new_lease(run, item, key, key, pins)
         if not attempt.get("reason"):
             row = item["lease"]
             attempt.update(lease_id=row["lease_id"], generation=row["generation"])
@@ -240,7 +243,7 @@ class SliceRounds:
         if (row and row["round_id"] == attempt["round_id"] and row["state"] == "started"
                 and row.get("owner_pid") == os.getpid()):
             row.pop("owner_pid")
-            if item.get("lease", {}).get("state") == "ACTIVE" and "request" not in run:
+            if item.get("lease", {}).get("state") == "ACTIVE" and "reservation" not in item:
                 if "turn" not in row and row.get("attempt_states"):
                     leases.transition(item["lease"], "UNKNOWN", "ROUND_INTERRUPTED")
                 else:
@@ -328,9 +331,8 @@ class SliceRounds:
             recovered["recovery_error"] = exc.to_payload()
         self._save(state, run["run_id"], item["slice_id"], recovered, finished=True)
 
-    def _rebase(self, repo, state, run_id, sid, expect_round, continuation):
-        run = state.run(run_id)
-        item = item_for(run, sid)
+    def _rebase(self, repo, state, run, item, expect_round, continuation):
+        run_id, sid = run["run_id"], item["slice_id"]
         require_open(run, item, rebase=True)
         _validate_round_preflight(item, expect_round, continuation)
         wt = jj.validate_worker_directory(state, run, item)
@@ -385,14 +387,14 @@ class SliceRounds:
                 raise BbxError("run", "INVALID_MODEL", str(exc)) from exc
         with state.slice_transaction(run_id, sid):
             run = state.run(run_id)
-            if not request.lease_id:
-                leases.require_manual(run)
+            if sid in run["slices"]:
+                item = run["slices"][sid]
+                _budget.require_idle(item)
+                if request.lease_id:
+                    leases.require_owner(run, item, request.lease_id)
+                else:
+                    leases.prepare_manual(run, item)
             item = item_for(run, sid)
-            _budget.require_idle(item)
-            if request.lease_id:
-                leases.require_owner(run, item, request.lease_id)
-            else:
-                leases.require_manual(run, item)
             if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
                 attempt = latest(item)
                 if expect_round is not None:
@@ -404,10 +406,10 @@ class SliceRounds:
             if not reverify:
                 _worker_policy(request, run, item)
             if rebase_target:
-                rebase_note = self._rebase(repo, state, run_id, sid, expect_round, continuation)
+                rebase_note = self._rebase(repo, state, run, item, expect_round, continuation)
                 note = "\n".join(filter(None, (note, rebase_note)))
             resume = bool(continuation or findings or rebase_target)
-            run, item, attempt = self._start(request, resume=resume)
+            run, item, attempt = self._start(request, run, resume=resume)
             attempt["note"] = note
             attempt.setdefault("findings", findings)
             can_retry = not request.lease_id and not reverify and attempt["budget"]["max_attempts"] >= 2
@@ -422,7 +424,7 @@ class SliceRounds:
                     retry = self._retry_request(request, item, result) if can_retry and not result["ok"] else None
                     if retry is None:
                         return self._receipt(repo, state, run_id, sid, result, auto_stage)
-                    run, item, attempt = self._start(retry, resume=True)
+                    run, item, attempt = self._start(retry, state.run(run_id), resume=True)
                     attempt.update(note=note, findings=_retry_findings(result), auto_heal_from=result["round_id"])
                     can_retry = False
             except BaseException:
@@ -432,7 +434,7 @@ class SliceRounds:
 
     @staticmethod
     def _retry_request(request, item, result):
-        if result["turn"]["start_unknown"] or result["turn"]["pool_exited"]:
+        if leases.result_unknown(result["turn"]):
             return None
         timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
         if timed_out:
@@ -498,7 +500,7 @@ class SliceRounds:
                        head_sha=item["head_sha"], fence_ok=False, delta_commits=[],
                        reason=turn.reason or "WORKER_NOT_COMPLETED")
         try:
-            if turn.start_unknown or turn.pool_exited:
+            if leases.result_unknown(attempt["turn"]):
                 raise BbxError("lease", "RESULT_UNKNOWN")
             if not reverify and (turn.ok or turn.can_retry_salvage):
                 wt = jj.inspect_worker(state, run, item, self.fence)
@@ -526,7 +528,7 @@ class SliceRounds:
                 if attempt.get("pinned_oid"):
                     attempt.update(self._audit(repo, run, item, attempt))
             if attempt.get("pinned_oid") and turn.ok and turn.worker_state == "completed":
-                if "request" in run:
+                if "reservation" in item:
                     # Only wait verifies the merged tree. The host has pinned and audited the source.
                     attempt.update(ok=True, reason="")
                 else:

@@ -9,8 +9,10 @@ import stat
 import tempfile
 import threading
 
-from contracts.worktree_contract import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
-from vocab import BbxError
+from contracts.worktree_contract import LEASES_SUBDIR, POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
+from vocab import BbxError, parse_run_id, parse_slice_id
+
+from ._lease_state import open_in_run
 
 _held = threading.local()
 
@@ -142,6 +144,31 @@ class State:
 
     def save_run(self, run):
         write_json(self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run['run_id']}.json", run)
+
+        self.project_leases(run)
+
+    def project_leases(self, run):
+        """Refresh the observer's disposable index from the authoritative WAL."""
+        active = {lease.slice_id: lease for lease in open_in_run(run)}
+        root = self.subdir(LEASES_SUBDIR, create=bool(active))
+        run_id = parse_run_id(run["run_id"])
+        for sid in run["slices"]:
+            path = root / f"{run_id}+{parse_slice_id(sid)}.json"
+            if sid in active:
+                row = active[sid]
+                data = {key: getattr(row, key) for key in (
+                    "lease_id", "state", "branch", "run_id", "slice_id", "generation",
+                )}
+                try:
+                    if read_json(path) == data:
+                        continue
+                except BbxError:
+                    # A malformed projection has no authority over the lease.
+                    pass
+                write_json(path, data)
+            elif path.exists():
+                path.unlink()
+                sync_directory(root)
 
     def records(self, name):
         return [record for path in sorted(self.subdir(name).glob("*.json"))

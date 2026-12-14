@@ -1,17 +1,20 @@
 """Lease admission, detached host handoff and compare-and-swap publication."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import replace
 import os
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from assembly import bbx_job_host
+from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
 from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _git
 from boxes.worktree_occ._state import file_lock
 from contracts.runner_contract import PoolBinding, StopConfirmation, TurnResult
 from contracts.worktree_contract import BranchContract, WorkerEvents
-from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete
 from vocab import BbxError
 
 
@@ -23,14 +26,13 @@ def spec(sid, pattern=None, pins=()):
 class LeaseKernelExam(OccTestBase):
     def setUp(self):
         super().setUp()
-        self.launched = []
-        self.engine = WorktreeOccEngine(self.edit_worker, job_launcher=self.launch)
+        self.runtime = SimpleNamespace(config_dir=self.root, log_dir=self.root)
+        self.engine = WorktreeOccEngine(self.edit_worker)
         self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
         self.child = self.engine.resolve_child_worktree(self.repo, "delivery").child_wt
 
-    def launch(self, repo, ticket):
-        self.launched.append(asdict(ticket))
-        return os.getpid()
+    def job(self, key, generation=1):
+        return self.engine.run_job(self.repo, lease_id=key, generation=generation)
 
     def submit(self, key, *slices):
         return self.engine.submit(self.repo, branch="delivery", request_id=key, slices=slices)
@@ -50,9 +52,14 @@ class LeaseKernelExam(OccTestBase):
         with ThreadPoolExecutor(2) as pool:
             futures = [pool.submit(self.submit, "same", spec("one"), spec("two")) for _ in range(2)]
             a, b = [future.result(timeout=5) for future in futures]
-        self.assertEqual(a, b)
-        self.assertEqual(a["tickets"], self.launched)
-        self.assertEqual(len(self.launched), 2)
+        self.assertEqual({a["replayed"], b["replayed"]}, {True, False})
+        self.assertEqual(a, {**b, "replayed": a["replayed"]})
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
+            for receipt in (a, b):
+                bbx_job_host.launch_jobs(self.runtime, self.repo, receipt)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual([call.args[0][-2:] for call in spawn.call_args_list],
+                         [[ticket["lease_id"], str(ticket["generation"])] for ticket in a["tickets"]])
         self.assertTrue(self.wait()["timed_out"])
         self.check_error("REQUEST_CONFLICT", self.submit, "same", spec("one"))
         self.check_error("SCOPE_CONFLICT", self.submit, "bad", spec("x", "SRC/**"))
@@ -65,8 +72,8 @@ class LeaseKernelExam(OccTestBase):
         with patch.object(_candidate_tree, "export", wraps=_candidate_tree.export) as export:
             with self.verifier(side_effect=AssertionError("host verifies")):
                 for key in (first, second):
-                    self.engine.run_lease_job(self.repo, key)
-                    self.check_error("LEASE_MISMATCH", self.engine.run_lease_job, self.repo, key)
+                    self.job(key)
+                    self.check_error("LEASE_MISMATCH", self.job, key)
             self.engine = WorktreeOccEngine(self.unexpected_worker)
             state = self.repo_state
             run = state.run(batch["run_id"])
@@ -90,7 +97,7 @@ class LeaseKernelExam(OccTestBase):
     def test_dirty_tree_pin_drift_and_tampered_receipt_never_publish(self):
         ticket, = self.submit("pins", spec("one", pins=["base.txt"]))["tickets"]
         key = ticket["lease_id"]
-        self.engine.run_lease_job(self.repo, key)
+        self.job(key)
         self.assertEqual(self.engine.open_leases(self.repo, "delivery")[0].read_pins[0].blob_oid,
                          _git.line(self.repo, "rev-parse", "HEAD:base.txt"))
         state = self.repo_state
@@ -112,7 +119,7 @@ class LeaseKernelExam(OccTestBase):
     def test_tip_race_and_pending_publication_recover_without_export(self):
         ticket, = self.submit("race", spec("one"))["tickets"]
         key = ticket["lease_id"]
-        self.engine.run_lease_job(self.repo, key)
+        self.job(key)
 
         def advance(*args):
             command(self.child, "commit", "--allow-empty", "-m", "Concurrent change")
@@ -143,7 +150,7 @@ class LeaseKernelExam(OccTestBase):
             return replace(wrong, turn_id="turn")
 
         self.assertEqual(self.abort(key, confirm)["state"], "ABORTED")
-        self.check_error("LEASE_MISMATCH", self.engine.run_lease_job, self.repo, key)
+        self.check_error("LEASE_MISMATCH", self.job, key)
         self.submit("blocked", spec("two", "src/NEW.py"))
 
     def test_review_archive_merge_and_recovery_verbs_are_fenced(self):
@@ -164,19 +171,16 @@ class LeaseKernelExam(OccTestBase):
         self.check_error("SCOPE_CONFLICT", self.engine.land_batch, self.repo, "batch")
 
     def test_failed_launch_keeps_complete_tickets_and_blocks_unconfirmed_retry(self):
-        observations = []
-
-        def fail(repo, ticket):
-            observations.append(len(self.engine.open_leases(repo, "delivery")))
-            raise OSError("no host")
-
-        self.engine = WorktreeOccEngine(self.unexpected_worker, job_launcher=fail)
         result = self.submit("lost", spec("one"), spec("two"))
-        self.assertEqual(observations, [2, 2])
+        self.assertEqual(len(self.engine.open_leases(self.repo, "delivery")), 2)
+        with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("no host")):
+            self.check_error("JOB_HOST_START_FAILED", bbx_job_host.launch_jobs, self.runtime, self.repo, result)
         self.engine = WorktreeOccEngine(self.unexpected_worker)
-        self.assertEqual(result, self.submit("lost", spec("one"), spec("two")))
-        self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
-        self.assertEqual(self.wait()["state"], "UNKNOWN")
+        self.assertEqual({**result, "replayed": True}, self.submit("lost", spec("one"), spec("two")))
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
+            self.assertEqual(self.wait()["state"], "UNKNOWN")
+        self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
 
     def test_job_scope_change_and_parallel_reservation_cover_unclaimed_jobs(self):
         self.engine.branch_configure(self.repo, "delivery", BranchContract(max_parallel=2))
@@ -185,7 +189,7 @@ class LeaseKernelExam(OccTestBase):
         self.check_error("SCOPE_CONFLICT", self.engine.update_spec, self.repo, a["run_id"], "one",
                          patch={"scope": {"allowed": ["src/TWO.txt"]}})
         self.engine.update_spec(self.repo, a["run_id"], "one", patch={"scope": {"allowed": ["other/**"]}})
-        self.engine.run_lease_job(self.repo, a["lease_id"])
+        self.job(a["lease_id"])
         self.assertEqual(self.wait(a["lease_id"])["detail"], "GIT_FENCE_DENY")
         self.assertEqual(self.engine.open_leases(self.repo, "delivery")[0].lease_id, b["lease_id"])
 
@@ -195,17 +199,17 @@ class LeaseKernelExam(OccTestBase):
             self.assertEqual(request.budget.attempt_id, a["attempt_id"])
             return TurnResult(False, 75, session_id="one", pool_instance_id="shared", pool_exited=True)
 
-        self.engine = WorktreeOccEngine(worker, job_launcher=self.launch)
+        self.engine = WorktreeOccEngine(worker)
         a, b, c = self.submit("pool", spec("one"), spec("two"), spec("three"))["tickets"]
         for ticket in (a, b, c):
             self.engine.bind_lease(self.repo, PoolBinding(
                 "other" if ticket is c else "shared", ticket["slice_id"], None,
                 ticket["lease_id"], ticket["generation"],
             ))
-        self.engine.run_lease_job(self.repo, a["lease_id"])
+        self.job(a["lease_id"])
         self.assertEqual({row.slice_id: row.state for row in self.engine.open_leases(self.repo, "delivery")},
                          {"one": "UNKNOWN", "two": "UNKNOWN", "three": "ACTIVE"})
-        self.check_error("LEASE_MISMATCH", self.engine.run_lease_job, self.repo, b["lease_id"])
+        self.check_error("LEASE_MISMATCH", self.job, b["lease_id"])
 
     def test_preflight_is_charged_once_and_failure_prevents_launch(self):
         charges = []
@@ -215,20 +219,20 @@ class LeaseKernelExam(OccTestBase):
             return "event" if len(charges) > 1 else ""
 
         events = WorkerEvents(reserve, lambda *args: "finished")
-        self.engine = WorktreeOccEngine(self.edit_worker, job_launcher=self.launch, worker_events=events)
+        self.engine = WorktreeOccEngine(self.edit_worker, worker_events=events)
         self.check_error("LEDGER_WRITE_FAILED", self.submit, "denied", spec("one"))
-        self.assertEqual(self.launched, [])
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery"), ())
         receipt = self.submit("accepted", spec("one"))
         ticket, = receipt["tickets"]
         self.assertEqual(charges[-1], ticket["attempt_id"])
-        self.assertEqual(self.submit("accepted", spec("one")), receipt)
-        self.engine.run_lease_job(self.repo, ticket["lease_id"])
+        self.assertEqual(self.submit("accepted", spec("one")), {**receipt, "replayed": True})
+        self.job(ticket["lease_id"])
         self.assertEqual(len(charges), 2)
 
     def test_abort_inside_unlocked_verify_rejects_late_publication(self):
         ticket, = self.submit("abort", spec("one"))["tickets"]
         key = ticket["lease_id"]
-        self.engine.run_lease_job(self.repo, key)
+        self.job(key)
 
         def abort(*args):
             self.assertTrue(self.abort(key)["ok"])
@@ -241,7 +245,7 @@ class LeaseKernelExam(OccTestBase):
     def test_two_waiters_cannot_overwrite_a_concurrent_publication(self):
         a, b = (self.submit(sid, spec(sid))["tickets"][0]["lease_id"] for sid in ("one", "two"))
         for key in (a, b):
-            self.engine.run_lease_job(self.repo, key)
+            self.job(key)
         barrier = Barrier(2, timeout=10)
 
         def verify(*args):
@@ -256,17 +260,19 @@ class LeaseKernelExam(OccTestBase):
         self.assertTrue(all((self.child / f"src/{sid}.txt").exists() for sid in ("one", "two")))
 
     def test_launch_interrupted_after_registration_never_restarts_batch(self):
-        def interrupted(repo, ticket):
-            raise KeyboardInterrupt
-
-        self.engine = WorktreeOccEngine(self.unexpected_worker, job_launcher=interrupted)
-        with self.assertRaises(KeyboardInterrupt):
-            self.submit("crash", spec("one"), spec("two"))
-        self.engine = WorktreeOccEngine(self.unexpected_worker, job_launcher=self.launch)
+        result = self.submit("crash", spec("one"), spec("two"))
+        with (patch.object(bbx_job_host.subprocess, "Popen", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            bbx_job_host.launch_jobs(self.runtime, self.repo, result)
+        self.engine = WorktreeOccEngine(self.unexpected_worker)
         replay = self.submit("crash", spec("one"), spec("two"))
-        self.assertEqual(self.launched, [])
+        self.assertIs(replay["replayed"], True)
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
+            bbx_job_host.launch_jobs(self.runtime, self.repo, replay)
+            spawn.assert_not_called()
         self.assertEqual(len(replay["tickets"]), 2)
-        self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
 
     def test_changed_binding_cannot_authorize_a_host_or_stop(self):
         ticket, = self.submit("original", spec("one"))["tickets"]
@@ -274,5 +280,158 @@ class LeaseKernelExam(OccTestBase):
         run = state.run(ticket["run_id"])
         run["slices"]["one"]["lease"]["request_id"] = "wrong"
         state.save_run(run)
-        self.check_error("LEASE_MISMATCH", self.engine.run_lease_job, self.repo, ticket["lease_id"])
+        self.check_error("LEASE_MISMATCH", self.job, ticket["lease_id"])
         self.check_error("LEASE_MISMATCH", self.abort, ticket["lease_id"], lambda _: StopConfirmation(True))
+
+    def test_dead_submitter_cannot_change_scope_and_only_ticket_generation_can_claim(self):
+        ticket, = self.submit("handoff", spec("one", "src/**"))["tickets"]
+        key = ticket["lease_id"]
+        for generation in (True, 0, -1, "1", ticket["generation"] + 1):
+            self.check_error("LEASE_MISMATCH", self.job, key, generation)
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, ticket["run_id"], "one",
+                             patch={"scope": {"allowed": ["other/**"]}})
+            lease, = self.engine.open_leases(self.repo, "delivery")
+            self.assertEqual((lease.state, lease.write_scope), ("UNKNOWN", ("src/**",)))
+            self.check_error("SCOPE_CONFLICT", self.submit, "other", spec("other"))
+        self.runtime.occ = self.engine
+        with patch.object(bbx_job_host, "build_runtime", return_value=self.runtime):
+            self.assertEqual(bbx_job_host.main([str(self.repo), key, str(ticket["generation"])]), 0)
+        self.check_error("LEASE_MISMATCH", self.job, key)
+        self.assertEqual(self.wait(key)["state"], "ABSORBED")
+
+    def test_disconnect_after_confirmed_start_keeps_both_kinds_of_lease(self):
+        def disconnected(request):
+            attempt = request.budget.attempt_id
+            request.confirm_start(attempt)
+            return TurnResult(False, 75, reason="pool_unavailable", started_attempt_ids=(attempt,),
+                              start_unknown=False)
+
+        self.engine = WorktreeOccEngine(disconnected)
+        self.init(self.engine, "manual")
+        for mode in ("manual", "async"):
+            with self.subTest(mode=mode):
+                if mode == "manual":
+                    result = self.engine.run_slice(self.repo, "batch", mode)
+                else:
+                    ticket, = self.submit("disconnect", spec(mode, "src/**"))["tickets"]
+                    result = self.job(ticket["lease_id"])
+                lease, = self.engine.open_leases(self.repo, "delivery")
+                self.assertEqual((lease.lease_id, lease.state), (result["lease_id"], "UNKNOWN"))
+                self.assertEqual(result["attempt_state"], "consumed")
+                self.check_error("SCOPE_CONFLICT", self.submit, "conflict", spec("other"))
+                self.check_error("LEASE_REQUIRED", self.engine.run_slice, self.repo, lease.run_id, mode)
+                self.assertFalse(self.abort(lease.lease_id, lambda _: StopConfirmation(False))["ok"])
+                self.assertEqual(self.abort(lease.lease_id, lambda _: StopConfirmation(True))["state"], "ABORTED")
+                self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
+    def test_observer_projects_real_wal_until_terminal_exit(self):
+        ticket, = self.submit("observe", spec("one"))["tickets"]
+        expected = {k: ticket[k] for k in ("lease_id", "state", "branch", "run_id", "slice_id", "generation")}
+        self.assertEqual(query(self.repo)["leases"], [expected])
+        projection, = self.repo_state.subdir("leases").glob("*.json")
+        projection.write_text("invalid")
+        self.check_error("SCOPE_CONFLICT", self.submit, "blocked", spec("one"))
+        self.assertIs(self.submit("observe", spec("one"))["replayed"], True)
+        self.assertEqual(query(self.repo)["leases"], [expected])
+        key = ticket["lease_id"]
+        self.job(key)
+        self.assertEqual(query(self.repo)["leases"], [{**expected, "state": "SUBMITTED"}])
+        self.assertEqual(self.wait(key)["state"], "ABSORBED")
+        self.assertNotIn("leases", query(self.repo))
+        ticket, = self.submit("stop", spec("two"))["tickets"]
+        self.abort(ticket["lease_id"])
+        self.assertEqual(query(self.repo)["leases"][0]["state"], "UNKNOWN")
+        self.abort(ticket["lease_id"], lambda _: StopConfirmation(True))
+        self.assertNotIn("leases", query(self.repo))
+
+    def test_abort_reconciles_unpublished_checkout_after_contract_change(self):
+        ticket, = self.submit("pending", spec("one"))["tickets"]
+        key = ticket["lease_id"]
+        self.job(key)
+        with self.interrupt_after_checkout(self.child), self.assertRaises(KeyboardInterrupt):
+            self.wait(key)
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
+        path = self.child / "src/one.txt"
+        self.assertEqual(path.read_text(), "one\n")
+        path.write_text("local edit")
+        self.check_error("DIRTY_WORKTREE", self.abort, key)
+        self.assertEqual(path.read_text(), "local edit")
+        self.assertTrue(self.repo_state.run(ticket["run_id"])["pending_landing"])
+        path.write_text("one\n")
+        self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertFalse(path.exists())
+        self.assertEqual(_git.head(self.child), self.base)
+        self.assertIsNone(self.repo_state.run(ticket["run_id"])["pending_landing"])
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
+    def test_wait_clears_unpublished_wal_before_contract_rejection(self):
+        ticket, = self.submit("wal", spec("one"))["tickets"]
+        key = ticket["lease_id"]
+        self.job(key)
+        with patch.object(_git, "publish_ref", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.wait(key)
+        self.assertTrue(self.repo_state.run(ticket["run_id"])["pending_landing"])
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
+        self.check_error("BRANCH_CONTRACT_CHANGED", self.wait, key)
+        self.assertIsNone(self.repo_state.run(ticket["run_id"])["pending_landing"])
+        self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertEqual(_git.head(self.child), self.base)
+
+    def test_abort_accounts_for_committed_publication_after_contract_change(self):
+        ticket, = self.submit("published", spec("one"))["tickets"]
+        key = ticket["lease_id"]
+        self.job(key)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.wait(key)
+        tip = _git.head(self.child)
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
+        self.assertEqual(self.abort(key)["state"], "ABSORBED")
+        self.assertEqual(self.repo_state.run(ticket["run_id"])["landed"]["landed_oid"], tip)
+        self.assertEqual(_git.head(self.child), tip)
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
+    def test_escalated_candidate_reverifies_under_new_lease_with_absorbed_sibling(self):
+        def worker(request):
+            self.edit(request)
+            return complete(request, worker_state="blocked")
+
+        one, two = self.submit("recover", spec("one"), {**spec("two"), "verify_cmd": "exit 1"})["tickets"]
+        run_id = one["run_id"]
+        self.job(one["lease_id"])
+        self.assertEqual(self.wait(one["lease_id"])["state"], "ABSORBED")
+        self.check_error("LEASE_REQUIRED", self.engine.run_slice, self.repo, run_id, "one")
+        self.engine = WorktreeOccEngine(worker)
+        original = self.job(two["lease_id"])
+        self.assertEqual(self.wait(two["lease_id"])["state"], "ESCALATED")
+        self.engine = WorktreeOccEngine(self.unexpected_worker)
+        self.check_error("NO_COMPLETED_CANDIDATE", self.engine.reverify_slice, self.repo, run_id, "two")
+        self.engine.update_spec(self.repo, run_id, "two", patch={"verify_cmd": DEFAULT_VERIFY_CMD})
+        other, = self.submit("other", spec("two"))["tickets"]
+        self.check_error("SCOPE_CONFLICT", self.engine.reverify_slice, self.repo, run_id, "two")
+        self.abort(other["lease_id"], lambda _: StopConfirmation(True))
+        verified = self.engine.reverify_slice(self.repo, run_id, "two", auto_stage=True)
+        self.assertEqual(verified["staged_oid"], original["pinned_oid"])
+        self.assertNotEqual(verified["lease_id"], two["lease_id"])
+        self.assertGreater(verified["generation"], two["generation"])
+        self.assertEqual(self.repo_state.run(run_id)["slices"]["two"]["attempts_used"], 1)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.engine.land_batch(self.repo, run_id)
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
+        self.assertTrue(self.engine.land_batch(self.repo, run_id)["advanced"])
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+        self.assertTrue(all((self.child / f"src/{sid}.txt").is_file() for sid in ("one", "two")))
+
+    def test_failed_merged_verification_allows_continuation_but_pins_still_apply(self):
+        ticket, = self.submit("verify", spec("one", pins=["base.txt"]))["tickets"]
+        key, run_id = ticket["lease_id"], ticket["run_id"]
+        self.job(key)
+        with self.verifier(return_value=1):
+            self.assertEqual(self.wait(key)["state"], "ESCALATED")
+        result = self.engine.run_slice(self.repo, run_id, "one", continue_turn=True, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertGreater(result["generation"], ticket["generation"])
+        self.assertNotEqual(result["lease_id"], key)
+        (self.child / "base.txt").write_text("drift")
+        commit_paths(self.child, "Pin changed", "base.txt")
+        self.check_error("API_PIN_DRIFT", self.engine.land_batch, self.repo, run_id)

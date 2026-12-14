@@ -1,5 +1,6 @@
 """Branch instances, replay preparation and recoverable reference publication."""
 
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from hashlib import sha256
@@ -9,7 +10,7 @@ from uuid import uuid4
 
 from contracts.worktree_contract import (
     BRANCH_COORDINATORS, DEFAULT_COORDINATOR, BranchContract, BranchInstanceSnapshot,
-    BranchReviewRecord, MergedChildRecord,
+    BranchReviewRecord, MergedChildRecord, ReadPin,
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
 
@@ -17,13 +18,39 @@ from . import _budget, _git as g, _lease_state as leases, _verify
 from ._candidate_tree import audit, changes, check_tree
 from ._spec import staged_round
 from ._state import directory, read_json, sync_directory, write_json
-from .hooks.rules import check_changes, fold, matches, scope_patterns
+from .hooks.rules import check_changes, fold, matches, repo_path, scope_patterns
 
 
 _REVIEW_EVIDENCE_FIELDS = (
     "gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref",
     "parent_instance_id", "parent_contract_version", "parent_plan_sha256",
 )
+
+
+def read_pins(repo, tip, inputs):
+    if not isinstance(inputs, (list, tuple)):
+        raise BbxError("lease", "INVALID_READ_PIN")
+    pins = []
+    for entry in inputs:
+        try:
+            if isinstance(entry, str):
+                entry = ReadPin(entry)
+            elif isinstance(entry, Mapping):
+                entry = ReadPin(**entry)
+            if not isinstance(entry, ReadPin) or not isinstance(entry.blob_oid, str):
+                raise ValueError("Expected a path or read pin")
+            path = repo_path(entry.path)
+        except (TypeError, ValueError) as exc:
+            raise BbxError("lease", "INVALID_READ_PIN", str(exc)) from exc
+        data = g.output(repo, "--literal-pathspecs", "ls-tree", "-z", tip, "--", path)
+        metadata, _, name = data.partition(b"\t")
+        if name != os.fsencode(path) + b"\0" or b" blob " not in metadata:
+            raise BbxError("lease", "API_PIN_DRIFT", path)
+        oid = metadata.split()[2].decode()
+        if entry.blob_oid and entry.blob_oid != oid:
+            raise BbxError("lease", "API_PIN_DRIFT", path)
+        pins.append(ReadPin(path, oid))
+    return pins
 
 
 def child_ref(branch):
@@ -305,8 +332,11 @@ def _replay(repo, tip, parent, commit, scope):
 
 
 def _staged_attempt(run, sid):
+    item = run["slices"][sid]
+    if item.get("lease", {}).get("state") == "ABSORBED":
+        return item["rounds"][-1]
     try:
-        return staged_round(run["slices"][sid])
+        return staged_round(item)
     except StopIteration as exc:
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid) from exc
 
@@ -366,6 +396,8 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         if (attempt.get("pinned_oid") != pinned or attempt.get("full_commits") != [pinned]
                 or attempt.get("base_sha") != item["base_sha"] or not attempt.get("ok")):
             raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
+        if recovery := item.get("recovery"):
+            read_pins(repo, current, recovery["read_pins"])
         paths = set(audit(repo, run, item, attempt)["touched_paths"])
         scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
         candidate_paths = dict(used)
@@ -402,7 +434,13 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
             path_commands.setdefault(fold(path), set()).add(cmd)
     partial = bool(pending or conflicts)
     advanced = tip != current
-    if advanced and shared and not replay_shared:
+    if advanced and "request" in run:
+        commands = {_staged_attempt(run, sid)["spec"]["verify_cmd"] for sid in heads
+                    if sid not in prior.get("slice_heads", {})}
+        if failure := _shared_failure(repo, tip, commands):
+            result = failure["verify"]
+            raise BbxError("land", result["reason"], result["output_tail"])
+    elif advanced and shared and not replay_shared:
         if failure := _shared_failure(repo, tip, _shared_commands(shared, path_commands)):
             if handoff:
                 return None, {fold(path) for path in shared}
@@ -428,6 +466,31 @@ def _clear_prepared(repo, run):
     ref, oid = prepared_ref(run), prepared_oid(run)
     if oid and g.ref_oid(repo, ref) == oid:
         g.git(repo, "update-ref", "--no-deref", "-d", ref, oid)
+
+
+def reconcile_landing(repo, state, run):
+    """Return true for a published WAL entry. Cancel only a provably unpublished checkout."""
+    pending = run["pending_landing"]
+    target, landed = run["target_ref"], pending["landed_oid"]
+    if (pending["target_ref"] != target or run["prepared_oid"] != landed
+            or g.ref_oid(repo, prepared_ref(run)) not in (None, landed)):
+        raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
+    checkout = registered_child(repo, state, target)
+    if not checkout or str(checkout) != run["child_wt"]:
+        raise BbxError("lease", "WORKTREE_MISMATCH", target)
+    tip = g.ref_oid(repo, target)
+    if not tip or not g.ancestor(repo, pending["current_tip"], tip):
+        raise BbxError("lease", "BRANCH_CAS_FAILED", target)
+    if g.ancestor(repo, landed, tip):
+        g.needs_checkout_update(checkout, target, tip, tip, recovering=False)
+        return True
+    g.restore_checkout(repo, checkout, target, tip, landed if tip == pending["current_tip"] else tip)
+    _clear_prepared(repo, run)
+    run["pending_landing"] = None
+    run.pop("prepared_oid")
+    run.pop("publication_leases", None)
+    state.save_run(run)
+    return False
 
 
 def _finish_landing(repo, state, run, prepared):
@@ -458,7 +521,7 @@ def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
             run = state.run(run_id)
-            leases.require_manual(run)
+            leases.require_manual_publication(run)
             if run["landed"] is not None:
                 _clear_prepared(repo, run)
                 return run["landed"]
@@ -469,7 +532,15 @@ def land(repo, state, run_id, *, handoff=False):
             prepared = run["pending_landing"]
             if prepared:
                 handoff = prepared.get("mode") == "handoff"
-            protect = _check_instance(state, target, run["instance_id"]).contract.protect
+                if "request" in run:
+                    if reconcile_landing(repo, state, run):
+                        _finish_landing(repo, state, run, prepared)
+                        return prepared
+                    prepared = None
+            snapshot = _check_instance(state, target, run["instance_id"])
+            if "request" in run and snapshot.contract_version != run["contract_version"]:
+                raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", run_id)
+            protect = snapshot.contract.protect
             current = g.ref_oid(repo, target)
             if current is None:
                 raise BbxError("land", "TARGET_BRANCH_MISSING", target)
@@ -496,8 +567,8 @@ def land(repo, state, run_id, *, handoff=False):
                 if state.run(run_id) != run:
                     continue
                 reservations = leases.check_publication(state, run)
-                latest_protect = _check_instance(state, target, run["instance_id"]).contract.protect
-                if latest_protect != protect:
+                latest = _check_instance(state, target, run["instance_id"])
+                if latest.contract.protect != protect or latest.contract_version != snapshot.contract_version:
                     continue
                 if g.ref_oid(repo, target) != current:
                     raise BbxError("land", "BRANCH_CAS_FAILED", target)

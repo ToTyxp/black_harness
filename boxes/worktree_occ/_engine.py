@@ -5,13 +5,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from dataclasses import asdict
 from pathlib import Path
 from time import monotonic
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 from uuid import uuid4
 
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
     DEFAULT_BATCH_MAX_ATTEMPTS, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
-    LeaseTicket, WorkerEvents, WorkerTurnCallable,
+    WorkerEvents, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
@@ -40,11 +40,9 @@ class WorktreeOccEngine(LeaseKernel):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
-        job_launcher: Callable[[Path, LeaseTicket], int] | None = None,
     ):
         self._rounds = SliceRounds(worker_turn, git_fence, worker_events)
         self._fence = git_fence
-        self._job_launcher = job_launcher
 
     check_budget = staticmethod(_budget.check_budget)
 
@@ -274,14 +272,15 @@ class WorktreeOccEngine(LeaseKernel):
         _, state = g.repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
-            if "request" in run:
-                item = run["slices"].get(slice_id)
-                if not item or item.get("claimed") or not patch or patch.keys() - {"scope"}:
+            item = run["slices"].get(slice_id)
+            if item and "reservation" in item and not item.get("claimed"):
+                row = item["lease"]
+                if leases.projected(row).state != "ACTIVE" or not patch or patch.keys() - {"scope"}:
                     raise BbxError("lease", "LEASE_REQUIRED", slice_id)
-                row = leases.require_owner(run, item, item["lease"]["lease_id"])
+                leases.require_owner(run, item, row["lease_id"])
             else:
                 item = item_for(run, slice_id)
-                leases.require_manual(run, item)
+                leases.prepare_manual(run, item)
                 row = None
             require_open(run, item)
             value = _patched_spec(item, run, patch)
@@ -309,10 +308,9 @@ class WorktreeOccEngine(LeaseKernel):
         repo, state = g.repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
-            leases.require_manual(run)
             item = item_for(run, slice_id)
             _budget.require_idle(item)
-            leases.require_manual(run, item)
+            leases.prepare_manual(run, item)
             pending = item["pending_recast"]
             wt = jj.validate_worker_directory(state, run, item)
             if item["slice_id"] != slice_id:
@@ -393,7 +391,10 @@ class WorktreeOccEngine(LeaseKernel):
             required = set(map(fold, scope_patterns(required_protect)))
             if slice_patch is not None:
                 sid, patch = slice_patch
-                value = _patched_spec(item_for(run, sid), run, patch)
+                item = run["slices"][sid]
+                if not item["ready"] and "reservation" not in item:
+                    return False
+                value = _patched_spec(item, run, patch)
                 return _covers_protection(value, required)
             if required:
                 slices = run["slices"]

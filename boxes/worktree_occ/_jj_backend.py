@@ -40,7 +40,8 @@ def workspace_name(run, item):
     # Neither identifier admits '+', so only separators contain underscores.
     run_id = run["run_id"].replace("_", "+")
     sid = item["slice_id"].replace("_", "+")
-    return f"{run_id}__{sid}__g{item['generation']}"
+    generation = item.get("workspace_generation", item["generation"])
+    return f"{run_id}__{sid}__g{generation}"
 
 
 def _graph(state, run):
@@ -212,8 +213,10 @@ def rebuild(repo, state, run, item, pending, fence):
         forget(state, run, item, fence)
     replacement = {**item, "generation": item["generation"] + 1,
                    "base_sha": pending.get("target_tip", item["base_sha"])}
+    replacement["workspace_generation"] = replacement["generation"]
     timings = create_worker(repo, state, run, replacement, fence, rebuilding=True)
-    return {"generation": replacement["generation"], "workspace_timing": timings}
+    return {"generation": replacement["generation"], "workspace_generation": replacement["generation"],
+            "workspace_timing": timings}
 
 
 def remove_worker(state, run, item, fence):
