@@ -74,14 +74,18 @@ class OccBudgetExam(OccTestBase):
         engine = WorktreeOccEngine(self.edit_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1))
         run = self.init(engine, "one")
-        self.run_and_stage(engine, "one")
+        staged = self.run_and_stage(engine, "one")
+        before = self.repo_state.run("batch")["slices"]["one"]
         command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance target")
         recovered = WorktreeOccEngine(self.unexpected_worker)
         with self.assertRaises(BbxError) as exhausted:
             recovered.run_slice(self.repo, "batch", "one", rebase_target=True)
         self.assertEqual(exhausted.exception.code, "BUDGET_ATTEMPTS_EXHAUSTED")
         item = self.repo_state.run("batch")["slices"]["one"]
-        self.assertEqual((item["generation"], item["attempts_used"], len(item["rounds"])), (2, 1, 1))
+        self.assertEqual(item, before)
+        self.assertEqual(command(self.repo, "rev-parse", staged["staged_ref"]).stdout.strip(), staged["pinned_oid"])
+        landed = recovered.land_batch(self.repo, "batch")
+        self.assertEqual(command(self.repo, "show", f"{landed['landed_oid']}:src/one.txt").stdout, "one\n")
 
     def test_two_attempts_cap_effort_and_reverification_is_free(self):
         calls = []

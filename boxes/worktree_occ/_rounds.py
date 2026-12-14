@@ -294,6 +294,7 @@ class SliceRounds:
                     raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
                 if target == base:
                     raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
+                _budget.check_attempts(run, item)
                 pending = {"old_base_sha": base, "old_head_sha": item["head_sha"], "target_tip": target,
                            "archive": str(wt.parent / f".recast-{sid}-g{item['generation']}"),
                            "session_id": item["session_id"], "patch_exported": False}

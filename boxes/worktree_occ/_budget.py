@@ -36,6 +36,12 @@ def check_budget(contract: BranchContract, model: str | None, effort: str | None
         raise BbxError("budget", "BUDGET_REJECTED", exit_code=2)
 
 
+def check_attempts(run, item):
+    maximum = run["branch_contract"]["max_attempts"]
+    if maximum is not None and item["attempts_used"] >= maximum:
+        raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
+
+
 def envelope(run, item, model, effort, requested, contract):
     limits = run["branch_contract"]
     for key in ("frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts"):
@@ -52,8 +58,7 @@ def envelope(run, item, model, effort, requested, contract):
         raise BbxError("budget", "BUDGET_EFFORT_EXCEEDED", effort)
     if deadline is not None and time() >= deadline:
         raise BbxError("budget", "BUDGET_DEADLINE_EXCEEDED")
-    if maximum is not None and used >= maximum:
-        raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
+    check_attempts(run, item)
     scope = f"{run['instance_id']}:{run['run_id']}:{item['slice_id']}:{item['generation']}"
     remaining = min(requested, maximum - used) if maximum is not None else requested
     return BudgetEnvelope(frozen or model, cap, remaining, limits["max_parallel"] or len(run["slices"]),
