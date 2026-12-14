@@ -109,7 +109,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         contract.chmod(0o444)
         validate_release_snapshot(historical, rollback=True)
 
-        # The pinned review exits on the second scan. A run enters during the pointer swap.
+        # The pinned work process exits on the second scan. A run enters during the pointer swap.
         current = self.releases_dir / "current"
         scans = self.tmp / "scans"
         ps = self.tmp / "ps"
@@ -119,7 +119,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             f'if [ "$current" = "{target}" ]; then\n'
             '  echo "103 python3 -B $BBX_RUNTIME_BIN run private-args"\n'
             f'elif [ ! -s "{scans}" ]; then\n'
-            '  echo "101 python3 -B $BBX_RUNTIME_BIN review private-args"\n'
+            '  echo "101 python3 -B $BBX_RUNTIME_BIN work private-args"\n'
             'else\n'
             '  echo "102 python3 -B $BBX_RUNTIME_BIN status"\n'
             'fi\n'

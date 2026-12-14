@@ -468,7 +468,7 @@ class SliceRounds:
             if (binding.lease_id != attempt["lease_id"] or binding.generation != attempt["generation"]
                     or not binding.thread_id or not binding.turn_id):
                 raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
-            self.bind_lease(repo, binding)
+            self.bind_lease(repo, binding, attempt_id=next(reversed(quota.states)))
 
         quota = _budget.WorkerBudget(repo, attempt, save, self.worker_events)
         budget = quota.budget

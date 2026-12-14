@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from assembly import bbx_job_host
 from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
-from boxes.worktree_occ import WorktreeOccEngine, _budget, _candidate_tree, _git, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import State, file_lock
 from contracts.runner_contract import PoolBinding, StopConfirmation, TurnResult
 from contracts.worktree_contract import BranchContract, WorkerEvents
@@ -422,6 +422,31 @@ class LeaseKernelExam(OccTestBase):
         self.assertFalse(self.abort(key, lambda _: stale)["ok"])
         self.assertTrue(self.abort(key, lambda _: replace(stale, turn_id="second"))["ok"])
 
+    def test_early_abort_accepts_only_the_authorized_retry_binding(self):
+        def worker(request):
+            first = PoolBinding("pool", "thread", "first", request.lease_id, request.generation)
+            request.on_pool_binding(first)
+            request.confirm_start(request.budget.attempt_id)
+            request.reserve_attempt(request.budget.attempt_id)
+            self.assertEqual(self.abort(request.lease_id)["state"], "UNKNOWN")
+            self.check_error("LEASE_MISMATCH", self.engine.bind_lease, self.repo, first,
+                             attempt_id=request.budget.attempt_id)
+            request.on_pool_binding(replace(first, turn_id="second"))
+            return self.edit_worker(request)
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.engine.submit(self.repo, branch="delivery", request_id="abort-retry",
+                                     slices=[spec("one")], max_attempts=2)["tickets"]
+        key = ticket["lease_id"]
+        with patch.object(_candidate_tree, "export") as export:
+            self.check_error("LEASE_MISMATCH", self.job, key)
+            export.assert_not_called()
+        self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+        self.check_error("LEASE_MISMATCH", self.job, key)
+        stale = StopConfirmation(True, "stopped", "pool", "thread", "first")
+        self.assertFalse(self.abort(key, lambda _: stale)["ok"])
+        self.assertTrue(self.abort(key, lambda _: replace(stale, turn_id="second"))["ok"])
+
     def test_disconnect_after_confirmed_start_keeps_both_kinds_of_lease(self):
         def disconnected(request):
             attempt = request.budget.attempt_id
@@ -548,6 +573,42 @@ class LeaseKernelExam(OccTestBase):
         self.assertTrue(self.engine.land_batch(self.repo, run_id)["advanced"])
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
         self.assertTrue(all((self.child / f"src/{sid}.txt").is_file() for sid in ("one", "two")))
+
+    def test_merge_conflict_preserves_candidate_for_same_session_rebase_and_publication(self):
+        def worker(request):
+            if request.session_id:
+                self.assertEqual(request.session_id, "original")
+                self.assertEqual((Path(request.cwd) / "base.txt").read_text(), "target\n")
+                self.assertIn("+candidate", (Path(request.cwd) / ".task-tmp/prior-slice.patch").read_text())
+                content = b"resolved\n"
+            else:
+                content = b"candidate\n"
+            self.write_content(request, "base.txt", content)
+            return complete(request, "base.txt", session_id="original")
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.submit("conflict", spec("one", "base.txt"))["tickets"]
+        key, run_id = ticket["lease_id"], ticket["run_id"]
+        original = self.job(key)
+        (self.child / "base.txt").write_text("target\n")
+        commit_paths(self.child, "Concurrent change", "base.txt")
+        replay = _delivery._replay
+
+        def advance_before_replay(*args):
+            command(self.child, "commit", "--allow-empty", "-m", "New tip")
+            return replay(*args)
+
+        with patch.object(_delivery, "_replay", side_effect=advance_before_replay):
+            self.check_error("BRANCH_CAS_FAILED", self.wait, key)
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery")[0].state, "SUBMITTED")
+        conflict = self.wait(key)
+        self.assertEqual((conflict["state"], conflict["reason"]), ("ESCALATED", "BATCH_CONFLICT"))
+        self.assertEqual(conflict["candidate_oid"], original["pinned_oid"])
+        result = self.engine.run_slice(self.repo, run_id, "one", rebase_target=True, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertNotEqual(result["lease_id"], key)
+        self.assertTrue(self.engine.land_batch(self.repo, run_id)["advanced"])
+        self.assertEqual((self.child / "base.txt").read_text(), "resolved\n")
 
     def test_failed_merged_verification_allows_continuation_but_pins_still_apply(self):
         ticket, = self.submit("verify", spec("one", pins=["base.txt"]))["tickets"]

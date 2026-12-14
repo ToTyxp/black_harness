@@ -37,6 +37,17 @@ from .wire import APPROVAL_METHODS, approval_payload, encode, valid_lease
 class _StartReport:
     pending: str | None = None
     confirmed: list[str] = field(default_factory=list)
+    binding: PoolBinding | None = None
+
+    def interrupted(self, req, exit_code, reason, detail=""):
+        binding = self.binding
+        return TurnResult(
+            False, exit_code, binding.thread_id if binding else req.session_id, reason=reason, detail=detail,
+            pool_instance_id=binding.pool_instance_id if binding else None,
+            turn_id=binding.turn_id if binding else None,
+            started_attempt_ids=tuple(self.confirmed), start_unknown=self.pending is not None,
+            can_retry_salvage=reason == "pool_unavailable" and self.pending is None and not self.confirmed,
+        )
 
 
 class CodexRunner:
@@ -157,12 +168,9 @@ class CodexRunner:
             response = self._run(turn, identity, req, starts)
             return _result(req, response)
         except TurnCancelled:
-            return TurnResult(False, 130, req.session_id, reason="turn_cancelled",
-                              started_attempt_ids=tuple(starts.confirmed), start_unknown=starts.pending is not None)
+            return starts.interrupted(req, 130, "turn_cancelled")
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            return TurnResult(False, 75, req.session_id, reason="pool_unavailable", detail=str(exc),
-                              started_attempt_ids=tuple(starts.confirmed), start_unknown=starts.pending is not None,
-                              can_retry_salvage=starts.pending is None and not starts.confirmed)
+            return starts.interrupted(req, 75, "pool_unavailable", str(exc))
 
     def _lock_pool(self, *, create: bool) -> int | None:
         return self._try_lock(LOCK, create=create)
@@ -248,6 +256,7 @@ class CodexRunner:
                         if not all(isinstance(value, str) and value.strip() for value in (
                                 binding.pool_instance_id, binding.thread_id, binding.turn_id)):
                             raise ValueError("Invalid pool binding")
+                        starts.binding = binding
                         if req.on_pool_binding:
                             req.on_pool_binding(binding)
                     if req.confirm_start:
@@ -263,6 +272,7 @@ class CodexRunner:
                             # A failed durable reservation never authorizes another start.
                             pass
                     if isinstance(next_id, str):
+                        starts.binding = None
                         starts.pending = next_id
                     conn.sendall(encode({"approval_id": message["approval_id"], "result": {
                         "attempt_id": next_id if isinstance(next_id, str) else None,

@@ -164,13 +164,20 @@ class LeaseKernel:
                     state.save_run(run)
             raise
 
-    def bind_lease(self, repo, binding: PoolBinding):
+    def bind_lease(self, repo, binding: PoolBinding, *, attempt_id=None):
         """Persist pool evidence as soon as the host knows the live turn."""
         _, state = g.repository(repo)
         run_id, sid = _locate(state, binding.lease_id)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, binding.lease_id)
-            if (leases.projected(row).state != "ACTIVE" or row["generation"] != binding.generation
+            # Abort may fence the host between authorization and the pool acknowledgement.
+            attempt = latest(item)
+            late = (row["state"] == "UNKNOWN" and binding.thread_id and binding.turn_id
+                    and attempt and attempt["state"] == "started" and attempt.get("owner_pid") == os.getpid()
+                    and attempt.get("lease_id") == binding.lease_id and attempt["generation"] == binding.generation
+                    and attempt["budget"]["attempt_id"] == row["attempt_id"]
+                    and attempt["attempt_states"].get(attempt_id) == "authorized")
+            if ((not late and leases.projected(row).state != "ACTIVE") or row["generation"] != binding.generation
                     or type(binding.generation) is not int or not binding.pool_instance_id):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             leases.bind(row, binding.pool_instance_id, binding.thread_id, binding.turn_id)
@@ -340,7 +347,30 @@ def _absorb(repo, state, lease):
     if g.ref_oid(repo, ref) != source:
         raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
     _candidate_tree.audit(repo, run, item, attempt)
-    merged = _delivery._replay(repo, tip, run["base_sha"], source, attempt["spec"]["scope"])
+
+    def recheck():
+        current, draft, owned = _load(state, run_id, sid, key)
+        if (draft != item or current["pending_landing"] or current["partial_landed"] != run["partial_landed"]
+                or current["target_ref"] != run["target_ref"] or current["landed"]):
+            raise BbxError("lease", "LEASE_MISMATCH", sid)
+        if _validate(repo, state, current, draft, owned) != (tip, protect):
+            raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
+        if g.ref_oid(repo, ref) != source:
+            raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
+        return current, draft, owned
+
+    try:
+        merged = _delivery._replay(repo, tip, run["base_sha"], source, attempt["spec"]["scope"])
+    except BbxError as exc:
+        if exc.code != "BATCH_CONFLICT":
+            raise
+        with state.slice_transaction(run_id, sid):
+            current, draft, owned = recheck()
+            leases.transition(owned, "ESCALATED", exc.code)
+            draft["reported"] = True
+            state.save_run(current)
+            return {"ok": False, **owned, "reason": exc.code}
+
     prior = run.get("partial_landed") or {}
     heads = {**prior.get("slice_heads", {}), sid: merged}
     prepared = {
@@ -353,12 +383,7 @@ def _absorb(repo, state, lease):
     prepared["verify"] = verified
 
     with state.slice_transaction(run_id, sid):
-        current, draft, owned = _load(state, run_id, sid, key)
-        if (draft != item or current["pending_landing"] or current["partial_landed"] != run["partial_landed"]
-                or current["target_ref"] != run["target_ref"] or current["landed"]):
-            raise BbxError("lease", "LEASE_MISMATCH", sid)
-        if _validate(repo, state, current, draft, owned) != (tip, protect):
-            raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
+        current, draft, owned = recheck()
 
         if not verified["ok"]:
             leases.transition(owned, "ESCALATED", verified["reason"])

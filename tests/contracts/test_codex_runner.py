@@ -25,6 +25,7 @@ from boxes.codex_runner.transport import LineReader, check_cancelled
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
+from boxes.worktree_occ._state import State
 from contracts.guard_contract import RpcApprovalDecision
 from contracts.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
 from contracts.runner_contract import PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
@@ -363,6 +364,15 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         OccTestBase.setUp(self)
 
     def test_host_lost_after_start_can_abort_after_pool_detach(self) -> None:
+        self.check_detached_stop("host_lost")
+
+    def test_abort_before_binding_can_recheck_after_pool_detach(self) -> None:
+        self.check_detached_stop("early_abort")
+
+    def test_failed_binding_write_recovers_stop_identity_after_pool_detach(self) -> None:
+        self.check_detached_stop("write_failed")
+
+    def check_detached_stop(self, mode):
         self.write_fake_binary(SalvageFakeCodex, str(self.log_path), "ack")
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.path)}))
 
@@ -371,12 +381,32 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
                 request.confirm_start(attempt_id)
                 raise KeyboardInterrupt
 
-            return self.runner.run_turn(replace(request, confirm_start=crash))
+            def bind(binding):
+                if mode == "early_abort":
+                    parked = engine.abort_lease(self.repo, branch="delivery", lease_id=binding.lease_id)
+                    self.assertEqual((parked["state"], parked["turn_id"]), ("UNKNOWN", None))
+                    request.on_pool_binding(binding)
+                else:
+                    with patch.object(State, "save_run", side_effect=OSError("binding write failed")):
+                        request.on_pool_binding(binding)
+
+            if mode == "host_lost":
+                return self.runner.run_turn(replace(request, confirm_start=crash))
+            return self.runner.run_turn(replace(request, on_pool_binding=bind))
 
         engine = WorktreeOccEngine(worker)
         self.init(engine, "worker")
-        with self.assertRaises(KeyboardInterrupt):
-            engine.run_slice(self.repo, "batch", "worker")
+        if mode == "write_failed":
+            result = engine.run_slice(self.repo, "batch", "worker")
+            self.assertEqual(result["turn"]["reason"], "pool_unavailable")
+            self.assertEqual(result["attempt_state"], "consumed")
+        elif mode == "early_abort":
+            with self.assertRaises(BbxError) as caught:
+                engine.run_slice(self.repo, "batch", "worker")
+            self.assertEqual(caught.exception.code, "LEASE_MISMATCH")
+        else:
+            with self.assertRaises(KeyboardInterrupt):
+                engine.run_slice(self.repo, "batch", "worker")
         self.wait_idle()
         self.assertFalse(self.runner.read_pool_live_status().live_turns)
         lease, = engine.open_leases(self.repo, "delivery")
