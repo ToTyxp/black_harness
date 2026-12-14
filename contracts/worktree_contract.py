@@ -184,8 +184,7 @@ class BranchReviewSnapshot:
 class WorktreeOccPort(Protocol):
     """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
 
-    def check_budget(self, contract: BranchContract, model: str | None, effort: str | None,
-                     attempts: int, width: int) -> None: ...
+    def check_budget(self, contract: BranchContract, model: str | None, effort: str | None, attempts: int) -> None: ...
 
     def work(
         self,

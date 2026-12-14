@@ -25,6 +25,7 @@ from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 
 AGY_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+TURN_BUDGET_REJECTIONS = ("budget_rejected", "BUDGET_PARALLEL_EXCEEDED")
 
 
 def agy_brain_dir() -> Path:
@@ -135,7 +136,7 @@ def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResu
     duration_ms = int((time.monotonic() - started) * 1000)
     anomaly = _turn_anomaly_type(turn)
     repo_path = str(repo)
-    rejected = turn.reason in ("budget_rejected", "BUDGET_PARALLEL_EXCEEDED")
+    rejected = turn.reason in TURN_BUDGET_REJECTIONS
     if rejected:
         anomaly = "BUDGET_REJECTED"
     return safe_append_event(

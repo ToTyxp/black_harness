@@ -27,11 +27,9 @@ def validate(contract):
     return contract
 
 
-def check_budget(contract: BranchContract, model: str | None, effort: str | None,
-                 attempts: int, width: int) -> None:
+def check_budget(contract: BranchContract, model: str | None, effort: str | None, attempts: int) -> None:
     levels = WORKER_REASONING_EFFORTS
     if (attempts < 1 or (contract.max_attempts is not None and attempts > contract.max_attempts)
-            or (contract.max_parallel is not None and width > contract.max_parallel)
             or (contract.deadline_ts is not None and time() >= contract.deadline_ts)
             or (model and contract.frozen_model and model != contract.frozen_model)
             or (effort and contract.max_effort and levels.index(effort) > levels.index(contract.max_effort))):

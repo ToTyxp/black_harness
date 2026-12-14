@@ -23,8 +23,8 @@ if not __package__:
 
 from assembly.confirmation import confirm_merge
 from assembly.container import (
-    RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key, record_codex_turn_event,
-    record_rejection, safe_append_event,
+    TURN_BUDGET_REJECTIONS, RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key,
+    record_codex_turn_event, record_rejection, safe_append_event,
 )
 from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, build_bbx_parser, decode_bbx_namespace, extract_mcp_verify_cmds, validate_bbx_decoded_options,
@@ -78,9 +78,9 @@ def _deadline(raw: str | None) -> float | None:
 
 
 def _attempt_limit(rt: RuntimeContainer, args: Namespace, contract: BranchContract,
-                   requested: int | None, default: int, width: int) -> int:
+                   requested: int | None, default: int) -> int:
     limit = requested or min(default, contract.max_attempts or default)
-    rt.occ.check_budget(contract, args.model, args.effort, limit, width)
+    rt.occ.check_budget(contract, args.model, args.effort, limit)
     return limit
 
 
@@ -335,7 +335,7 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
             if exc.code != "CHILD_WORKTREE_REQUIRED":
                 raise
             contract = BranchContract()
-    attempts = _attempt_limit(rt, args, contract, requested, DEFAULT_BATCH_MAX_ATTEMPTS, len(slices))
+    attempts = _attempt_limit(rt, args, contract, requested, DEFAULT_BATCH_MAX_ATTEMPTS)
     res = dict(rt.occ.work(
         args.repo, branch=args.branch, goal=goal, slices=slices,
         run_id=args.run_id, model=args.model, effort=args.effort,
@@ -344,6 +344,17 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     ))
     ok = bool(res.get("ok"))
     exit_code = 0 if ok else 1
+    anomaly = "NONE" if ok else "VERIFY_CMD_FAILED"
+    for row in res["results"]:
+        # OCC returns pre-dispatch errors as rows. Worker turns already have a finish event.
+        phase = row.get("phase")
+        if "turn" not in row and phase in ("budget", "spec"):
+            record_rejection(row["code"], ledger=rt.ledger, repo=str(args.repo), exit_code=exit_code,
+                             budget=phase == "budget")
+        if phase == "budget" or row.get("reason") in TURN_BUDGET_REJECTIONS:
+            anomaly = "BUDGET_REJECTED"
+        elif phase == "spec" and anomaly == "VERIFY_CMD_FAILED":
+            anomaly = "TOOL_EXEC_ERROR"
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(
@@ -351,7 +362,7 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
             action="work",
             exit_code=exit_code,
             is_anomaly=not ok,
-            anomaly_type="NONE" if ok else "VERIFY_CMD_FAILED",
+            anomaly_type=anomaly,
             workspace=str(args.repo),
             repo=str(args.repo),
             duration_ms=int(res.get("batch_wall_ms", 0)),
@@ -498,7 +509,7 @@ def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], 
     expect_round = _parse_expect_round(args.expect_round)
     requested = _positive_limit(args.max_attempts, "--max-attempts")
     run = rt.occ.status(args.repo, args.run_id)["run"]
-    attempts = _attempt_limit(rt, args, BranchContract(**run["branch_contract"]), requested, DEFAULT_SLICE_MAX_ATTEMPTS, 1)
+    attempts = _attempt_limit(rt, args, BranchContract(**run["branch_contract"]), requested, DEFAULT_SLICE_MAX_ATTEMPTS)
     res = dict(
         rt.occ.run_slice(
             args.repo,
@@ -792,6 +803,7 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         invalid_input = exc.code in {
             "INVALID_SLICES", "INVALID_SLICE", "DUPLICATE_SLICE", "AMBIGUOUS_SPEC",
             "BAD_SLICE_ID", "BAD_RUN_ID", "BAD_BRANCH", "BAD_CHILD_BRANCH", "MAIN_BRANCH_DENY",
+            "BAD_BASE_BRANCH", "BAD_BRANCH_CONTRACT", "BAD_COMMIT_OID",
         }
         if args is None or invalid_input or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
             record_rejection(exc.code, ledger=rt.ledger if rt else None, exit_code=exc.exit_code or 1,
