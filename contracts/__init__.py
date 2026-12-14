@@ -71,6 +71,8 @@ from .worktree_contract import (
     GitFenceCallable,
     SliceScope,
     SliceSpec,
+    WorkerBudgetPort,
+    WorkerEvents,
     WorkerTurnCallable,
     WorktreeOccPort,
 )
@@ -131,6 +133,8 @@ __all__ = [
     "VerdictAction",
     "WORKER_REASONING_EFFORTS",
     "WORKER_RECEIPT_SCHEMA",
+    "WorkerBudgetPort",
+    "WorkerEvents",
     "WorkerTurnCallable",
     "WorktreeOccPort",
     "build_bbx_parser",

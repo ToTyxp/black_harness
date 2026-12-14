@@ -24,7 +24,7 @@ if not __package__:
 from assembly.confirmation import confirm_merge
 from assembly.container import (
     RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key, record_codex_turn_event,
-    check_budget, record_rejection, safe_append_event,
+    record_rejection, safe_append_event,
 )
 from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, build_bbx_parser, decode_bbx_namespace, extract_mcp_verify_cmds, validate_bbx_decoded_options,
@@ -77,9 +77,10 @@ def _deadline(raw: str | None) -> float | None:
     raise BbxError("cli", "INVALID_ARGUMENTS", "--deadline-ts requires a positive finite timestamp", exit_code=2)
 
 
-def _attempt_limit(args: Namespace, contract: BranchContract, requested: int | None, default: int, width: int) -> int:
+def _attempt_limit(rt: RuntimeContainer, args: Namespace, contract: BranchContract,
+                   requested: int | None, default: int, width: int) -> int:
     limit = requested or min(default, contract.max_attempts or default)
-    check_budget(contract, args.model, args.effort, limit, width)
+    rt.occ.check_budget(contract, args.model, args.effort, limit, width)
     return limit
 
 
@@ -334,8 +335,8 @@ def _handle_work(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
             if exc.code != "CHILD_WORKTREE_REQUIRED":
                 raise
             contract = BranchContract()
-    attempts = _attempt_limit(args, contract, requested, DEFAULT_BATCH_MAX_ATTEMPTS, len(slices))
-    res = dict(rt.worker_engine(attempts, len(slices)).work(
+    attempts = _attempt_limit(rt, args, contract, requested, DEFAULT_BATCH_MAX_ATTEMPTS, len(slices))
+    res = dict(rt.occ.work(
         args.repo, branch=args.branch, goal=goal, slices=slices,
         run_id=args.run_id, model=args.model, effort=args.effort,
         max_attempts=attempts,
@@ -497,9 +498,9 @@ def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], 
     expect_round = _parse_expect_round(args.expect_round)
     requested = _positive_limit(args.max_attempts, "--max-attempts")
     run = rt.occ.status(args.repo, args.run_id)["run"]
-    attempts = _attempt_limit(args, BranchContract(**run["branch_contract"]), requested, DEFAULT_SLICE_MAX_ATTEMPTS, 1)
+    attempts = _attempt_limit(rt, args, BranchContract(**run["branch_contract"]), requested, DEFAULT_SLICE_MAX_ATTEMPTS, 1)
     res = dict(
-        rt.worker_engine(attempts, 1).run_slice(
+        rt.occ.run_slice(
             args.repo,
             args.run_id,
             args.slice_id,

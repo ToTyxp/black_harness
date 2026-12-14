@@ -41,6 +41,22 @@ WorkerTurnCallable = Callable[[TurnRequest], TurnResult]
 GitFenceCallable = Callable[[Path], None]
 
 
+class WorkerBudgetPort(Protocol):
+    """OCC owns each reservation until confirmed, released or charged as unknown."""
+
+    def reserve_attempt(self, previous: str | None = None) -> str: ...
+
+    def confirm_start(self, attempt_id: str) -> None: ...
+
+    def settle(self, turn: TurnResult) -> TurnResult: ...
+
+
+@dataclass(frozen=True)
+class WorkerEvents:
+    preflight: Callable[[str, str], str]
+    finish: Callable[[str, TurnResult, float, str | None], str]
+
+
 @dataclass(frozen=True)
 class SliceScope:
     allowed: Tuple[str, ...] = ()
@@ -167,6 +183,9 @@ class BranchReviewSnapshot:
 
 class WorktreeOccPort(Protocol):
     """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
+
+    def check_budget(self, contract: BranchContract, model: str | None, effort: str | None,
+                     attempts: int, width: int) -> None: ...
 
     def work(
         self,

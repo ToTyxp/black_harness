@@ -77,42 +77,15 @@ def serve_stdio(server, *args):
             peer.dispatch(json.loads(line))
 
 
-def step_git(cwd, *args):
-    git_wrapper = Path(cwd) / ".task-tmp" / "bbx-step-git"
-    return subprocess.run([str(git_wrapper), *args], cwd=cwd, check=True, capture_output=True).stdout
-
-
-def commit_file(cwd, rel, slice_id):
-    step_git(cwd, "add", rel)
-    step_git(
-        cwd, "commit", "-m",
-        f"feat({slice_id}): deliver {rel}\n\n"
-        f"Intent: Deliver {rel} for the fixture.\n"
-        f"Approach: Edit {rel} in the isolated worker clone.\n"
-        "Verify: Run the fixture verifier.\n",
-    )
-
-
 def edit_shared_file(cwd, rel, line, value, rebase):
     target = cwd / rel
+    lines = target.read_text(encoding="utf-8").splitlines()
     if rebase:
-        # Apply the original patch to the new base and resolve the one intentional conflict.
-        try:
-            step_git(cwd, "apply", "--3way", ".task-tmp/prior-slice.patch")
-        except subprocess.CalledProcessError:
-            base_line, slice_line = (
-                step_git(cwd, "show", f":{stage}:{rel}").decode().splitlines()[line]
-                for stage in (2, 3)
-            )
-            if slice_line != value:
-                raise ValueError(f"Expected the exported patch to contain {value!r}")
-            lines = step_git(cwd, "show", f":2:{rel}").decode().splitlines()
-            lines[line] = f"{base_line}+{slice_line}"
-        else:
-            raise ValueError("Expected the exported patch to conflict")
-    else:
-        lines = target.read_text(encoding="utf-8").splitlines()
-        lines[line] = value
+        patch = (cwd / ".task-tmp/prior-slice.patch").read_text(encoding="utf-8")
+        if f"+{value}" not in patch.splitlines():
+            raise ValueError(f"Expected the exported patch to contain {value!r}")
+        value = f"{lines[line]}+{value}"
+    lines[line] = value
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -150,27 +123,23 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
 
         target_match = re.search(r"SLICE_TARGET=([^\s\",]+)", prompt_text)
         edit_match = re.search(r"SLICE_EDIT=([^\s:\" ,]+):(\d+):([\w-]+)", prompt_text)
-        if "NO_COMMITS" in prompt_text:
-            out_text = json.dumps({
-                "state": "completed", "summary": "No commit", "assumptions": [],
-                "deliverables": [{"path": "missing.txt", "op": "add"}],
-            })
-        elif target_match or edit_match:
+        if target_match or edit_match:
             state = "completed"
             op = "modify"
             if edit_match:
                 rel, line, value = edit_match.groups()
                 edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
-                commit_file(cwd, rel, prompt["slice_id"])
             else:
                 rel = target_match.group(1)
                 target = cwd / rel
-                op = "modify" if target.exists() else "add"
+                tracked = subprocess.run(
+                    ["git", "cat-file", "-e", f"{prompt['base_sha']}:{rel}"], cwd=cwd, capture_output=True,
+                )
+                op = "modify" if tracked.returncode == 0 else "add"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 first = prompt["round_id"] == "r1"
                 content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
                 target.write_text(f"{content}\n", encoding="utf-8")
-                commit_file(cwd, rel, prompt["slice_id"])
                 if first and "BLOCK_WITH_IGNORED_ARTIFACTS" in prompt_text:
                     for rel_artifact, contents in (
                         ("node_modules/pkg/a.js", "// dependency\n"),
@@ -186,7 +155,11 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                 "summary": ("verify_cmd ./missing-verifier failed because the executable is missing."
                             if state == "blocked" else f"Delivered {rel}"),
                 "assumptions": [],
-                "deliverables": [{"path": rel, "op": op}],
+                "deliverables": [{"path": rel, "op": op, "from_path": None}],
+            })
+        elif isinstance(prompt, dict) and "round_id" in prompt and "slice_id" in prompt:
+            out_text = json.dumps({
+                "state": "blocked", "summary": "No target specified", "assumptions": [], "deliverables": [],
             })
         elif "COW_MUTATE_PROBE" in prompt_text:
             (cwd / "cow_probe.txt").write_text("mutated-in-cow\n", encoding="utf-8")
@@ -244,6 +217,7 @@ class AssemblyFakeCodex(FakeCodex):
         if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
             prompt_text = prompt["intent"]
         if "TRACE_START" in prompt_text:
+            (cwd / ".task-tmp").mkdir(exist_ok=True)
             with (cwd / ".task-tmp/starts").open("a") as stream:
                 print(params.get("effort"), params.get("serviceTier"), file=stream)
         if "TIER_RETRY" in prompt_text and params.get("serviceTier") == "ultrafast":

@@ -11,12 +11,12 @@ from uuid import uuid4
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
     DEFAULT_BATCH_MAX_ATTEMPTS, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
-    WorkerTurnCallable,
+    WorkerEvents, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
-from . import _candidate_tree, _jj_backend as jj
+from . import _budget, _candidate_tree, _jj_backend as jj
 from ._rounds import RoundRequest, SliceRounds
 from ._spec import (
     _bind_spec, _covers_protection, _manifest, _patched_spec, _work_slices, item_for, latest, missing_spec,
@@ -36,10 +36,12 @@ def _ids(run_id, slice_id):
 class WorktreeOccEngine:
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
-        hooks_dir: Optional[Path] = None,
+        hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
     ):
-        self._rounds = SliceRounds(worker_turn, git_fence)
+        self._rounds = SliceRounds(worker_turn, git_fence, worker_events)
         self._fence = git_fence
+
+    check_budget = staticmethod(_budget.check_budget)
 
     def work(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None, model=None, effort=None,
              max_attempts=DEFAULT_BATCH_MAX_ATTEMPTS, default_verify_cmd=None,

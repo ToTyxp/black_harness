@@ -1,11 +1,12 @@
 """Frozen branch limits and recoverable per-generation worker attempts."""
 
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from math import isfinite
-from time import time
+from time import monotonic, time
 
-from contracts.runner_contract import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, BudgetEnvelope
+from contracts.runner_contract import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, BudgetEnvelope, TurnResult
+from contracts.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
 from vocab import BbxError
 
 from ._state import file_lock
@@ -24,6 +25,17 @@ def validate(contract):
     if deadline is not None and (type(deadline) not in (int, float) or not isfinite(deadline) or deadline <= 0):
         raise ValueError("Invalid deadline_ts")
     return contract
+
+
+def check_budget(contract: BranchContract, model: str | None, effort: str | None,
+                 attempts: int, width: int) -> None:
+    levels = WORKER_REASONING_EFFORTS
+    if (attempts < 1 or (contract.max_attempts is not None and attempts > contract.max_attempts)
+            or (contract.max_parallel is not None and width > contract.max_parallel)
+            or (contract.deadline_ts is not None and time() >= contract.deadline_ts)
+            or (model and contract.frozen_model and model != contract.frozen_model)
+            or (effort and contract.max_effort and levels.index(effort) > levels.index(contract.max_effort))):
+        raise BbxError("budget", "BUDGET_REJECTED", exit_code=2)
 
 
 def envelope(run, item, model, effort, requested, contract):
@@ -45,7 +57,8 @@ def envelope(run, item, model, effort, requested, contract):
     if maximum is not None and used >= maximum:
         raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
     scope = f"{run['instance_id']}:{run['run_id']}:{item['slice_id']}:{item['generation']}"
-    return BudgetEnvelope(frozen or model, cap, maximum or requested, limits["max_parallel"] or len(run["slices"]),
+    remaining = min(requested, maximum - used) if maximum is not None else requested
+    return BudgetEnvelope(frozen or model, cap, remaining, limits["max_parallel"] or len(run["slices"]),
                           deadline, f"{scope}:{len(item['rounds']) + 1}")
 
 
@@ -68,20 +81,109 @@ def slot(state, run):
         yield
 
 
-def reserve(item, attempt, budget):
-    # A crash after the durable reservation counts as an unknown execution.
-    item["attempts_used"] += 1
-    attempt.update(generation=item["generation"], attempt_no=item["attempts_used"],
-                   budget=asdict(budget), attempt_state="reserved")
+def prepare(item, attempt, budget):
+    attempt.update(generation=item["generation"], attempt_no=item["attempts_used"] + 1,
+                   budget=asdict(budget), attempt_state="pending", attempt_states={})
 
 
-def settle(item, attempt):
-    if attempt.get("attempt_state") != "reserved":
+def charged(attempt):
+    return sum(value != "unused" for value in attempt["attempt_states"].values())
+
+
+def update_usage(item, attempt):
+    """Recompute from the round's starting balance so repeated saves are idempotent."""
+    if attempt["dispatch_kind"] != "worker":
         return
-    turn = attempt.get("turn", {})
-    started = turn.get("metrics", {}).get("turn_started")
-    if not turn.get("ok") and (started is False or started is None and turn.get("phase") in ("preflight", "budget")):
-        item["attempts_used"] -= 1
-        attempt["attempt_state"] = "rejected"
+    states = attempt["attempt_states"]
+    used = charged(attempt)
+    item["attempts_used"] = attempt["attempt_no"] - 1 + used
+    if "turn" in attempt:
+        # Interrupted authorizations without a final report remain charged.
+        for key, value in states.items():
+            if value == "authorized":
+                states[key] = "unknown"
+        attempt["attempt_state"] = "consumed" if used else "rejected"
+    elif used:
+        attempt["attempt_state"] = "reserved"
     else:
-        attempt["attempt_state"] = "consumed"
+        attempt["attempt_state"] = "rejected"
+
+
+class WorkerBudget(WorkerBudgetPort):
+    """One slice lock protects the round. Each save reloads the batch under its run lock."""
+
+    def __init__(self, repo, attempt, save, events: WorkerEvents | None):
+        self.repo = str(repo)
+        self.budget = BudgetEnvelope(**attempt["budget"])
+        self.states = attempt["attempt_states"]
+        self.save = save
+        self.events = events
+        self.started = monotonic()
+        self.failure = None
+        self.closed = False
+
+    def reserve_attempt(self, previous: str | None = None) -> str:
+        if (self.closed or self.failure or previous != next(reversed(self.states), None)
+                or len(self.states) >= self.budget.max_attempts):
+            raise BbxError("budget", "BUDGET_REJECTED")
+        key = self.budget.attempt_id
+        if previous is not None:
+            # A tier retry also proves the preceding attempt ran.
+            self.states[previous] = "started"
+            key = f"{key}:{len(self.states) + 1}"
+        try:
+            if self.events and not self.events.preflight(self.repo, key):
+                raise BbxError("ledger", "LEDGER_WRITE_FAILED")
+        except (BbxError, OSError) as exc:
+            self.failure = BbxError("ledger", "LEDGER_WRITE_FAILED")
+            raise self.failure from exc
+
+        self.states[key] = "authorized"
+        try:
+            self.save()
+        except OSError as exc:
+            # The rename may have succeeded before directory fsync failed. No ID
+            # has been handed to the runner, so explicitly revoke it on disk.
+            self.failure = BbxError("budget", "BUDGET_WRITE_FAILED")
+            self.states[key] = "unused"
+            try:
+                self.save()
+            except OSError as rollback:
+                raise self.failure from rollback
+            raise self.failure from exc
+        return key
+
+    def confirm_start(self, attempt_id: str) -> None:
+        if self.closed or self.states.get(attempt_id) != "authorized":
+            raise ValueError("Unexpected worker start confirmation")
+        self.states[attempt_id] = "started"
+        try:
+            self.save()
+        except OSError as exc:
+            self.failure = BbxError("budget", "BUDGET_WRITE_FAILED")
+            raise self.failure from exc
+
+    def settle(self, turn: TurnResult) -> TurnResult:
+        self.closed = True
+        if self.failure:
+            turn = replace(turn, ok=False, exit_code=1, reason=self.failure.code, phase=self.failure.phase)
+        for key, value in self.states.items():
+            if value != "authorized":
+                continue
+            started = turn.metrics.get("turn_started", turn.ok or turn.reason in AUTO_HEALABLE_REASONS)
+            if key in turn.started_attempt_ids or started:
+                self.states[key] = "started"
+            else:
+                self.states[key] = "unknown" if turn.start_unknown else "unused"
+        reserved = list(self.states)
+        turn = replace(turn, metrics={
+            **turn.metrics, "authorized_attempt_ids": reserved,
+            "started_attempt_ids": [key for key in reserved if self.states[key] == "started"],
+            "unknown_attempt_ids": [key for key in reserved if self.states[key] == "unknown"],
+        })
+        if self.events:
+            for key in reserved[:-1]:
+                self.events.finish(self.repo, TurnResult(False, 1, reason="tier_retry"), self.started, key)
+            event = self.events.finish(self.repo, turn, self.started, reserved[-1] if reserved else None)
+            turn = replace(turn, preflight_event_id=turn.preflight_event_id or event or None)
+        return turn

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from contracts.runner_contract import (
-    WORKER_RECEIPT_SCHEMA, BudgetEnvelope, TurnRequest, TurnResult,
+    WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult,
     escalate_effort, resolve_worker_effort, validate_worker_effort,
 )
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS
@@ -142,7 +142,8 @@ def _export_patch(repo, wt, pending):
 
 
 class SliceRounds:
-    def __init__(self, worker_turn, fence):
+    def __init__(self, worker_turn, fence, worker_events):
+        self.worker_events = worker_events
         self.worker_turn = worker_turn
         self.fence = fence
 
@@ -196,7 +197,7 @@ class SliceRounds:
                     snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
                     budget = _budget.envelope(run, item, request.model, effective, request.max_attempts,
                                               snapshot.contract)
-                _budget.reserve(item, attempt, budget)
+                _budget.prepare(item, attempt, budget)
                 attempt["effort"] = effective
             item["rounds"].append(attempt)
             state.save_run(run)
@@ -254,7 +255,7 @@ class SliceRounds:
             previous = latest(item)
             if previous["round_id"] != attempt["round_id"] or previous["state"] != "started":
                 raise BbxError("round", "ROUND_CONFLICT", sid)
-            _budget.settle(item, attempt)
+            _budget.update_usage(item, attempt)
             item["rounds"][-1] = attempt
             if finished:
                 item["head_sha"] = attempt["head_sha"]
@@ -356,28 +357,32 @@ class SliceRounds:
             run, item, attempt = self._start(request, resume=resume)
             attempt["note"] = note
             attempt.setdefault("findings", findings)
-            ceiling = run["branch_contract"]["max_attempts"]
-            remaining = ceiling is None or item["attempts_used"] < ceiling
-            can_retry = max_attempts >= 2 and remaining and not reverify
+            can_retry = not reverify and attempt["budget"]["max_attempts"] >= 2
             result = self._run_attempt(repo, state, run, item, attempt, track_progress=can_retry)
             timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
             if timed_out:
                 healable = result["fence_ok"] and _round_session(result) and result.get("draft_progress")
             else:
                 healable = result["reason"] in AUTO_HEALABLE_REASONS or result["reason"] == "DELIVERABLES_MISSING"
-            if can_retry and not result["ok"] and healable:
+            remaining = result["budget"]["max_attempts"] - _budget.charged(result) if can_retry else 0
+            if remaining > 0 and not result["ok"] and healable:
                 first = result
                 raised = escalate_effort(first["turn"]["metrics"].get("effort") or first["effort"],
                                          max_effort=first["budget"]["max_effort"])
-                retry = replace(request, expect_round=len(item["rounds"]), continuation=timed_out,
-                                fresh_session=request.fresh_session and not timed_out, effort=raised, work_retry=False)
+                retry = replace(request, max_attempts=remaining, expect_round=len(item["rounds"]),
+                                continuation=timed_out, fresh_session=request.fresh_session and not timed_out,
+                                effort=raised, work_retry=False)
                 run, item, attempt = self._start(retry, resume=True)
                 attempt.update(note=note, findings=_retry_findings(first), auto_heal_from=first["round_id"])
                 result = self._run_attempt(repo, state, run, item, attempt)
             return self._receipt(repo, state, run_id, sid, result, auto_stage)
 
     def _turn(self, repo, state, run, item, attempt, *, track_progress):
-        budget = BudgetEnvelope(**attempt["budget"])
+        def save():
+            self._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
+
+        quota = _budget.WorkerBudget(repo, attempt, save, self.worker_events)
+        budget = quota.budget
         try:
             wt = jj.inspect_worker(state, run, item, self.fence)
             request = TurnRequest(
@@ -385,20 +390,24 @@ class SliceRounds:
                 sandbox="worktree", model=budget.frozen_model, effort=attempt["effort"],
                 instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
                 session_id=attempt["session_id"], budget=budget,
+                reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start,
             )
             with _budget.slot(state, run):
                 before = set(candidate.draft_entries(wt, attempt["base_sha"])) if track_progress else None
+                quota.reserve_attempt()
                 try:
                     turn = self.worker_turn(request)
                 except BbxError as exc:
                     turn = TurnResult(False, exc.exit_code, session_id=request.session_id,
-                                      phase=exc.phase, reason=exc.code, detail=str(exc))
+                                      phase=exc.phase, reason=exc.code, detail=str(exc),
+                                      start_unknown=exc.phase not in ("preflight", "budget", "ledger"))
                 except Exception as exc:
                     turn = TurnResult(False, 75, session_id=request.session_id, reason="TURN_INTERRUPTED",
-                                      detail=str(exc), can_retry_salvage=True)
-                return turn, before
+                                      detail=str(exc), can_retry_salvage=True, start_unknown=True)
         except BbxError as exc:
-            return TurnResult(False, exc.exit_code, phase="preflight", reason=exc.code, detail=str(exc)), None
+            turn = TurnResult(False, exc.exit_code, phase=exc.phase, reason=exc.code, detail=str(exc))
+            before = None
+        return quota.settle(turn), before
 
     def _run_attempt(self, repo, state, run, item, attempt, *, track_progress=False):
         reverify = attempt["dispatch_kind"] == "reverify"
