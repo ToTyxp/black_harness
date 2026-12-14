@@ -60,6 +60,7 @@ CORE_ASSEMBLY = (
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
     "test_codex_confirmation", "test_lead", "test_codex_hook", "test_codex_mode_install",
     "test_wave1a_budget_ledger_scenarios", "test_wave1a_occ_scenarios",
+    "test_wave1b_async_scenarios",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
