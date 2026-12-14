@@ -34,7 +34,6 @@ OPEN_LEASE_STATES: frozenset[str] = frozenset({"ACTIVE", "SUBMITTED", "UNKNOWN",
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
 DEFAULT_COORDINATOR = "agy"
 BRANCH_COORDINATORS = (DEFAULT_COORDINATOR, "codex")
-DEFAULT_BATCH_MAX_ATTEMPTS = 2
 DEFAULT_SLICE_MAX_ATTEMPTS = 1
 DIRTY_PATHS_LIMIT = 20
 VERIFY_TIMEOUT_SEC = 300
@@ -243,21 +242,6 @@ class WorktreeOccPort(Protocol):
     """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
 
     def check_budget(self, contract: BranchContract, model: str | None, effort: str | None, attempts: int) -> None: ...
-
-    def work(
-        self,
-        repo: Path,
-        *,
-        branch: str,
-        goal: str = "",
-        slices: Sequence[Mapping[str, Any]],
-        run_id: Optional[str] = None,
-        model: Optional[str] = None,
-        effort: Optional[str] = None,
-        max_attempts: int = DEFAULT_BATCH_MAX_ATTEMPTS,
-        default_verify_cmd: Optional[str] = None,
-        agy_session_dir: Optional[str] = None,
-    ) -> Mapping[str, Any]: ...
 
     def branch_configure(
         self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,

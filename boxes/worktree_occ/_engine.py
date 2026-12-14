@@ -1,16 +1,15 @@
 """The WorktreeOccPort implementation and scope of each OCC lock."""
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
-from time import monotonic
 from typing import Optional, Tuple
 from uuid import uuid4
 
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
-    DEFAULT_BATCH_MAX_ATTEMPTS, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
+    BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
     WorkerEvents, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
@@ -21,15 +20,12 @@ from . import _lease_state as leases
 from ._leases import LeaseKernel
 from ._rounds import RoundRequest, SliceRounds
 from ._spec import (
-    _bind_spec, _covers_protection, _manifest, _patched_spec, _work_slices, item_for, latest, missing_spec,
+    _bind_spec, _covers_protection, _manifest, _patched_spec, item_for, latest, missing_spec,
     require_open, slice_base, spec_fields, staged_round,
 )
 from ._state import read_json
-from ._status import _compact_work_result, _repository_status
+from ._status import _repository_status
 from .hooks.rules import fold, scope_patterns
-
-
-_HEAD_START_SEC = 1.5
 
 
 def _ids(run_id, slice_id):
@@ -45,56 +41,6 @@ class WorktreeOccEngine(LeaseKernel):
         self._fence = git_fence
 
     check_budget = staticmethod(_budget.check_budget)
-
-    def work(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None, model=None, effort=None,
-             max_attempts=DEFAULT_BATCH_MAX_ATTEMPTS, default_verify_cmd=None,
-             agy_session_dir=None):
-        initialized = self.batch_init(repo, branch=branch, goal=goal, run_id=run_id,
-                                      slices=_work_slices(slices, default_verify_cmd, agy_session_dir))
-        run_id, run = initialized["run_id"], initialized["run"]
-        if run["pending_landing"] is not None:
-            self.land_batch(repo, run_id, handoff=True)
-            run = self.status(repo, run_id)["run"]
-        planned = run["planned_slices"]
-        remaining = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
-        batch = self._run_batch(repo, run_id, remaining, model=model, effort=effort,
-                                max_attempts=max_attempts, work_items=run["slices"],
-                                max_parallel=run["branch_contract"]["max_parallel"])
-        results = {row["slice_id"]: row for row in batch.pop("results")}
-        for sid in planned:
-            if sid not in results:
-                item = run["slices"][sid]
-                attempt = staged_round(item)
-                results[sid] = {**attempt, "ok": True, "run_id": run_id, "slice_id": sid, "staged": True,
-                                "staged_oid": item["staged_oid"], "staged_ref": g.staged_ref(run_id, sid),
-                                "reused_staged": True}
-        run = self.status(repo, run_id)["run"]
-        base_sha, target_ref = run["base_sha"], run["target_ref"]
-        receipt = {**batch, "workspace_timings": {sid: run["slices"][sid]["workspace_timing"] for sid in planned},
-                   "ok": False, "child_wt": run["child_wt"],
-                   "branch": target_ref.removeprefix("refs/heads/"), "target_ref": target_ref,
-                   "base_sha": base_sha, "results": [_compact_work_result(results[sid]) for sid in planned]}
-        failed = [sid for sid in planned if not run["slices"][sid]["staged_oid"]]
-        if failed:
-            receipt["failed_slices"] = failed
-            if len(failed) == len(planned):
-                return receipt
-        try:
-            landed = self.land_batch(repo, run_id, handoff=True)
-        except BbxError as exc:
-            return {**receipt, "phase": exc.phase, "code": exc.code, "reason": exc.code, "error": str(exc)}
-        if not landed["advanced"] or landed.get("partial") or landed.get("conflicted_slices"):
-            return {**receipt, "handoff": landed}
-        head_sha = landed["landed_oid"]
-        assumptions = []
-        for sid in planned:
-            item = run["slices"][sid]
-            worker = next((row["turn"] for row in reversed(item["rounds"])
-                           if row.get("pinned_oid") == item["staged_oid"] and row.get("dispatch_kind") != "reverify"
-                           and row.get("turn", {}).get("worker_state") == "completed" and row["turn"]["ok"]), {})
-            assumptions.extend(worker.get("assumptions", ()))
-        return {**receipt, "ok": True, "head_sha": head_sha, "landed_oid": head_sha, "land": landed,
-                "assumptions": assumptions, **delivery.diff_summary(repo, base_sha, head_sha)}
 
     def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
                          base_specified: bool | None = None, coordinator: str | None = None):
@@ -198,65 +144,10 @@ class WorktreeOccEngine(LeaseKernel):
         repo, state = g.repository(repo)
         return self._rounds.run(RoundRequest(
             repo, state, run_id, slice_id, model=model, effort=effort, auto_stage=auto_stage,
+            work_retry=continue_turn and findings is None and not fresh_session,
             continuation=continue_turn, expect_round=expect_round, note=note, findings=findings,
             max_attempts=max_attempts, fresh_session=fresh_session, rebase_target=rebase_target,
         ))
-
-    def _run_batch(self, repo, run_id, planned, *, model, effort, max_attempts, work_items, max_parallel):
-        start = monotonic()
-        pending_stage = [sid for sid in planned if work_items[sid].get("pending_stage")]
-        repo, state = g.repository(repo)
-
-        def dispatch(sid, *, recover_stage=False):
-            started = monotonic()
-            try:
-                if recover_stage:
-                    receipt = self.reverify_slice(repo, run_id, sid, auto_stage=True,
-                                                  expect_round=len(work_items[sid]["rounds"]))
-                else:
-                    receipt = self._rounds.run(RoundRequest(
-                        repo, state, run_id, sid, model=model, effort=effort, auto_stage=True,
-                        expect_round=len(work_items[sid]["rounds"]) or None, max_attempts=max_attempts, work_retry=True,
-                    ))
-            except BbxError as exc:
-                receipt = {**exc.to_payload(), "run_id": run_id, "slice_id": sid, "reason": exc.code}
-            return receipt, monotonic() - started
-
-        wakeups = 0
-        outcome = {sid: dispatch(sid, recover_stage=True) for sid in pending_stage}
-        workers = [sid for sid in planned if sid not in outcome]
-        if workers:
-            with ThreadPoolExecutor(max_workers=min(len(workers), max_parallel or len(workers))) as pool:
-                futures = {pool.submit(dispatch, workers[0]): workers[0]}
-                if len(workers) > 1:
-                    wait(futures, timeout=_HEAD_START_SEC)
-                    wakeups += 1
-                # An elapsed head start does not release a sibling's write scope.
-                scopes = {sid: work_items[sid]["spec"]["scope"]["allowed"] for sid in workers}
-                for sid in workers[1:]:
-                    conflicts = [future for future, owner in futures.items() if not future.done()
-                                 and any(leases.patterns_overlap(a, b) for a in scopes[sid] for b in scopes[owner])]
-                    if conflicts:
-                        wait(conflicts)
-                    futures[pool.submit(dispatch, sid)] = sid
-                for future in as_completed(futures):
-                    outcome[futures[future]] = future.result()
-                    wakeups += 1
-        results = [outcome[sid][0] for sid in planned]
-        durations = [outcome[sid][1] for sid in planned]
-        wall = monotonic() - start
-        wall_ms = max(0, round(wall * 1000))
-        crit_ms = max(0, round(max(durations, default=0) * 1000))
-        speedup = round(max(0.0, sum(durations)) / wall, 3) if durations and wall_ms > 0 and wall > 0 else 1.0
-        breakers = [result for result in results if
-                    "loop_breaker" in result.get("reason", "").lower()
-                    or result.get("turn", {}).get("metrics", {}).get("loop_breaker")
-                    or result.get("turn", {}).get("metrics", {}).get("loop_breakers_tripped")]
-        return {"ok": all(result["ok"] for result in results), "run_id": run_id, "results": results,
-                "batch_wall_ms": wall_ms, "critical_path_ms": crit_ms,
-                "parallel_speedup_ratio": speedup, "coordinator_wakeups": wakeups,
-                "auto_healed_slices": sum(bool(result.get("auto_healed") and result["ok"]) for result in results),
-                "loop_breakers_tripped": len(breakers)}
 
     def reverify_slice(self, repo: Path, run_id: str, slice_id: str, *, auto_stage=False, expect_round=None, note=""):
         run_id, slice_id = _ids(run_id, slice_id)

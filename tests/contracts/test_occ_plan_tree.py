@@ -71,12 +71,16 @@ class OccPlanTreeExam(OccTestBase):
 
     def test_merge_recovery_updates_parent_then_main_and_gc(self):
         child = self.add_child("plan--one")
-        result = self.engine.work(self.repo, branch="plan--one", run_id="child-run",
-                                  default_verify_cmd="test -f base.txt",
-                                  slices=[{"slice_id": "leaf", "intent": "Add leaf",
-                                           "scope": {"allowed": ["src/**"]}}])
-        self.assertTrue(result["ok"], result)
-        verified = result["head_sha"]
+        receipt = self.engine.submit(
+            self.repo, branch="plan--one", request_id="leaf", run_id="child-run", default_verify_cmd="test -f base.txt",
+            slices=[{"slice_id": "leaf", "intent": "Add leaf", "scope": {"allowed": ["src/**"]}}],
+        )
+        [ticket] = receipt["tickets"]
+        key = ticket["lease_id"]
+        self.engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+        result = self.engine.wait_any(self.repo, branch="plan--one", lease_ids=[key], timeout_sec=0)
+        self.assertEqual(result["state"], "ABSORBED", result)
+        verified = result["landed_oid"]
         worker = Path(self.engine.status(self.repo, "child-run")["run"]["slices"]["leaf"]["wt_real"])
         self.review("plan--one")
         with self.assertRaises(BbxError) as wrong_route:

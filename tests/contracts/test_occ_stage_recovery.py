@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
-from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, complete
+from tests.contracts._occ_test_base import OccTestBase, complete
 from vocab import BbxError
 
 
@@ -27,15 +27,13 @@ class OccStageRecoveryExam(OccTestBase):
             engine.reverify_slice(self.repo, "batch", sid, auto_stage=True, expect_round=1)
         return staged_ref
 
-    def test_work_retry_finishes_pending_stage_without_dispatch_or_verification(self):
+    def test_reverify_finishes_pending_stage_without_dispatch_or_verification(self):
         dispatch = Mock(side_effect=self.edit_worker)
         engine = WorktreeOccEngine(dispatch)
-        options = dict(branch="delivery", run_id="batch",
-                       default_verify_cmd=DEFAULT_VERIFY_CMD,
-                       slices=[{"slice_id": "resume", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
+        run = self.init(engine, "resume")
         staged_ref = _git.staged_ref("batch", "resume")
         with self.interrupt_at_staged_ref(staged_ref), self.assertRaises(KeyboardInterrupt):
-            engine.work(self.repo, **options)
+            engine.run_slice(self.repo, "batch", "resume", auto_stage=True)
         pending = engine.status(self.repo, "batch")["run"]["slices"]["resume"]
         oid = pending["pending_stage"]
         self.assertIsNotNone(oid)
@@ -44,17 +42,17 @@ class OccStageRecoveryExam(OccTestBase):
         dispatch.assert_called_once()
         dispatch.reset_mock()
         with self.verifier() as verify:
-            result = engine.work(self.repo, **options)
+            result = engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=1)
             verify.assert_not_called()
         dispatch.assert_not_called()
         self.assertTrue(result["ok"], result)
-        self.assertTrue(result["results"][0]["resumed_pending_stage"])
-        self.assertEqual(result["results"][0]["staged_oid"], oid)
-        self.assertEqual(result["coordinator_wakeups"], 0)
+        self.assertTrue(result["resumed_pending_stage"])
+        self.assertEqual(result["staged_oid"], oid)
+        engine.land_batch(self.repo, "batch")
         recovered = engine.status(self.repo, "batch")["run"]["slices"]["resume"]
         self.assertIsNone(recovered["pending_stage"])
         self.assertEqual(recovered["rounds"], pending["rounds"])
-        self.assertEqual((Path(result["child_wt"]) / "src/resume.txt").read_text(), "resume\n")
+        self.assertEqual((Path(run["child_wt"]) / "src/resume.txt").read_text(), "resume\n")
 
     def test_reverify_auto_stage_checks_expect_round_before_resuming_pending_stage(self):
         engine = WorktreeOccEngine(self.edit_worker)

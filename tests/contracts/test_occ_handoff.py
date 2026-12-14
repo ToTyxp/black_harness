@@ -127,23 +127,21 @@ class OccHandoffExam(OccTestBase):
                     lines = (child / "src/shared.txt").read_bytes().splitlines()
                     self.assertEqual((lines[2], lines[30]), (b"A" * size, b"B" * size))
 
-    def test_work_returns_partial_landing_for_conflicted_slice(self):
+    def test_handoff_returns_partial_landing_for_conflicted_slice(self):
         def worker(request):
             self.edit(request, destination="src/shared.txt")
             return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)
-        slices = [{"slice_id": sid, "intent": "Write shared file", "scope": {"allowed": ["src/**"]}}
-                  for sid in ("first", "second")]
-        with patch("boxes.worktree_occ._engine._HEAD_START_SEC", 0):
-            result = engine.work(self.repo, branch="delivery", goal="Handoff", run_id="conflict", slices=slices,
-                                 default_verify_cmd="test -f src/shared.txt")
-        self.assertFalse(result["ok"], result)
+        run = self.init(engine, "first", "second", run_id="conflict", command_line="test -f src/shared.txt")
+        for sid in run["planned_slices"]:
+            self.run_and_stage(engine, sid, run_id="conflict")
+        result = engine.land_batch(self.repo, "conflict", handoff=True)
         self.assertEqual(result["run_id"], "conflict")
-        self.assertTrue(result["handoff"]["advanced"])
-        self.assertTrue(result["handoff"]["partial"])
-        self.assertEqual(result["handoff"]["conflicted_slices"], ["second"])
-        self.assertEqual((Path(result["child_wt"]) / "src/shared.txt").read_text(encoding="utf-8"), "first\n")
+        self.assertTrue(result["advanced"])
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["conflicted_slices"], ["second"])
+        self.assertEqual((Path(run["child_wt"]) / "src/shared.txt").read_text(encoding="utf-8"), "first\n")
 
 
 if __name__ == "__main__":

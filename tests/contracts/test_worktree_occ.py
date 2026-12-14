@@ -1,5 +1,6 @@
 """Core worker dispatch, candidate export, scope, and continuation contracts."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shlex
@@ -12,7 +13,7 @@ from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS
+from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
 
@@ -72,7 +73,12 @@ class WorktreeOccExam(OccTestBase):
         with self.assertRaisesRegex(ValueError, "outside allowed"):
             check_path("readme.md", {"allowed": ["*.md"], "protected": []})
 
-    def test_work_lands_single_slice_and_reports_diff_and_assumptions(self):
+    def test_sync_batch_dispatch_is_absent(self):
+        for port in (WorktreeOccPort, WorktreeOccEngine):
+            self.assertFalse(hasattr(port, "work"))
+        self.assertFalse(hasattr(WorktreeOccEngine, "_run_batch"))
+
+    def test_wait_lands_single_slice_and_preserves_assumptions(self):
         session = self.root / "coordinator session"
         session.mkdir()
         (session / "implementation_plan.md").write_text("# Write README\n", encoding="utf-8")
@@ -91,29 +97,32 @@ class WorktreeOccExam(OccTestBase):
             return complete(request, "README.md", assumptions=("README is new",))
 
         engine = WorktreeOccEngine(worker)
-        result = engine.work(
-            self.repo, branch="delivery", goal="Write README", model="exam-model", effort="high",
+        receipt = engine.submit(
+            self.repo, branch="delivery", request_id="readme", model="exam-model", effort="high",
             agy_session_dir=str(session), slices=[{"slice_id": "readme", "intent": "Write README",
                                                   "verify_cmd": "test -f README.md", "scope": {"allowed": ["**"]}}],
         )
-        self.assertTrue(result["ok"], result)
+        [ticket] = receipt["tickets"]
+        key = ticket["lease_id"]
+        job = engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+        self.assertEqual(list(job["turn"]["assumptions"]), ["README is new"])
+        run = engine.status(self.repo, receipt["run_id"])["run"]
         self.assertTrue(engine.resolve_child_worktree(self.repo, "delivery").registered)
-        self.assertEqual(result["branch"], "feat/delivery")
-        self.assertEqual(result["target_ref"], "refs/heads/feat/delivery")
-        self.assertEqual(result["base_sha"], self.base)
-        child = Path(result["child_wt"])
-        self.assertEqual(result["head_sha"], _git.head(child))
-        self.assertEqual(result["landed_oid"], result["head_sha"])
-        self.assertEqual(result["changed_files"], ["README.md"])
-        self.assertIn("README.md", result["diff_stat"])
-        self.assertEqual(result["assumptions"], ["README is new"])
-        self.assertTrue(result["results"][0]["staged"])
-        self.assertEqual(result["land"]["mode"], "handoff")
+        self.assertEqual(run["target_ref"], "refs/heads/feat/delivery")
+        self.assertEqual(run["base_sha"], self.base)
+        child = Path(run["child_wt"])
+        self.assertEqual(_git.head(child), self.base)
+        result = engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=0)
+        self.assertEqual(result["state"], "ABSORBED", result)
+        self.assertEqual(result["landed_oid"], _git.head(child))
+        diff = _delivery.diff_summary(self.repo, self.base, result["landed_oid"])
+        self.assertEqual(diff["changed_files"], ["README.md"])
+        self.assertIn("README.md", diff["diff_stat"])
         self.assertEqual(_git.head(self.repo), self.base)
         self.assertEqual(_delivery.diff_summary(self.repo, self.base, self.base),
                          {"changed_files": [], "diff_stat": ""})
 
-    def test_work_compacts_successful_auto_heal_and_preserves_failed_stage_diagnostics(self):
+    def test_auto_heal_preserves_verify_output_and_failed_stage_diagnostics(self):
         tail = "日志" * WORK_VERIFY_PASS_TAIL_CHARS + "last line\n"
 
         def worker(request):
@@ -136,15 +145,10 @@ class WorktreeOccExam(OccTestBase):
 
         for run_id, ok in (("stage-failure", False), ("recovered", True)):
             with self.subTest(run_id=run_id), patch.object(_git, "publish_ref", side_effect=fail_stage):
-                result = engine.work(self.repo, branch="delivery", goal="Heal", run_id=run_id, slices=[{
-                    "slice_id": "heal", "intent": "Write a file", "scope": {"allowed": ["src/**"]},
-                    "verify_cmd": f"printf '%s' {shlex.quote(tail)}",
-                }])
-                [row] = result["results"]
-                self.assertIs(result["ok"], ok, result)
+                self.init(engine, "heal", run_id=run_id, command_line=f"printf '%s' {shlex.quote(tail)}")
+                row = engine.run_slice(self.repo, run_id, "heal", auto_stage=True, max_attempts=2)
                 self.assertIs(row["ok"], ok)
                 self.assertTrue(row["verify"]["ok"], row)
-                self.assertNotIn("spec", row)
                 self.assertEqual((row["spec_version"], row["auto_heal_from"]), (1, "r1"))
                 output = row["verify"]["output_tail"]
                 item = engine.status(self.repo, run_id, "heal")["run"]["slices"]["heal"]
@@ -152,16 +156,14 @@ class WorktreeOccExam(OccTestBase):
                 self.assertEqual(attempt["spec"], item["spec"])
                 self.assertEqual(attempt["verify"]["output_tail"], tail)
                 self.assertEqual(json.loads(attempt["findings"])["reason"], "DELIVERABLES_MISSING")
+                self.assertEqual(output, tail)
+                self.assertEqual(row["findings"], attempt["findings"])
                 if ok:
-                    prefix = "...(truncated)\n"
-                    self.assertNotIn("findings", row)
-                    self.assertEqual(output, prefix + tail[-(WORK_VERIFY_PASS_TAIL_CHARS - len(prefix)):])
+                    self.assertTrue(row["staged"])
                 else:
                     self.assertEqual(row["reason"], "STAGE_FAILED")
-                    self.assertEqual(row["findings"], attempt["findings"])
-                    self.assertEqual(output, tail)
 
-    def test_work_dispatches_flat_and_nested_specs_with_defaults_and_verify_override(self):
+    def test_submit_dispatches_flat_and_nested_specs_with_defaults_and_verify_override(self):
         barrier = Barrier(3, timeout=8)
         default = "test -f base.txt"
         explicit = "test -f src/override.txt"
@@ -186,24 +188,29 @@ class WorktreeOccExam(OccTestBase):
         ]
         for entry in slices:
             entry.get("spec", entry)["scope"] = {"allowed": [f"src/{entry['slice_id']}.txt"]}
-        result = engine.work(self.repo, branch="delivery", goal="Parallel work", slices=slices,
-                             default_verify_cmd=default, agy_session_dir=session)
-        self.assertTrue(result["ok"], result)
-        self.assertEqual([row["slice_id"] for row in result["results"]], ["flat", "nested", "override"])
-        self.assertEqual(result["changed_files"], ["src/flat.txt", "src/nested.txt", "src/override.txt"])
-        self.assertEqual(result["assumptions"], ["flat", "nested", "override"])
-        self.assertEqual(result["coordinator_wakeups"], 4)
-        self.assertGreaterEqual(result["batch_wall_ms"], result["critical_path_ms"])
-        self.assertGreater(result["parallel_speedup_ratio"], 0)
+        receipt = engine.submit(self.repo, branch="delivery", request_id="parallel", slices=slices,
+                                default_verify_cmd=default, agy_session_dir=session)
+        tickets = receipt["tickets"]
+        self.assertEqual([t["slice_id"] for t in tickets], ["flat", "nested", "override"])
+        with ThreadPoolExecutor(3) as pool:
+            jobs = [pool.submit(engine.run_job, self.repo, lease_id=t["lease_id"], generation=t["generation"])
+                    for t in tickets]
+            for ticket, job in zip(tickets, jobs):
+                self.assertEqual(list(job.result()["turn"]["assumptions"]), [ticket["slice_id"]])
+        for ticket in tickets:
+            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket["lease_id"]], timeout_sec=0)
+            self.assertEqual(result["state"], "ABSORBED", result)
+        diff = _delivery.diff_summary(self.repo, self.base, result["landed_oid"])
+        self.assertEqual(diff["changed_files"], ["src/flat.txt", "src/nested.txt", "src/override.txt"])
         self.assertEqual(slices[1]["spec"]["verify_cmd"], "  ")
 
-    def test_work_rejects_slice_overrides_of_the_batch_session(self):
+    def test_submit_rejects_slice_overrides_of_the_batch_session(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         spec = {"intent": "Write a file", "agy_session_dir": str(self.root / "override")}
         for item in ({"slice_id": "flat", **spec}, {"slice_id": "nested", "spec": spec}):
             with self.subTest(slice_id=item["slice_id"]), self.assertRaises(BbxError) as caught:
-                engine.work(self.repo, branch="delivery", goal="Work", slices=[item],
-                            agy_session_dir=str(self.root / "coordinator"))
+                engine.submit(self.repo, branch="delivery", request_id="override", slices=[item],
+                              agy_session_dir=str(self.root / "coordinator"))
             self.assertEqual((caught.exception.phase, caught.exception.code), ("spec", "BAD_SLICE_SPEC"))
         self.assertFalse(engine.resolve_child_worktree(self.repo, "delivery").registered)
         self.assertEqual(engine.status(self.repo)["runs"], [])

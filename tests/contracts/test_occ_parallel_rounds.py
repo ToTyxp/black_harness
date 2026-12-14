@@ -3,9 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
-from threading import Barrier, Event
+from threading import Barrier
 import unittest
-from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
@@ -13,7 +12,8 @@ from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
 from contracts.model_policy import resolve_role_turn_policy
 from contracts.runner_contract import TurnResult
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from vocab import BbxError
 
 
 class OccParallelRoundsExam(OccTestBase):
@@ -78,45 +78,34 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(merged, engine.merge_main(self.repo, "feat/delivery", landed["landed_oid"]))
         self.assertEqual(len(engine.gc(self.repo, apply=True)["removed_clones"]), 2)
 
-    def test_work_head_start_is_bounded_and_scorecard_preserves_slice_errors(self):
-        first = Event()
+    def test_parallel_jobs_isolate_worker_failure_and_reject_incomplete_batch(self):
         siblings = Barrier(2, timeout=12)
 
         def worker(request):
-            sid = parsed_prompt(request)["slice_id"]
-            if sid == "head":
-                if first.is_set():
-                    return complete(request)
-                self.edit(request)
-                first.set()
-                return complete(request, session_id="head-session")
-            self.assertTrue(first.is_set())
             siblings.wait()
-            if sid == "breaker":
+            if parsed_prompt(request)["slice_id"] == "breaker":
                 return TurnResult(False, 75, reason="TURN_LOOP_BREAKER")
-            self.edit(request)
-            return complete(request)
+            return self.edit_worker(request)
 
         engine = WorktreeOccEngine(worker)
-        run = self.init(engine, "head", "broken", "breaker", "sibling")
-        slices = [{"slice_id": sid, "spec": run["manifest"][sid]} for sid in run["planned_slices"]]
-        engine.update_spec(self.repo, "batch", "broken", patch={"verify_cmd": ""})
-        for sid in ("breaker", "sibling"):
-            engine.update_spec(self.repo, "batch", sid, patch={"scope": {"allowed": [f"src/{sid}.txt"]}})
-        with self.verifier(side_effect=[5, 0, 0]), patch("boxes.worktree_occ._engine._HEAD_START_SEC", 30):
-            result = engine.work(self.repo, branch="delivery", goal="Exam", run_id="batch", slices=slices)
-        self.assertFalse(result["ok"])
-        self.assertEqual([row["slice_id"] for row in result["results"]], ["head", "broken", "breaker", "sibling"])
-        self.assertEqual([row["reason"] for row in result["results"]],
-                         ["", "SPEC_INCOMPLETE", "TURN_LOOP_BREAKER", ""])
-        self.assertEqual(result["loop_breakers_tripped"], 1)
-        self.assertEqual(result["auto_healed_slices"], 1)
-        self.assertEqual(result["coordinator_wakeups"], 5)
-        self.assertGreaterEqual(result["batch_wall_ms"], result["critical_path_ms"])
-        self.assertLess(result["batch_wall_ms"], 30000)
-        self.assertGreater(result["parallel_speedup_ratio"], 0)
+        slices = [{"slice_id": sid, "intent": "Write a file", "scope": {"allowed": [f"src/{sid}.txt"]},
+                   "verify_cmd": "test -f base.txt"} for sid in ("breaker", "sibling")]
+        with self.assertRaises(BbxError) as error:
+            engine.submit(self.repo, branch="delivery", request_id="bad",
+                          slices=[*slices, {"slice_id": "broken", "scope": {"allowed": ["other"]}}])
+        self.assertEqual(error.exception.code, "SPEC_INCOMPLETE")
+        self.assertFalse(engine.open_leases(self.repo, "delivery"))
+        receipt = engine.submit(self.repo, branch="delivery", request_id="parallel", slices=slices)
+        tickets = receipt["tickets"]
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(engine.run_job, self.repo, lease_id=t["lease_id"], generation=t["generation"])
+                    for t in tickets]
+            self.assertEqual([job.result()["reason"] for job in jobs], ["TURN_LOOP_BREAKER", ""])
+        for ticket, expected in zip(tickets, ("ESCALATED", "ABSORBED")):
+            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket["lease_id"]], timeout_sec=0)
+            self.assertEqual(result["state"], expected, result)
 
-    def test_work_reports_dirty_child_and_retries_landing_without_dispatch(self):
+    def test_dirty_child_retries_landing_without_dispatch(self):
         calls = []
 
         def worker(request):
@@ -129,24 +118,18 @@ class OccParallelRoundsExam(OccTestBase):
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         dirty = child / "untracked.txt"
         dirty.write_text("local change\n", encoding="utf-8")
-        options = dict(branch="delivery", goal="Land", run_id="dirty", default_verify_cmd=DEFAULT_VERIFY_CMD,
-                       slices=[{"slice_id": "ready", "intent": "Write a file", "scope": {"allowed": ["src/**"]}}])
-        failed = engine.work(self.repo, **options)
-        self.assertFalse(failed["ok"], failed)
-        self.assertEqual((failed["phase"], failed["code"], failed["reason"]),
-                         ("land", "DIRTY_WORKTREE", "DIRTY_WORKTREE"))
-        self.assertEqual((failed["run_id"], failed["child_wt"], failed["error"]), ("dirty", str(child), str(child)))
-        self.assertTrue(failed["results"][0]["staged"])
+        self.init(engine, "ready", run_id="dirty")
+        staged = self.run_and_stage(engine, "ready", run_id="dirty")
+        with self.assertRaises(BbxError) as failed:
+            engine.land_batch(self.repo, "dirty", handoff=True)
+        self.assertEqual(failed.exception.code, "DIRTY_WORKTREE")
+        self.assertEqual(str(failed.exception), str(child))
         self.assertEqual(_git.head(child), self.base)
-        state = self.repo_state
-        stored = state.run("dirty")
-        stored["manifest"]["ready"].update(acceptance=[], disambiguation=[])
-        state.save_run(stored)
         dirty.unlink()
-        result = engine.work(self.repo, **options)
-        self.assertTrue(result["ok"], result)
+        result = engine.land_batch(self.repo, "dirty", handoff=True)
+        self.assertEqual(result["slice_heads"]["ready"], staged["staged_oid"])
+        self.assertEqual(_git.head(child), result["landed_oid"])
         self.assertEqual(calls, [self.base])
-        self.assertEqual(result["coordinator_wakeups"], 0)
 
 
 if __name__ == "__main__":

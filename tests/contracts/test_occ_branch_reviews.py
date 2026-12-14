@@ -49,15 +49,20 @@ class OccBranchReviewArchiveExam(OccTestBase):
                 self.assertEqual(case.contract.gate, contract.gate)
                 return engine.commit_branch_review(self.repo, case, {"verdict": verdict, "intent_aligned": True})
 
-        def work(sid):
-            result = engine.work(self.repo, branch="delivery", run_id=sid, default_verify_cmd="test -f base.txt",
-                                 slices=[{"slice_id": sid, "scope": {"allowed": ["src/**"],
-                                                                    "protected": ["src/protected.txt"]}}])
-            self.assertTrue(result["ok"], result)
+        def deliver(sid):
+            receipt = engine.submit(
+                self.repo, branch="delivery", request_id=sid, run_id=sid, default_verify_cmd="test -f base.txt",
+                slices=[{"slice_id": sid, "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]}}],
+            )
+            [ticket] = receipt["tickets"]
+            key = ticket["lease_id"]
+            engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=0)
+            self.assertEqual(result["state"], "ABSORBED", result)
             return prompts[-1]
 
         issues = review("ISSUES_FOUND")
-        repair = work("repair")
+        repair = deliver("repair")
         self.assertEqual(repair["prior_review"], issues.out_path)
         self.assertEqual(repair["plan"], str(plan))
         self.assertEqual(repair["agy_session_dir"], str(self.root))
@@ -69,10 +74,10 @@ class OccBranchReviewArchiveExam(OccTestBase):
         self.assertEqual(repair["scope"]["protected"], ["src/protected.txt", "base.txt"])
         self.assertNotIn("goal", repair)
         review("PASS")
-        self.assertNotIn("prior_review", work("feature"))
+        self.assertNotIn("prior_review", deliver("feature"))
         review("ISSUES_FOUND")
         engine.branch_configure(self.repo, "delivery", replace(contract, gate="test -d src"))
-        self.assertNotIn("prior_review", work("new-contract"))
+        self.assertNotIn("prior_review", deliver("new-contract"))
         self.assertEqual(plan.read_text(encoding="utf-8"), "# Delivery\n")
 
     def test_review_requires_clean_checkout_and_reports_freshness(self):
