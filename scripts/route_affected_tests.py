@@ -56,6 +56,7 @@ CORE_ASSEMBLY = (
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
     "test_codex_confirmation", "test_lead", "test_codex_hook", "test_codex_mode_install",
+    "test_wave1a_budget_ledger_scenarios", "test_wave1a_occ_scenarios",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
@@ -63,7 +64,8 @@ BOX_TESTS = {
     "worktree_occ": (
         (
             "test_worktree_occ", "test_occ_branch_binding", "test_occ_branch_reviews",
-            "test_occ_branch_snapshot", "test_occ_coordinator", "test_occ_delivery_merge", "test_occ_handoff",
+            "test_occ_branch_snapshot", "test_occ_budget", "test_occ_candidates",
+            "test_occ_coordinator", "test_occ_delivery_merge", "test_occ_handoff",
             "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
             "test_occ_verifier", "test_codex_runner",
@@ -82,7 +84,7 @@ BOX_TESTS = {
         ("test_fact_ledger",),
         (
             "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_handoff",
-            "test_assembly_hooks_and_observer", "test_assembly_observer_ledger",
+            "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_wave1a_budget_ledger_scenarios",
         ),
     ),
     "conductor": (
