@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import SCORECARD_METRICS, SHARED_CONTENT, SHARED_FILE, git, ledger_rows
+from tests.assembly.test_assembly_branch_review import review_for_merge
 
 
 class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
@@ -23,6 +24,8 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.init_repo(repo, {SHARED_FILE: SHARED_CONTENT})
         branch = "feat/handoff"
         run_id = "handoff"
+        self._local_bbx(rt, "branch", str(repo), "--branch", branch,
+                        "--goal", "Combine both edits", "--gate", f"grep -Fxq 'left+right' {SHARED_FILE}")
         slices = [
             {
                 "slice_id": sid,
@@ -81,6 +84,7 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertIn("+right\n", prior_patch.read_text(encoding="utf-8"))
         final = self._local_bbx(rt, "land-batch", str(repo), run_id, "--handoff")
         self.assertFalse(final["partial"])
+        review_for_merge(self, repo, branch, final["landed_oid"])
         self._local_bbx(rt, "merge-main", str(repo), branch, final["landed_oid"])
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final["landed_oid"])
         self.assertEqual((repo / SHARED_FILE).read_text(encoding="utf-8").splitlines()[2], "left+right")

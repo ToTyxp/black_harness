@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from unittest.mock import patch
 
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
+from tests.assembly.test_assembly_branch_review import review_for_merge
 from vocab import BbxError
 
 
@@ -148,6 +150,11 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             },
         ]
         branch = "feat/parallel-smoke"
+        code, registered = self._run_bbx(
+            "branch", str(repo), "--branch", branch, "--goal", "Deliver both modules",
+            "--gate", "test -f mod_a/hello.py && test -f mod_b/world.py",
+        )
+        self.assertEqual(code, 0, registered)
         code, work = self._run_bbx(
             "work", str(repo), "--branch", branch,
             "--slices", "-", "--protect", '["README.md", "README.md"]',
@@ -189,6 +196,8 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                 decision = json.loads(out)
                 self.assertEqual(decision["decision"], expected, decision)
 
+        with patch.dict(os.environ, self._env()):
+            review_for_merge(self, repo, branch, verified_sha)
         code, merged = self._run_bbx("merge-main", str(repo), branch, verified_sha, "--cleanup")
         self.assertEqual(code, 0, merged)
         self.assertTrue((repo / "mod_a/hello.py").is_file())

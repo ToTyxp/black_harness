@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
+from tests.assembly.test_assembly_branch_review import review_for_merge
 
 
 class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
@@ -19,6 +20,9 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         start = self.init_repo(repo, {".gitignore": "node_modules/\ndist/\n"})
         branch, run_id, slice_id = "feat/blocked", "blocked", "s1"
         target = "ready.txt"
+        verify_cmd = f"grep -qx 'delivered {target}' {target}"
+        self._local_bbx(rt, "branch", str(repo), "--branch", branch,
+                        "--goal", f"Deliver {target}", "--gate", verify_cmd)
         work = self._local_bbx(
             rt, "work", str(repo), "--branch", branch, "--run-id", run_id,
             "--intent", f"SLICE_TARGET={target} BLOCK_WITH_IGNORED_ARTIFACTS",
@@ -70,7 +74,6 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
                 if expected == "deny":
                     self.assertIn("slice worktrees are read-only", decision["reason"])
 
-        verify_cmd = f"grep -qx 'delivered {target}' {target}"
         updated = self._local_bbx(
             rt, "update-spec", str(repo), run_id, slice_id, "--patch", json.dumps({"verify_cmd": verify_cmd}),
         )
@@ -88,6 +91,7 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertFalse(landed["partial"], landed)
         self.assertEqual(landed["mode"], "handoff")
         landed_oid = landed["landed_oid"]
+        review = review_for_merge(self, repo, branch, landed_oid)
         self._local_bbx(rt, "merge-main", str(repo), branch, landed_oid)
         self.assertEqual(git(repo, "symbolic-ref", "--short", "HEAD").stdout.strip(), "main")
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), landed_oid)
@@ -97,4 +101,5 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertFalse(any((repo / path).exists() for path in artifacts))
 
         rows = ledger_rows(self.log_dir)[len(before):]
-        self.assertEqual([row for row in rows if row["component"] == "codex_runner"], [])
+        self.assertEqual([row["event_id"] for row in rows if row["component"] == "codex_runner"],
+                         [review["preflight_event_id"]])

@@ -11,8 +11,21 @@ from unittest.mock import patch
 
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fake_codex_server import commit_file
-from tests.assembly.fixtures import git
+from tests.assembly.fixtures import commit, git
+from tests.contracts._occ_test_base import complete
+
+
+def review_for_merge(case: _assembly_test_base.RuntimeTestBase, repo: Path, branch: str, verified_sha: str) -> dict:
+    """Run the frozen gate and archive an aligned model response for the expected tip."""
+    aligned_pass = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
+    with (patch("tempfile.tempdir", str(case.tmp)),
+          patch.object(case.runtime.runner, "run_turn", return_value=aligned_pass) as reviewer):
+        review = case._local_bbx(case.runtime, "review", str(repo), "--branch", branch)
+        reviewer.assert_called_once()
+    case.assertTrue(review["frozen_objective_reviewed"])
+    case.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
+                     ("PASS", True, verified_sha))
+    return review
 
 
 class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
@@ -60,8 +73,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual(envelope["agy_session_dir"], str(session))
                 self.assertNotIn("agy_session_dir_instructions", envelope)
                 (cwd / "feature.txt").write_text("verified\n", encoding="utf-8")
-                commit_file(cwd, "feature.txt", envelope["slice_id"])
-                return TurnResult(True, 0, worker_state="completed")
+                return complete(request, "feature.txt")
 
             self.assertEqual(request.sandbox, "cow")
             self.assertNotEqual(cwd, Path(request.repo))
@@ -121,8 +133,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual(envelope["scope"]["protected"], ["README.md"])
                 filename = envelope["slice_id"] + ".txt"
                 (cwd / filename).write_text(filename + "\n", encoding="utf-8")
-                commit_file(cwd, filename, envelope["slice_id"])
-                return TurnResult(True, 0, worker_state="completed")
+                return complete(request, filename)
             self.assertEqual(envelope["gate_verified"], {"ok": True, "command": gate, "exit_code": 0})
             return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
 
@@ -170,8 +181,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         def worker(request: TurnRequest) -> TurnResult:
             cwd = Path(request.cwd)
             (cwd / "standalone.txt").write_text("delivered\n", encoding="utf-8")
-            commit_file(cwd, "standalone.txt", json.loads(request.prompt)["slice_id"])
-            return TurnResult(True, 0, worker_state="completed")
+            return complete(request, "standalone.txt")
 
         with patch.object(rt.runner, "run_turn", side_effect=worker):
             work = self._local_bbx(rt, "work", *args, "--intent", "Deliver standalone.txt", "--plan", str(plan),
@@ -451,7 +461,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(reviewed["round"], full["round"] + 1)
         self.assertEqual(json.loads(Path(reviewed["out_path"]).read_bytes())["verdict"], "ISSUES_FOUND")
 
-    def test_tree_review_falls_back_when_parent_plan_changes_before_merge(self) -> None:
+    def test_parent_plan_change_requires_child_review_before_merge(self) -> None:
         repo = self.tmp / "plan-tree"
         self.init_repo(repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -460,28 +470,37 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         plan.write_bytes(original)
         rt = self.runtime
         trunk_args = (str(repo), "--branch", "feat/tree")
-        child_args = (str(repo), "--branch", "feat/tree--child")
+        child_branch = "feat/tree--child"
         trunk = self._local_bbx(rt, "branch", *trunk_args, "--plan", str(plan), "--gate", "test -s feature.txt")
-        child = Path(self._local_bbx(rt, "branch", *child_args, "--base", "feat/tree",
+        child = Path(self._local_bbx(rt, "branch", str(repo), "--branch", child_branch, "--base", "feat/tree",
                                      "--goal", "Deliver feature.txt", "--gate", "test -s feature.txt")["child_wt"])
         (child / "feature.txt").write_text("feature\n", encoding="utf-8")
         git(child, "add", "feature.txt")
-        git(child, "commit", "-m", "Deliver feature")
-        aligned_pass = TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
-        with patch.object(rt.runner, "run_turn", return_value=aligned_pass):
-            child_review = self._local_bbx(rt, "review", *child_args)
+        head = commit(child, "-m", "Deliver feature")
+        child_review = review_for_merge(self, repo, child_branch, head)
         self.assertEqual(child_review["parent_instance_id"], trunk["instance_id"])
         self.assertEqual(child_review["parent_contract_version"], trunk["contract_version"])
         self.assertEqual(child_review["parent_plan_sha256"], sha256(original).hexdigest())
         self.assertIsNone(child_review["plan_sha256"])
 
         plan.write_bytes(b"Integrate feature.txt and extra.txt.\n")
-        merged = self._local_bbx(rt, "merge-branch", str(repo), "feat/tree--child", child_review["reviewed_sha"])
-        self.assertIs(merged["merged_child"]["review_passed"], False)
+        digest = sha256(plan.read_bytes()).hexdigest()
+        merge_args = ("merge-branch", str(repo), child_branch, head)
+        rejected = self._local_bbx(rt, *merge_args, expected_code=1)
+        self.assertEqual(rejected["code"], "DELIVERY_REVIEW_REQUIRED")
+        self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout.strip(), child_review["base_sha"])
+
+        renewed = review_for_merge(self, repo, child_branch, head)
+        self.assertEqual(renewed["parent_plan_sha256"], digest)
+        merged = self._local_bbx(rt, *merge_args)
+        self.assertTrue(merged["merged_child"]["review_passed"])
+        self.assertEqual(merged["merged_child"]["parent_plan_sha256"], digest)
+        self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout.strip(), head)
+
         issues = TurnResult(True, 0, raw_text='{"verdict":"ISSUES_FOUND","intent_aligned":false}')
         with patch.object(rt.runner, "run_turn", return_value=issues) as run:
-            reviewed = self._local_bbx(rt, "review", *trunk_args)
+            reviewed = self._local_bbx(rt, "review", *trunk_args, "--focus", "Check for extra.txt")
             run.assert_called_once()
-        self.assertEqual(reviewed["reviewed_sha"], child_review["reviewed_sha"])
+        self.assertEqual(reviewed["reviewed_sha"], head)
         self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
         self.assertFalse(reviewed["gate_only_refresh"])
