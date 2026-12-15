@@ -30,6 +30,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
         shutil.copy2(REPO_ROOT / "model-policy.json", cls.release_repo)
         shutil.copy2(REPO_ROOT / "review-policy.json", cls.release_repo)
+        shutil.copy2(REPO_ROOT / "guard-policy.json", cls.release_repo)
         # Exercise the historical config lookup in a commit with the required model policy.
         container = cls.release_repo / "assembly/container.py"
         current = container.read_text(encoding="utf-8")
@@ -135,14 +136,32 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
 
-    def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
-        sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
-        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
-            # Tree-only checkouts retain coverage of the historical pool lookup.
-            return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
+    def test_rollback_rejects_damaged_guard_policy_before_cutover(self) -> None:
+        releases = self.publish_root / "releases"
+        self._run_publisher(releases, "--target-sha", self.second_release)
+        target = build_release_snapshot(self.release_repo, releases, self.first_release, from_git=True)
+        policy = target / "bbx-runtime/guard-policy.json"
+        self.assertEqual(policy.read_bytes(), (REPO_ROOT / policy.name).read_bytes())
+        self.assertEqual(policy.stat().st_mode & 0o777, 0o444)
+        policy.chmod(0o644)
+        policy.write_text("{}", encoding="utf-8")
+        policy.chmod(0o444)
+        for error in ("Invalid guard policy", "Missing release file: bbx-runtime/guard-policy.json"):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(ValueError, error):
+                    validate_release_snapshot(target)
+                result = self._run_publisher(releases, "--rollback", target.name, check=False)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(error, result.stderr)
+                self.assertEqual((releases / "current").resolve(), releases / self.second_release)
+            if policy.exists():
+                policy.parent.chmod(0o755)
+                policy.unlink()
+                policy.parent.chmod(0o555)
 
+    def _build_historical_snapshot(self, rel_dir: Path, sha: str) -> Path:
         # Export with the historical builder so the snapshot has its original contract.
-        source = self.tmp / "pre-rename"
+        source = self.tmp / sha
         source.mkdir()
         _extract_git_commit_tree(REPO_ROOT, sha, source)
         subprocess.run(
@@ -152,6 +171,29 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             cwd=source, check=True, timeout=15,
         )
         snapshot = rel_dir / sha
+        self.assertFalse((snapshot / "bbx-runtime/guard-policy.json").exists())
+        validate_release_snapshot(snapshot, rollback=True)
+        with self.assertRaisesRegex(ValueError, "guard-policy.json"):
+            validate_release_snapshot(snapshot)
+        return snapshot
+
+    def test_rollback_to_pre_guard_snapshot_with_review_policy(self) -> None:
+        sha = "b4a06db3a4cbdb48bd3b3c776a1642a2bc8b1dc5"
+        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            self.skipTest("Historical commit unavailable in tree-only checkout")
+        releases = self.publish_root / "releases"
+        snapshot = self._build_historical_snapshot(releases, sha)
+        self.assertTrue((snapshot / "bbx-runtime/review-policy.json").is_file())
+        self._run_publisher(releases, "--target-sha", self.first_release)
+        self._run_publisher(releases, "--rollback", sha)
+        self.assertEqual((releases / "current").resolve(), snapshot)
+
+    def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
+        sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
+        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            # Tree-only checkouts retain coverage of the historical pool lookup.
+            return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
+        snapshot = self._build_historical_snapshot(rel_dir, sha)
         self.assertFalse((snapshot / "bbx-runtime/model-policy.json").exists())
         self.assertFalse((snapshot / "bbx-runtime/contracts/model_policy.py").exists())
         return snapshot

@@ -160,15 +160,58 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(os.readlink(current), str(self.snap_a))
 
     def test_release_requires_policy_in_pinned_source(self):
-        source = self.tmp / "source"
-        sha = self.init_repo(source, {"assembly/bbx_cli.py": ""})
-        (source / "model-policy.json").write_bytes((REPO_ROOT / "model-policy.json").read_bytes())
         releases = self.tmp / "pinned"
-        with self.assertRaises(BbxError) as raised:
-            build_release_snapshot(source, releases, sha, from_git=True)
-        self.assertEqual(raised.exception.code, "MISSING_SOURCE_FILE")
-        self.assertIn("model-policy.json", raised.exception.message)
-        self.assertFalse((releases / sha).exists())
+        policies = ("model-policy.json", "review-policy.json", "guard-policy.json")
+        for missing in policies:
+            with self.subTest(missing=missing):
+                source = self.tmp / f"source-{missing}"
+                files = {name: (REPO_ROOT / name).read_text(encoding="utf-8") for name in policies if name != missing}
+                sha = self.init_repo(source, {"assembly/bbx_cli.py": "", **files})
+                (source / missing).write_bytes((REPO_ROOT / missing).read_bytes())
+                with self.assertRaises(BbxError) as raised:
+                    build_release_snapshot(source, releases, sha, from_git=True)
+                self.assertEqual(raised.exception.code, "MISSING_SOURCE_FILE")
+                self.assertIn(missing, raised.exception.message)
+                self.assertFalse((releases / sha).exists())
+
+    def test_conductor_rules_follow_snapshot_guard_policy(self) -> None:
+        self._use_local_snapshot()
+        policy = self.snap_a / "bbx-runtime/guard-policy.json"
+        data = json.loads(policy.read_text(encoding="utf-8"))
+        names = data["host_confirmation"]["release_rule_files"]
+        original = names[0]
+        names[0] = "CUSTOM.md"
+        policy.chmod(0o644)
+        policy.write_text(json.dumps(data), encoding="utf-8")
+        policy.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "CUSTOM.md"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+        rules = self.snap_a / "bbx-conductor/rules"
+        rules.chmod(0o755)
+        (rules / original).rename(rules / names[0])
+        rules.chmod(0o555)
+        validate_release_snapshot(self.snap_a)
+        validate_release_snapshot(self.snap_a, rollback=True)
+
+    def test_guard_rollback_requires_a_pre_policy_contract_to_omit_policy(self) -> None:
+        self._use_local_snapshot()
+        runtime = self.snap_a / "bbx-runtime"
+        runtime.chmod(0o755)
+        (runtime / "guard-policy.json").unlink()
+        runtime.chmod(0o555)
+        contract = runtime / "contracts/guard_contract.py"
+        for source in ("GUARD_POLICY_VERSION = 1", "def load_guard_policy(): pass"):
+            with self.subTest(source=source):
+                contract.chmod(0o644)
+                contract.write_text(source, encoding="utf-8")
+                contract.chmod(0o444)
+                with self.assertRaisesRegex(ValueError, "guard-policy.json"):
+                    validate_release_snapshot(self.snap_a, rollback=True)
+        contract.parent.chmod(0o755)
+        contract.unlink()
+        contract.parent.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "guard_contract.py"):
+            validate_release_snapshot(self.snap_a, rollback=True)
 
     def test_snapshot_requires_its_own_valid_model_policy(self):
         self._use_local_snapshot()

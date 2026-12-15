@@ -16,6 +16,7 @@ from assembly._defaults import HOOK_TIMEOUT_SEC
 from assembly.bbx_mcp import _read_contract_version
 from boxes.security_guard import RELEASE_RULE_FILES
 from contracts.cli_contract import MCP_HOST_TIMEOUT_SEC
+from contracts.guard_contract import GUARD_POLICY_PATH, load_guard_policy
 from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.review_contract import REVIEW_POLICY_PATH, load_review_policy
 from vocab import BbxError, parse_commit_oid
@@ -215,7 +216,7 @@ def build_release_snapshot(
                 (rt_dir / "mcp_config.json").write_text(
                     json.dumps(RUNTIME_MCP_CONFIG, indent=2) + "\n", encoding="utf-8"
                 )
-                for name in (MODEL_POLICY_PATH.name, REVIEW_POLICY_PATH.name):
+                for name in (MODEL_POLICY_PATH.name, REVIEW_POLICY_PATH.name, GUARD_POLICY_PATH.name):
                     policy = src_root / name
                     if policy.is_symlink() or not policy.is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Expected regular {name} in {oid}")
@@ -307,19 +308,34 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
             if mode & 0o222:
                 raise ValueError(f"Writable entry forbidden inside immutable snapshot: {entry}")
 
+    runtime = root / "bbx-runtime"
+    guard_contract = runtime / "contracts/guard_contract.py"
+    guard_policy = runtime / GUARD_POLICY_PATH.name
+    if not guard_contract.is_file():
+        raise ValueError(f"Missing release file: {guard_contract.relative_to(root)}")
+    # Only a rollback to a contract predating the policy may omit it.
+    if rollback and not guard_policy.exists():
+        source = guard_contract.read_text(encoding="utf-8")
+        if "GUARD_POLICY_VERSION" in source or "load_guard_policy" in source:
+            raise ValueError(f"Missing release file: {guard_policy.relative_to(root)}")
+        expected_rules = set(RELEASE_RULE_FILES)
+    else:
+        if not guard_policy.is_file():
+            raise ValueError(f"Missing release file: {guard_policy.relative_to(root)}")
+        expected_rules = set(load_guard_policy(guard_policy).host_confirmation.release_rule_files)
+
     conductor = root / "bbx-conductor"
     if list(conductor.rglob("*.py")):
         raise ValueError("bbx-conductor snapshot must contain zero Python files")
     rules_dir = conductor / "rules"
-    expected_rules = set(RELEASE_RULE_FILES)
-    if not rules_dir.is_dir() or {p.name for p in rules_dir.iterdir()} != expected_rules:
+    rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
+    if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
     for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
 
-    runtime = root / "bbx-runtime"
     # Only a historical V10 CLI may be rolled back without a detached job host.
     version = _read_contract_version(runtime / "bin/bbx")
     if not (rollback and version and version.startswith("10.")):
