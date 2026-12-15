@@ -32,11 +32,16 @@ def _source(raw: str | None, flag: str) -> str | None:
     return str(path)
 
 
-def _digest(plan: str | None) -> str | None:
+def _digest(plan: str | None, *, require_content: bool = False) -> str | None:
+    if not plan:
+        return None
     try:
-        return sha256(Path(plan).read_bytes()).hexdigest() if plan else None
+        content = Path(plan).read_bytes()
     except OSError as exc:
         raise BbxError("review", "SOURCE_FILE_NOT_FOUND", str(exc), exit_code=2) from exc
+    if require_content and not content.strip():
+        raise BbxError("review", "REVIEW_OBJECTIVE_REQUIRED", "The primary plan is empty.", exit_code=2)
+    return sha256(content).hexdigest()
 
 
 def _session(plan: str | None, explicit: str | None) -> str | None:
@@ -122,7 +127,8 @@ class ReviewEngine(ReviewPort):
             plan = _source(raw_plan, "--plan")
             session = _session(plan, contract.agy_session_dir or request.agy_session)
             focus = (request.focus or "").strip()
-            if not (plan or contract.goal or focus):
+            goal = contract.goal.strip()
+            if not (plan or goal or focus):
                 raise BbxError("review", "REVIEW_OBJECTIVE_REQUIRED",
                                "Standalone review requires --plan or --focus.", exit_code=2)
             gate = contract.gate or request.gate
@@ -136,8 +142,8 @@ class ReviewEngine(ReviewPort):
             if not checks["ok"]:
                 return {**receipt, **checks}, checks["exit_code"]
             receipt["preflight_checks"] = checks
-            frozen = bool(contract.plan or (contract.goal and not plan))
-            digest = _digest(plan)
+            frozen = bool(contract.plan or (goal and not plan))
+            digest = _digest(plan, require_content=not goal)
             previous = None
             if last and raw_prior == last.out_path:
                 previous = archived_report(raw_prior, policy.report_schema)
@@ -171,7 +177,7 @@ class ReviewEngine(ReviewPort):
                     if exc.code != "BRANCH_REVIEW_PLAN_CHANGED":
                         raise
                 # The checkout and its gate are still pinned. Widen the semantic review.
-                digest = _digest(plan)
+                digest = _digest(plan, require_content=not goal)
                 route = choose_route(review, policy, digest=digest, frozen=frozen, prior=previous,
                                      focus=focus, extra_protect=request.protect, force_full=True)
 

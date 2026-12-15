@@ -1,6 +1,6 @@
 """Select the review scope from instance-local review and merge evidence."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from typing import Any
 
@@ -76,13 +76,32 @@ def _full_review_requested(focus: str) -> bool:
     ))
 
 
+def _has_uncovered_merge(review: BranchReviewSnapshot, children: tuple[ChildEvidence, ...]) -> bool:
+    # Only a verified trunk boundary proves that the prior review included
+    # earlier merges. A child's source SHA need not be its landing commit.
+    prior = review.prior_reviewed_sha
+    if prior == review.head_sha:
+        return False
+    for item in reversed(children):
+        if review.merged_children_chain_valid and prior == item.child.parent_after:
+            return False
+        if not item.reviewed:
+            return True
+        if review.merged_children_chain_valid and prior == item.child.parent_before:
+            return False
+    return False
+
+
 def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: str | None,
                  frozen: bool, prior: dict[str, Any] | None, focus: str,
                  extra_protect: tuple[str, ...], force_full: bool = False) -> Route:
     modes = policy.modes
     trunk = review.base_ref == "refs/heads/main"
     children = tuple(_child_evidence(child, review, digest, policy) for child in review.merged_children)
-    full = Route(modes["trunk_final" if trunk else "subbranch"], children)
+    full_mode = modes["trunk_final" if trunk else "subbranch"]
+    if not trunk and digest is not None and not review.contract.goal.strip():
+        full_mode = replace(full_mode, objective_binding=modes["trunk_final"].objective_binding)
+    full = Route(full_mode, children)
     if (force_full or _full_review_requested(focus) or not frozen
             or (review.plan_sha256 is not None and review.plan_sha256 != digest)):
         return full
@@ -114,6 +133,8 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
 
     if (reusable and review.incremental_ancestor_valid and review.prior_reviewed_sha == last.reviewed_sha
             and (last.main_base_sha == review.main_base_sha or review.zero_overlap_sync_proven)):
+        if trunk and _has_uncovered_merge(review, children):
+            return full
         return Route(modes["incremental"], children, last.reviewed_sha)
     if all_reviewed and seams and not blocked:
         return Route(modes["trunk_seam"], children)

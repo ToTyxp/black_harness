@@ -12,11 +12,12 @@ def build_envelope(review: BranchReviewSnapshot, route: Route, checks: dict[str,
                    plan: str | None, prior: str | None, focus: str) -> str:
     mode = route.mode
     objective = {"objective_binding": mode.objective_binding}
-    if review.contract.goal:
+    if review.contract.goal.strip():
         objective["branch_goal"] = review.contract.goal
     if plan:
         objective["plan"] = plan
-        objective["plan_role"] = "background_only" if review.base_ref != "refs/heads/main" else "primary"
+        background = review.base_ref != "refs/heads/main" and "branch_goal" in objective
+        objective["plan_role"] = "background_only" if background else "primary"
     if focus:
         objective["focus"] = focus
 
