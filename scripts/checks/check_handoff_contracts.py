@@ -20,10 +20,16 @@ _MCP = "assembly/bbx_mcp.py"
 _OBSERVER = "boxes/observer_ui/"
 _FIX = "align assembly and the box implementation with the public Port"
 _FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
-_EVIDENCE = {
-    "verdict", "intent_aligned", "repo_head_sha", "reviewed_sha", "verified_sha", "main_after",
-    "out_path", "out", "review_mode", "head_drifted", "state", "landed_oid", "lease_index_warning",
-    "replayed", "request_id", "instance_id", "contract_version", "round", "tickets",
+_RESULT_EVIDENCE = {
+    "verdict", "intent_aligned", "reviewed_sha", "verified_sha", "out_path", "out",
+    "state", "landed_oid", "request_id", "instance_id", "contract_version", "round", "tickets",
+}
+_COMMAND_EVIDENCE = {
+    "review": {"review_mode", "repo_head_sha", "head_drifted"},
+    "exec": {"repo_head_sha", "head_drifted"},
+    "submit": {"lease_index_warning", "job_host_diag_warning", "replayed"},
+    "merge-main": {"main_after"},
+    "merge-branch": {"main_after"},
 }
 # Each regex alternative must contain at least one literal marker.
 _STORAGE = (
@@ -272,7 +278,7 @@ def _assembly(files, ports, types, issues):
 
 
 def _mcp_findings(tree):
-    sets = {}
+    sets, commands = {}, {}
 
     def keys(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -283,8 +289,6 @@ def _mcp_findings(tree):
             return keys(node.args[0])
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
             return keys(node.left) | keys(node.right)
-        if isinstance(node, ast.Dict):
-            return set().union(*(keys(item) for item in node.values))
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             return set().union(*(keys(item) for item in node.elts))
         if isinstance(node, ast.Starred):
@@ -294,13 +298,22 @@ def _mcp_findings(tree):
     for stmt in tree.body:
         if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
             name = _name(stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target)
-            if name:
+            if name == "_COMMAND_METADATA":
+                commands.clear()
+                if isinstance(stmt.value, ast.Dict):
+                    for key, value in zip(stmt.value.keys, stmt.value.values):
+                        if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                            commands[key.value] = (value.lineno, keys(value))
+            elif name:
                 sets[name] = keys(stmt.value)
-    retained = set().union(*(values for name, values in sets.items()
-                             if re.search(r"METADATA|PROJECTION|CORE|PRESERVE|KEEP", name)))
-    if missing := _EVIDENCE - retained:
-        yield Finding(_MCP, 1, f"MCP missing handoff keys: {sorted(missing)}",
-                      "retain verdict and handoff evidence in the bounded receipt projection")
+
+    fix = "retain verdict and handoff evidence in the bounded receipt projection"
+    if missing := _RESULT_EVIDENCE - sets.get("_RESULT_METADATA", set()):
+        yield Finding(_MCP, 1, f"MCP _RESULT_METADATA missing handoff keys: {sorted(missing)}", fix)
+    for command, required in _COMMAND_EVIDENCE.items():
+        line, retained = commands.get(command, (1, set()))
+        if missing := required - retained:
+            yield Finding(_MCP, line, f"MCP _COMMAND_METADATA[{command!r}] missing handoff keys: {sorted(missing)}", fix)
 
 
 def _observer_launches(file, source):
