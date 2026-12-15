@@ -437,7 +437,7 @@ class ReviewEngineExam(TestCase):
         source = "d" * 40
         child = self.child("b", review_passed=False, verified_sha=source, parent_after=PRIOR,
                            merge_parents=(BASE, source))
-        tree = replace(self.history(review_mode="trunk_final"), merged_children_chain_valid=True,
+        tree = replace(self.history(review_mode="trunk_final", merged_child_count=1), merged_children_chain_valid=True,
                        merged_children=(child,), trunk_direct_commit_files=("a.py",),
                        prior_covered_landings=(child.parent_after,))
         self.assertEqual(self.run_review(tree)[0]["review_mode"], "incremental")
@@ -450,7 +450,7 @@ class ReviewEngineExam(TestCase):
         source, landing = "d" * 40, "e" * 40
         child = self.child("b", review_passed=False, verified_sha=source, parent_after=landing,
                            merge_parents=(BASE, source))
-        tree = replace(self.history(review_mode="trunk_final"), merged_children_chain_valid=True,
+        tree = replace(self.history(review_mode="trunk_final", merged_child_count=1), merged_children_chain_valid=True,
                        merged_children=(child,), trunk_direct_commit_files=("a.py",),
                        prior_covered_landings=(child.parent_after,))
         receipt, code = self.run_review(tree)
@@ -458,6 +458,24 @@ class ReviewEngineExam(TestCase):
         scope = self.prompt()["scope"]
         self.assertEqual((scope["diff_range"], scope["changed_files"]), (f"{PRIOR}..{HEAD}", ["a.py"]))
         self.assertEqual(scope["prior_review"], tree.prior_review)
+
+    def test_missing_child_evidence_requires_a_linked_full_trunk_review(self):
+        child = self.child(parent_after=PRIOR, merge_parents=(), review_out_path=None)
+        tree = replace(self.history(PASS, review_mode="trunk_final", merged_child_count=1),
+                       merged_children_chain_valid=True, merged_children=(child,), prior_covered_landings=(PRIOR,))
+        full = tree.reviews[0]
+        sync = replace(full, round=2, review_mode="gate_only_skip", gate_only_refresh=True, prior_reviewed_sha=PRIOR)
+        delta = replace(full, round=3, review_mode="incremental", prior_reviewed_sha=PRIOR)
+        linked = replace(tree, reviews=(full, sync, delta))
+        self.assertEqual(self.run_review(linked)[0]["review_mode"], "incremental")
+        for root in (replace(full, gate_only_refresh=True, review_mode=None),
+                     replace(full, review_mode="gate_only_skip", gate_only_refresh=True),
+                     replace(full, review_mode="trunk_seam"), replace(full, merged_child_count=0),
+                     replace(full, reviewed_sha=BASE), replace(full, contract_version=1)):
+            with self.subTest(root=root):
+                receipt, _ = self.run_review(replace(tree, reviews=(root, sync, delta)))
+                self.assertEqual(receipt["review_mode"], "trunk_final")
+                self.assertEqual(self.prompt()["scope"]["unreviewed_children"], [child.child_ref])
 
     def test_new_unreviewed_landing_after_fix_or_missing_proof_requires_full_review(self):
         old = self.child(review_passed=False, parent_after="d" * 40, verified_sha="d" * 40, merge_parents=())

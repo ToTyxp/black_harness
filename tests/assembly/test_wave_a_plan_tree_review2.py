@@ -22,6 +22,7 @@ from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
 from tests.assembly.fixtures import commit, git
 from tests.assembly.test_assembly_branch_review import ISSUES, PASS
 from tests.contracts import _occ_test_base
+from vocab import BbxError
 
 
 TRUNK = "feat/tree"
@@ -248,10 +249,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.semantic_review(LEFT, "subbranch")
         active = self.runtime.occ.active_branch(self.repo, LEFT)
         path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
-        data = json.loads(path.read_bytes())
-        evidence = data["review_evidence"]["1"]
-        data["review_evidence"]["1"] = {key: evidence[key] for key in _LEGACY_EVIDENCE}
-        path.write_text(json.dumps(data))
+        rewrite_as_legacy(path)
         change(trunk, "parent.txt")
         git(child, "merge", "--no-edit", TRUNK)
         with self.runtime.occ.open_branch_review(self.repo, LEFT) as facts:
@@ -287,6 +285,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         git(right, "merge", "--ff-only", tip)
         self.semantic_review(LEFT, "subbranch")
         self.cli("merge-branch", LEFT, tip)
+        before = self.runtime.occ.active_branch(self.repo, TRUNK)
         first = self.cli("review", "--branch", TRUNK)
         self.assertTrue(first["skipped_llm"])
 
@@ -294,9 +293,45 @@ class PlanTreeReviewTests(RuntimeTestBase):
         report = replace(PASS, raw_text=json.dumps({**json.loads(PASS.raw_text), "open_items": [note]}))
         self.semantic_review(RIGHT, "subbranch", report=report)
         self.cli("merge-branch", RIGHT, tip)
+        [trunk] = [row for row in self.cli("status")["branches"] if row["branch"] == TRUNK]
+        self.assertEqual(trunk["review_status"], "UNREVIEWED")
+        denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
+        self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
+        self.assertEqual(_git.head(self.repo), self.base)
+        with self.assertRaises(BbxError) as delivery:
+            self.runtime.occ.verified_delivery(self.repo, before, tip)
+        self.assertEqual(delivery.exception.code, "DELIVERY_REVIEW_REQUIRED")
         second, prompt = self.semantic_review(TRUNK, "trunk_seam")
         self.assertEqual(second["reviewed_sha"], first["reviewed_sha"])
+        self.assertEqual((first["merged_child_count"], second["merged_child_count"]), (1, 2))
         self.assertEqual(prompt["scope"]["reviewed_children_open_items"], [note])
+        self.assertEqual(self.runtime.occ.verified_delivery(self.repo, before, tip).round, second["round"])
+        self.semantic_review(TRUNK, "incremental")
+        self.assertEqual(self.cli("merge-main", TRUNK, tip)["main_after"], tip)
+
+    def test_legacy_aggregate_without_child_evidence_requires_full_trunk_review(self):
+        self.branch()
+        tip = change(self.branch(LEFT), "feature.txt")
+        self.semantic_review(LEFT, "subbranch")
+        self.cli("merge-branch", LEFT, tip)
+        aggregate = self.cli("review", "--branch", TRUNK)
+        self.assertTrue(aggregate["gate_only_refresh"])
+
+        active = self.runtime.occ.active_branch(self.repo, TRUNK)
+        path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
+        rewrite_as_legacy(path)
+        denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
+        self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
+        with self.runtime.occ.open_branch_review(self.repo, TRUNK) as facts:
+            self.assertTrue(facts.reviews[-1].gate_only_refresh)
+            self.assertIsNone(facts.reviews[-1].review_mode)
+            self.assertIsNone(facts.merged_children[0].review_out_path)
+            self.assertEqual(facts.prior_covered_landings, (tip,))
+            self.assertEqual(facts.incremental_changed_files, ())
+        reviewed, prompt = self.semantic_review(TRUNK, "trunk_final")
+        self.assertIsNone(reviewed["prior_reviewed_sha"])
+        self.assertEqual(prompt["scope"]["unreviewed_children"], [f"refs/heads/{LEFT}"])
+        self.assertEqual(prompt["scope"]["changed_files"], ["feature.txt"])
         self.semantic_review(TRUNK, "incremental")
 
     def test_mcp_multi_agent_choice_reaches_review_turn_at_auto_threshold(self):
@@ -409,13 +444,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertNotIn("review_mode", status["latest_review"])
         self.assertEqual(path.read_bytes(), original)
 
-        # The legacy serializer retains only its known review evidence.
-        legacy = json.loads(original)
-        del legacy["child_evidence"], legacy["gate_evidence"]
-        for evidence in legacy["review_evidence"].values():
-            for key in set(evidence) - set(_LEGACY_EVIDENCE):
-                del evidence[key]
-        path.write_text(json.dumps(legacy), encoding="utf-8")
+        rewrite_as_legacy(path)
         restored = self.runtime.occ.active_branch(self.repo, LEFT)
         self.assertIsNone(restored.gate_verified_sha)
         self.assertIsNone(restored.reviews[-1].review_mode)
@@ -495,6 +524,14 @@ LegacyChild = make_dataclass("LegacyChild", (
     "child_ref", "instance_id", "verified_sha", "parent_before", "parent_after", "review_passed",
     "parent_contract_version", "parent_plan_sha256", "parent_instance_id",
 ), frozen=True)
+
+
+def rewrite_as_legacy(path):
+    record = json.loads(path.read_bytes())
+    del record["child_evidence"], record["gate_evidence"]
+    for number, evidence in record["review_evidence"].items():
+        record["review_evidence"][number] = {key: evidence[key] for key in _LEGACY_EVIDENCE}
+    path.write_text(json.dumps(record), encoding="utf-8")
 
 
 def legacy_snapshot(state, path):

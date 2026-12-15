@@ -51,6 +51,23 @@ def _same_objective(review: BranchReviewSnapshot, row: BranchReviewRecord, diges
             and row.plan_sha256 == digest and has_frozen_objective_evidence(review.contract, row, review.reviews))
 
 
+def _semantic_child_count(review: BranchReviewSnapshot, digest: str | None) -> int:
+    # Only a full trunk review covers children without their own evidence.
+    # Delta and sync rounds inherit that prefix through consecutive SHA links.
+    row = review.reviews[-1]
+    if row.round != len(review.reviews):
+        return 0
+    while row.review_mode in ("incremental", "gate_only_skip"):
+        if row.round <= 1 or not row.prior_reviewed_sha:
+            return 0
+        prior = review.reviews[row.round - 2]
+        if (prior.round != row.round - 1 or prior.reviewed_sha != row.prior_reviewed_sha
+                or prior.merged_child_count > row.merged_child_count or not _same_objective(review, prior, digest)):
+            return 0
+        row = prior
+    return row.merged_child_count if row.review_mode == "trunk_final" and not row.gate_only_refresh else 0
+
+
 def _blocked(review: BranchReviewSnapshot, digest: str | None) -> bool:
     # Advancing HEAD does not resolve a blocker. A later aligned review can
     # supersede it, but a PASS for another tip cannot clear this tip's blocker.
@@ -114,13 +131,14 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
                     and all(item.reviewed for item in children) and covered.issuperset(review.changed_files))
     seams = bool(review.trunk_direct_commit_files or any(item.open_items for item in children))
     blocked = _blocked(review, digest)
-    if trunk and reusable:
+    if trunk and reusable and children:
         # The merge log is append-only. Two children can land at the same SHA,
         # so ancestry alone cannot prove the prior review saw both reports.
         landings = set(review.prior_covered_landings) if review.merged_children_chain_valid else set()
+        semantic_count = _semantic_child_count(review, digest)
         for index, item in enumerate(children):
             covered_by_prior = item.child.parent_after in landings
-            if not item.reviewed and not covered_by_prior:
+            if not item.reviewed and (not covered_by_prior or index >= semantic_count):
                 return full
             if item.open_items and (not covered_by_prior or index >= last.merged_child_count):
                 return Route(modes["trunk_seam"], children) if all_reviewed and not blocked else full

@@ -48,6 +48,9 @@ def review_status(repo, snapshot, head_sha, base_sha):
         return "CONTRACT_CHANGED"
     if review.reviewed_sha != head_sha:
         return "HEAD_ADVANCED"
+    # A second child can append a report without advancing the trunk tip.
+    if snapshot.contract.base_ref == g.MAIN_REF and review.merged_child_count != len(snapshot.merged_children):
+        return "UNREVIEWED"
     # Child reviews bind both tips. The merge checks disjoint paths before reusing them.
     if (base_sha is None or review.base_ref != snapshot.contract.base_ref
             or review.main_base_sha != base_sha
