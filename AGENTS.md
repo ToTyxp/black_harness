@@ -2,11 +2,12 @@
 
 立项新功能前必读 [docs/philosophy.md](docs/philosophy.md)；改动模块边界或公开契约前必读 [docs/architecture.md](docs/architecture.md)；设计取舍归 [.agents/notes/](.agents/notes/)；逃逸事故复盘归 [docs/postmortem/](docs/postmortem/)。
 
-## 四层单向拓扑、事前事后分层与 4 条生死法则（N02 §2.4）
+## 四层单向拓扑、事前事后分层与 5 条生死法则（N02 §2.4）
 
 - **四层布局**：`vocab/`（跨盒纯值 ID 与 `BbxError`，仅标准库）→ `contracts/`（能力与账本 IR，仅标准库与 `vocab/`）→ `boxes/`（互不可见黑盒群）← `assembly/`（唯一总装根）。
 - **事前主干与仓外事后彻底解耦**：本仓仅维护事前三件套——`bbx-runtime`、`bbx-conductor`（0 行 Python）与 `bbx-observer`（永久零写接口）；一切事后离线治理与架构图谱彻底剥离出本仓，由仓外独立工具以无锁只读协议消费追加事实账本与 Git 元数据。全仓禁跨盒导入、禁导入已退役的 `boxes.posthoc_steward` / `boxes.arch_atlas` / `contracts.atlas_contract` / `assembly.steward_cli`，禁残留 `--backend`、意图侧车与 `codex-blackbox`（`scripts/checks/check_box_boundaries.py` 强拦）。
 - **唯一安全真源**：凭据红线、三态认证、槽 2 裁决、`git_fence` 与 RPC 审批收敛于 `boxes/security_guard/`（`scripts/checks/check_guard_ssot.py` 强拦）。
+- **唯一审查真源**：审查规则仅按 `review-policy.json` 与 `contracts/review_contract.py` 的 Schema 扩展，由 `boxes/review_engine/` 独占前置硬检、模式选择、信封构造与报告裁决（见下方审查真源检查命令）。
 - **纯值与零侵入**：跨盒仅传不可变数据类、不透明 ID 与回调，禁跨盒锁与测试后门（`scripts/checks/check_no_test_backdoors.py` 强拦）。
 - **单轨无静默兼容降级**：严禁擅自保留兼容层或静默回退双轨；任何确需保留的兼容或降级路径必须事先向用户报备并留档。
 
@@ -25,6 +26,8 @@
 ```bash
 python3 -B scripts/checks/check_box_boundaries.py
 python3 -B scripts/checks/check_guard_ssot.py
+python3 -B scripts/checks/check_model_policy.py
+python3 -B scripts/checks/check_review_ssot.py
 python3 -B scripts/checks/check_no_test_backdoors.py
 python3 -B scripts/checks/check_repo_layout.py
 python3 -B scripts/checks/check_docs_and_notes.py
