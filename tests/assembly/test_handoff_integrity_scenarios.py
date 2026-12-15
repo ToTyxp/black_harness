@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from time import process_time
 from unittest.mock import create_autospec, patch
 
 from assembly import bbx_job_host, runtime_hook
@@ -106,15 +105,23 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
         self.assertEqual(self.trunk_status(), "FRESH")
 
     def test_hi_s1_historical_aggregate_and_derived_delta_cannot_authorize_merge(self):
+        self.assert_invalid_trunk_history("gate_only_skip")
+
+    def test_hi_s1_missing_mode_and_derived_delta_cannot_authorize_merge(self):
+        self.assert_invalid_trunk_history(None)
+
+    def assert_invalid_trunk_history(self, initial_mode):
         trunk = self.branch(plan=self.plan)
         tip = change(self.branch(LEFT), "feature.txt")
         self.review(LEFT, "subbranch")
         self.cli("merge-branch", LEFT, tip)
         occ = self.runtime.occ
         # Archive the historical records without asking today's router to issue them.
-        for mode in ("gate_only_skip", "incremental"):
+        for mode in (initial_mode, "incremental"):
             with self.subTest(mode=mode):
+                prior = None
                 if mode == "incremental":
+                    prior = tip
                     tip = change(trunk, "fix.txt")
                 with occ.open_branch_review(self.repo, TRUNK) as facts:
                     record = occ.commit_branch_review(
@@ -123,6 +130,8 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
                         prior_reviewed_sha=facts.prior_reviewed_sha, plan_sha256=facts.plan_sha256,
                     )
                 self.assertEqual((record.verdict, record.reviewed_sha, record.merged_child_count), ("PASS", tip, 1))
+                self.assertEqual((record.review_mode, record.prior_reviewed_sha), (mode, prior))
+                self.assertIs(record.frozen_objective_reviewed, True)
                 self.assertEqual(self.trunk_status(), "UNREVIEWED")
                 denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
                 self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
@@ -247,7 +256,8 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
         binary = test_bbx_mcp.StdioMcpTests.fake_runtime(self.tmp / "releases", "b")
         env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
         branch = {"branch": TRUNK}
-        submit = {**branch, "request_id": "retry"}
+        request_id = "retry-" + "x" * (8 * 1024)
+        submit = {**branch, "request_id": request_id}
         tip, landing = "a" * 40, "b" * 40
         identities = [{"lease_id": f"l{i}", "run_id": "r", "slice_id": f"s{i}", "generation": 1, "state": "ACTIVE"}
                       for i in range(100)]
@@ -255,10 +265,10 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
             ("review", branch, {"verdict": "ISSUES_FOUND", "intent_aligned": False, "review_mode": "trunk_seam",
                                 "repo_head_sha": tip, "reviewed_sha": tip, "out_path": "/report", "round": 2}),
             ("submit", submit, {"tickets": identities, "lease_index_warning": "PermissionError",
-                                "request_id": "retry", "replayed": True}),
+                                "request_id": request_id, "replayed": True}),
             ("merge_branch", {**branch, "verified_sha": tip}, {"verified_sha": tip, "main_after": landing}),
             ("exec", {"prompt_text": "inspect"}, {"head_drifted": True, "repo_head_sha": tip, "out": "/output"}),
-            ("wait", branch, {"state": "ABSORBED", "landed_oid": landing}),
+            ("wait", branch, {"state": "ABSORBED", "landed_oid": landing, "request_id": request_id}),
         ]
         with mcp_session(test_bbx_mcp.BRIDGE, env) as session:
             def transmit(command, args, receipt, *, incomplete):
@@ -289,10 +299,11 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
                     self.assertEqual({key: data[key] for key in expected}, expected)
 
             oversized = [{**identities[0], "lease_id": f"l{i}", "slice_id": "x" * 6000} for i in range(180)]
-            data = transmit("submit", submit, {"tickets": oversized, "ok": True, "request_id": "retry"},
-                            incomplete=True)
-            self.assertEqual(data["request_id"], "retry")
-            self.assertNotIn("tickets", data)
+            for fields in ({"request_id": request_id}, {}):
+                with self.subTest(receipt_has_id=bool(fields)):
+                    data = transmit("submit", submit, {"tickets": oversized, "ok": True, **fields}, incomplete=True)
+                    self.assertEqual(data["request_id"], request_id)
+                    self.assertNotIn("tickets", data)
 
     def sidecar(self, snapshot, workspace):
         core = snapshot / "bbx-observer/sidecars/bbx_observer/core.mjs"
@@ -408,6 +419,28 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         self.assertIn("review", review["local_only"]["raw_diag"])
         self.assertIn("agy_meter", warning["local_only"]["raw_diag"])
 
+    def test_hi_s7_stop_counts_only_complete_corrupt_lines_and_keeps_planner_usage(self):
+        transcript = self.tmp / "transcript.jsonl"
+        planner = {"type": "PLANNER_RESPONSE", "created_at": "2026-12-14T01:19:37Z"}
+        transcript.write_text("\n".join([
+            json.dumps({**planner, "step_index": 1, "input_tokens": 101}),
+            '{"type":broken}',
+            'not JSON',
+            json.dumps({**planner, "step_index": 2, "input_tokens": 57}),
+            '{"type":',
+        ]))
+        stop = {"conversationId": "session", "transcriptPath": str(transcript), "workspace": str(self.repo)}
+        self.assertEqual(self.hook("Stop", stop), "")
+        first, second, warning = ledger_rows(self.log_dir)
+        for row, step, tokens in ((first, 1, 101), (second, 2, 57)):
+            self.assertEqual((row["provider"], row["action"], row["exit_code"]), ("agy", "agy_response", 0))
+            self.assertEqual(row["idempotency_key"], f"agy:session:{planner['created_at']}:{step}")
+            self.assertEqual(row["metrics"]["input_tokens"], tokens)
+        self.assertEqual((warning["action"], warning["is_anomaly"], warning["anomaly_type"]),
+                         ("stop_check", True, "TOOL_EXEC_ERROR"))
+        self.assertNotEqual(warning["exit_code"], 0)
+        self.assertEqual(warning["local_only"]["raw_diag"], "agy_meter corrupt_records=2")
+
     def test_hi_s8_strict_ports_carry_stop_job_and_review_identity(self):
         tip = change(self.branch(), "feature.txt")
         runner = create_autospec(CodexRunnerPort, instance=True, spec_set=True)
@@ -439,17 +472,22 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         test_codex_protocol_schema.CodexProtocolSchemaTest("test_protocol").debug()
 
     def test_hi_s8_handoff_fence_accepts_repository_and_identifies_four_violations(self):
-        # Charge the full scan's CPU work, excluding time descheduled by parallel suites.
-        cpu_budget = 0.080
-        durations = []
-        for _ in range(3):
-            start = process_time()
-            findings = check_handoff_contracts.scan_repository(REPO_ROOT)
-            durations.append(process_time() - start)
-            self.assertEqual(findings, [])
-            if durations[-1] < cpu_budget:
-                break
-        self.assertLess(min(durations), cpu_budget, durations)
+        # Time the first scan in a fresh interpreter, excluding interpreter startup.
+        script = """
+import json
+from time import perf_counter
+from scripts.checks.check_handoff_contracts import ROOT, scan_repository
+
+start = perf_counter()
+findings = scan_repository(ROOT)
+elapsed = perf_counter() - start
+print(json.dumps([elapsed, [str(issue) for issue in findings]]))
+"""
+        elapsed, findings = json.loads(subprocess.check_output(
+            [sys.executable, "-B", "-c", script], cwd=REPO_ROOT, timeout=15,
+        ))
+        self.assertEqual(findings, [])
+        self.assertLess(elapsed, 0.080)
 
         root = self.tmp / "negative"
         for directory in ("contracts", "assembly", "boxes/sample", "boxes/observer_ui"):
