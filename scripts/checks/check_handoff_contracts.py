@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+from functools import lru_cache
 from inspect import Parameter, Signature
 from pathlib import Path
 import re
@@ -25,10 +26,11 @@ _EVIDENCE = {
     "out_path", "out", "review_mode", "head_drifted", "state", "landed_oid", "lease_index_warning",
     "replayed", "request_id", "instance_id", "contract_version", "round", "tickets",
 }
+# Each regex alternative must contain at least one literal marker.
 _STORAGE = (
-    ("worktree_occ", (".git", "git_dir", "common"), re.compile(
+    ("worktree_occ", (".git/bbx", '"bbx', "'bbx"), re.compile(
         r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b|(?:git_dir|common(?:_dir)?)\s*[/,]\s*["']bbx["']""")),
-    ("fact_ledger", ("events",), re.compile(
+    ("fact_ledger", ("events/", 'events"', "events'"), re.compile(
         r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
     ("codex_runner", ("pool-state.json", "codex-home", "turn-starts", "turn-stops"),
      re.compile(r"pool-state\.json|codex-home|turn-starts|turn-stops")),
@@ -82,11 +84,15 @@ def _check_signature(public, actual):
             actual.bind(*args, **{p.name: None for p in keywords})
 
 
-def _ports(tree):
-    for cls in tree.body:
+@lru_cache(maxsize=16)
+def _contract_ports(source, file):
+    # Retain only public signatures, releasing unrelated policy and data classes.
+    ports = {}
+    for cls in ast.parse(source, file).body:
         if (isinstance(cls, ast.ClassDef) and cls.name.endswith("Port")
                 and any(_name(base) == "Protocol" for base in cls.bases)):
-            yield cls.name, {fn.name: _signature(fn) for fn in cls.body if isinstance(fn, _FUNCTION)}
+            ports[cls.name] = {fn.name: _signature(fn) for fn in cls.body if isinstance(fn, _FUNCTION)}
+    return ports
 
 
 # Only box declarations participate in signature checks. Elide indented function
@@ -95,21 +101,25 @@ _BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=inde
                    r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
 
 
-def _declarations(source, file):
+# Trees are read-only. Key by the full source so edits with identical size and
+# timestamps invalidate the parse even when a process checks multiple roots.
+@lru_cache(maxsize=64)
+def _parse(source, file, declarations=False):
     def stub(match):
         return match[1] + " ...\n" + "\n" * match[3].count("\n")
 
-    return ast.parse(_BODY.sub(stub, source + "\n"), file)
+    if declarations:
+        source = _BODY.sub(stub, source + "\n")
+    return ast.parse(source, file)
 
 
 def _implementations(boxes, ports, types, issues):
     classes, functions = {}, {}
     # Select facades and their mixins by declaration, including static function exports.
     locations, pending = {}, set()
-    for file, source in boxes.items():
+    for file, (source, declarations) in boxes.items():
         box = file.split("/")[1]
-        # A literal newline lets the regex skip directly to declaration candidates.
-        for kind, name in re.findall(r"\n(class|def)\s+(\w+)", "\n" + source):
+        for kind, name in declarations:
             locations[box, name] = file
             if kind == "class" and (name in types or "Port" in source):
                 pending.add(file)
@@ -119,7 +129,7 @@ def _implementations(boxes, ports, types, issues):
         parsed.add(file)
         box = file.split("/")[1]
         try:
-            tree = _declarations(boxes[file], file)
+            tree = _parse(boxes[file][0], file, declarations=True)
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
             continue
@@ -220,22 +230,26 @@ def _assembly(files, ports, types, issues):
             return resolve(node.values[-1], bindings)
         return None
 
+    leaves = {ast.Name, ast.Constant, ast.arg, ast.Load, ast.Store, ast.Del, ast.alias}
+    scopes = _FUNCTION + (ast.Lambda,)
+
     def scan(node, bindings):
-        if isinstance(node, (ast.Name, ast.Constant, ast.arg, ast.expr_context, ast.alias)):
+        node_type = type(node)
+        if node_type in leaves:
             return
-        if isinstance(node, _FUNCTION + (ast.Lambda,)):
+        if node_type in scopes:
             bindings = bindings.copy()
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
                 bindings[arg.arg] = (_annotation(arg.annotation, aliases) if arg.annotation else runtime_names.get(arg.arg))
             if node in container_methods.values():
                 bindings["self"] = "RuntimeContainer"
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        elif node_type in (ast.Assign, ast.AnnAssign):
+            targets = node.targets if node_type is ast.Assign else [node.target]
             kind = _annotation(getattr(node, "annotation", None), aliases) or resolve(node.value, bindings)
             for target in targets:
                 if isinstance(target, ast.Name):
                     bindings[target.id] = kind
-        elif isinstance(node, ast.Call):
+        elif node_type is ast.Call:
             target = resolve(node.func, bindings)
             if isinstance(target, tuple):
                 port, method = target
@@ -345,11 +359,15 @@ def scan_repository(root: Path) -> list[Finding]:
                 issues.extend(_boundaries(file, source))
             if path.suffix == ".py":
                 if file.startswith("boxes/"):
-                    boxes[file] = source
+                    # Keep standalone functions for staticmethod exports and
+                    # classes for transitive mixins, even without a Port name.
+                    declarations = re.findall(r"\n(class|def)\s+(\w+)", "\n" + source)
+                    if declarations:
+                        boxes[file] = source, declarations
                 elif file.startswith("assembly/"):
                     assembly[file] = source
                 elif file.startswith("contracts/") and file.endswith("_contract.py") and "Port" in source:
-                    ports.update(_ports(ast.parse(source, file)))
+                    ports.update(_contract_ports(source, file))
         except (OSError, ValueError, SyntaxError) as exc:
             issues.append(Finding(file, getattr(exc, "lineno", 1), f"cannot scan source: {exc}", _FIX))
 
@@ -364,7 +382,7 @@ def scan_repository(root: Path) -> list[Finding]:
         try:
             relevant = any(marker in source for marker in markers)
             if relevant or file == _MCP:
-                tree = ast.parse(source, file)
+                tree = _parse(source, file)
                 if relevant:
                     trees[file] = tree
                 if file == _MCP:
