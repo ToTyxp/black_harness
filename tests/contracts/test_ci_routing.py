@@ -102,7 +102,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_execution_boxes_route_to_contracts_and_all_core_assembly_tests(self):
         cases = (
-            ("worktree_occ", "_delivery.py", ("test_occ_verifier", "test_codex_runner")),
+            ("worktree_occ", "_delivery.py", ("test_occ_verifier", "test_codex_runner", "test_occ_plan_tree")),
+            ("review_engine", "engine.py", ("test_review_engine", "test_cleanroom_fences")),
             ("codex_runner", "runner.py", ("test_codex_runner",)),
             ("security_guard", "host_guard.py", ("test_security_guard",)),
         )
@@ -122,10 +123,18 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
                 for name in contracts:
                     self.assertIn(f"tests.contracts.{name}", route.modules)
+                self.assertIn("tests.assembly.test_wave_a_plan_tree_review2", route.modules)
                 self.assertCountEqual(
                     [module for module in route.modules if module.startswith("tests.assembly.")],
                     [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
                 )
+
+    def test_review_template_routes_to_policy_and_plan_tree_consumers(self):
+        route = router._select_route(router.ROOT, self.base, ("boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",), set())
+        self.assertEqual(route.tier, "box-local")
+        self.assertIn("tests.contracts.test_cleanroom_fences", route.modules)
+        self.assertIn("tests.contracts.test_review_engine", route.modules)
+        self.assertIn("tests.assembly.test_wave_a_plan_tree_review2", route.modules)
 
     def test_box_local_with_missing_consumer_falls_back_to_release_full(self):
         missing = "tests/contracts/test_codex_runner.py"
@@ -149,6 +158,7 @@ class RoutingTests(unittest.TestCase):
             ("assembly/container.py",),
             ("scripts/checks/docs_history.py",),
             ("scripts/checks/check_model_policy.py",),
+            ("scripts/checks/check_review_ssot.py",),
             ("scripts/checks/baselines/example.baseline.json",),
             ("doc-budgets.json",),
             ("tests/contracts/test_new.py",),
@@ -167,6 +177,7 @@ class RoutingTests(unittest.TestCase):
         self.write("doc-budgets.json")
         for path in (
             "model-policy.json", "contracts/model_policy.py",
+            "review-policy.json", "contracts/review_contract.py",
             "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
             "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
             "boxes/security_guard/defaults.py", "scripts/publish-release.sh", "repo-layout.json",
@@ -177,7 +188,10 @@ class RoutingTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.write(path)
-                self.assertEqual(router.route_changes(self.root, self.base).tier, "release-full")
+                route = router.route_changes(self.root, self.base)
+                self.assertEqual(route.tier, "release-full")
+                if path in ("review-policy.json", "contracts/review_contract.py"):
+                    self.assertEqual(route.reason, f"release or shared test input {path!r}")
                 (self.root / path).unlink()
 
     def test_main_uses_origin_base_and_skips_an_origin_pointing_to_head(self):

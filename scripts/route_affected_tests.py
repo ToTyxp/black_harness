@@ -28,6 +28,8 @@ CORE_EXCLUDE_MODULES = RELEASE_SMOKE_MODULES
 RELEASE_INPUTS = {
     "model-policy.json",
     "contracts/model_policy.py",
+    "review-policy.json",
+    "contracts/review_contract.py",
     "assembly/build_release.py",
     "assembly/bbx_mcp.py",
     "assembly/runtime_hook.py",
@@ -60,17 +62,18 @@ CORE_ASSEMBLY = (
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
     "test_codex_confirmation", "test_lead", "test_codex_hook", "test_codex_mode_install",
     "test_wave1a_budget_ledger_scenarios", "test_wave1a_occ_scenarios",
-    "test_wave1b_async_scenarios",
+    "test_wave1b_async_scenarios", "test_wave_a_plan_tree_review2",
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
     "agy_relay": (("test_agy_relay",), CORE_ASSEMBLY),
+    "review_engine": (("test_review_engine", "test_cleanroom_fences"), CORE_ASSEMBLY),
     "worktree_occ": (
         (
             "test_worktree_occ", "test_occ_branch_binding", "test_occ_branch_reviews",
             "test_occ_branch_snapshot", "test_occ_budget", "test_occ_candidates",
             "test_occ_coordinator", "test_occ_delivery_merge", "test_occ_handoff",
-            "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_rebase_recast",
+            "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_plan_tree", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
             "test_occ_verifier", "test_codex_runner", "test_job_host",
         ),
@@ -93,8 +96,9 @@ BOX_TESTS = {
         ),
     ),
     "conductor": (
-        ("test_conductor_and_observer", "test_agy_relay"),
-        ("test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_codex_hook", "test_lead"),
+        ("test_conductor_and_observer", "test_agy_relay", "test_review_engine", "test_cleanroom_fences"),
+        ("test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_codex_hook", "test_lead",
+         "test_wave_a_plan_tree_review2"),
     ),
     "observer_ui": (
         ("test_conductor_and_observer",),
