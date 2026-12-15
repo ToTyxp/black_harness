@@ -11,7 +11,7 @@
 ## 交付
 
 1. 用 bbx branch <repo> --branch feat/<plan> --coordinator codex --plan <file> --gate <cmd> 登记树干，按任务加 --protect。单线在树干交付，独立方向用 --base feat/<plan> 登记 feat/<plan>--<sub>，每条分支显式传 --coordinator codex。每个方向分配自身目标、门禁和边界。
-2. 一支一名 AGY 队长，独立分支并行执行 bbx lead <repo> --branch <branch> --tier flash。无详案、依赖多波次演进或需要大量跨片整合时选 inherit。队长用 bbx submit 异步取票、bbx wait 复核吸纳，必要时用 bbx abort 显式中止或核验解封，最后用 bbx review 收口，Codex 工兵负责实现。禁止主控绕过队长派工，禁止用 Codex 子代理接替队长。等命令交卷，AGY 阻断时保留会话、报告证据，勿重复启动。
-3. 用 bbx status 只读巡检，UNKNOWN 保留占位，禁止重派。开审、归档与合入前均须复核零未处置租约。对照回执 review、verified_sha 核验最新审查为 FRESH、PASS 且意图对齐，工作树干净且 reviewed_sha == verified_sha == HEAD。基准漂移时带同一档位、--conversation <原回执 conversation> --action sync 交原队长同步复验。每次至多两轮修复，仅有收敛实证且不突破原计划和保护边界时用 --action repair 续批，最多再批三次，累计八轮。证据不足、越界或不收敛时交用户裁决。
-4. 用 bbx merge-branch <repo> <branch> <verified_sha> 顺次合回冻结父分支。纯汇总树干仍由主控调用 bbx review，运行时判定是否仅需总门禁。禁止自行省略审查。验收报告分开陈述模型判断、实际命令结果和未验项目。
+2. 一支一名 AGY 队长，独立分支并行执行 bbx lead <repo> --branch <branch> --tier flash。无详案、依赖多波次演进或需要大量跨片整合时选 inherit。队长用 bbx submit 异步取票、bbx wait 复核吸纳，必要时用 bbx abort 显式中止或核验解封。Codex 工兵负责实现。禁止主控绕过队长派工，禁止用 Codex 子代理接替队长。等命令交卷，AGY 阻断时保留会话、报告证据，勿重复启动。
+3. 用 bbx status 只读巡检，UNKNOWN 保留占位，禁止重派。开审、归档与合入前均须复核零未处置租约。按冻结 base_ref 验收。子分支通过盒内确定性 gate，工作树干净且 verified_sha == HEAD 即可交卷，bbx review 可选。用 bbx merge-branch <repo> <branch> <verified_sha> 顺次合回冻结父分支，可快进或分叉后改动文件零交集时直合。文件重叠或树干需同步主干时带同一档位、--conversation <原回执 conversation> --action sync 交原队长同步复验。
+4. 全案合流后只在树干强制执行一次 bbx review，由树干队长调用，纯汇总树干由主控调用。运行时执行总门禁并决定审查范围，须覆盖未审子分支。核验树干 review 为 FRESH、PASS 且 intent_aligned 为 true，工作树干净且 reviewed_sha == verified_sha == HEAD。每次至多两轮修复，仅有收敛实证且不突破原计划和保护边界时用 --action repair 续批，最多再批三次，累计八轮。证据不足、越界或不收敛时交用户裁决。验收报告分开陈述模型判断、实际命令结果和未验项目。
 5. 无人值守或仅审阅任务止于干净分支。需合入 main 时，先按手册在对话报告合入目标、核心变化、验证情况、风险与假设、后续五项，再用 bbx merge-main <repo> <branch> <完整 verified_sha>，等待用户在 macOS 弹窗逐次确认。被拒或确认不可用时停止，不用其他命令代替。
