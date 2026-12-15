@@ -324,6 +324,9 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         expected_rules = set(load_guard_policy(guard_policy).host_confirmation.release_rule_files)
 
     for bundle in ("bbx-conductor", "bbx-observer"):
+        # Historical observer snapshots may include a Python query helper.
+        if rollback and bundle == "bbx-observer":
+            continue
         if any((root / bundle).rglob("*.py")):
             raise ValueError(f"{bundle} snapshot must contain zero Python files")
     rules_dir = root / "bbx-conductor/rules"

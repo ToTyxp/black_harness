@@ -82,17 +82,27 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
         self.assertIn(relative, str(raised.exception))
 
-    def test_release_rejects_python_anywhere_in_observer(self) -> None:
+    def test_only_rollback_accepts_python_in_observer(self) -> None:
         self._use_local_snapshot()
         observer = self.snap_a / "bbx-observer"
         self.assertEqual(list(observer.rglob("*.py")), [])
-        script = observer / "sidecars/bbx_observer/unexpected.py"
+        script = observer / "sidecars/bbx_observer/ro_query.py"
+        script.parent.chmod(0o755)
+        script.touch(mode=0o444)
+        script.parent.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "bbx-observer snapshot must contain zero Python files"):
+            validate_release_snapshot(self.snap_a, rollback=False)
+        validate_release_snapshot(self.snap_a, rollback=True)
+
+    def test_release_and_rollback_reject_python_in_conductor(self) -> None:
+        self._use_local_snapshot()
+        script = self.snap_a / "bbx-conductor/prompts/unexpected.py"
         script.parent.chmod(0o755)
         script.touch(mode=0o444)
         script.parent.chmod(0o555)
         for rollback in (False, True):
             with self.subTest(rollback=rollback):
-                with self.assertRaisesRegex(ValueError, "bbx-observer snapshot must contain zero Python files"):
+                with self.assertRaisesRegex(ValueError, "bbx-conductor snapshot must contain zero Python files"):
                     validate_release_snapshot(self.snap_a, rollback=rollback)
 
     def test_release_keeps_executable_occ_hooks(self) -> None:
