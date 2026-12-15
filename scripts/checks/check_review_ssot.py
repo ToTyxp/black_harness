@@ -108,8 +108,125 @@ def _mode_literals(node):
         yield node
 
 
+def _skip_findings(tree):
+    # History comparisons may mention a skip. Selecting one requires a previous
+    # semantic chain and a proven sync on the same positive branch.
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+    def conditions(test):
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            return set().union(*(conditions(item) for item in test.values))
+        return {_name(test)}
+
+    for literal in ast.walk(tree):
+        if _string(literal) != "gate_only_skip":
+            continue
+        child = literal
+        guards = set()
+        route = None
+        while parent := parents.get(child):
+            if isinstance(parent, ast.Compare):
+                break
+            if isinstance(parent, ast.Call) and _name(parent.func) == "Route":
+                route = parent
+            if ((isinstance(parent, ast.If) and child in parent.body)
+                    or (isinstance(parent, ast.IfExp) and child is parent.body)):
+                guards.update(conditions(parent.test))
+            if isinstance(parent, (ast.FunctionDef, ast.Module)):
+                prior = None
+                if route:
+                    prior = (route.args[2] if len(route.args) > 2 else
+                             next((kw.value for kw in route.keywords if kw.arg == "prior_sha"), None))
+                if (not {"reusable", "zero_overlap_sync_proven"} <= guards
+                        or prior is None or isinstance(prior, ast.Constant)):
+                    yield Finding(_ROUTER, literal.lineno, "gate_only_skip without prior review and zero-overlap sync",
+                                  "route reviewed child aggregation to trunk_seam")
+                break
+            child = parent
+
+
+def _contract_findings(root):
+    file = "contracts/review_contract.py"
+    try:
+        tree = ast.parse((root / file).read_bytes(), file)
+    except (OSError, SyntaxError, ValueError) as exc:
+        yield Finding(file, getattr(exc, "lineno", 1), f"cannot scan ReviewEnvelope: {exc}", _POLICY_FIX)
+        return
+    envelope = next((node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ReviewEnvelope"), None)
+    if not envelope:
+        yield Finding(file, 1, "missing ReviewEnvelope", _POLICY_FIX)
+        return
+    fields = {_name(n.target) for n in envelope.body if isinstance(n, ast.AnnAssign)}
+    for fn in envelope.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.name != "to_dict":
+            continue
+        for stmt in ast.walk(fn):
+            if not isinstance(stmt, ast.Return) or not isinstance(stmt.value, ast.Dict):
+                continue
+            items = list(zip(stmt.value.keys, stmt.value.values))
+            if not any(k is None and isinstance(v, ast.Call) and _name(v.func) in ("vars", "asdict")
+                       and v.args and _name(v.args[0]) == "self" for k, v in items):
+                fields &= _mapping_keys(stmt.value)
+            fields -= {_string(k) for k, v in items if isinstance(v, ast.Constant)}
+    if missing := {"multi_agent", "objective", "scope"} - fields:
+        yield Finding(file, getattr(envelope, "lineno", 1), f"ReviewEnvelope missing {sorted(missing)}", _POLICY_FIX)
+
+
+def _builder_findings(tree):
+    file = _ENGINE + "envelope.py"
+    builders = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "build_envelope"]
+    if not builders:
+        yield Finding(file, 1, "missing build_envelope", _POLICY_FIX)
+        return
+    writes = {}
+    calls = []
+    # An incremental-only override cannot supply the frozen range for a full review.
+    unconditional = set(builders[0].body)
+    for node in ast.walk(builders[0]):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(target, ast.Name) and node in unconditional:
+                    writes.setdefault(target.id, set()).update(_mapping_keys(node.value))
+                elif isinstance(target, ast.Subscript) and (node in unconditional or _string(target.slice) == "branch_goal"):
+                    writes.setdefault(_name(target.value), set()).add(_string(target.slice))
+        elif isinstance(node, ast.Call):
+            if _name(node.func) == "ReviewEnvelope":
+                calls.append(node)
+        elif (node in unconditional and isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+              and isinstance(node.value.func, ast.Attribute) and node.value.func.attr == "update"):
+            writes.setdefault(_name(node.value.func.value), set()).update(_mapping_keys(node.value))
+    if not calls:
+        yield Finding(file, builders[0].lineno, "missing ReviewEnvelope construction", _POLICY_FIX)
+    for call in calls:
+        args = {kw.arg: kw.value for kw in call.keywords}
+        if "multi_agent" not in args or isinstance(args["multi_agent"], ast.Constant):
+            yield Finding(file, call.lineno, "ReviewEnvelope must forward multi_agent", _POLICY_FIX)
+        for field, key in (("objective", "branch_goal"), ("scope", "diff_range")):
+            value = args.get(field)
+            if key not in (_mapping_keys(value) | writes.get(_name(value), set())):
+                yield Finding(file, call.lineno, f"ReviewEnvelope missing {field}.{key}", _POLICY_FIX)
+
+
+def _prompt_findings(prompt):
+    for field, clause in (
+        ("multi_agent", r"multi_agent\s*==\s*true[^\n]*Map-Reduce"),
+        ("diff_range", r"git diff <scope\.diff_range> --"),
+        ("branch_goal", r"`subbranch`[^\n]*\bbranch_goal\b[^\n]*主"),
+    ):
+        if not re.search(clause, prompt):
+            yield Finding(_PROMPT, 1, f"missing explicit {field} instruction", _POLICY_FIX)
+    if re.search(r"auto_multi_agent_min_|(?:file_count|len\(.*?children\))\s*(?:>=|≥|>)\s*\d+"
+                 r"|(?:至少|达到|超过|>=|≥)\s*\d+\s*个?(?:未审)?(?:文件|子支|子分支)", prompt):
+        yield Finding(_PROMPT, 1, "duplicate multi_agent threshold", _POLICY_FIX)
+
+
 def _engine_findings(file, source, modes, routed):
-    for node in ast.walk(ast.parse(source, filename=file)):
+    tree = ast.parse(source, filename=file)
+    if file == _ROUTER:
+        yield from _skip_findings(tree)
+    elif file == _ENGINE + "envelope.py":
+        yield from _builder_findings(tree)
+    for node in ast.walk(tree):
         if isinstance(node, ast.Subscript) and _name(node.value) == "modes":
             key = node.slice
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -157,12 +274,15 @@ def scan_repository(root: Path) -> list[Finding]:
     except (ValueError, TypeError) as exc:
         return [Finding("review-policy.json", 1, str(exc), _POLICY_FIX)]
 
-    issues = []
+    issues = list(_contract_findings(root))
+    if not (root / _ENGINE / "envelope.py").is_file():
+        issues.append(Finding(_ENGINE + "envelope.py", 1, "missing ReviewEnvelope builder", _POLICY_FIX))
     modes = set(policy.modes)
     if set(get_args(ReviewMode)) != modes:
         issues.append(Finding("contracts/review_contract.py", 1, "ReviewMode differs from policy modes", _POLICY_FIX))
     try:
         prompt = (root / _PROMPT).read_text(encoding="utf-8")
+        issues.extend(_prompt_findings(prompt))
         entries = re.findall(r"^\s*[-*]\s+`([^`\n]+)`\s*[:：]", prompt, re.MULTILINE)
         if sorted(entries) != sorted(modes):
             raise ValueError(f"expected review modes {sorted(modes)}, found {entries}")

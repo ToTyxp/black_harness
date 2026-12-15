@@ -13,7 +13,8 @@ from unittest.mock import patch
 
 from contracts import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import (
-    check_box_boundaries, check_guard_ssot, check_no_test_backdoors, check_review_ssot, plugin_sources,
+    check_box_boundaries, check_guard_ssot, check_handoff_contracts, check_no_test_backdoors,
+    check_review_ssot, plugin_sources,
 )
 from vocab import (
     CHILD_WORKTREES_DIR,
@@ -165,19 +166,200 @@ class CleanroomFenceTests(unittest.TestCase):
                          + [("boxes/codex_runner/turn.py", line) for line in (3, 4)]
                          + [("boxes/security_guard/policy.py", 1)])
 
+    def _handoff_root(self) -> Path:
+        root = self._boundary_root()
+        (root / "contracts/sample_contract.py").write_text(
+            "class SamplePort(Protocol):\n"
+            "    def lookup(self, repo, /, key, *, limit=1): ...\n"
+            "    def finish(self, *, identity): ...\n"
+            "    def verify(self, repo): ...\n"
+            "class LogPort(typing.Protocol):\n"
+            "    def emit(self, event): ...\n"
+        )
+        box = root / "boxes/sample"
+        box.mkdir()
+        (box / "base.py").write_text("class Base:\n    def finish(self, *, identity): pass\n")
+        (box / "engine.py").write_text(
+            "from .base import Base\n"
+            "from .helpers import verify\n"
+            "class SampleEngine(Base):\n"
+            "    def lookup(self, repo, key, *, limit=1, extra=None): pass\n"
+            "    verify = staticmethod(verify)\n"
+            "class Writer(LogPort):\n"
+            "    def emit(self, event, debug=False): pass\n"
+        )
+        (box / "helpers.py").write_text("def verify(repo, *, strict=False): pass\n")
+        (root / "assembly/container.py").write_text(
+            "class RuntimeContainer:\n"
+            "    service: SampleEngine\n"
+            "    sink: LogPort\n"
+            "    def stop(self): self.service.finish(identity=0)\n"
+            "def make():\n"
+            "    writer = Writer()\n"
+            "    writer.emit(42)\n"
+        )
+        (root / "assembly/caller.py").write_text(
+            "def run(rt: RuntimeContainer, port: SamplePort):\n"
+            "    alias = rt.service\n"
+            "    alias.lookup(repo, key=1, limit=2)\n"
+            "    port.finish(identity=1)\n"
+            "    rt.sink.emit(event=1)\n"
+            "    build_runtime().service.verify(repo)\n"
+        )
+        (root / "assembly/bbx_mcp.py").write_text(
+            "_COMMON = {'request_id', 'instance_id', 'contract_version', 'round'}\n"
+            "_RESULT_METADATA = frozenset({'out', 'out_path', 'review_mode', 'repo_head_sha', 'head_drifted'}) | _COMMON\n"
+            "_COMMAND_CORE = {'review': ('verdict', 'reviewed_sha', 'intent_aligned'),\n"
+            "                 'submit': {'lease_index_warning', 'replayed', 'tickets'},\n"
+            "                 'wait': {'state', 'landed_oid'}, 'merge': ['verified_sha', 'main_after']}\n"
+        )
+        return root
+
+    def test_handoff_fence_binds_assembly_calls_to_declared_ports(self) -> None:
+        root = self._handoff_root()
+        self.assertEqual(check_handoff_contracts.scan_repository(root), [])
+        caller = root / "assembly/caller.py"
+        original = caller.read_text()
+        for call, method in (
+            ("rt.service.private()", "SamplePort.private"),
+            ("rt.missing.lookup()", "RuntimeContainer.missing"),
+            ("rt.stop(1)", "RuntimeContainer.stop"),
+            ("alias.lookup(repo)", "SamplePort.lookup"),
+            ("alias.lookup(repo, 1, 2)", "SamplePort.lookup"),
+            ("alias.lookup(repo, 1, extra=None)", "SamplePort.lookup"),
+            ("alias.lookup(repo=repo, key=1)", "SamplePort.lookup"),
+            ("alias.lookup(repo, 1, key=2)", "SamplePort.lookup"),
+            ("port.finish(1)", "SamplePort.finish"),
+            ("rt.sink.emit()", "LogPort.emit"),
+            ("Writer().emit(debug=False)", "LogPort.emit"),
+            ("build_runtime().service.verify(repo, strict=False)", "SamplePort.verify"),
+        ):
+            with self.subTest(call=call):
+                caller.write_text(original + f"    {call}\n")
+                issue, = check_handoff_contracts.scan_repository(root)
+                self.assertEqual((issue.file, issue.line), ("assembly/caller.py", 7))
+                self.assertIn(method, issue.invariant)
+        caller.write_text(
+            "from contracts.sample_contract import SamplePort as Public\n"
+            "def run(client: Public):\n"
+            "    lookup = client.lookup\n"
+            "    lookup(repo)\n"
+        )
+        issue, = check_handoff_contracts.scan_repository(root)
+        self.assertEqual((issue.file, issue.line), ("assembly/caller.py", 4))
+        self.assertIn("SamplePort.lookup", issue.invariant)
+        caller.write_text(original)
+        path = root / "assembly/container.py"
+        path.write_text(path.read_text().replace("identity=0", "typo=0").replace("writer.emit(42)", "writer.emit()"))
+        self.assertEqual([i.line for i in check_handoff_contracts.scan_repository(root)], [4, 7])
+
+    def test_handoff_fence_checks_every_implementation_and_inherited_signature(self) -> None:
+        root = self._handoff_root()
+        for file, old, new, method in (
+            ("base.py", "finish", "other", "finish"),
+            ("helpers.py", "strict=False", "strict", "verify"),
+            ("engine.py", "limit=1", "limit", "lookup"),
+            ("engine.py", "extra=None", "extra", "lookup"),
+            ("engine.py", "key, *", "other, *", "lookup"),
+            ("engine.py", "event, debug=False", "event, debug", "emit"),
+        ):
+            with self.subTest(new=new):
+                path = root / "boxes/sample" / file
+                original = path.read_text()
+                path.write_text(original.replace(old, new))
+                issue, = check_handoff_contracts.scan_repository(root)
+                self.assertIn(method, issue.invariant)
+                path.write_text(original)
+        (root / "contracts/new_contract.py").write_text("class NewPort(Protocol):\n    def read(self): ...\n")
+        issue, = check_handoff_contracts.scan_repository(root)
+        self.assertIn("NewPort", issue.invariant)
+
+    def test_handoff_fence_reserves_storage_for_its_owner(self) -> None:
+        root = self._handoff_root()
+        for owner, expression in (
+            ("worktree_occ", "open('.git/bbx/runs/id.json')"),
+            ("worktree_occ", "(repo / '.git' / 'bbx' / 'merges').iterdir()"),
+            ("worktree_occ", "os.path.join(repo, '.git', 'bbx', 'runs')"),
+            ("fact_ledger", "logs.glob('events/*.jsonl')"),
+            ("fact_ledger", "(logs / 'events').glob('*.jsonl')"),
+            ("codex_runner", "(config / 'pool-state.json').read_text()"),
+            ("codex_runner", "(config / 'codex-home').iterdir()"),
+            ("codex_runner", "open('turn-starts/name.json')"),
+            ("codex_runner", "open('turn-stops/name.json')"),
+        ):
+            with self.subTest(expression=expression):
+                path = root / "boxes" / owner / "store.py"
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(expression)
+                outsider = root / "assembly/read.py"
+                outsider.write_text("# " + expression)
+                self.assertEqual(check_handoff_contracts.scan_repository(root), [])
+                outsider.write_text(expression)
+                issue, = check_handoff_contracts.scan_repository(root)
+                self.assertEqual(issue.file, "assembly/read.py")
+                self.assertIn(owner, issue.invariant)
+
+    def test_handoff_fence_forbids_observer_scripts_and_private_launches(self) -> None:
+        root = self._handoff_root()
+        ui = root / "boxes/observer_ui/sidecars"
+        ui.mkdir(parents=True)
+        core = ui / "core.mjs"
+        core.write_text("execFile('bbx', ['status', '--observer']);\nrender('events', result.events);\n"
+                        "execFileAsync(runtimeBin(), ['status', '--pool']);")
+        self.assertEqual(check_handoff_contracts.scan_repository(root), [])
+        (ui / "private.py").touch()
+        core.write_text("spawn('node', ['private.js']);\nexecFileAsync('python3', ['private.py']);\n"
+                        "const bin = 'python';\nqueryJSON(bin, ['private.py']);")
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(check_handoff_contracts.main(["--root", str(root)]), 1)
+        self.assertIn("private.py:1: [handoff-contracts]", output.getvalue())
+        self.assertIn("core.mjs:1:", output.getvalue())
+        self.assertIn("core.mjs:2:", output.getvalue())
+        self.assertIn("core.mjs:4:", output.getvalue())
+
+    def test_handoff_fence_checks_only_mcp_projection_keys(self) -> None:
+        root = self._handoff_root()
+        path = root / "assembly/bbx_mcp.py"
+        original = path.read_text()
+        for key in ("verdict", "request_id", "main_after", "lease_index_warning", "tickets", "landed_oid", "out"):
+            with self.subTest(key=key):
+                path.write_text(original.replace(repr(key), "'other'") + f"\nmessage = {key!r}\n")
+                issue, = check_handoff_contracts.scan_repository(root)
+                self.assertEqual(issue.file, "assembly/bbx_mcp.py")
+                self.assertIn(key, issue.invariant)
+
     def _review_root(self) -> Path:
         root = self._boundary_root()
-        for relative in ("review-policy.json", "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
+        for relative in ("review-policy.json", "contracts/review_contract.py",
                          "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                          "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
             path = root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes((ROOT / relative).read_bytes())
+        engine = root / "boxes/review_engine"
+        engine.mkdir()
+        (engine / "modes.py").write_text(
+            'def choose_route(review, modes, reusable, children, last):\n'
+            '    if last.review_mode in ("incremental", "gate_only_skip"): pass\n'
+            '    if review.base_ref == "refs/heads/main" and reusable and review.zero_overlap_sync_proven:\n'
+            '        return Route(modes["gate_only_skip"], children, last.reviewed_sha)\n'
+            '    if reusable: return Route(modes["incremental"], children)\n'
+            '    if all_reviewed: return Route(modes["trunk_seam"], children)\n'
+            '    return Route(modes["trunk_final" if trunk else "subbranch"], children)\n'
+        )
+        (engine / "envelope.py").write_text(
+            'def build_envelope(mode, multi_agent):\n'
+            '    objective = {}\n'
+            '    if goal: objective["branch_goal"] = goal\n'
+            '    scope = {"diff_range": frozen}\n'
+            '    if mode.name == "incremental": scope.update(diff_range=delta)\n'
+            '    return ReviewEnvelope(scope=scope, objective=objective, multi_agent=multi_agent)\n'
+        )
         return root
 
     def test_review_fence_checks_policy_routes_and_prompt_entries(self) -> None:
-        self.assertEqual(check_review_ssot.scan_repository(ROOT), [])
         root = self._review_root()
+        self.assertEqual(check_review_ssot.scan_repository(root), [])
         router = root / "boxes/review_engine/modes.py"
         envelope = root / "boxes/review_engine/envelope.py"
         prompt = root / "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md"
@@ -191,6 +373,52 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertIn("subbranch", " ".join(item.invariant for item in issues))
         (root / "review-policy.json").write_text('{"schema_version": 1}')
         self.assertEqual([item.file for item in check_review_ssot.scan_repository(root)], ["review-policy.json"])
+
+    def test_review_fence_requires_envelope_fields_and_prompt_consumption(self) -> None:
+        root = self._review_root()
+        prompt = "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md"
+        builder = "boxes/review_engine/envelope.py"
+        contract = "contracts/review_contract.py"
+        for file, old, new, field in (
+            (contract, "multi_agent: bool = False", "other: bool = False", "multi_agent"),
+            (contract, "**vars(self)", '"scope": {}, "objective": {}', "multi_agent"),
+            (builder, "multi_agent=multi_agent", "multi_agent=False", "multi_agent"),
+            (builder, ", multi_agent=multi_agent", "", "multi_agent"),
+            (builder, 'objective["branch_goal"]', 'other["branch_goal"]', "branch_goal"),
+            (builder, '"diff_range": frozen', '"range": frozen', "diff_range"),
+            (builder, "scope=scope", "scope={}", "diff_range"),
+            (prompt, "multi_agent == true", "multi_agent == false", "multi_agent"),
+            (prompt, "Map-Reduce", "optional", "multi_agent"),
+            (prompt, "scope.diff_range", "HEAD", "diff_range"),
+            (prompt, "branch_goal", "goal", "branch_goal"),
+            (prompt, "Map-Reduce", "Map-Reduce (file_count >= 12)", "threshold"),
+        ):
+            with self.subTest(file=file, old=old, new=new):
+                path = root / file
+                original = path.read_text()
+                path.write_text(original.replace(old, new))
+                issue, = check_review_ssot.scan_repository(root)
+                self.assertEqual(issue.file, file)
+                self.assertIn(field, issue.invariant)
+                path.write_text(original)
+
+    def test_review_fence_rejects_aggregation_skip_even_alongside_valid_sync(self) -> None:
+        root = self._review_root()
+        path = root / "boxes/review_engine/modes.py"
+        original = path.read_text()
+        self.assertEqual(check_review_ssot.scan_repository(root), [])
+        for condition, args in (
+            ("all_reviewed and not seams", ""),
+            ("all_reviewed", ", last.reviewed_sha"),
+            ("reusable or review.zero_overlap_sync_proven", ", last.reviewed_sha"),
+            ("reusable and not review.zero_overlap_sync_proven", ", last.reviewed_sha"),
+            ("reusable and review.zero_overlap_sync_proven", ", None"),
+        ):
+            with self.subTest(condition=condition):
+                path.write_text(original + f'    if {condition}: return Route(modes["gate_only_skip"], children{args})\n')
+                issue, = check_review_ssot.scan_repository(root)
+                self.assertEqual((issue.file, issue.line), ("boxes/review_engine/modes.py", 8))
+                self.assertIn("gate_only_skip", issue.invariant)
 
     def test_review_fence_checks_required_fields_and_blocking_severities(self) -> None:
         root = self._review_root()

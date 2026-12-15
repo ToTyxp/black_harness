@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Audit Port bindings, private storage and bounded receipts without importing runtime modules."""
+
+import argparse
+import ast
+from inspect import Parameter, Signature
+from pathlib import Path
+import re
+
+if __package__:
+    from ._common import Finding
+    from .plugin_sources import sources
+else:
+    from _common import Finding
+    from plugin_sources import sources
+
+
+ROOT = Path(__file__).resolve().parents[2]
+_MCP = "assembly/bbx_mcp.py"
+_OBSERVER = "boxes/observer_ui/"
+_FIX = "align assembly and the box implementation with the public Port"
+_FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
+_EVIDENCE = {
+    "verdict", "intent_aligned", "repo_head_sha", "reviewed_sha", "verified_sha", "main_after",
+    "out_path", "out", "review_mode", "head_drifted", "state", "landed_oid", "lease_index_warning",
+    "replayed", "request_id", "instance_id", "contract_version", "round", "tickets",
+}
+_STORAGE = (
+    ("worktree_occ", (".git", "git_dir", "common"), re.compile(
+        r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b|(?:git_dir|common(?:_dir)?)\s*[/,]\s*["']bbx["']""")),
+    ("fact_ledger", ("events",), re.compile(
+        r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
+    ("codex_runner", ("pool-state.json", "codex-home", "turn-starts", "turn-stops"),
+     re.compile(r"pool-state\.json|codex-home|turn-starts|turn-stops")),
+)
+
+
+def _name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _signature(fn, bound=True):
+    """Build binding rules without evaluating annotations or defaults."""
+    args = fn.args
+    positional = args.posonlyargs + args.args
+    required = len(positional) - len(args.defaults)
+    params = []
+    bound = bound and not any(_name(d) == "staticmethod" for d in fn.decorator_list)
+    for index, arg in enumerate(positional):
+        if index == 0 and bound:
+            continue
+        kind = Parameter.POSITIONAL_ONLY if index < len(args.posonlyargs) else Parameter.POSITIONAL_OR_KEYWORD
+        params.append(Parameter(arg.arg, kind, default=Parameter.empty if index < required else None))
+    if args.vararg:
+        params.append(Parameter(args.vararg.arg, Parameter.VAR_POSITIONAL))
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+        params.append(Parameter(arg.arg, Parameter.KEYWORD_ONLY, default=Parameter.empty if default is None else None))
+    if args.kwarg:
+        params.append(Parameter(args.kwarg.arg, Parameter.VAR_KEYWORD))
+    return Signature(params)
+
+
+def _check_signature(public, actual):
+    # Bind required-only and complete calls at every positional/keyword boundary.
+    params = list(public.parameters.values())
+    positional = [p for p in params if p.kind <= Parameter.POSITIONAL_OR_KEYWORD]
+    for p in params:
+        if p.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD) and not any(
+                a.kind == p.kind for a in actual.parameters.values()):
+            raise TypeError(f"missing {p}")
+    minimum = sum(p.kind == Parameter.POSITIONAL_ONLY and p.default is Parameter.empty for p in positional)
+    for count in range(minimum, len(positional) + 1):
+        keywords = [p for p in params[count:] if p.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)]
+        for optional in (False, True):
+            actual.bind(*([None] * count), **{p.name: None for p in keywords if optional or p.default is Parameter.empty})
+
+
+def _ports(tree):
+    for cls in tree.body:
+        if (isinstance(cls, ast.ClassDef) and cls.name.endswith("Port")
+                and any(_name(base) == "Protocol" for base in cls.bases)):
+            yield cls.name, {fn.name: _signature(fn) for fn in cls.body if isinstance(fn, _FUNCTION)}
+
+
+# Only box declarations participate in signature checks. Elide indented function
+# bodies before parsing, retaining line numbers, decorators, bases and class aliases.
+_BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=indent)[ \t)][^\n]*?)*?:)"
+                   r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
+
+
+def _declarations(source, file):
+    def stub(match):
+        return match[1] + " ...\n" + "\n" * match[3].count("\n")
+
+    return ast.parse(_BODY.sub(stub, source + "\n"), file)
+
+
+def _implementations(boxes, ports, types, issues):
+    classes, functions = {}, {}
+    # Select facades and their mixins by declaration, including static function exports.
+    locations, pending = {}, set()
+    for file, source in boxes.items():
+        box = file.split("/")[1]
+        for kind, name in re.findall(r"^(class|def)\s+(\w+)", source, re.M):
+            locations[box, name] = file
+            if kind == "class" and (name in types or "Port" in source):
+                pending.add(file)
+    parsed = set()
+    while pending:
+        file = pending.pop()
+        parsed.add(file)
+        box = file.split("/")[1]
+        try:
+            tree = _declarations(boxes[file], file)
+        except SyntaxError as exc:
+            issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
+            continue
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                classes[box, node.name] = (file, node)
+                exports = [n.value.args[0] for n in node.body if isinstance(n, ast.Assign)
+                           and isinstance(n.value, ast.Call) and _name(n.value.func) == "staticmethod" and n.value.args]
+                for base in node.bases + exports:
+                    parent = locations.get((box, _name(base)))
+                    if parent and parent not in parsed:
+                        pending.add(parent)
+            elif isinstance(node, _FUNCTION):
+                functions[box, node.name] = (file, node)
+
+    def methods(box, cls, seen):
+        if cls.name in seen:
+            return {}
+        seen.add(cls.name)
+        result = {}
+        for base in reversed(cls.bases):
+            if parent := classes.get((box, _name(base))):
+                result.update(methods(box, parent[1], seen))
+        for node in cls.body:
+            if isinstance(node, _FUNCTION):
+                result[node.name] = (classes[box, cls.name][0], node, True)
+            elif (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                  and _name(node.value.func) == "staticmethod" and node.value.args):
+                target = functions.get((box, _name(node.value.args[0])))
+                if target:
+                    result[_name(node.targets[0])] = (*target, False)
+        return result
+
+    found = set()
+    for (box, name), (file, cls) in classes.items():
+        implements = {_name(base) for base in cls.bases} & ports.keys()
+        if name in types:
+            implements.add(types[name])
+        if not implements:
+            continue
+        available = methods(box, cls, set())
+        for port in implements:
+            types[name] = port
+            found.add(port)
+            for method, public in ports[port].items():
+                if method not in available:
+                    issues.append(Finding(file, cls.lineno, f"{name} missing {port}.{method}", _FIX))
+                    continue
+                path, fn, bound = available[method]
+                try:
+                    _check_signature(public, _signature(fn, bound))
+                except TypeError as exc:
+                    issues.append(Finding(path, fn.lineno, f"{name} incompatible with {port}.{method}: {exc}", _FIX))
+    for port in ports.keys() - found:
+        issues.append(Finding("boxes/", 1, f"missing implementation of {port}", _FIX))
+
+
+def _annotation(node, types):
+    if isinstance(node, ast.Constant):
+        return types.get(node.value)
+    if isinstance(node, ast.Subscript):
+        return _annotation(node.slice, types)
+    if isinstance(node, ast.BinOp):
+        return _annotation(node.left, types) or _annotation(node.right, types)
+    return types.get(_name(node))
+
+
+def _assembly(files, ports, types, issues):
+    types.update(RuntimeContainer="RuntimeContainer", build_runtime="RuntimeContainer")
+    fields, container_methods, imports = {}, {}, {}
+    for file, tree in files.items():
+        imports[file] = types | {a.asname: types[a.name] for stmt in tree.body if isinstance(stmt, ast.ImportFrom)
+                                 for a in stmt.names if a.asname and a.name in types}
+        for cls in tree.body:
+            if isinstance(cls, ast.ClassDef) and cls.name == "RuntimeContainer":
+                fields.update({_name(n.target): _annotation(n.annotation, imports[file])
+                               for n in cls.body if isinstance(n, ast.AnnAssign)})
+                container_methods.update({fn.name: fn for fn in cls.body if isinstance(fn, _FUNCTION)})
+    ports["RuntimeContainer"] = {name: _signature(fn) for name, fn in container_methods.items()}
+    runtime_names = dict.fromkeys(("rt", "runtime", "container"), "RuntimeContainer")
+
+    def resolve(node, bindings):
+        if isinstance(node, ast.Call):
+            return aliases.get(_name(node.func))
+        if isinstance(node, ast.Attribute):
+            owner = resolve(node.value, bindings)
+            if owner == "RuntimeContainer" and node.attr in fields:
+                return fields[node.attr]
+            if isinstance(owner, tuple) and owner[0] == "RuntimeContainer":
+                return owner
+            if owner in ports:
+                return (owner, node.attr)
+        if isinstance(node, ast.Name):
+            return bindings.get(node.id)
+        if isinstance(node, ast.IfExp):
+            return resolve(node.body, bindings) or resolve(node.orelse, bindings)
+        if isinstance(node, ast.BoolOp):
+            return resolve(node.values[-1], bindings)
+        return None
+
+    def scan(node, bindings):
+        if isinstance(node, (ast.Name, ast.Constant, ast.arg, ast.expr_context, ast.alias)):
+            return
+        if isinstance(node, _FUNCTION + (ast.Lambda,)):
+            bindings = bindings.copy()
+            for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                bindings[arg.arg] = (_annotation(arg.annotation, aliases) if arg.annotation else runtime_names.get(arg.arg))
+            if node in container_methods.values():
+                bindings["self"] = "RuntimeContainer"
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            kind = _annotation(getattr(node, "annotation", None), aliases) or resolve(node.value, bindings)
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id] = kind
+        elif isinstance(node, ast.Call):
+            target = resolve(node.func, bindings)
+            if isinstance(target, tuple):
+                port, method = target
+                try:
+                    if method not in ports[port]:
+                        raise TypeError("undeclared method")
+                    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                        raise TypeError("use explicit Port arguments")
+                    ports[port][method].bind(*node.args, **{k.arg: k.value for k in node.keywords})
+                except TypeError as exc:
+                    issues.append(Finding(file, node.lineno, f"{port}.{method}: {exc}", _FIX))
+        for child in ast.iter_child_nodes(node):
+            scan(child, bindings)
+
+    for file, tree in files.items():
+        aliases = imports[file]
+        scan(tree, runtime_names.copy())
+
+
+def _mcp_findings(tree):
+    sets = {}
+
+    def keys(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.Name):
+            return sets.get(node.id, set())
+        if isinstance(node, ast.Call) and _name(node.func) in ("set", "frozenset") and node.args:
+            return keys(node.args[0])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return keys(node.left) | keys(node.right)
+        if isinstance(node, ast.Dict):
+            return set().union(*(keys(item) for item in node.values))
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return set().union(*(keys(item) for item in node.elts))
+        if isinstance(node, ast.Starred):
+            return keys(node.value)
+        return set()
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            name = _name(stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target)
+            if name:
+                sets[name] = keys(stmt.value)
+    retained = set().union(*(values for name, values in sets.items()
+                             if re.search(r"METADATA|PROJECTION|CORE|PRESERVE|KEEP", name)))
+    if missing := _EVIDENCE - retained:
+        yield Finding(_MCP, 1, f"MCP missing handoff keys: {sorted(missing)}",
+                      "retain verdict and handoff evidence in the bounded receipt projection")
+
+
+def _observer_launches(file, source):
+    # Check both the child_process invocation and the executable passed to the JSON helper.
+    literals = dict(re.findall(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*(["'][^"'\n]+["'])\s*;""", source))
+    calls = r"\b(exec(?:File)?|spawn|fork|queryJSON)(?:Sync|Async)?\s*\(\s*([^,\n]+)"
+    for match in re.finditer(calls, source):
+        command = match[2].strip()
+        if match[1] == "queryJSON" and (command.startswith("[") or source[:match.start()].endswith("function ")):
+            continue
+        command = literals.get(command, command)
+        if (re.fullmatch(r"""["'\x60](?:[^"'\x60]*/)?bbx["'\x60]""", command)
+                or re.fullmatch(r"(?:bin|(?:resolve)?(?:bbx|runtime)(?:Bin|Path)?(?:\(\))?|process\.env\.BBX_RUNTIME_BIN)",
+                                command, re.I)):
+            continue
+        yield Finding(file, source.count("\n", 0, match.start()) + 1,
+                      f"observer launches {command}", "invoke bbx status only")
+
+
+def _boundaries(file, source):
+    for owner, markers, pattern in _STORAGE:
+        if file.startswith(f"boxes/{owner}/") or not any(marker in source for marker in markers):
+            continue
+        for match in pattern.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            text = source.splitlines()[line - 1]
+            if text.lstrip().startswith(("#", "//")):
+                continue
+            # The guard computes a sandbox exclusion without reading the runner directory.
+            if (file == "boxes/security_guard/policy.py"
+                    and text.strip() == 'denied.discard(os.path.abspath(config_dir / "codex-home"))'):
+                continue
+            yield Finding(file, line, f"private storage owned by boxes/{owner}", "use its public Port")
+    if file.startswith(_OBSERVER):
+        yield from _observer_launches(file, source)
+
+
+def scan_repository(root: Path) -> list[Finding]:
+    issues, ports, assembly, boxes = [], {}, {}, {}
+    for path in (root / _OBSERVER).rglob("*.py"):
+        issues.append(Finding(path.relative_to(root).as_posix(), 1, "observer_ui must contain zero Python files",
+                              "use bbx status --observer"))
+    for path in sources(root):
+        file = path.relative_to(root).as_posix()
+        try:
+            source = path.read_text(encoding="utf-8")
+            if file.startswith(("assembly/", "boxes/")):
+                issues.extend(_boundaries(file, source))
+            if path.suffix == ".py":
+                if file.startswith("boxes/"):
+                    boxes[file] = source
+                elif file.startswith("assembly/"):
+                    assembly[file] = source
+                elif file.startswith("contracts/") and file.endswith("_contract.py") and "Port" in source:
+                    ports.update(_ports(ast.parse(source, file)))
+        except (OSError, ValueError, SyntaxError) as exc:
+            issues.append(Finding(file, getattr(exc, "lineno", 1), f"cannot scan source: {exc}", _FIX))
+
+    types = {port: port for port in ports}
+    for port in ports:
+        for suffix in ("", "Engine", "Impl"):
+            types[port.removesuffix("Port") + suffix] = port
+    _implementations(boxes, ports, types, issues)
+    trees = {}
+    markers = (*types, "RuntimeContainer", "build_runtime", "rt.", "runtime.", "container.")
+    for file, source in assembly.items():
+        try:
+            relevant = any(marker in source for marker in markers)
+            if relevant or file == _MCP:
+                tree = ast.parse(source, file)
+                if relevant:
+                    trees[file] = tree
+                if file == _MCP:
+                    issues.extend(_mcp_findings(tree))
+        except SyntaxError as exc:
+            issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
+    _assembly(trees, ports, types, issues)
+    return sorted(issues, key=lambda issue: (issue.file, issue.line, issue.invariant))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    issues = scan_repository(parser.parse_args(argv).root)
+    for issue in issues:
+        print(issue.format("handoff-contracts"))
+    return int(bool(issues))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
