@@ -28,6 +28,8 @@ CORE_EXCLUDE_MODULES = RELEASE_SMOKE_MODULES
 RELEASE_INPUTS = {
     "model-policy.json",
     "contracts/model_policy.py",
+    "guard-policy.json",
+    "contracts/guard_contract.py",
     "review-policy.json",
     "contracts/review_contract.py",
     "assembly/build_release.py",

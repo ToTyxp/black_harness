@@ -177,6 +177,7 @@ class RoutingTests(unittest.TestCase):
         self.write("doc-budgets.json")
         for path in (
             "model-policy.json", "contracts/model_policy.py",
+            "guard-policy.json", "contracts/guard_contract.py",
             "review-policy.json", "contracts/review_contract.py",
             "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
             "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
@@ -190,7 +191,8 @@ class RoutingTests(unittest.TestCase):
                 self.write(path)
                 route = router.route_changes(self.root, self.base)
                 self.assertEqual(route.tier, "release-full")
-                if path in ("review-policy.json", "contracts/review_contract.py"):
+                if path in ("guard-policy.json", "contracts/guard_contract.py",
+                            "review-policy.json", "contracts/review_contract.py"):
                     self.assertEqual(route.reason, f"release or shared test input {path!r}")
                 (self.root / path).unlink()
 

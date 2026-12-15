@@ -84,6 +84,87 @@ class CleanroomFenceTests(unittest.TestCase):
                 self.assertEqual(plugin_sources.run_gate(gate, scan, ["--root", str(root)]), 1)
                 self.assertTrue(output.getvalue().startswith(f"assembly/tool.py:{line}: [{gate}] "))
 
+    def _guard_root(self) -> Path:
+        root = self._boundary_root()
+        (root / "guard-policy.json").write_bytes((ROOT / "guard-policy.json").read_bytes())
+        rules = root / "boxes/conductor/rules"
+        rules.mkdir(parents=True)
+        (rules / "GEMINI.md").write_text(
+            "主控的 `update-spec` 返回宿主 `ask`。`merge-main`、`git reset`、`git push`、`gc --apply` 触发 `force_ask`。\n",
+            encoding="utf-8",
+        )
+        (rules / "WORKFLOWS.md").write_text(
+            "- **`bbx_update_spec`**：更新规约；主控调用走 `ask`。\n"
+            "`bbx_merge_main` 提交 `verified_sha` 触发 `force_ask`。\n"
+            "`gc` 查看快照，仅主控可用 `gc --apply`（`force_ask`）。\n",
+            encoding="utf-8",
+        )
+        return root
+
+    def test_guard_fence_validates_target_policy_and_git_permissions(self) -> None:
+        root = self._guard_root()
+        path = root / "guard-policy.json"
+        policy = json.loads(path.read_text())
+        self.assertEqual(check_guard_ssot.scan_repository(root), [])
+        policy["rpc_roles"]["review"]["sandboxes"]["cow"]["allow_git_write"] = True
+        for content, reason in (('{"schema_version": 1}', "Invalid guard policy"),
+                                (json.dumps(policy), "allow_git_write")):
+            with self.subTest(reason=reason):
+                path.write_text(content)
+                issue, = check_guard_ssot.scan_repository(root)
+                self.assertEqual(issue.file, "guard-policy.json")
+                self.assertIn(reason, issue.invariant)
+
+    def test_guard_fence_checks_each_confirmation_list_against_policy(self) -> None:
+        root = self._guard_root()
+        for name, old, new in (
+            ("GEMINI.md", "`ask`", "`force_ask`"),
+            ("GEMINI.md", "`merge-main`", "`merge-main`、`status`"),
+            ("GEMINI.md", "git reset", "git status"),
+            ("WORKFLOWS.md", "bbx_merge_main", "bbx_merge_branch"),
+            ("WORKFLOWS.md", "gc --apply", "gc --dry-run"),
+        ):
+            with self.subTest(name=name, old=old):
+                path = root / "boxes/conductor/rules" / name
+                original = path.read_text(encoding="utf-8")
+                path.write_text(original.replace(old, new), encoding="utf-8")
+                issues = check_guard_ssot.scan_repository(root)
+                self.assertEqual({item.file for item in issues}, {path.relative_to(root).as_posix()})
+                path.write_text(original, encoding="utf-8")
+
+        path = root / "guard-policy.json"
+        policy = json.loads(path.read_text())
+        policy["host_confirmation"]["ask_bbx"].append("status")
+        path.write_text(json.dumps(policy))
+        self.assertEqual([item.file for item in check_guard_ssot.scan_repository(root)],
+                         ["boxes/conductor/rules/GEMINI.md", "boxes/conductor/rules/WORKFLOWS.md"])
+
+    def test_guard_fence_reserves_constants_and_rejects_unsafe_sandboxes(self) -> None:
+        root = self._guard_root()
+        guard = root / "boxes/security_guard/policy.py"
+        turn = root / "boxes/codex_runner/turn.py"
+        guard.parent.mkdir()
+        turn.parent.mkdir()
+        guard.write_text("ASK_BBX = policy.ask_bbx\n")
+        check = 'if sandbox.get("type") == "dangerFullAccess":\n    raise ValueError()\n'
+        turn.write_text(check)
+        self.assertEqual(check_guard_ssot.scan_repository(root), [])
+
+        (root / "assembly/tool.py").write_text(
+            "ASK_BBX: tuple = ()\nFORCE_ASK_BBX = ()\n"
+            "CREDENTIAL_ROOTS, CODEX_SENSITIVE_PATHS = (), ()\n"
+            "settings.RELEASE_RULE_FILES = ()\n"
+            'params["sandbox"] = "danger-full-access"\n'
+        )
+        guard.write_text('sandbox = dict(type="dangerFullAccess")\n')
+        turn.write_text(check + 'params = {"sandbox": {"type": "dangerFullAccess"}}\n'
+                        'enabled = kind == "dangerFullAccess"\n')
+        issues = check_guard_ssot.scan_repository(root)
+        self.assertEqual([(item.file, item.line) for item in issues],
+                         [("assembly/tool.py", line) for line in (1, 2, 3, 3, 4, 5)]
+                         + [("boxes/codex_runner/turn.py", line) for line in (3, 4)]
+                         + [("boxes/security_guard/policy.py", 1)])
+
     def _review_root(self) -> Path:
         root = self._boundary_root()
         for relative in ("review-policy.json", "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
