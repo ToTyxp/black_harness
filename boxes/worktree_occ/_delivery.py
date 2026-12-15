@@ -1,5 +1,6 @@
 """Branch instances, replay preparation and recoverable reference publication."""
 
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
@@ -86,8 +87,13 @@ def _instance_path(state, target, *, create=False):
     return state.subdir("instances", create=create) / f"{key}.json"
 
 
-def _child_key(row):
-    return f"{row['verified_sha']}:{row['parent_after']}"
+def _indexed_children(rows):
+    # Keep unique SHA pairs stable. Multiple instances can publish the same tip.
+    pairs = [f"{row['verified_sha']}:{row['parent_after']}" for row in rows]
+    counts = Counter(pairs)
+    for pair, row in zip(pairs, rows):
+        key = f"{pair}:{row['instance_id']}" if counts[pair] > 1 else pair
+        yield key, row
 
 
 def _merged_child(row):
@@ -100,8 +106,8 @@ def _read_children(record):
     index = record.get("child_evidence", {})
     if not isinstance(index, dict) or len(index) != len(rows):
         index = {}
-    for row in rows:
-        entry = index.get(_child_key(row))
+    for child_key, row in _indexed_children(rows):
+        entry = index.get(child_key)
         if (isinstance(entry, dict) and entry.get("instance_id") == row["instance_id"]
                 and entry.get("parent_before") == row["parent_before"]
                 and (entry.get("review_out_path") is None or isinstance(entry["review_out_path"], str))
@@ -178,9 +184,9 @@ def save_branch_snapshot(state, snapshot):
         for review in record["reviews"]
     }
     record["child_evidence"] = {
-        _child_key(row): {"instance_id": row["instance_id"], "parent_before": row["parent_before"],
-                          **{field: row.pop(field) for field in _CHILD_EVIDENCE_FIELDS}}
-        for row in record["merged_children"]
+        key: {"instance_id": row["instance_id"], "parent_before": row["parent_before"],
+              **{field: row.pop(field) for field in _CHILD_EVIDENCE_FIELDS}}
+        for key, row in _indexed_children(record["merged_children"])
     }
     gate_sha = record.pop("gate_verified_sha")
     gate_version = record.pop("gate_verified_contract_version")

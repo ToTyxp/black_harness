@@ -187,6 +187,96 @@ class OccPlanTreeExam(OccTestBase):
         verified = self.change(child, "unreviewed.txt")
         self.merge_without_review_credit("plan--one", verified)
 
+    def test_disjoint_merge_reuses_review_bound_to_both_diverged_tips(self):
+        first = self.add_child("one")
+        second = self.add_child("two")
+        one = self.change(first, "one.txt")
+        two = self.change(second, "two.txt")
+        self.review("one")
+        self.engine.merge_branch(self.repo, "one", one)
+        reviewed = self.review("two")
+        self.assertEqual((reviewed.main_base_sha, reviewed.reviewed_sha), (one, two))
+        with self.verifier(side_effect=AssertionError("repeated child gate")):
+            receipt = self.engine.merge_branch(self.repo, "two", two)
+        self.assertEqual(receipt["merged_child"]["merge_parents"], [one, two])
+        with self.engine.open_branch_review(self.repo, "plan") as facts:
+            self.assertTrue(facts.merged_children_chain_valid)
+            self.assertTrue(facts.merged_children[-1].review_passed)
+            self.assertEqual(facts.merged_children[-1].review_out_path, reviewed.out_path)
+            self.assertTrue(facts.aggregated_children_eligible)
+
+    def test_review_of_diverged_tips_expires_on_parent_advance_and_cannot_relax_main(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "leaf.txt")
+        self.change(self.parent, "first.txt")
+        self.review("leaf")
+        self.change(self.parent, "second.txt")
+        with self.verifier(return_value=0) as gate:
+            merged = self.merge_without_review_credit("leaf", tip)
+        gate.assert_called_once()
+
+        self.change(self.repo, "upstream.txt")
+        prior = self.engine.active_branch(self.repo, "plan")
+        self.review("plan")
+        with self.assertRaises(BbxError) as delivery:
+            self.engine.verified_delivery(self.repo, prior, merged["main_after"])
+        self.assertEqual(delivery.exception.code, "DELIVERY_REVIEW_REQUIRED")
+        with self.assertRaises(BbxError) as merge:
+            self.engine.merge_main(self.repo, "plan", merged["main_after"])
+        self.assertEqual(merge.exception.code, "NON_FAST_FORWARD")
+
+    def test_direct_deletion_after_upstream_sync_survives_equal_interval_trees(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "leaf.txt")
+        self.review("leaf")
+        self.engine.merge_branch(self.repo, "leaf", tip)
+        self.change(self.repo, "upstream.txt")
+        command(self.parent, "merge", "--no-edit", "main")
+        command(self.parent, "rm", "upstream.txt")
+        command(self.parent, "commit", "-m", "Drop upstream file")
+        self.assertEqual(_git.diff_paths(self.parent, tip, "HEAD"), ())
+        with self.engine.open_branch_review(self.repo, "plan") as facts:
+            self.assertTrue(facts.merged_children_chain_valid)
+            self.assertEqual(facts.trunk_direct_commit_files, ("upstream.txt",))
+            self.assertFalse(facts.aggregated_children_eligible)
+
+    def test_direct_interval_excludes_clean_sync_but_includes_discarded_upstream_changes(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "leaf.txt")
+        self.review("leaf")
+        self.engine.merge_branch(self.repo, "leaf", tip)
+        self.change(self.repo, "synced.txt")
+        command(self.parent, "merge", "--no-edit", "main")
+        self.change(self.repo, "discarded.txt")
+        command(self.parent, "merge", "--no-edit", "-s", "ours", "main")
+        child = self.add_child("second")
+        second = self.change(child, "second.txt")
+        self.review("second")
+        self.engine.merge_branch(self.repo, "second", second)
+        with self.engine.open_branch_review(self.repo, "plan") as facts:
+            self.assertEqual(facts.trunk_direct_commit_files, ("discarded.txt",))
+            self.assertFalse(facts.aggregated_children_eligible)
+
+    def test_shared_child_tip_preserves_distinct_review_evidence(self):
+        first = self.add_child("one")
+        second = self.add_child("two")
+        tip = self.change(first, "shared.txt")
+        command(second, "merge", "--ff-only", tip)
+        one = self.review("one")
+        self.engine.merge_branch(self.repo, "one", tip)
+        two = self.review("two")
+        self.engine.merge_branch(self.repo, "two", tip)
+
+        snapshot = self.engine.active_branch(self.repo, "plan")
+        a, b = snapshot.merged_children
+        self.assertNotEqual(a.instance_id, b.instance_id)
+        self.assertEqual((a.parent_after, b.parent_after), (tip, tip))
+        self.assertEqual((a.review_out_path, b.review_out_path), (one.out_path, two.out_path))
+        self.assertEqual((a.changed_files, b.changed_files), (("shared.txt",), ()))
+        with self.engine.open_branch_review(self.repo, "plan") as facts:
+            self.assertTrue(facts.merged_children_chain_valid)
+            self.assertEqual(facts.merged_children, snapshot.merged_children)
+
     def test_unfrozen_objective_has_no_review_credit_on_both_merge_paths(self):
         first = self.add_child("plan--one")
         second = self.add_child("plan--two")
@@ -500,7 +590,7 @@ class OccPlanTreeExam(OccTestBase):
         ))
         [row] = data["merged_children"]
         self.assertEqual(LegacyChild(**row).verified_sha, tip)
-        [entry] = data["child_evidence"].values()
+        entry = data["child_evidence"][f"{tip}:{tip}"]
         self.assertEqual(entry["review_out_path"], reviewed.out_path)
         entry["changed_files"] = ["stale"]
         data["child_evidence"] = {f"{tip}:{self.base}": entry}

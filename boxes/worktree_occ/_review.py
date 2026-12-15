@@ -48,8 +48,10 @@ def review_status(repo, snapshot, head_sha, base_sha):
         return "CONTRACT_CHANGED"
     if review.reviewed_sha != head_sha:
         return "HEAD_ADVANCED"
+    # Child reviews bind both tips. The merge checks disjoint paths before reusing them.
     if (base_sha is None or review.base_ref != snapshot.contract.base_ref
-            or review.main_base_sha != base_sha or not g.ancestor(repo, base_sha, head_sha)):
+            or review.main_base_sha != base_sha
+            or (review.base_ref == g.MAIN_REF and not g.ancestor(repo, base_sha, head_sha))):
         return "MAIN_DRIFTED"
     return "FRESH"
 
@@ -134,7 +136,7 @@ def _child_facts(repo, row):
 
 def _trunk_facts(repo, rows, base, head, changed):
     if not rows:
-        return (), False, changed
+        return (), False, tuple(sorted(_interval_paths(repo, base, base, head)))
     children = []
     direct = set()
     tip = None
@@ -146,7 +148,7 @@ def _trunk_facts(repo, rows, base, head, changed):
         if not valid:
             continue
         if tip is None:
-            direct.update(g.diff_paths(repo, f"{base}...{row.parent_before}"))
+            direct.update(_interval_paths(repo, base, base, row.parent_before))
         elif tip != row.parent_before:
             if not g.ancestor(repo, tip, row.parent_before):
                 valid = False
@@ -161,12 +163,26 @@ def _trunk_facts(repo, rows, base, head, changed):
 
 
 def _interval_paths(repo, base, start, end):
-    # A clean sync brings only upstream paths into the interval.
-    parents = g.line(repo, "show", "-s", "--format=%P", end).split()
-    if (len(parents) == 2 and parents[0] == start and g.ancestor(repo, parents[1], base)
-            and _is_zero_overlap_sync(repo, g.line(repo, "merge-base", start, base), start, parents[1], end)):
-        return ()
-    return g.diff_paths(repo, start, end)
+    if start == end:
+        return set()
+    # A sync and a later direct edit can cancel in the endpoint diff. Collect
+    # ordinary commits in one walk, excluding history already on the base.
+    revisions = (end, f"^{start}", f"^{base}", "--")
+    names = g.output(repo, "log", "--format=", "--no-merges", "--name-only",
+                     "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z", *revisions)
+    paths = {os.fsdecode(path) for path in names.split(b"\0") if path}
+    for line in g.line(repo, "rev-list", "--merges", "--parents", *revisions).splitlines():
+        commit, first, *others = line.split()
+        upstream = [parent for parent in others if g.ancestor(repo, parent, base)]
+        if len(others) == 1 and upstream:
+            common = g.line(repo, "merge-base", first, upstream[0])
+            if _is_zero_overlap_sync(repo, common, first, upstream[0], commit):
+                continue
+        paths.update(g.diff_paths(repo, first, commit))
+        # A manual resolution can discard upstream changes without changing the first parent.
+        for parent in upstream:
+            paths.update(g.diff_paths(repo, f"{first}...{parent}"))
+    return paths
 
 
 @contextmanager
