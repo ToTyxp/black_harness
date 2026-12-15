@@ -159,8 +159,9 @@ class OccBranchBindingExam(OccTestBase):
         empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
         missing = self.root / "missing"
         with patch.object(State, "policy_lock", side_effect=AssertionError("observer acquired a lock")):
-            for repo in (None, missing, self.home, self.repo):
-                self.assertEqual(engine.observer_status(repo), empty)
+            for repo in (None, missing, self.home):
+                self.assertEqual(engine.observer_status(repo), {**empty, "repo_error": ""})
+            self.assertEqual(engine.observer_status(self.repo), empty)
         self.assertFalse(missing.exists())
         self.assertFalse(self.repo_state.root.exists())
 

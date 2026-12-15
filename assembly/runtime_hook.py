@@ -291,7 +291,10 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
 
     preflight_id = decoded.get("preflight_event_id")
     preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
-    if not ok and preflight_id:
+    # A complete explicit failure already identifies the CLI's error event.
+    if not ok and preflight_id and (
+        decoded.get("truncated") or decoded.get("evidence_incomplete") or decoded.get("ok") is not False
+    ):
         preflight_id = f"post_error_{preflight_id}"
     conv_id = str(payload.get("conversationId") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or "").strip()

@@ -307,7 +307,8 @@ def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         run_id=args.run_id, model=args.model, effort=args.effort, max_attempts=requested,
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
     )
-    if warning := launch_jobs(rt, args.repo, result):
+    warning = launch_jobs(rt, args.repo, result)
+    if isinstance(warning, str) and warning:
         result = {**result, "job_host_diag_warning": warning}
     return _lease_receipt(rt, args, result, started)
 

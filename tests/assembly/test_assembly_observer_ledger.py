@@ -26,6 +26,9 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.enterContext(patch.dict(os.environ, self._env()))
 
     def test_readonly_observer_ledger_end_to_end(self) -> None:
+        code, plain = self._run_bbx("status", str(self.tmp), "--observer")
+        self.assertEqual(code, 0, plain)
+        self.assertEqual(plain["repo_error"], "")
         repo = self.tmp / "observer-ledger"
         self.init_repo(repo)
         run_id, branch = "observer-run", "feat/observer"
