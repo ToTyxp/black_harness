@@ -47,14 +47,17 @@ def unwrap_host_command_output(raw: str) -> tuple[str, int | None]:
     return body.strip(), parsed_code
 
 
-def decode_bbx_result_json(raw: str) -> tuple[dict[str, Any] | None, int | None]:
+def decode_bbx_result_json(raw: str, *, review: bool = False) -> tuple[dict[str, Any] | None, int | None]:
     body, exit_code = unwrap_host_command_output(raw)
     if not body:
         return None, exit_code
-    for candidate in (body, *(line.strip() for line in reversed(body.splitlines()) if line.strip().startswith("{"))):
+    # A progress record cannot prove success when the final review receipt is broken.
+    lines = body.splitlines()
+    fallback = lines[-1:] if review else reversed(lines)
+    for candidate in (body, *(line.strip() for line in fallback if line.strip().startswith("{"))):
         try:
-            obj = json.loads(candidate)
-        except ValueError:
+            obj = load_json_strict(candidate, phase="hook") if review else json.loads(candidate)
+        except (BbxError, ValueError):
             continue
         if isinstance(obj, dict):
             return obj, exit_code
@@ -221,7 +224,7 @@ def _post_tool_target(
     return subcommand, repo, branch, verified_sha
 
 
-def _post_tool_result(payload: Mapping[str, Any]) -> tuple[dict[str, Any], int, bool]:
+def _post_tool_result(payload: Mapping[str, Any], subcommand: str) -> tuple[dict[str, Any], int, bool]:
     failed = bool(payload.get("error"))
     raw_output = payload.get("toolResult") or payload.get("output") or payload.get("result")
     if isinstance(raw_output, Mapping):
@@ -232,8 +235,10 @@ def _post_tool_result(payload: Mapping[str, Any]) -> tuple[dict[str, Any], int, 
                                if isinstance(item, Mapping) and item.get("type") == "text"
                                and isinstance(item.get("text"), str))
 
-    decoded, wrapper_exit = decode_bbx_result_json(raw_output)
+    decoded, wrapper_exit = decode_bbx_result_json(raw_output, review=subcommand == "review")
     decoded = decoded or {}
+    if subcommand == "review" and decoded.get("ok") is not True:
+        failed = True
     decoded_exit = decoded.get("exit_code")
     exit_code = wrapper_exit or (decoded_exit if type(decoded_exit) is int else 0)
     return decoded, exit_code or (1 if failed else 0), bool(raw_output)
@@ -269,7 +274,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     if subcommand in {"status", "help"}:
         return
 
-    decoded, failed_exit, has_output = _post_tool_result(payload)
+    decoded, failed_exit, has_output = _post_tool_result(payload, subcommand)
     ok = failed_exit == 0 and decoded.get("ok", True) is True
     canon_ws = _canon_path_if_exists(ws)
     canon_repo = _canon_path_if_exists(repo or ws)
@@ -338,8 +343,13 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
         try:
             for event in iter_agy_events(transcript_path, session_id=conv_id, workspace=canon_ws):
                 safe_append_event(rt.ledger, event)
-        except (OSError, ValueError):
-            pass
+        except Exception as exc:
+            safe_append_event(rt.ledger, FactEventInput(
+                component="runtime_hook", action="stop_check", provider="agy",
+                exit_code=1, is_anomaly=True, anomaly_type="TOOL_EXEC_ERROR",
+                workspace=canon_ws, repo=canon_ws, conversation_id=conv_id,
+                transcript_path=transcript_path, raw_diag=f"agy_meter failed: {type(exc).__name__}",
+            ))
     if not canon_ws:
         return
     last_input = str(payload.get("lastUserInput") or "")
