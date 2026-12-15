@@ -100,10 +100,11 @@ async function refreshPool() {
     byId('cache-rate').textContent = Number.isFinite(pool.cache_hit_rate)
       ? pool.cache_hit_rate.toLocaleString(undefined, { style: 'percent', maximumFractionDigits: 1 }) : '—';
     renderLiveTurns(pool.live_turns ?? []);
-  } catch {
-    state.textContent = '状态不可用';
+  } catch (error) {
+    const unreachable = error.message === 'POOL_UNREACHABLE';
+    state.textContent = unreachable ? '热池失联' : '状态不可用';
     state.dataset.state = 'error';
-    pill.textContent = '热池 · 离线';
+    pill.textContent = unreachable ? '热池 · 失联' : '热池 · 离线';
     pill.dataset.state = 'error';
     for (const id of ['active-turns', 'throughput', 'cache-rate']) byId(id).textContent = '—';
     renderLiveTurns([]);
@@ -148,7 +149,13 @@ async function refreshLedger() {
         (row) => row.is_anomaly ? row.anomaly_type : row.component, (row) => row.ts);
     }
     ledger.hidden = !status;
-    state.textContent = status ? '' : '当前会话未关联工作区';
+    const warnings = [
+      ['运行记录', status?.corrupt_runs],
+      ['合并记录', status?.corrupt_merges],
+      ['事件', status?.corrupt_events],
+    ].filter(([, count]) => count > 0).map(([label, count]) => label + ' ' + count + ' 条');
+    state.textContent = warnings.length ? '已跳过损坏记录：' + warnings.join('、')
+      : status ? '' : '当前会话未关联工作区';
   } catch {
     ledger.hidden = true;
     state.textContent = '工作区账本暂不可用';
