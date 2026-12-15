@@ -475,9 +475,10 @@ class SliceRounds:
         try:
             if attempt.get("reason") == "BUDGET_PARALLEL_EXCEEDED":
                 raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
-            wt = jj.inspect_worker(state, run, item, self.fence)
+            wt, graph = jj.inspect_worker_binding(state, run, item, self.fence)
             request = TurnRequest(
-                cwd=str(wt), repo=str(repo), prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
+                cwd=str(wt), repo=str(repo), graph_dir=str(graph),
+                prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
                 sandbox="worktree", role="worker", model=budget.frozen_model, effort=attempt["effort"],
                 instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
                 session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
