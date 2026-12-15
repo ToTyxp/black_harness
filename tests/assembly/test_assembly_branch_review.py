@@ -89,6 +89,8 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             cwd = Path(request.cwd)
             if request.sandbox == "worktree":
                 self.assertEqual(envelope["plan"], str(plan))
+                self.assertEqual(envelope["plan_role"], "primary")
+                self.assertNotIn("branch_goal", envelope)
                 self.assertNotIn("goal", envelope)
                 self.assertNotIn("prior_review", envelope)
                 self.assertEqual(request.role, "worker")
@@ -153,7 +155,8 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             envelopes.append(envelope)
             cwd = Path(request.cwd)
             if request.sandbox == "worktree":
-                self.assertEqual(envelope["goal"], goal)
+                self.assertEqual(envelope["branch_goal"], goal)
+                self.assertNotIn("goal", envelope)
                 self.assertNotIn("plan", envelope)
                 workers_ready.wait(timeout=10)
                 self.assertNotIn("intent", envelope)
@@ -487,10 +490,14 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertIs(merged["merged_child"]["review_passed"], True)
         self.assertEqual(merged["merged_child"]["parent_plan_sha256"], sha256(original).hexdigest())
 
-        with patch.object(rt.runner, "run_turn") as run:
+        with patch.object(rt.runner, "run_turn", return_value=PASS) as run:
             aggregate = self._local_bbx(rt, "review", *trunk_args)
-            run.assert_not_called()
-        self.assertTrue(aggregate["gate_only_refresh"])
+            run.assert_called_once()
+        envelope = json.loads(run.call_args.args[0].prompt)
+        self.assertEqual(aggregate["review_mode"], "trunk_seam")
+        self.assertFalse(aggregate["gate_only_refresh"])
+        self.assertEqual(envelope["objective"]["plan"], str(plan))
+        self.assertEqual(envelope["objective"]["plan_role"], "primary")
         self.assertEqual(aggregate["plan_sha256"], sha256(original).hexdigest())
 
         plan.write_bytes(revised)
@@ -501,13 +508,17 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             run.assert_called_once()
         self.assertFalse(full["gate_only_refresh"])
         self.assertEqual(full["plan_sha256"], sha256(revised).hexdigest())
+        self.assertEqual(full["review_mode"], "trunk_final")
 
-        plan.write_bytes(original)
+        (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+        git(repo, "add", "upstream.txt")
+        git(repo, "commit", "-m", "Advance main")
+        git(Path(trunk["child_wt"]), "merge", "--no-edit", "main")
         archive = rt.occ.commit_branch_review
 
         def edit_before_archive(*args, **kwargs):
             if kwargs.get("gate_only_refresh"):
-                plan.write_bytes(revised)
+                plan.write_bytes(original)
             return archive(*args, **kwargs)
 
         with (patch.object(rt.occ, "commit_branch_review", side_effect=edit_before_archive) as publish,
@@ -516,9 +527,10 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             reviewed = self._local_bbx(rt, "review", *trunk_args)
             gate.assert_called_once()
             run.assert_called_once()
-            self.assertEqual(publish.call_count, 2)
+            self.assertEqual([call.kwargs["review_mode"] for call in publish.call_args_list],
+                             ["gate_only_skip", "trunk_final"])
         self.assertFalse(reviewed["gate_only_refresh"])
-        self.assertEqual(reviewed["plan_sha256"], sha256(revised).hexdigest())
+        self.assertEqual(reviewed["plan_sha256"], sha256(original).hexdigest())
         self.assertEqual(reviewed["round"], full["round"] + 1)
         self.assertEqual(json.loads(Path(reviewed["out_path"]).read_bytes())["verdict"], "ISSUES_FOUND")
 

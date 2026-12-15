@@ -254,10 +254,13 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             failed = self.cli("review", *trunk_args, "--gate", "true", expected_code=1)
             self.assertEqual(failed["reason"], "REVIEW_GATE_FAILED")
             self.assertNotIn("out_path", failed)
-            git(checkouts["right"], "merge", "--no-edit", trunk)
-            synced = self.cli("review", *branch_args["right"])
             model.assert_not_called()
-        self.assertTrue(synced["skipped_llm"])
+        git(checkouts["right"], "merge", "--no-edit", trunk)
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
+            synced = self.cli("review", *branch_args["right"])
+            model.assert_called_once()
+        self.assertEqual(synced["review_mode"], "incremental")
+        self.assertFalse(synced["gate_only_refresh"])
         self.assertEqual((synced["base_ref"], synced["base_sha"]), (trunk_ref, left_head))
 
         final_head = synced["reviewed_sha"]
@@ -269,14 +272,18 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertTrue(all((graph / ".git/objects").is_dir() for graph in graphs))
         self.assertTrue(all(journal.is_file() for journal in journals))
 
-        with patch.object(self.runtime.runner, "run_turn") as model:
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
             aggregate = self.cli("review", *trunk_args)
-            model.assert_not_called()
-        self.assertTrue(aggregate["skipped_llm"])
-        self.assertTrue(aggregate["gate_only_refresh"])
+            model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].prompt)
+        self.assertEqual(aggregate["review_mode"], "trunk_seam")
+        self.assertFalse(aggregate["gate_only_refresh"])
         self.assertEqual((aggregate["base_ref"], aggregate["base_sha"]), ("refs/heads/main", main_sha))
         self.assertEqual((aggregate["verdict"], aggregate["reviewed_sha"]), ("PASS", final_head))
-        self.assertIn(gate, aggregate["summary"])
+        self.assertEqual(prompt["objective"]["branch_goal"], "Integrate both outputs")
+        self.assertEqual(prompt["scope"]["changed_files"], [])
+        self.assertEqual(len(prompt["scope"]["merged_children"]), 2)
+        self.assertEqual(prompt["preflight_checks"]["gate_verified"]["command"], gate)
 
         for options in (("--focus", "Review integration"), ("--protect", "README.md")):
             with self.subTest(options=options), patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
@@ -393,10 +400,11 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                     self.assertEqual(scope["changed_files"], ["direct.txt"])
                 if case == "blocking trunk report":
                     self.assertTrue(full["frozen_objective_reviewed"])
-                    with patch.object(self.runtime.runner, "run_turn") as model:
-                        aggregate = self.cli("review", *trunk_args)
-                        model.assert_not_called()
-                    self.assertTrue(aggregate["gate_only_refresh"])
+                    with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
+                        followup = self.cli("review", *trunk_args)
+                        model.assert_called_once()
+                    self.assertEqual(followup["review_mode"], "incremental")
+                    self.assertEqual(followup["prior_reviewed_sha"], full["reviewed_sha"])
 
 
 class AssemblyExecTests(_assembly_test_base.RuntimeTestBase):

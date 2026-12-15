@@ -63,7 +63,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
         before = self.model.call_count
         receipt = self.cli("review", "--branch", name, *options)
         self.assertEqual(self.model.call_count, before + 1)
-        prompt = json.loads(self.model.call_args.args[0].prompt)
+        turn = self.model.call_args.args[0]
+        prompt = json.loads(turn.prompt)
+        self.assertIs(prompt["multi_agent"], turn.multi_agent)
         self.assertEqual((receipt["review_mode"], prompt["review_mode"]), (mode, mode))
         self.assertFalse(receipt["gate_only_refresh"])
         return receipt, prompt
@@ -157,6 +159,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
         repaired = change(trunk, "right.txt")
         reviewed, prompt = self.semantic_review(TRUNK, "trunk_final")
+        self.assertTrue(prompt["multi_agent"])
         self.assertEqual(reviewed["reviewed_sha"], repaired)
         self.assertCountEqual(prompt["scope"]["unreviewed_children"], [f"refs/heads/{LEFT}", f"refs/heads/{RIGHT}"])
         self.assertEqual(self.cli("merge-main", TRUNK, repaired)["main_after"], repaired)
@@ -286,8 +289,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.semantic_review(LEFT, "subbranch")
         self.cli("merge-branch", LEFT, tip)
         before = self.runtime.occ.active_branch(self.repo, TRUNK)
-        first = self.cli("review", "--branch", TRUNK)
-        self.assertTrue(first["skipped_llm"])
+        first, _ = self.semantic_review(TRUNK, "trunk_seam")
 
         note = "Verify the second child's integration."
         report = replace(PASS, raw_text=json.dumps({**json.loads(PASS.raw_text), "open_items": [note]}))
@@ -314,12 +316,11 @@ class PlanTreeReviewTests(RuntimeTestBase):
         tip = change(self.branch(LEFT), "feature.txt")
         self.semantic_review(LEFT, "subbranch")
         self.cli("merge-branch", LEFT, tip)
-        aggregate = self.cli("review", "--branch", TRUNK)
-        self.assertTrue(aggregate["gate_only_refresh"])
+        self.semantic_review(TRUNK, "trunk_seam")
 
         active = self.runtime.occ.active_branch(self.repo, TRUNK)
         path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
-        rewrite_as_legacy(path)
+        rewrite_as_legacy(path, gate_only_refresh=True)
         denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
         self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
         with self.runtime.occ.open_branch_review(self.repo, TRUNK) as facts:
@@ -332,15 +333,15 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertIsNone(reviewed["prior_reviewed_sha"])
         self.assertEqual(prompt["scope"]["unreviewed_children"], [f"refs/heads/{LEFT}"])
         self.assertEqual(prompt["scope"]["changed_files"], ["feature.txt"])
-        self.semantic_review(TRUNK, "incremental")
+        self.semantic_review(TRUNK, "trunk_final")
 
     def test_mcp_multi_agent_choice_reaches_review_turn_at_auto_threshold(self):
         trunk = self.branch()
         threshold = get_review_policy().modes["trunk_final"].auto_multi_agent_min_files
         bridge = bbx_mcp._Bridge()
 
-        def local_cli(target, argv, payload, cancelled, deadline):
-            return 0, json.dumps(self._local_bbx(self.runtime, *argv)), ""
+        def local_cli(target, argv, payload, cancelled, deadline, *, request_id=None):
+            return 0, json.dumps(self._local_bbx(self.runtime, *argv)), "", False
 
         self.enterContext(patch.object(bridge, "_runtime_version", return_value=CLI_CONTRACT_VERSION))
         self.enterContext(patch.object(bbx_mcp, "_capture", side_effect=local_cli))
@@ -360,6 +361,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
                     self.model.assert_called_once()
                     turn = self.model.call_args.args[0]
                     self.assertIs(turn.multi_agent, count >= threshold if requested is None else requested)
+                    self.assertIs(json.loads(turn.prompt)["multi_agent"], turn.multi_agent)
 
     def test_wa_s3_mixed_tree_includes_unreviewed_child_in_full_review(self):
         trunk = self.branch()
@@ -370,7 +372,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.cli("merge-branch", LEFT, left)
         self.cli("merge-branch", RIGHT, right)
         _, prompt = self.semantic_review(TRUNK, "trunk_final")
-        self.assertTrue(self.model.call_args.args[0].multi_agent)
+        self.assertFalse(prompt["multi_agent"])
         scope = prompt["scope"]
         self.assertEqual(scope["trunk_direct_commit_files"], ["contract.txt"])
         self.assertEqual(scope["unreviewed_children"], [f"refs/heads/{RIGHT}"])
@@ -397,15 +399,16 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(scope["trunk_direct_commit_files"], ["contract.txt", "left.txt"])
         self.assertEqual(scope["changed_files"], scope["trunk_direct_commit_files"])
 
-    def test_wa_s3_aggregate_skips_only_until_a_blocking_trunk_report(self):
+    def test_wa_s3_aggregate_requires_seam_and_preserves_blocking_trunk_report(self):
         self.branch()
         tip = change(self.branch(LEFT), "feature.txt")
-        self.semantic_review(LEFT, "subbranch")
+        assumption = "Documentation is handled separately."
+        report = replace(PASS, raw_text=json.dumps({**json.loads(PASS.raw_text), "assumptions": [assumption]}))
+        self.semantic_review(LEFT, "subbranch", report=report)
         self.cli("merge-branch", LEFT, tip)
-        aggregate = self.cli("review", "--branch", TRUNK)
-        self.model.assert_called_once()
-        self.assertEqual(aggregate["review_mode"], "gate_only_skip")
-        self.assertTrue(aggregate["skipped_llm"])
+        _, seam = self.semantic_review(TRUNK, "trunk_seam")
+        self.assertEqual(seam["scope"]["reviewed_children_assumptions"], [assumption])
+        self.assertEqual(seam["scope"]["changed_files"], [])
         blocked, _ = self.semantic_review(TRUNK, "trunk_final", "--focus", "full review", report=ISSUES)
         retried, prompt = self.semantic_review(TRUNK, "incremental", report=ISSUES)
         self.assertEqual(prompt["scope"]["prior_review"], blocked["out_path"])
@@ -470,7 +473,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
 
     def test_wa_s4_review_fence_rejects_foreign_envelopes_and_templates(self):
         root = self.tmp / "sources"
-        for name in ("review-policy.json", "boxes/review_engine/modes.py",
+        for name in ("review-policy.json", "contracts/review_contract.py",
+                     "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
                      "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                      "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
             (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -526,8 +530,10 @@ LegacyChild = make_dataclass("LegacyChild", (
 ), frozen=True)
 
 
-def rewrite_as_legacy(path):
+def rewrite_as_legacy(path, *, gate_only_refresh=False):
     record = json.loads(path.read_bytes())
+    if gate_only_refresh:
+        record["review_evidence"]["1"]["gate_only_refresh"] = True
     del record["child_evidence"], record["gate_evidence"]
     for number, evidence in record["review_evidence"].items():
         record["review_evidence"][number] = {key: evidence[key] for key in _LEGACY_EVIDENCE}
