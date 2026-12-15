@@ -38,7 +38,8 @@ class ConfirmationTests(RuntimeTestBase):
         git(child, "commit", "-m", "Add a file")
         with self.runtime.occ.open_branch_review(repo, "feat/a") as review:
             report = {"verdict": "PASS", "intent_aligned": True}
-            self.runtime.occ.commit_branch_review(repo, review, report, frozen_objective_reviewed=True)
+            self.runtime.occ.commit_branch_review(repo, review, report, frozen_objective_reviewed=True,
+                                                  review_mode="trunk_final")
         argv, _ = mcp_args_to_cli_argv("merge-main", dict(branch, verified_sha=review.head_sha))
         with patch("assembly.confirmation.confirm_operation", side_effect=[False, True]) as ask:
             failed = self._local_bbx(self.runtime, *argv, expected_code=1)

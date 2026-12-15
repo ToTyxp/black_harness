@@ -127,7 +127,8 @@ class OccBranchSnapshotExam(OccTestBase):
                 assert_unlocked()
                 acquisitions.clear()
                 engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                            agy_session_dir=str(self.root), frozen_objective_reviewed=True)
+                                            agy_session_dir=str(self.root), frozen_objective_reviewed=True,
+                                            review_mode="trunk_final")
             self.assertEqual(acquisitions, {("policy_lock",)})
 
             engine.merge_main(self.repo, "delivery", review.head_sha)
@@ -189,7 +190,8 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(original.contract_version, 1)
         self.assertEqual(engine.branch_configure(self.repo, "delivery", contract), original)
         with engine.open_branch_review(self.repo, "delivery") as review:
-            engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True})
+            engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                        review_mode="trunk_final")
         run = self.init(engine, "late")
         self.assertEqual(run["slices"]["late"]["spec"]["contract_version"], original.contract_version)
         self.run_and_stage(engine, "late")

@@ -98,7 +98,8 @@ emit(event="result", result=dict(conversation_id=session, status={status!r}, res
             reply = dispatch(*args, **kwargs)
             with self.runtime.occ.open_branch_review(self.repo, "feat/topic") as review:
                 self.runtime.occ.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                                      frozen_objective_reviewed=True)
+                                                      frozen_objective_reviewed=True,
+                                                      review_mode="trunk_final")
             return reply
 
         with patch.object(self.runtime.relay, "dispatch", side_effect=run):

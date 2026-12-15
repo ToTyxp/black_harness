@@ -90,7 +90,8 @@ class OccTestBase(unittest.TestCase):
             ))
         with engine.open_branch_review(self.repo, branch) as review:
             return engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                               frozen_objective_reviewed=True, agy_session_dir=str(self.root))
+                                               frozen_objective_reviewed=True, agy_session_dir=str(self.root),
+                                               review_mode="trunk_final")
 
     def run_and_stage(self, engine, sid, *, run_id="batch"):
         result = engine.run_slice(self.repo, run_id, sid, auto_stage=True)

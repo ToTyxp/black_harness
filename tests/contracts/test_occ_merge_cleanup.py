@@ -94,7 +94,8 @@ class OccMergeCleanupExam(OccTestBase):
             self.assertTrue(child.is_dir())
             self.assertEqual(engine.status(self.repo)["branches"], [])
             with self.assertRaises(BbxError) as stale:
-                engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True})
+                engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                                            review_mode="trunk_final")
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         first_receipt = engine.merge_main(self.repo, "delivery", verified)
         second = engine.branch_configure(self.repo, "delivery", contract, reset=True)

@@ -32,6 +32,7 @@ class OccCoordinatorExam(OccTestBase):
             return self.engine.commit_branch_review(
                 self.repo, snapshot, {"verdict": verdict, "intent_aligned": aligned},
                 frozen_objective_reviewed=frozen, plan_sha256=digest,
+                review_mode="trunk_final" if snapshot.contract.base_ref == "refs/heads/main" else "subbranch",
             )
 
     def test_legacy_and_invalid_coordinator(self):
