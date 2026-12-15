@@ -35,7 +35,7 @@ from .transport import (
     LAUNCH_LOCK, LOCK, PACKAGE_ROOT, LineReader, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
 )
-from .wire import APPROVAL_METHODS, approval_payload, encode, valid_lease
+from .wire import APPROVAL_METHODS, approval_payload, encode, turn_frame_type, valid_lease
 
 
 _CANCEL_RECEIPT_TIMEOUT_SEC = DETACH_TIMEOUT_SEC + CONTROL_TIMEOUT
@@ -64,6 +64,29 @@ class _CancelUnconfirmed(Exception):
         self.result = result
 
 
+def _valid_live_status(status: dict) -> bool:
+    if not isinstance(status, dict) or status.get("running") is not True:
+        return False
+    live = status.get("live_turns")
+    if (type(status.get("stopping")) is not bool
+            or type(status.get("pid")) is not int or status["pid"] <= 0
+            or not isinstance(status.get("snapshot_root"), str) or not status["snapshot_root"].strip()
+            or not isinstance(live, list) or not all(isinstance(item, dict) for item in live)
+            or type(status.get("active_turns")) is not int or status["active_turns"] != len(live)):
+        return False
+    for key in ("recent_tok_per_sec", "cache_hit_rate"):
+        if key not in status:
+            return False
+        value = status[key]
+        if value is None:
+            continue
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            return False
+        if key == "cache_hit_rate" and value > 1:
+            return False
+    return True
+
+
 class CodexRunner:
     def __init__(
         self, approval_handler: ApprovalHandler | None = None,
@@ -83,14 +106,27 @@ class CodexRunner:
         self.turn_tmp_root = turn_tmp_root or Path.home() / ".cache" / "bbx-turn-tmp"
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
-        status = control(self.transport, self.config_dir, "status")
-        if status.get("running") is not True:
+        try:
+            status = control(self.transport, self.config_dir, "status")
+            if _valid_live_status(status):
+                return PoolLiveSnapshot(
+                    running=True, stopping=status["stopping"], pid=status["pid"], snapshot_root=status["snapshot_root"],
+                    active_turns=status["active_turns"], live_turns=tuple(status["live_turns"]),
+                    recent_tok_per_sec=status["recent_tok_per_sec"], cache_hit_rate=status["cache_hit_rate"],
+                )
+        except (OSError, ValueError, OverflowError, RecursionError):
+            pass
+        # A failed status request alone cannot distinguish an idle pool from a lost connection.
+        try:
+            fd = self._lock_pool(create=False)
+        except FileNotFoundError:
             return PoolLiveSnapshot(running=False)
-        return PoolLiveSnapshot(
-            running=True, stopping=status["stopping"], pid=status["pid"], snapshot_root=status["snapshot_root"],
-            active_turns=status["active_turns"], live_turns=tuple(status["live_turns"]),
-            recent_tok_per_sec=status["recent_tok_per_sec"], cache_hit_rate=status["cache_hit_rate"],
-        )
+        except OSError:
+            fd = None
+        if fd is not None:
+            os.close(fd)
+            return PoolLiveSnapshot(running=False)
+        return PoolLiveSnapshot(running=False, reachable=False, error="pool_unreachable")
 
     def confirm_turn_stopped(
         self, *, pool_instance_id: str, lease_id: str, generation: int,
@@ -100,7 +136,10 @@ class CodexRunner:
             pool_instance_id, thread_id, turn_id, lease_id, generation,
         ))
 
-    def recorded_stop(self, request_id, attempt_id, lease_id, generation, pool, thread, turn) -> StopConfirmation:
+    def recorded_stop(
+        self, request_id: str, attempt_id: str, lease_id: str, generation: int,
+        pool: str | None, thread: str | None, turn: str | None,
+    ) -> StopConfirmation:
         return read_stop(self.config_dir, request_id, attempt_id, PoolBinding(
             pool, thread, turn, lease_id, generation,
         ), self._pool_released)
@@ -309,7 +348,8 @@ class CodexRunner:
                     message = stream.read(cancel_check=cancel_check)
                 except TurnCancelled:
                     return _cancel_turn(conn, stream, req, starts, policy)
-                if "started_attempt_id" in message:
+                kind = turn_frame_type(message)
+                if kind == "started_attempt":
                     attempt_id = message["started_attempt_id"]
                     if not starts.pending or attempt_id != starts.pending:
                         raise ValueError("Invalid start confirmation")
@@ -330,7 +370,7 @@ class CodexRunner:
                     if req.confirm_start:
                         req.confirm_start(attempt_id)
                     continue
-                if "reserve_attempt" in message:
+                if kind == "reserve_attempt":
                     previous = message["reserve_attempt"]
                     next_id = None
                     if req.budget and req.reserve_attempt and isinstance(previous, str):
@@ -342,11 +382,12 @@ class CodexRunner:
                     if isinstance(next_id, str):
                         starts.binding = None
                         starts.pending = next_id
-                    conn.sendall(encode({"approval_id": message["approval_id"], "result": {
-                        "attempt_id": next_id if isinstance(next_id, str) else None,
-                    }}))
+                    conn.sendall(encode({
+                        "frame_type": "reserve_attempt", "approval_id": message["approval_id"],
+                        "result": {"attempt_id": next_id if isinstance(next_id, str) else None},
+                    }))
                     continue
-                if "approval_id" not in message:
+                if kind == "result":
                     return message
                 method, params = message["method"], message["params"]
                 if method not in APPROVAL_METHODS or not isinstance(params, dict):
@@ -366,7 +407,7 @@ class CodexRunner:
 
     def _approval(self, policy: TurnSandboxPolicy, message: dict) -> bytes:
         method, params = message["method"], message["params"]
-        response = {"approval_id": message["approval_id"]}
+        response = {"frame_type": "approval", "approval_id": message["approval_id"]}
         rule = "guard:rpc.no_handler"
         if self.approval_handler is not None:
             try:
@@ -391,7 +432,7 @@ def _cancel_turn(conn: socket.socket, stream: LineReader, req: TurnRequest, star
         # Skip queued callbacks without granting approvals or reserving another attempt.
         while (remaining := deadline - time.monotonic()) > 0:
             reply = stream.read(remaining)
-            if type(reply.get("status")) is int:
+            if turn_frame_type(reply) == "result":
                 # Completion may race cancellation. Preserve the pool's stop evidence in either case.
                 reply.update(status=130, reason="turn_cancelled", final="")
                 return reply

@@ -61,32 +61,34 @@ class TurnConnection:
                     return True
                 approval_id = reply.get("approval_id")
                 result = reply.get("result")
-                future = self.waiting.get(approval_id) if type(approval_id) is int else None
-                if future is not None and not future.done() and isinstance(result, dict):
+                pending = self.waiting.get(approval_id) if type(approval_id) is int else None
+                if pending is None or reply.get("frame_type") != pending[0] or not isinstance(result, dict):
+                    raise PoolProtocolError("Invalid callback response")
+                _, future = pending
+                if not future.done():
                     rule = reply.get("rule")
                     future.set_result((result, reply.get("accepted") is True, rule if isinstance(rule, str) else ""))
-                elif not isinstance(result, dict):
-                    raise PoolProtocolError("Invalid approval response")
         except (OSError, ValueError):
             return False
 
     async def approve(self, method: str, params: dict) -> tuple[dict, bool, str]:
         try:
-            return await self._ask({"method": method, "params": params})
+            return await self._ask({"frame_type": "approval", "method": method, "params": params})
         except (OSError, ValueError):
             return approval_payload(method, params), False, "guard:rpc.callback_error"
 
     async def confirm_start(self, attempt_id: str, binding: PoolBinding | None) -> None:
-        await self.send({"started_attempt_id": attempt_id, "pool_binding": asdict(binding) if binding else None})
+        await self.send({"frame_type": "started_attempt", "started_attempt_id": attempt_id,
+                         "pool_binding": asdict(binding) if binding else None})
 
     async def reserve_attempt(self, previous: str) -> str | None:
-        result, _, _ = await self._ask({"reserve_attempt": previous})
+        result, _, _ = await self._ask({"frame_type": "reserve_attempt", "reserve_attempt": previous})
         return result.get("attempt_id")
 
     async def _ask(self, message: dict) -> tuple[dict, bool, str]:
         request_id = next(self.ids)
         future = asyncio.get_running_loop().create_future()
-        self.waiting[request_id] = future
+        self.waiting[request_id] = (message["frame_type"], future)
         try:
             await self.send({"approval_id": request_id, **message})
             return await future
@@ -209,7 +211,7 @@ class Pool(PoolCatalog):
 
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
         if self.stopping or request.get("identity") != self.identity:
-            await connection.send({"status": 75, "reason": "pool_draining", "start_unknown": False,
+            await connection.send({"frame_type": "result", "status": 75, "reason": "pool_draining", "start_unknown": False,
                                    "pool_instance_id": self.pool_instance_id})
             return
         turn_request = request["turn"]
@@ -220,7 +222,7 @@ class Pool(PoolCatalog):
                 raise PoolProtocolError("Invalid lease binding")
             key = (lease, generation)
             if key in self.bindings and not isinstance(self.bindings[key], StoppedTurn):
-                await connection.send({"status": 74, "reason": "lease_busy", "start_unknown": False,
+                await connection.send({"frame_type": "result", "status": 74, "reason": "lease_busy", "start_unknown": False,
                                        "pool_instance_id": self.pool_instance_id})
                 return
             self.bindings[key] = None
@@ -230,7 +232,7 @@ class Pool(PoolCatalog):
             if key is not None and not isinstance(self.bindings[key], StoppedTurn):
                 del self.bindings[key]
         if result is not None:
-            await connection.send(result)
+            await connection.send({"frame_type": "result", **result})
 
     async def _run_turn(
         self, turn_request: dict, connection: TurnConnection, key: tuple[str, int] | None,
