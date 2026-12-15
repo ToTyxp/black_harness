@@ -156,12 +156,11 @@ class OccBranchBindingExam(OccTestBase):
 
     def test_observer_does_not_initialize_missing_state_or_lock_workspaces(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
+        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0, "repo_error": ""}
         missing = self.root / "missing"
         with patch.object(State, "policy_lock", side_effect=AssertionError("observer acquired a lock")):
-            for repo in (None, missing, self.home):
-                self.assertEqual(engine.observer_status(repo), {**empty, "repo_error": ""})
-            self.assertEqual(engine.observer_status(self.repo), empty)
+            for repo in (None, missing, self.home, self.repo):
+                self.assertEqual(engine.observer_status(repo), empty)
         self.assertFalse(missing.exists())
         self.assertFalse(self.repo_state.root.exists())
 
@@ -193,6 +192,7 @@ class OccBranchBindingExam(OccTestBase):
 
         before = snapshot()
         result = engine.observer_status(self.repo)
+        self.assertEqual(result["repo_error"], "")
         self.assertEqual((result["corrupt_runs"], result["corrupt_merges"]), (1, 2))
         stamp = "1970-01-01T00:00:01+00:00"
         self.assertEqual(result["runs"], [

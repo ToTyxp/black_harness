@@ -87,7 +87,8 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(out["ok"])
         self.assertEqual(ledger_state(), before)
         self.assertEqual(set(out), {"ok", "contract_version", "runs", "merges", "events", "leases", "usage",
-                                    "corrupt_runs", "corrupt_merges", "corrupt_events"})
+                                    "corrupt_runs", "corrupt_merges", "corrupt_events", "repo_error"})
+        self.assertEqual(out["repo_error"], "")
         self.assertEqual((out["corrupt_runs"], out["corrupt_merges"], out["corrupt_events"]), (0, 0, 0))
         self.assertEqual(out["leases"], [{"lease_id": "busy", "state": "UNKNOWN", "generation": 1}])
         usage = {row["provider"]: row for row in out["usage"]}

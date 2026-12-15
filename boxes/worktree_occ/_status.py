@@ -196,14 +196,14 @@ def _observer_merge(record, mtime_ns):
 def _observer_status(repo, limit):
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("limit must be between 1 and 100")
-    result = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
+    result = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0, "repo_error": ""}
     if repo is None:
-        return {**result, "repo_error": ""}
+        return result
     metadata = Path(repo) / ".git"
     if metadata.is_symlink():
         return {**result, "repo_error": "GIT_METADATA_SYMLINK"}
     if not metadata.exists():
-        return {**result, "repo_error": ""}
+        return result
     try:
         _, state = g.repository(repo)
     except BbxError as exc:
