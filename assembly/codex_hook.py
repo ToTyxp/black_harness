@@ -46,7 +46,7 @@ def _child_session(payload: dict, config: Path) -> bool:
 
 def _handle(event: str, repo: Path, payload: dict) -> dict:
     from assembly.codex_project import ENTRY, PROMPT, is_enabled
-    from assembly.container import build_runtime
+    from assembly.container import build_runtime, record_hook_verdict
     from contracts.guard_contract import HostToolRequest
 
     if not isinstance(payload, dict) or payload.get("hook_event_name") != event:
@@ -84,14 +84,17 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
     verdict = runtime.guard.inspect_codex_tool(req, subagent=child, branch_binding=runtime.occ)
     if verdict.action == "abstain":
         return {}
+    reason = record_hook_verdict(
+        runtime.ledger, req, verdict, provider="codex", fallback="BBX could not verify this tool.",
+    )
     if verdict.action in {"ask", "force_ask"}:
         from assembly.confirmation import confirm_operation
 
         detail = operands["command"] if name == "Bash" else name
-        if confirm_operation(f"{repo}\n{verdict.reason}\n{detail}") is True:
+        if confirm_operation(f"{repo}\n{reason}\n{detail}") is True:
             return {}
-        return _deny("BBX did not receive confirmation.")
-    return _deny(verdict.reason or "BBX could not verify this tool.")
+        return _deny(f"BBX did not receive confirmation. {reason}")
+    return _deny(reason)
 
 
 def main() -> int:

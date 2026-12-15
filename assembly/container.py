@@ -20,6 +20,7 @@ from boxes.fact_ledger import FactLedger
 from boxes.review_engine import ReviewEngine
 from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
+from contracts.guard_contract import GuardVerdict, HostToolRequest
 from contracts.ledger_contract import FactEventInput
 from contracts.lead_contract import LeadPort
 from contracts.review_contract import ReviewPort
@@ -145,6 +146,24 @@ def safe_append_event(ledger: FactLedger, event: FactEventInput) -> str:
         return ""
 
 
+def record_hook_verdict(
+    ledger: FactLedger, req: HostToolRequest, verdict: GuardVerdict, *, provider: str, fallback: str,
+) -> str:
+    """Keep the host diagnostic and local evidence aligned without logging tool arguments."""
+    denied = verdict.action == "deny"
+    reason = verdict.reason or fallback
+    if verdict.rule:
+        reason = f"[{verdict.rule}] {reason}"
+    safe_append_event(ledger, FactEventInput(
+        component="runtime_hook", action=f"pre_tool_{verdict.action}", provider=provider,
+        exit_code=1 if denied else 0, is_anomaly=denied,
+        anomaly_type="SUBAGENT_GUARD_DENY" if denied else "NONE",
+        workspace=req.workspace, repo=req.workspace, conversation_id=req.conversation_id,
+        transcript_path=req.transcript_path, raw_diag=f"[{req.tool_name}] {reason}",
+    ))
+    return reason
+
+
 def record_rejection(code: str, *, ledger: FactLedger | None = None, repo: str = "",
                      budget: bool = False, exit_code: int = 2) -> None:
     safe_append_event(
@@ -231,6 +250,7 @@ def build_runtime(
     ledger = FactLedger(logs)
     runner = CodexRunner(
         approval_handler=guard.evaluate_rpc_approval,
+        sandbox_resolver=guard.resolve_turn_sandbox,
         config_dir=cfg,
         snapshot_root=root_marker,
         seatbelt_denied_paths=guard.worker_seatbelt_denied_paths,

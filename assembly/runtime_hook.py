@@ -17,7 +17,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from assembly.container import (
-    AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key, safe_append_event,
+    AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key,
+    record_hook_verdict, safe_append_event,
 )
 from boxes.fact_ledger import iter_agy_events
 from contracts.cli_contract import normalize_host_mcp_tool
@@ -178,41 +179,12 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
         return {"decision": "deny", "reason": f"HOOK_FAIL_CLOSED: {exc}"}
 
     verdict = rt.guard.evaluate_host_tool(req, branch_binding=rt.occ)
-    canon_req_ws = _canon_path_if_exists(req.workspace)
-    if verdict.action == "deny":
-        reason = verdict.reason or "Denied by BBX Slot-2 security guard."
-        safe_append_event(
-            rt.ledger,
-            FactEventInput(
-                component="runtime_hook",
-                action="pre_tool_deny",
-                exit_code=1,
-                is_anomaly=True,
-                anomaly_type="SUBAGENT_GUARD_DENY",
-                workspace=canon_req_ws,
-                repo=canon_req_ws,
-                conversation_id=req.conversation_id,
-                transcript_path=req.transcript_path,
-                raw_diag=f"[{req.tool_name}] {reason}",
-            ),
+    if verdict.action in ("deny", "ask", "force_ask"):
+        reason = record_hook_verdict(
+            rt.ledger, replace(req, workspace=_canon_path_if_exists(req.workspace)), verdict,
+            provider="agy", fallback="Denied by BBX Slot-2 security guard." if verdict.action == "deny" else "",
         )
-        return {"decision": "deny", "reason": reason}
-    if verdict.action in ("ask", "force_ask"):
-        safe_append_event(
-            rt.ledger,
-            FactEventInput(
-                component="runtime_hook",
-                action=f"pre_tool_{verdict.action}",
-                exit_code=0,
-                is_anomaly=False,
-                workspace=canon_req_ws,
-                repo=canon_req_ws,
-                conversation_id=req.conversation_id,
-                transcript_path=req.transcript_path,
-                raw_diag=f"[{req.tool_name}] {verdict.reason}",
-            ),
-        )
-        return {"decision": verdict.action, "reason": verdict.reason}
+        return {"decision": verdict.action, "reason": reason}
     return {"decision": "allow"}
 
 

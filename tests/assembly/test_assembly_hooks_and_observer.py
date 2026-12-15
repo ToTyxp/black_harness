@@ -110,6 +110,8 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                 json.dumps({"cwd": str(self.tmp), "toolCall": {"name": tool_name, "args": args}}),
             )
             self.assertEqual(json.loads(out)["decision"], "deny")
+            self.assertIn("guard:host.untrusted", json.loads(out)["reason"])
+            self.assertIn(json.loads(out)["reason"], ledger_rows(self.log_dir)[-1]["local_only"]["raw_diag"])
 
         # 3. Coordinator touching CODEX_SENSITIVE_PATHS (~/.codex/.env) -> unconditional deny
         _, sens_out = self._local_hook(
@@ -121,6 +123,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             }),
         )
         self.assertEqual(json.loads(sens_out)["decision"], "deny")
+        self.assertIn("guard:host.protected_path", json.loads(sens_out)["reason"])
 
         # Coordinator submit and wait are allowed without a decision event.
         before = ledger_rows(self.log_dir)
@@ -164,8 +167,10 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                     "toolCall": {"name": tool_name, "args": args},
                 })
                 self.assertEqual(reply["decision"], decision)
+                self.assertIn("guard:host.confirm_command", reply["reason"])
                 rows = ledger_rows(self.log_dir)
                 self.assertEqual([row["action"] for row in rows[len(before):]], [action])
+                self.assertIn(reply["reason"], rows[-1]["local_only"]["raw_diag"])
                 before = rows
 
     def test_headless_exec_wrapper_stripping_zero_event_polling_and_observer(self) -> None:

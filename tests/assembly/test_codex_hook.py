@@ -4,9 +4,12 @@ import json
 import os
 import shlex
 import subprocess
+from unittest.mock import patch
 
-from assembly.codex_project import project_hooks
+from assembly import codex_hook
+from assembly.codex_project import ENTRY, project_hooks
 from tests.assembly._assembly_test_base import AssemblyTestBase
+from tests.assembly.fixtures import ledger_rows
 
 
 class CodexProjectHookTests(AssemblyTestBase):
@@ -60,6 +63,30 @@ class CodexProjectHookTests(AssemblyTestBase):
                     self.assertEqual(result, {}, cmd)
                 else:
                     self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny", cmd)
+                    reason = result["hookSpecificOutput"]["permissionDecisionReason"]
+                    self.assertIn("guard:host.branch_protect", reason)
+                    self.assertIn(reason, ledger_rows(self.log_dir)[-1]["local_only"]["raw_diag"])
+
+    def test_confirmation_rule_in_dialog_refusal_and_ledger(self):
+        current = self.releases_dir / "current"
+        self.enterContext(patch.multiple(codex_hook, _CURRENT=current, _ENTRY=(current / ENTRY).resolve()))
+        self.enterContext(patch("assembly.container.build_runtime", return_value=self.runtime))
+        payload = {
+            "hook_event_name": "PreToolUse", "session_id": "codex-session", "cwd": str(self.project),
+            "tool_name": "Bash", "tool_input": {"command": "git push"},
+        }
+        for approved in (False, True):
+            with patch("assembly.confirmation.confirm_operation", return_value=approved) as confirm:
+                result = codex_hook._handle("PreToolUse", self.project, payload)
+            rule = "guard:host.confirm_command"
+            self.assertIn(rule, confirm.call_args.args[0])
+            row = ledger_rows(self.log_dir)[-1]
+            self.assertEqual(row["action"], "pre_tool_force_ask")
+            self.assertIn(rule, row["local_only"]["raw_diag"])
+            if approved:
+                self.assertEqual(result, {})
+            else:
+                self.assertIn(rule, result["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_explicit_refusal_for_bad_input_or_stale_installation(self):
         def assert_denied(**options):

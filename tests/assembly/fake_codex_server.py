@@ -205,6 +205,38 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
         complete("failed", str(exc))
 
 
+def thread_settings(params):
+    if (params["approvalPolicy"] != "on-request" or params["approvalsReviewer"] != "user"
+            or "sandbox" in params or "permissions" in params):
+        raise ValueError("Expected thread-level permissions and user approvals")
+    cwd = params["cwd"]
+    config = params["config"]
+    profile = config["default_permissions"]
+    if not isinstance(profile, str) or not profile.strip():
+        raise ValueError("Missing permission profile")
+    permissions = config["permissions"][profile]
+    fs = permissions["filesystem"]
+    shell = config["shell_environment_policy"]
+    env = shell["set"]
+    if (fs[":root"] != "read" or permissions["network"]["enabled"] is not False
+            or shell["inherit"] != "core" or env["GIT_OPTIONAL_LOCKS"] != "0"):
+        raise ValueError("Invalid thread permissions or shell environment")
+    roots = [path for path, access in fs.items() if access == "write" and path != cwd]
+    sandbox = {"type": "readOnly", "networkAccess": False}
+    if fs.get(cwd) == "write":
+        tmp = env["TMPDIR"]
+        if tmp not in roots or not Path(tmp).is_absolute():
+            raise ValueError("Expected a separate writable TMPDIR")
+        sandbox.update(type="workspaceWrite", excludeSlashTmp=True, excludeTmpdirEnvVar=True,
+                       writableRoots=roots)
+    elif roots or "TMPDIR" in env:
+        raise ValueError("Unexpected writable path in read-only thread")
+    return {
+        "cwd": cwd, "sandbox": sandbox, "activePermissionProfile": {"id": profile, "extends": None},
+        "approvalPolicy": params["approvalPolicy"], "approvalsReviewer": params["approvalsReviewer"],
+    }
+
+
 class AssemblyFakeCodex(FakeCodex):
     def __init__(self, emit):
         super().__init__(emit)
@@ -215,14 +247,21 @@ class AssemblyFakeCodex(FakeCodex):
         self.reply(request_id, {"serverInfo": {"name": "fake-codex", "version": "10.0"}})
 
     def open_thread(self, method, request_id, params):
+        try:
+            settings = thread_settings(params)
+        except (KeyError, TypeError, ValueError) as exc:
+            self.send(id=request_id, error={"code": -32602, "message": f"Invalid thread settings: {exc}"})
+            return
         seq = next(self.ids)
         tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"
         self.threads[tid] = {
-            "cwd": params.get("cwd") or os.getcwd(),
+            "cwd": settings["cwd"],
             "instructions": params.get("developerInstructions", ""),
             "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
         }
-        self.reply(request_id, {"thread": {"id": tid}, "model": params.get("model") or "fake"})
+        self.reply(request_id, {
+            "thread": {"id": tid, "cwd": settings["cwd"]}, "model": params.get("model") or "fake", **settings,
+        })
 
     def start_turn(self, method, request_id, params):
         tid = params.get("threadId") or next(iter(self.threads))
