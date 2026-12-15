@@ -195,8 +195,10 @@ class CodexRunner:
                 checked_bin_paths(self.config_dir, codex)
                 policy = self._resolve_sandbox(turn, codex)
                 turn["sandbox_policy"] = policy.to_dict()
-                # Passing config_dir to the lookup would expand local rules against the caller's cwd.
-                host_paths = self.seatbelt_denied_paths(None) if self.seatbelt_denied_paths is not None else frozenset()
+                host_paths = (
+                    self.seatbelt_denied_paths(self.config_dir)
+                    if self.seatbelt_denied_paths is not None else frozenset()
+                )
                 denied_paths = pool_denied_paths(self.config_dir, host_paths)
                 identity = {
                     "codex": codex,

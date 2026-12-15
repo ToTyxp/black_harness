@@ -295,7 +295,10 @@ class GuardPool(peers.LiveRunnerTestBase):
 
     def test_s3_relative_denials_are_private_to_concurrent_checkouts_in_one_pool(self):
         self.config.mkdir(exist_ok=True)
-        (self.config / "approval_policy.json").write_text(json.dumps({"deny_roots": ["private"]}))
+        absolute = self.path / "host-private"
+        (self.config / "approval_policy.json").write_text(json.dumps({
+            "deny_roots": [str(absolute), "~/home-private", "private"],
+        }))
         other = self.path / "other"
         other.mkdir()
         cancel = Event()
@@ -315,10 +318,14 @@ class GuardPool(peers.LiveRunnerTestBase):
         shared = settings["permissions"]["bbx_readonly"]["filesystem"]
         self.assertEqual(shared[str(self.config)], "none")
         self.assertEqual(shared[str(self.source_home / "auth.json")], "none")
+        self.assertEqual(shared[str(absolute)], "none")
+        self.assertEqual(shared[str(Path.home() / "home-private")], "none")
         self.assertNotIn(str(Path.cwd() / "private"), shared)
         for entry, cwd, peer in zip(self.log("thread/start"), (self.cwd, other), (other, self.cwd), strict=True):
             config = entry["config"]
             fs = config["permissions"][config["default_permissions"]]["filesystem"]
+            self.assertEqual(fs[str(absolute)], "none")
+            self.assertEqual(fs[str(Path.home() / "home-private")], "none")
             self.assertEqual(fs[str(cwd / "private")], "none")
             self.assertNotIn(str(peer / "private"), fs)
             self.assertNotIn(str(cwd / "private"), shared)

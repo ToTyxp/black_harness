@@ -292,7 +292,13 @@ def _local_denied_paths(config: Path, checkout: str, home: Path) -> set[str]:
     roots = settings.get("deny_roots", []) if isinstance(settings, dict) else None
     if not isinstance(roots, list) or not all(isinstance(p, str) and p.strip() for p in roots):
         raise ValueError("Invalid approval policy deny_roots")
-    return {form for path in roots for form in path_forms(absolute(path, checkout, home))}
+    denied = set()
+    for path in roots:
+        expanded = absolute(path, checkout, home)
+        # Without a turn checkout, path_forms would bind relative roots to the caller's cwd.
+        if os.path.isabs(expanded):
+            denied.update(path_forms(expanded))
+    return denied
 
 
 def worker_seatbelt_denied_paths(
@@ -308,7 +314,7 @@ def worker_seatbelt_denied_paths(
     config_roots = path_forms(str(config_dir)) if config_dir is not None else set()
     if config_dir is not None:
         denied.update(config_roots)
-        denied.update(_local_denied_paths(config_dir, checkout or os.getcwd(), home))
+        denied.update(_local_denied_paths(config_dir, checkout, home))
         denied.discard(os.path.abspath(config_dir / "codex-home"))
     if codex_bin:
         executable = expand_path(codex_bin, home)

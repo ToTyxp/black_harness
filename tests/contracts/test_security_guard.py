@@ -1543,6 +1543,23 @@ class TurnSandboxTests(_SecurityGuardTestCase):
             with self.subTest(tmp=tmp), self.assertRaises(ValueError):
                 self.guard.resolve_turn_sandbox(replace(req, config_dir=str(config), turn_tmp=str(tmp)))
 
+    def test_pool_denials_include_only_checkout_independent_local_roots(self):
+        config = self.root / "runtime"
+        config.mkdir()
+        baseline = self.guard.worker_seatbelt_denied_paths(config)
+        alias = self.home / "alias"
+        target = self.root / "private"
+        alias.symlink_to(target)
+        absolute = self.root / "host-private"
+        (config / "approval_policy.json").write_text(json.dumps({
+            "deny_roots": [str(absolute), "~/alias", "local"],
+        }))
+        shared = self.guard.worker_seatbelt_denied_paths(config)
+        self.assertEqual(shared, baseline | {str(absolute), str(alias), str(target)})
+        req = replace(self.request("exec", "readonly"), config_dir=str(config))
+        policy = self.guard.resolve_turn_sandbox(req)
+        self.assertEqual(set(policy.denied_roots), shared | {str(self.wt / "local")})
+
     def test_local_and_custom_home_denials_are_frozen_for_both_layers(self):
         config = self.root / "runtime"
         config.mkdir()
