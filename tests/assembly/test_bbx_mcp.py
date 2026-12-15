@@ -78,6 +78,10 @@ import time
 argv = sys.argv[1:]
 prompt = next((arg.removeprefix("--prompt-text=") for arg in argv if arg.startswith("--prompt-text=")), "")
 markers = Path(os.environ["BBX_TEST_MARKERS"])
+receipt = markers / "receipt.json"
+if receipt.exists():
+    sys.stdout.buffer.write(receipt.read_bytes())
+    sys.exit(0)
 if prompt.startswith("long"):
     if prompt.startswith("long-stubborn"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -485,6 +489,71 @@ sys.exit(7 if "--stats" in argv else 0)
             (self.releases / "current").unlink()
             session.call("bbx_status", 5)
             self.assertTrue(session.receive()["result"]["isError"])
+
+    def test_oversized_receipts_preserve_command_evidence(self):
+        branch = {"branch": "feat/batch"}
+        sha = "a" * 40
+        identities = [
+            {"lease_id": f"lease-{i}", "run_id": "run", "slice_id": str(i), "state": "ACTIVE", "generation": i}
+            for i in range(100)
+        ]
+        cases = [
+            ("review", branch, {"verdict": "ISSUES_FOUND", "intent_aligned": False, "reviewed_sha": sha,
+                                "out_path": "/report", "review_mode": "incremental", "round": 2}),
+            ("submit", {**branch, "request_id": "req"}, {"tickets": identities, "lease_index_warning": "readonly",
+                                                        "replayed": True, "request_id": "req"}),
+            ("merge_branch", {**branch, "verified_sha": sha}, {"verified_sha": sha, "main_after": "b" * 40}),
+            ("exec", {"prompt_text": "inspect"}, {"repo_head_sha": None, "head_drifted": True, "out": "/log"}),
+            ("wait", branch, {"state": "LANDED", "landed_oid": sha}),
+        ]
+        with mcp_session(BRIDGE, self.runtime_env) as session:
+            for index, (command, arguments, expected) in enumerate(cases):
+                with self.subTest(command=command):
+                    expected.update(instance_id="instance", contract_version=CLI_CONTRACT_VERSION)
+                    receipt = {"ok": True, "details": {"state": "nested", "text": "x" * 1_100_000}, **expected}
+                    if command == "submit":
+                        receipt["tickets"] = [{"binding": {"state": "nested", "text": "}" * 12000}, **ticket}
+                                              for ticket in identities]
+                    (self.root / "receipt.json").write_text(json.dumps(receipt))
+                    session.call("bbx_" + command, index + 1, repo=str(self.root), **arguments)
+                    result = session.receive()["result"]
+                    text = result["content"][0]["text"]
+                    self.assertLessEqual(len(text.encode()), bbx_mcp._OUTPUT_LIMIT)
+                    data = json.loads(text)
+                    self.assertTrue(data["truncated"])
+                    self.assertEqual({key: data[key] for key in expected}, expected)
+                    self.assertEqual(result["isError"], command == "review")
+                    self.assertEqual(data["ok"], command != "review")
+                    self.assertEqual(data.get("evidence_incomplete", False), command == "review")
+
+    def test_small_tickets_stay_intact_and_missing_request_id_comes_from_submit(self):
+        tickets = [{"lease_id": "lease", "binding": {"state": "nested"}}]
+        receipt = {"details": "x" * 1_100_000, "tickets": tickets, "ok": True}
+        (self.root / "receipt.json").write_text(json.dumps(receipt))
+        with mcp_session(BRIDGE, self.runtime_env) as session:
+            session.call("bbx_submit", repo=str(self.root), branch="feat/batch", request_id="req")
+            result = session.receive()["result"]
+        self.assertFalse(result["isError"])
+        data = json.loads(result["content"][0]["text"])
+        self.assertEqual(data["tickets"], tickets)
+        self.assertEqual(data["request_id"], "req")
+
+    def test_ticket_identity_overflow_keeps_replay_key_and_fails_closed(self):
+        ticket = {"run_id": "run", "slice_id": "x" * 6000, "generation": 1, "state": "ACTIVE"}
+        tickets = [{**ticket, "lease_id": str(i)} for i in range(180)]
+        receipt = {"tickets": tickets, "ok": True, "request_id": "req"}
+        (self.root / "receipt.json").write_text(json.dumps(receipt))
+        with mcp_session(BRIDGE, self.runtime_env) as session:
+            session.call("bbx_submit", repo=str(self.root), branch="feat/batch", request_id="req")
+            result = session.receive()["result"]
+        self.assertTrue(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertLessEqual(len(text.encode()), bbx_mcp._OUTPUT_LIMIT)
+        data = json.loads(text)
+        self.assertFalse(data["ok"])
+        self.assertTrue(data["evidence_incomplete"])
+        self.assertEqual(data["request_id"], "req")
+        self.assertNotIn("tickets", data)
 
     def test_output_capture_is_bounded_for_both_streams(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
