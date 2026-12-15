@@ -291,7 +291,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
 
     preflight_id = decoded.get("preflight_event_id")
     preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
-    if failed_exit and decoded.get("ok") is True and preflight_id:
+    if not ok and preflight_id:
         preflight_id = f"post_error_{preflight_id}"
     conv_id = str(payload.get("conversationId") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or "").strip()

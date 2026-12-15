@@ -453,13 +453,17 @@ sys.exit(7 if "--stats" in argv else 0)
         self.assertTrue(all("slice_dispositions" not in merge for merge in status["merges"]))
 
     def test_hot_swap_checks_new_contract_and_recovers_after_rollback(self):
+        for bridge, runtime in (("11.0", "11.1"), ("11.1", "11.0")):
+            with self.subTest(bridge=bridge, runtime=runtime):
+                self._check_hot_swap(bridge, runtime)
+
+    def _check_hot_swap(self, bridge, runtime):
         env = self.env.copy()
         env.pop("BBX_RUNTIME_BIN", None)
-        template = self.default_runtime.parents[2]
-        initial_snapshot = shutil.copytree(template, self.releases / template.name)
-        initial = initial_snapshot / self.default_runtime.relative_to(template)
-        incompatible = self.fake_runtime(self.releases, "b", version="different")
-        compatible = self.fake_runtime(self.releases, "c")
+        self.releases = self.root / bridge
+        initial = self.fake_runtime(self.releases, "a", version=bridge)
+        incompatible = self.fake_runtime(self.releases, "b", version=runtime)
+        compatible = self.fake_runtime(self.releases, "c", version=bridge)
         self.use_snapshot(initial)
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
         entry.parent.mkdir()
@@ -473,6 +477,10 @@ sys.exit(7 if "--stats" in argv else 0)
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
+        contract = initial.parents[1] / "contracts" / "cli_contract.py"
+        contract.write_text(contract.read_text(encoding="utf-8").replace(
+            f'CLI_CONTRACT_VERSION = "{CLI_CONTRACT_VERSION}"', f'CLI_CONTRACT_VERSION = "{bridge}"',
+        ), encoding="utf-8")
         with mcp_session(entry, env) as session:
             for index, target in enumerate((initial, incompatible, compatible, initial), 1):
                 self.use_snapshot(target)
@@ -481,7 +489,7 @@ sys.exit(7 if "--stats" in argv else 0)
                 text = result["content"][0]["text"]
                 if target == incompatible:
                     self.assertTrue(result["isError"])
-                    self.assertIn("contract version changed", text)
+                    self.assertIn(f"contract version changed (bridge {bridge}, runtime {runtime})", text)
                     self.assertIn("Reconnect MCP", text)
                 else:
                     self.assertFalse(result["isError"])

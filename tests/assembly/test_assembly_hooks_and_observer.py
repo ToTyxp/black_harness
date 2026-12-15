@@ -41,6 +41,32 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
         for directory in (self.cfg_dir, self.log_dir):
             self.assertEqual(list(directory.iterdir()), [])
 
+    def test_post_tool_truncated_failure_records_one_error_for_registered_receipt(self) -> None:
+        rt = self.runtime
+        receipt = {"ok": True, "preflight_event_id": "exec_probe"}
+
+        def post(result):
+            payload = json.dumps({
+                "cwd": str(self.tmp),
+                "toolCall": {"name": "bbx-runtime_bbx_bbx_exec", "args": {"repo": str(self.tmp)}},
+                "toolResult": {
+                    "isError": not result["ok"],
+                    "content": [{"type": "text", "text": json.dumps(result)}],
+                },
+            })
+            self.assertEqual(hook_main(["--event", "PostToolUse"], stdin_text=payload, container=rt), 0)
+
+        post(receipt)
+        self.assertTrue(rt.ledger.has_preflight_event("exec_probe"))
+        failure = {**receipt, "ok": False, "exit_code": 19, "truncated": True}
+        post(failure)
+        post(failure)
+        original, error = ledger_rows(self.log_dir)
+        self.assertEqual(original["preflight_event_id"], "exec_probe")
+        self.assertEqual(error["preflight_event_id"], "post_error_exec_probe")
+        self.assertEqual((error["is_anomaly"], error["anomaly_type"], error["exit_code"]),
+                         (True, "TOOL_EXEC_ERROR", 19))
+
     def test_post_tool_merge_requires_success_evidence(self) -> None:
         repo = self.tmp / "post"
         self.init_repo(repo)
