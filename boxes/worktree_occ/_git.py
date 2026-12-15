@@ -86,6 +86,13 @@ def ancestor(repo, older, newer):
     return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
 
+def diff_paths(repo, *revisions):
+    """Count a rename at both endpoints, including paths with embedded newlines."""
+    names = output(repo, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+                   "--name-only", "-z", *revisions, "--")
+    return tuple(os.fsdecode(path) for path in names.split(b"\0") if path)
+
+
 def worktrees(repo):
     records = output(repo, "worktree", "list", "--porcelain", "-z").split(b"\0\0")
     for record in records:

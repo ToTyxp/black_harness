@@ -19,6 +19,74 @@ from vocab import BbxError
 
 
 class OccBranchReviewArchiveExam(OccTestBase):
+    def test_git_facts_incremental_archive_and_rollback(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        plan = self.root / "plan.md"
+        plan.write_bytes(b"Review delivery")
+        contract = BranchContract(plan=str(plan), agy_session_dir=str(self.root))
+        snapshot = engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (child / "doc.md").write_text("line  \n", encoding="utf-8")
+        commit_paths(child, "Write documentation", "doc.md")
+        report = {"verdict": "ISSUES_FOUND", "intent_aligned": True}
+        with engine.open_branch_review(self.repo, "delivery") as facts:
+            self.assertEqual(facts.plan_sha256, sha256(plan.read_bytes()).hexdigest())
+            self.assertFalse(facts.diff_check.conflict_markers)
+            self.assertIn("doc.md:1:", facts.diff_check.whitespace_warnings[0])
+            first = engine.commit_branch_review(self.repo, facts, report, review_mode="trunk_final")
+        command(child, "mv", "base.txt", "new\nname.txt")
+        (child / "conflict").write_text("<<<<<<< HEAD\n", encoding="utf-8")
+        commit_paths(child, "Rename and add marker", "conflict")
+        with engine.open_branch_review(self.repo, "delivery") as facts:
+            self.assertEqual(facts.reviews, (first,))
+            self.assertEqual(facts.prior_reviewed_sha, first.reviewed_sha)
+            self.assertTrue(facts.incremental_ancestor_valid)
+            self.assertEqual(facts.incremental_changed_files, ("base.txt", "conflict", "new\nname.txt"))
+            self.assertEqual(facts.changed_files, ("base.txt", "conflict", "doc.md", "new\nname.txt"))
+            self.assertIn("conflict:1:", facts.diff_check.conflict_markers[0])
+            self.assertEqual(len(facts.diff_check.whitespace_warnings), 1)
+            second = engine.commit_branch_review(self.repo, facts, report, prior_reviewed_sha=first.reviewed_sha,
+                                                 review_mode="incremental")
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, facts, report, review_mode="incremental")
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+        self.assertEqual(Path(second.out_path).stat().st_mode & 0o777, 0o400)
+        self.assertEqual(engine.active_branch(self.repo, "delivery").reviews[-1], second)
+        path = _delivery._instance_path(self.repo_state, snapshot.target_ref)
+        data = json.loads(path.read_bytes())
+        self.assertNotIn("review_mode", data["reviews"][-1])
+        self.assertNotIn("prior_reviewed_sha", data["reviews"][-1])
+        ext = data["review_evidence"]["2"]
+        self.assertEqual((ext["review_mode"], ext["prior_reviewed_sha"]), ("incremental", first.reviewed_sha))
+        ext["reviewed_sha"] = first.reviewed_sha
+        write_json(path, data)
+        stale = engine.active_branch(self.repo, "delivery").reviews[-1]
+        self.assertIsNone(stale.review_mode)
+        self.assertIsNone(stale.prior_reviewed_sha)
+        engine.branch_configure(self.repo, "delivery", replace(contract, gate="test -f doc.md"))
+        with engine.open_branch_review(self.repo, "delivery") as facts:
+            self.assertIsNone(facts.prior_reviewed_sha)
+            self.assertFalse(facts.incremental_ancestor_valid)
+            self.assertEqual(facts.incremental_changed_files, ())
+
+    def test_diff_check_git_failure_is_not_a_whitespace_warning(self):
+        with self.assertRaises(BbxError) as failure:
+            _review._diff_check(self.repo, f"{self.base}...missing")
+        self.assertEqual(failure.exception.code, "GIT_FAILED")
+
+    def test_gate_paths_are_extracted_from_full_output_before_truncation(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        gate = (
+            'printf \'File "%s/src/protected.txt", line 3\\n\' "$PWD" && '
+            'printf "base.txt:2: warning ./base.txt missing.py ../outside /etc/hosts\\n" && '
+            'printf "%10000s" x && exit 2'
+        )
+        result = engine.verify_checkout(self.repo, gate)
+        self.assertFalse(result["ok"])
+        self.assertNotIn("protected.txt", result["output_tail"])
+        self.assertEqual(len(result["output_tail"]), 8192)
+        self.assertEqual(result["matched_repo_paths"], ("base.txt", "src/protected.txt"))
+
     def test_branch_work_inherits_only_latest_blocking_review_of_frozen_contract(self):
         prompts = []
 

@@ -243,20 +243,27 @@ class OccCoordinatorExam(OccTestBase):
             self.engine.verified_delivery(self.repo, fresh, tip)
         self.assertEqual(stale.exception.code, "DELIVERY_REVIEW_REQUIRED")
 
-    def test_child_checks_both_objectives_but_needs_no_prompt(self):
+    def test_child_delivery_requires_clean_matching_tip_without_review(self):
         self.configure(coordinator="codex")
         before = self.configure("leaf", replace(self.contract, base_ref="feat/delivery"))
         tip = self.change("leaf")
-        with self.assertRaises(BbxError):
-            self.engine.merge_branch(self.repo, "leaf", tip)
+        self.assertIsNone(self.engine.verified_delivery(self.repo, before, tip))
+        with self.assertRaises(BbxError) as wrong:
+            self.engine.verified_delivery(self.repo, before, self.base)
+        self.assertEqual(wrong.exception.code, "CHILD_SHA_MISMATCH")
+        dirty = self.engine.resolve_child_worktree(self.repo, "leaf").child_wt / "untracked"
+        dirty.touch()
+        with self.assertRaises(BbxError) as unclean:
+            self.engine.verified_delivery(self.repo, before, tip)
+        self.assertEqual(unclean.exception.code, "DIRTY_CHILD_WORKTREE")
+        dirty.unlink()
         self.review("leaf")
         self.configure(contract=replace(self.contract, goal="New parent"))
-        with self.assertRaises(BbxError):
-            self.engine.verified_delivery(self.repo, before, tip)
-        with self.assertRaises(BbxError):
-            self.engine.merge_branch(self.repo, "leaf", tip)
-        accepted = self.review("leaf")
-        self.assertEqual(self.engine.verified_delivery(self.repo, before, tip), accepted)
+        self.assertIsNone(self.engine.verified_delivery(self.repo, before, tip))
+        self.review("leaf")
         merged = self.engine.merge_branch(self.repo, "leaf", tip)
         self.assertTrue(merged["merged_child"]["review_passed"])
+        with self.assertRaises(BbxError) as sealed:
+            self.engine.verified_delivery(self.repo, before, tip)
+        self.assertEqual(sealed.exception.code, "BRANCH_INSTANCE_SEALED")
         self.assertEqual(_git.head(self.repo), self.base)

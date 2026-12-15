@@ -1,21 +1,22 @@
-"""Freeze, evaluate and archive branch review evidence."""
+"""Freeze Git facts and archive branch review evidence."""
 
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import tempfile
 
-from contracts.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord
+from contracts.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
 from vocab import BbxError
 
 from . import _git as g, _lease_state as leases
 from ._clones import cow_sandbox_at
 from ._delivery import _branch_runs, branch_policy, load_branch_snapshot, registered_child, save_branch_snapshot
+from ._review_compat import legacy_fields, legacy_sync_refresh
 from ._state import directory, sync_directory, write_json
-from .hooks.rules import fold, matches
 
 
 _REVIEW_PATH_DIFF = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z")
@@ -39,13 +40,6 @@ def _parent_objective(parent):
     return parent.instance_id, parent.contract_version, digest
 
 
-@dataclass(frozen=True)
-class _ReviewSnapshot(BranchReviewSnapshot):
-    # Keep the exact merge evidence for the archive CAS inside this box.
-    merged_children: tuple[MergedChildRecord, ...] = ()
-    parent_objective: tuple[str, int, str | None] | None = None
-
-
 def review_status(repo, snapshot, head_sha, base_sha):
     if not snapshot.reviews:
         return "UNREVIEWED"
@@ -66,12 +60,6 @@ def _aligned_review(snapshot, last):
                 and last.frozen_objective_reviewed is True
                 and last.base_ref == snapshot.contract.base_ref
                 and (not snapshot.contract.plan or last.plan_sha256))
-
-
-def _is_zero_overlap_merge_eligible(repo, last, snapshot, head_sha, base_sha):
-    if not _aligned_review(snapshot, last):
-        return False
-    return _is_zero_overlap_sync(repo, last.main_base_sha, last.reviewed_sha, base_sha, head_sha)
 
 
 def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
@@ -99,58 +87,86 @@ def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
     return prior_diff == g.output(repo, *raw, f"{base_sha}...{head_sha}", "--")
 
 
-def _has_blocking_review(snapshot, head_sha, plan_sha256):
-    for row in reversed(snapshot.reviews):
-        if row.contract_version != snapshot.contract_version or row.reviewed_sha != head_sha:
-            continue
-        if row.verdict == "ISSUES_FOUND":
-            return True
-        if (row.verdict == "PASS" and row.intent_aligned is True and row.frozen_objective_reviewed is True
-                and row.base_ref == snapshot.contract.base_ref and row.plan_sha256 == plan_sha256
-                and (not snapshot.contract.plan or plan_sha256 is not None)):
-            return False
-    return False
-
-
-def _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha, plan_sha256):
-    children = snapshot.merged_children
-    if (not snapshot.contract.gate.strip() or not children or head_sha == base_sha
-            or (snapshot.contract.plan and not plan_sha256)
-            or _has_blocking_review(snapshot, head_sha, plan_sha256)):
-        return False
+def _has_direct_runs(repo, state, snapshot, head_sha):
     for run in _branch_runs(state, snapshot.target_ref).values():
         if run["instance_id"] != snapshot.instance_id:
             continue
         pending = (run.get("pending_landing") or {}).get("landed_oid")
         if run.get("landed") or run.get("partial_landed") or (pending and g.ancestor(repo, pending, head_sha)):
-            return False
-    covered_base = tip = children[0].parent_before
-    for row in children:
-        if (row.review_passed is not True or row.parent_instance_id != snapshot.instance_id
-                or row.parent_contract_version != snapshot.contract_version
-                or row.parent_plan_sha256 != plan_sha256
-                or row.verified_sha != row.parent_after):
-            return False
-        if row.parent_before != tip:
-            # A gap can only be a verified clean sync of the frozen base.
-            parents = g.line(repo, "rev-list", "--parents", "-n", "1", row.parent_before).split()
-            if (len(parents) != 3 or not g.ancestor(repo, parents[2], base_sha)
-                    or not _is_zero_overlap_sync(repo, covered_base, tip, parents[2], row.parent_before)):
-                return False
-            covered_base = parents[2]
-        if not g.ancestor(repo, row.parent_before, row.parent_after):
-            return False
-        tip = row.parent_after
-    covered = ((covered_base == base_sha and tip == head_sha)
-               or _is_zero_overlap_sync(repo, covered_base, tip, base_sha, head_sha))
-    if not covered or not snapshot.contract.protect:
-        return covered
+            return True
+    return False
 
-    # Include both endpoints of renames in the same three-dot delta the model reviews.
-    names = g.output(repo, *_REVIEW_PATH_DIFF, "--name-only", f"{base_sha}...{head_sha}", "--")
-    patterns = tuple(fold(pattern) for pattern in snapshot.contract.protect)
-    paths = (fold(os.fsdecode(path)) for path in names.split(b"\0") if path)
-    return not any(matches(path, pattern) for path in paths for pattern in patterns)
+
+def _diff_check(repo, revisions):
+    result = g.git(repo, "diff", "--check", "--no-ext-diff", "--no-color", revisions, "--",
+                   check=False, env={"LC_ALL": "C"})
+    if result.returncode not in (0, 2):
+        raise BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or "diff --check",
+                       exit_code=result.returncode)
+    conflicts, warnings = [], []
+    for line in os.fsdecode(result.stdout).splitlines():
+        if re.search(r":\d+: leftover conflict marker$", line):
+            conflicts.append(line)
+        elif re.search(r":\d+: ", line) and not line.startswith("+"):
+            warnings.append(line)
+    return ReviewDiffCheck(tuple(conflicts), tuple(warnings))
+
+
+def _child_facts(repo, row):
+    before, after, source = row.parent_before, row.parent_after, row.verified_sha
+    if not g.ancestor(repo, before, after) or not g.ancestor(repo, source, after):
+        return row, False
+    parents = ()
+    if source != after:
+        parents = tuple(g.line(repo, "show", "-s", "--format=%P", after).split())
+        if parents != (before, source):
+            return row, False
+        merged = g.git(repo, "merge-tree", "--write-tree", "--no-messages", before, source, check=False)
+        if merged.returncode or merged.stdout != g.output(repo, "rev-parse", f"{after}^{{tree}}"):
+            return row, False
+    files = g.diff_paths(repo, f"{before}...{source}")
+    if parents and not set(files).isdisjoint(g.diff_paths(repo, f"{source}...{before}")):
+        return row, False
+    valid = (not row.merge_parents or row.merge_parents == parents) and (
+        not row.changed_files or row.changed_files == files)
+    return replace(row, changed_files=files, merge_parents=parents), valid
+
+
+def _trunk_facts(repo, rows, base, head, changed):
+    if not rows:
+        return (), False, changed
+    children = []
+    direct = set()
+    tip = None
+    valid = True
+    for row in rows:
+        child, node_valid = _child_facts(repo, row)
+        children.append(child)
+        valid &= node_valid
+        if not valid:
+            continue
+        if tip is None:
+            direct.update(g.diff_paths(repo, f"{base}...{row.parent_before}"))
+        elif tip != row.parent_before:
+            if not g.ancestor(repo, tip, row.parent_before):
+                valid = False
+            else:
+                direct.update(_interval_paths(repo, base, tip, row.parent_before))
+        tip = row.parent_after
+    if not valid or not g.ancestor(repo, tip, head):
+        return tuple(children), False, changed
+    if tip != head:
+        direct.update(_interval_paths(repo, base, tip, head))
+    return tuple(children), True, tuple(sorted(direct))
+
+
+def _interval_paths(repo, base, start, end):
+    # A clean sync brings only upstream paths into the interval.
+    parents = g.line(repo, "show", "-s", "--format=%P", end).split()
+    if (len(parents) == 2 and parents[0] == start and g.ancestor(repo, parents[1], base)
+            and _is_zero_overlap_sync(repo, g.line(repo, "merge-base", start, base), start, parents[1], end)):
+        return ()
+    return g.diff_paths(repo, start, end)
 
 
 @contextmanager
@@ -171,27 +187,34 @@ def open_branch_review(repo, state, target):
             raise BbxError("review", code, base_ref)
         if head_sha is None or g.head(child_wt) != head_sha or not g.clean(child_wt, expected=head_sha):
             raise BbxError("review", "DIRTY_CHILD_WORKTREE", str(child_wt))
-        plan_sha256 = _plan_sha256(snapshot.contract.plan) if snapshot.merged_children else None
-        aggregated = _is_aggregated_children_eligible(repo, state, snapshot, head_sha, base_sha, plan_sha256)
+        plan_sha256 = _plan_sha256(snapshot.contract.plan)
+        direct_runs = _has_direct_runs(repo, state, snapshot, head_sha)
         parent_objective = _parent_objective(load_branch_snapshot(state, base_ref)) if base_ref != g.MAIN_REF else None
     last = snapshot.reviews[-1] if snapshot.reviews else None
-    blocked = snapshot.merged_children and not aggregated and _has_blocking_review(snapshot, head_sha, plan_sha256)
     base_refresh_only = bool(last and last.reviewed_sha == head_sha
                              and last.contract_version == snapshot.contract_version
                              and last.base_ref == base_ref and last.main_base_sha != base_sha)
     with cow_sandbox_at(child_wt, head_sha, base_sha, base_ref=base_ref) as checkout:
-        diff_stat = g.line(checkout, "diff", "--no-ext-diff", "--shortstat", f"{base_sha}...{head_sha}").strip()
-        eligible = not blocked and _is_zero_overlap_merge_eligible(checkout, last, snapshot, head_sha, base_sha)
-        yield _ReviewSnapshot(
+        revisions = f"{base_sha}...{head_sha}"
+        diff_stat = g.line(checkout, "diff", "--no-ext-diff", "--shortstat", revisions).strip()
+        changed = g.diff_paths(checkout, revisions)
+        check = _diff_check(checkout, revisions)
+        children, valid, direct = _trunk_facts(checkout, snapshot.merged_children, base_sha, head_sha, changed)
+        prior = last.reviewed_sha if last and last.contract_version == snapshot.contract_version else None
+        ancestor = bool(prior and g.ancestor(checkout, prior, head_sha))
+        sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
+        incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
+        facts = BranchReviewSnapshot(
             target.removeprefix("refs/heads/"), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
-            last.out_path if last else None, base_refresh_only, zero_overlap_eligible=eligible,
-            last_passed_round=last.round if eligible else None,
-            last_plan_sha256=last.plan_sha256 if eligible else None,
-            base_ref=base_ref, aggregated_children_eligible=aggregated,
-            aggregated_plan_sha256=plan_sha256 if aggregated else None, merged_children=snapshot.merged_children,
-            parent_objective=parent_objective,
+            last.out_path if last else None, base_refresh_only, base_ref=base_ref,
+            changed_files=changed, diff_check=check, reviews=snapshot.reviews, prior_reviewed_sha=prior,
+            incremental_ancestor_valid=ancestor, incremental_changed_files=incremental,
+            zero_overlap_sync_proven=sync, has_direct_branch_runs=direct_runs,
+            merged_children=children, merged_children_chain_valid=valid, trunk_direct_commit_files=direct,
+            plan_sha256=plan_sha256, parent_objective=parent_objective,
         )
+        yield legacy_fields(facts, _aligned_review(snapshot, last))
 
 
 def _review_staging_path(archive):
@@ -209,39 +232,39 @@ def _discard_review_staging(archive, *, committed):
 
 
 def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output,
-                         gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None):
+                         gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None,
+                         prior_reviewed_sha=None, review_mode=None):
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
     verdict, aligned = report.get("verdict"), report.get("intent_aligned")
     if verdict not in ("PASS", "ISSUES_FOUND") or not isinstance(aligned, bool):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected verdict and boolean intent_aligned")
-    aggregated = review.aggregated_children_eligible
-    if gate_only_refresh and (not (review.zero_overlap_eligible or aggregated) or verdict != "PASS" or not aligned):
-        raise BbxError("review", "INVALID_REVIEW_REPORT", "Gate-only refresh requires an eligible, aligned PASS")
+    sync_refresh = False
+    if gate_only_refresh:
+        if verdict != "PASS" or not aligned:
+            raise BbxError("review", "INVALID_REVIEW_REPORT", "Refresh requires an aligned PASS")
+        sync_refresh = (legacy_sync_refresh(review, plan_sha256) if review_mode is None
+                        else review.zero_overlap_sync_proven)
     with branch_policy(repo, state, review.target_ref):
         leases.require_clear(state, review.target_ref, "review")
         snapshot = load_branch_snapshot(state, review.target_ref)
         if snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha:
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
-        if gate_only_refresh:
+        if gate_only_refresh or review_mode is not None or prior_reviewed_sha is not None:
             if (snapshot.contract_version != review.contract_version
-                    or snapshot.contract.base_ref != review.base_ref
+                    or snapshot.contract.base_ref != review.base_ref or snapshot.reviews != review.reviews
+                    or (prior_reviewed_sha is not None and prior_reviewed_sha != review.prior_reviewed_sha)
                     or g.ref_oid(repo, review.target_ref) != review.head_sha
                     or g.ref_oid(repo, review.base_ref) != review.main_base_sha):
                 raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
-            if aggregated:
-                if (snapshot.merged_children != getattr(review, "merged_children", ())
-                        or not _is_aggregated_children_eligible(repo, state, snapshot, review.head_sha,
-                                                               review.main_base_sha, review.aggregated_plan_sha256)):
-                    raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
-                if plan_sha256 != review.aggregated_plan_sha256:
-                    raise BbxError("review", "INVALID_REVIEW_REPORT", "Aggregate review requires matching plan evidence")
-            else:
-                if not snapshot.reviews or snapshot.reviews[-1].round != review.last_passed_round:
-                    raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
-                if snapshot.contract.plan and (not plan_sha256 or plan_sha256 != snapshot.reviews[-1].plan_sha256):
-                    raise BbxError("review", "INVALID_REVIEW_REPORT", "Gate-only refresh requires matching plan evidence")
+            children = snapshot.merged_children
+            if children != review.merged_children:
+                # A rollback writer can omit derived fields. Compare the same Git facts in that case.
+                children = tuple(_child_facts(repo, row)[0] for row in children)
+            if (children != review.merged_children
+                    or _has_direct_runs(repo, state, snapshot, review.head_sha) != review.has_direct_branch_runs):
+                raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
         root = Path(session) / "scratch" if session else Path(tempfile.gettempdir()).resolve()
@@ -257,13 +280,13 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             if out is not None:
                 validate_output(out, False)
         parent_identity, parent_version, parent_digest = None, None, None
-        if gate_only_refresh and not aggregated:
+        if sync_refresh:
             # A sync refresh reuses the earlier review and its parent evidence.
             last = snapshot.reviews[-1]
             parent_identity, parent_version, parent_digest = (
                 last.parent_instance_id, last.parent_contract_version, last.parent_plan_sha256,
             )
-        elif objective := getattr(review, "parent_objective", None):
+        elif objective := review.parent_objective:
             if objective == _parent_objective(load_branch_snapshot(state, review.base_ref)):
                 parent_identity, parent_version, parent_digest = objective
         leases.require_clear(state, review.target_ref, "review")
@@ -273,6 +296,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             frozen_objective_reviewed=gate_only_refresh or frozen_objective_reviewed,
             plan_sha256=plan_sha256, base_ref=review.base_ref, parent_instance_id=parent_identity,
             parent_contract_version=parent_version, parent_plan_sha256=parent_digest,
+            prior_reviewed_sha=prior_reviewed_sha, review_mode=review_mode,
         )
         directory(root, create=True)
         directory(archive_dir.parent, create=True)
@@ -284,7 +308,8 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         try:
             write_json(staged, report)
             staged.chmod(0o400)
-            if gate_only_refresh and aggregated and plan_sha256 != _plan_sha256(snapshot.contract.plan):
+            if ((gate_only_refresh or review_mode is not None) and snapshot.contract.plan
+                    and review.plan_sha256 != _plan_sha256(snapshot.contract.plan)):
                 raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", review.target_ref)
             os.link(staged, archive)
             sync_directory(archive_dir)

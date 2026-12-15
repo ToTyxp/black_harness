@@ -24,7 +24,10 @@ from .hooks.rules import check_changes, fold, matches, repo_path, scope_patterns
 _REVIEW_EVIDENCE_FIELDS = (
     "gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref",
     "parent_instance_id", "parent_contract_version", "parent_plan_sha256",
+    "prior_reviewed_sha", "review_mode",
 )
+_REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
+_CHILD_EVIDENCE_FIELDS = ("changed_files", "review_out_path", "merge_parents")
 
 
 def read_pins(repo, tip, inputs):
@@ -83,6 +86,31 @@ def _instance_path(state, target, *, create=False):
     return state.subdir("instances", create=create) / f"{key}.json"
 
 
+def _child_key(row):
+    return f"{row['verified_sha']}:{row['parent_after']}"
+
+
+def _merged_child(row):
+    return MergedChildRecord(**{**row, "changed_files": tuple(row.get("changed_files", ())),
+                                "merge_parents": tuple(row.get("merge_parents", ()))})
+
+
+def _read_children(record):
+    rows = record.get("merged_children", ())
+    index = record.get("child_evidence", {})
+    if not isinstance(index, dict) or len(index) != len(rows):
+        index = {}
+    for row in rows:
+        entry = index.get(_child_key(row))
+        if (isinstance(entry, dict) and entry.get("instance_id") == row["instance_id"]
+                and entry.get("parent_before") == row["parent_before"]
+                and (entry.get("review_out_path") is None or isinstance(entry["review_out_path"], str))
+                and all(isinstance(entry.get(key), list) and all(isinstance(v, str) for v in entry[key])
+                        for key in ("changed_files", "merge_parents"))):
+            row = {**row, **{field: entry.get(field) for field in _CHILD_EVIDENCE_FIELDS}}
+        yield _merged_child(row)
+
+
 def _read_branch_snapshot(state, path):
     record = read_json(path)
     if record is None:
@@ -101,22 +129,37 @@ def _read_branch_snapshot(state, path):
         base = contract.get("base_ref", g.MAIN_REF)
         if normalize_base_ref(base) != base:
             raise ValueError("Invalid branch instance base")
+        version = record.get("contract_version", 1)
         review_evidence = record.get("review_evidence", {})
+        rows = record.get("reviews", ())
+        if not isinstance(review_evidence, dict) or len(review_evidence) != len(rows):
+            review_evidence = {}
         reviews = []
-        for review in record.get("reviews", ()):
+        for review in rows:
             evidence = review_evidence.get(str(review["round"]), {})
+            # Older writers know only the round index. Never attach new fields without the SHA binding.
+            if (not isinstance(evidence, dict)
+                    or (any(key in evidence for key in (*_REVIEW_BINDING, "review_mode", "prior_reviewed_sha"))
+                        and any(evidence.get(key) != review[key] for key in _REVIEW_BINDING))):
+                evidence = {}
             # Accept snapshots that carry evidence inline until they are rewritten.
             reviews.append(BranchReviewRecord(**{
                 **review,
                 **{field: evidence[field] for field in _REVIEW_EVIDENCE_FIELDS if field in evidence},
             }))
+        gate = record.get("gate_evidence")
+        gate_sha = None
+        if (isinstance(gate, dict) and gate.get("instance_id") == identity and gate.get("gate") == contract.get("gate")
+                and type(gate.get("contract_version")) is int and gate["contract_version"] == version
+                and gate.get("verified_sha") and gate["verified_sha"] == g.ref_oid(state.common, target)):
+            gate_sha = gate["verified_sha"]
         return BranchInstanceSnapshot(
-            target, identity, record.get("contract_version", 1),
+            target, identity, version,
             _budget.validate(BranchContract(**{**contract, "protect": tuple(scope_patterns(contract.get("protect", ())))})),
             tuple(reviews),
             record.get("merged_verified_sha"),
-            tuple(MergedChildRecord(**row) for row in record.get("merged_children", ())),
-            coordinator=coordinator,
+            tuple(_read_children(record)), coordinator=coordinator,
+            gate_verified_sha=gate_sha, gate_verified_contract_version=version if gate_sha else None,
         )
     except (AttributeError, BbxError, KeyError, TypeError, ValueError) as exc:
         raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(path)) from exc
@@ -130,9 +173,21 @@ def save_branch_snapshot(state, snapshot):
     record = asdict(snapshot)
     # Older readers unpack review rows directly and ignore extra snapshot keys.
     record["review_evidence"] = {
-        str(review["round"]): {field: review.pop(field) for field in _REVIEW_EVIDENCE_FIELDS}
+        str(review["round"]): {**{key: review[key] for key in _REVIEW_BINDING},
+                               **{field: review.pop(field) for field in _REVIEW_EVIDENCE_FIELDS}}
         for review in record["reviews"]
     }
+    record["child_evidence"] = {
+        _child_key(row): {"instance_id": row["instance_id"], "parent_before": row["parent_before"],
+                          **{field: row.pop(field) for field in _CHILD_EVIDENCE_FIELDS}}
+        for row in record["merged_children"]
+    }
+    gate_sha = record.pop("gate_verified_sha")
+    gate_version = record.pop("gate_verified_contract_version")
+    record["gate_evidence"] = {
+        "instance_id": snapshot.instance_id, "gate": snapshot.contract.gate,
+        "verified_sha": gate_sha, "contract_version": gate_version,
+    } if gate_sha else {}
     write_json(_instance_path(state, snapshot.target_ref, create=True), record)
 
 
@@ -251,7 +306,8 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
         elif contract == snapshot.contract:
             return snapshot
         else:
-            snapshot = replace(snapshot, contract=contract, contract_version=snapshot.contract_version + 1)
+            snapshot = replace(snapshot, contract=contract, contract_version=snapshot.contract_version + 1,
+                               gate_verified_sha=None, gate_verified_contract_version=None)
         save_branch_snapshot(state, snapshot)
         return snapshot
 
@@ -625,8 +681,11 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
     if "merged_child" in record:
         parent = load_branch_snapshot(state, record["dest_ref"])
         if parent is not None and parent.instance_id == record["parent_instance_id"]:
-            child_merge = MergedChildRecord(**record["merged_child"])
-            if child_merge not in parent.merged_children:
+            child_merge = _merged_child(record["merged_child"])
+            if child_merge.parent_after != record["main_after"] or child_merge.verified_sha != verified:
+                raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+            if not any(row.instance_id == child_merge.instance_id and row.parent_after == child_merge.parent_after
+                       for row in parent.merged_children):
                 save_branch_snapshot(state, replace(parent, merged_children=(*parent.merged_children, child_merge)))
     for run_id in record["run_ids"]:
         run = state.run(run_id, required=False)
@@ -669,7 +728,7 @@ def _included_pending_merges(repo, state, targets, *, destinations=()):
             continue
         if dest not in tips:
             tips[dest] = g.ref_oid(repo, dest)
-        if tips[dest] and g.ancestor(repo, record["verified_sha"], tips[dest]):
+        if tips[dest] and g.ancestor(repo, record["main_after"], tips[dest]):
             path = records / f"{pending_path.name[1:-len('.pending')]}.json"
             yield path, pending_path, record
 

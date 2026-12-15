@@ -52,7 +52,7 @@ class WorktreeOccEngine(LeaseKernel):
         repo, state = g.repository(repo)
         return delivery.active_branch(repo, state, delivery.child_ref(branch))
 
-    def verified_delivery(self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str) -> BranchReviewRecord:
+    def verified_delivery(self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str) -> BranchReviewRecord | None:
         repo, state = g.repository(repo)
         return _merge.verified_delivery(repo, state, snapshot, verified_sha)
 
@@ -65,12 +65,14 @@ class WorktreeOccEngine(LeaseKernel):
 
     def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None,
                              validate_output=None, gate_only_refresh: bool = False,
-                             frozen_objective_reviewed: bool = False, plan_sha256: str | None = None):
+                             frozen_objective_reviewed: bool = False, plan_sha256: str | None = None,
+                             prior_reviewed_sha: str | None = None, review_mode: str | None = None):
         repo, state = g.repository(repo)
         return _review.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
                                              validate_output=validate_output, gate_only_refresh=gate_only_refresh,
                                              frozen_objective_reviewed=frozen_objective_reviewed,
-                                             plan_sha256=plan_sha256)
+                                             plan_sha256=plan_sha256, prior_reviewed_sha=prior_reviewed_sha,
+                                             review_mode=review_mode)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = g.repository(repo)
@@ -322,7 +324,7 @@ class WorktreeOccEngine(LeaseKernel):
                                       if row["target_ref"] == run["target_ref"]
                                       and row["instance_id"] == run["instance_id"]
                                       and run_id in row["run_ids"] and main
-                                      and g.ancestor(repo, row["verified_sha"], main)), None)
+                                      and g.ancestor(repo, row["main_after"], main)), None)
                         cleared = self._collect(repo, state, run, sid, merge, inventory, apply=apply)
                         # One retained or busy slice vetoes collection for the entire instance.
                         checked = receipts.setdefault(identity, merge)
@@ -351,7 +353,7 @@ class WorktreeOccEngine(LeaseKernel):
                     merge = receipts.get(identity)
                     eligible = (merge is not None and merges.get(identity) == merge and identity not in pending
                                 and current.get(identity) == runs and main is not None
-                                and g.ancestor(repo, merge["verified_sha"], main))
+                                and g.ancestor(repo, merge["main_after"], main))
                     jj.collect_graph(state, runs, self._fence, inventory, eligible=eligible, apply=apply)
                 except (OSError, ValueError, BbxError) as exc:
                     inventory.setdefault("warnings", []).append({"instance_id": identity, "detail": str(exc)})

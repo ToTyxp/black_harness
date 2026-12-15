@@ -152,16 +152,40 @@ def _cache_dirs(env, cache):
     env.update({name: str(cache / directory) for name, directory in _CACHES.items()})
 
 
-def _vacuous(log):
+_LOG_PATH = re.compile(r"""["']([\w./@+~ -]+)["']|[\w./@+~-]+""")
+
+
+def _log_facts(log, checkout):
     cargo_empty = cargo_nonempty = False
+    empty = False
+    paths = set()
+    roots = set(os.listdir(checkout)) - {".git", ".jj"}
+    seen = set()
     for raw in log:
         line = re.sub(rb"\x1b\[[0-9;]*m", b"", raw).strip()
+        for match in _LOG_PATH.finditer(os.fsdecode(line)):
+            token = (match[1] or match[0]).removeprefix("./").rstrip(".")
+            if (not token or len(token) > 4096 or token in seen
+                    or (not token.startswith("/") and token.partition("/")[0] not in roots)):
+                continue
+            seen.add(token)
+            path = checkout / token
+            if not path.is_relative_to(checkout):
+                continue
+            relative = path.relative_to(checkout)
+            if ".." in relative.parts or ".git" in relative.parts:
+                continue
+            try:
+                if path.is_file() and path.resolve().is_relative_to(checkout):
+                    paths.add(relative.as_posix())
+            except (OSError, RuntimeError):
+                continue
         if (re.match(rb"Ran 0 tests(?: in |$)", line)
                 or re.search(rb"\b(?:collected 0 items|no tests ran|No test files found)\b", line)):
-            return True
+            empty = True
         cargo_empty |= bool(re.match(rb"running 0 tests?$", line))
         cargo_nonempty |= bool(re.search(rb"^running [1-9]\d* tests?$|\b[1-9]\d* passed\b", line))
-    return cargo_empty and not cargo_nonempty
+    return empty or (cargo_empty and not cargo_nonempty), tuple(sorted(paths))
 
 
 def verify(repo, oid, command):
@@ -180,10 +204,20 @@ def verify_checkout(checkout: Path, command: str) -> dict:
     try:
         head = g.head(checkout)
         main = g.ref_oid(checkout, g.MAIN_REF)
-        with cow_sandbox_at(checkout, head, main) as gate_checkout:
+        return verify_at(checkout, command, head, g.MAIN_REF, main)
+    except (BbxError, OSError, RuntimeError, ValueError) as exc:
+        return _setup_failed(command, exc)
+
+
+def verify_at(checkout, command, head, base_ref, base_sha):
+    try:
+        with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as gate_checkout:
+            main = base_sha if base_ref == g.MAIN_REF else g.ref_oid(gate_checkout, g.MAIN_REF)
             result = _run_check(gate_checkout, command, gate_checkout.parent)
             try:
                 _check_pinned_checkout(gate_checkout, head, main)
+                if base_ref != g.MAIN_REF and g.ref_oid(gate_checkout, base_ref) != base_sha:
+                    raise ValueError(f"Gate changed the pinned {base_ref}.")
             except (BbxError, ValueError) as exc:
                 result.update(ok=False, exit_code=result["exit_code"] or 1, reason="VERIFY_CHECKOUT_CHANGED",
                               output_tail=f"{result['output_tail']}\n{exc}".lstrip("\n"))
@@ -206,7 +240,7 @@ def _check_pinned_checkout(checkout, head, main):
 
 def _setup_failed(command, exc):
     return {"ok": False, "exit_code": 1, "command": command, "output_tail": str(exc),
-            "reason": "VERIFY_SETUP_FAILED", "vacuous": False}
+            "reason": "VERIFY_SETUP_FAILED", "vacuous": False, "matched_repo_paths": ()}
 
 
 def _run_check(checkout, command, root):
@@ -215,7 +249,8 @@ def _run_check(checkout, command, root):
     with (root / "output").open("w+b") as log:
         rc = _execute(checkout, writable, command, log)
         log.seek(0)
-        vacuous = rc == 0 and _vacuous(log)
+        empty, paths = _log_facts(log, checkout)
+        vacuous = rc == 0 and empty
         length = log.seek(0, os.SEEK_END)
         log.seek(max(length - VERIFY_OUTPUT_TAIL_BYTES, 0))
         tail = log.read().decode("utf-8", errors="replace")
@@ -226,4 +261,4 @@ def _run_check(checkout, command, root):
     else:
         reason = "VERIFY_VACUOUS" if vacuous else ""
     return {"ok": not reason, "exit_code": rc, "command": command, "output_tail": tail,
-            "reason": reason, "vacuous": vacuous}
+            "reason": reason, "vacuous": vacuous, "matched_repo_paths": paths}
