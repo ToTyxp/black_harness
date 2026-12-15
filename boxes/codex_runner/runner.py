@@ -7,16 +7,17 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import socket
 import stat
 from threading import Thread
 import time
 
-from contracts.guard_contract import RpcApprovalRequest
+from contracts.guard_contract import RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest, get_guard_policy
 from contracts.model_policy import resolve_role_turn_policy
 from contracts.runner_contract import (
     ApprovalHandler, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
-    StopConfirmation, TurnRequest, TurnResult,
+    StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
 from vocab.errors import BbxError
@@ -26,7 +27,9 @@ from ._defaults import (
     STARTUP_TIMEOUT,
 )
 from ._stops import read_stop
-from .home import ProxyCheck, executable, native_config_digest, private_directory, proxy_digest, proxy_preflight
+from .home import (
+    ProxyCheck, executable, native_config_digest, private_directory, proxy_digest, proxy_preflight, source_home,
+)
 from .transport import (
     LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
@@ -57,6 +60,7 @@ class CodexRunner:
         config_dir: Path | None = None, snapshot_root: str | None = None,
         proxy_check: ProxyCheck | None = None, transport: PoolTransport | None = None,
         seatbelt_denied_paths: SeatbeltDenyLookup | None = None,
+        sandbox_resolver: TurnSandboxResolver | None = None, turn_tmp_root: Path | None = None,
     ) -> None:
         default = os.environ.get("BBX_CONFIG_DIR", "").strip() or Path.home() / ".config" / "bbx-runtime"
         self.config_dir = Path(config_dir if config_dir is not None else default).expanduser().absolute()
@@ -65,6 +69,8 @@ class CodexRunner:
         self.proxy_check = proxy_check
         self.transport = UnixPoolTransport() if transport is None else transport
         self.seatbelt_denied_paths = seatbelt_denied_paths
+        self.sandbox_resolver = sandbox_resolver
+        self.turn_tmp_root = turn_tmp_root or Path.home() / ".cache" / "bbx-turn-tmp"
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
         status = control(self.transport, self.config_dir, "status")
@@ -175,19 +181,26 @@ class CodexRunner:
                 turn = _request(req)
                 turn["request_id"] = request_id
                 proxy = proxy_preflight(self.proxy_check)
+                codex = executable()
+                policy = self._resolve_sandbox(turn, codex)
+                turn["sandbox_policy"] = policy.to_dict()
+                denied = set(policy.denied_roots)
+                if self.seatbelt_denied_paths is not None:
+                    denied.update(self.seatbelt_denied_paths(self.config_dir))
+                denied_paths = tuple(sorted(denied))
                 identity = {
-                    "codex": executable(),
+                    "codex": codex,
                     "snapshot_root": self.snapshot_root,
                     "proxy_digest": proxy_digest(proxy),
-                    "config_digest": native_config_digest(self.config_dir),
+                    "config_digest": native_config_digest(self.config_dir, denied_paths),
                 }
             except BbxError as exc:
                 return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
             except (OSError, ValueError, TypeError, OverflowError) as exc:
                 return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
 
-            self._ensure_pool(identity, proxy, req.cancel_check)
-            response = self._run(turn, identity, req, starts)
+            self._ensure_pool(identity, proxy, req.cancel_check, denied_paths)
+            response = self._run(turn, identity, req, starts, policy)
             return _result(req, response)
         except TurnCancelled:
             return starts.interrupted(req, 130, "turn_cancelled")
@@ -219,17 +232,32 @@ class CodexRunner:
             raise
         return fd
 
-    def _resolved_denied_paths(self) -> tuple[str, ...]:
-        if self.seatbelt_denied_paths is None:
-            return ()
-        return tuple(sorted(str(p) for p in self.seatbelt_denied_paths(self.config_dir)))
+    def _resolve_sandbox(self, turn: dict, codex: str) -> TurnSandboxPolicy:
+        if self.sandbox_resolver is None:
+            raise ValueError("Missing Codex sandbox resolver")
+        token = secrets.token_hex(16)
+        temporary = None
+        if get_guard_policy().sandboxes[turn["sandbox"]].private_tmp:
+            temporary = str(self.turn_tmp_root.expanduser().resolve() / f"turn-{token}")
+        request = TurnSandboxRequest(
+            role=turn["role"], sandbox=turn["sandbox"], cwd=turn["cwd"], repo=turn["repo"],
+            config_dir=str(self.config_dir), graph_dir=turn["graph_dir"], turn_tmp=temporary,
+            codex_home=str(source_home()), codex_bin=codex, profile_name=f"bbx_turn_{token}",
+        )
+        policy = self.sandbox_resolver(request)
+        if not isinstance(policy, TurnSandboxPolicy) or any(
+            getattr(policy, key) != getattr(request, key)
+            for key in ("profile_name", "role", "sandbox", "cwd", "repo", "turn_tmp", "graph_dir")
+        ):
+            raise ValueError("Sandbox policy does not match this Codex turn")
+        return policy
 
-    def _ensure_pool(self, identity: dict, proxy: dict[str, str], cancel_check: CancelCheck | None) -> None:
+    def _ensure_pool(self, identity: dict, proxy: dict[str, str], cancel_check: CancelCheck | None,
+                     denied: tuple[str, ...]) -> None:
         check_cancelled(cancel_check)
         deadline = time.monotonic() + STARTUP_TIMEOUT
         control_timeout = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
         private_directory(self.config_dir)
-        denied = self._resolved_denied_paths()
         while time.monotonic() < deadline:
             check_cancelled(cancel_check)
             gate = self._try_launch_gate()
@@ -255,7 +283,8 @@ class CodexRunner:
             time.sleep(POOL_LOCK_POLL_SEC)
         raise TimeoutError("Codex pool is still starting or draining")
 
-    def _run(self, turn: dict, identity: dict, req: TurnRequest, starts: _StartReport) -> dict:
+    def _run(self, turn: dict, identity: dict, req: TurnRequest, starts: _StartReport,
+             policy: TurnSandboxPolicy) -> dict:
         cancel_check = req.cancel_check
         request = {"action": "run", "identity": identity, "turn": turn}
         with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
@@ -307,38 +336,39 @@ class CodexRunner:
                     raise ValueError("Invalid approval request from pool")
                 # An approval callback can outlive the turn. Keep reading the connection for timeout or cancellation.
                 if self.approval_handler is None:
-                    self._reply_approval(conn, turn, message)
+                    self._reply_approval(conn, policy, message)
                 else:
-                    Thread(target=self._reply_approval, args=(conn, turn, message), daemon=True).start()
+                    Thread(target=self._reply_approval, args=(conn, policy, message), daemon=True).start()
 
-    def _reply_approval(self, conn: socket.socket, turn: dict, message: dict) -> None:
+    def _reply_approval(self, conn: socket.socket, policy: TurnSandboxPolicy, message: dict) -> None:
         try:
-            conn.sendall(self._approval(turn, message))
+            conn.sendall(self._approval(policy, message))
         except OSError:
             with suppress(OSError):
                 conn.shutdown(socket.SHUT_RDWR)
 
-    def _approval(self, turn: dict, message: dict) -> bytes:
+    def _approval(self, policy: TurnSandboxPolicy, message: dict) -> bytes:
         method, params = message["method"], message["params"]
         response = {"approval_id": message["approval_id"]}
+        rule = "guard:rpc.no_handler"
         if self.approval_handler is not None:
             try:
-                req = RpcApprovalRequest(method, params, turn["cwd"], turn["repo"], turn["sandbox"] == "readonly",
-                                         str(self.config_dir))
+                req = RpcApprovalRequest(
+                    method, params, policy.cwd, policy.repo, policy.sandbox == "readonly", str(self.config_dir),
+                    role=policy.role, sandbox=policy.sandbox, turn_tmp=policy.turn_tmp or "",
+                    graph_dir=policy.graph_dir or "", sandbox_policy=policy,
+                )
                 decision = self.approval_handler(req)
                 return encode({**response, "result": approval_payload(method, params, decision),
-                               "accepted": decision.accept is True})
+                               "accepted": decision.accept is True, "rule": decision.rule})
             except Exception:
-                # Callback failures and invalid wire payloads fail closed.
-                pass
-        return encode({**response, "result": approval_payload(method, params), "accepted": False})
+                rule = "guard:rpc.callback_error"
+        return encode({**response, "result": approval_payload(method, params), "accepted": False, "rule": rule})
 
 
 def _request(req: TurnRequest) -> dict:
-    if req.sandbox not in ("readonly", "cow", "worktree"):
-        raise ValueError("Unsupported Codex sandbox")
-    if (req.role == "worker") != (req.sandbox == "worktree"):
-        raise ValueError("Only worker turns use the worktree sandbox")
+    if req.sandbox not in get_guard_policy().rpc_roles.get(req.role, {}):
+        raise ValueError("Unsupported Codex role and sandbox combination")
     if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
         raise ValueError("Invalid Codex session ID")
     if (req.lease_id is not None or req.generation is not None) and not valid_lease(req.lease_id, req.generation):
@@ -361,6 +391,7 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Codex requires working and repository directories")
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
+        "role": req.role, "graph_dir": str(Path(req.graph_dir).resolve(strict=True)) if req.graph_dir else None,
         "model": policy.model,
         "lease_id": req.lease_id, "generation": req.generation,
         "effort": policy.effort,

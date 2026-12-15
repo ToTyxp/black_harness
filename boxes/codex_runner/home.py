@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import suppress
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import ipaddress
 import json
 import math
@@ -14,6 +14,7 @@ import stat
 import tempfile
 import tomllib
 
+from contracts.guard_contract import get_guard_policy
 from contracts.model_policy import VALID_REASONING_EFFORTS
 from vocab.errors import BbxError
 
@@ -187,12 +188,21 @@ def inherited_model(home: Path) -> str | None:
     return model.strip() if isinstance(model, str) and model.strip() else None
 
 
-def native_config_digest(config: Path | None = None) -> str:
-    home = (config / "codex-home") if config is not None else None
-    user_home = Path.home()
-    source = Path(os.environ.get("CODEX_HOME") or user_home / ".codex").expanduser().resolve()
-    native = _load_native_defaults(source) if source != home else {}
-    payload = json.dumps(native, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+def source_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
+
+
+def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
+    source = source_home()
+    native = _load_native_defaults(source) if source != config / "codex-home" else {}
+    approval = None
+    with suppress(FileNotFoundError):
+        fd = os.open(config / "approval_policy.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Expected a regular approval policy file")
+            approval = file_digest(stream, "sha256").hexdigest()
+    payload = json.dumps([str(source), native, denied_paths, approval], sort_keys=True).encode()
     return sha256(payload).hexdigest()
 
 
@@ -262,20 +272,12 @@ def prepare_home(
 ) -> Path:
     home = config / "codex-home"
     private_directory(home)
-    user_home = Path.home()
-    source = Path(os.environ.get("CODEX_HOME") or user_home / ".codex").expanduser().resolve()
+    source = source_home()
     native = _load_native_defaults(source) if source != home else {}
     if source != home:
         _copy_auth(source, home)
     write_private(home / ".env", proxy_settings(proxy))
-    denied_set = {
-        str(config),
-        *(str(source / name) for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups")),
-    }
-    for raw in denied_paths:
-        if isinstance(raw, str) and raw.strip():
-            expanded = Path(user_home / raw[2:] if raw.startswith("~/") else raw).expanduser()
-            denied_set.add(str(expanded))
+    denied_set = {str(Path(path).expanduser()) for path in denied_paths}
     # Never block the isolated codex-home itself or any ancestor of the codex binary/symlink target.
     denied_set.discard(str(home))
     protected_bins = _bin_paths(codex_bin)
@@ -304,7 +306,11 @@ def prepare_home(
         "enabled = false",
         "[shell_environment_policy]",
         'inherit = "core"',
+        "[shell_environment_policy.set]",
     ])
+    for key, value in get_guard_policy().sandboxes["readonly"].env_set.items():
+        lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    lines.extend(["[permissions.bbx_readonly.network]", "enabled = false"])
     lines.append("[permissions.bbx_readonly.filesystem]")
     lines.append('":root" = "read"')
     for path in sorted(denied_set):

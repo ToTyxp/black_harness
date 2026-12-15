@@ -2,20 +2,148 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Event
 import json
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from boxes.codex_runner.runner import _result
 from contracts.model_policy import resolve_role_turn_policy
 from contracts.runner_contract import BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
 from contracts.guard_contract import RpcApprovalDecision
-from tests.contracts._codex_runner_test_base import APPROVALS, LiveRunnerTestBase
+from tests.contracts._codex_runner_test_base import (
+    APPROVALS, InProcessAppServer, LiveRunnerTestBase, sandbox_policy, thread_response,
+)
 
 
 class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_resolver_is_required_and_must_bind_the_turn(self) -> None:
+        for resolver in (None, lambda req: replace(sandbox_policy(req), profile_name="stale")):
+            self.runner.sandbox_resolver = resolver
+            result = self.runner.run_turn(self.request)
+            self.assertEqual((result.ok, result.phase), (False, "preflight"))
+        self.assertFalse(self.config.exists())
+
+    def test_start_and_resume_share_one_frozen_policy_per_turn_with_approvals(self) -> None:
+        issued, approvals = [], []
+
+        def resolve(req):
+            policy = sandbox_policy(req)
+            issued.append((req, policy))
+            return policy
+
+        def approve(req):
+            approvals.append((req, Path(req.turn_tmp).stat().st_mode & 0o777))
+            return RpcApprovalDecision(False, rule="guard:rpc.outside_turn_sandbox")
+
+        runner = self.make_runner(approve)
+        runner.sandbox_resolver = resolve
+        request = replace(self.request, sandbox="worktree", role="worker", graph_dir=str(self.repo))
+        for index in range(2):
+            result = runner.run_turn(request)
+            self.assertTrue(result.ok, result)
+            self.assertEqual(len(issued), index + 1)
+            source, policy = issued[-1]
+            self.assertEqual((source.codex_home, source.codex_bin), (str(self.source_home), str(self.path / "codex")))
+            token = policy.profile_name.removeprefix("bbx_turn_")
+            self.assertEqual(Path(policy.turn_tmp), self.path / "turns" / f"turn-{token}")
+            self.assertFalse(Path(policy.turn_tmp).exists())
+            self.assertEqual(len(approvals), 2)
+            for approval, mode in approvals:
+                self.assertEqual(mode, 0o700)
+                self.assertIs(approval.sandbox_policy, policy)
+                self.assertEqual((approval.role, approval.sandbox, approval.graph_dir, approval.turn_tmp),
+                                 ("worker", "worktree", str(self.repo), policy.turn_tmp))
+            self.assertEqual(result.metrics["policy_id"], policy.policy_id)
+            self.assertEqual(result.metrics["denial_rules"], ["guard:rpc.outside_turn_sandbox"])
+            self.assertEqual(result.metrics["last_denial_rule"], "guard:rpc.outside_turn_sandbox")
+            approvals.clear()
+            request = replace(request, session_id=result.session_id)
+        self.assertNotEqual(issued[0][1].turn_tmp, issued[1][1].turn_tmp)
+        for entry, (_, policy) in zip(self.log("thread/start") + self.log("thread/resume"), issued, strict=True):
+            self.assertEqual(entry["config"]["default_permissions"], policy.profile_name)
+            self.assertEqual(entry["config"]["shell_environment_policy"]["set"]["TMPDIR"], policy.turn_tmp)
+        self.assertEqual([entry["result"] for entry in self.log("approval")], [{"decision": "decline"}] * 4)
+
+    def test_callback_errors_and_absent_handlers_fail_closed_with_rule(self) -> None:
+        for handler, rule in ((None, "guard:rpc.no_handler"), (Mock(side_effect=ValueError), "guard:rpc.callback_error")):
+            result = self.make_runner(handler).run_turn(replace(self.request, prompt="Bridge approvals"))
+            self.assertEqual(result.metrics["denial_rules"], [rule])
+            self.assertEqual(result.metrics["last_denial_rule"], rule)
+            self.assertEqual(self.log("approval")[-1]["result"], {"permissions": {}, "scope": "turn"})
+
+    def test_open_rejects_security_drift_before_turn_start(self) -> None:
+        cases = (
+            ("readonly", lambda r: r.pop("approvalPolicy")),
+            ("readonly", lambda r: r.pop("approvalsReviewer")),
+            ("readonly", lambda r: r.update(approvalsReviewer="auto_review")),
+            ("readonly", lambda r: r["thread"].update(cwd="/")),
+            ("readonly", lambda r: r.update(cwd="/")),
+            ("readonly", lambda r: r["sandbox"].update(networkAccess=True)),
+            ("readonly", lambda r: r["sandbox"].pop("networkAccess")),
+            ("readonly", lambda r: r["sandbox"].update(type="dangerFullAccess")),
+            ("cow", lambda r: r["sandbox"].update(excludeSlashTmp=False)),
+            ("cow", lambda r: r["sandbox"].pop("excludeTmpdirEnvVar")),
+            ("cow", lambda r: r["sandbox"].update(writableRoots=[])),
+            ("cow", lambda r: r["sandbox"]["writableRoots"].append("/private/tmp")),
+            ("cow", lambda r: r.pop("activePermissionProfile")),
+            ("cow", lambda r: r["activePermissionProfile"].update(id="stale")),
+        )
+        for session in (None, "resume"):
+            for index, (sandbox, mutate) in enumerate(cases):
+                def drift(params, sid):
+                    response = thread_response(params, sid)
+                    mutate(response)
+                    return response
+
+                with self.subTest(session=session, case=index), patch(
+                    "tests.contracts._codex_runner_test_base.thread_response", drift,
+                ):
+                    result = self.runner.run_turn(replace(self.request, session_id=session, sandbox=sandbox))
+                    self.assertEqual(result.reason, "sandbox_mismatch", result)
+                    self.assertFalse(result.can_retry_salvage)
+        self.assertFalse(self.log("turn/start"))
+        self.assertFalse(list((self.path / "turns").iterdir()))
+
+    def test_settings_updates_cannot_change_reviewer_or_network(self) -> None:
+        for prompt in ("Change reviewer", "Change network"):
+            result = self.runner.run_turn(replace(self.request, prompt=prompt))
+            self.assertEqual(result.reason, "sandbox_mismatch", result)
+        self.assertEqual(len(self.log("turn/interrupt")), 2)
+
+    def test_turn_tmp_collision_never_reuses_or_deletes_the_existing_directory(self) -> None:
+        existing = []
+
+        def resolve(req):
+            path = Path(req.turn_tmp)
+            path.mkdir(parents=True)
+            existing.append(path)
+            return sandbox_policy(req)
+
+        self.runner.sandbox_resolver = resolve
+        result = self.runner.run_turn(replace(self.request, sandbox="cow"))
+        self.assertEqual(result.reason, "turn_tmp_unavailable")
+        self.assertTrue(existing[0].is_dir())
+        self.assertFalse(self.log("thread/start"))
+
+    def test_unconfirmed_nonleased_stop_retains_turn_tmp(self) -> None:
+        close = InProcessAppServer.close
+
+        async def unconfirmed(app):
+            await close(app)
+            return False
+
+        with patch.object(InProcessAppServer, "close", unconfirmed), patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.05):
+            result = self.runner.run_turn(replace(self.request, sandbox="cow", prompt="Unconfirmed interrupt",
+                                                  timeout_sec=0.1))
+        self.assertTrue(result.pool_exited)
+        self.assertFalse(result.can_retry_salvage)
+        self.assertTrue(result.metrics["turn_tmp_retained"])
+        tmp = self.log("thread/start")[0]["config"]["shell_environment_policy"]["set"]["TMPDIR"]
+        self.assertTrue(Path(tmp).is_dir())
 
     def test_worker_deliverables(self) -> None:
         req = replace(self.request, sandbox="worktree", role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
@@ -117,13 +245,15 @@ class RunnerTurnTests(LiveRunnerTestBase):
 
         def policy(req):
             seen.append(req.method)
-            return RpcApprovalDecision(req.method == APPROVALS[1])
+            return RpcApprovalDecision(req.method == APPROVALS[1], rule=f"rule-{APPROVALS.index(req.method)}")
 
         runner = self.make_runner(policy, self.config)
         result = runner.run_turn(replace(self.request, prompt="Approval breaker", timeout_sec=2))
         self.assertEqual((result.ok, result.exit_code, result.reason), (False, 1, "turn_loop_breaker"))
         self.assertEqual(seen, [*APPROVALS, APPROVALS[0], APPROVALS[2]])
         self.assertEqual((result.metrics["approval_green"], result.metrics["approval_red"]), (1, 4))
+        self.assertEqual(result.metrics["denial_rules"], ["rule-0", "rule-2"])
+        self.assertEqual(result.metrics["last_denial_rule"], "rule-2")
         self.wait_idle(runner)
         self.assertEqual(len(self.log("turn/interrupt")), 1)
 
@@ -138,7 +268,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
 
         runner = self.make_runner(policy, self.config)
         self.addCleanup(lambda: self.assertTrue(runner.drain_pool(5)))
-        request = replace(self.request, session_id="resume", prompt="Hold children", multi_agent=True,
+        request = replace(self.request, session_id="resume", prompt="Hold children", multi_agent=True, sandbox="cow",
                           cancel_check=cancelled.is_set)
         with ThreadPoolExecutor(max_workers=1) as executor:
             task = executor.submit(runner.run_turn, request)
@@ -159,6 +289,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
                 self.assertEqual((result.ok, result.exit_code, result.session_id, result.reason),
                                  (False, 130, "resume", "turn_cancelled"))
                 self.wait_idle(runner)
+                self.assertFalse(list((self.path / "turns").iterdir()))
                 live = runner.read_pool_live_status()
                 self.assertEqual((live.running, live.stopping), (True, False))
             finally:
@@ -173,8 +304,9 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.assertEqual(self.log("thread/resume")[0]["config"]["features"], {"multi_agent": True})
 
     def test_completed_parent_detaches_active_children_and_reports_step_telemetry(self) -> None:
-        result = self.runner.run_turn(replace(self.request, prompt="Parent completed", multi_agent=True))
+        result = self.runner.run_turn(replace(self.request, prompt="Parent completed", multi_agent=True, sandbox="cow"))
         self.assertTrue(result.ok, result)
+        self.assertFalse(list((self.path / "turns").iterdir()))
         turn = self.log("turn/start")[0]["turnId"]
         self.assertEqual({(entry["threadId"], entry["turnId"]) for entry in self.log("turn/interrupt")}, {
             (f"child-{turn}", f"child-turn-{turn}"), (f"other-{turn}", f"other-turn-{turn}"),

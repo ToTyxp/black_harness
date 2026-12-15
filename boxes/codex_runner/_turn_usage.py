@@ -26,6 +26,7 @@ class TurnUsage:
         *,
         model: str | None = None,
         sandbox: str | None = None,
+        policy_id: str = "",
     ) -> None:
         self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
         self.started = time.monotonic()
@@ -34,6 +35,9 @@ class TurnUsage:
         self.effort = effort
         self.model = model or None
         self.sandbox = sandbox or None
+        self.policy_id = policy_id
+        self.last_denial_rule = ""
+        self.denial_rules: list[str] = []
         self.requested_tier = requested_tier
         self.resolved_tier: str | None = None
         self.children = children
@@ -42,6 +46,12 @@ class TurnUsage:
         self.compactions = {}
         self.compaction_notices = {}
         self.approval_green = self.approval_red = 0
+
+    def record_denial(self, rule: str) -> None:
+        self.approval_red += 1
+        self.last_denial_rule = rule
+        if rule and rule not in self.denial_rules:
+            self.denial_rules.append(rule)
 
     def update(self, sid: str, usage: dict) -> None:
         last, total = usage.get("last"), usage.get("total")
@@ -104,6 +114,9 @@ class TurnUsage:
             ),
             "approval_green": self.approval_green,
             "approval_red": self.approval_red,
+            "policy_id": self.policy_id,
+            "last_denial_rule": self.last_denial_rule,
+            "denial_rules": list(self.denial_rules),
             "effort": self.effort,
         }
         if self.model:

@@ -4,9 +4,9 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 import math
-from pathlib import Path
 import time
 
+from contracts.guard_contract import TurnSandboxPolicy
 from contracts.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
 from contracts.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, PoolBinding,
@@ -27,27 +27,69 @@ from .wire import APPROVAL_METHODS
 DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
 
 
-def _thread_params(request: dict, service_tier: str | None = None) -> dict:
-    config = {"features": {"multi_agent": request["sandbox"] != "worktree" and bool(request.get("multi_agent", False))}}
+def _thread_params(request: dict, policy: TurnSandboxPolicy, service_tier: str | None) -> dict:
+    config = {
+        "features": {"multi_agent": policy.sandbox != "worktree" and bool(request.get("multi_agent"))},
+        "default_permissions": policy.profile_name,
+        "permissions": {policy.profile_name: {
+            "filesystem": dict(policy.filesystem), "network": {"enabled": policy.network_access},
+        }},
+        "shell_environment_policy": {"inherit": "core", "set": dict(policy.env_set)},
+    }
     if request.get("effort"):
         config["model_reasoning_effort"] = request["effort"]
-    readonly = request["sandbox"] == "readonly"
     params = {
-        "cwd": request["cwd"],
+        "cwd": policy.cwd,
         "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
         "developerInstructions": request["instructions"] or DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
     }
-    if readonly:
+    if policy.sandbox == "readonly":
         config["project_doc_max_bytes"] = 0
-        params["permissions"] = "bbx_readonly"
-    else:
-        params["sandbox"] = "danger-full-access"
     if request.get("model"):
         params["model"] = request["model"]
     if service_tier:
         params["serviceTier"] = service_tier
     params["config"] = config
     return params
+
+
+class SandboxMismatch(ValueError):
+    """A security mismatch cannot authorize recovery of a draft."""
+
+
+def _check_sandbox(sandbox: object, policy: TurnSandboxPolicy) -> None:
+    if not isinstance(sandbox, dict) or sandbox.get("networkAccess") is not False:
+        raise SandboxMismatch("Codex did not confirm disabled network access")
+    roots = sandbox.get("writableRoots", [])
+    if policy.sandbox == "readonly":
+        if sandbox.get("type") != "readOnly" or roots != []:
+            raise SandboxMismatch("Codex did not confirm a read-only sandbox")
+        return
+    # Codex implies cwd and can list explicitly writable children (e.g. .git) separately.
+    if (sandbox.get("type") != "workspaceWrite" or sandbox.get("excludeSlashTmp") is not True
+            or sandbox.get("excludeTmpdirEnvVar") is not True or not isinstance(roots, list)
+            or not policy.turn_tmp or policy.turn_tmp not in roots
+            or any(not isinstance(root, str) or policy.filesystem.get(root) != "write" for root in roots)):
+        raise SandboxMismatch("Codex workspace sandbox does not match the frozen writable roots")
+
+
+def _check_security(settings: dict, policy: TurnSandboxPolicy, *, opening: bool = False) -> None:
+    for key, expected in (("approvalPolicy", "on-request"), ("approvalsReviewer", "user")):
+        if (opening or key in settings) and settings.get(key) != expected:
+            raise SandboxMismatch(f"Codex did not confirm {key}={expected}")
+    if opening or "activePermissionProfile" in settings:
+        profile = settings.get("activePermissionProfile")
+        if isinstance(profile, dict) and profile.get("extends") is None:
+            profile = profile.get("id")
+        if profile != policy.profile_name:
+            raise SandboxMismatch("Codex activePermissionProfile does not match the frozen turn profile")
+    if "cwd" in settings and settings["cwd"] != policy.cwd:
+        raise SandboxMismatch("Codex thread does not match the requested working directory")
+    if opening or "sandbox" in settings:
+        _check_sandbox(settings.get("sandbox"), policy)
+    if "sandboxPolicy" in settings:
+        _check_sandbox(settings["sandboxPolicy"], policy)
 
 
 class BudgetRejected(ValueError):
@@ -72,6 +114,10 @@ class Turn:
     ) -> None:
         self.rpc = rpc
         self.request = request
+        self.policy = TurnSandboxPolicy.from_dict(request["sandbox_policy"])
+        if (any(getattr(self.policy, key) != request.get(key) for key in ("role", "sandbox", "cwd", "repo", "graph_dir"))
+                or self.policy.network_access or self.policy.env_set.get("TMPDIR") != self.policy.turn_tmp):
+            raise ValueError("Inconsistent Codex sandbox policy")
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
         self.detached = asyncio.Event()
@@ -99,6 +145,7 @@ class Turn:
             requested_tier=initial_tier,
             model=model_key or request.get("model") or None,
             sandbox=request.get("sandbox"),
+            policy_id=self.policy.policy_id,
         )
         self.command_failures = self.approval_denials = 0
         self.last_failed_command = None
@@ -190,9 +237,9 @@ class Turn:
             if self.confirm_start:
                 binding = self.binding() if self.request.get("lease_id") else None
                 await self.confirm_start(self.attempt_id, binding)
-            self._check_settings(response)
-            if isinstance(response.get("turn"), dict):
-                self._check_settings(response["turn"])
+        self._check_settings(response)
+        if isinstance(response.get("turn"), dict):
+            self._check_settings(response["turn"])
         return await self.events(deadline)
 
     def _observed_ids(self) -> set[str]:
@@ -238,6 +285,8 @@ class Turn:
                 return await self._run_with_tiers(deadline)
         except BudgetRejected as exc:
             return self.result(64, "budget_rejected", str(exc))
+        except SandboxMismatch as exc:
+            return self.result(64, "sandbox_mismatch", str(exc))
         except TimeoutError:
             return self.result(124, "turn_timeout")
         except OSError as exc:
@@ -255,7 +304,7 @@ class Turn:
             try:
                 if not thread_open:
                     self.usage.requested_tier = tier
-                    response = await self.open_thread(_thread_params(self.request, tier))
+                    response = await self.open_thread(_thread_params(self.request, self.policy, tier))
                     thread_open = True
                     dropped = was_service_tier_silently_dropped(response, tier, remaining)
                 if not dropped:
@@ -279,7 +328,8 @@ class Turn:
             self.usage.resolved_tier = None
             candidates = remaining
 
-    def _check_settings(self, settings: dict) -> None:
+    def _check_settings(self, settings: dict, *, opening: bool = False) -> None:
+        _check_security(settings, self.policy, opening=opening)
         if not self.budget:
             return
         expected = self.budget.frozen_model or self.request.get("model") or self.resolved_model
@@ -292,8 +342,8 @@ class Turn:
             if effort is not None:
                 self._check_effort(effort)
 
-    def _apply_thread_settings(self, settings: dict) -> None:
-        self._check_settings(settings)
+    def _apply_thread_settings(self, settings: dict, *, opening: bool = False) -> None:
+        self._check_settings(settings, opening=opening)
         if isinstance(model := settings.get("model"), str) and model.strip():
             self.resolved_model = model.strip()
             self.usage.model = self.resolved_model
@@ -310,12 +360,12 @@ class Turn:
         sid = thread["id"]
         if not isinstance(sid, str) or not sid or (self.sid and self.sid != sid):
             raise RpcError("Codex returned an unexpected session ID")
-        if Path(thread.get("cwd", self.request["cwd"])).resolve() != Path(self.request["cwd"]):
-            raise RpcError("Codex thread does not match the requested working directory")
         if self.rpc.routes.setdefault(sid, self.route) is not self.route:
             raise RpcError("Codex returned a session that is already running")
         self.sid = sid
-        self._apply_thread_settings(response)
+        if "cwd" not in thread and "cwd" not in response:
+            raise SandboxMismatch("Codex did not confirm the working directory")
+        self._apply_thread_settings(response, opening=True)
         self._check_settings(thread)
         return response
 
@@ -344,8 +394,14 @@ class Turn:
             elif routed and method in ("item/started", "item/completed"):
                 if self._record_item(sid, params, method == "item/completed", matches):
                     return self.result(1, "turn_loop_breaker")
-            elif matches and method == "thread/settings/updated":
-                self._apply_thread_settings(params)
+            elif routed and method == "thread/settings/updated":
+                settings = params.get("threadSettings", params)
+                if not isinstance(settings, dict):
+                    raise SandboxMismatch("Invalid Codex thread settings")
+                if matches:
+                    self._apply_thread_settings(settings)
+                else:
+                    self._check_settings(settings)
             elif matches and method == "turn/started" and isinstance(params.get("turn"), dict):
                 self._check_settings(params["turn"])
             elif matches and method == "turn/completed":
@@ -374,7 +430,7 @@ class Turn:
                 raise RpcError("Codex app-server closed its stream")
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            payload, accepted = approval.result()
+            payload, accepted, rule = approval.result()
         except (asyncio.CancelledError, TimeoutError):
             with suppress(OSError, ValueError):
                 self.rpc.respond(message)
@@ -389,7 +445,7 @@ class Turn:
             self.usage.approval_green += 1
             self.approval_denials = 0
         else:
-            self.usage.approval_red += 1
+            self.usage.record_denial(rule)
             self.approval_denials += 1
         return self.approval_denials >= MAX_CONSECUTIVE_APPROVAL_DENIALS
 
@@ -451,8 +507,8 @@ class Turn:
                 ), return_exceptions=True)
                 if any(isinstance(result, BaseException) for result in results):
                     self.stop_pool()
-                elif self.request.get("lease_id"):
-                    # An interrupt reply alone does not prove the leased writer has stopped.
+                else:
+                    # Interrupt acknowledgements do not prove parent or child completion.
                     try:
                         async with asyncio.timeout(DETACH_TIMEOUT_SEC):
                             while active & self.route.active and not self.pool_exited:

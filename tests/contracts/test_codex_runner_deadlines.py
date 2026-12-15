@@ -76,7 +76,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         self.assertTrue(self.runner.confirm_turn_stopped(**binding, turn_id=result.turn_id).confirmed)
 
     def test_interrupt_ack_without_completion_cannot_confirm_lease(self) -> None:
-        request = replace(self.request, prompt="Idle turn", lease_id="job", generation=1, timeout_sec=6)
+        request = replace(self.request, prompt="Unconfirmed interrupt", lease_id="job", generation=1, timeout_sec=6)
         with patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.15), ThreadPoolExecutor(max_workers=1) as executor:
             task = executor.submit(self.runner.run_turn, request)
             binding = self.wait_binding("job")

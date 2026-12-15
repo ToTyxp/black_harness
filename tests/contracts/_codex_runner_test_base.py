@@ -28,6 +28,7 @@ from boxes.codex_runner.daemon import Pool, SessionHandler
 from boxes.codex_runner.model_tiers import resolve_service_tier_candidates
 from boxes.codex_runner.transport import check_cancelled, control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
+from contracts.guard_contract import TurnSandboxPolicy, TurnSandboxRequest, get_guard_policy
 from contracts.runner_contract import CancelCheck, TurnRequest
 from tests.assembly.fake_codex_server import FakeCodex
 
@@ -35,6 +36,43 @@ from tests.assembly.fake_codex_server import FakeCodex
 APPROVALS = (
     "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
 )
+
+
+def sandbox_policy(req: TurnSandboxRequest) -> TurnSandboxPolicy:
+    guard = get_guard_policy()
+    role = guard.rpc_roles[req.role][req.sandbox]
+    denied = [req.config_dir] if req.config_dir else []
+    if req.codex_home:
+        denied.extend(str(Path(req.codex_home) / name) for name in guard.paths.codex_home_sensitive_entries)
+    fs = {":root": "read", **dict.fromkeys(denied, "none")}
+    env = dict(guard.sandboxes[req.sandbox].env_set)
+    if req.turn_tmp:
+        fs[req.cwd] = fs[req.turn_tmp] = "write"
+        fs[str(Path(req.cwd) / ".git")] = role.git_dir_access
+        fs[str(Path(req.cwd) / ".jj")] = role.jj_dir_access
+        env["TMPDIR"] = req.turn_tmp
+    return TurnSandboxPolicy(
+        req.profile_name, f"guard:rpc_roles.{req.role}.{req.sandbox}", req.role, req.sandbox, req.cwd, req.repo,
+        turn_tmp=req.turn_tmp, graph_dir=req.graph_dir, filesystem=fs, env_set=env, denied_roots=tuple(denied),
+        writable_roots=(req.cwd, req.turn_tmp) if req.turn_tmp else (),
+        git_dir_access=role.git_dir_access, allow_git_write=role.allow_git_write,
+    )
+
+
+def thread_response(params, sid):
+    config = params["config"]
+    profile = config["default_permissions"]
+    permissions = config["permissions"][profile]
+    fs = permissions["filesystem"]
+    sandbox = {"type": "readOnly", "networkAccess": permissions["network"]["enabled"]}
+    if fs.get(params["cwd"]) == "write":
+        sandbox.update(type="workspaceWrite", excludeSlashTmp=True, excludeTmpdirEnvVar=True,
+                       writableRoots=[p for p, access in fs.items() if p != params["cwd"] and access == "write"])
+    return {
+        "thread": {"id": sid, "cwd": params["cwd"]}, "cwd": params["cwd"], "sandbox": sandbox,
+        "approvalPolicy": params["approvalPolicy"], "approvalsReviewer": params["approvalsReviewer"],
+        "activePermissionProfile": {"id": profile, "extends": None},
+    }
 
 
 class ContractFakeCodex(FakeCodex):
@@ -45,7 +83,7 @@ class ContractFakeCodex(FakeCodex):
         self.log_path = Path(log_path)
         self.pending = {}
         self.interrupt_groups = {}
-        self.interruptible = set()
+        self.unconfirmed = set()
         self.catalog = os.environ.get("FAKE_CODEX_MODELS_JSON")
 
     def record(self, event, **data):
@@ -76,15 +114,17 @@ class ContractFakeCodex(FakeCodex):
         group = self.interrupt_groups.pop(params["turnId"], None)
         if group is None:
             self.reply(request_id)
-            if params["turnId"] in self.interruptible:
+            if params["turnId"] not in self.unconfirmed:
                 self.notice("turn/completed", threadId=params["threadId"],
                             turn={"id": params["turnId"], "status": "interrupted"})
         else:
             expected, replies = group
-            replies.append(request_id)
+            replies.append((request_id, params))
             if len(replies) == expected:
-                for reply in replies:
+                for reply, target in replies:
                     self.reply(reply)
+                    self.notice("turn/completed", threadId=target["threadId"],
+                                turn={"id": target["turnId"], "status": "interrupted"})
 
     def open_thread(self, method, request_id, params):
         sid = params["threadId"] if method == "thread/resume" else f"session-{next(self.ids)}"
@@ -102,7 +142,7 @@ class ContractFakeCodex(FakeCodex):
             assert self.stdio
             os.close(sys.stdin.fileno())
         tier_reply = "priority" if params.get("serviceTier") == "fast" else params.get("serviceTier")
-        result_payload = {"thread": {"id": sid, "cwd": params["cwd"]}}
+        result_payload = thread_response(params, sid)
         if params.get("model"):
             result_payload["model"] = params["model"]
         if params.get("model") == "drifting-model":
@@ -128,7 +168,6 @@ class ContractFakeCodex(FakeCodex):
             return
         if prompt == "Late retry" and params.get("serviceTier") != "ultrafast":
             assert self.stdio
-            self.interruptible.add(turn)
             time.sleep(0.35)
             self.send(id=request_id, result={"turn": {"id": turn}})
             return
@@ -137,7 +176,12 @@ class ContractFakeCodex(FakeCodex):
             time.sleep(0.35)
         self.send(id=request_id, result={"turn": {"id": turn}})
         if prompt == "Update thread settings":
-            self.notice("thread/settings/updated", threadId=sid, model="  updated-model  ", serviceTier="priority")
+            self.notice("thread/settings/updated", threadId=sid,
+                        threadSettings={"model": "  updated-model  ", "serviceTier": "priority"})
+        if prompt == "Change reviewer":
+            self.notice("thread/settings/updated", threadId=sid, threadSettings={"approvalsReviewer": "auto_review"})
+        if prompt == "Change network":
+            self.notice("thread/settings/updated", threadId=sid, sandboxPolicy={"type": "readOnly", "networkAccess": True})
         if prompt in ("Fail completed ultrafast", "Late retry") and params.get("serviceTier") == "ultrafast":
             self.notice("turn/completed", threadId=sid, turn={
                 "id": turn, "status": "failed",
@@ -150,10 +194,10 @@ class ContractFakeCodex(FakeCodex):
                 "error": {"message": "context window exceeded"},
             })
             return
-        if prompt == "Interruptible turn":
-            self.interruptible.add(turn)
+        if prompt == "Unconfirmed interrupt":
+            self.unconfirmed.add(turn)
             return
-        if prompt in ("Idle turn", "Late start"):
+        if prompt in ("Idle turn", "Late start", "Interruptible turn"):
             return
         if prompt == "Close stream":
             assert self.stdio
@@ -524,7 +568,8 @@ class LiveRunnerTestBase(unittest.TestCase):
         binary.chmod(0o700)
 
     def make_runner(self, policy=None, config=None) -> CodexRunner:
-        return CodexRunner(policy, config, "test-snapshot", proxy_check=self.proxy_check, transport=self.transport)
+        return CodexRunner(policy, config, "test-snapshot", proxy_check=self.proxy_check, transport=self.transport,
+                           sandbox_resolver=sandbox_policy, turn_tmp_root=self.path / "turns")
 
     def log(self, event: str) -> list[dict]:
         with self.log_path.open(encoding="utf-8") as stream:
