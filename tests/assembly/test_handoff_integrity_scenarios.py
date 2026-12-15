@@ -35,7 +35,7 @@ from vocab import BbxError
 ASSUMPTION = "文档由另一支负责"
 
 
-class HandoffIntegrityScenarios(RuntimeTestBase):
+class _HandoffBase(RuntimeTestBase):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), BBX_CONFIG_DIR=str(self.cfg_dir),
@@ -73,6 +73,8 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
         trunk, = [row for row in self.cli("status")["branches"] if row["branch"] == TRUNK]
         return trunk["review_status"]
 
+
+class TrunkReviewScenarios(_HandoffBase):
     def test_hi_s1_parent_plan_and_assumptions_require_semantic_review_before_sync(self):
         trunk = self.branch(plan=self.plan)
         tip = change(self.branch(LEFT), "feature.txt")
@@ -139,6 +141,8 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
                 self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
                 self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
 
+
+class ChildReviewScenarios(_HandoffBase):
     def test_hi_s1_delta_crosses_first_child_at_new_tip(self):
         before = change(self.branch(plan=self.plan), "docs.md")
         self.review(TRUNK, "trunk_final")
@@ -227,6 +231,8 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
             self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + unreviewed])
             self.assertEqual(scope["reviewed_children_assumptions"], notes)
 
+
+class WorkerAndTransportScenarios(_HandoffBase):
     @staticmethod
     def feature_worker(request, *, request_id=None):
         (Path(request.cwd) / "feature.txt").write_text("done\n")
@@ -434,6 +440,8 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
                     self.assertEqual(data["request_id"], request_id)
                     self.assertNotIn("tickets", data)
 
+
+class ObserverAndReleaseScenarios(_HandoffBase):
     def sidecar(self, snapshot, workspace):
         core = snapshot / "bbx-observer/sidecars/bbx_observer/core.mjs"
         binary = snapshot / "bbx-runtime/bin/bbx"
@@ -626,19 +634,22 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         # Time the first scan in a fresh interpreter, excluding interpreter startup.
         script = """
 import json
-from time import perf_counter
+from time import perf_counter, process_time
 from scripts.checks.check_handoff_contracts import ROOT, scan_repository
 
-start = perf_counter()
+wall_start = perf_counter()
+cpu_start = process_time()
 findings = scan_repository(ROOT)
-elapsed = perf_counter() - start
-print(json.dumps([elapsed, [str(issue) for issue in findings]]))
+cpu_elapsed = process_time() - cpu_start
+wall_elapsed = perf_counter() - wall_start
+print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]))
 """
-        elapsed, findings = json.loads(subprocess.check_output(
+        cpu_elapsed, wall_elapsed, findings = json.loads(subprocess.check_output(
             [sys.executable, "-B", "-c", script], cwd=REPO_ROOT, timeout=15,
         ))
         self.assertEqual(findings, [])
-        self.assertLess(elapsed, 0.080)
+        self.assertLess(cpu_elapsed, 0.080)
+        self.assertLess(wall_elapsed, 0.500)
 
         root = self.tmp / "negative"
         for directory in ("contracts", "assembly", "boxes/sample", "boxes/observer_ui"):

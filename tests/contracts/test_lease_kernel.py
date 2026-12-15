@@ -1,6 +1,7 @@
 """Lease admission, detached host handoff and compare-and-swap publication."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ def spec(sid, pattern=None, pins=()):
             "intent": "Write one file", "read_pins": pins, "verify_cmd": DEFAULT_VERIFY_CMD}
 
 
-class LeaseKernelExam(OccTestBase):
+class _LeaseKernelBase(OccTestBase):
     def setUp(self):
         super().setUp()
         self.runtime = SimpleNamespace(config_dir=self.root, log_dir=self.root)
@@ -47,6 +48,8 @@ class LeaseKernelExam(OccTestBase):
             fn(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
 
+
+class LeaseAdmissionExam(_LeaseKernelBase):
     def test_concurrent_replay_is_atomic_for_the_whole_batch(self):
         with ThreadPoolExecutor(2) as pool:
             futures = [pool.submit(self.submit, "same", spec("one"), spec("two")) for _ in range(2)]
@@ -399,6 +402,8 @@ class LeaseKernelExam(OccTestBase):
                 self.check_error("INTERRUPTED", self.job, key)
         self.assertEqual(self.wait(key)["state"], "UNKNOWN")
 
+
+class LeaseRecoveryExam(_LeaseKernelBase):
     def test_dead_submitter_cannot_change_scope_and_only_ticket_generation_can_claim(self):
         ticket, = self.submit("handoff", spec("one", "src/**"))["tickets"]
         key = ticket["lease_id"]
@@ -464,7 +469,22 @@ class LeaseKernelExam(OccTestBase):
             self.assertEqual(self.wait(ticket["lease_id"])["state"], "ESCALATED")
         return ticket["run_id"]
 
-    def test_abort_recovery_before_authorization_requires_stopped_owner(self):
+    def test_interrupted_lease_scope_across_authorization(self):
+        for scenario in (
+            LeaseRecoveryExam._abort_recovery_before_authorization_requires_stopped_owner,
+            LeaseRecoveryExam._batch_abort_before_authorization_requires_stopped_owner,
+            LeaseRecoveryExam._authorized_batch_without_stop_proof_keeps_scope,
+            LeaseRecoveryExam._authorized_recovery_without_stop_proof_keeps_scope,
+            LeaseRecoveryExam._interruption_after_authorization_keeps_scope,
+        ):
+            with self.subTest(scenario=scenario.__name__), ExitStack() as stack:
+                # Interrupted leases persist on disk, so each path needs a fresh repository.
+                case = LeaseRecoveryExam()
+                stack.callback(case.doCleanups)
+                case.setUp()
+                scenario(case)
+
+    def _abort_recovery_before_authorization_requires_stopped_owner(self):
         run_id = self._escalated_run()
         state = self.repo_state
 
@@ -495,7 +515,7 @@ class LeaseKernelExam(OccTestBase):
             self.assertEqual(self.abort(key)["state"], "ABORTED")
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
-    def test_batch_abort_before_authorization_requires_stopped_owner(self):
+    def _batch_abort_before_authorization_requires_stopped_owner(self):
         self.init(self.engine, "one")
         state = self.repo_state
 
@@ -515,7 +535,7 @@ class LeaseKernelExam(OccTestBase):
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
         self.submit("retry", spec("one"))
 
-    def test_authorized_batch_without_stop_proof_keeps_scope(self):
+    def _authorized_batch_without_stop_proof_keeps_scope(self):
         def interrupt(request):
             raise KeyboardInterrupt
 
@@ -528,7 +548,7 @@ class LeaseKernelExam(OccTestBase):
             self.assertEqual(self.abort(lease.lease_id)["state"], "UNKNOWN")
         self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
 
-    def test_authorized_recovery_without_stop_proof_keeps_scope(self):
+    def _authorized_recovery_without_stop_proof_keeps_scope(self):
         run_id = self._escalated_run()
 
         def interrupt(request):
@@ -542,7 +562,7 @@ class LeaseKernelExam(OccTestBase):
             self.assertEqual(self.abort(lease.lease_id)["state"], "UNKNOWN")
         self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
 
-    def test_interruption_after_authorization_keeps_scope(self):
+    def _interruption_after_authorization_keeps_scope(self):
         def interrupted(request):
             raise KeyboardInterrupt
 
