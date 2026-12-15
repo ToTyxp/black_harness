@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -11,7 +12,9 @@ import unittest
 from unittest.mock import patch
 
 from contracts import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
-from scripts.checks import check_box_boundaries, check_guard_ssot, check_no_test_backdoors, plugin_sources
+from scripts.checks import (
+    check_box_boundaries, check_guard_ssot, check_no_test_backdoors, check_review_ssot, plugin_sources,
+)
 from vocab import (
     CHILD_WORKTREES_DIR,
     WORKTREE_ROOT_PREFIX,
@@ -71,14 +74,91 @@ class CleanroomFenceTests(unittest.TestCase):
     def test_production_gates_report_findings_without_a_baseline(self) -> None:
         root = self._boundary_root()
         path = root / "assembly/tool.py"
-        path.write_text("CREDENTIAL_ROOTS = ()\nif is_testing:\n    pass\n", encoding="utf-8")
+        path.write_text("CREDENTIAL_ROOTS = ()\nif is_testing:\n    pass\nmode = 'trunk_final'\n", encoding="utf-8")
         for gate, scan, line in (
             ("guard-ssot", check_guard_ssot.findings, 1),
             ("no-test-backdoors", check_no_test_backdoors.findings, 2),
+            ("review-ssot", check_review_ssot.findings, 4),
         ):
             with self.subTest(gate=gate), redirect_stdout(StringIO()) as output:
                 self.assertEqual(plugin_sources.run_gate(gate, scan, ["--root", str(root)]), 1)
                 self.assertTrue(output.getvalue().startswith(f"assembly/tool.py:{line}: [{gate}] "))
+
+    def _review_root(self) -> Path:
+        root = self._boundary_root()
+        for relative in ("review-policy.json", "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
+                         "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
+                         "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / relative).read_bytes())
+        return root
+
+    def test_review_fence_checks_policy_routes_and_prompt_entries(self) -> None:
+        self.assertEqual(check_review_ssot.scan_repository(ROOT), [])
+        root = self._review_root()
+        router = root / "boxes/review_engine/modes.py"
+        envelope = root / "boxes/review_engine/envelope.py"
+        prompt = root / "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md"
+        router.write_text(router.read_text(encoding="utf-8").replace('"subbranch"', '"other"') + '\n# "subbranch"\n',
+                          encoding="utf-8")
+        envelope.write_text(envelope.read_text(encoding="utf-8").replace('"incremental"', '"typo"'), encoding="utf-8")
+        prompt.write_text(prompt.read_text(encoding="utf-8") + '\n- `extra`：unexpected mode\n', encoding="utf-8")
+        issues = check_review_ssot.scan_repository(root)
+        self.assertCountEqual([item.file for item in issues],
+                              [path.relative_to(root).as_posix() for path in (router, router, envelope, prompt)])
+        self.assertIn("subbranch", " ".join(item.invariant for item in issues))
+        (root / "review-policy.json").write_text('{"schema_version": 1}')
+        self.assertEqual([item.file for item in check_review_ssot.scan_repository(root)], ["review-policy.json"])
+
+    def test_review_fence_checks_required_fields_and_blocking_severities(self) -> None:
+        root = self._review_root()
+        relative = "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"
+        path = root / relative
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        schema["required"].reverse()
+        levels = schema["properties"]["issues"]["items"]["properties"]["severity"]["enum"]
+        levels.reverse()
+        path.write_text(json.dumps(schema))
+        self.assertEqual(check_review_ssot.scan_repository(root), [])
+        for field, values, extra in (("required_fields", schema["required"], "extra"),
+                                     ("blocking_severities", levels, "P2")):
+            with self.subTest(field=field):
+                values.append(extra)
+                path.write_text(json.dumps(schema))
+                values.pop()
+                issue, = check_review_ssot.scan_repository(root)
+                self.assertEqual(issue.file, relative)
+                self.assertIn(field, issue.invariant)
+
+    def test_review_fence_reserves_templates_modes_and_envelopes_for_engine(self) -> None:
+        root = self._review_root()
+        (root / "boxes/worktree_occ").mkdir()
+        (root / "assembly/tool.py").write_text(
+            'prompt = (directory / "CODE_REVIEW_PROMPT.md").read_text()\n'
+            'payload = {"review_mode": mode, "preflight_checks": checks}\n'
+            'if mode == "gate_only_skip": pass\n'
+            'from boxes.review_engine.envelope import build_envelope as build\n'
+            'build(snapshot, route, checks)\n'
+        )
+        (root / "boxes/worktree_occ/helper.py").write_text(
+            'schema = open("prompts/CODE_REVIEW_SCHEMA.json")\n'
+            'payload = dict(review_mode=mode, objective=goal, scope=scope)\n'
+            'payload = contracts.ReviewEnvelope()\n'
+            'evidence = {"review_mode": record.review_mode, "prior_reviewed_sha": sha}\n'
+            '# "trunk_final"\n'
+            'message = {}\n'
+            'message["review_mode"] = record.review_mode\n'
+            'message["preflight_checks"] = checks\n'
+            'evidence = {}\n'
+            'evidence["scope"] = scope\n'
+            'payload = {"review_mode": mode}\n'
+            'payload["objective"] = goal\n'
+        )
+        issues = check_review_ssot.scan_repository(root)
+        self.assertEqual([(item.file, item.line) for item in issues],
+                         [("assembly/tool.py", line) for line in (1, 2, 3, 5)]
+                         + [("boxes/worktree_occ/helper.py", line) for line in (1, 2, 3, 8, 12)])
 
     def test_box_boundaries_and_gates_catch_planted_violations(self) -> None:
         self.assertEqual(check_box_boundaries.scan_repository(ROOT), [])
