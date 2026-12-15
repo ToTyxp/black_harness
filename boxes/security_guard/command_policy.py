@@ -22,7 +22,7 @@ from .defaults import (
     SHELL_MAX_WORKING_DIRECTORIES,
 )
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained, mutation_descendants,
+    SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained, mutation_descendants, path_forms,
     touches_named_slice, touches_protected_globs,
 )
 from .shell_guard import (
@@ -909,6 +909,33 @@ _RPC_PROGRAMS = _SLICE_READONLY_PROGRAMS.union(_CHILD_WRITE_FLAGS) | {
 }
 
 
+def _rpc_git_admin_denied(cwd: str, paths: ProtectedPaths, policy: TurnSandboxPolicy, writes: bool) -> bool:
+    if policy.git_dir_access == "none" or not contained(cwd, policy.cwd):
+        return True
+    # Git discovers .git upwards from its effective -C directory. Read-only roles
+    # may use metadata implicitly, while explicit .git operands remain restricted.
+    protected = ProtectedPaths(paths.home, paths.roots, readonly_roots=paths.readonly_roots)
+    for start in map(Path, path_forms(cwd)):
+        for folder in (start, *start.parents):
+            admin = folder / ".git"
+            if not contained(str(admin), policy.cwd) or protected.touches(
+                str(admin), include_ancestors=True, write=writes,
+            ):
+                return True
+            # Only the OCC-bound worktree has an independently verified gitfile.
+            if admin.is_file() and not (policy.graph_dir and str(folder) == policy.cwd):
+                return True
+            if os.path.lexists(admin / "commondir"):
+                return True
+            if str(folder) == policy.cwd:
+                break
+    if policy.graph_dir:
+        store = os.path.join(policy.graph_dir, ".git")
+        if not contained(store, policy.graph_dir) or protected.touches(store, include_ancestors=True, write=writes):
+            return True
+    return False
+
+
 def _rpc_command_denial(parsed: ParsedSegment, policy: TurnSandboxPolicy) -> CommandCheck | None:
     program, segment = parsed.program, parsed.segment
     if program == "jj" and not policy.allow_jj:
@@ -1016,9 +1043,9 @@ def _check_segment(
     if reason := _path_denial(cwd, paths, boundary, worker):
         return CommandCheck(reason, rule=path_rule), here
     writes = _writes_files(parsed)
-    if rpc_policy and writes and (
-        not rpc_policy.writable_roots or program == "git" and not contained(git_cwd, rpc_policy.cwd)
-    ):
+    if rpc_policy and program == "git" and _rpc_git_admin_denied(git_cwd, paths, rpc_policy, writes):
+        return CommandCheck("Git metadata is outside the turn sandbox.", rule=path_rule), here
+    if rpc_policy and writes and not rpc_policy.writable_roots:
         return CommandCheck("Write outside the turn sandbox.", rule=path_rule), here
     if branch_lead_mode:
         try:

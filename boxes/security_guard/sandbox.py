@@ -42,6 +42,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         config, home=home, codex_home=req.codex_home, codex_bin=req.codex_bin, checkout=cwd,
     )
     readonly = worker_readonly_paths(home)
+    git_dir = os.path.join(cwd, ".git")
     filesystem: dict[str, SandboxAccess] = {":root": template.root_access}
     env = dict(template.env_set)
     writable = []
@@ -60,7 +61,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         if any(within(cwd.casefold(), root.casefold()) for root in denied | readonly):
             raise ValueError("Writable checkout is under a protected root")
         writable.append(cwd)
-        filesystem[os.path.join(cwd, ".git")] = role.git_dir_access
+        filesystem[git_dir] = role.git_dir_access
         if graph or os.path.lexists(os.path.join(cwd, ".jj")):
             filesystem[os.path.join(cwd, ".jj")] = role.jj_dir_access
         for root in readonly:
@@ -88,10 +89,13 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         if path != ":root" and any(within(path, root) for root in denied):
             del filesystem[path]
     filesystem.update(dict.fromkeys(sorted(denied), "none"))
+    if any(within(path.casefold(), root.casefold()) for path in path_forms(git_dir) for root in denied):
+        filesystem[git_dir] = "none"
+    git_access = filesystem.get(git_dir, role.git_dir_access)
     return TurnSandboxPolicy(
         profile_name=req.profile_name or f"bbx_{req.role}_{req.sandbox}", policy_id=role.policy_id,
         role=req.role, sandbox=req.sandbox, cwd=cwd, repo=repo, turn_tmp=tmp, graph_dir=graph,
         filesystem=filesystem, writable_roots=tuple(writable), denied_roots=tuple(sorted(denied)),
-        network_access=template.network_access, env_set=env, git_dir_access=role.git_dir_access,
-        allow_git_write=role.allow_git_write, allow_jj=role.allow_jj,
+        network_access=template.network_access, env_set=env, git_dir_access=git_access,
+        allow_git_write=role.allow_git_write and git_access == "write", allow_jj=role.allow_jj,
     )

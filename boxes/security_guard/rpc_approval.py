@@ -89,7 +89,10 @@ def _permission_paths(permissions: Mapping) -> list[tuple[str, bool]]:
 
 def _turn_policy(req: RpcApprovalRequest) -> TurnSandboxPolicy:
     if req.sandbox_policy is not None:
-        return req.sandbox_policy
+        policy = req.sandbox_policy
+        if policy.allow_git_write and policy.git_dir_access != "write":
+            raise ValueError("Git write approval requires writable Git metadata")
+        return policy
     return resolve_turn_sandbox(TurnSandboxRequest(
         role=req.role, sandbox=req.sandbox, cwd=req.cwd, repo=req.repo,
         config_dir=req.config_dir or None, turn_tmp=req.turn_tmp or None, graph_dir=req.graph_dir or None,

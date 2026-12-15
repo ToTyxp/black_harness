@@ -1572,6 +1572,84 @@ class TurnSandboxTests(_SecurityGuardTestCase):
         settings.write_text('{"deny_roots": [null]}')
         self.assertEqual(self.rpc(config_dir=config, command="pwd").rule, "guard:rpc.invalid_request")
 
+    def test_codex_binary_cannot_unprotect_the_runtime_config(self):
+        config = self.root / "runtime"
+        binary = config / "bin/codex"
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+        alias = self.root / "codex"
+        alias.symlink_to(binary)
+        link = config / "link"
+        link.symlink_to(self.entry)
+        config_alias = self.root / "config-link"
+        config_alias.symlink_to(config)
+        req = replace(self.request("exec", "cow"), config_dir=str(config))
+        for path in (binary, alias, link, config_alias / "link"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "config_dir"):
+                self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(path)))
+        policy = self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(self.entry)))
+        self.assertEqual(policy.filesystem[str(config)], "none")
+
+    def test_local_git_denial_restricts_the_signed_profile_and_implicit_operations(self):
+        config = self.root / "runtime"
+        config.mkdir()
+        settings = config / "approval_policy.json"
+        admin = self.wt / ".git"
+        admin.mkdir()
+        (self.wt / "sub").mkdir()
+        (self.wt / "alias").symlink_to(admin)
+        req = replace(self.request("exec", "cow"), config_dir=str(config))
+        settings.write_text('{"deny_roots": [".git"]}')
+        with self.assertRaisesRegex(ValueError, "denied Git"):
+            self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(admin / "codex")))
+        for root in (".git", ".GIT", str(admin), "alias"):
+            with self.subTest(root=root):
+                settings.write_text(json.dumps({"deny_roots": [root]}))
+                policy = self.guard.resolve_turn_sandbox(req)
+                self.assertEqual(policy.filesystem[str(admin)], "none")
+                self.assertEqual((policy.git_dir_access, policy.allow_git_write), ("none", False))
+                decision = self.rpc(readonly=False, config_dir=config, command="git reset --hard")
+                self.assertEqual(decision.rule, "guard:rpc.git_write_denied")
+                settings.write_text('{"deny_roots": []}')
+                for cmd in ("git reset --hard", "git -C sub status", "sh -c 'git commit -m x'", "touch .git/index"):
+                    self.assertFalse(self.rpc(policy=policy, command=cmd).accept, cmd)
+                self.assertTrue(self.rpc(policy=policy, command="touch local").accept)
+                self.assertTrue(self.rpc(readonly=False, config_dir=config, command="git reset --hard").accept)
+
+    def test_rpc_checks_frozen_git_fields_and_actual_admin_paths(self):
+        policy = self.guard.resolve_turn_sandbox(self.request("exec", "cow"))
+        cmd = "git reset --hard"
+        invalid = replace(policy, git_dir_access="read")
+        self.assertEqual(self.rpc(policy=invalid, command=cmd).rule, "guard:rpc.invalid_request")
+        admin = self.wt / ".git"
+        for denied in (admin, admin / "index"):
+            restricted = replace(policy, denied_roots=(*policy.denied_roots, str(denied)))
+            self.assertEqual(self.rpc(policy=restricted, command=cmd).rule, "guard:rpc.outside_turn_sandbox")
+        admin.symlink_to(self.outside)
+        self.assertFalse(self.rpc(policy=policy, command=cmd).accept)
+        admin.unlink()
+        admin.write_text(f"gitdir: {self.outside}\n")
+        self.assertFalse(self.rpc(policy=policy, command=cmd).accept)
+        admin.unlink()
+        admin.mkdir()
+        (admin / "commondir").write_text(f"{self.outside}\n")
+        self.assertFalse(self.rpc(policy=policy, command=cmd).accept)
+
+    def test_rpc_checks_implicit_git_paths_after_directory_changes(self):
+        config = self.root / "runtime"
+        config.mkdir()
+        (self.wt / "sub/deep").mkdir(parents=True)
+        (config / "approval_policy.json").write_text(json.dumps({
+            "deny_roots": ["sub/.git", str(self.graph / ".git")],
+        }))
+        policy = self.guard.resolve_turn_sandbox(replace(self.request("exec", "cow"), config_dir=str(config)))
+        self.assertTrue(self.rpc(policy=policy, command="git reset --hard").accept)
+        for cmd in ("git -C sub reset --hard", "cd sub/deep && git status", "sh -c 'git -C sub log'"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.rpc(policy=policy, command=cmd).rule, "guard:rpc.outside_turn_sandbox")
+        worker = self.guard.resolve_turn_sandbox(replace(self.request("worker", "worktree"), config_dir=str(config)))
+        self.assertFalse(self.rpc(policy=worker, command="git status").accept)
+
     def test_rpc_git_and_jj_depend_on_role_even_in_nested_shells(self):
         for role, mode in (("worker", "worktree"), ("review", "cow"), ("exec", "cow"), ("exec", "readonly")):
             policy = self.guard.resolve_turn_sandbox(self.request(role, mode))

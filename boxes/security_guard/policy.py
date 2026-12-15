@@ -305,13 +305,26 @@ def worker_seatbelt_denied_paths(
     paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS,
              *(os.path.join(source, name) for name in _PATHS.codex_home_sensitive_entries))
     denied = {form for path in paths for form in path_forms(expand_path(path, home))}
+    config_roots = path_forms(str(config_dir)) if config_dir is not None else set()
     if config_dir is not None:
-        denied.update(path_forms(str(config_dir)))
+        denied.update(config_roots)
         denied.update(_local_denied_paths(config_dir, checkout or os.getcwd(), home))
         denied.discard(os.path.abspath(config_dir / "codex-home"))
     if codex_bin:
-        binaries = path_forms(expand_path(codex_bin, home))
-        denied = {root for root in denied if not any(within(binary, root) for binary in binaries)}
+        executable = expand_path(codex_bin, home)
+        binaries = path_forms(executable)
+        # Resolve parent aliases without losing a final symlink inside config_dir.
+        parent, name = os.path.split(executable)
+        entry = os.path.join(os.path.realpath(parent), name)
+        if any(within(_fold_path(path), _fold_path(root)) for root in config_roots for path in (*binaries, entry)):
+            raise ValueError("codex_bin and its target must be outside config_dir")
+        exemptions = {root for root in denied if any(within(binary, root) for binary in binaries)}
+        if checkout and exemptions and any(
+            within(_fold_path(admin), _fold_path(root))
+            for admin in path_forms(os.path.join(checkout, ".git")) for root in exemptions
+        ):
+            raise ValueError("codex_bin cannot override a denied Git directory")
+        denied.difference_update(exemptions)
     return frozenset(denied)
 
 
