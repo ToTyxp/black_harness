@@ -194,6 +194,30 @@ class OccPlanTreeExam(OccTestBase):
         verified = self.change(child, "unreviewed.txt")
         self.merge_without_review_credit("plan--one", verified)
 
+    def test_legacy_dual_objective_child_cannot_supply_merge_credit(self):
+        plan = self.root / "plan.md"
+        plan.write_bytes(b"Background")
+        self.child_contract = replace(self.child_contract, plan=str(plan))
+        child = self.add_child("plan--one")
+        verified = self.change(child, "one.txt")
+        legacy = self.review("plan--one", plan_sha256=sha256(plan.read_bytes()).hexdigest())
+        self.assertTrue(legacy.frozen_objective_reviewed)
+        self.assertIsNone(legacy.review_mode)
+        self.merge_without_review_credit("plan--one", verified)
+
+    def test_prior_review_covers_only_landings_before_the_reviewed_integration(self):
+        one = self.change(self.add_child("one"), "one.txt")
+        self.engine.merge_branch(self.repo, "one", one)
+        self.change(self.parent, "integration.txt")
+        self.review("plan")
+        two = self.change(self.add_child("two"), "two.txt")
+        self.change(self.parent, "fix.txt")
+        self.engine.merge_branch(self.repo, "two", two)
+        with self.engine.open_branch_review(self.repo, "plan") as facts:
+            self.assertTrue(facts.merged_children_chain_valid)
+            self.assertNotEqual(facts.merged_children[-1].parent_after, two)
+            self.assertEqual(facts.prior_covered_landings, (one,))
+
     def test_disjoint_merge_reuses_review_bound_to_both_diverged_tips(self):
         first = self.add_child("one")
         second = self.add_child("two")

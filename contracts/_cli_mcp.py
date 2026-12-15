@@ -110,7 +110,7 @@ _MCP_OPTION_DESCRIPTIONS = {
         "--branch": _DELIVERY_BRANCH_DESCRIPTION,
         "--focus": "Omit by default. Pass <=300 chars only for handoff thin-wiring notes or unspoken watchpoints "
                    "(required only on standalone calls without a branch snapshot or plan). Never restate plan prose, file lists, or lint rules.",
-        "--multi-agent": "Omit by default (false). Set true only for large multi-module or multi-suite branch diffs.",
+        "--multi-agent": "Omit for automatic selection by review scope and size. Set true to enable or false to disable.",
         "--gate": "Omit when initialized via bbx_branch (inherited from the branch snapshot). Deterministic branch verification gate command.",
         "--plan": "Omit when initialized via bbx_branch (inherited from the branch snapshot).",
         "--prior-review": "Omit by default (latest review report from the branch snapshot is attached automatically on re-review).",
@@ -390,6 +390,8 @@ def mcp_args_to_cli_argv(
                 raise ValueError(f"{opt.flag} requires a boolean")
             if value:
                 options[opt.flag] = ""
+            elif opt.mutex_group == "multi_agent":
+                options["--no-multi-agent"] = ""
             continue
         if opt.flag == "--findings" and isinstance(value, list) and not value:
             continue

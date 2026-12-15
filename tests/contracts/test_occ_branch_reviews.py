@@ -45,6 +45,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertEqual(facts.reviews, (first,))
             self.assertEqual(facts.prior_reviewed_sha, first.reviewed_sha)
             self.assertTrue(facts.incremental_ancestor_valid)
+            self.assertEqual((facts.prior_merge_base_sha, facts.merge_base_sha), (self.base, self.base))
             self.assertEqual(facts.incremental_changed_files, ("base.txt", "conflict", "new\nname.txt"))
             self.assertEqual(facts.changed_files, ("base.txt", "conflict", "doc.md", "new\nname.txt"))
             self.assertIn("conflict:1:", facts.diff_check.conflict_markers[0])
@@ -439,11 +440,11 @@ class OccBranchReviewRefreshExam(OccTestBase):
 
         with (patch.object(occ, "commit_branch_review", side_effect=change_plan_at_refresh),
               patch.object(occ, "verify_checkout", wraps=occ.verify_checkout) as gate):
-            receipt, code = engine.run_review(ReviewRequest(self.repo, "delivery"))
-        self.assertEqual(code, 0)
+            outcome = engine.run_review(ReviewRequest(self.repo, "delivery"))
+        self.assertEqual(outcome.exit_code, 0)
         gate.assert_called_once()
         runner.run_turn.assert_called_once()
-        self.assertEqual(receipt["review_mode"], "trunk_final")
+        self.assertEqual(outcome.receipt["review_mode"], "trunk_final")
         original, final = occ.active_branch(self.repo, "delivery").reviews
         self.assertEqual(original, first)
         self.assertEqual((final.round, final.plan_sha256), (2, sha256(b"v2").hexdigest()))

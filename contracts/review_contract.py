@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping, Optional, Protocol, Tuple
 
 from .json_strict import load_json_strict
+from .worktree_contract import BranchContract, BranchReviewRecord
 
 REVIEW_POLICY_PATH = Path(__file__).resolve().parents[1] / "review-policy.json"
 ReviewMode = Literal["gate_only_skip", "subbranch", "incremental", "trunk_seam", "trunk_final"]
@@ -66,10 +67,97 @@ class ReviewRequest:
     multi_agent: Optional[bool] = None
 
 
+def has_frozen_objective_evidence(
+    contract: BranchContract, record: BranchReviewRecord, history: Tuple[BranchReviewRecord, ...],
+) -> bool:
+    if contract.base_ref == "refs/heads/main" or not contract.plan or not contract.goal.strip():
+        return record.frozen_objective_reviewed is True
+    # A legacy dual-objective report attests only to the plan. Delta and sync
+    # reports inherit their goal coverage from the last full child review.
+    while record.review_mode in ("incremental", "gate_only_skip"):
+        if record.frozen_objective_reviewed is not True or not 1 < record.round <= len(history):
+            return False
+        prior = history[record.round - 2]
+        if (prior.round != record.round - 1 or prior.reviewed_sha != record.prior_reviewed_sha
+                or prior.contract_version != record.contract_version or prior.base_ref != record.base_ref
+                or prior.plan_sha256 != record.plan_sha256):
+            return False
+        record = prior
+    return record.review_mode == "subbranch" and record.frozen_objective_reviewed is True
+
+
+def _freeze(value: Any) -> Any:
+    """Detach nested JSON data from its producer before sharing it."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
+
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_plain(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True)
+class ReviewPreflightResult:
+    ok: bool
+    details: Mapping[str, Any]
+    exit_code: int = 0
+    reason: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "details", _freeze(self.details))
+
+    def to_dict(self) -> dict[str, Any]:
+        result = {"ok": self.ok, **_plain(self.details)}
+        if not self.ok:
+            result.update(exit_code=self.exit_code, reason=self.reason)
+        return result
+
+
+@dataclass(frozen=True)
+class ReviewEnvelope:
+    review_mode: ReviewMode
+    branch: str
+    head_sha: str
+    base_ref: str
+    base_sha: str
+    diff_stat: str
+    base_refresh_only: bool
+    preflight_checks: ReviewPreflightResult
+    objective: Mapping[str, Any]
+    scope: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "objective", _freeze(self.objective))
+        object.__setattr__(self, "scope", _freeze(self.scope))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**vars(self), "main_base_sha": self.base_sha, "preflight_checks": self.preflight_checks.to_dict(),
+                "objective": _plain(self.objective), "scope": _plain(self.scope)}
+
+
+@dataclass(frozen=True)
+class ReviewOutcome:
+    receipt: Mapping[str, Any]
+    exit_code: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "receipt", _freeze(self.receipt))
+
+    def to_dict(self) -> dict[str, Any]:
+        return _plain(self.receipt)
+
+
 class ReviewPort(Protocol):
     """Sole orchestration boundary for branch review preflight, mode routing, and archival."""
 
-    def run_review(self, request: ReviewRequest) -> Tuple[dict[str, Any], int]: ...
+    def run_review(self, request: ReviewRequest) -> ReviewOutcome: ...
 
 
 def _check_keys(value: Any, expected: set[str], field: str, *, optional: set[str] | None = None) -> dict[str, Any]:
@@ -125,7 +213,7 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
         "preflight",
     )
     for key in ("protect_violation", "conflict_markers", "whitespace_issues"):
-        if raw_pre[key] not in _PREFLIGHT_ACTIONS:
+        if not isinstance(raw_pre[key], str) or raw_pre[key] not in _PREFLIGHT_ACTIONS:
             raise ValueError(f"Invalid review policy preflight.{key}: {raw_pre[key]!r}")
     if not isinstance(raw_pre["forbid_redundant_tests_when_full_suite"], bool):
         raise ValueError("Invalid review policy preflight.forbid_redundant_tests_when_full_suite")

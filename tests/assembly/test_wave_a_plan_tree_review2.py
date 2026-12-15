@@ -8,10 +8,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+from threading import Event
 from unittest.mock import patch
 
+from assembly import bbx_mcp
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from boxes.worktree_occ import _delivery, _git, _merge, _verify
+from contracts.cli_contract import CLI_CONTRACT_VERSION
+from contracts.review_contract import get_review_policy
 from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
 from scripts.checks import check_review_ssot
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
@@ -218,6 +222,109 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(revised["plan_sha256"], sha256(plan.read_bytes()).hexdigest())
         self.assertNotEqual(revised["plan_sha256"], widened["plan_sha256"])
         self.assertEqual(prompt["scope"]["diff_range"], f"{drift}...{fixed}")
+
+    def test_same_main_tip_with_moved_merge_base_rechecks_discarded_upstream_change(self):
+        trunk = self.branch()
+        first = change(trunk, "feature.txt")
+        upstream = change(self.repo, "upstream.txt")
+        _, initial = self.semantic_review(TRUNK, "trunk_final")
+        self.assertEqual(initial["scope"]["changed_files"], ["feature.txt"])
+        git(trunk, "merge", "--no-edit", "-s", "ours", "main")
+        with self.runtime.occ.open_branch_review(self.repo, TRUNK) as facts:
+            self.assertEqual(facts.prior_reviewed_sha, first)
+            self.assertEqual(facts.incremental_changed_files, ())
+            self.assertEqual(facts.reviews[-1].main_base_sha, facts.main_base_sha)
+            self.assertEqual((facts.prior_merge_base_sha, facts.merge_base_sha), (self.base, upstream))
+        receipt, prompt = self.semantic_review(TRUNK, "trunk_final")
+        self.assertIsNone(receipt["prior_reviewed_sha"])
+        self.assertEqual(prompt["scope"]["changed_files"], ["feature.txt", "upstream.txt"])
+
+    def test_legacy_dual_objective_child_requires_goal_review_before_reuse(self):
+        plan = self.tmp / "plan.md"
+        plan.write_text("Integrate the plan.\n")
+        trunk = self.branch(plan=plan)
+        child = self.branch(LEFT, plan=plan)
+        change(child, "child.txt")
+        self.semantic_review(LEFT, "subbranch")
+        active = self.runtime.occ.active_branch(self.repo, LEFT)
+        path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
+        data = json.loads(path.read_bytes())
+        evidence = data["review_evidence"]["1"]
+        data["review_evidence"]["1"] = {key: evidence[key] for key in _LEGACY_EVIDENCE}
+        path.write_text(json.dumps(data))
+        change(trunk, "parent.txt")
+        git(child, "merge", "--no-edit", TRUNK)
+        with self.runtime.occ.open_branch_review(self.repo, LEFT) as facts:
+            self.assertTrue(facts.zero_overlap_sync_proven)
+            self.assertTrue(facts.reviews[-1].frozen_objective_reviewed)
+            self.assertIsNone(facts.reviews[-1].review_mode)
+        _, prompt = self.semantic_review(LEFT, "subbranch")
+        self.assertEqual(prompt["objective"]["branch_goal"], f"Deliver {LEFT}")
+        self.assertEqual(prompt["objective"]["plan_role"], "background_only")
+        tip = change(child, "fix.txt")
+        self.semantic_review(LEFT, "incremental")
+        self.assertTrue(self.cli("merge-branch", LEFT, tip)["merged_child"]["review_passed"])
+
+    def test_new_child_open_items_reach_seam_once_then_allow_incremental_review(self):
+        trunk = self.branch()
+        change(trunk, "contract.txt")
+        self.semantic_review(TRUNK, "trunk_final")
+        tip = change(self.branch(LEFT), "child.txt")
+        note = "Check integration."
+        report = replace(PASS, raw_text=json.dumps({**json.loads(PASS.raw_text), "open_items": [note]}))
+        self.semantic_review(LEFT, "subbranch", report=report)
+        self.cli("merge-branch", LEFT, tip)
+        _, prompt = self.semantic_review(TRUNK, "trunk_seam")
+        self.assertEqual(prompt["scope"]["reviewed_children_open_items"], [note])
+        change(trunk, "fix.txt")
+        _, delta = self.semantic_review(TRUNK, "incremental")
+        self.assertEqual(delta["scope"]["changed_files"], ["fix.txt"])
+
+    def test_shared_landing_sha_does_not_hide_a_second_child_report(self):
+        self.branch()
+        tip = change(self.branch(LEFT), "feature.txt")
+        right = self.branch(RIGHT)
+        git(right, "merge", "--ff-only", tip)
+        self.semantic_review(LEFT, "subbranch")
+        self.cli("merge-branch", LEFT, tip)
+        first = self.cli("review", "--branch", TRUNK)
+        self.assertTrue(first["skipped_llm"])
+
+        note = "Verify the second child's integration."
+        report = replace(PASS, raw_text=json.dumps({**json.loads(PASS.raw_text), "open_items": [note]}))
+        self.semantic_review(RIGHT, "subbranch", report=report)
+        self.cli("merge-branch", RIGHT, tip)
+        second, prompt = self.semantic_review(TRUNK, "trunk_seam")
+        self.assertEqual(second["reviewed_sha"], first["reviewed_sha"])
+        self.assertEqual(prompt["scope"]["reviewed_children_open_items"], [note])
+        self.semantic_review(TRUNK, "incremental")
+
+    def test_mcp_multi_agent_choice_reaches_review_turn_at_auto_threshold(self):
+        trunk = self.branch()
+        threshold = get_review_policy().modes["trunk_final"].auto_multi_agent_min_files
+        bridge = bbx_mcp._Bridge()
+
+        def local_cli(target, argv, payload, cancelled, deadline):
+            return 0, json.dumps(self._local_bbx(self.runtime, *argv)), ""
+
+        self.enterContext(patch.object(bridge, "_runtime_version", return_value=CLI_CONTRACT_VERSION))
+        self.enterContext(patch.object(bbx_mcp, "_capture", side_effect=local_cli))
+        for count in (1, threshold):
+            for index in range(count):
+                (trunk / f"feature-{index}.txt").write_text("feature\n")
+            git(trunk, "add", ".")
+            commit(trunk, "-m", "Add feature files")
+            for requested in (None, False, True):
+                with self.subTest(count=count, requested=requested):
+                    args = {"repo": str(self.repo), "branch": TRUNK, "focus": "full review"}
+                    if requested is not None:
+                        args["multi_agent"] = requested
+                    self.model.reset_mock()
+                    result = bridge._call({"name": "bbx_review", "arguments": args}, Event())
+                    self.assertFalse(result["isError"], result)
+                    self.model.assert_called_once()
+                    turn = self.model.call_args.args[0]
+                    self.assertIs(turn.multi_agent, count >= threshold if requested is None else requested)
 
     def test_wa_s3_mixed_tree_includes_unreviewed_child_in_full_review(self):
         trunk = self.branch()

@@ -108,7 +108,8 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
         options=(
             OptionSpec("--branch", required=True),
             OptionSpec("--focus"),
-            OptionSpec("--multi-agent", takes_value=False),
+            OptionSpec("--multi-agent", takes_value=False, mutex_group="multi_agent"),
+            OptionSpec("--no-multi-agent", takes_value=False, mutex_group="multi_agent", mcp_exposed=False),
             OptionSpec("--gate"),
             OptionSpec("--plan", file_operand=True),
             OptionSpec("--prior-review", file_operand=True),
@@ -242,6 +243,8 @@ def build_bbx_parser(
                     kwargs["default"] = opt.default
                 if opt.choices:
                     kwargs["choices"] = opt.choices
+            elif opt.mutex_group == "multi_agent":
+                kwargs.update(dest=opt.mutex_group, action="store_const", const=opt.flag == "--multi-agent")
             else:
                 kwargs["action"] = "store_true"
             target.add_argument(opt.flag, **kwargs)

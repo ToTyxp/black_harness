@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 
+from contracts.review_contract import has_frozen_objective_evidence
 from contracts.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
 from vocab import BbxError
 
@@ -58,9 +59,16 @@ def review_status(repo, snapshot, head_sha, base_sha):
 def _aligned_review(snapshot, last):
     return bool(last and last.contract_version == snapshot.contract_version
                 and last.verdict == "PASS" and last.intent_aligned is True
-                and last.frozen_objective_reviewed is True
+                and has_frozen_objective_evidence(snapshot.contract, last, snapshot.reviews)
                 and last.base_ref == snapshot.contract.base_ref
                 and (not snapshot.contract.plan or last.plan_sha256))
+
+
+def _unique_merge_base(repo, base, head):
+    # Missing history or multiple best ancestors cannot prove a stable three-dot range.
+    result = g.git(repo, "merge-base", "--all", base, head, check=False)
+    bases = result.stdout.splitlines()
+    return os.fsdecode(bases[0]) if not result.returncode and len(bases) == 1 else None
 
 
 def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
@@ -217,6 +225,10 @@ def open_branch_review(repo, state, target):
         children, valid, direct = _trunk_facts(checkout, snapshot.merged_children, base_sha, head_sha, changed)
         prior = last.reviewed_sha if last and last.contract_version == snapshot.contract_version else None
         ancestor = bool(prior and g.ancestor(checkout, prior, head_sha))
+        merge_base = _unique_merge_base(checkout, base_sha, head_sha)
+        prior_base = _unique_merge_base(checkout, last.main_base_sha, prior) if ancestor else None
+        covered = tuple(row.parent_after for row in children
+                        if valid and ancestor and g.ancestor(checkout, row.parent_after, prior))
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
         yield BranchReviewSnapshot(
@@ -228,6 +240,7 @@ def open_branch_review(repo, state, target):
             zero_overlap_sync_proven=sync, has_direct_branch_runs=direct_runs,
             merged_children=children, merged_children_chain_valid=valid, trunk_direct_commit_files=direct,
             plan_sha256=plan_sha256, parent_objective=parent_objective,
+            merge_base_sha=merge_base, prior_merge_base_sha=prior_base, prior_covered_landings=covered,
         )
 
 
@@ -306,6 +319,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             plan_sha256=plan_sha256, base_ref=review.base_ref, parent_instance_id=parent_identity,
             parent_contract_version=parent_version, parent_plan_sha256=parent_digest,
             prior_reviewed_sha=prior_reviewed_sha, review_mode=review_mode,
+            merged_child_count=len(children),
         )
         directory(root, create=True)
         directory(archive_dir.parent, create=True)

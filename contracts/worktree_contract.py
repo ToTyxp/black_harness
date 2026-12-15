@@ -179,6 +179,7 @@ class BranchReviewRecord:
     parent_plan_sha256: Optional[str] = None
     prior_reviewed_sha: Optional[CommitOid] = None
     review_mode: Optional[str] = None
+    merged_child_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -259,6 +260,9 @@ class BranchReviewSnapshot:
     trunk_direct_commit_files: Tuple[str, ...] = ()
     plan_sha256: Optional[str] = None
     parent_objective: Optional[Tuple[str, int, Optional[str]]] = None
+    merge_base_sha: Optional[CommitOid] = None
+    prior_merge_base_sha: Optional[CommitOid] = None
+    prior_covered_landings: Tuple[CommitOid, ...] = ()
 
 
 class WorktreeOccPort(Protocol):

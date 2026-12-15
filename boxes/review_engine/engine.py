@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ from contracts.guard_contract import SecurityGuardPort
 from contracts.json_strict import load_json_strict
 from contracts.ledger_contract import FactLedgerPort
 from contracts.model_policy import resolve_role_turn_policy
-from contracts.review_contract import ReviewPort, ReviewRequest, get_review_policy
+from contracts.review_contract import ReviewOutcome, ReviewPort, ReviewRequest, get_review_policy
 from contracts.runner_contract import CodexRunnerPort, TurnRequest, TurnResult
 from contracts.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
 from vocab import BbxError
@@ -104,7 +105,7 @@ class ReviewEngine(ReviewPort):
             raise BbxError("review", "INVALID_SCHEMA", "Expected a review schema object.")
         return instructions, schema
 
-    def run_review(self, request: ReviewRequest) -> tuple[dict[str, Any], int]:
+    def run_review(self, request: ReviewRequest) -> ReviewOutcome:
         try:
             turn_policy = resolve_role_turn_policy("review", model=request.model, effort=request.effort)
         except ValueError as exc:
@@ -139,9 +140,9 @@ class ReviewEngine(ReviewPort):
                        "base_ref": review.base_ref, "base_sha": review.main_base_sha,
                        "main_base_sha": review.main_base_sha}
             checks = preflight(self.occ, review, gate, request.protect, policy)
-            if not checks["ok"]:
-                return {**receipt, **checks}, checks["exit_code"]
-            receipt["preflight_checks"] = checks
+            if not checks.ok:
+                return ReviewOutcome({**receipt, **checks.to_dict()}, checks.exit_code)
+            receipt["preflight_checks"] = checks.to_dict()
             frozen = bool(contract.plan or (goal and not plan))
             digest = _digest(plan, require_content=not goal)
             previous = None
@@ -157,22 +158,22 @@ class ReviewEngine(ReviewPort):
             def validate_output(path: Path, archive: bool) -> None:
                 self._paths({"out": str(path)}, review.child_wt, archive)
 
-            def publish(route: Route, report: dict[str, Any]) -> tuple[dict[str, Any], int]:
+            def publish(route: Route, report: dict[str, Any]) -> ReviewOutcome:
                 record = self.occ.commit_branch_review(
                     repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
                     gate_only_refresh=not route.mode.llm_required, frozen_objective_reviewed=frozen,
                     plan_sha256=digest, prior_reviewed_sha=route.prior_sha, review_mode=route.mode.name,
                 )
-                return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
+                if not route.mode.llm_required:
+                    receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=report["problem_summary"])
+                return ReviewOutcome({**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0)
 
             route = choose_route(review, policy, digest=digest, frozen=frozen, prior=previous,
                                  focus=focus, extra_protect=request.protect)
             if not route.mode.llm_required:
                 report = _refresh_report(review, route, gate)
                 try:
-                    result, code = publish(route, report)
-                    return {**result, "ok": True, "exit_code": 0, "skipped_llm": True,
-                            "summary": report["problem_summary"]}, code
+                    return publish(route, report)
                 except BbxError as exc:
                     if exc.code != "BRANCH_REVIEW_PLAN_CHANGED":
                         raise
@@ -182,9 +183,10 @@ class ReviewEngine(ReviewPort):
                                      focus=focus, extra_protect=request.protect, force_full=True)
 
             instructions, schema = self._templates(session)
+            envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus)
             turn = self.runner.run_turn(TurnRequest(
                 cwd=str(review.sandbox_cwd), repo=str(review.child_wt), role="review", sandbox="cow",
-                prompt=build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus),
+                prompt=json.dumps(envelope.to_dict(), ensure_ascii=False, indent=2),
                 model=turn_policy.model, effort=turn_policy.effort, instructions=instructions, output_schema=schema,
                 multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)),
             ))
@@ -193,7 +195,7 @@ class ReviewEngine(ReviewPort):
                            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
                            preflight_event_id=turn.preflight_event_id or event or None)
             if not turn.ok:
-                return receipt, turn.exit_code or 1
+                return ReviewOutcome(receipt, turn.exit_code or 1)
             report = parse_report(turn.raw_text or turn.summary, policy.report_schema)
             if digest != _digest(plan):
                 raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", "Plan changed during review.")

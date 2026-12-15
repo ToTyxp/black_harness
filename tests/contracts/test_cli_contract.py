@@ -91,6 +91,25 @@ class CliContractTests(unittest.TestCase):
         submit = self.parser.parse_args(["submit", "/repo", "--branch=feat/test", "--request-id=req-1"])
         self.assertIsNone(submit.effort)
 
+    def test_review_multi_agent_has_two_exclusive_flags_and_one_optional_mcp_boolean(self):
+        base = {"repo": "/repo", "branch": "feat/test"}
+        for value, flag in ((None, None), (True, "--multi-agent"), (False, "--no-multi-agent")):
+            with self.subTest(value=value):
+                args = base if value is None else {**base, "multi_agent": value}
+                argv, _ = mcp_args_to_cli_argv("review", args)
+                options, positionals = parse_bbx_subcommand_args("review", argv[1:])
+                self.assertIsNone(validate_bbx_subcommand_options("review", options, positionals=positionals))
+                self.assertEqual(set(options) - {"--branch"}, {flag} if flag else set())
+                decoded = decode_bbx_namespace(self.parser.parse_args(argv))
+                self.assertIs(decoded.multi_agent, value)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            self.parser.parse_args(["review", "/repo", "--branch=test", "--multi-agent", "--no-multi-agent"])
+        for invalid in ({"multi_agent": 0}, {"multi_agent": None}, {"no_multi_agent": True}):
+            with self.assertRaises(ValueError):
+                mcp_args_to_cli_argv("review", {**base, **invalid})
+        argv, _ = mcp_args_to_cli_argv("exec", {"repo": "/repo", "prompt_text": "read", "multi_agent": False})
+        self.assertNotIn("--no-multi-agent", argv)
+
     def test_effort_choices_apply_to_cli_and_mcp(self):
         self.assertEqual(WORKER_REASONING_EFFORTS, ("low", "medium", "high"))
         self.assertEqual(DEFAULT_WORKER_EFFORT, "medium")

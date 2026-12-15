@@ -355,12 +355,13 @@ def _turn_policy(role: str, args: Namespace) -> RoleTurnPolicy:
 
 
 def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
-    return rt.review.run_review(ReviewRequest(
+    outcome = rt.review.run_review(ReviewRequest(
         repo=args.repo, branch=args.branch, gate=args.gate, plan=args.plan,
         prior_review=args.prior_review, focus=args.focus, protect=tuple(args.protect or ()),
         out=Path(args.out) if args.out is not None else None, agy_session=args.agy_session,
-        model=args.model, effort=args.effort, multi_agent=args.multi_agent or None,
+        model=args.model, effort=args.effort, multi_agent=args.multi_agent,
     ))
+    return outcome.to_dict(), outcome.exit_code
 
 
 def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:

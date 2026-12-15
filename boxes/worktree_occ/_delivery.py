@@ -25,7 +25,7 @@ from .hooks.rules import check_changes, fold, matches, repo_path, scope_patterns
 _REVIEW_EVIDENCE_FIELDS = (
     "gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref",
     "parent_instance_id", "parent_contract_version", "parent_plan_sha256",
-    "prior_reviewed_sha", "review_mode",
+    "prior_reviewed_sha", "review_mode", "merged_child_count",
 )
 _REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
 _CHILD_EVIDENCE_FIELDS = ("changed_files", "review_out_path", "merge_parents")
@@ -145,9 +145,13 @@ def _read_branch_snapshot(state, path):
             evidence = review_evidence.get(str(review["round"]), {})
             # Older writers know only the round index. Never attach new fields without the SHA binding.
             if (not isinstance(evidence, dict)
-                    or (any(key in evidence for key in (*_REVIEW_BINDING, "review_mode", "prior_reviewed_sha"))
+                    or (any(key in evidence for key in (*_REVIEW_BINDING, "review_mode", "prior_reviewed_sha",
+                                                       "merged_child_count"))
                         and any(evidence.get(key) != review[key] for key in _REVIEW_BINDING))):
                 evidence = {}
+            count = evidence.get("merged_child_count", 0)
+            if type(count) is not int or not 0 <= count <= len(record.get("merged_children", ())):
+                evidence = {**evidence, "merged_child_count": 0}
             # Accept snapshots that carry evidence inline until they are rewritten.
             reviews.append(BranchReviewRecord(**{
                 **review,

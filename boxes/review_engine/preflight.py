@@ -4,7 +4,7 @@ from fnmatch import fnmatchcase
 from typing import Any
 from unicodedata import normalize
 
-from contracts.review_contract import ReviewPolicy, is_full_suite_gate
+from contracts.review_contract import ReviewPolicy, ReviewPreflightResult, is_full_suite_gate
 from contracts.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
 from vocab import BbxError
 
@@ -50,7 +50,7 @@ def _attribution(review: BranchReviewSnapshot, paths: set[str]) -> dict[str, Any
 
 
 def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
-              extra_protect: tuple[str, ...], policy: ReviewPolicy) -> dict[str, Any]:
+              extra_protect: tuple[str, ...], policy: ReviewPolicy) -> ReviewPreflightResult:
     # OCC pins both refs and checks the child worktree before yielding the snapshot.
     if (not review.instance_id or not review.head_sha or not review.main_base_sha
             or review.base_ref != review.contract.base_ref):
@@ -70,19 +70,19 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         (diff.whitespace_warnings, rules.whitespace_issues, "REVIEW_WHITESPACE_ISSUES", "whitespace_warnings"),
     ):
         if findings and action == "block":
-            return {"ok": False, "exit_code": 1, "reason": reason, field: list(findings)}
+            return ReviewPreflightResult(False, {field: findings}, exit_code=1, reason=reason)
 
     result = occ.verify_checkout(review.sandbox_cwd, gate)
     if not result["ok"] or result["exit_code"] != 0:
-        return {"ok": False, "exit_code": result["exit_code"] or 1, "reason": "REVIEW_GATE_FAILED",
-                "gate_result": dict(result),
-                "child_attribution": _attribution(review, set(result.get("matched_repo_paths", ())))}
+        attribution = _attribution(review, set(result.get("matched_repo_paths", ())))
+        return ReviewPreflightResult(False, {"gate_result": result, "child_attribution": attribution},
+                                     exit_code=result["exit_code"] or 1, reason="REVIEW_GATE_FAILED")
     full = is_full_suite_gate(gate, policy)
-    return {
-        "ok": True, "head_verified": True, "base_verified": True,
+    return ReviewPreflightResult(True, {
+        "head_verified": True, "base_verified": True,
         "protect_check": {"ok": not violations, "protect": protect, "violations": violations},
         "diff_check": {"ok": not diff.conflict_markers, "conflict_markers": list(diff.conflict_markers),
                        "whitespace_warnings": list(diff.whitespace_warnings)},
         "gate_verified": {"ok": True, "command": gate, "exit_code": 0, "full_suite_verified": full,
                           "forbid_redundant_tests": full and rules.forbid_redundant_tests_when_full_suite},
-    }
+    })
