@@ -51,7 +51,7 @@ Codex 在登记树干与子分支时均显式传 `--coordinator codex`。首次�
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx lead <repo> --branch feat/<slug> --tier flash --conversation <cid> --action repair
 ```
 
-AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话的模型用量，`relay_duration_ms` 为包含等待队长在内的本次总耗时。工兵、审查和队长的用量不得与回传会话重复累计。交卷以本次新归档且通过快照复核的 `review` 和 `verified_sha` 为准。缺少有效交卷时按错误码与实证处理，禁止自行替换队长。
+AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话的模型用量，`relay_duration_ms` 为包含等待队长在内的本次总耗时。工兵、审查和队长的用量不得与回传会话重复累计。`bbx lead` 按冻结 `base_ref` 验收交卷。子分支核验交付状态与 `verified_sha`，树干（`refs/heads/main` 为基准）还须有本次新归档且通过快照复核的 `review`。缺少有效交卷时按错误码与实证处理，禁止自行替换队长。
 
 ## `bbx_submit` 登记与隔离派工
 
@@ -88,7 +88,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 无详案广域摸底用 `bbx_exec(sandbox="readonly", multi_agent=true, prompt_text=...)`；`handoff` 薄接线或解冲突后需要一次性隔离快验排障时可在 `child_wt` 调用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`；主控单发计划核验用 `bbx_exec(sandbox="readonly")` 配合 `PLAN_AUDIT_PROMPT.md`。
 
-开审、归档与合入前均须复核零未处置租约。波次全部合流后，队长调用 `bbx_review(repo, branch)`（2 键省略态；仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时加 `multi_agent=true`）。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与 快照 `base_ref`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
+开审、归档与合入前均须复核零未处置租约。子分支可主动送审。全案合流后仅树干强制审查，由树干队长统一调用一次 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传 2 键。仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时可加 `multi_agent=true`。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与快照 `base_ref`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
 
 以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
 
@@ -101,13 +101,15 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
-队长交卷前用只读 Git 确认 `child_wt` 干净，且 `reviewed_sha == verified_sha == HEAD`。主控顺次预检快进条件，用 `bbx_merge_branch` 将子分支合回冻结的父分支，无需人工确认。分叉时让原队长在 `child_wt` 执行 `git merge --no-edit <base>` 并用 `bbx_review` 复验。`<base>` 取快照 `base_ref` 对应的短分支名。上游触及 `protect` 文件时交主控处理。
+子分支通过盒内确定性 `gate` 后即可交卷，无需强制模型审查。队长用只读 Git 确认 `child_wt` 干净且 `verified_sha == HEAD`。主控用 `bbx_merge_branch` 顺次合回冻结父分支，无需人工确认。运行时核验租约、工作树、父子 `protect` 并集与子分支门禁，仅复用同一 SHA 和 `contract_version` 的绿灯证据。
+
+可快进时直接快进。分叉后改动文件零交集时，运行时用内存 `git merge-tree` 生成二父合并提交。文件重叠报 `MERGE_OVERLAP_REQUIRES_SYNC`，由原队长在 `child_wt` 同步冻结的 `base_ref` 并重验子分支门禁。文本冲突报 `MERGE_CONFLICT`，上游触及 `protect` 时交主控处理。
 
 主控在已检出 `feat/*` 的工作树执行原生 Git 合并时，用 `git merge --no-edit <ref>` 显式禁用编辑器。通过守卫配置检查后，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解决冲突并暂存后，用 `env GIT_EDITOR=: git merge --continue` 继续合并，直接执行 `git merge --continue` 会触发确认。
 
-干活审代码，汇总只跑总测试。写代码的子分支或树干在合流前走完整审查。纯汇总树干仍用 `bbx_review(repo, branch)`，运行时确认已审子分支的合流链覆盖整支差异、实跑冻结总 `gate`，满足条件时返回 `skipped_llm: true`。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
+树干 `bbx_review` 实跑冻结总 `gate`。只要存在未审子分支，全案语义审查就必须覆盖它。所有子分支均已有效通过审查时，树干直提或聚合的 `open_items` 仍需核对接缝。“干活审代码，汇总只跑总测试”仅适用于运行时核实已审合流链覆盖全部差异、无待办且满足免审条件的纯汇总，此时返回 `skipped_llm: true`。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
 
-需要将树干合回主干时，先在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。 子分支只能走 `bbx_merge_branch`。
+需要将树干合回主干时，先确认工作树干净、审查为 `FRESH`、`PASS` 且 `intent_aligned == true`、`reviewed_sha == verified_sha == HEAD`，在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。子分支只能走 `bbx_merge_branch`。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-branch <repo> feat/<plan>--<sub> <verified_sha> --cleanup

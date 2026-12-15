@@ -16,7 +16,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
 ```
 
-队长负责拆片、派工、恢复、整合和收口 CoW 审查。Codex 工兵在切片工作树自动加载仓内 `AGENTS.md`，直接只读查阅分支快照注入的一手 `plan` 与待修 `prior_review`，结合相对路径 `context_refs` 完成源码阅读、编码设计、实现和聚焦验测。队长严禁代工兵通读实现正文、重抄计划或规则充当二手传话筒。
+队长负责拆片、派工、恢复、整合和按冻结基准交卷。Codex 工兵在切片工作树自动加载仓内 `AGENTS.md`，直接只读查阅分支快照注入的一手 `plan` 与待修 `prior_review`，结合相对路径 `context_refs` 完成源码阅读、编码设计、实现和聚焦验测。队长严禁代工兵通读实现正文、重抄计划或规则充当二手传话筒。
 
 ## 2. 低成本只读探路
 
@@ -87,9 +87,14 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 用 `bbx_update_spec`（CLI 为 `update-spec`）补最小规约缺项，保留锁内全部保护项，改范围须重核 `X` 互斥。涉及已锁定目标、边界或取舍的缺项交回主控。用 `bbx_reverify`（CLI 为 `reverify --auto-stage`）复用未变的候选提交，适用于只修正验测配方或清理脏树，也可完成 `pending_stage`。越界历史或工作树元数据损坏时用 CLI 的 `recast` 重铸后续跑。
 - 用 `bbx_land_batch` 的 `handoff=true` 接收合流现场。需要一次性隔离快验或排障时可用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`。
 
-## 4. 分支收口集中审查
+## 4. 子分支门禁与树干集中审查
 
-开审、归档与合入前均须复核零未处置租约。清完全部开放批次后，严禁逐行通读 `child_wt` 源码自审，直接调用 `bbx_review`（CLI 为 `bbx review`）。常规分支采用下方 2 键。运行时校验 `child_wt` 干净，原子定格基准与 HEAD，先在隔离 CoW Git 检出中执行快照的 `gate`。进入模型审查时，运行时注入 `plan|goal`、`gate`、`protect`、门禁通过证据与上一轮 `prior_review`，并绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)。结构化审查报告只读归档在工作树外并记入快照。
+开审、归档与合入前均须复核零未处置租约。清完全部开放批次后，用只读 Git 确认 `child_wt` 干净，严禁逐行通读源码自审。按冻结的 `base_ref` 分流。
+
+- 子分支（`base_ref != refs/heads/main`）通过盒内确定性 `gate` 后以 `verified_sha == HEAD` 交卷，由主控调用 `bbx_merge_branch`。可主动调用 `bbx_review`，交卷无需模型审查或审查报告。
+- 树干（`base_ref == refs/heads/main`）在全案合流后统一执行一次强制 `bbx_review`（CLI 为 `bbx review`）。仅负责汇总的树干由主控调用。
+
+开审采用下方 2 键。运行时原子定格基准与 HEAD，在隔离 CoW Git 检出中执行快照的 `gate`。进入模型审查时，运行时注入目标、审查范围、前置硬检证据与上一轮 `prior_review`，并绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)。结构化审查报告只读归档在工作树外并记入快照。
 
 ```json
 {
@@ -107,10 +112,10 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 `prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复，强耦合问题按 §3 合片。
 
-仅基准漂移时重调 `bbx_review` 刷新 `base_sha` 重取证据，禁止补派 `bbx_submit`，修复轮次维持原值。代码或意图阻断导致 `ISSUES_FOUND` 时，每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后用 `bbx_review` 复审（分支快照自动接力挂载待修 `prior_review`）。第 2 轮复审仍有阻断项、原地打转、需越界、无有效回执或受审 SHA 无法对齐当前 HEAD 时，立即停手按实交回当前 HEAD、审查结论及失败实证，门禁未过时 `verified_sha` 可留空。正常交卷要求 `PASS` 且 `intent_aligned` 为 `true`，在 `child_wt` 用只读 Git 做确定性预检确认工作树干净且 `reviewed_sha == verified_sha == HEAD`。 仅在主控明确续批后开启下一个至多 2 轮窗口，报告累计已用轮次，同一分支至多 8 轮。
+树干仅基准漂移时重调 `bbx_review` 刷新 `base_sha` 重取证据，禁止补派 `bbx_submit`，修复轮次维持原值。代码或意图阻断导致 `ISSUES_FOUND` 时，每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后用 `bbx_review` 复审（分支快照自动接力挂载待修 `prior_review`）。第 2 轮复审仍有阻断项、原地打转、需越界、无有效回执或受审 SHA 无法对齐当前 HEAD 时，立即停手按实交回当前 HEAD、审查结论及失败实证，门禁未过时 `verified_sha` 可留空。树干正常交卷要求 `PASS` 且 `intent_aligned` 为 `true`，在 `child_wt` 用只读 Git 做确定性预检确认工作树干净且 `reviewed_sha == verified_sha == HEAD`。仅在主控明确续批后开启下一个至多 2 轮窗口，报告累计已用轮次，同一分支至多 8 轮。
 
 ## 5. 顺次收口同步与交卷
 
-用 `send_message` 向主控交回 `{branch, verified_sha, reviewed_sha, base_ref, base_sha, diff_stat, core_changes, test_evidence, review_verdict, intent_aligned, problem_summary, assumptions, open_items}`。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。主控顺次预检，用 `bbx_merge_branch` 合入子分支，用 `bbx_merge_main` 交付树干。
+用 `send_message` 向主控交回 `{branch, verified_sha, base_ref, base_sha, diff_stat, core_changes, test_evidence, assumptions, open_items}`。树干另附 `{reviewed_sha, review_verdict, intent_aligned, problem_summary}`，子分支仅在实际审查后附上审查证据。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。
 
-基准前进时，在 `child_wt` 执行 `git merge --no-edit <base>`（`<base>` 为冻结 `base_ref` 的短分支名），然后调 `bbx_review` 实跑集成门禁并对同一 SHA 取证。上游触及 `protect` 时交回主控。上轮同版本审查为意图对齐的 `PASS`、本次只做干净同步、两侧变更文件零交集且通过门禁时，省略 `focus` 的复验可返回 `skipped_llm: true`。纯汇总树干的总门禁审查由运行时依据已审合流链决定是否跳过模型。同步复验沿用当前窗口和分支累计额度。
+子分支可快进或分叉后改动文件零交集时由主控直接合回。收到 `MERGE_OVERLAP_REQUIRES_SYNC` 或树干需同步主干时，按主控要求在 `child_wt` 执行 `git merge --no-edit <base>`（`<base>` 为冻结 `base_ref` 的短分支名）。上游触及 `protect` 时交回主控。同步后子分支重验盒内门禁，树干重调 `bbx_review`，仅运行时可判定 `skipped_llm: true`。同步复验沿用当前窗口和分支累计额度。
