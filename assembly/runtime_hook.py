@@ -32,6 +32,7 @@ _COMMAND_OUTPUT_MARKER_RE = re.compile(r"(?:^|\r?\n)Command output:\r?\n", re.MU
 _EXIT_CODE_RE = re.compile(r"(?:^|\r?\n)Command exited with code (-?\d+)\.", re.MULTILINE)
 _PLAN_SLASH_RE = re.compile(r"(?:^|\s)/(?:grill-me|plan|bbx-plan-max)\b")
 _NON_PLAN_ARTIFACTS = frozenset({"walkthrough.md", "task.md"})
+_AGY_TRANSCRIPT_NAMES = frozenset({"transcript.jsonl", "transcript_full.jsonl"})
 
 
 def unwrap_host_command_output(raw: str) -> tuple[str, int | None]:
@@ -361,7 +362,7 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
     ws = _extract_workspace(payload) or str(payload.get("cwd") or "").strip()
     canon_ws = _canon_path_if_exists(ws)
     # Planner usage is independent of plan artifacts and session pointer deduplication.
-    if Path(transcript_path).name == "transcript.jsonl":
+    if Path(transcript_path).name in _AGY_TRANSCRIPT_NAMES:
         try:
             for event in iter_agy_events(transcript_path, session_id=conv_id, workspace=canon_ws):
                 safe_append_event(rt.ledger, event)

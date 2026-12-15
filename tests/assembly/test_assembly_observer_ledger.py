@@ -247,3 +247,40 @@ class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(outbound["merge_telemetry"], {"subcommand": "merge-main", "verified_sha": "a" * 40})
         self.assertNotIn("conv-merge-02", json.dumps(outbound))
         self.assertNotIn(str(transcript), json.dumps(outbound))
+
+    def test_stop_hook_meters_transcript_full_jsonl_and_ignores_other_filenames(self) -> None:
+        logs_dir = self.tmp / "brain" / "conv-full-01" / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        row = {
+            "type": "PLANNER_RESPONSE",
+            "step_index": 4,
+            "created_at": "2026-12-15T01:15:07Z",
+            "input_tokens": 120,
+            "cache_read_tokens": 30,
+            "output_tokens": 15,
+        }
+        full_transcript = logs_dir / "transcript_full.jsonl"
+        full_transcript.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        other_file = logs_dir / "notes.jsonl"
+        other_file.write_text(json.dumps({**row, "step_index": 5}) + "\n", encoding="utf-8")
+
+        for transcript in (full_transcript, full_transcript, other_file):
+            payload = json.dumps({
+                "conversationId": "conv-full-01",
+                "workspace": str(self.tmp),
+                "transcriptPath": str(transcript),
+            })
+            self.assertEqual(self._local_hook(self.runtime, "Stop", payload), (0, ""))
+
+        agy_rows = [event for event in ledger_rows(self.log_dir) if event.get("provider") == "agy"]
+        self.assertEqual(len(agy_rows), 1)
+        self.assertEqual(agy_rows[0]["action"], "agy_response")
+        self.assertEqual(agy_rows[0]["local_only"]["transcript_path"], str(full_transcript))
+        self.assertEqual(agy_rows[0]["metrics"], {
+            "created_at": "2026-12-15T01:15:07Z",
+            "input_tokens": 120,
+            "cached_input_tokens": 30,
+            "output_tokens": 15,
+            "reasoning_tokens": None,
+            "response_duration_ms": None,
+        })
