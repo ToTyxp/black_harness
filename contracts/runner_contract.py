@@ -6,17 +6,18 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, cast
 
-from .guard_contract import RpcApprovalDecision, RpcApprovalRequest
+from .guard_contract import (
+    RpcApprovalDecision, RpcApprovalRequest, SandboxMode, TurnRole, TurnSandboxPolicy, TurnSandboxRequest,
+)
 from .model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_WORKER_EFFORT,
     DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, escalate_role_effort, validate_role_effort,
     VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS, resolve_role_turn_policy,
 )
 
-SandboxMode = Literal["readonly", "cow", "worktree"]
-
 ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
 SeatbeltDenyLookup = Callable[[Optional[Path]], frozenset[str]]
+TurnSandboxResolver = Callable[[TurnSandboxRequest], TurnSandboxPolicy]
 CancelCheck = Callable[[], bool]
 
 MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC = 1.5
@@ -172,7 +173,8 @@ class TurnRequest:
     repo: str
     prompt: str
     sandbox: SandboxMode = "readonly"
-    role: Literal["exec", "review", "worker"] = field(default="exec", kw_only=True)
+    role: TurnRole = field(default="exec", kw_only=True)
+    graph_dir: Optional[str] = field(default=None, kw_only=True)
     model: Optional[str] = None
     effort: Optional[str] = None
     instructions: Optional[str] = None
