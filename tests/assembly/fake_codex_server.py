@@ -176,7 +176,10 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                 "state": "blocked", "summary": "No target specified", "assumptions": [], "deliverables": [],
             })
         elif "ALIGNED_REVIEW" in prompt_text:
-            out_text = json.dumps({"verdict": "PASS", "intent_aligned": True})
+            out_text = json.dumps({
+                "verdict": "PASS", "intent_aligned": True, "problem_summary": "Aligned review.",
+                "issues": [], "assumptions": [], "open_items": [],
+            })
         elif "COW_MUTATE_PROBE" in prompt_text:
             (cwd / "cow_probe.txt").write_text("mutated-in-cow\n", encoding="utf-8")
             out_text = "COW_OK"
