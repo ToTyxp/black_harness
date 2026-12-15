@@ -281,7 +281,7 @@ class ReviewEngineExam(TestCase):
         self.assertFalse(receipt["frozen_objective_reviewed"])
 
     def test_incremental_binds_delta_prior_and_targeted_focus(self):
-        review = self.history()
+        review = self.history(review_mode="trunk_final")
         receipt, code = self.run_review(review, focus="Verify the fix")
         self.assertEqual((code, receipt["review_mode"], receipt["prior_reviewed_sha"]), (0, "incremental", PRIOR))
         scope = self.prompt()["scope"]
@@ -293,7 +293,7 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(self.run_review(synced)[0]["review_mode"], "incremental")
 
     def test_incremental_requires_every_piece_of_prior_evidence(self):
-        review = self.history()
+        review = self.history(review_mode="trunk_final")
         last = review.reviews[-1]
         for change in (
             {"reviews": ()}, {"contract_version": 3}, {"incremental_ancestor_valid": False},
@@ -317,7 +317,7 @@ class ReviewEngineExam(TestCase):
     def test_plan_bytes_invalidate_reuse_even_at_same_path_and_version(self):
         plan = self.root / "plan.md"
         plan.write_bytes(b"v1")
-        review = self.history(plan_sha256=sha256(plan.read_bytes()).hexdigest())
+        review = self.history(review_mode="trunk_final", plan_sha256=sha256(plan.read_bytes()).hexdigest())
         review = replace(review, contract=replace(self.contract, plan=str(plan)))
         self.assertEqual(self.run_review(review)[0]["review_mode"], "incremental")
         plan.write_bytes(b"v2")
@@ -379,7 +379,7 @@ class ReviewEngineExam(TestCase):
             (PASS, {"main_base_sha": "d" * 40}),
         ):
             with self.subTest(report=report, changes=changes):
-                review = replace(self.history(report, **changes), main_base_sha="d" * 40,
+                review = replace(self.history(report, review_mode="trunk_final", **changes), main_base_sha="d" * 40,
                                  zero_overlap_sync_proven=True)
                 result, _ = self.run_review(review)
                 self.assertFalse(result["gate_only_refresh"])
@@ -404,6 +404,20 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(result["review_mode"], "trunk_final")
         for kwargs in ({"focus": "check this"}, {"protect": ("extra",)}):
             self.assertEqual(self.run_review(tree, **kwargs)[0]["review_mode"], "trunk_seam")
+
+    def test_modeless_trunk_pass_and_derived_delta_cannot_authorize_reuse(self):
+        history = self.history(PASS, review_mode=None)
+        root = history.reviews[0]
+        delta = replace(root, round=2, review_mode="incremental", prior_reviewed_sha=PRIOR)
+        for rows in ((root,), (root, delta)):
+            for synced in (False, True):
+                with self.subTest(round=len(rows), synced=synced):
+                    review = replace(history, reviews=rows, zero_overlap_sync_proven=synced,
+                                     main_base_sha="d" * 40 if synced else BASE)
+                    receipt, _ = self.run_review(review)
+                    self.assertEqual(receipt["review_mode"], "trunk_final")
+                    self.assertIsNone(receipt["prior_reviewed_sha"])
+                    self.assertEqual(self.prompt()["scope"]["diff_range"], f"{review.main_base_sha}...{HEAD}")
 
     def test_aggregate_pass_and_derived_delta_cannot_authorize_sync(self):
         history = self.history(PASS, review_mode="gate_only_skip", gate_only_refresh=True, merged_child_count=1)
@@ -556,7 +570,8 @@ class ReviewEngineExam(TestCase):
     def test_pending_child_items_require_review_even_with_a_prior_blocker(self):
         child = self.child(report={**PASS, "open_items": ["verify integration"]})
         for report, mode in ((BLOCKED, "trunk_final"), (PASS, "trunk_seam")):
-            tree = replace(self.history(report), merged_children_chain_valid=True, merged_children=(child,),
+            tree = replace(self.history(report, review_mode="trunk_final"),
+                           merged_children_chain_valid=True, merged_children=(child,),
                            trunk_direct_commit_files=("b.py",))
             self.assertEqual(self.run_review(tree)[0]["review_mode"], mode)
             scope = self.prompt()["scope"]

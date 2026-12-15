@@ -52,8 +52,7 @@ def review_status(repo, snapshot, head_sha, base_sha):
         # A second child can append a report without advancing the trunk tip.
         if review.merged_child_count != len(snapshot.merged_children):
             return "UNREVIEWED"
-        if ((review.review_mode is not None or review.gate_only_refresh)
-                and not has_frozen_objective_evidence(snapshot.contract, review, snapshot.reviews)):
+        if not has_frozen_objective_evidence(snapshot.contract, review, snapshot.reviews):
             return "UNREVIEWED"
     # Child reviews bind both tips. The merge checks disjoint paths before reusing them.
     if (base_sha is None or review.base_ref != snapshot.contract.base_ref

@@ -217,10 +217,32 @@ class OccBranchReviewArchiveExam(OccTestBase):
             with self.assertRaises(BbxError):
                 engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": "true"})
             self.assertEqual(status(), "UNREVIEWED")
-            engine.commit_branch_review(self.repo, review, report)
+            engine.commit_branch_review(self.repo, review, report, review_mode="trunk_final",
+                                        frozen_objective_reviewed=True)
         self.assertEqual(status(), "FRESH")
         command(child, "commit", "--allow-empty", "-m", "Move child")
         self.assertEqual(status(), "HEAD_ADVANCED")
+
+    def test_modeless_trunk_pass_and_derived_delta_cannot_authorize_merge(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Review", gate="test -f base.txt", agy_session_dir=str(self.root))
+        engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        report = {"verdict": "PASS", "intent_aligned": True}
+        for mode, name in ((None, "feature.txt"), ("incremental", "extra.txt")):
+            with self.subTest(mode=mode):
+                (child / name).write_text("change\n", encoding="utf-8")
+                commit_paths(child, "Add " + name, name)
+                with engine.open_branch_review(self.repo, "delivery") as review:
+                    engine.commit_branch_review(
+                        self.repo, review, report, review_mode=mode, frozen_objective_reviewed=True,
+                        prior_reviewed_sha=review.prior_reviewed_sha,
+                    )
+                self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
+                with self.assertRaises(BbxError) as denied:
+                    engine.merge_main(self.repo, "delivery", review.head_sha)
+                self.assertEqual(denied.exception.code, "DELIVERY_REVIEW_REQUIRED")
+                self.assertEqual(_git.head(self.repo), self.base)
 
     def test_reviews_pin_both_oids_and_append_with_cas(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -240,7 +262,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
         command(child, "commit", "--allow-empty", "-m", "Move child")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertEqual(review.prior_review, first.out_path)
-            second = engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
+            second = engine.commit_branch_review(self.repo, review, report, review_mode="trunk_final",
+                                                 frozen_objective_reviewed=True)
 
         (self.repo / "src/protected.txt").write_text("main\n", encoding="utf-8")
         command(self.repo, "commit", "-am", "Advance main")
@@ -282,7 +305,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertEqual(status(), "HEAD_ADVANCED")
         with engine.open_branch_review(self.repo, "delivery") as review:
             with ThreadPoolExecutor(2) as workers:
-                attempts = [workers.submit(engine.commit_branch_review, self.repo, review, report) for _ in range(2)]
+                attempts = [workers.submit(engine.commit_branch_review, self.repo, review, report,
+                                           review_mode="trunk_final", frozen_objective_reviewed=True)
+                            for _ in range(2)]
             [published] = [job.result() for job in attempts if job.exception() is None]
             [rejected] = [job.exception() for job in attempts if job.exception() is not None]
             self.assertEqual(published.round, 3)
@@ -432,7 +457,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
         snapshot_data = json.loads(snapshot_path.read_bytes())
         del snapshot_data["review_evidence"]
         write_json(snapshot_path, snapshot_data)
-        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertTrue(review.base_refresh_only)

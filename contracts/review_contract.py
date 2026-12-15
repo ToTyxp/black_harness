@@ -88,7 +88,7 @@ def has_frozen_objective_evidence(
         return (
             record.frozen_objective_reviewed is True
             and not record.gate_only_refresh
-            and record.review_mode in ("trunk_final", "trunk_seam", None)
+            and record.review_mode in ("trunk_final", "trunk_seam")
         )
     if not contract.plan or not contract.goal.strip():
         return record.frozen_objective_reviewed is True
