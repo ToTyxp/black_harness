@@ -92,15 +92,15 @@ def _check_signature(public, actual):
 def _contract_ports(source, file):
     # Retain only public signatures, releasing unrelated policy and data classes.
     ports = {}
-    for cls in ast.parse(source, file).body:
+    for cls in _parse(source, file, declarations=True).body:
         if (isinstance(cls, ast.ClassDef) and cls.name.endswith("Port")
                 and any(_name(base) == "Protocol" for base in cls.bases)):
             ports[cls.name] = {fn.name: _signature(fn) for fn in cls.body if isinstance(fn, _FUNCTION)}
     return ports
 
 
-# Only box declarations participate in signature checks. Elide indented function
-# bodies before parsing, retaining line numbers, decorators, bases and class aliases.
+# Signature and metadata checks only need declarations. Preserve line numbers,
+# decorators, bases and aliases when eliding indented function bodies.
 _BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=indent)[ \t)][^\n]*?)*?:)"
                    r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
 
@@ -361,6 +361,8 @@ def scan_repository(root: Path) -> list[Finding]:
                               "use bbx status --observer"))
     for path in sources(root):
         file = path.relative_to(root).as_posix()
+        if file.startswith("vocab/") or (file.startswith("contracts/") and not file.endswith("_contract.py")):
+            continue
         try:
             source = path.read_text(encoding="utf-8")
             if file.startswith(("assembly/", "boxes/")):
@@ -374,7 +376,7 @@ def scan_repository(root: Path) -> list[Finding]:
                         boxes[file] = source, declarations
                 elif file.startswith("assembly/"):
                     assembly[file] = source
-                elif file.startswith("contracts/") and file.endswith("_contract.py") and "Port" in source:
+                elif file.startswith("contracts/") and "Port" in source:
                     ports.update(_contract_ports(source, file))
         except (OSError, ValueError, SyntaxError) as exc:
             issues.append(Finding(file, getattr(exc, "lineno", 1), f"cannot scan source: {exc}", _FIX))
@@ -390,7 +392,7 @@ def scan_repository(root: Path) -> list[Finding]:
         try:
             relevant = any(marker in source for marker in markers)
             if relevant or file == _MCP:
-                tree = _parse(source, file)
+                tree = _parse(source, file, declarations=not relevant)
                 if relevant:
                     trees[file] = tree
                 if file == _MCP:
