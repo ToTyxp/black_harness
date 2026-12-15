@@ -28,11 +28,26 @@ class CodexGuardTests(unittest.TestCase):
         verdict = self.guard.inspect_codex_tool(request, subagent=child, branch_binding=self.binding)
         self.assertIsNone(verdict.identity)
         self.assertNotEqual(verdict.action, "allow")
+        if verdict.action in {"deny", "ask", "force_ask"}:
+            self.assertTrue(verdict.rule.startswith("guard:host."), verdict)
         self.assertEqual(self.guard.authenticate(request).kind, "untrusted")
         return verdict.action
 
     def shell(self, source, **options):
         return self.inspect("Bash", {"command": source}, **options)
+
+    def test_codex_rules_identify_confirmation_path_and_role(self):
+        for command, child, rule in (
+            ("git push", False, "confirm_command"),
+            (shlex.join([*self.cli, "gc", ".", "--apply"]), False, "confirm_command"),
+            ("cat ~/.netrc", False, "protected_path"),
+            (f"touch {WORKTREE_ROOT_PREFIX}project/run/wt-one/out", False, "slice_write"),
+            (shlex.join([*self.cli, "exec", ".", "--prompt-text", "inspect"]), True, "bbx_role_denied"),
+        ):
+            with self.subTest(command=command):
+                req = HostToolRequest("Bash", {"command": command}, cwd=str(self.repo), workspace=str(self.repo))
+                verdict = self.guard.inspect_codex_tool(req, subagent=child, branch_binding=self.binding)
+                self.assertEqual(verdict.rule, "guard:host." + rule)
 
     def test_branch_requires_explicit_coordinator_and_project_for_cli_and_mcp(self):
         for root, owner, expected in (

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -12,6 +12,8 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Literal
+
+from contracts.guard_contract import TurnSandboxPolicy, get_guard_policy
 
 from ._git_scan import git_invocation, git_overrides
 from ._segment import ParsedSegment, parse_segment, program_name
@@ -29,10 +31,11 @@ from .shell_guard import (
 )
 
 
-ASK_BBX = frozenset({"update-spec"})
-FORCE_ASK_BBX = frozenset({"merge-main"})
-_RELEASE_SCRIPTS = frozenset({"publish-release.sh", "publish-plugin-release.sh"})
-_HOST_PROGRAMS = frozenset({"sudo", "su", "launchctl", "security", "osascript"})
+_CONFIRM = get_guard_policy().host_confirmation
+ASK_BBX = frozenset(_CONFIRM.ask_bbx)
+FORCE_ASK_BBX = frozenset(_CONFIRM.force_ask_bbx)
+_RELEASE_SCRIPTS = frozenset(_CONFIRM.release_scripts)
+_HOST_PROGRAMS = frozenset(_CONFIRM.host_programs)
 _REMOVAL = frozenset({"rm", "rmdir"})
 _WRITE_COMMANDS = _REMOVAL | frozenset({
     "mv", "cp", "chmod", "chown", "chgrp", "mkdir", "mktemp", "touch", "tee", "ln", "unlink", "dd", "truncate",
@@ -45,10 +48,7 @@ _SLICE_READONLY_PROGRAMS = frozenset({
 })
 _GIT_LOCATION_OPTIONS = frozenset({"--git-dir", "--work-tree"})
 _GIT_EXEC_OPTIONS = frozenset({"--ext-diff", "--textconv", "--output", "--exec", "--exec-path"})
-_GIT_FORCE_ASK_SUBCOMMANDS = frozenset({
-    "merge", "pull", "rebase", "cherry-pick", "reset", "update-ref", "read-tree", "am",
-    "filter-branch", "filter-repo", "replace",
-})
+_GIT_FORCE_ASK_SUBCOMMANDS = frozenset(_CONFIRM.git_force_ask_subcommands)
 _FEATURE_BRANCH_PREFIX = "refs/heads/feat/"
 _SAFE_MERGE_FLAGS = frozenset({
     "--ff-only", "--no-ff", "--ff", "--no-edit", "--commit", "--no-commit", "--stat", "--no-stat",
@@ -155,6 +155,17 @@ class CommandCheck:
     ask: bool = False
     confirm_reasons: tuple[str, ...] = ()
     ask_reasons: tuple[str, ...] = ()
+    rule: str = ""
+
+
+def force_ask_flag(command: str, args: Mapping | tuple[str, ...]) -> str:
+    for flag in _CONFIRM.force_ask_bbx_flags.get(command, ()):
+        if isinstance(args, Mapping):
+            if flag.removeprefix("--").replace("-", "_") in args:
+                return flag
+        elif any(word.partition("=")[0] == flag for word in args):
+            return flag
+    return ""
 
 
 def _merge_reasons(*groups: tuple[str, ...]) -> tuple[str, ...]:
@@ -382,8 +393,8 @@ def _confirmation_reason(
             return "git commit --amend" if git_subcommand == "commit" else f"git {git_subcommand}"
     if bbx_subcommand in FORCE_ASK_BBX:
         return f"bbx {bbx_subcommand}"
-    if bbx_subcommand == "gc" and "--apply" in parsed.script[2:]:
-        return "bbx gc --apply"
+    if flag := force_ask_flag(bbx_subcommand, parsed.script[2:]):
+        return f"bbx {bbx_subcommand} {flag}"
     return ""
 
 
@@ -890,6 +901,50 @@ def _redirect_denial(
     return ""
 
 
+_RPC_LOCAL_GIT = _CHILD_GIT_WRITES | {
+    "switch", "checkout", "branch", "bisect", "read-tree", "update-ref", "rm", "mv", "clean", "stash",
+}
+_RPC_PROGRAMS = _SLICE_READONLY_PROGRAMS.union(_CHILD_WRITE_FLAGS) | {
+    "cd", "jq", "cut", "tr", "sort", "uniq",
+}
+
+
+def _rpc_command_denial(parsed: ParsedSegment, policy: TurnSandboxPolicy) -> CommandCheck | None:
+    program, segment = parsed.program, parsed.segment
+    if program == "jj" and not policy.allow_jj:
+        return CommandCheck("The host OCC manages the workspace. Do not run jj.", rule="guard:rpc.jj_denied")
+    if program == "git":
+        subcommand = parsed.git_subcommand
+        if (
+            subcommand not in _GIT_READ and (not policy.allow_git_write or subcommand not in _RPC_LOCAL_GIT)
+            or any(option.directory is None for option in git_overrides(parsed.git_options))
+            or _git_external_option(parsed.git_args)
+            or subcommand == "cat-file" and _flag_present(parsed.git_args, frozenset({"--filters", "--follow-symlinks"}))
+        ):
+            return CommandCheck(
+                "Git operation is outside this turn. Workers must report changes in deliverables.",
+                rule="guard:rpc.git_write_denied",
+            )
+        if subcommand == "bisect" and "run" in parsed.git_args:
+            return CommandCheck("Cannot approve external bisect commands.", rule="guard:rpc.escalation_denied")
+    if (
+        not segment.literal or segment.assignments or segment.separator not in _CONTROL
+        or segment.words != parsed.words or parsed.words and "/" in parsed.words[0]
+        or program and program not in _RPC_PROGRAMS and program not in {"git", "jj"} and not parsed.nested_shell
+        or parsed.nested_shell and len(parsed.args) != 2
+        or any(arg.startswith("-") and "/" in arg.partition("=")[0] for arg in parsed.args)
+        or program == "find" and _flag_present(parsed.args, _FIND_MUTATING_ACTIONS)
+        or program == "rg" and _flag_present(parsed.args, _RG_EXEC_OPTIONS)
+        or program == "file" and any(arg.startswith("-") for arg in parsed.args)
+        or program == "sort" and any(arg.startswith(("--compress", "-o")) for arg in parsed.args)
+        or program == "uniq" and len(parsed.args) > 1
+        or program in {"printf", "test", "["} and "-v" in parsed.args
+        or any(not word or "<<" in op for op, word in segment.redirects)
+    ):
+        return CommandCheck("Command cannot be confined to the turn policy.", rule="guard:rpc.escalation_denied")
+    return None
+
+
 def _worker_denial(
     parsed: ParsedSegment, paths: ProtectedPaths, boundary: str, readonly: bool, writes: bool, requires_approval: bool,
 ) -> str:
@@ -898,12 +953,12 @@ def _worker_denial(
     if requires_approval or parsed.bbx:
         return "This command requires the coordinator or a direct, bound BBX invocation."
     if program in _REMOVAL:
-        root = boundary or paths.checkout
+        roots = paths.turn.writable_roots if paths.turn else (boundary or paths.checkout,)
         operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
         for operand in operands:
             target = absolute(operand, parsed.command_cwd, paths.home)
-            if not contained(target, root) or os.path.realpath(target) == os.path.realpath(root):
-                return "Removal must target a child of the checkout."
+            if not any(contained(target, root) and os.path.realpath(target) != os.path.realpath(root) for root in roots):
+                return "Removal must target a child of a writable root."
     if readonly and (
         not segment.literal
         or segment.separator not in _CONTROL
@@ -934,36 +989,46 @@ def _check_segment(
     head_uncertain: bool = False,
 ) -> tuple[CommandCheck, tuple[str, ...]]:
     here = (cwd,)
+    rpc_policy = paths.turn
+    path_rule = "guard:rpc.outside_turn_sandbox" if rpc_policy else "guard:host.protected_path"
     words, directories = visible_execution(segment)
     command_cwd = cwd
     for directory in directories:
         command_cwd = absolute(os.path.expandvars(directory), command_cwd, paths.home)
         if reason := _path_denial(command_cwd, paths, boundary, worker):
-            return CommandCheck(reason), here
+            return CommandCheck(reason, rule=path_rule), here
     parsed = parse_segment(segment, words, command_cwd, paths)
     program, args = parsed.program, parsed.args
+    if rpc_policy and (denial := _rpc_command_denial(parsed, rpc_policy)):
+        return denial, here
     if parsed.bbx and paths.require_direct_bbx:
-        return CommandCheck("Run BBX directly from the installed runtime as a separate command."), here
+        return CommandCheck(
+            "Run BBX directly from the installed runtime as a separate command.", rule="guard:host.bbx_role_denied",
+        ), here
     bbx_subcommand = parsed.bbx_subcommand
     ask_reasons = (f"bbx {bbx_subcommand}",) if bbx_subcommand in ASK_BBX else ()
     try:
         git_cwd, safe_git_options = _git_cwd(parsed.git_options, command_cwd, paths, boundary, worker, readonly)
     except ValueError as exc:
-        return CommandCheck(str(exc)), here
+        return CommandCheck(str(exc), rule=path_rule), here
     confirm_reason = _confirmation_reason(parsed, paths, worker, git_cwd, head_uncertain=head_uncertain)
     confirm_reasons = (confirm_reason,) if confirm_reason else ()
     if reason := _path_denial(cwd, paths, boundary, worker):
-        return CommandCheck(reason), here
+        return CommandCheck(reason, rule=path_rule), here
     writes = _writes_files(parsed)
+    if rpc_policy and writes and (
+        not rpc_policy.writable_roots or program == "git" and not contained(git_cwd, rpc_policy.cwd)
+    ):
+        return CommandCheck("Write outside the turn sandbox.", rule=path_rule), here
     if branch_lead_mode:
         try:
             reason = _branch_segment_denial(
                 parsed, boundary, paths, branch_lead_mode, protected_globs, writes, branch_base_ref,
             )
         except (OSError, ValueError) as exc:
-            return CommandCheck(str(exc)), here
+            return CommandCheck(str(exc), rule="guard:host.branch_protect"), here
         if reason:
-            return CommandCheck(reason), here
+            return CommandCheck(reason, rule="guard:host.branch_protect"), here
     nested_shell = parsed.nested_shell
     slice_write = (
         paths.protect_slice_worktrees and bool(program) and program not in {"cd", "cp"}
@@ -971,12 +1036,22 @@ def _check_segment(
         and not (nested_shell and depth < NESTED_SHELL_MAX_DEPTH)
         and not _slice_readonly(program, args, writes, parsed.git_subcommand, parsed.git_args, safe_git_options)
     )
-    if reason := _operand_denial(
-        parsed, cwd, git_cwd, paths, boundary, worker, writes=writes, slice_write=slice_write,
-    ):
-        return CommandCheck(reason), here
+    # A literal nested script has its own parser and frozen environment below.
+    if not (rpc_policy and nested_shell):
+        if reason := _operand_denial(
+            parsed, cwd, git_cwd, paths, boundary, worker, writes=writes, slice_write=slice_write,
+        ):
+            return CommandCheck(reason, rule=path_rule), here
+    if rpc_policy and program in _CHILD_WRITE_FLAGS:
+        try:
+            for target in _branch_write_targets(program, args, command_cwd, boundary, paths):
+                if paths.touches(target, include_ancestors=True, write=True):
+                    return CommandCheck("File command leaves the turn sandbox.", rule=path_rule), here
+        except ValueError:
+            return CommandCheck("Cannot verify file command targets.", rule="guard:rpc.escalation_denied"), here
     if reason := _redirect_denial(segment, cwd, paths, boundary, worker, readonly, branch_lead_mode, protected_globs):
-        return CommandCheck(reason), here
+        rule = "guard:host.branch_protect" if reason == _BRANCH_GLOB_DENY else path_rule
+        return CommandCheck(reason, rule=rule), here
     if nested_shell and depth >= NESTED_SHELL_MAX_DEPTH:
         if worker:
             return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
@@ -985,7 +1060,7 @@ def _check_segment(
         nested = inspect_shell(
             split_commands(args[1], paths.home), command_cwd, paths, source=args[1],
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
-            head_uncertain=head_uncertain,
+            head_uncertain=head_uncertain, rpc_policy=rpc_policy,
         )
         if nested.denied:
             return nested, here
@@ -1004,7 +1079,7 @@ def _check_segment(
     if program == "cd":
         operands = args[1:] if args[:1] == ("--",) else args
         if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
-            if boundary or readonly:
+            if boundary or readonly or rpc_policy:
                 return CommandCheck("Working directory cannot be determined."), here
             slice_destinations = tuple(
                 candidate for operand in operands if not operand.startswith("-")
@@ -1014,7 +1089,7 @@ def _check_segment(
             return result, here + slice_destinations
         cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
         if reason := _path_denial(cwd, paths, boundary, worker):
-            return CommandCheck(reason), here
+            return CommandCheck(reason, rule=path_rule), here
         return result, (cwd if worker else os.path.normpath(cwd),)
     return result, here
 
@@ -1078,11 +1153,11 @@ def _bind_assignment(word: str, bindings: dict[str, str], home: Path) -> None:
 
 
 def _bound_segments(
-    source: str, segments: list[ShellCommand], home: Path,
+    source: str, segments: list[ShellCommand], home: Path, *, env: Mapping[str, str] | None = None,
 ) -> Iterator[set[tuple[ShellCommand, bool]]]:
     """Expand the visible words under each possible set of shell bindings."""
     tokens = iter(_TOKEN.finditer(source))
-    states: set[tuple[tuple[frozenset[tuple[str, str]], ...], bool | None]] = {((frozenset(),), None)}
+    states: set[tuple[tuple[frozenset[tuple[str, str]], ...], bool | None]] = {((frozenset((env or {}).items()),), None)}
     start = 0
     previous = ""
     for segment in segments:
@@ -1152,8 +1227,14 @@ def inspect_shell(
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,
+    rpc_policy: TurnSandboxPolicy | None = None,
 ) -> CommandCheck:
     """Check visible commands under possible working directories and bindings."""
+    if rpc_policy is not None:
+        worker = True
+        readonly = not rpc_policy.writable_roots
+        if paths.turn is not rpc_policy:
+            paths = ProtectedPaths.for_turn(paths.home, rpc_policy)
     if branch_lead_mode == "child_wt":
         git_writes = []
         other_writes = False
@@ -1181,7 +1262,8 @@ def inspect_shell(
     confirm_reasons: tuple[str, ...] = ()
     ask_reasons: tuple[str, ...] = ()
     visible = (
-        _bound_segments(source, segments, paths.home) if not worker and source is not None
+        _bound_segments(source, segments, paths.home, env=rpc_policy.env_set if rpc_policy else None)
+        if (not worker or rpc_policy) and source is not None
         else ({(segment, False)} for segment in segments)
     )
     segment_variants = list(zip(segments, visible))

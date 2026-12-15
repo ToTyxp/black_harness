@@ -1,21 +1,20 @@
-"""Evaluate Codex approval requests against the worker security policy."""
+"""Evaluate Codex approvals against the same immutable policy as the turn profile."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
 import os
 from pathlib import Path
 import shlex
 
 from contracts.guard_contract import (
     RPC_APPROVAL_METHODS, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL,
-    RpcApprovalDecision, RpcApprovalRequest,
+    RpcApprovalDecision, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest,
 )
 
 from .command_policy import inspect_shell
-from .defaults import APPROVAL_POLICY_MAX_BYTES
-from .policy import ProtectedPaths, absolute, contained, path_forms, worker_readonly_paths, worker_seatbelt_denied_paths
+from .policy import ProtectedPaths, absolute, contained
+from .sandbox import resolve_turn_sandbox
 from .shell_guard import SHELL_EVAL, SHELLS, split_commands
 
 
@@ -31,122 +30,139 @@ def _list(value: object) -> list | tuple:
     return value
 
 
+def _path(value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise ValueError("RPC path is malformed")
+    return value
+
+
 def _command(value: object) -> str:
     if isinstance(value, str):
         return value
     argv = _list(value)
-    if not argv or not all(isinstance(arg, str) for arg in argv):
+    if not argv or not all(isinstance(arg, str) for arg in argv) or not argv[0].strip():
         raise ValueError("RPC command is malformed")
-    if len(argv) == 3 and os.path.basename(argv[0]) in SHELLS and SHELL_EVAL.fullmatch(argv[1]):
+    if (len(argv) == 3 and os.path.dirname(argv[0]) in ("", "/bin", "/usr/bin")
+            and os.path.basename(argv[0]) in SHELLS and SHELL_EVAL.fullmatch(argv[1])):
         return argv[2]
     return shlex.join(argv)
 
 
 def _file_changes(params: Mapping) -> list[str]:
     paths = []
-    for path, change in _mapping(params.get("fileChanges", {})).items():
-        paths.append(path)
-        change = _mapping(change)
-        for key in ("move_path", "movePath", "newPath", "oldPath"):
-            if change.get(key) is not None:
-                paths.append(change[key])
-    if params.get("grantRoot") is not None:
-        paths.append(params["grantRoot"])
+    changes = list(_mapping(params.get("fileChanges", {})).items())
+    for raw in _list(params.get("changes", [])):
+        change = _mapping(raw)
+        changes.append((change.get("path"), change))
+    for path, raw in changes:
+        paths.append(_path(path))
+        change = _mapping(raw)
+        kind = change.get("kind", {})
+        for entry in (change, {} if isinstance(kind, str) else _mapping(kind)):
+            for key in ("move_path", "movePath", "newPath", "oldPath"):
+                if entry.get(key) is not None:
+                    paths.append(_path(entry[key]))
     return paths
 
 
-def _permission_paths(permissions: Mapping, *, readonly: bool) -> list[tuple[str, bool]]:
+def _permission_paths(permissions: Mapping) -> list[tuple[str, bool]]:
     if permissions.keys() - {"fileSystem", "network"}:
         raise ValueError("Unsupported RPC permissions")
-    if readonly and permissions.get("network"):
-        raise ValueError("Read-only approvals cannot grant network permissions")
-    filesystem = _mapping(permissions.get("fileSystem") or {})
+    if permissions.get("fileSystem") is None:
+        return []
+    filesystem = _mapping(permissions["fileSystem"])
     if filesystem.keys() - {"read", "write", "entries"}:
         raise ValueError("Unsupported file system permissions")
-    reads = _list(filesystem.get("read") or [])
-    writes = _list(filesystem.get("write") or [])
-    paths = [(path, False) for path in reads] + [(path, True) for path in writes]
-    if readonly and writes:
-        raise ValueError("Read-only approvals cannot grant write permissions")
-    for raw_entry in _list(filesystem.get("entries") or []):
+    paths = []
+    for key in ("read", "write"):
+        if filesystem.get(key) is not None:
+            paths.extend((_path(path), key == "write") for path in _list(filesystem[key]))
+    entries = filesystem.get("entries")
+    for raw_entry in _list(entries if entries is not None else []):
         entry = _mapping(raw_entry)
         spec = _mapping(entry.get("path"))
-        if spec.get("type") not in (None, "path"):
-            raise ValueError("RPC permission needs an explicit file system path")
-        write = entry.get("access") != "read"
-        if readonly and write:
-            raise ValueError("Read-only approvals require read access")
-        paths.append((spec.get("path"), write))
+        if spec.get("type") not in (None, "path") or entry.get("access") not in ("read", "write"):
+            raise ValueError("RPC permission needs explicit file system access")
+        paths.append((_path(spec.get("path")), entry["access"] == "write"))
     return paths
 
 
-def _custom_roots(config: Path | None, checkout: str, home: Path) -> set[str]:
-    if config is None:
-        return set()
-    try:
-        fd = os.open(config / "approval_policy.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return set()
-    with os.fdopen(fd, "rb") as stream:
-        raw = stream.read(APPROVAL_POLICY_MAX_BYTES + 1)
-    if len(raw) > APPROVAL_POLICY_MAX_BYTES:
-        raise ValueError("RPC approval policy is too large")
-    settings = _mapping(json.loads(raw))
-    return {form for path in _list(settings.get("deny_roots", [])) for form in path_forms(absolute(path, checkout, home))}
+def _turn_policy(req: RpcApprovalRequest) -> TurnSandboxPolicy:
+    if req.sandbox_policy is not None:
+        return req.sandbox_policy
+    return resolve_turn_sandbox(TurnSandboxRequest(
+        role=req.role, sandbox=req.sandbox, cwd=req.cwd, repo=req.repo,
+        config_dir=req.config_dir or None, turn_tmp=req.turn_tmp or None, graph_dir=req.graph_dir or None,
+    ))
 
 
-def _approval_reason(req: RpcApprovalRequest) -> str:
+_OUTSIDE = RpcApprovalDecision(
+    False, "RPC request touches a protected or out-of-bounds path.", "guard:rpc.outside_turn_sandbox",
+)
+_NETWORK = RpcApprovalDecision(False, "Network access is disabled for this turn.", "guard:rpc.network_denied")
+
+
+def _evaluate(req: RpcApprovalRequest) -> RpcApprovalDecision:
     if req.method not in RPC_APPROVAL_METHODS:
-        return "Unsupported RPC approval method."
-    if req.readonly and req.method == RPC_FILE_CHANGE_APPROVAL:
-        return "Read-only sessions cannot approve file changes."
-    if not req.cwd and not req.repo:
-        return "RPC approval needs a checkout path."
-    home = Path.home()
-    checkout = absolute(req.cwd or req.repo, os.getcwd(), home)
-    config = Path(absolute(req.config_dir, checkout, home)) if req.config_dir else None
-    roots = worker_seatbelt_denied_paths(config, home=home) | _custom_roots(config, checkout, home)
-    if req.repo:
-        repo = absolute(req.repo, checkout, home)
-        if not contained(checkout, repo):
-            roots |= path_forms(repo)
-    protected = ProtectedPaths(home, roots, checkout, readonly_roots=worker_readonly_paths(home))
+        return RpcApprovalDecision(False, "Unsupported RPC approval method.", "guard:rpc.invalid_request")
     params = _mapping(req.params)
-    cwd = absolute(params.get("cwd") or ".", checkout, home)
-    if protected.touches(cwd, git_admin=True) or not contained(cwd, checkout):
-        return "RPC working directory is outside the approved checkout."
-    requested = [(path, True) for path in _file_changes(params)]
-    if req.readonly and requested:
-        return "Read-only sessions cannot grant file changes."
-    key = "permissions" if req.method == RPC_PERMISSIONS_APPROVAL else "additionalPermissions"
-    requested.extend(_permission_paths(_mapping(params.get(key) or {}), readonly=req.readonly))
-    for raw_action in _list(params.get("commandActions") or []):
+    if params.get("networkApprovalContext") is not None or params.get("proposedNetworkPolicyAmendments"):
+        return _NETWORK
+    requested = []
+    for key in ("permissions", "additionalPermissions"):
+        if params.get(key) is not None:
+            permissions = _mapping(params[key])
+            if permissions.get("network") is not None:
+                return _NETWORK
+            requested.extend(_permission_paths(permissions))
+    if req.method == RPC_PERMISSIONS_APPROVAL and params.get("permissions") is None:
+        raise ValueError("Missing permissions")
+
+    changes = _file_changes(params)
+    if req.method == RPC_FILE_CHANGE_APPROVAL and not changes:
+        return RpcApprovalDecision(False, "File changes require concrete targets.", "guard:rpc.pathless_file_change")
+    actions = params.get("commandActions")
+    for raw_action in _list(actions if actions is not None else []):
         action = _mapping(raw_action)
         if action.get("path") is not None:
-            requested.append((action["path"], False))
-    for path, write in requested:
-        if not isinstance(path, str) or not path:
-            return "RPC request has an invalid path."
+            requested.append((_path(action["path"]), False))
+
+    policy = _turn_policy(req)
+    home = Path.home()
+    protected = ProtectedPaths.for_turn(home, policy)
+    cwd = policy.cwd if params.get("cwd") is None else absolute(_path(params["cwd"]), policy.cwd, home)
+    if protected.touches(cwd) or not contained(cwd, policy.cwd):
+        return _OUTSIDE
+    if params.get("grantRoot") is not None:
+        root = absolute(_path(params["grantRoot"]), cwd, home)
+        if protected.touches(root, write=True):
+            return _OUTSIDE
+    for path in changes:
         raw = absolute(path, cwd, home)
-        if protected.touches(raw, include_ancestors=True, write=write, git_admin=True) or (
-            req.readonly and not contained(raw, checkout) and not protected.is_readonly_allowed(raw)
-        ):
-            return "RPC request touches a protected or out-of-bounds path."
+        if protected.touches(raw, include_ancestors=True, write=True):
+            return _OUTSIDE
+        if os.path.basename(raw) in ("", ".", "..") or os.path.isdir(raw):
+            raise ValueError("File change requires a file target")
+    for path, write in requested:
+        raw = absolute(path, cwd, home)
+        if protected.touches(raw, include_ancestors=True, write=write):
+            return _OUTSIDE
     if req.method == RPC_COMMAND_APPROVAL:
         command = _command(params.get("command"))
-        if not command.strip() or "\x00" in command:
-            return "RPC command is missing or malformed."
-        result = inspect_shell(
-            split_commands(command, home), cwd, protected,
-            boundary=checkout if req.readonly else "", worker=True, readonly=req.readonly,
-        )
-        return result.denied
-    return ""
+        segments = split_commands(command, home)
+        if "\x00" in command or not any(part.words for part in segments):
+            raise ValueError("Missing command")
+        if (params.get("sandboxPermissions") not in (None, "use_default")
+                or params.get("proposedExecpolicyAmendment") or params.get("requireEscalated")):
+            return RpcApprovalDecision(False, "Cannot expand turn permissions.", "guard:rpc.escalation_denied")
+        result = inspect_shell(segments, cwd, protected, source=command, rpc_policy=policy)
+        if result.denied:
+            return RpcApprovalDecision(False, result.denied, result.rule or "guard:rpc.escalation_denied")
+    return RpcApprovalDecision(True, rule=policy.policy_id)
 
 
 def evaluate_rpc_approval(req: RpcApprovalRequest) -> RpcApprovalDecision:
     try:
-        reason = _approval_reason(req)
-    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
-        reason = "RPC approval arguments cannot be verified."
-    return RpcApprovalDecision(accept=not reason, reason=reason)
+        return _evaluate(req)
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return RpcApprovalDecision(False, "RPC approval arguments cannot be verified.", "guard:rpc.invalid_request")

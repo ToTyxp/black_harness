@@ -14,40 +14,26 @@ import re
 import stat
 import unicodedata
 
-from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock
+from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock, TurnSandboxPolicy, get_guard_policy
+from contracts.json_strict import load_json_strict
 from contracts.worktree_contract import REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 
-from .defaults import SLICE_WORKTREE_SCAN_MAX_DEPTH, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES
+from .defaults import (
+    APPROVAL_POLICY_MAX_BYTES, SLICE_WORKTREE_SCAN_MAX_DEPTH, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES,
+)
 
-CREDENTIAL_ROOTS = ("~/.ssh", "~/.aws", "~/.netrc")
-CODEX_SENSITIVE_PATHS = ("~/.codex/.env", "~/.codex/config.toml", "~/.codex/proxy-switcher-backups")
-WORKER_READONLY_ROOTS = ("~/.gemini/antigravity/brain",)
+_PATHS = get_guard_policy().paths
+CREDENTIAL_ROOTS = _PATHS.credential_roots
+CODEX_SENSITIVE_PATHS = _PATHS.codex_sensitive_paths
+WORKER_READONLY_ROOTS = _PATHS.worker_readonly_roots
+RUNS_ROOT = _PATHS.runs_root
+_CREDENTIAL_NAMES = frozenset(name.casefold() for name in _PATHS.credential_filenames)
+_WORKER_ROOTS = _PATHS.worker_denied_roots
 SLICE_WORKTREE_WRITE_DENY = (
     "BBX slice worktrees are read-only for the coordinator and squad leads. "
     "Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
-)
-
-_CREDENTIAL_NAMES = frozenset({"auth.json", ".netrc"})
-RUNS_ROOT = "~/.gemini-codex-runs"
-_WORKER_ROOTS = (
-    "~/.codex/auth.json",
-    "~/.gemini/antigravity/daemon",
-    "~/.gemini/antigravity/persistent_terminals",
-    "~/.gemini/antigravity/conversations",
-    "~/.gemini/antigravity/plugin_data",
-    "~/.gemini/antigravity/sidecar_data",
-    "~/.gemini/antigravity/antigravity_state.pbtxt",
-    "~/.gemini/antigravity/jetski_state.pbtxt",
-    "~/.gemini/antigravity/conversation_summaries.db",
-    "~/.gemini/antigravity/conversation_summaries.db-shm",
-    "~/.gemini/antigravity/conversation_summaries.db-wal",
-    "~/.gemini/antigravity/agyhub_summaries_proto.pb",
-    "~/.gemini/antigravity/jetbox_summaries_proto.pb",
-    "~/.gemini/antigravity/installation_id",
-    "~/.config/bbx-runtime",
-    RUNS_ROOT + "/logs",
 )
 
 _LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
@@ -288,12 +274,45 @@ def touches_review_archive(raw: str) -> bool:
     )
 
 
-def worker_seatbelt_denied_paths(config_dir: Path | None = None, *, home: Path | None = None) -> frozenset[str]:
+def _local_denied_paths(config: Path, checkout: str, home: Path) -> set[str]:
+    try:
+        fd = os.open(config / "approval_policy.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return set()
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("Approval policy must be a regular file")
+        raw = stream.read(APPROVAL_POLICY_MAX_BYTES + 1)
+    if len(raw) > APPROVAL_POLICY_MAX_BYTES:
+        raise ValueError("Approval policy is too large")
+    try:
+        settings = load_json_strict(raw.decode("utf-8"), phase="approval_policy")
+    except BbxError as exc:
+        raise ValueError("Invalid approval policy") from exc
+    roots = settings.get("deny_roots", []) if isinstance(settings, dict) else None
+    if not isinstance(roots, list) or not all(isinstance(p, str) and p.strip() for p in roots):
+        raise ValueError("Invalid approval policy deny_roots")
+    return {form for path in roots for form in path_forms(absolute(path, checkout, home))}
+
+
+def worker_seatbelt_denied_paths(
+    config_dir: Path | None = None, *, home: Path | None = None, codex_home: str | None = None,
+    codex_bin: str | None = None, checkout: str = "",
+) -> frozenset[str]:
+    """Freeze lexical and resolved paths for the pool profile and turn approvals."""
     home = Path.home() if home is None else home
-    paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS)
+    source = expand_path(codex_home or os.environ.get("CODEX_HOME") or "~/.codex", home)
+    paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS,
+             *(os.path.join(source, name) for name in _PATHS.codex_home_sensitive_entries))
+    denied = {form for path in paths for form in path_forms(expand_path(path, home))}
     if config_dir is not None:
-        paths += (str(config_dir),)
-    return frozenset(form for path in paths for form in path_forms(expand_path(path, home)))
+        denied.update(path_forms(str(config_dir)))
+        denied.update(_local_denied_paths(config_dir, checkout or os.getcwd(), home))
+        denied.discard(os.path.abspath(config_dir / "codex-home"))
+    if codex_bin:
+        binaries = path_forms(expand_path(codex_bin, home))
+        denied = {root for root in denied if not any(within(binary, root) for binary in binaries)}
+    return frozenset(denied)
 
 
 def worker_readonly_paths(home: Path) -> frozenset[str]:
@@ -332,6 +351,18 @@ class ProtectedPaths:
     readonly_roots: frozenset[str] = frozenset()
     protect_slice_worktrees: bool = False
     require_direct_bbx: bool = False
+    turn: TurnSandboxPolicy | None = None
+
+    @classmethod
+    def for_turn(cls, home: Path, policy: TurnSandboxPolicy) -> ProtectedPaths:
+        denied = frozenset(policy.denied_roots) | {
+            path for path, access in policy.filesystem.items() if access == "none"
+        }
+        readonly = worker_readonly_paths(home) | {
+            path for path, access in policy.filesystem.items()
+            if access == "read" and within(path, policy.cwd)
+        }
+        return cls(home, denied, policy.cwd, readonly_roots=readonly, turn=policy)
 
     @classmethod
     def for_host(
@@ -400,12 +431,21 @@ class ProtectedPaths:
         # Ancestor checks imply write access unless the caller explicitly describes a read grant.
         if write is None:
             write = include_ancestors
+        if self.turn is not None:
+            allowed = self.turn.writable_roots
+            if not write:
+                allowed = (*allowed, self.turn.cwd, *self.readonly_roots)
+            if not any(contained(raw, root) for root in allowed):
+                return True
+            git_admin = self.turn.git_dir_access != "write"
         denied_roots = self.roots | self.readonly_roots if write else self.roots
         roots = tuple(root.casefold() for root in denied_roots)
         for path in direct | _parent_hops(raw) | _link_hops(raw):
             folded = path.casefold()
             parts = folded.split(os.sep)
             if _CREDENTIAL_NAMES.intersection(parts) or (git_admin and ".git" in parts):
+                return True
+            if self.turn is not None and ".jj" in parts and write:
                 return True
             if any(within(folded, root) for root in roots):
                 return True

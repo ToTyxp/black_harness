@@ -15,14 +15,14 @@ from contracts.cli_contract import (
 )
 from contracts.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest,
-    SessionIdentity, SubagentLock, VerdictAction,
+    SessionIdentity, SubagentLock, get_guard_policy,
 )
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
 
 from ._git_scan import git_invocation, git_overrides
 from .bbx_command import parse_invocation
-from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, inspect_shell
+from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, force_ask_flag, inspect_shell
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, ProtectedPaths, absolute, authenticate, contained,
     expand_path, mutation_descendants, normalize_protected_globs, path_forms, strict_child, touches_named_slice,
@@ -48,10 +48,10 @@ _PATH_KEYS = frozenset({
     "source", "destination",
 })
 _BOUND_COMMANDS = frozenset({"run", "reverify", "recast"})
-_READ_BBX = frozenset({"help", "status", "gc"})
+_ROLES = get_guard_policy().host_roles
 _LEASE_COMMANDS = frozenset({"submit", "wait", "abort"})
-_SQUAD_LEAD_BBX = _READ_BBX | _BOUND_COMMANDS | _LEASE_COMMANDS | {"review", "land-batch", "exec", "update-spec"}
-_COORDINATOR_BBX = _SQUAD_LEAD_BBX | {"branch", "merge-branch", "lead"}
+_SQUAD_LEAD_BBX = frozenset(_ROLES.squad_lead_bbx)
+_COORDINATOR_BBX = _SQUAD_LEAD_BBX.union(_ROLES.coordinator_extra_bbx)
 _BRANCH_RUN_COMMANDS = _BOUND_COMMANDS | {"land-batch", "update-spec"}
 
 
@@ -184,8 +184,6 @@ def _check_squad_lead_bbx(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, lock: SubagentLock,
     binding: BranchBindingLookup | None, req: HostToolRequest,
 ) -> str:
-    if subcommand not in _SQUAD_LEAD_BBX or subcommand == "gc" and "apply" in args:
-        return "The branch lock cannot execute this BBX command."
     if args.get("slices") == "-" or args.get("patch") == "-":
         return "BBX payload must be available for branch policy inspection."
     status = _branch_status(binding, lock)
@@ -379,6 +377,12 @@ def _confirmation_message(prefix: str, reasons: tuple[str, ...]) -> str:
     return f"{prefix} ({', '.join(reasons)})." if reasons else f"{prefix}."
 
 
+def _host_denial(reason: str, rule: str = "guard:host.protected_path") -> GuardVerdict:
+    if reason == SLICE_WORKTREE_WRITE_DENY:
+        rule = "guard:host.slice_write"
+    return GuardVerdict("deny", reason, rule=rule)
+
+
 def _command_verdict(
     source: str,
     cwd: str,
@@ -386,32 +390,27 @@ def _command_verdict(
     identity: SessionIdentity,
     binding: BranchBindingLookup | None,
     req: HostToolRequest,
-) -> tuple[VerdictAction, str]:
+) -> GuardVerdict:
     if not source.strip() or "\x00" in source:
-        return "deny", "Shell command is missing or malformed."
+        return _host_denial("Shell command is missing or malformed.", "guard:host.invalid_request")
     lock = identity.lock
     segments = split_commands(source, protected.home)
     invocation = parse_invocation(segments, cwd, protected.home)
     if invocation is not None and invocation.trusted and not invocation.prefixed:
         command = invocation.parsed
         if command is None:
-            return "deny", "Invalid BBX subcommand or arguments."
+            return _host_denial("Invalid BBX subcommand or arguments.", "guard:host.invalid_request")
         payload = _inline_cli_args(command, invocation.repo_operand)
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in invocation.entry_paths):
-            return "deny", "BBX command touches a protected path."
-        verdict = _bbx_verdict(
-            command.subcommand, payload, cwd, protected, lock, binding, req,
-            gc_apply=command.subcommand == "gc" and "--apply" in command.options,
-        )
-        if verdict is not None:
-            return verdict
+            return _host_denial("BBX command touches a protected path.")
+        return _bbx_verdict(command.subcommand, payload, cwd, protected, lock, binding, req)
 
     if lock is not None:
         status = _branch_status(binding, lock)
         resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status)
         if resolved is None:
             chained = sum(bool(segment.words) for segment in segments) > 1
-            return "deny", _squad_lead_cwd_denial(lock, status, chained=chained)
+            return _host_denial(_squad_lead_cwd_denial(lock, status, chained=chained), "guard:host.branch_protect")
         lead_segments, lead_cwd, boundary, mode = resolved
         check = inspect_shell(
             lead_segments, lead_cwd, protected, boundary=boundary, worker=True,
@@ -421,31 +420,41 @@ def _command_verdict(
     else:
         check = inspect_shell(segments, cwd, protected, source=source)
     if check.denied:
-        return "deny", check.denied
-    if check.confirm:
-        return "force_ask", _confirmation_message("Operation requires host confirmation", check.confirm_reasons)
-    if check.ask:
-        return "ask", _confirmation_message("BBX operation requires host confirmation", check.ask_reasons)
-    return ("allow", "") if lock is not None else ("abstain", "")
+        rule = "guard:host.branch_protect" if lock else "guard:host.protected_path"
+        return _host_denial(check.denied, check.rule or rule)
+    if check.confirm or check.ask:
+        prefix = "Operation" if check.confirm else "BBX operation"
+        return GuardVerdict(
+            "force_ask" if check.confirm else "ask",
+            _confirmation_message(f"{prefix} requires host confirmation", check.confirm_reasons or check.ask_reasons),
+            rule="guard:host.confirm_command",
+        )
+    return GuardVerdict("allow" if lock else "abstain")
 
 
 def _bbx_verdict(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, lock: SubagentLock | None,
-    binding: BranchBindingLookup | None, req: HostToolRequest, *, gc_apply: bool = False,
-) -> tuple[VerdictAction, str] | None:
+    binding: BranchBindingLookup | None, req: HostToolRequest,
+) -> GuardVerdict:
     if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=lock is not None):
-        return "deny", reason
+        return _host_denial(reason)
+    flag = force_ask_flag(subcommand, args)
+    force = subcommand in FORCE_ASK_BBX or bool(flag)
     if lock is not None:
-        reason = _check_squad_lead_bbx(subcommand, args, cwd, protected, lock, binding, req)
-        return ("deny", reason) if reason else ("allow", "")
-    force = subcommand in FORCE_ASK_BBX or gc_apply
+        if subcommand not in _SQUAD_LEAD_BBX or force:
+            return _host_denial("The branch lock cannot execute this BBX command.", "guard:host.bbx_role_denied")
+        if reason := _check_squad_lead_bbx(subcommand, args, cwd, protected, lock, binding, req):
+            return _host_denial(reason, "guard:host.branch_protect")
+        return GuardVerdict("allow")
     if force or subcommand in ASK_BBX:
-        label = "bbx gc --apply" if gc_apply else f"bbx {subcommand}"
-        action: VerdictAction = "force_ask" if force else "ask"
-        return action, _confirmation_message("BBX operation requires host confirmation", (label,))
-    if subcommand in _COORDINATOR_BBX:
-        return "allow", ""
-    return None
+        label = f"bbx {subcommand} {flag}".rstrip()
+        return GuardVerdict(
+            "force_ask" if force else "ask", _confirmation_message("BBX operation requires host confirmation", (label,)),
+            rule="guard:host.confirm_command",
+        )
+    if subcommand not in _COORDINATOR_BBX:
+        return _host_denial("Coordinator cannot execute this BBX command.", "guard:host.bbx_role_denied")
+    return GuardVerdict("allow")
 
 
 def _branch_tool_targets(
@@ -507,14 +516,16 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
     writes = tool in _FILE_EDITS
     shell = tool == "run_command"
     if identity.kind == "untrusted" and (writes or shell):
-        return GuardVerdict("deny", "Tool requires an authenticated session.", identity)
+        return GuardVerdict("deny", "Tool requires an authenticated session.", identity, "guard:host.untrusted")
     if tool in ("apply_patch", "applypatch"):
-        return GuardVerdict("deny", "File patch requests require the RPC approval policy.", identity)
+        return GuardVerdict(
+            "deny", "File patch requests require the RPC approval policy.", identity, "guard:host.invalid_request",
+        )
 
     try:
         mcp = normalize_host_mcp_tool(req.tool_name, req.args)
         if mcp is not None and not (coordinator or lead):
-            return GuardVerdict("deny", "BBX MCP operations require the coordinator.", identity)
+            return GuardVerdict("deny", "BBX MCP operations require the coordinator.", identity, "guard:host.untrusted")
         if mcp is None:
             if req.tool_name == "call_mcp_tool":
                 server = req.args.get("ServerName", req.args.get("serverName"))
@@ -523,7 +534,7 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
             else:
                 server = req.tool_name.rpartition("_" + MCP_TOOL_PREFIX)[0]
             if isinstance(server, str) and (server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_" + MCP_SERVER_KEY)):
-                return GuardVerdict("deny", "Unknown or malformed BBX MCP tool.", identity)
+                return GuardVerdict("deny", "Unknown or malformed BBX MCP tool.", identity, "guard:host.invalid_request")
 
         home = Path.home()
         protected = ProtectedPaths.for_host(home, coordinator=coordinator, protect_slice_worktrees=coordinator or lead)
@@ -532,10 +543,11 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
             subcommand, mcp_args = mcp
             mcp_args_to_cli_argv(subcommand, mcp_args)
             if protected.touches(base):
-                return GuardVerdict("deny", "BBX MCP operation touches a protected path.", identity)
+                return GuardVerdict(
+                    "deny", "BBX MCP operation touches a protected path.", identity, "guard:host.protected_path",
+                )
             verdict = _bbx_verdict(subcommand, mcp_args, base, protected, lock, branch_binding, req)
-            action, reason = verdict or ("allow", "")
-            return GuardVerdict(action, reason, identity)
+            return replace(verdict, identity=identity)
 
         args = {key.lower(): value for key, value in req.args.items()}
         cwd = absolute(args.get("cwd") or ".", base, home)
@@ -543,23 +555,23 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
         if protected.touches(cwd, include_ancestors=writes and not targets) or any(
             protected.touches(path, include_ancestors=writes) for path in targets
         ):
-            return GuardVerdict("deny", "Tool touches a protected path.", identity)
+            return GuardVerdict("deny", "Tool touches a protected path.", identity, "guard:host.protected_path")
         if writes and any(protected.touches_slice_worktree(path) for path in targets or [cwd]):
-            return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
+            return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity, "guard:host.slice_write")
         if tool in _DIRECTORY_MUTATIONS and any(protected.contains_slice_worktrees(path) for path in targets):
-            return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity)
+            return GuardVerdict("deny", SLICE_WORKTREE_WRITE_DENY, identity, "guard:host.slice_write")
         if lock is not None and writes:
             status = _branch_status(branch_binding, lock)
             if reason := _branch_tool_write_denial(tool, targets, args, cwd, lock, status, protected):
-                return GuardVerdict("deny", reason, identity)
+                return replace(_host_denial(reason, "guard:host.branch_protect"), identity=identity)
         if shell:
             command = args.get("commandline", args.get("command_line", args.get("command", "")))
-            action, reason = _command_verdict(command, cwd, protected, identity, branch_binding, req)
-            return GuardVerdict(action, reason, identity)
+            verdict = _command_verdict(command, cwd, protected, identity, branch_binding, req)
+            return replace(verdict, identity=identity)
     except BbxError as exc:
-        return GuardVerdict("deny", str(exc), identity)
+        return GuardVerdict("deny", str(exc), identity, "guard:host.invalid_request")
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
-        return GuardVerdict("deny", "Tool paths or arguments cannot be verified.", identity)
+        return GuardVerdict("deny", "Tool paths or arguments cannot be verified.", identity, "guard:host.invalid_request")
     if identity.kind != "untrusted" and (writes or tool in _FILE_READS):
         return GuardVerdict("allow", identity=identity)
     return GuardVerdict("abstain", identity=identity)
