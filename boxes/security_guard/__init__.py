@@ -9,6 +9,7 @@ from .git_fence import check_git_fence
 from .host_guard import evaluate_host_tool, validate_bbx_paths, validate_verify_command
 from .policy import CREDENTIAL_ROOTS, CODEX_SENSITIVE_PATHS, authenticate, worker_seatbelt_denied_paths
 from .rpc_approval import evaluate_rpc_approval
+from .sandbox import resolve_turn_sandbox
 
 
 class SecurityGuard(SecurityGuardPort):
@@ -21,6 +22,7 @@ class SecurityGuard(SecurityGuardPort):
     validate_bbx_paths = staticmethod(validate_bbx_paths)
     classify_bbx_command = staticmethod(classify_bbx_command)
     evaluate_rpc_approval = staticmethod(evaluate_rpc_approval)
+    resolve_turn_sandbox = staticmethod(resolve_turn_sandbox)
     check_git_fence = staticmethod(check_git_fence)
     worker_seatbelt_denied_paths = staticmethod(worker_seatbelt_denied_paths)
 

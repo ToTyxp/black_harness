@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,9 @@ from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEAS
 from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY, matches_protected_globs
 from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
 from contracts.guard_contract import (
-    BranchBindingLookup, BranchWorktreeStatus, HostToolRequest, RpcApprovalRequest, SecurityGuardPort, SubagentLock,
+    BranchBindingLookup, BranchWorktreeStatus, HostToolRequest, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL,
+    RPC_PERMISSIONS_APPROVAL, RpcApprovalRequest, SecurityGuardPort, SubagentLock, TurnSandboxPolicy,
+    TurnSandboxRequest, get_guard_policy,
 )
 from tests.assembly.fixtures import git, init_repo
 from vocab.errors import BbxError
@@ -27,6 +30,9 @@ class _SecurityGuardTestCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.wt = self.root / "wt-security"
+        # The guard signs a future directory. The runner owns its exclusive creation.
+        self.turn_tmp = Path("/bbx-turn-tmp") / self.root.name
+        self.graph = self.root / "branch_jj"
         self.repo = self.root / "host checkout"
         self.home = self.root / "home"
         self.entry = self.home / ".gemini/config/plugins/bbx-runtime/bin/bbx"
@@ -82,14 +88,29 @@ class _SecurityGuardTestCase(unittest.TestCase):
                 else:
                     self.assertEqual((verdict.action, verdict.reason), (action, reason))
 
-    def rpc(self, method="item/commandExecution/requestApproval", *, readonly=True, config_dir="", **params):
+    def rpc(self, method=RPC_COMMAND_APPROVAL, *, readonly=True, config_dir="", policy=None, **params):
         return self.guard.evaluate_rpc_approval(RpcApprovalRequest(
-            method, params, cwd=str(self.wt), repo=str(self.repo),
-            readonly=readonly, config_dir=str(config_dir),
+            method, params, cwd=str(self.wt), repo=str(self.repo), sandbox_policy=policy,
+            readonly=readonly, config_dir=str(config_dir), sandbox="readonly" if readonly else "cow",
+            turn_tmp="" if readonly else str(self.turn_tmp),
         ))
 
 
 class HostAuthenticationTests(_SecurityGuardTestCase):
+    def test_host_rules_identify_the_deciding_boundary(self):
+        for verdict, rule in (
+            (self.host(command="pwd", login=""), "untrusted"),
+            (self.host(command="cat ~/.netrc"), "protected_path"),
+            (self.host(command=f"touch {self.slice}/file"), "slice_write"),
+            (self.host(command="touch docs/file", login=self.protected_lock), "branch_protect"),
+            (self.host(command=self.bbx("gc", ".", "--apply"), login=self.lock), "bbx_role_denied"),
+            (self.host(command="git push"), "confirm_command"),
+            (self.host(command=self.bbx("update-spec", ".", "run-1", "security", "--patch", "{}")),
+             "confirm_command"),
+        ):
+            with self.subTest(verdict=verdict):
+                self.assertEqual(verdict.rule, "guard:host." + rule)
+
     def test_authentication_uses_positive_transcript_or_entry_evidence(self):
         authenticate = self.guard.authenticate
         transcript = self.root / "transcript.jsonl"
@@ -1451,7 +1472,8 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
     def test_slice_worker_approvals_and_coordinator_bbx_remain_available(self):
         request = RpcApprovalRequest(
             "item/commandExecution/requestApproval", {"command": "rm -rf .task-tmp/build"},
-            cwd=str(self.slice), repo=str(self.repo), readonly=False,
+            cwd=str(self.slice), repo=str(self.repo), readonly=False, role="worker", sandbox="worktree",
+            graph_dir=str(self.graph), turn_tmp=str(self.turn_tmp),
         )
         self.assertTrue(self.guard.evaluate_rpc_approval(request).accept)
         for subcommand in ("run", "reverify", "recast"):
@@ -1462,6 +1484,155 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
         self.assertEqual(self.host(command=recast, login=self.lock).action, "allow")
         self.binding.run_matches_branch.return_value = False
         self.assertEqual(self.host(command=recast, login=self.lock).action, "deny")
+
+
+class TurnSandboxTests(_SecurityGuardTestCase):
+    def request(self, role, mode):
+        return TurnSandboxRequest(
+            role, mode, str(self.wt), str(self.repo), profile_name="bbx_turn_test",
+            turn_tmp=str(self.turn_tmp) if mode != "readonly" else None,
+            graph_dir=str(self.graph) if mode == "worktree" else None,
+        )
+
+    def test_signed_profiles_and_json_round_trip(self):
+        (self.wt / ".jj").mkdir()
+        for role, mode, git, jj, git_write in (
+            ("exec", "readonly", "read", "read", False),
+            ("worker", "worktree", "read", "none", False),
+            ("review", "cow", "read", "none", False),
+            ("exec", "cow", "write", "read", True),
+        ):
+            with self.subTest(role=role, mode=mode):
+                policy = self.guard.resolve_turn_sandbox(self.request(role, mode))
+                self.assertEqual(policy, TurnSandboxPolicy.from_dict(json.loads(json.dumps(policy.to_dict()))))
+                self.assertEqual(policy.policy_id, f"guard:rpc_roles.{role}.{mode}")
+                self.assertEqual(policy.profile_name, "bbx_turn_test")
+                self.assertFalse(policy.network_access)
+                self.assertFalse(policy.allow_jj)
+                self.assertEqual((policy.git_dir_access, policy.allow_git_write), (git, git_write))
+                fs = {":root": "read", **dict.fromkeys(policy.denied_roots, "none")}
+                env = {"GIT_OPTIONAL_LOCKS": "0"}
+                if mode != "readonly":
+                    self.assertEqual(policy.writable_roots, (str(self.wt), str(self.turn_tmp)))
+                    env["TMPDIR"] = str(self.turn_tmp)
+                    fs.update({str(self.wt): "write", str(self.turn_tmp): "write",
+                               str(self.wt / ".git"): git, str(self.wt / ".jj"): jj})
+                else:
+                    self.assertFalse(policy.writable_roots)
+                if mode == "worktree":
+                    fs.update({str(self.graph / ".git"): "read", str(self.graph / ".jj"): "none"})
+                self.assertEqual(policy.filesystem, fs)
+                self.assertEqual(policy.env_set, env)
+
+    def test_invalid_role_graph_and_overlapping_private_roots_fail_closed(self):
+        req = self.request("worker", "worktree")
+        for bad in (replace(req, role="exec"), replace(req, graph_dir=None), replace(req, turn_tmp=None)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.guard.resolve_turn_sandbox(bad)
+        config = self.root / "runtime"
+        config.mkdir()
+        private = self.root / "private"
+        (config / "approval_policy.json").write_text(json.dumps({"deny_roots": [str(private / "data")]}))
+        alias = self.root / "alias"
+        alias.symlink_to(self.wt, target_is_directory=True)
+        for tmp in (
+            "/tmp/turn", "/private/tmp/turn", config / "turn", self.wt / "scratch", self.root, alias / "tmp",
+            self.graph / "tmp", self.home / ".ssh/tmp", self.home / ".gemini-codex-runs/tmp",
+            private, private / "data/tmp",
+        ):
+            with self.subTest(tmp=tmp), self.assertRaises(ValueError):
+                self.guard.resolve_turn_sandbox(replace(req, config_dir=str(config), turn_tmp=str(tmp)))
+
+    def test_local_and_custom_home_denials_are_frozen_for_both_layers(self):
+        config = self.root / "runtime"
+        config.mkdir()
+        source = self.wt / "custom-home"
+        binary = self.root / "bin/codex"
+        binary.parent.mkdir()
+        binary.symlink_to(source / "packages/codex")
+        private = self.wt / "private"
+        settings = config / "approval_policy.json"
+        settings.write_text(json.dumps({"deny_roots": [
+            str(source), str(binary.parent), str(config / "codex-home"), str(private),
+        ]}))
+        req = replace(self.request("exec", "cow"), config_dir=str(config),
+                      codex_home=str(source), codex_bin=str(binary))
+        policy = self.guard.resolve_turn_sandbox(req)
+        for root in (source, binary.parent, config / "codex-home"):
+            self.assertNotIn(str(root), policy.denied_roots)
+        for root in (private, config, *(source / p for p in get_guard_policy().paths.codex_home_sensitive_entries)):
+            self.assertIn(str(root), policy.denied_roots)
+            self.assertEqual(policy.filesystem[str(root)], "none")
+        self.assertIn(str(private), self.guard.worker_seatbelt_denied_paths(config))
+        settings.write_text('{"deny_roots": []}')
+        for path in ("private/file", "custom-home/config.toml"):
+            decision = self.rpc(policy=policy, command=f"cat {path}")
+            self.assertEqual(decision.rule, "guard:rpc.outside_turn_sandbox")
+        self.assertTrue(self.rpc(policy=self.guard.resolve_turn_sandbox(req), command="cat private/file").accept)
+        settings.write_text('{"deny_roots": [null]}')
+        self.assertEqual(self.rpc(config_dir=config, command="pwd").rule, "guard:rpc.invalid_request")
+
+    def test_rpc_git_and_jj_depend_on_role_even_in_nested_shells(self):
+        for role, mode in (("worker", "worktree"), ("review", "cow"), ("exec", "cow"), ("exec", "readonly")):
+            policy = self.guard.resolve_turn_sandbox(self.request(role, mode))
+            with self.subTest(policy=policy.policy_id):
+                self.assertTrue(self.rpc(policy=policy, command="git status && git diff && git log").accept)
+                for cmd in ("git add file", "git checkout -- file", "git commit -m test", "git bisect start",
+                            "git switch topic", "git merge main", "git reset --hard", "git update-ref HEAD x"):
+                    result = self.rpc(policy=policy, command=shlex.join(["sh", "-c", cmd]))
+                    self.assertEqual(result.accept, policy.allow_git_write, cmd)
+                    if not result.accept:
+                        self.assertEqual(result.rule, "guard:rpc.git_write_denied")
+                for cmd in ("git push", "git diff --ext-diff", "git -c x=y status", "git diff --out=file"):
+                    self.assertEqual(self.rpc(policy=policy, command=cmd).rule, "guard:rpc.git_write_denied")
+                self.assertEqual(self.rpc(policy=policy, command="sh -c 'jj status'").rule, "guard:rpc.jj_denied")
+
+    def test_rpc_network_escalation_and_malformed_inputs(self):
+        for method, params in (
+            (RPC_COMMAND_APPROVAL, {"networkApprovalContext": {}}),
+            (RPC_COMMAND_APPROVAL, {"additionalPermissions": {"network": {"enabled": True}}}),
+            (RPC_PERMISSIONS_APPROVAL, {"permissions": {"network": {"enabled": True}}}),
+        ):
+            decision = self.rpc(method, readonly=False, command="pwd", **params)
+            self.assertFalse(decision.accept)
+            self.assertEqual(decision.rule, "guard:rpc.network_denied")
+        self.assertEqual(self.rpc(command="pwd", sandboxPermissions="require_escalated").rule,
+                         "guard:rpc.escalation_denied")
+        for params in ({"command": []}, {"command": "pwd", "permissions": []}, {"command": "pwd", "cwd": 1}):
+            self.assertEqual(self.rpc(**params).rule, "guard:rpc.invalid_request")
+
+    def test_all_rpc_write_channels_use_turn_roots_and_real_targets(self):
+        (self.wt / "alias").symlink_to(self.outside, target_is_directory=True)
+        for role, mode in (("worker", "worktree"), ("review", "cow"), ("exec", "cow")):
+            policy = self.guard.resolve_turn_sandbox(self.request(role, mode))
+            with self.subTest(policy=policy.policy_id):
+                self.assertTrue(self.rpc(policy=policy, command='echo ok > "$TMPDIR/result"').accept)
+                self.assertTrue(self.rpc(policy=policy, command="""sh -c 'touch "$TMPDIR/file"'""").accept)
+                self.assertEqual(self.rpc(policy=policy, command="touch .git/index").accept, policy.allow_git_write)
+                for target in (".git/index", str(self.turn_tmp / "file")):
+                    decision = self.rpc(
+                        RPC_PERMISSIONS_APPROVAL, policy=policy,
+                        permissions={"fileSystem": {"entries": [{"path": {"path": target}, "access": "write"}]}},
+                    )
+                    self.assertEqual(decision.accept, policy.allow_git_write or target != ".git/index")
+                local = {"changes": [{"path": "local", "kind": {"move_path": str(self.turn_tmp / "out")}}]}
+                self.assertTrue(self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(self.wt), **local).accept)
+                decision = self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(self.wt))
+                self.assertEqual(decision.rule, "guard:rpc.pathless_file_change")
+                for path in ("/private/tmp/data", "../other", "alias/file", ".jj/store", str(self.graph / ".git")):
+                    for method, params in (
+                        (RPC_COMMAND_APPROVAL, {"command": f"echo ok > {path}"}),
+                        (RPC_COMMAND_APPROVAL, {"command": f"touch {path}"}),
+                        (RPC_COMMAND_APPROVAL, {"command": "pwd", "additionalPermissions": {
+                            "fileSystem": {"write": [path]},
+                        }}),
+                        (RPC_PERMISSIONS_APPROVAL, {"permissions": {"fileSystem": {"write": [path]}}}),
+                        (RPC_FILE_CHANGE_APPROVAL, {"grantRoot": path, **local}),
+                        (RPC_FILE_CHANGE_APPROVAL, {"changes": [{"path": "file", "kind": {"move_path": path}}]}),
+                    ):
+                        result = self.rpc(method, policy=policy, **params)
+                        self.assertFalse(result.accept, params)
+                        self.assertEqual(result.rule, "guard:rpc.outside_turn_sandbox", params)
 
 
 class RpcApprovalTests(_SecurityGuardTestCase):
@@ -1475,7 +1646,7 @@ class RpcApprovalTests(_SecurityGuardTestCase):
             with self.subTest(command=command):
                 self.assertIsInstance(validate(command, str(self.wt)), str)
 
-    def test_worker_local_git_and_untrusted_boundaries(self):
+    def test_exec_cow_local_git_and_untrusted_boundaries(self):
         for command in (
             "git reset --soft HEAD~1", "git restore local.txt", "git checkout -- local.txt",
             "git commit --amend", "git read-tree HEAD",
@@ -1519,13 +1690,21 @@ class RpcApprovalTests(_SecurityGuardTestCase):
         for allowed_cmd in (
             "echo ok > new.txt",
             "rm -- local.txt",
+            "sh -c 'cat local.txt | head -n 5'",
+        ):
+            with self.subTest(allowed_cmd=allowed_cmd):
+                self.assertTrue(self.rpc(command=allowed_cmd, readonly=False).accept, allowed_cmd)
+        for opaque in (
             "python3 -m pytest -q",
             "sh -c 'FOO=1 node script.js | head -n 5'",
             "FOO=1 env python3 -c 'print(1)'",
             "cat *.txt > out.txt",
+            "eval 'git push'",
         ):
-            with self.subTest(allowed_cmd=allowed_cmd):
-                self.assertTrue(self.rpc(command=allowed_cmd, readonly=False).accept, allowed_cmd)
+            with self.subTest(opaque=opaque):
+                decision = self.rpc(command=opaque, readonly=False)
+                self.assertFalse(decision.accept)
+                self.assertEqual(decision.rule, "guard:rpc.escalation_denied")
         for denied_cmd in (
             "rm ../outside.txt",
             "sh -c 'cat ~/.ssh/id_rsa'",
@@ -1549,13 +1728,18 @@ class RpcApprovalTests(_SecurityGuardTestCase):
         artifact = str(self.brain / "artifact.json")
         for command in (
             f"find {brain} -name '*.json'", f"jq . {artifact}",
-            f'''python3 -c "from pathlib import Path; print(Path('{artifact}').read_text())"''',
             f"rg --files {brain}", f"cat < {artifact}", f"cd {brain} && ls",
-            "node script.js", "sed -n '1p' local.txt", "awk '{print $1}' local.txt | sort | uniq",
+            "head -n 1 local.txt | sort | uniq",
             "cut -f 1 local.txt | tr 'a-z' 'A-Z'", "git status && git diff && git log && git show",
         ):
             with self.subTest(command=command):
                 self.assertTrue(self.rpc(command=command).accept)
+        for command in (
+            f'''python3 -c "from pathlib import Path; print(Path('{artifact}').read_text())"''',
+            "node script.js", "sed -n '1p' local.txt", "awk '{print $1}' local.txt | sort | uniq",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.rpc(command=command).rule, "guard:rpc.escalation_denied")
         self.assertTrue(self.rpc(command=["jq", ".", artifact], commandActions=[{"path": artifact}]).accept)
         self.assertEqual(self.host("read_file", login=self.lock, args={"path": artifact}).action, "allow")
         self.assertEqual(self.host(command=f"rg --files {brain}", login=self.lock).action, "allow")

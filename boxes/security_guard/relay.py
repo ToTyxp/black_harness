@@ -11,7 +11,7 @@ from .policy import authenticate, normalize_protected_globs
 
 def relay_verdict(req: HostToolRequest, identity: SessionIdentity,
                   binding: BranchBindingLookup | None) -> GuardVerdict:
-    denied = GuardVerdict("deny", "Relay may only contact its registered squad lead.", identity)
+    denied = GuardVerdict("deny", "Relay may only contact its registered squad lead.", identity, "guard:host.relay_denied")
     if identity.kind != "coordinator" or binding is None:
         return denied
     try:

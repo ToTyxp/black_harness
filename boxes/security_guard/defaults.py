@@ -1,6 +1,8 @@
 """Canonical release rule file list and guard defaults owned by boxes/security_guard."""
 
-RELEASE_RULE_FILES = ("GEMINI.md", "WORKFLOWS.md", "REPO_HYGIENE.md")
+from contracts.guard_contract import get_guard_policy
+
+RELEASE_RULE_FILES = get_guard_policy().host_confirmation.release_rule_files
 
 TRANSCRIPT_MAX_LINES = 15
 TRANSCRIPT_MAX_RECORD_BYTES = 1024 * 1024
