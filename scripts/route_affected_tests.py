@@ -57,8 +57,10 @@ ARCHIVED_NOTES = ".agents/notes/archived"
 HISTORY_FILES = {ARCHIVED_NOTES, "scripts/checks/docs_history.py"}
 CORE_FILES = {"Makefile", "doc-budgets.json"}
 CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
-# Execution boxes share the production core assembly tests.
+# The handoff scenarios exercise both execution boxes and their UI and ledger consumers.
+HANDOFF_ASSEMBLY = ("test_handoff_integrity_scenarios",)
 CORE_ASSEMBLY = (
+    *HANDOFF_ASSEMBLY,
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
@@ -68,8 +70,8 @@ CORE_ASSEMBLY = (
 )
 # Each entry lists contract and assembly consumers, including indirect consumers.
 BOX_TESTS = {
-    "agy_relay": (("test_agy_relay",), CORE_ASSEMBLY),
-    "review_engine": (("test_review_engine", "test_cleanroom_fences"), CORE_ASSEMBLY),
+    "agy_relay": (("test_agy_relay", "test_cleanroom_fences"), CORE_ASSEMBLY),
+    "review_engine": (("test_review_engine", "test_cleanroom_fences", "test_port_conformance"), CORE_ASSEMBLY),
     "worktree_occ": (
         (
             "test_worktree_occ", "test_occ_branch_binding", "test_occ_branch_reviews",
@@ -77,13 +79,13 @@ BOX_TESTS = {
             "test_occ_coordinator", "test_occ_delivery_merge", "test_occ_handoff",
             "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_plan_tree", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
-            "test_occ_verifier", "test_codex_runner", "test_job_host",
+            "test_occ_verifier", "test_codex_runner", "test_job_host", "test_cleanroom_fences", "test_port_conformance",
         ),
         CORE_ASSEMBLY,
     ),
     "codex_runner": (
         ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns",
-         "test_job_host"),
+         "test_job_host", "test_codex_protocol_schema", "test_port_conformance", "test_cleanroom_fences"),
         CORE_ASSEMBLY,
     ),
     "security_guard": (
@@ -91,8 +93,9 @@ BOX_TESTS = {
         CORE_ASSEMBLY,
     ),
     "fact_ledger": (
-        ("test_fact_ledger", "test_agy_meter"),
+        ("test_fact_ledger", "test_agy_meter", "test_cleanroom_fences"),
         (
+            *HANDOFF_ASSEMBLY,
             "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_handoff",
             "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_wave1a_budget_ledger_scenarios",
         ),
@@ -100,11 +103,11 @@ BOX_TESTS = {
     "conductor": (
         ("test_conductor_and_observer", "test_agy_relay", "test_review_engine", "test_cleanroom_fences"),
         ("test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_codex_hook", "test_lead",
-         "test_wave_a_plan_tree_review2"),
+         "test_wave_a_plan_tree_review2", *HANDOFF_ASSEMBLY),
     ),
     "observer_ui": (
-        ("test_conductor_and_observer",),
-        ("test_assembly_hooks_and_observer", "test_assembly_observer_ledger"),
+        ("test_conductor_and_observer", "test_cleanroom_fences"),
+        ("test_assembly_hooks_and_observer", "test_assembly_observer_ledger", *HANDOFF_ASSEMBLY),
     ),
 }
 DIFF_OPTIONS = (

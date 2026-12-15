@@ -102,10 +102,12 @@ class RoutingTests(unittest.TestCase):
 
     def test_execution_boxes_route_to_contracts_and_all_core_assembly_tests(self):
         cases = (
-            ("worktree_occ", "_delivery.py", ("test_occ_verifier", "test_codex_runner", "test_occ_plan_tree")),
-            ("review_engine", "engine.py", ("test_review_engine", "test_cleanroom_fences")),
-            ("codex_runner", "runner.py", ("test_codex_runner",)),
+            ("worktree_occ", "_delivery.py", ("test_occ_verifier", "test_codex_runner", "test_occ_plan_tree",
+                                               "test_port_conformance")),
+            ("review_engine", "engine.py", ("test_review_engine", "test_port_conformance")),
+            ("codex_runner", "runner.py", ("test_codex_runner", "test_codex_protocol_schema", "test_port_conformance")),
             ("security_guard", "host_guard.py", ("test_security_guard",)),
+            ("agy_relay", "__init__.py", ("test_agy_relay",)),
         )
         for box, _, _ in cases:
             for name in router.BOX_TESTS[box][0]:
@@ -123,6 +125,8 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
                 for name in contracts:
                     self.assertIn(f"tests.contracts.{name}", route.modules)
+                self.assertIn("tests.contracts.test_cleanroom_fences", route.modules)
+                self.assertIn("tests.assembly.test_handoff_integrity_scenarios", route.modules)
                 self.assertIn("tests.assembly.test_wave1c_guard_scenarios", route.modules)
                 self.assertIn("tests.assembly.test_wave_a_plan_tree_review2", route.modules)
                 self.assertCountEqual(
@@ -130,12 +134,23 @@ class RoutingTests(unittest.TestCase):
                     [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
                 )
 
-    def test_review_template_routes_to_policy_and_plan_tree_consumers(self):
-        route = router._select_route(router.ROOT, self.base, ("boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",), set())
-        self.assertEqual(route.tier, "box-local")
-        self.assertIn("tests.contracts.test_cleanroom_fences", route.modules)
-        self.assertIn("tests.contracts.test_review_engine", route.modules)
-        self.assertIn("tests.assembly.test_wave_a_plan_tree_review2", route.modules)
+    def test_handoff_routes_for_conductor_observer_and_ledger(self):
+        for box, filename in (
+            ("conductor", "prompts/CODE_REVIEW_PROMPT.md"),
+            ("observer_ui", "sidecars/bbx_observer/core.mjs"),
+            ("fact_ledger", "ledger.py"),
+        ):
+            with self.subTest(box=box):
+                for directory, names in zip(router.TEST_DIRECTORIES, router.BOX_TESTS[box]):
+                    for name in names:
+                        self.write(f"{directory}/{name}.py")
+                route = router._select_route(self.root, self.base, (f"boxes/{box}/{filename}",), set())
+                self.assertEqual(route.tier, "box-local")
+                self.assertIn("tests.contracts.test_cleanroom_fences", route.modules)
+                self.assertIn("tests.assembly.test_handoff_integrity_scenarios", route.modules)
+                if box == "conductor":
+                    self.assertIn("tests.contracts.test_review_engine", route.modules)
+                    self.assertIn("tests.assembly.test_wave_a_plan_tree_review2", route.modules)
 
     def test_box_local_with_missing_consumer_falls_back_to_release_full(self):
         missing = "tests/contracts/test_codex_runner.py"
@@ -159,10 +174,14 @@ class RoutingTests(unittest.TestCase):
             ("assembly/container.py",),
             ("scripts/checks/docs_history.py",),
             ("scripts/checks/check_model_policy.py",),
+            ("scripts/checks/check_handoff_contracts.py",),
             ("scripts/checks/check_review_ssot.py",),
             ("scripts/checks/baselines/example.baseline.json",),
             ("doc-budgets.json",),
             ("tests/contracts/test_new.py",),
+            ("tests/contracts/test_port_conformance.py",),
+            ("tests/contracts/test_codex_protocol_schema.py",),
+            ("tests/assembly/test_handoff_integrity_scenarios.py",),
         )
         for paths in cases:
             with self.subTest(paths=paths):
@@ -346,17 +365,32 @@ class RouteExecutionTests(unittest.TestCase):
             with self.subTest(oid=oid):
                 self.assertEqual(router._oid(oid + b"\n"), oid.decode().lower())
 
-    def test_core_assembly_matches_existing_production_core_test_modules(self):
+    def test_core_assembly_covers_existing_and_required_modules(self):
         self.assertEqual(router.CORE_EXCLUDE_MODULES, router.RELEASE_SMOKE_MODULES)
         modules = {
             f"tests.assembly.{path.stem}"
             for path in (router.ROOT / "tests/assembly").glob("test_*.py")
             if path.is_file()
         }
-        self.assertCountEqual(
-            [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
-            modules.difference(router.CORE_EXCLUDE_MODULES),
-        )
+        configured = [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY]
+        required = {"tests.assembly.test_handoff_integrity_scenarios"}
+        self.assertCountEqual(configured, modules.difference(router.CORE_EXCLUDE_MODULES) | required)
+
+    def test_repository_routes_require_handoff_consumers(self):
+        for box in router.BOX_TESTS:
+            with self.subTest(box=box):
+                required = ["tests/assembly/test_handoff_integrity_scenarios.py"]
+                if box in ("worktree_occ", "review_engine", "codex_runner"):
+                    required.append("tests/contracts/test_port_conformance.py")
+                missing = {path for path in required if not (router.ROOT / path).is_file()}
+                route = router._select_route(router.ROOT, "", (f"boxes/{box}/source.py",), set())
+                if missing:
+                    self.assertEqual(route.tier, "release-full")
+                    self.assertIn(route.reason, {f"configured test path missing {path!r}" for path in missing})
+                else:
+                    self.assertEqual(route.tier, "box-local")
+                    for path in required:
+                        self.assertIn(router._test_module(path), route.modules)
 
     def test_snapshot_without_git_runs_all_tests_without_history(self):
         with tempfile.TemporaryDirectory() as snapshot:

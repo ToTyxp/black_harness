@@ -166,6 +166,11 @@ class CleanroomFenceTests(unittest.TestCase):
                          + [("boxes/codex_runner/turn.py", line) for line in (3, 4)]
                          + [("boxes/security_guard/policy.py", 1)])
 
+    def test_handoff_and_review_fences_accept_repository(self) -> None:
+        for gate in (check_handoff_contracts, check_review_ssot):
+            with self.subTest(gate=gate.__name__):
+                self.assertEqual(gate.scan_repository(ROOT), [])
+
     def _handoff_root(self) -> Path:
         root = self._boundary_root()
         (root / "contracts/sample_contract.py").write_text(
