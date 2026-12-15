@@ -4,12 +4,12 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 from uuid import uuid4
 
 from contracts.guard_contract import BranchWorktreeStatus
 from contracts.worktree_contract import (
-    BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
+    STATUS_RUNS_LIMIT, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
     WorkerEvents, WorkerTurnCallable,
 )
 from vocab import BbxError, parse_run_id, parse_slice_id
@@ -24,7 +24,7 @@ from ._spec import (
     require_open, slice_base, spec_fields, staged_round,
 )
 from ._state import read_json
-from ._status import _repository_status
+from ._status import _observer_status, _repository_status
 from .hooks.rules import fold, scope_patterns
 
 
@@ -243,6 +243,9 @@ class WorktreeOccEngine(LeaseKernel):
     def merge_branch(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False):
         repo, state = g.repository(repo)
         return _merge.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
+
+    def observer_status(self, repo: Optional[Path], *, limit: int = STATUS_RUNS_LIMIT) -> Mapping[str, Any]:
+        return _observer_status(repo, limit)
 
     def status(self, repo: Path, run_id=None, slice_id=None):
         repo, state = g.repository(repo)

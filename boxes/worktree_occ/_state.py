@@ -142,13 +142,21 @@ class State:
             raise BbxError("state", "RUN_NOT_FOUND", run_id)
         return result
 
-    def save_run(self, run):
+    def save_run(self, run) -> str | None:
         write_json(self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run['run_id']}.json", run)
+        return self.project_leases(run)
 
-        self.project_leases(run)
+    def project_leases(self, run) -> str | None:
+        """A disposable index failure cannot invalidate a committed run or its tickets."""
+        try:
+            self._write_lease_index(run)
+        except BbxError as exc:
+            return exc.code
+        except OSError as exc:
+            return type(exc).__name__
+        return None
 
-    def project_leases(self, run):
-        """Refresh the observer's disposable index from the authoritative WAL."""
+    def _write_lease_index(self, run):
         active = {lease.slice_id: lease for lease in open_in_run(run)}
         root = self.subdir(LEASES_SUBDIR, create=bool(active))
         run_id = parse_run_id(run["run_id"])

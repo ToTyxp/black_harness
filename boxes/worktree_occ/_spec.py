@@ -154,7 +154,7 @@ def _bind_spec(value, run):
         value.pop("goal", None)
         if contract["plan"]:
             value["plan"] = contract["plan"]
-        else:
+        if contract["goal"]:
             value["goal"] = contract["goal"]
     if contract["agy_session_dir"]:
         value["agy_session_dir"] = contract["agy_session_dir"]

@@ -37,7 +37,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertFalse(facts.diff_check.conflict_markers)
             self.assertIn("doc.md:1:", facts.diff_check.whitespace_warnings[0])
             first = engine.commit_branch_review(self.repo, facts, report, review_mode="trunk_final",
-                                                plan_sha256=facts.plan_sha256)
+                                                frozen_objective_reviewed=True, plan_sha256=facts.plan_sha256)
         command(child, "mv", "base.txt", "new\nname.txt")
         (child / "conflict").write_text("<<<<<<< HEAD\n", encoding="utf-8")
         commit_paths(child, "Rename and add marker", "conflict")
@@ -51,12 +51,14 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertIn("conflict:1:", facts.diff_check.conflict_markers[0])
             self.assertEqual(len(facts.diff_check.whitespace_warnings), 1)
             second = engine.commit_branch_review(self.repo, facts, report, prior_reviewed_sha=first.reviewed_sha,
-                                                 review_mode="incremental", plan_sha256=facts.plan_sha256)
+                                                 review_mode="incremental", frozen_objective_reviewed=True,
+                                                 plan_sha256=facts.plan_sha256)
             with self.assertRaises(BbxError) as stale:
                 engine.commit_branch_review(self.repo, facts, report, review_mode="incremental",
                                             plan_sha256=facts.plan_sha256)
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         self.assertEqual(Path(second.out_path).stat().st_mode & 0o777, 0o400)
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
         self.assertEqual(engine.active_branch(self.repo, "delivery").reviews[-1], second)
         path = _delivery._instance_path(self.repo_state, snapshot.target_ref)
         data = json.loads(path.read_bytes())
@@ -140,6 +142,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
         repair = deliver("repair")
         self.assertEqual(repair["prior_review"], issues.out_path)
         self.assertEqual(repair["plan"], str(plan))
+        self.assertEqual(repair["plan_role"], "primary")
+        self.assertNotIn("branch_goal", repair)
         self.assertEqual(repair["agy_session_dir"], str(self.root))
         frozen_spec = engine.status(self.repo, "repair")["run"]["slices"]["repair"]["spec"]
         self.assertEqual(frozen_spec["instance_id"], instance.instance_id)
@@ -154,6 +158,45 @@ class OccBranchReviewArchiveExam(OccTestBase):
         engine.branch_configure(self.repo, "delivery", replace(contract, gate="test -d src"))
         self.assertNotIn("prior_review", deliver("new-contract"))
         self.assertEqual(plan.read_text(encoding="utf-8"), "# Delivery\n")
+
+    def test_worker_keeps_frozen_branch_goal_and_plan_role_with_slice_intent(self):
+        plan = self.root / "plan.md"
+        plan.write_text("Deliver all branches", encoding="utf-8")
+        prompts = []
+
+        def worker(request):
+            self.assertIn("branch_goal", request.instructions)
+            self.assertIn("background_only", request.instructions)
+            prompts.append(parsed_prompt(request))
+            return self.edit_worker(request)
+
+        engine = WorktreeOccEngine(worker)
+        engine.branch_configure(self.repo, "plan", BranchContract(goal="Parent"))
+        for branch, base, source, intent, role in (
+            ("plan--goal", "feat/plan", None, "", None),
+            ("plan--both", "feat/plan", str(plan), "", "background_only"),
+            ("plan--slice", "feat/plan", str(plan), "Write one file", "background_only"),
+            ("plan", "main", str(plan), "Write another file", "primary"),
+        ):
+            with self.subTest(branch=branch):
+                contract = BranchContract(goal=f"Deliver {branch}", plan=source, base_ref=base)
+                engine.branch_configure(self.repo, branch, contract)
+                receipt = engine.submit(
+                    self.repo, branch=branch, request_id=branch, default_verify_cmd="test -f base.txt",
+                    slices=[{"slice_id": "one", "intent": intent, "goal": "override", "plan": "override",
+                             "scope": {"allowed": ["src/one.txt"]}}],
+                )
+                [ticket] = receipt["tickets"]
+                frozen = engine.status(self.repo, receipt["run_id"])["run"]["slices"]["one"]["spec"]
+                self.assertEqual((frozen["goal"], frozen.get("plan")), (contract.goal, source))
+                engine.run_job(self.repo, lease_id=ticket["lease_id"], generation=ticket["generation"])
+                result = engine.wait_any(self.repo, branch=branch, lease_ids=[ticket["lease_id"]], timeout_sec=0)
+                self.assertEqual(result["state"], "ABSORBED", result)
+                payload = prompts[-1]
+                self.assertEqual(payload["branch_goal"], contract.goal)
+                self.assertNotIn("goal", payload)
+                self.assertEqual((payload.get("plan"), payload.get("plan_role")), (source, role))
+                self.assertEqual(payload.get("intent", ""), intent)
 
     def test_review_requires_clean_checkout_and_reports_freshness(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -327,6 +370,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
             self.assertFalse(review.zero_overlap_sync_proven)
             record = engine.commit_branch_review(
                 self.repo, review, {"verdict": "PASS", "intent_aligned": aligned}, frozen_objective_reviewed=True,
+                review_mode="trunk_final",
             )
         return engine, child, record
 

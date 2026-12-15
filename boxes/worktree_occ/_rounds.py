@@ -101,6 +101,9 @@ _PRIMARY_SOURCE_INSTRUCTIONS = (
 WORKER_HARNESS_INSTRUCTIONS = (
     "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
     f"- {_PRIMARY_SOURCE_INSTRUCTIONS}\n"
+    "- If plan_role is background_only, branch_goal is primary and plan provides context only. "
+    "If plan_role is primary, follow plan. Without a plan, follow branch_goal when present. "
+    "Use intent to narrow the work to this slice.\n"
     "- Edit only scope.allowed. Never modify scope.protected, .git, .jj or .task-tmp. Keep scratch in $TMPDIR.\n"
     "- Do not commit, stage or run jj. The host builds a single candidate against base_sha.\n"
     "- Return JSON with state (completed, blocked or failed), summary, assumptions and deliverables. "
@@ -117,6 +120,13 @@ def _prompt(run, item, attempt, note, findings):
     prompt_spec = spec_fields(frozen_spec)
     if not prompt_spec.get("intent"):
         prompt_spec.pop("intent", None)
+    contract = run["branch_contract"]
+    if contract["goal"].strip():
+        prompt_spec.pop("goal", None)
+        prompt_spec["branch_goal"] = contract["goal"]
+    if prompt_spec.get("plan"):
+        background = contract["base_ref"] != g.MAIN_REF and "branch_goal" in prompt_spec
+        prompt_spec["plan_role"] = "background_only" if background else "primary"
     payload = {
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
         "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
