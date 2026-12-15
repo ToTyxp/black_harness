@@ -324,9 +324,11 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         try:
             write_json(staged, report)
             staged.chmod(0o400)
-            if ((gate_only_refresh or review_mode is not None) and snapshot.contract.plan
-                    and review.plan_sha256 != _plan_sha256(snapshot.contract.plan)):
-                raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", review.target_ref)
+            if (gate_only_refresh or review_mode is not None) and snapshot.contract.plan:
+                # A refresh reuses the opening plan. A full review can bind a newer plan on the same checkout.
+                if (not plan_sha256 or (gate_only_refresh and plan_sha256 != review.plan_sha256)
+                        or plan_sha256 != _plan_sha256(snapshot.contract.plan)):
+                    raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", review.target_ref)
             os.link(staged, archive)
             sync_directory(archive_dir)
             if out is not None:

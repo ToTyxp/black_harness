@@ -8,11 +8,14 @@ import json
 import os
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from boxes.review_engine import ReviewEngine
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _review
 from boxes.worktree_occ._state import write_json
+from contracts.review_contract import ReviewRequest
+from contracts.runner_contract import TurnResult
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
@@ -33,7 +36,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertEqual(facts.plan_sha256, sha256(plan.read_bytes()).hexdigest())
             self.assertFalse(facts.diff_check.conflict_markers)
             self.assertIn("doc.md:1:", facts.diff_check.whitespace_warnings[0])
-            first = engine.commit_branch_review(self.repo, facts, report, review_mode="trunk_final")
+            first = engine.commit_branch_review(self.repo, facts, report, review_mode="trunk_final",
+                                                plan_sha256=facts.plan_sha256)
         command(child, "mv", "base.txt", "new\nname.txt")
         (child / "conflict").write_text("<<<<<<< HEAD\n", encoding="utf-8")
         commit_paths(child, "Rename and add marker", "conflict")
@@ -46,9 +50,10 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertIn("conflict:1:", facts.diff_check.conflict_markers[0])
             self.assertEqual(len(facts.diff_check.whitespace_warnings), 1)
             second = engine.commit_branch_review(self.repo, facts, report, prior_reviewed_sha=first.reviewed_sha,
-                                                 review_mode="incremental")
+                                                 review_mode="incremental", plan_sha256=facts.plan_sha256)
             with self.assertRaises(BbxError) as stale:
-                engine.commit_branch_review(self.repo, facts, report, review_mode="incremental")
+                engine.commit_branch_review(self.repo, facts, report, review_mode="incremental",
+                                            plan_sha256=facts.plan_sha256)
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         self.assertEqual(Path(second.out_path).stat().st_mode & 0o777, 0o400)
         self.assertEqual(engine.active_branch(self.repo, "delivery").reviews[-1], second)
@@ -387,6 +392,70 @@ class OccBranchReviewRefreshExam(OccTestBase):
         _delivery.save_branch_snapshot(state, snapshot)
         self.assertNotIn("frozen_objective_reviewed", json.loads(snapshot_path.read_bytes())["reviews"][0])
         self.assertEqual(_delivery.load_branch_snapshot(state, target), snapshot)
+
+    def test_plan_change_at_refresh_archives_full_review_without_repeating_gate(self):
+        occ = WorktreeOccEngine(self.unexpected_worker)
+        session = self.home / ".gemini/antigravity/brain/exam"
+        session.mkdir(parents=True)
+        plan = session / "plan.md"
+        plan.write_bytes(b"v1")
+        contract = BranchContract(plan=str(plan), gate="test -d src", agy_session_dir=str(session))
+        occ.branch_configure(self.repo, "delivery", contract)
+        report = {"verdict": "PASS", "intent_aligned": True, "problem_summary": "Reviewed v1",
+                  "issues": [], "assumptions": [], "open_items": []}
+        with occ.open_branch_review(self.repo, "delivery") as review:
+            first = occ.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True,
+                                             plan_sha256=review.plan_sha256, review_mode="trunk_final")
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+
+        updated = {**report, "problem_summary": "Reviewed v2"}
+        runner, guard = Mock(), Mock()
+        runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(updated))
+        guard.validate_bbx_paths.return_value = guard.validate_verify_command.return_value = None
+        prompts = Path(__file__).resolve().parents[2] / "boxes/conductor/prompts"
+        engine = ReviewEngine(occ, runner, guard, Mock(), prompts, Mock(return_value="event"))
+        archive = occ.commit_branch_review
+
+        def change_plan_at_refresh(*args, **kwargs):
+            if kwargs["gate_only_refresh"]:
+                plan.write_bytes(b"v2")
+            return archive(*args, **kwargs)
+
+        with (patch.object(occ, "commit_branch_review", side_effect=change_plan_at_refresh),
+              patch.object(occ, "verify_checkout", wraps=occ.verify_checkout) as gate):
+            receipt, code = engine.run_review(ReviewRequest(self.repo, "delivery"))
+        self.assertEqual(code, 0)
+        gate.assert_called_once()
+        runner.run_turn.assert_called_once()
+        self.assertEqual(receipt["review_mode"], "trunk_final")
+        original, final = occ.active_branch(self.repo, "delivery").reviews
+        self.assertEqual(original, first)
+        self.assertEqual((final.round, final.plan_sha256), (2, sha256(b"v2").hexdigest()))
+        self.assertFalse(final.gate_only_refresh)
+        path = Path(final.out_path)
+        self.assertEqual(json.loads(path.read_bytes()), updated)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(set(path.parent.iterdir()), {Path(first.out_path), path})
+
+    def test_archive_rejects_rebinding_a_refresh_or_stale_semantic_evidence(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        plan = self.root / "plan.md"
+        plan.write_bytes(b"v1")
+        engine.branch_configure(self.repo, "delivery", BranchContract(plan=str(plan), agy_session_dir=str(self.root)))
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            def reject(mode, digest, *, refresh=False):
+                with self.assertRaises(BbxError) as error:
+                    engine.commit_branch_review(self.repo, review, report, gate_only_refresh=refresh,
+                                                review_mode=mode, plan_sha256=digest)
+                self.assertEqual(error.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
+
+            reject("trunk_final", None)
+            reject("trunk_final", sha256(b"stale").hexdigest())
+            plan.write_bytes(b"v2")
+            reject("gate_only_skip", sha256(b"v2").hexdigest(), refresh=True)
+            reject("trunk_final", review.plan_sha256)
+        self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, ())
 
     def test_plan_refresh_requires_matching_digest_and_supports_legacy_records(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
