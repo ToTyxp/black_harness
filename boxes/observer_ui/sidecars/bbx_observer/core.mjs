@@ -1,33 +1,24 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
-const queryScript = fileURLToPath(new URL('ro_query.py', import.meta.url));
-const PYTHON_CANDIDATES = [
-  process.env.BBX_PYTHON,
-  '/opt/homebrew/bin/python3',
-  '/usr/local/bin/python3',
-  join(homedir(), '.local', 'bin', 'python3'),
-];
 
-function resolvePython() {
-  for (const candidate of PYTHON_CANDIDATES) {
-    if (candidate && existsSync(candidate)) return candidate;
-  }
-  return 'python3';
-}
-
-async function queryJSON(bin, args) {
-  const { stdout } = await execFileAsync(bin, args, {
+async function queryStatus(args) {
+  const configured = process.env.BBX_RUNTIME_BIN;
+  const bin = configured?.startsWith('~/')
+    ? join(homedir(), configured.slice(2))
+    : configured || join(homedir(), '.gemini', 'config', 'plugins', 'bbx-runtime', 'bin', 'bbx');
+  const { stdout } = await execFileAsync(bin, ['status', ...args], {
     encoding: 'utf8',
     timeout: 5000,
     maxBuffer: 1024 * 1024,
   });
-  return JSON.parse(stdout);
+  const result = JSON.parse(stdout);
+  if (result?.ok === false) throw new Error('Status unavailable');
+  return result;
 }
 
 export async function handleStatus(data) {
@@ -35,7 +26,10 @@ export async function handleStatus(data) {
   if (!uri) return { ok: true, status: null };
   try {
     const repo = fileURLToPath(uri);
-    const status = await queryJSON(resolvePython(), ['-B', queryScript, '--repo', repo]);
+    const status = await queryStatus([repo, '--observer']);
+    if (![status.runs, status.merges, status.events].every(Array.isArray)) {
+      throw new Error('Invalid observer status');
+    }
     return { ok: true, status };
   } catch {
     return { ok: false, error: 'STATUS_QUERY_FAILED' };
@@ -68,14 +62,10 @@ function sanitizeLiveTurn(turn) {
 }
 
 export async function handlePoolLive() {
-  const configured = process.env.BBX_RUNTIME_BIN;
-  const bin = configured?.startsWith('~/')
-    ? join(homedir(), configured.slice(2))
-    : configured || join(homedir(), '.gemini', 'config', 'plugins', 'bbx-runtime', 'bin', 'bbx');
   try {
-    const result = await queryJSON(bin, ['status', '--pool']);
-    if (result?.ok === false) throw new Error('Pool status unavailable');
+    const result = await queryStatus(['--pool']);
     const pool = result?.pool ?? result;
+    if (pool?.reachable === false) return { ok: false, error: 'POOL_UNREACHABLE' };
     if (typeof pool?.running !== 'boolean') throw new Error('Invalid pool status');
     const { running, stopping, active_turns, recent_tok_per_sec, cache_hit_rate } = pool;
     return {

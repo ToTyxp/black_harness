@@ -5,9 +5,11 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
+from boxes.agy_relay import _report
 from boxes.security_guard import SecurityGuard
 from contracts.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
 from contracts.lead_contract import LEAD_TIERS, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
+from vocab import BbxError
 
 
 class RelayTests(unittest.TestCase):
@@ -22,6 +24,12 @@ class RelayTests(unittest.TestCase):
     def verdict(self, name, args):
         req = HostToolRequest(name, args, cwd="/project a", last_user_input=json.dumps(self.entry))
         return SecurityGuard().evaluate_host_tool(req, branch_binding=self.binding).action
+
+    def test_indented_final_report_after_progress(self):
+        response = 'Working...\n{"progress": 1}\n```json\n  {\n    "result": {"ok": true}\n  }\n```'
+        self.assertEqual(json.loads(_report(response)), {"result": {"ok": True}})
+        with self.assertRaises(BbxError):
+            _report(response + "\ntrailing text")
 
     def test_agent_declares_communication_only(self):
         path = Path(__file__).resolve().parents[2] / "boxes/conductor/agents" / (RELAY_AGENT + ".md")

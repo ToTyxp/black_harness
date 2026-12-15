@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryFile
 from time import monotonic
@@ -37,14 +38,13 @@ def _lock(repo: Path, snapshot: BranchInstanceSnapshot) -> str:
 def _report(response: str) -> str:
     # AGY joins progress text and the final JSON into one response on multi-step turns.
     body = response.strip().removesuffix("```").rstrip()
-    for i, char in enumerate(body):
-        if char == "{" and (not i or body[i - 1] == "\n"):
-            try:
-                data = json.loads(body[i:])
-            except ValueError:
-                continue
-            if isinstance(data, dict):
-                return json.dumps(data, ensure_ascii=False)
+    for start in re.finditer(r"^[ \t]*\{", body, re.MULTILINE):
+        try:
+            data = json.loads(body[start.start():])
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return json.dumps(data, ensure_ascii=False)
     raise BbxError("lead", "INVALID_LEAD_REPORT", "Missing final squad JSON.")
 
 

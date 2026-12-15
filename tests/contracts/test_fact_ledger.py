@@ -17,7 +17,8 @@ import unittest
 from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
-from contracts.ledger_contract import FactEventInput, FactLedgerPort
+from contracts.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
+from tests.assembly.fixtures import git, init_repo
 from vocab import BbxError
 
 
@@ -28,6 +29,47 @@ class FactLedgerTests(unittest.TestCase):
         self.root = Path(tmp.name) / "ledger"
         self.events = self.root / "events"
         self.ledger: FactLedgerPort = FactLedger(self.root)
+
+    def test_observer_reads_non_git_workspace_without_writes(self):
+        workspace = str(self.root.parent)
+        self.assertEqual(self.ledger.observer_snapshot(workspace), ObserverLedgerSnapshot())
+        self.assertFalse(self.root.exists())
+        self.events.mkdir(parents=True)
+        daily = self.events / "2026-01-01.jsonl"
+        repo_hash = "repo_" + sha256(os.fsencode(os.path.realpath(workspace))).hexdigest()[:12]
+        row = {"repo_hash": repo_hash, "action": "probe", "local_only": {"raw_diag": "private"}}
+        daily.write_bytes(json.dumps(row).encode() + b'\ninvalid\n[]\n{"repo_hash":[]}\n'
+                          + json.dumps(row).encode() + b'\n{"unfinished":')
+
+        def state():
+            return {p: (p.stat().st_mode, p.stat().st_mtime_ns) for p in self.root.rglob("*")}
+
+        before = state()
+        snapshot = self.ledger.observer_snapshot(workspace)
+        self.assertEqual(state(), before)
+        self.assertEqual(snapshot.corrupt_events, 3)
+        self.assertEqual(snapshot.events, ({"action": "probe"}, {"action": "probe"}))
+
+    def test_observer_linked_worktree_includes_common_repo_and_limits_usage(self):
+        repo, linked = self.root.parent / "repo", self.root.parent / "linked"
+        init_repo(repo)
+        git(repo, "worktree", "add", "-q", "--detach", str(linked))
+        event = FactEventInput("codex_runner", "turn_complete", 0, repo=str(repo), provider="codex",
+                               duration_ms=12, metrics={"input_tokens": 5, "private": "secret"})
+        self.ledger.append_event(event)
+        main_id = self.ledger.append_event(event)
+        linked_id = self.ledger.append_event(replace(event, repo=str(linked), action="turn_failed",
+                                                       metrics={"output_tokens": 4}))
+        agy_id = self.ledger.append_event(replace(event, repo=str(linked), provider="agy", action="agy_response",
+                                                  metrics={"response_duration_ms": 7}))
+        self.ledger.append_event(replace(event, repo=str(self.root.parent)))
+        snapshot = self.ledger.observer_snapshot(str(linked), limit=3)
+        self.assertEqual([row["event_id"] for row in snapshot.events], [agy_id, linked_id, main_id])
+        self.assertNotIn("secret", repr(snapshot))
+        codex, agy = snapshot.usage
+        self.assertEqual((codex["provider"], codex["count"], codex["duration_ms"]), ("codex", 2, 24))
+        self.assertIsNone(codex["input_tokens"])
+        self.assertEqual((agy["provider"], agy["duration_ms"]), ("agy", 7))
 
     def test_private_append_recovers_incomplete_tail(self):
         event = FactEventInput("runtime_hook", "probe", 0)

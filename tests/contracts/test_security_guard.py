@@ -97,6 +97,16 @@ class _SecurityGuardTestCase(unittest.TestCase):
 
 
 class HostAuthenticationTests(_SecurityGuardTestCase):
+    def test_relay_routing_uses_the_top_level_json_key(self):
+        entry = json.dumps({"tier": "flash", "bbx_relay": "start", "lock": self.lock}, indent=2)
+        for login in ("  " + entry, entry.replace("bbx_relay", r"bbx\u005frelay"),
+                      '{"bbx_relay":"start","bbx_relay":"other"}'):
+            with self.subTest(login=login):
+                verdict = self.host(command="pwd", login=login)
+                self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.relay_denied"))
+        nested = json.dumps({"example": json.loads(entry)})
+        self.assertNotEqual(self.host(command="pwd", login=nested).rule, "guard:host.relay_denied")
+
     def test_host_rules_identify_the_deciding_boundary(self):
         for verdict, rule in (
             (self.host(command="pwd", login=""), "untrusted"),

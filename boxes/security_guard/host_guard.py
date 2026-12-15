@@ -17,6 +17,7 @@ from contracts.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest,
     SessionIdentity, SubagentLock, get_guard_policy,
 )
+from contracts.json_strict import load_json_strict
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
 
@@ -507,8 +508,16 @@ def _branch_tool_write_denial(
 
 def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLookup | None = None) -> GuardVerdict:
     identity = authenticate(req)
-    if req.last_user_input.lstrip().startswith('{"bbx_relay"'):
-        return relay_verdict(req, identity, branch_binding)
+    entry = req.last_user_input.lstrip()
+    if entry.startswith("{"):
+        try:
+            payload = load_json_strict(entry, phase="hook")
+        except BbxError:
+            if '"bbx_relay"' in entry:
+                return GuardVerdict("deny", "Invalid relay JSON.", identity, "guard:host.relay_denied")
+        else:
+            if isinstance(payload, dict) and "bbx_relay" in payload:
+                return relay_verdict(req, identity, branch_binding)
     coordinator = identity.kind == "coordinator"
     lock = identity.lock
     lead = lock is not None
