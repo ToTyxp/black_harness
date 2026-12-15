@@ -188,16 +188,31 @@ def _compact_tickets(data: mmap, start: int, end: int) -> list[dict[str, Any]]:
 def _bounded_json(data: mmap, code: int, command: str, request_id: str | None) -> tuple[str, bool]:
     """Keep command evidence ahead of diagnostics when the receipt is oversized."""
     result: dict[str, Any] = {"ok": code == 0, "exit_code": code, "truncated": True}
-    if request_id is not None and len(json.dumps(request_id)) <= _METADATA_VALUE_BYTES:
-        result["request_id"] = request_id
+    failure = {**result, "ok": False, "evidence_incomplete": True}
+
+    def encode(payload: dict[str, Any]) -> str:
+        return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+
+    def keep_request_id(value: Any) -> bool:
+        # Reserve the complete replay key even if only the failure receipt fits.
+        if not isinstance(value, str) or not value.strip():
+            return False
+        if len(encode({**failure, "request_id": value})) > _OUTPUT_LIMIT:
+            return False
+        result["request_id"] = failure["request_id"] = value
+        return True
+
     fields = _RESULT_METADATA.union(_COMMAND_METADATA.get(command, ()))
-    incomplete = False
+    incomplete = request_id is not None and not keep_request_id(request_id)
     try:
         for field, start, end in _members(data, 0, len(data)):
             if field not in fields:
                 continue
             try:
-                if end - start <= _METADATA_VALUE_BYTES:
+                if field == "request_id":
+                    if end - start > _OUTPUT_LIMIT or not keep_request_id(json.loads(data[start:end])):
+                        incomplete = True
+                elif end - start <= _METADATA_VALUE_BYTES:
                     value = json.loads(data[start:end])
                     json.dumps(value, allow_nan=False)
                     if field not in ("ok", "exit_code") or type(value) is type(result[field]):
@@ -215,24 +230,22 @@ def _bounded_json(data: mmap, code: int, command: str, request_id: str | None) -
     except (ValueError, RecursionError):
         incomplete = True
 
-    def encode() -> str:
-        return json.dumps(result, separators=(",", ":"), allow_nan=False)
-
     incomplete = incomplete or result.get("verdict") == "ISSUES_FOUND"
     if incomplete:
         result.update(ok=False, evidence_incomplete=True)
     result["raw_preview"] = data[:_PREVIEW_BYTES].decode("utf-8", errors="replace")
-    output = encode()
+    output = encode(result)
     if len(output) <= _OUTPUT_LIMIT:
         return output, incomplete
     for key in ("raw_preview", "summary", "reason", "error", "code"):
         result.pop(key, None)
-    output = encode()
+    output = encode(result)
     if len(output) <= _OUTPUT_LIMIT:
         return output, incomplete
     result.pop("tickets", None)
     result.update(ok=False, evidence_incomplete=True)
-    return encode(), True
+    output = encode(result)
+    return (output if len(output) <= _OUTPUT_LIMIT else encode(failure)), True
 
 
 def _capture(
