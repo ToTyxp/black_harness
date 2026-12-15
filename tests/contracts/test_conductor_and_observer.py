@@ -352,10 +352,25 @@ class ObserverTests(unittest.TestCase):
             root = Path(tmp)
             before = _snapshot(root)
             self.assertEqual(self._query(root, root / "missing-logs"), {
-                "ok": True, "contract_version": CLI_CONTRACT_VERSION,
+                "ok": True, "contract_version": CLI_CONTRACT_VERSION, "repo_error": "",
                 "runs": [], "merges": [], "events": [], "leases": [], "usage": [],
                 "corrupt_runs": 0, "corrupt_merges": 0, "corrupt_events": 0,
             })
+            self.assertEqual(_snapshot(root), before)
+
+    def test_broken_git_config_preserves_readonly_ledger(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo, logs = root / "repo", root / "logs"
+            init_repo(repo)
+            (repo / ".git/config").write_text("[broken\n")
+            repo_hash = "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12]
+            _write_records(logs / "events/2026-01-03.jsonl", {"repo_hash": repo_hash, "action": "probe"})
+            before = _snapshot(root)
+            status = self._query(repo, logs)
+            self.assertEqual(status["repo_error"], "GIT_FAILED")
+            self.assertEqual([row["action"] for row in status["events"]], ["probe"])
+            self.assertNotIn(str(repo), json.dumps(status))
             self.assertEqual(_snapshot(root), before)
 
     def test_query_reads_linked_worktree_ledgers_without_touching_mtimes(self):
@@ -506,6 +521,37 @@ class ObserverTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotRegex((SIDECAR / name).read_text(encoding="utf-8"), r"(?i)atlas|steward")
         self.assertEqual(list(OBSERVER.rglob("*.py")), [])
+
+    def test_sidecar_shows_repo_error_alongside_corrupt_records(self):
+        script = """
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+
+const state = {}, ledger = {};
+const document = {
+  getElementById(id) {
+    if (id === 'workspace-state') return state;
+    if (id === 'ledger') return ledger;
+    return { dataset: {}, addEventListener() {}, replaceChildren() {}, append() {} };
+  },
+  createElement() { return {}; },
+  addEventListener() {},
+};
+const status = { runs: [], merges: [], events: [], repo_error: 'GIT_FAILED', corrupt_events: 2 };
+const window = { fetch: async () => ({ ok: true, json: async () => ({ ok: true, status, pool: {} }) }) };
+const context = { document, window, setInterval() {} };
+runInNewContext(readFileSync('app.js', 'utf8'), context);
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(ledger.hidden, false);
+assert.match(state.textContent, /GIT_FAILED/);
+assert.match(state.textContent, /事件 2 条/);
+status.repo_error = '';
+status.corrupt_events = 0;
+await context.refreshLedger();
+assert.equal(state.textContent, '');
+"""
+        subprocess.run(["node", "--input-type=module", "-e", script], cwd=SIDECAR, check=True, timeout=10)
 
     def test_sidecar_registers_read_only_routes_and_polls_runtime(self):
         self.assertEqual(json.loads((OBSERVER / "plugin.json").read_text())["name"], "bbx-observer")

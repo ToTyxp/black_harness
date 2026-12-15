@@ -149,13 +149,15 @@ async function refreshLedger() {
         (row) => row.is_anomaly ? row.anomaly_type : row.component, (row) => row.ts);
     }
     ledger.hidden = !status;
-    const warnings = [
+    const corrupt = [
       ['运行记录', status?.corrupt_runs],
       ['合并记录', status?.corrupt_merges],
       ['事件', status?.corrupt_events],
     ].filter(([, count]) => count > 0).map(([label, count]) => label + ' ' + count + ' 条');
-    state.textContent = warnings.length ? '已跳过损坏记录：' + warnings.join('、')
-      : status ? '' : '当前会话未关联工作区';
+    const warnings = [];
+    if (status?.repo_error) warnings.push('Git 仓库状态不可用：' + status.repo_error);
+    if (corrupt.length) warnings.push('已跳过损坏记录：' + corrupt.join('、'));
+    state.textContent = status ? warnings.join('；') : '当前会话未关联工作区';
   } catch {
     ledger.hidden = true;
     state.textContent = '工作区账本暂不可用';

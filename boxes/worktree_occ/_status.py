@@ -198,14 +198,16 @@ def _observer_status(repo, limit):
         raise ValueError("limit must be between 1 and 100")
     result = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
     if repo is None:
-        return result
+        return {**result, "repo_error": ""}
     metadata = Path(repo) / ".git"
-    if metadata.is_symlink() or not metadata.exists():
-        return result
+    if metadata.is_symlink():
+        return {**result, "repo_error": "GIT_METADATA_SYMLINK"}
+    if not metadata.exists():
+        return {**result, "repo_error": ""}
     try:
         _, state = g.repository(repo)
-    except BbxError:
-        return result
+    except BbxError as exc:
+        return {**result, "repo_error": exc.code}
 
     def summaries(name):
         for path in sorted(state.subdir(name).glob("*.json")):

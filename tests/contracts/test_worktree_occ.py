@@ -19,6 +19,18 @@ from vocab import BbxError
 
 
 class WorktreeOccExam(OccTestBase):
+    def test_observer_distinguishes_missing_symlinked_and_corrupt_git_metadata(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
+        for repo in (None, self.home):
+            self.assertEqual(engine.observer_status(repo), {**empty, "repo_error": ""})
+
+        (self.home / ".git").symlink_to(self.root / "missing")
+        self.assertEqual(engine.observer_status(self.home), {**empty, "repo_error": "GIT_METADATA_SYMLINK"})
+
+        (self.repo / ".git/config").write_text("[broken\n")
+        self.assertEqual(engine.observer_status(self.repo), {**empty, "repo_error": "GIT_FAILED"})
+
     def test_batch_init_creates_workspaces_concurrently(self):
         create = _jj_backend.create_worker
         started = Barrier(2, timeout=5)
