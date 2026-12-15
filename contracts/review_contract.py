@@ -72,13 +72,15 @@ def has_frozen_objective_evidence(
     contract: BranchContract, record: BranchReviewRecord, history: Tuple[BranchReviewRecord, ...],
 ) -> bool:
     if contract.base_ref == "refs/heads/main":
-        while record.review_mode in ("incremental", "gate_only_skip") or record.gate_only_refresh:
+        # Delta and sync rounds inherit only the same prefix of the child merge log.
+        while record.review_mode in ("incremental", "gate_only_skip"):
             if record.frozen_objective_reviewed is not True or not 1 < record.round <= len(history):
                 return False
             prior = history[record.round - 2]
             if (prior.round != record.round - 1 or prior.reviewed_sha != record.prior_reviewed_sha
                     or prior.contract_version != record.contract_version or prior.base_ref != record.base_ref
-                    or prior.plan_sha256 != record.plan_sha256):
+                    or prior.plan_sha256 != record.plan_sha256
+                    or prior.merged_child_count != record.merged_child_count):
                 return False
             if (record.review_mode == "gate_only_skip" or record.gate_only_refresh) and (
                 prior.verdict != "PASS" or prior.intent_aligned is not True

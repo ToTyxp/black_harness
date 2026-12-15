@@ -16,7 +16,7 @@ from boxes.worktree_occ import _delivery, _git, _review
 from boxes.worktree_occ._state import write_json
 from contracts.review_contract import ReviewRequest
 from contracts.runner_contract import TurnResult
-from contracts.worktree_contract import BranchContract
+from contracts.worktree_contract import BranchContract, MergedChildRecord
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -241,6 +241,39 @@ class OccBranchReviewArchiveExam(OccTestBase):
                 self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
                 with self.assertRaises(BbxError) as denied:
                     engine.merge_main(self.repo, "delivery", review.head_sha)
+                self.assertEqual(denied.exception.code, "DELIVERY_REVIEW_REQUIRED")
+                self.assertEqual(_git.head(self.repo), self.base)
+
+    def test_trunk_merge_rejects_delta_across_child_additions_or_modeless_refresh(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Review", gate="test -f base.txt", agy_session_dir=str(self.root))
+        snapshot = engine.branch_configure(self.repo, "delivery", contract)
+        trunk = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (trunk / "feature.txt").write_text("feature\n", encoding="utf-8")
+        commit_paths(trunk, "Add feature", "feature.txt")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            record = engine.commit_branch_review(
+                self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                review_mode="trunk_final", frozen_objective_reviewed=True,
+            )
+        tip = record.reviewed_sha
+        first = MergedChildRecord("refs/heads/feat/left", "left", tip, self.base, tip)
+        second = MergedChildRecord("refs/heads/feat/right", "right", tip, tip, tip)
+        for count, children, mode in ((0, (first,), "incremental"),
+                                      (1, (first, second), "incremental"),
+                                      (1, (first,), None)):
+            with self.subTest(count=count, mode=mode):
+                root = replace(record, reviewed_sha=tip if count else self.base, merged_child_count=count)
+                middle = replace(record, round=2, review_mode=mode, gate_only_refresh=mode is None,
+                                 prior_reviewed_sha=root.reviewed_sha, merged_child_count=len(children))
+                delta = replace(middle, round=3, review_mode="incremental", gate_only_refresh=False,
+                                prior_reviewed_sha=tip)
+                _delivery.save_branch_snapshot(self.repo_state, replace(
+                    snapshot, reviews=(root, middle, delta), merged_children=children,
+                ))
+                self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
+                with self.assertRaises(BbxError) as denied:
+                    engine.merge_main(self.repo, "delivery", tip)
                 self.assertEqual(denied.exception.code, "DELIVERY_REVIEW_REQUIRED")
                 self.assertEqual(_git.head(self.repo), self.base)
 

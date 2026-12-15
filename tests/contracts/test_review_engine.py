@@ -485,6 +485,13 @@ class ReviewEngineExam(TestCase):
                     self.assertEqual(scope["merged_children"][1]["changed_files"], ["b.py"])
                     self.assertFalse(self.turn().multi_agent)
 
+    def test_new_child_without_notes_requires_full_review_with_stale_sibling(self):
+        first = self.child(parent_after=PRIOR, review_passed=False)
+        tree = replace(self.history(PASS, review_mode="trunk_final", merged_child_count=1),
+                       merged_children_chain_valid=True, prior_covered_landings=(PRIOR,),
+                       merged_children=(first, self.child("b")))
+        self.assertEqual(self.run_review(tree)[0]["review_mode"], "trunk_final")
+
     def test_trunk_review_already_covers_child_at_its_merge_commit(self):
         source = "d" * 40
         child = self.child("b", review_passed=False, verified_sha=source, parent_after=PRIOR,
@@ -566,6 +573,26 @@ class ReviewEngineExam(TestCase):
                     scope = self.prompt()["scope"]
                     self.assertEqual(scope["reviewed_children_" + field], ["docs handled elsewhere"])
                     self.assertEqual(scope["merged_children"][1][field], ["docs handled elsewhere"])
+
+    def test_trunk_delta_cannot_inherit_across_child_additions_or_modeless_refresh(self):
+        first = self.child(parent_after=PRIOR)
+        notes = ["docs handled elsewhere"]
+        second = self.child("b", report={**PASS, "assumptions": notes}, parent_after=PRIOR)
+        for count, children, mode in ((0, (second,), "incremental"),
+                                      (1, (first, second), "incremental"),
+                                      (1, (second,), None)):
+            with self.subTest(count=count, mode=mode):
+                history = self.history(PASS, review_mode="trunk_final", merged_child_count=count)
+                root = replace(history.reviews[0], reviewed_sha=PRIOR if count else BASE)
+                middle = replace(root, round=2, reviewed_sha=PRIOR, prior_reviewed_sha=root.reviewed_sha,
+                                 merged_child_count=len(children), review_mode=mode, gate_only_refresh=mode is None)
+                delta = replace(middle, round=3, prior_reviewed_sha=PRIOR, review_mode="incremental",
+                                gate_only_refresh=False)
+                tree = replace(history, reviews=(root, middle, delta), merged_children=children,
+                               merged_children_chain_valid=True, prior_covered_landings=(PRIOR,),
+                               trunk_direct_commit_files=("a.py",))
+                self.assertEqual(self.run_review(tree)[0]["review_mode"], "trunk_seam")
+                self.assertEqual(self.prompt()["scope"]["reviewed_children_assumptions"], notes)
 
     def test_pending_child_items_require_review_even_with_a_prior_blocker(self):
         child = self.child(report={**PASS, "open_items": ["verify integration"]})

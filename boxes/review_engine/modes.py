@@ -139,12 +139,10 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
         landings = set(review.prior_covered_landings) if review.merged_children_chain_valid else set()
         semantic_count = _semantic_child_count(review, digest)
         for index, item in enumerate(children):
-            covered_by_prior = item.child.parent_after in landings
-            if not item.reviewed and (not covered_by_prior or index >= semantic_count):
-                return full
-            new_child = not covered_by_prior or index >= last.merged_child_count
-            if new_child and (all_reviewed or item.assumptions or item.open_items):
+            if item.child.parent_after not in landings or index >= last.merged_child_count:
                 return Route(modes["trunk_seam"], children) if all_reviewed and not blocked else full
+            if not item.reviewed and index >= semantic_count:
+                return full
 
     can_skip = not focus and set(extra_protect).issubset(review.contract.protect) and not blocked
     if (trunk and can_skip and reusable and last.verdict == "PASS" and last.intent_aligned
