@@ -50,7 +50,7 @@ _RESULT_METADATA = frozenset({
 _COMMAND_METADATA = {
     "review": {"review_mode", "repo_head_sha", "head_drifted"},
     "exec": {"repo_head_sha", "head_drifted"},
-    "submit": {"lease_index_warning", "replayed"},
+    "submit": {"lease_index_warning", "job_host_diag_warning", "replayed"},
     "merge-main": {"main_after"},
     "merge-branch": {"main_after"},
 }

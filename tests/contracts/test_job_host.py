@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from types import MappingProxyType
 from unittest.mock import Mock, create_autospec, patch
 
 from assembly import bbx_job_host
@@ -63,6 +64,36 @@ class JobHostTests(RuntimeTestBase):
         self.assertFalse(hasattr(self.occ, "work"))
         self.occ.wait_any.assert_not_called()
 
+    def test_readonly_diag_log_warns_without_relaunch_or_lost_ticket(self):
+        log = self.log_dir / "job-host.stderr.log"
+        log.touch()
+        log.chmod(0o444)
+        ticket = MappingProxyType({**self.tickets[0], "state": "ACTIVE"})
+        self.occ.submit.side_effect = [
+            MappingProxyType({"tickets": (ticket,), "replayed": replayed}) for replayed in (False, True)
+        ]
+        self.occ.wait_any.return_value = {"ready": True, "state": "ABSORBED"}
+        args = (*self.submit, "--verify-cmd=true", "--allow=src/**")
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
+            first = self._local_bbx(self.rt, *args)
+            self.assertTrue(first["ok"])
+            self.assertFalse(first["replayed"])
+            self.assertEqual(first["tickets"], [dict(ticket)])
+            self.assertEqual(first["job_host_diag_warning"], "JOB_HOST_DIAG_UNAVAILABLE")
+            spawn.assert_called_once()
+            self.assertEqual(spawn.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            event = ledger_rows(self.log_dir)[-1]
+            self.assertEqual(event["event_id"], first["preflight_event_id"])
+            self.assertTrue(event["is_anomaly"])
+            self.assertEqual(event["exit_code"], 0)
+            self.assertEqual(event["local_only"]["raw_diag"], first["job_host_diag_warning"])
+            replay = self._local_bbx(self.rt, *args)
+            self.assertTrue(replay["replayed"])
+            self.assertEqual(replay["tickets"], first["tickets"])
+            result = self._local_bbx(self.rt, "wait", *self.common, "--lease-ids=l1")
+            self.assertEqual(result["state"], "ABSORBED")
+            spawn.assert_called_once()
+
     def test_single_submit_requires_explicit_write_scope_before_registration(self):
         args = (*self.submit, "--verify-cmd=true")
         for flags in ((), ("--allow=[]",)):
@@ -77,9 +108,10 @@ class JobHostTests(RuntimeTestBase):
 
     def test_launch_failure_retains_wal_tickets_without_abort(self):
         self.occ.submit.return_value = {"tickets": self.tickets[:1], "replayed": False}
-        with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("spawn failed")):
+        with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("spawn failed")) as spawn:
             error = self._local_bbx(self.rt, *self.submit, "--verify-cmd=true", "--allow=src/**",
                                     "--read-pins=a,b", "--max-attempts=2", expected_code=1)
+        spawn.assert_called_once()
         self.assertEqual(error["code"], "JOB_HOST_START_FAILED")
         self.assertEqual(error["tickets"], self.tickets[:1])
         self.occ.abort_lease.assert_not_called()

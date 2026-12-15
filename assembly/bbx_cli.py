@@ -144,7 +144,14 @@ def _write_exec_output(path: Path, content: str) -> None:
 
 
 def _emit(payload: Mapping[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    def plain(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {key: plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [plain(item) for item in value]
+        return value
+
+    sys.stdout.write(json.dumps(plain(payload), ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
@@ -300,7 +307,8 @@ def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         run_id=args.run_id, model=args.model, effort=args.effort, max_attempts=requested,
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
     )
-    launch_jobs(rt, args.repo, result)
+    if warning := launch_jobs(rt, args.repo, result):
+        result = {**result, "job_host_diag_warning": warning}
     return _lease_receipt(rt, args, result, started)
 
 
@@ -336,12 +344,14 @@ def _lease_receipt(
 ) -> tuple[dict[str, Any], int]:
     receipt = {"ok": True, **result}
     code = 0 if receipt["ok"] else 1
-    warning = result.get("lease_index_warning")
-    anomaly = "TOOL_EXEC_ERROR" if code else "LEASE_INDEX_WARNING" if warning else "NONE"
+    index_warning = result.get("lease_index_warning")
+    diag_warning = result.get("job_host_diag_warning")
+    warning = " ".join(filter(None, (index_warning, diag_warning)))
+    anomaly = "TOOL_EXEC_ERROR" if code or diag_warning else "LEASE_INDEX_WARNING" if index_warning else "NONE"
     event_id = safe_append_event(rt.ledger, FactEventInput(
         component="worktree_occ", action=args.command, exit_code=code,
         workspace=str(args.repo), repo=str(args.repo), duration_ms=int((time.monotonic() - started) * 1000),
-        is_anomaly=bool(code or warning), anomaly_type=anomaly, raw_diag=warning or "",
+        is_anomaly=bool(code or warning), anomaly_type=anomaly, raw_diag=warning,
         correlation_id=getattr(args, "request_id", None) or getattr(args, "lease_id", None),
     ))
     if event_id:

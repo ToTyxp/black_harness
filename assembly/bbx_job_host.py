@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence, TextIO
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,10 +19,23 @@ from assembly.container import RuntimeContainer, build_runtime, occ_writer
 from vocab import BbxError
 
 
-def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: Mapping[str, Any]) -> None:
+@contextmanager
+def _open_diag_stderr(log_dir: Path) -> Iterator[tuple[TextIO | int, str | None]]:
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stream = open(log_dir / "job-host.stderr.log", "a", encoding="utf-8",
+                      opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600))
+    except OSError:
+        yield subprocess.DEVNULL, "JOB_HOST_DIAG_UNAVAILABLE"
+        return
+    with stream:
+        yield stream, None
+
+
+def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: Mapping[str, Any]) -> str | None:
     """Only a fresh WAL registration grants launch authority. Never infer it from lease state."""
     if receipt.get("ok") is False or receipt.get("replayed") is True:
-        return
+        return None
     tickets = receipt.get("tickets")
     if receipt.get("replayed") is not False or not isinstance(tickets, (list, tuple)) or not tickets:
         raise BbxError("submit", "INVALID_JOB_RECEIPT")
@@ -39,22 +53,20 @@ def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: Mapping[str, Any]) ->
     host = Path(__file__).resolve()
     env = {**os.environ, "BBX_CONFIG_DIR": str(rt.config_dir), "BBX_LOG_DIR": str(rt.log_dir)}
     # Inherit only the release lock so cutover cannot race the child's Python startup.
-    with occ_writer(rt.config_dir) as writer_fd:
+    with occ_writer(rt.config_dir) as writer_fd, _open_diag_stderr(rt.log_dir) as (stderr, warning):
         for lease, generation in jobs.items():
             try:
-                rt.log_dir.mkdir(parents=True, exist_ok=True)
-                with open(rt.log_dir / "job-host.stderr.log", "a", encoding="utf-8",
-                          opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600)) as stderr:
-                    subprocess.Popen(
-                        [sys.executable, "-B", str(host), "--", str(repo), lease, str(generation)],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
-                        start_new_session=True, close_fds=True, env=env,
-                        pass_fds=() if writer_fd is None else (writer_fd,),
-                    )
+                subprocess.Popen(
+                    [sys.executable, "-B", str(host), "--", str(repo), lease, str(generation)],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                    start_new_session=True, close_fds=True, env=env,
+                    pass_fds=() if writer_fd is None else (writer_fd,),
+                )
             except (OSError, ValueError) as exc:
                 # The WAL remains authoritative, including jobs whose launch is uncertain.
                 raise BbxError("submit", "JOB_HOST_START_FAILED", str(exc),
                                details={"lease_id": lease, "tickets": tickets}) from exc
+    return warning
 
 
 def _diagnose(lease_id: str, code: str) -> None:
