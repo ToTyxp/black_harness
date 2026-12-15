@@ -3,7 +3,6 @@
 
 import argparse
 import ast
-from functools import lru_cache
 from inspect import Parameter, Signature
 from pathlib import Path
 import re
@@ -84,7 +83,6 @@ def _check_signature(public, actual):
             actual.bind(*args, **{p.name: None for p in keywords})
 
 
-@lru_cache(maxsize=16)
 def _contract_ports(source, file):
     # Retain only public signatures, releasing unrelated policy and data classes.
     ports = {}
@@ -101,9 +99,6 @@ _BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=inde
                    r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
 
 
-# Trees are read-only. Key by the full source so edits with identical size and
-# timestamps invalidate the parse even when a process checks multiple roots.
-@lru_cache(maxsize=64)
 def _parse(source, file, declarations=False):
     def stub(match):
         return match[1] + " ...\n" + "\n" * match[3].count("\n")

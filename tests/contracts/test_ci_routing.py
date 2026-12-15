@@ -373,8 +373,8 @@ class RouteExecutionTests(unittest.TestCase):
             if path.is_file()
         }
         configured = [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY]
-        required = {"tests.assembly.test_handoff_integrity_scenarios"}
-        self.assertCountEqual(configured, modules.difference(router.CORE_EXCLUDE_MODULES) | required)
+        self.assertIn("tests.assembly.test_handoff_integrity_scenarios", modules)
+        self.assertCountEqual(configured, modules.difference(router.CORE_EXCLUDE_MODULES))
 
     def test_repository_routes_require_handoff_consumers(self):
         for box in router.BOX_TESTS:
@@ -382,15 +382,14 @@ class RouteExecutionTests(unittest.TestCase):
                 required = ["tests/assembly/test_handoff_integrity_scenarios.py"]
                 if box in ("worktree_occ", "review_engine", "codex_runner"):
                     required.append("tests/contracts/test_port_conformance.py")
-                missing = {path for path in required if not (router.ROOT / path).is_file()}
+                if box == "codex_runner":
+                    required.append("tests/contracts/test_codex_protocol_schema.py")
+                for path in required:
+                    self.assertTrue((router.ROOT / path).is_file(), path)
                 route = router._select_route(router.ROOT, "", (f"boxes/{box}/source.py",), set())
-                if missing:
-                    self.assertEqual(route.tier, "release-full")
-                    self.assertIn(route.reason, {f"configured test path missing {path!r}" for path in missing})
-                else:
-                    self.assertEqual(route.tier, "box-local")
-                    for path in required:
-                        self.assertIn(router._test_module(path), route.modules)
+                self.assertEqual(route.tier, "box-local", route.reason)
+                for path in required:
+                    self.assertIn(router._test_module(path), route.modules)
 
     def test_snapshot_without_git_runs_all_tests_without_history(self):
         with tempfile.TemporaryDirectory() as snapshot:

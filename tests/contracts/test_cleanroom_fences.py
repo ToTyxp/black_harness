@@ -220,6 +220,15 @@ class CleanroomFenceTests(unittest.TestCase):
         )
         return root
 
+    def test_handoff_fence_reparses_unchanged_sources_on_each_scan(self) -> None:
+        root = self._handoff_root()
+        self.assertEqual(check_handoff_contracts.scan_repository(root), [])
+        with patch.object(check_handoff_contracts.ast, "parse", wraps=check_handoff_contracts.ast.parse) as parse:
+            self.assertEqual(check_handoff_contracts.scan_repository(root), [])
+        parsed = {call.args[1] for call in parse.call_args_list}
+        for path in ("contracts/sample_contract.py", "boxes/sample/engine.py", "assembly/caller.py"):
+            self.assertIn(path, parsed)
+
     def test_handoff_fence_binds_assembly_calls_to_declared_ports(self) -> None:
         root = self._handoff_root()
         self.assertEqual(check_handoff_contracts.scan_repository(root), [])
