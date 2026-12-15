@@ -64,6 +64,33 @@ emit(event="result", result=dict(conversation_id=session, status={status!r}, res
         self.assertEqual(self.dispatch("--conversation", self.session, "--action", "sync")["code"],
                          "RELAY_SESSION_MISMATCH")
 
+    def test_child_delivery_verifies_clean_tip_without_review(self):
+        branch = "feat/topic--child"
+        self.args = (str(self.repo), "--branch", branch)
+        registered = self._local_bbx(self.runtime, "branch", *self.args, "--base", "feat/topic",
+                                     "--goal", "Deliver child", "--gate", "test -f new")
+        child = Path(registered["child_wt"])
+        self.report = dict(branch=branch, verified_sha=self.sha, base_ref="refs/heads/feat/topic", base_sha=self.sha)
+        self.fake()
+        receipt = self.dispatch(expected=0)
+        self.assertEqual(receipt["verified_sha"], self.sha)
+        self.assertNotIn("review", receipt)
+        resume = ("--conversation", self.session, "--action", "sync")
+        (child / "dirty").touch()
+        self.assertEqual(self.dispatch(*resume)["code"], "DIRTY_CHILD_WORKTREE")
+        (child / "dirty").unlink()
+        self.report["verified_sha"] = self.base
+        self.fake()
+        self.assertEqual(self.dispatch(*resume)["code"], "CHILD_SHA_MISMATCH")
+        self.report.update(verified_sha=self.sha, base_ref="refs/heads/main")
+        self.fake()
+        self.assertEqual(self.dispatch(*resume)["code"], "LEAD_BASE_MISMATCH")
+
+    def test_report_cannot_select_child_rules_for_trunk(self):
+        self.report = dict(branch="feat/topic", verified_sha=self.sha, base_ref="refs/heads/feat/other")
+        self.fake()
+        self.assertEqual(self.dispatch()["code"], "LEAD_NOT_VERIFIED")
+
     def test_stream_and_fresh_ledger_are_both_required(self):
         dispatch = self.runtime.relay.dispatch
 

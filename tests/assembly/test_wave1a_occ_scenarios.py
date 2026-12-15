@@ -1,18 +1,16 @@
 """Exercise workspace isolation, manifest delivery and reviewed merges through the CLI."""
 
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-from threading import Barrier
 from unittest.mock import patch
 
-from assembly.bbx_cli import main as bbx_main
 from contracts.runner_contract import DeliverableItem, TurnRequest, TurnResult
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import commit, git
+from tests.assembly.test_assembly_branch_review import ISSUES, PASS
 
 
 class OccScenarios(RuntimeTestBase):
@@ -187,7 +185,7 @@ class OccScenarios(RuntimeTestBase):
         git(checkout, "add", name)
         return commit(checkout, "-m", f"Add {name}")
 
-    def test_both_merges_require_registered_aligned_review_of_current_tip(self) -> None:
+    def test_both_merges_require_registration_and_only_main_requires_fresh_aligned_review(self) -> None:
         base = self.init_repo(self.repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         manual = self.tmp / "manual"
@@ -200,32 +198,40 @@ class OccScenarios(RuntimeTestBase):
                 self.assertEqual(git(self.repo, "rev-parse", "main").stdout.strip(), base)
 
         self.branch("feat/parent", "test -s result")
-        for command, dest, branch in (("merge-main", "main", "feat/direct"),
-                                      ("merge-branch", "feat/parent", "feat/parent--child")):
-            checkout = self.branch(branch, "test -s result", "--base", dest)
-            head = self.add_file(checkout, "result")
+        child = "feat/parent--child"
+        checkout = self.branch(child, "test -s result", "--base", "feat/parent")
+        missing = self.add_file(checkout, "extra")
+        denied = self.cli("merge-branch", child, missing, expected_code=1)
+        self.assertEqual(denied["code"], "CHILD_GATE_FAILED")
+        self.assertEqual(git(self.repo, "rev-parse", "feat/parent").stdout.strip(), base)
+        head = self.add_file(checkout, "result")
+        self.assertEqual(self.cli("merge-branch", child, missing, expected_code=1)["code"], "CHILD_SHA_MISMATCH")
+        merged = self.cli("merge-branch", child, head)
+        self.assertFalse(merged["merged_child"]["review_passed"])
 
-            def reject(sha: str, code: str = "DELIVERY_REVIEW_REQUIRED") -> None:
-                denied = self.cli(command, branch, sha, expected_code=1)
-                self.assertEqual(denied["code"], code)
-                self.assertEqual(git(self.repo, "rev-parse", dest).stdout.strip(), base)
+        branch = "feat/direct"
+        checkout = self.branch(branch, "test -s result")
+        head = self.add_file(checkout, "result")
 
-            with self.subTest(command=command, case="unreviewed"):
-                reject(head)
-            for verdict, aligned in (("ISSUES_FOUND", True), ("PASS", False), ("PASS", True)):
-                report = json.dumps({"verdict": verdict, "intent_aligned": aligned})
-                with self.subTest(command=command, verdict=verdict, aligned=aligned):
-                    turn = TurnResult(True, 0, raw_text=report)
-                    with patch.object(self.runtime.runner, "run_turn", return_value=turn):
-                        review = self.cli("review", "--branch", branch)
-                    self.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
-                                     (verdict, aligned, head))
-                    if verdict != "PASS" or not aligned:
-                        reject(head)
-            with self.subTest(command=command, case="advanced"):
-                advanced = self.add_file(checkout, "extra")
-                reject(head, "CHILD_SHA_MISMATCH")
-                reject(advanced)
+        def reject(sha: str, code: str = "DELIVERY_REVIEW_REQUIRED") -> None:
+            denied = self.cli("merge-main", branch, sha, expected_code=1)
+            self.assertEqual(denied["code"], code)
+            self.assertEqual(git(self.repo, "rev-parse", "main").stdout.strip(), base)
+
+        reject(head)
+        for turn, aligned in ((ISSUES, True), (PASS, False), (PASS, True)):
+            report = {**json.loads(turn.raw_text), "intent_aligned": aligned}
+            with self.subTest(verdict=report["verdict"], aligned=aligned):
+                result = TurnResult(True, 0, raw_text=json.dumps(report))
+                with patch.object(self.runtime.runner, "run_turn", return_value=result):
+                    review = self.cli("review", "--branch", branch)
+                self.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
+                                 (report["verdict"], aligned, head))
+                if report["verdict"] != "PASS" or not aligned:
+                    reject(head)
+        advanced = self.add_file(checkout, "extra")
+        reject(head, "CHILD_SHA_MISMATCH")
+        reject(advanced)
 
     def test_agy_pre_tool_confirmation_only_for_main(self) -> None:
         base = self.init_repo(self.repo)
@@ -240,7 +246,7 @@ class OccScenarios(RuntimeTestBase):
                 })
                 self.assertEqual(decision["decision"], expected, decision)
 
-    def test_parallel_child_reviews_parent_sync_and_single_trunk_gate(self) -> None:
+    def test_parallel_children_merge_without_review_then_single_trunk_gate_and_review(self) -> None:
         base = self.init_repo(self.repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         trunk, left, right = "feat/tree", "feat/tree--left", "feat/tree--right"
@@ -249,54 +255,33 @@ class OccScenarios(RuntimeTestBase):
         first = self.branch(left, "test -s left", "--base", trunk)
         second = self.branch(right, "test -s right", "--base", trunk)
         heads = {left: self.add_file(first, "left"), right: self.add_file(second, "right")}
-        ready = Barrier(2)
-
-        def reviewer(request: TurnRequest) -> TurnResult:
-            prompt = json.loads(request.prompt)
-            self.assertTrue(prompt["gate_verified"]["ok"])
-            self.assertEqual(prompt["base_sha"], base)
-            self.assertEqual(prompt["head_sha"], heads[prompt["branch"]])
-            ready.wait(timeout=5)
-            return TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}')
-
-        def review(branch: str) -> int:
-            return bbx_main(("review", str(self.repo), "--branch", branch), container=self.runtime)
-
-        # Concurrent CLI calls share stdout. Capture their receipts before serialization.
-        with patch.object(self.runtime.runner, "run_turn", side_effect=reviewer), patch("assembly.bbx_cli._emit") as emit:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                codes = list(pool.map(review, heads))
-        reviews = [call.args[0] for call in emit.call_args_list]
-        self.assertEqual(codes, [0, 0], reviews)
-        self.assertEqual({row["reviewed_sha"] for row in reviews}, set(heads.values()))
-
-        merged = self.cli("merge-branch", left, heads[left])
-        self.assertTrue(merged["merged_child"]["review_passed"])
-        self.assertEqual(git(parent, "rev-parse", "HEAD").stdout.strip(), heads[left])
-        divergent = self.cli("merge-branch", right, heads[right], expected_code=1)
-        self.assertEqual(divergent["code"], "NON_FAST_FORWARD")
-        git(second, "merge", "--no-edit", trunk)
-        tip = git(second, "rev-parse", "HEAD").stdout.strip()
-        stale = self.cli("merge-branch", right, tip, expected_code=1)
-        self.assertEqual(stale["code"], "DELIVERY_REVIEW_REQUIRED")
-
-        with patch.object(self.runtime.runner, "run_turn") as model, patch.object(
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model, patch.object(
             self.runtime.occ, "verify_checkout", wraps=self.runtime.occ.verify_checkout,
         ) as verify:
-            refreshed = self.cli("review", "--branch", right)
-            self.assertTrue(refreshed["gate_only_refresh"])
-            self.assertEqual((refreshed["base_sha"], refreshed["reviewed_sha"]), (heads[left], tip))
-            merged = self.cli("merge-branch", right, tip)
-            self.assertTrue(merged["merged_child"]["review_passed"])
+            merged = self.cli("merge-branch", left, heads[left])
+            self.assertFalse(merged["merged_child"]["review_passed"])
+            self.assertEqual(git(parent, "rev-parse", "HEAD").stdout.strip(), heads[left])
+            merged = self.cli("merge-branch", right, heads[right])
+            tip = merged["main_after"]
+            self.assertEqual(merged["verified_sha"], heads[right])
+            self.assertEqual(merged["merged_child"]["merge_parents"], [heads[left], heads[right]])
+            self.assertFalse(merged["merged_child"]["review_passed"])
             self.assertEqual(git(parent, "rev-parse", "HEAD").stdout.strip(), tip)
             self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), base)
+            model.assert_not_called()
             aggregate = self.cli("review", "--branch", trunk)
-            self.assertTrue(aggregate["gate_only_refresh"])
+            model.assert_called_once()
+            request = model.call_args.args[0]
+            self.assertTrue(request.multi_agent)
+            prompt = json.loads(request.prompt)
+            self.assertEqual(prompt["scope"]["unreviewed_children"], ["refs/heads/" + name for name in heads])
+            self.assertEqual(prompt["scope"]["changed_files"], ["left", "right"])
+            self.assertEqual(aggregate["review_mode"], "trunk_final")
             self.assertEqual((aggregate["verdict"], aggregate["reviewed_sha"]), ("PASS", tip))
             with patch("assembly.bbx_cli.confirm_merge") as confirm:
                 final = self.cli("merge-main", trunk, tip)
                 confirm.assert_not_called()
-            self.assertEqual([call.args[1] for call in verify.call_args_list], ["test -s right", gate])
-            model.assert_not_called()
+            self.assertEqual([call.args[1] for call in verify.call_args_list], [gate])
+            model.assert_called_once()
         self.assertEqual(final["verified_sha"], tip)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), tip)

@@ -15,7 +15,6 @@ from vocab import BbxError
 from . import _git as g, _lease_state as leases
 from ._clones import cow_sandbox_at
 from ._delivery import _branch_runs, branch_policy, load_branch_snapshot, registered_child, save_branch_snapshot
-from ._review_compat import legacy_fields, legacy_sync_refresh
 from ._state import directory, sync_directory, write_json
 
 
@@ -220,7 +219,7 @@ def open_branch_review(repo, state, target):
         ancestor = bool(prior and g.ancestor(checkout, prior, head_sha))
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
-        facts = BranchReviewSnapshot(
+        yield BranchReviewSnapshot(
             target.removeprefix("refs/heads/"), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, base_ref=base_ref,
@@ -230,7 +229,6 @@ def open_branch_review(repo, state, target):
             merged_children=children, merged_children_chain_valid=valid, trunk_direct_commit_files=direct,
             plan_sha256=plan_sha256, parent_objective=parent_objective,
         )
-        yield legacy_fields(facts, _aligned_review(snapshot, last))
 
 
 def _review_staging_path(archive):
@@ -256,31 +254,26 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
     verdict, aligned = report.get("verdict"), report.get("intent_aligned")
     if verdict not in ("PASS", "ISSUES_FOUND") or not isinstance(aligned, bool):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected verdict and boolean intent_aligned")
-    sync_refresh = False
-    if gate_only_refresh:
-        if verdict != "PASS" or not aligned:
-            raise BbxError("review", "INVALID_REVIEW_REPORT", "Refresh requires an aligned PASS")
-        sync_refresh = (legacy_sync_refresh(review, plan_sha256) if review_mode is None
-                        else review.zero_overlap_sync_proven)
+    if gate_only_refresh and (not review_mode or verdict != "PASS" or not aligned):
+        raise BbxError("review", "INVALID_REVIEW_REPORT", "Refresh requires a review mode and aligned PASS")
     with branch_policy(repo, state, review.target_ref):
         leases.require_clear(state, review.target_ref, "review")
         snapshot = load_branch_snapshot(state, review.target_ref)
         if snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha:
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
-        if gate_only_refresh or review_mode is not None or prior_reviewed_sha is not None:
-            if (snapshot.contract_version != review.contract_version
-                    or snapshot.contract.base_ref != review.base_ref or snapshot.reviews != review.reviews
-                    or (prior_reviewed_sha is not None and prior_reviewed_sha != review.prior_reviewed_sha)
-                    or g.ref_oid(repo, review.target_ref) != review.head_sha
-                    or g.ref_oid(repo, review.base_ref) != review.main_base_sha):
-                raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
-            children = snapshot.merged_children
-            if children != review.merged_children:
-                # A rollback writer can omit derived fields. Compare the same Git facts in that case.
-                children = tuple(_child_facts(repo, row)[0] for row in children)
-            if (children != review.merged_children
-                    or _has_direct_runs(repo, state, snapshot, review.head_sha) != review.has_direct_branch_runs):
-                raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
+        if (snapshot.contract_version != review.contract_version
+                or snapshot.contract.base_ref != review.base_ref or snapshot.reviews != review.reviews
+                or (prior_reviewed_sha is not None and prior_reviewed_sha != review.prior_reviewed_sha)
+                or g.ref_oid(repo, review.target_ref) != review.head_sha
+                or g.ref_oid(repo, review.base_ref) != review.main_base_sha):
+            raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
+        children = snapshot.merged_children
+        if children != review.merged_children:
+            # A rollback writer can omit derived fields. Compare the same Git facts in that case.
+            children = tuple(_child_facts(repo, row)[0] for row in children)
+        if (children != review.merged_children
+                or _has_direct_runs(repo, state, snapshot, review.head_sha) != review.has_direct_branch_runs):
+            raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
         root = Path(session) / "scratch" if session else Path(tempfile.gettempdir()).resolve()
@@ -296,7 +289,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             if out is not None:
                 validate_output(out, False)
         parent_identity, parent_version, parent_digest = None, None, None
-        if sync_refresh:
+        if gate_only_refresh and review.zero_overlap_sync_proven:
             # A sync refresh reuses the earlier review and its parent evidence.
             last = snapshot.reviews[-1]
             parent_identity, parent_version, parent_digest = (
@@ -324,7 +317,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
         try:
             write_json(staged, report)
             staged.chmod(0o400)
-            if (gate_only_refresh or review_mode is not None) and snapshot.contract.plan:
+            if snapshot.contract.plan:
                 # A refresh reuses the opening plan. A full review can bind a newer plan on the same checkout.
                 if (not plan_sha256 or (gate_only_refresh and plan_sha256 != review.plan_sha256)
                         or plan_sha256 != _plan_sha256(snapshot.contract.plan)):

@@ -231,6 +231,8 @@ class ReviewDiffCheck:
 
 @dataclass(frozen=True)
 class BranchReviewSnapshot:
+    """Pinned Git facts and instance history for the review engine."""
+
     branch: str
     target_ref: BranchRef
     child_wt: Path
@@ -243,12 +245,7 @@ class BranchReviewSnapshot:
     diff_stat: str
     prior_review: Optional[str]
     base_refresh_only: bool
-    zero_overlap_eligible: bool = False
-    last_passed_round: Optional[int] = None
-    last_plan_sha256: Optional[str] = None
     base_ref: BranchRef = BranchRef("refs/heads/main")
-    aggregated_children_eligible: bool = False
-    aggregated_plan_sha256: Optional[str] = None
     changed_files: Tuple[str, ...] = ()
     diff_check: ReviewDiffCheck = ReviewDiffCheck()
     prior_reviewed_sha: Optional[CommitOid] = None
@@ -287,7 +284,7 @@ class WorktreeOccPort(Protocol):
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
 
     def verify_checkout(self, checkout: Path, command: str) -> Mapping[str, Any]:
-        """Run a gate in an open, isolated review checkout."""
+        """Run an isolated gate and return matched_repo_paths collected before truncating output_tail."""
         ...
 
     def commit_branch_review(
@@ -299,7 +296,9 @@ class WorktreeOccPort(Protocol):
         plan_sha256: Optional[str] = None,
         prior_reviewed_sha: Optional[CommitOid] = None,
         review_mode: Optional[str] = None,
-    ) -> BranchReviewRecord: ...
+    ) -> BranchReviewRecord:
+        """Archive against the pinned tips and history. Gate-only refreshes require an explicit review mode."""
+        ...
 
     def batch_init(
         self,

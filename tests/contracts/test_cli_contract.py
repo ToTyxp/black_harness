@@ -281,7 +281,12 @@ class CliContractTests(unittest.TestCase):
         record = BranchReviewRecord(1, 1, after, before, "", "/review.json", "PASS", True)
         for value in (contract, review, record, BranchWorktreeStatus(repo, True)):
             self.assertEqual(value.base_ref, "refs/heads/main")
-        self.assertFalse(review.aggregated_children_eligible)
+        self.assertEqual(review.reviews, ())
+        self.assertEqual(review.merged_children, ())
+        self.assertFalse(review.merged_children_chain_valid)
+        self.assertFalse(review.zero_overlap_sync_proven)
+        self.assertIsNone(review.prior_reviewed_sha)
+        self.assertIsNone(record.review_mode)
         self.assertEqual(instance.merged_children, ())
         self.assertFalse(MergedChildRecord(child, "instance", after, before, after).review_passed)
         merge = signature(WorktreeOccPort.merge_branch)

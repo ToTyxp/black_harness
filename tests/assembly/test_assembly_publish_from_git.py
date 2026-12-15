@@ -11,7 +11,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from assembly.build_release import _extract_git_commit_tree, build_release_snapshot
+from assembly.build_release import _extract_git_commit_tree, build_release_snapshot, validate_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import commit, git, init_repo
@@ -29,6 +29,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             shutil.copytree(REPO_ROOT / layer, cls.release_repo / layer, symlinks=True,
                             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
         shutil.copy2(REPO_ROOT / "model-policy.json", cls.release_repo)
+        shutil.copy2(REPO_ROOT / "review-policy.json", cls.release_repo)
         # Exercise the historical config lookup in a commit with the required model policy.
         container = cls.release_repo / "assembly/container.py"
         current = container.read_text(encoding="utf-8")
@@ -68,6 +69,33 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             timeout=60,
             check=check,
         )
+
+    def test_review_policy_and_engine_are_required_except_on_historical_rollback(self) -> None:
+        snapshot = build_release_snapshot(self.release_repo, self.tmp / "releases", self.first_release, from_git=True)
+        runtime = snapshot / "bbx-runtime"
+        policy = runtime / "review-policy.json"
+        contract = runtime / "contracts/review_contract.py"
+        engine = runtime / "boxes/review_engine"
+        self.assertEqual(policy.read_bytes(), (REPO_ROOT / policy.name).read_bytes())
+        for path in (policy, contract, engine / "engine.py"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o444)
+        policy.chmod(0o644)
+        policy.write_text("{}", encoding="utf-8")
+        policy.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "review policy"):
+            validate_release_snapshot(snapshot, rollback=True)
+        for path in (policy, contract, engine):
+            path.parent.chmod(0o755)
+            if path.is_dir():
+                path.chmod(0o755)
+            path.rename(self.tmp / path.name)
+            path.parent.chmod(0o555)
+            if path != engine:
+                with self.assertRaisesRegex(ValueError, "Missing release file"):
+                    validate_release_snapshot(snapshot, rollback=True)
+        validate_release_snapshot(snapshot, rollback=True)
+        with self.assertRaisesRegex(ValueError, "review_contract.py"):
+            validate_release_snapshot(snapshot)
 
     def test_publish_release_single_pointer_swap_and_v10_rollback(self) -> None:
         rel_dir = self.publish_root / "releases"

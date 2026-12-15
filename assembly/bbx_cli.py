@@ -6,7 +6,6 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from contextlib import nullcontext
 from dataclasses import asdict
-from hashlib import sha256
 import json
 import math
 import os
@@ -34,6 +33,7 @@ from contracts.cli_contract import (
 from contracts.json_strict import load_json_strict
 from contracts.ledger_contract import FactEventInput
 from contracts.model_policy import RoleTurnPolicy, resolve_role_turn_policy
+from contracts.review_contract import ReviewRequest
 from contracts.runner_contract import TurnRequest
 from contracts.worktree_contract import (
     BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC,
@@ -195,20 +195,8 @@ def _source_file(raw: str | None, flag: str, phase: str) -> str | None:
     return str(path)
 
 
-def _plan_sha256(plan: str | None) -> str | None:
-    if plan is None:
-        return None
-    try:
-        return sha256(Path(plan).read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def _check_host_paths(
-    rt: RuntimeContainer, phase: str, args: Mapping[str, Any], *, child_wt: Path | None = None,
-    review_archive: bool = False,
-) -> None:
-    if reason := rt.guard.validate_bbx_paths(phase, args, os.getcwd(), child_wt=child_wt, review_archive=review_archive):
+def _check_host_paths(rt: RuntimeContainer, phase: str, args: Mapping[str, Any]) -> None:
+    if reason := rt.guard.validate_bbx_paths(phase, args, os.getcwd()):
         raise BbxError(phase, "HOST_PATH_DISALLOWED", reason, exit_code=2)
 
 
@@ -367,135 +355,12 @@ def _turn_policy(role: str, args: Namespace) -> RoleTurnPolicy:
 
 
 def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
-    policy = _turn_policy("review", args)
-    operands = {
-        "repo": str(args.repo), "out": args.out, "plan": args.plan, "prior_review": args.prior_review,
-    }
-    _check_host_paths(rt, "review", operands)
-    _check_verifiers(rt, "review", args.repo, {"gate": args.gate})
-    out = Path(args.out).expanduser().absolute() if args.out is not None else None
-    started = time.monotonic()
-    with rt.occ.open_branch_review(args.repo, args.branch) as review:
-        contract = review.contract
-        raw_plan = contract.plan or args.plan
-        raw_prior = review.prior_review or args.prior_review
-        _check_host_paths(rt, "review", {**operands, "plan": raw_plan, "prior_review": raw_prior},
-                          child_wt=review.child_wt)
-        plan = _source_file(raw_plan, "--plan", "review")
-        prior = _source_file(raw_prior, "--prior-review", "review")
-        session = _session_from_plan(plan, contract.agy_session_dir or args.agy_session)
-        focus = (args.focus or "").strip()
-        if not (plan or contract.goal or focus):
-            raise BbxError("review", "REVIEW_OBJECTIVE_REQUIRED",
-                           "Standalone review requires --plan or --focus.", exit_code=2)
-        gate = contract.gate or args.gate
-        if gate is None:
-            raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
-        _check_verifiers(rt, "review", review.sandbox_cwd, {"gate": gate})
-        extra_protect = args.protect or []
-        protect = list(dict.fromkeys((*contract.protect, *extra_protect)))
-        base_evidence = {
-            "base_ref": review.base_ref,
-            "base_sha": review.main_base_sha,
-            "main_base_sha": review.main_base_sha,
-        }
-        receipt = {**base_evidence, "repo_head_sha": review.head_sha, "instance_id": review.instance_id}
-        gate_result = rt.occ.verify_checkout(review.sandbox_cwd, gate)
-        if not gate_result["ok"]:
-            exit_code = gate_result["exit_code"] or 1
-            return {**receipt, "ok": False, "exit_code": exit_code, "reason": "REVIEW_GATE_FAILED",
-                    "gate_result": dict(gate_result)}, exit_code
-
-        uses_frozen_objective = bool(contract.plan or (contract.goal and not plan))
-        frozen_plan = plan if contract.plan else None
-        plan_sha256 = _plan_sha256(frozen_plan)
-        if review.aggregated_children_eligible:
-            gate_only_eligible = (
-                args.focus is None and bool(contract.gate)
-                and (not frozen_plan or (plan_sha256 is not None and plan_sha256 == review.aggregated_plan_sha256))
-            )
-        else:
-            gate_only_eligible = (
-                review.zero_overlap_eligible
-                and (not frozen_plan or (plan_sha256 is not None and plan_sha256 == review.last_plan_sha256))
-            )
-
-        def validate_output(path: Path, archive: bool) -> None:
-            _check_host_paths(rt, "review", {"out": str(path)}, child_wt=review.child_wt, review_archive=archive)
-
-        if (gate_only_eligible and uses_frozen_objective and not focus
-                and set(extra_protect).issubset(contract.protect)):
-            evidence = ("Verified that aligned PASS child merges cover the branch diff."
-                        if review.aggregated_children_eligible else
-                        f"Carried forward the aligned PASS from review round {review.last_passed_round}.")
-            summary = (f"{evidence} The gate {gate!r} exited 0 at HEAD {review.head_sha} "
-                       f"with {review.base_ref} at {review.main_base_sha}.")
-            report = {
-                "verdict": "PASS", "intent_aligned": True, "problem_summary": summary,
-                "issues": [], "assumptions": [], "open_items": [],
-            }
-            try:
-                record = rt.occ.commit_branch_review(
-                    args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
-                    gate_only_refresh=True, frozen_objective_reviewed=True, plan_sha256=plan_sha256,
-                )
-            except BbxError as exc:
-                if exc.code != "BRANCH_REVIEW_PLAN_CHANGED":
-                    raise
-            else:
-                receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=summary)
-                return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
-            plan_sha256 = _plan_sha256(frozen_plan)
-
-        prompt = {
-            "branch": review.branch,
-            "head_sha": review.head_sha,
-            **base_evidence,
-            "diff_stat": review.diff_stat,
-            "protect": protect,
-            "gate": gate,
-            "gate_verified": {"ok": True, "command": gate, "exit_code": 0},
-            "base_refresh_only": review.base_refresh_only,
-        }
-        prompt.update({key: value for key, value in (
-            ("plan", plan), ("goal", contract.goal if not plan else None),
-            ("prior_review", prior), ("focus", focus),
-        ) if value})
-        instructions = (rt.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
-        schema = _read_json_file(rt.prompts_dir / "CODE_REVIEW_SCHEMA.json", phase="review")
-        if not isinstance(schema, Mapping):
-            raise BbxError("review", "INVALID_SCHEMA", "The bundled review schema must contain a JSON object.")
-        turn = rt.runner.run_turn(TurnRequest(
-            cwd=str(review.sandbox_cwd), repo=str(review.child_wt), role="review",
-            prompt=json.dumps(prompt, ensure_ascii=False, indent=2), sandbox="cow", model=policy.model,
-            effort=policy.effort, multi_agent=args.multi_agent,
-            instructions=_prepend_agy_session_guidance(instructions, session), output_schema=schema,
-        ))
-        # Keep evidence only when the plan bytes agree on both sides of the model turn.
-        if plan_sha256 is not None and plan_sha256 != _plan_sha256(frozen_plan):
-            plan_sha256 = None
-
-    evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started)
-    receipt.update(
-        ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
-        summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
-        preflight_event_id=turn.preflight_event_id or evt_id or None,
-    )
-    if not turn.ok:
-        return receipt, turn.exit_code or 1
-    try:
-        report = json.loads(turn.raw_text or turn.summary)
-        if (not isinstance(report, dict) or report.get("verdict") not in ("PASS", "ISSUES_FOUND")
-                or not isinstance(report.get("intent_aligned"), bool)):
-            raise ValueError("Expected verdict and boolean intent_aligned")
-    except (ValueError, RecursionError) as exc:
-        raise BbxError("review", "INVALID_REVIEW_REPORT", str(exc)) from exc
-
-    record = rt.occ.commit_branch_review(
-        args.repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
-        frozen_objective_reviewed=uses_frozen_objective, plan_sha256=plan_sha256,
-    )
-    return {**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0
+    return rt.review.run_review(ReviewRequest(
+        repo=args.repo, branch=args.branch, gate=args.gate, plan=args.plan,
+        prior_review=args.prior_review, focus=args.focus, protect=tuple(args.protect or ()),
+        out=Path(args.out) if args.out is not None else None, agy_session=args.agy_session,
+        model=args.model, effort=args.effort, multi_agent=args.multi_agent or None,
+    ))
 
 
 def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
@@ -724,15 +589,24 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     if report.get("branch") != branch:
         raise BbxError("lead", "LEAD_BRANCH_MISMATCH", branch, details=metadata)
     sha = report.get("verified_sha")
-    if (report.get("review_verdict") != "PASS" or report.get("intent_aligned") is not True
-            or not isinstance(sha, str) or not sha or sha != report.get("reviewed_sha")):
+    trunk = snapshot.contract.base_ref == "refs/heads/main"
+    if not isinstance(sha, str) or not sha:
         raise BbxError("lead", "LEAD_NOT_VERIFIED", branch, details=details)
+    if trunk and (report.get("review_verdict") != "PASS" or report.get("intent_aligned") is not True
+                  or sha != report.get("reviewed_sha")):
+        raise BbxError("lead", "LEAD_NOT_VERIFIED", branch, details=details)
+    if report.get("base_ref") != snapshot.contract.base_ref:
+        raise BbxError("lead", "LEAD_BASE_MISMATCH", branch, details=metadata)
     try:
         review = rt.occ.verified_delivery(args.repo, snapshot, sha)
     except BbxError as exc:
         exc.details.update(metadata)
         raise
-    if report.get("base_ref") != review.base_ref or report.get("base_sha") != review.main_base_sha:
+    if not trunk:
+        return {"ok": True, **details, "verified_sha": sha}, 0
+    if review is None:
+        raise BbxError("lead", "LEAD_NOT_VERIFIED", branch, details=details)
+    if review.base_ref != snapshot.contract.base_ref or report.get("base_sha") != review.main_base_sha:
         raise BbxError("lead", "LEAD_BASE_MISMATCH", branch, details=metadata)
     return {"ok": True, **details, "verified_sha": review.reviewed_sha, "review": asdict(review)}, 0
 

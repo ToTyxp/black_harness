@@ -120,7 +120,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
         def review(verdict):
             with engine.open_branch_review(self.repo, "delivery") as case:
                 self.assertEqual(case.contract.gate, contract.gate)
-                return engine.commit_branch_review(self.repo, case, {"verdict": verdict, "intent_aligned": True})
+                return engine.commit_branch_review(self.repo, case, {"verdict": verdict, "intent_aligned": True},
+                                                   plan_sha256=case.plan_sha256)
 
         def deliver(sid):
             receipt = engine.submit(
@@ -217,8 +218,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
                              (head, main))
             self.assertEqual(review.diff_stat, expected)
             self.assertTrue(review.base_refresh_only)
-            self.assertTrue(review.zero_overlap_eligible)
-            self.assertEqual(review.last_passed_round, second.round)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertEqual(review.reviews[-1].round, second.round)
             self.assertEqual(review.prior_review, second.out_path)
             gate = (
                 f'test "$(git rev-parse HEAD)" = {head} '
@@ -231,17 +232,25 @@ class OccBranchReviewArchiveExam(OccTestBase):
             checked = engine.verify_checkout(review.sandbox_cwd, gate)
             self.assertTrue(checked["ok"], checked)
             self.assertFalse(Path(checked["output_tail"].strip()).exists())
+            with self.assertRaises(BbxError) as moved:
+                engine.commit_branch_review(self.repo, review, report)
+            self.assertEqual(moved.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+            self.assertEqual(status(), "HEAD_ADVANCED")
+        with engine.open_branch_review(self.repo, "delivery") as review:
             with ThreadPoolExecutor(2) as workers:
-                reports = list(workers.map(lambda _: engine.commit_branch_review(self.repo, review, report), range(2)))
-            self.assertEqual(sorted(row.round for row in reports), [3, 4])
-            self.assertTrue(all(row.base_refresh_only for row in reports))
+                attempts = [workers.submit(engine.commit_branch_review, self.repo, review, report) for _ in range(2)]
+            [published] = [job.result() for job in attempts if job.exception() is None]
+            [rejected] = [job.exception() for job in attempts if job.exception() is not None]
+            self.assertEqual(published.round, 3)
+            self.assertEqual(rejected.code, "BRANCH_REVIEW_CAS_FAILED")
             archive_dir = self.root / "scratch" / "bbx-reviews" / instance.instance_id
-            self.assertEqual(sorted(path.name for path in archive_dir.iterdir()), [f"r{n}.json" for n in range(1, 5)])
+            self.assertEqual(sorted(path.name for path in archive_dir.iterdir()), ["r1.json", "r2.json", "r3.json"])
+        with engine.open_branch_review(self.repo, "delivery") as review:
             with self.assertRaises(BbxError):
                 engine.commit_branch_review(self.repo, review, {**report, "verdict": "ISSUES_FOUND"},
                                             out=Path(first.out_path))
             self.assertEqual(json.loads(Path(first.out_path).read_bytes()), report)
-            self.assertEqual(status(), "HEAD_ADVANCED")
+            self.assertEqual(status(), "MAIN_DRIFTED")
             rotated = engine.branch_configure(self.repo, "delivery", contract, reset=True)
             self.assertNotEqual(rotated.instance_id, instance.instance_id)
             self.assertEqual(rotated.reviews, ())
@@ -314,7 +323,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
         (child / "base.txt").write_text("child\n", encoding="utf-8")
         command(child, "commit", "-am", "Change child")
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertFalse(review.zero_overlap_sync_proven)
             record = engine.commit_branch_review(
                 self.repo, review, {"verdict": "PASS", "intent_aligned": aligned}, frozen_objective_reviewed=True,
             )
@@ -328,15 +337,21 @@ class OccBranchReviewRefreshExam(OccTestBase):
         command(child, "merge", "--no-edit", "main")
         report = {"verdict": "PASS", "intent_aligned": True}
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertTrue(review.zero_overlap_eligible)
-            self.assertEqual(review.last_passed_round, first.round)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertEqual(review.reviews[-1].round, first.round)
             self.assertFalse(review.base_refresh_only)
-            record = engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            with self.assertRaises(BbxError) as missing_mode:
+                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            self.assertEqual(missing_mode.exception.code, "INVALID_REVIEW_REPORT")
+            record = engine.commit_branch_review(
+                self.repo, review, report, gate_only_refresh=True, review_mode="gate_only_skip",
+                prior_reviewed_sha=first.reviewed_sha,
+            )
             self.assertEqual((record.reviewed_sha, record.main_base_sha), (_git.head(child), _git.head(self.repo)))
             self.assertTrue(record.gate_only_refresh)
             self.assertTrue(record.frozen_objective_reviewed)
             with self.assertRaises(BbxError) as stale:
-                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True, review_mode="gate_only_skip")
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         [branch] = engine.status(self.repo)["branches"]
         self.assertEqual(branch["review_status"], "FRESH")
@@ -362,9 +377,10 @@ class OccBranchReviewRefreshExam(OccTestBase):
         write_json(snapshot_path, snapshot_data)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main without latest review evidence")
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertFalse(review.reviews[-1].frozen_objective_reviewed)
 
-    def test_review_record_without_frozen_objective_evidence_cannot_refresh(self):
+    def test_git_sync_proof_is_independent_of_frozen_objective_evidence(self):
         engine, _, _ = self._reviewed_branch()
         state = self.repo_state
         snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
@@ -375,8 +391,8 @@ class OccBranchReviewRefreshExam(OccTestBase):
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertTrue(review.base_refresh_only)
-            self.assertFalse(review.zero_overlap_eligible)
-            self.assertIsNone(review.last_passed_round)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertFalse(review.reviews[-1].frozen_objective_reviewed)
 
     def test_inline_review_evidence_survives_snapshot_rewrite(self):
         _, _, first = self._reviewed_branch()
@@ -471,14 +487,15 @@ class OccBranchReviewRefreshExam(OccTestBase):
         self.assertEqual(record.plan_sha256, digest)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertTrue(review.zero_overlap_eligible)
-            self.assertEqual(review.last_plan_sha256, digest)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertEqual(review.reviews[-1].plan_sha256, digest)
             for mismatched in (None, sha256(b"Changed plan").hexdigest()):
                 with self.assertRaises(BbxError) as error:
                     engine.commit_branch_review(
-                        self.repo, review, report, gate_only_refresh=True, plan_sha256=mismatched,
+                        self.repo, review, report, gate_only_refresh=True, review_mode="gate_only_skip",
+                        plan_sha256=mismatched,
                     )
-                self.assertEqual(error.exception.code, "INVALID_REVIEW_REPORT")
+                self.assertEqual(error.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
 
         state = self.repo_state
         snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
@@ -487,7 +504,8 @@ class OccBranchReviewRefreshExam(OccTestBase):
         write_json(snapshot_path, snapshot_data)
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertTrue(review.base_refresh_only)
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertIsNone(review.reviews[-1].plan_sha256)
 
     def test_sync_merge_with_manual_edit_is_ineligible(self):
         engine, child, _ = self._reviewed_branch()
@@ -496,7 +514,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
         (child / "src/protected.txt").write_text("extra edit\n", encoding="utf-8")
         command(child, "commit", "-am", "Sync main and edit")
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertFalse(review.zero_overlap_sync_proven)
 
     def test_clean_sync_merge_is_ineligible_when_merge_base_changes_review_diff(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -523,8 +541,8 @@ class OccBranchReviewRefreshExam(OccTestBase):
                              ["base.txt"])
             self.assertEqual(command(review.sandbox_cwd, "diff", "--name-only", current).stdout.splitlines(),
                              ["base.txt", "settings.txt"])
-            self.assertFalse(review.zero_overlap_eligible)
-            self.assertIsNone(review.last_passed_round)
+            self.assertFalse(review.zero_overlap_sync_proven)
+            self.assertEqual(review.prior_reviewed_sha, first.reviewed_sha)
 
     def test_base_refresh_rejects_overlap_with_source_of_rename(self):
         engine, _, _ = self._reviewed_branch()
@@ -532,34 +550,36 @@ class OccBranchReviewRefreshExam(OccTestBase):
         command(self.repo, "commit", "-m", "Rename on main")
         with engine.open_branch_review(self.repo, "delivery") as review:
             self.assertTrue(review.base_refresh_only)
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertFalse(review.zero_overlap_sync_proven)
 
-    def test_gate_only_refresh_requires_latest_aligned_pass_on_current_contract(self):
+    def test_sync_proof_and_review_history_are_independent_and_version_bound(self):
         engine, _, _ = self._reviewed_branch(aligned=False)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
         report = {"verdict": "PASS", "intent_aligned": True}
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
-            with self.assertRaises(BbxError):
-                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertFalse(review.reviews[-1].intent_aligned)
             engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main again")
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertTrue(review.zero_overlap_eligible)
+            self.assertTrue(review.zero_overlap_sync_proven)
             engine.commit_branch_review(
                 self.repo, review, {**report, "verdict": "ISSUES_FOUND"}, frozen_objective_reviewed=True,
             )
             with self.assertRaises(BbxError) as stale:
-                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True)
+                engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True, review_mode="gate_only_skip")
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main after issues")
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertTrue(review.zero_overlap_sync_proven)
+            self.assertEqual(review.reviews[-1].verdict, "ISSUES_FOUND")
             engine.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True)
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main after pass")
         engine.branch_configure(self.repo, "delivery", BranchContract(goal="New objective"))
         with engine.open_branch_review(self.repo, "delivery") as review:
-            self.assertFalse(review.zero_overlap_eligible)
+            self.assertFalse(review.zero_overlap_sync_proven)
+            self.assertIsNone(review.prior_reviewed_sha)
+            self.assertNotEqual(review.reviews[-1].contract_version, review.contract_version)
 
 
 if __name__ == "__main__":
