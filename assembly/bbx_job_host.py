@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any, Mapping, Sequence
@@ -40,16 +42,28 @@ def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: Mapping[str, Any]) ->
     with occ_writer(rt.config_dir) as writer_fd:
         for lease, generation in jobs.items():
             try:
-                subprocess.Popen(
-                    [sys.executable, "-B", str(host), "--", str(repo), lease, str(generation)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True, close_fds=True, env=env,
-                    pass_fds=() if writer_fd is None else (writer_fd,),
-                )
+                rt.log_dir.mkdir(parents=True, exist_ok=True)
+                with open(rt.log_dir / "job-host.stderr.log", "a", encoding="utf-8",
+                          opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600)) as stderr:
+                    subprocess.Popen(
+                        [sys.executable, "-B", str(host), "--", str(repo), lease, str(generation)],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                        start_new_session=True, close_fds=True, env=env,
+                        pass_fds=() if writer_fd is None else (writer_fd,),
+                    )
             except (OSError, ValueError) as exc:
                 # The WAL remains authoritative, including jobs whose launch is uncertain.
                 raise BbxError("submit", "JOB_HOST_START_FAILED", str(exc),
                                details={"lease_id": lease, "tickets": tickets}) from exc
+
+
+def _diagnose(lease_id: str, code: str) -> None:
+    # Exception messages and details can contain workspace paths or worker inputs.
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,95}", code):
+        code = "INTERNAL_ERROR"
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", lease_id):
+        lease_id = "REDACTED"
+    print(json.dumps({"code": code, "lease_id": lease_id}), file=sys.stderr, flush=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -60,13 +74,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.repo.is_absolute() or not args.lease_id.strip() or args.generation < 1:
         parser.error("Expected absolute repo, lease ID and positive generation")
-    rt = build_runtime()
     # OCC claims this generation and owns candidate export, settlement and crash recovery.
     try:
+        rt = build_runtime()
         with occ_writer(rt.config_dir):
             rt.occ.run_job(args.repo, lease_id=args.lease_id, generation=args.generation)
     except BbxError as exc:
+        _diagnose(args.lease_id, exc.code)
         return exc.exit_code or 1
+    except Exception:
+        _diagnose(args.lease_id, "INTERNAL_ERROR")
+        return 1
     return 0
 
 

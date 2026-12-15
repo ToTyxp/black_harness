@@ -1,5 +1,6 @@
 """Detached host launch, lease routing and raw CLI decoding at the OCC boundary."""
 
+from contextlib import redirect_stderr
 from dataclasses import replace
 from io import StringIO
 import json
@@ -52,8 +53,11 @@ class JobHostTests(RuntimeTestBase):
             ])
             self.assertTrue(call.kwargs["start_new_session"])
             self.assertTrue(call.kwargs["close_fds"])
-            for stream in ("stdin", "stdout", "stderr"):
+            for stream in ("stdin", "stdout"):
                 self.assertEqual(call.kwargs[stream], subprocess.DEVNULL)
+            stderr = call.kwargs["stderr"]
+            self.assertEqual(Path(stderr.name), self.log_dir / "job-host.stderr.log")
+            self.assertTrue(stderr.closed)
             self.assertEqual(call.kwargs["env"]["BBX_CONFIG_DIR"], str(self.cfg_dir))
             self.assertEqual(call.kwargs["env"]["BBX_LOG_DIR"], str(self.log_dir))
         self.assertFalse(hasattr(self.occ, "work"))
@@ -96,10 +100,37 @@ class JobHostTests(RuntimeTestBase):
         with patch.object(bbx_job_host, "build_runtime", return_value=replace(self.rt, occ=occ)):
             self.assertEqual(bbx_job_host.main([str(self.tmp), "l1", "2"]), 0)
             occ.run_job.assert_called_once_with(self.tmp, lease_id="l1", generation=2)
-            occ.run_job.side_effect = BbxError("job", "STALE_GENERATION")
-            self.assertEqual(bbx_job_host.main([str(self.tmp), "l1", "2"]), 1)
         occ.wait_any.assert_not_called()
         occ.land_batch.assert_not_called()
+
+    def test_claim_failures_append_only_code_and_lease_to_host_log(self):
+        self.occ.run_job.side_effect = [
+            BbxError("job", "STALE_GENERATION", str(self.tmp), exit_code=3, details={"secret": "token"}),
+            RuntimeError("private worker input"),
+        ]
+        exits = []
+
+        def run_host(command, *, stderr, **kwargs):
+            with redirect_stderr(stderr):
+                exits.append(bbx_job_host.main(command[3:]))
+
+        with (patch.object(bbx_job_host, "build_runtime", return_value=self.rt),
+              patch.object(bbx_job_host.subprocess, "Popen", side_effect=run_host)):
+            bbx_job_host.launch_jobs(self.rt, self.tmp, {"tickets": self.tickets, "replayed": False})
+        self.assertEqual(exits, [3, 1])
+        log = self.log_dir / "job-host.stderr.log"
+        self.assertEqual(log.stat().st_mode & 0o077, 0)
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [
+            {"code": "STALE_GENERATION", "lease_id": "l1"},
+            {"code": "INTERNAL_ERROR", "lease_id": "l2"},
+        ])
+
+    def test_startup_error_redacts_malformed_diagnostic_fields(self):
+        failure = BbxError("job", "BAD\nprivate", exit_code=0)
+        with (patch.object(bbx_job_host, "build_runtime", side_effect=failure),
+              redirect_stderr(StringIO()) as stderr):
+            self.assertEqual(bbx_job_host.main([str(self.tmp), "/private/path", "1"]), 1)
+        self.assertEqual(json.loads(stderr.getvalue()), {"code": "INTERNAL_ERROR", "lease_id": "REDACTED"})
 
     def test_wait_is_bounded_and_abort_requires_bound_pool_evidence(self):
         self.occ.wait_any.return_value = {"ready": False}
