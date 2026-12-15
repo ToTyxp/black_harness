@@ -4,15 +4,16 @@
 import argparse
 import ast
 from inspect import Parameter, Signature
+import os
 from pathlib import Path
 import re
 
 if __package__:
     from ._common import Finding
-    from .plugin_sources import sources
+    from .plugin_sources import _IGNORED_DIRS, _SOURCE_SUFFIXES
 else:
     from _common import Finding
-    from plugin_sources import sources
+    from plugin_sources import _IGNORED_DIRS, _SOURCE_SUFFIXES
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,7 +34,7 @@ _COMMAND_EVIDENCE = {
 }
 # Each regex alternative must contain at least one literal marker.
 _STORAGE = (
-    ("worktree_occ", (".git/bbx", '"bbx', "'bbx"), re.compile(
+    ("worktree_occ", (".git/bbx", '.git"', ".git'", 'bbx"', "bbx'"), re.compile(
         r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b|(?:git_dir|common(?:_dir)?)\s*[/,]\s*["']bbx["']""")),
     ("fact_ledger", ("events/", 'events"', "events'"), re.compile(
         r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
@@ -89,10 +90,24 @@ def _check_signature(public, actual):
             actual.bind(*args, **{p.name: None for p in keywords})
 
 
+_PORT_BLOCK = re.compile(r"^class[ \t]+\w*Port\b[^\n]*(?:\n(?:[ \t#][^\n]*|(?=\n)))*", re.M)
+
+
 def _contract_ports(source, file):
-    # Retain only public signatures, releasing unrelated policy and data classes.
+    # Keep original line numbers when skipping unrelated policy and data classes.
+    chunks, end = [], 0
+    for match in _PORT_BLOCK.finditer(source):
+        chunks.extend(("\n" * source.count("\n", end, match.start()), match[0]))
+        end = match.end()
+    if not chunks:
+        return {}
+    try:
+        tree = ast.parse("".join(chunks), file)
+    except SyntaxError:
+        # A continuation or multiline literal can extend to column zero.
+        tree = _declarations(source, file)
     ports = {}
-    for cls in _parse(source, file, declarations=True).body:
+    for cls in tree.body:
         if (isinstance(cls, ast.ClassDef) and cls.name.endswith("Port")
                 and any(_name(base) == "Protocol" for base in cls.bases)):
             ports[cls.name] = {fn.name: _signature(fn) for fn in cls.body if isinstance(fn, _FUNCTION)}
@@ -103,15 +118,41 @@ def _contract_ports(source, file):
 # decorators, bases and aliases when eliding indented function bodies.
 _BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=indent)[ \t)][^\n]*?)*?:)"
                    r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
+_RUNTIME_NAME = re.compile(r"\b(?:rt|runtime|container)\b")
+_BINDING = re.compile(r"\b(\w+)\s+as\s+(\w+)|\b(\w+)\s*[:=]")
 
 
-def _parse(source, file, declarations=False):
-    def stub(match):
-        return match[1] + " ...\n" + "\n" * match[3].count("\n")
+def _stub(match):
+    return match[1] + " ...\n" + "\n" * match[3].count("\n")
 
-    if declarations:
-        source = _BODY.sub(stub, source + "\n")
-    return ast.parse(source, file)
+
+def _declarations(source, file):
+    return ast.parse(_BODY.sub(_stub, source + "\n"), file)
+
+
+def _assembly_tree(source, file, markers):
+    def relevant(block):
+        return any(marker in block for marker in markers) or _RUNTIME_NAME.search(block)
+
+    # Collect module bindings before filtering functions, including import
+    # aliases declared after their callers. Always keep methods for self calls.
+    source += "\n"
+    blocks, gaps, end = [], [], 0
+    for match in _BODY.finditer(source):
+        gaps.append(source[end:match.start()])
+        blocks.append(match)
+        end = match.end()
+    gaps.append(source[end:])
+    for name, alias, target in _BINDING.findall("\n".join(gaps)):
+        if target or name in markers:
+            markers.add(target or alias)
+    for index, match in enumerate(blocks):
+        gaps[index] += match[0] if match["indent"] or relevant(match[0]) else _stub(match)
+    try:
+        return ast.parse("".join(gaps), file)
+    except SyntaxError:
+        # A column-zero comment or literal can interrupt an indented body.
+        return ast.parse(source, file)
 
 
 def _implementations(boxes, ports, types, issues):
@@ -130,7 +171,7 @@ def _implementations(boxes, ports, types, issues):
         parsed.add(file)
         box = file.split("/")[1]
         try:
-            tree = _parse(boxes[file][0], file, declarations=True)
+            tree = _declarations(boxes[file][0], file)
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
             continue
@@ -336,6 +377,8 @@ def _observer_launches(file, source):
 def _boundaries(file, source):
     lines = None
     for owner, markers, pattern in _STORAGE:
+        if owner == "fact_ledger" and "events" not in source:
+            continue
         if file.startswith(f"boxes/{owner}/") or not any(marker in source for marker in markers):
             continue
         for match in pattern.finditer(source):
@@ -354,20 +397,47 @@ def _boundaries(file, source):
         yield from _observer_launches(file, source)
 
 
+def _sources(directory, prefix, issues, production=True):
+    # Observer Python files are forbidden even under hidden or fixture directories.
+    observer = prefix.startswith(_OBSERVER)
+    children = []
+    with os.scandir(directory) as entries:
+        for entry in sorted(entries, key=lambda item: item.name):
+            name = entry.name
+            file = prefix + name
+            if observer and name.endswith(".py"):
+                issues.append(Finding(file, 1, "observer_ui must contain zero Python files",
+                                      "use bbx status --observer"))
+            if entry.is_dir(follow_symlinks=False):
+                include = production and name not in _IGNORED_DIRS and not name.startswith(".")
+                if include or observer:
+                    children.append((entry.path, file + "/", include))
+            elif production and entry.is_file(follow_symlinks=False):
+                suffix = os.path.splitext(name)[1]
+                if suffix in _SOURCE_SUFFIXES or (not suffix and prefix.endswith("/hooks/")):
+                    yield file, entry.path, suffix
+    for path, child, include in children:
+        yield from _sources(path, child, issues, include)
+
+
+def _layer_sources(root, issues):
+    for name in ("contracts", "boxes", "assembly"):
+        layer = root / name
+        if not layer.is_symlink() and layer.is_dir():
+            yield from _sources(layer, name + "/", issues)
+
+
 def scan_repository(root: Path) -> list[Finding]:
     issues, ports, assembly, boxes = [], {}, {}, {}
-    for path in (root / _OBSERVER).rglob("*.py"):
-        issues.append(Finding(path.relative_to(root).as_posix(), 1, "observer_ui must contain zero Python files",
-                              "use bbx status --observer"))
-    for path in sources(root):
-        file = path.relative_to(root).as_posix()
-        if file.startswith("vocab/") or (file.startswith("contracts/") and not file.endswith("_contract.py")):
+    for file, path, suffix in _layer_sources(root, issues):
+        if file.startswith("contracts/") and not file.endswith("_contract.py"):
             continue
         try:
-            source = path.read_text(encoding="utf-8")
+            with open(path, encoding="utf-8") as stream:
+                source = stream.read()
             if file.startswith(("assembly/", "boxes/")):
                 issues.extend(_boundaries(file, source))
-            if path.suffix == ".py":
+            if suffix == ".py":
                 if file.startswith("boxes/"):
                     # Keep standalone functions for staticmethod exports and
                     # classes for transitive mixins, even without a Port name.
@@ -387,16 +457,14 @@ def scan_repository(root: Path) -> list[Finding]:
             types[port.removesuffix("Port") + suffix] = port
     _implementations(boxes, ports, types, issues)
     trees = {}
-    markers = (*types, "RuntimeContainer", "build_runtime", "rt.", "runtime.", "container.")
+    markers = (*types, "RuntimeContainer", "build_runtime")
     for file, source in assembly.items():
         try:
-            relevant = any(marker in source for marker in markers)
-            if relevant or file == _MCP:
-                tree = _parse(source, file, declarations=not relevant)
-                if relevant:
-                    trees[file] = tree
-                if file == _MCP:
-                    issues.extend(_mcp_findings(tree))
+            present = {name for name in markers if name in source}
+            if present or any(name in source for name in ("rt.", "runtime.", "container.")):
+                trees[file] = _assembly_tree(source, file, present)
+            if file == _MCP:
+                issues.extend(_mcp_findings(trees.get(file) or _declarations(source, file)))
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
     _assembly(trees, ports, types, issues)
