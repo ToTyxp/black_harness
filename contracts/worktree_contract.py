@@ -177,6 +177,8 @@ class BranchReviewRecord:
     parent_instance_id: Optional[str] = None
     parent_contract_version: Optional[int] = None
     parent_plan_sha256: Optional[str] = None
+    prior_reviewed_sha: Optional[CommitOid] = None
+    review_mode: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +192,9 @@ class MergedChildRecord:
     parent_contract_version: Optional[int] = None
     parent_plan_sha256: Optional[str] = None
     parent_instance_id: Optional[str] = None
+    changed_files: Tuple[str, ...] = ()
+    review_out_path: Optional[str] = None
+    merge_parents: Tuple[CommitOid, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -202,6 +207,8 @@ class BranchInstanceSnapshot:
     merged_verified_sha: Optional[CommitOid] = None
     merged_children: Tuple[MergedChildRecord, ...] = ()
     coordinator: str = DEFAULT_COORDINATOR
+    gate_verified_sha: Optional[CommitOid] = None
+    gate_verified_contract_version: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -214,6 +221,12 @@ class MergeConfirmation:
     verified_sha: CommitOid
     diff_stat: str
     cleanup: bool
+
+
+@dataclass(frozen=True)
+class ReviewDiffCheck:
+    conflict_markers: Tuple[str, ...] = ()
+    whitespace_warnings: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -236,6 +249,19 @@ class BranchReviewSnapshot:
     base_ref: BranchRef = BranchRef("refs/heads/main")
     aggregated_children_eligible: bool = False
     aggregated_plan_sha256: Optional[str] = None
+    changed_files: Tuple[str, ...] = ()
+    diff_check: ReviewDiffCheck = ReviewDiffCheck()
+    prior_reviewed_sha: Optional[CommitOid] = None
+    incremental_changed_files: Tuple[str, ...] = ()
+    incremental_ancestor_valid: bool = False
+    zero_overlap_sync_proven: bool = False
+    reviews: Tuple[BranchReviewRecord, ...] = ()
+    has_direct_branch_runs: bool = False
+    merged_children: Tuple[MergedChildRecord, ...] = ()
+    merged_children_chain_valid: bool = False
+    trunk_direct_commit_files: Tuple[str, ...] = ()
+    plan_sha256: Optional[str] = None
+    parent_objective: Optional[Tuple[str, int, Optional[str]]] = None
 
 
 class WorktreeOccPort(Protocol):
@@ -254,8 +280,8 @@ class WorktreeOccPort(Protocol):
 
     def verified_delivery(
         self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str,
-    ) -> BranchReviewRecord:
-        """Verify a clean delivery and a fresh review appended since dispatch without merging."""
+    ) -> Optional[BranchReviewRecord]:
+        """Verify a clean delivery; trunks require a fresh appended review, sub-branches verify deterministic state."""
         ...
 
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
@@ -271,6 +297,8 @@ class WorktreeOccPort(Protocol):
         gate_only_refresh: bool = False,
         frozen_objective_reviewed: bool = False,
         plan_sha256: Optional[str] = None,
+        prior_reviewed_sha: Optional[CommitOid] = None,
+        review_mode: Optional[str] = None,
     ) -> BranchReviewRecord: ...
 
     def batch_init(
