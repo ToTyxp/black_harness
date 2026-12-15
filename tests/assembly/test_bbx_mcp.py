@@ -397,6 +397,8 @@ sys.exit(7 if "--stats" in argv else 0)
         home = self.root / "home"
         home.mkdir()
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home)}
+        if "TMPDIR" in os.environ:
+            env["TMPDIR"] = os.environ["TMPDIR"]
         with mcp_session(BRIDGE, env) as session:
             session.call("bbx_status")
             result = session.receive()["result"]
@@ -433,6 +435,8 @@ sys.exit(7 if "--stats" in argv else 0)
             (merge_dir / f"{verified}.json").write_text(json.dumps(merge), encoding="utf-8")
 
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home)}
+        if "TMPDIR" in os.environ:
+            env["TMPDIR"] = os.environ["TMPDIR"]
         with mcp_session(BRIDGE, env) as session:
             session.call("bbx_status", repo=str(repo))
             result = session.receive()["result"]
@@ -457,6 +461,7 @@ sys.exit(7 if "--stats" in argv else 0)
         entry.parent.mkdir()
         entry.write_bytes(BRIDGE.read_bytes())
         shutil.copy2(REPO_ROOT / "model-policy.json", initial.parents[1])
+        shutil.copy2(REPO_ROOT / "guard-policy.json", initial.parents[1])
         for package in ("vocab", "contracts"):
             shutil.copytree(
                 REPO_ROOT / package,
