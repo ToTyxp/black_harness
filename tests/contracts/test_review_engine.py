@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import ANY, Mock, patch
@@ -373,6 +374,44 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(self.prompt()["scope"]["diff_range"], f"{PRIOR}..{HEAD}")
         unproven = replace(tree, merged_children_chain_valid=False)
         self.assertEqual(self.run_review(unproven)[0]["review_mode"], "trunk_final")
+
+    def test_trunk_review_after_merge_covers_landing_before_fix(self):
+        # M (child landing) -> T (reviewed integration) -> F (fix).
+        source, landing = "d" * 40, "e" * 40
+        child = self.child("b", review_passed=False, verified_sha=source, parent_after=landing,
+                           merge_parents=(BASE, source))
+        tree = replace(self.history(review_mode="trunk_final"), merged_children_chain_valid=True,
+                       merged_children=(child,), trunk_direct_commit_files=("a.py",))
+        with patch("subprocess.run", return_value=Mock(returncode=0)) as git:
+            receipt, code = self.run_review(tree)
+        self.assertEqual((code, receipt["review_mode"], receipt["prior_reviewed_sha"]), (0, "incremental", PRIOR))
+        git.assert_called_once()
+        self.assertEqual(git.call_args.args[0], [
+            "git", "--no-optional-locks", "-C", str(tree.sandbox_cwd), "merge-base", "--is-ancestor", landing, PRIOR,
+        ])
+        scope = self.prompt()["scope"]
+        self.assertEqual((scope["diff_range"], scope["changed_files"]), (f"{PRIOR}..{HEAD}", ["a.py"]))
+        self.assertEqual(scope["prior_review"], tree.prior_review)
+
+    def test_new_unreviewed_landing_after_fix_or_missing_proof_requires_full_review(self):
+        old = self.child(review_passed=False, parent_after="d" * 40, verified_sha="d" * 40, merge_parents=())
+        fix, source, landing = "e" * 40, "f" * 40, "1" * 40
+        new = self.child("b", review_passed=False, verified_sha=source, parent_before=fix, parent_after=landing,
+                         merge_parents=(fix, source))
+        tree = replace(self.history(review_mode="trunk_final"), merged_children_chain_valid=True,
+                       merged_children=(old, new), trunk_direct_commit_files=("a.py",),
+                       incremental_changed_files=("a.py", "b.py"))
+        for result in (Mock(returncode=1), Mock(returncode=128), FileNotFoundError("git"),
+                       subprocess.TimeoutExpired("git", 10)):
+            with self.subTest(result=result), patch("subprocess.run", side_effect=[result]) as git:
+                receipt, _ = self.run_review(tree)
+                git.assert_called_once()
+                self.assertEqual(git.call_args.args[0][-2:], [landing, PRIOR])
+                self.assertEqual(receipt["review_mode"], "trunk_final")
+                self.assertIsNone(receipt["prior_reviewed_sha"])
+                scope = self.prompt()["scope"]
+                self.assertEqual(scope["diff_range"], f"{BASE}...{HEAD}")
+                self.assertIn(new.child_ref, scope["unreviewed_children"])
 
     def test_file_threshold_and_explicit_multi_agent(self):
         threshold = get_review_policy().modes["trunk_final"].auto_multi_agent_min_files

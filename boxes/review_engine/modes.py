@@ -1,12 +1,14 @@
 """Select the review scope from instance-local review and merge evidence."""
 
 from dataclasses import dataclass, replace
+import os
 import re
+import subprocess
 from typing import Any
 
 from contracts.review_contract import ReviewModeSpec, ReviewPolicy
 from contracts.worktree_contract import BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord
-from vocab import CommitOid
+from vocab import COMMIT_OID_RE, CommitOid
 
 from .report import archived_report
 
@@ -76,19 +78,39 @@ def _full_review_requested(focus: str) -> bool:
     ))
 
 
+def _prior_covers_landing(review: BranchReviewSnapshot, landing: CommitOid) -> bool:
+    prior = review.prior_reviewed_sha
+    if not all(isinstance(oid, str) and COMMIT_OID_RE.fullmatch(oid) for oid in (landing, prior)):
+        return False
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull, GIT_NO_LAZY_FETCH="1",
+               GIT_CEILING_DIRECTORIES=str(review.sandbox_cwd.parent))
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(review.sandbox_cwd),
+             "merge-base", "--is-ancestor", landing, prior],
+            env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _has_uncovered_merge(review: BranchReviewSnapshot, children: tuple[ChildEvidence, ...]) -> bool:
-    # Only a verified trunk boundary proves that the prior review included
-    # earlier merges. A child's source SHA need not be its landing commit.
     prior = review.prior_reviewed_sha
     if prior == review.head_sha:
         return False
+    if not review.merged_children_chain_valid:
+        return any(not item.reviewed for item in children)
+    # On a verified chain the latest unreviewed landing includes all earlier
+    # ones. A trunk integration commit can sit between merge boundaries.
     for item in reversed(children):
-        if review.merged_children_chain_valid and prior == item.child.parent_after:
+        if prior == item.child.parent_after:
             return False
+        if prior == item.child.parent_before:
+            return not item.reviewed
         if not item.reviewed:
-            return True
-        if review.merged_children_chain_valid and prior == item.child.parent_before:
-            return False
+            return not _prior_covers_landing(review, item.child.parent_after)
     return False
 
 
