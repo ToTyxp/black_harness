@@ -82,6 +82,26 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
         self.assertIn(relative, str(raised.exception))
 
+    def test_release_rejects_python_anywhere_in_observer(self) -> None:
+        self._use_local_snapshot()
+        observer = self.snap_a / "bbx-observer"
+        self.assertEqual(list(observer.rglob("*.py")), [])
+        script = observer / "sidecars/bbx_observer/unexpected.py"
+        script.parent.chmod(0o755)
+        script.touch(mode=0o444)
+        script.parent.chmod(0o555)
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback):
+                with self.assertRaisesRegex(ValueError, "bbx-observer snapshot must contain zero Python files"):
+                    validate_release_snapshot(self.snap_a, rollback=rollback)
+
+    def test_release_keeps_executable_occ_hooks(self) -> None:
+        runtime = self.snap_a / "bbx-runtime"
+        for hooks in (runtime / "hooks", runtime / "boxes/worktree_occ/hooks"):
+            for name in ("pre-commit", "commit-msg"):
+                hook = hooks / name
+                self.assertTrue(hook.is_file() and os.access(hook, os.X_OK), hook)
+
     def test_publish_rejects_rollback_to_four_bundle_snapshot(self) -> None:
         self._use_local_snapshot()
         target = self._copy_shared_snapshot("b" * 40)

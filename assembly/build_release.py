@@ -264,7 +264,6 @@ def build_release_snapshot(
                     (rt_dir / "hooks" / "commit-msg").resolve(),
                     (rt_dir / "boxes" / "worktree_occ" / "hooks" / "pre-commit").resolve(),
                     (rt_dir / "boxes" / "worktree_occ" / "hooks" / "commit-msg").resolve(),
-                    (rt_dir / "boxes" / "worktree_occ" / "step-git.sh").resolve(),
                 })
 
                 cd_dir = staging_dir / "bbx-conductor"
@@ -324,10 +323,10 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
             raise ValueError(f"Missing release file: {guard_policy.relative_to(root)}")
         expected_rules = set(load_guard_policy(guard_policy).host_confirmation.release_rule_files)
 
-    conductor = root / "bbx-conductor"
-    if list(conductor.rglob("*.py")):
-        raise ValueError("bbx-conductor snapshot must contain zero Python files")
-    rules_dir = conductor / "rules"
+    for bundle in ("bbx-conductor", "bbx-observer"):
+        if any((root / bundle).rglob("*.py")):
+            raise ValueError(f"{bundle} snapshot must contain zero Python files")
+    rules_dir = root / "bbx-conductor/rules"
     rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
     if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
