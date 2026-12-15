@@ -75,8 +75,11 @@ def _check_signature(public, actual):
     minimum = sum(p.kind == Parameter.POSITIONAL_ONLY and p.default is Parameter.empty for p in positional)
     for count in range(minimum, len(positional) + 1):
         keywords = [p for p in params[count:] if p.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)]
-        for optional in (False, True):
-            actual.bind(*([None] * count), **{p.name: None for p in keywords if optional or p.default is Parameter.empty})
+        args = [None] * count
+        required = {p.name: None for p in keywords if p.default is Parameter.empty}
+        actual.bind(*args, **required)
+        if len(required) != len(keywords):
+            actual.bind(*args, **{p.name: None for p in keywords})
 
 
 def _ports(tree):
@@ -105,7 +108,8 @@ def _implementations(boxes, ports, types, issues):
     locations, pending = {}, set()
     for file, source in boxes.items():
         box = file.split("/")[1]
-        for kind, name in re.findall(r"^(class|def)\s+(\w+)", source, re.M):
+        # A literal newline lets the regex skip directly to declaration candidates.
+        for kind, name in re.findall(r"\n(class|def)\s+(\w+)", "\n" + source):
             locations[box, name] = file
             if kind == "class" and (name in types or "Port" in source):
                 pending.add(file)
@@ -243,8 +247,15 @@ def _assembly(files, ports, types, issues):
                     ports[port][method].bind(*node.args, **{k.arg: k.value for k in node.keywords})
                 except TypeError as exc:
                     issues.append(Finding(file, node.lineno, f"{port}.{method}: {exc}", _FIX))
-        for child in ast.iter_child_nodes(node):
-            scan(child, bindings)
+        # Follow parser fields in order without building iterators for each node.
+        for field in node._fields:
+            value = getattr(node, field)
+            if isinstance(value, ast.AST):
+                scan(value, bindings)
+            elif isinstance(value, list):
+                for child in value:
+                    if isinstance(child, ast.AST):
+                        scan(child, bindings)
 
     for file, tree in files.items():
         aliases = imports[file]
@@ -301,12 +312,15 @@ def _observer_launches(file, source):
 
 
 def _boundaries(file, source):
+    lines = None
     for owner, markers, pattern in _STORAGE:
         if file.startswith(f"boxes/{owner}/") or not any(marker in source for marker in markers):
             continue
         for match in pattern.finditer(source):
             line = source.count("\n", 0, match.start()) + 1
-            text = source.splitlines()[line - 1]
+            if lines is None:
+                lines = source.splitlines()
+            text = lines[line - 1]
             if text.lstrip().startswith(("#", "//")):
                 continue
             # The guard computes a sandbox exclusion without reading the runner directory.

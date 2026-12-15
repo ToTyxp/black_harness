@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from time import perf_counter
+from time import process_time
 from unittest.mock import create_autospec, patch
 
 from assembly import bbx_job_host, runtime_hook
@@ -439,14 +439,17 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         test_codex_protocol_schema.CodexProtocolSchemaTest("test_protocol").debug()
 
     def test_hi_s8_handoff_fence_accepts_repository_and_identifies_four_violations(self):
-        # Allow for scheduling noise when other suites run concurrently.
+        # Charge the full scan's CPU work, excluding time descheduled by parallel suites.
+        cpu_budget = 0.080
         durations = []
         for _ in range(3):
-            start = perf_counter()
+            start = process_time()
             findings = check_handoff_contracts.scan_repository(REPO_ROOT)
-            durations.append(perf_counter() - start)
+            durations.append(process_time() - start)
             self.assertEqual(findings, [])
-        self.assertLess(min(durations), 0.080, durations)
+            if durations[-1] < cpu_budget:
+                break
+        self.assertLess(min(durations), cpu_budget, durations)
 
         root = self.tmp / "negative"
         for directory in ("contracts", "assembly", "boxes/sample", "boxes/observer_ui"):
