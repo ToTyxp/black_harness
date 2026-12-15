@@ -12,6 +12,26 @@ from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
 class RunnerDeadlineTests(LiveRunnerTestBase):
+    def test_cancel_receipt_deadline_preserves_confirmed_start_and_reports_pending_cleanup(self) -> None:
+        cancelled = Event()
+        bindings = []
+        request = replace(
+            self.request, prompt="Unconfirmed interrupt", sandbox="worktree", role="worker",
+            lease_id="job", generation=1, budget=BudgetEnvelope(frozen_model="fixed", attempt_id="one"),
+            on_pool_binding=bindings.append, confirm_start=lambda _: cancelled.set(), cancel_check=cancelled.is_set,
+        )
+        with (patch("boxes.codex_runner.runner._CANCEL_RECEIPT_TIMEOUT_SEC", 0.05),
+              patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.5)):
+            result = self.runner.run_turn(request)
+            self.assertEqual((result.exit_code, result.reason), (130, "turn_cancelled"), result)
+            self.assertIn("Stop unconfirmed", result.detail)
+            self.assertEqual(result.started_attempt_ids, ("one",))
+            self.assertEqual(result.turn_id, bindings[0].turn_id)
+            self.assertTrue(result.metrics["turn_tmp_retained"])
+            self.assertFalse(result.can_retry_salvage)
+            self.assertTrue(self.runner.drain_pool(5))
+        self.assertFalse(list((self.path / "turns").iterdir()))
+
     def test_deadline_bounds_open_thread_start_reply_and_event_waits(self) -> None:
         for directory in ("stall-open", "slow-open"):
             (self.path / directory).mkdir()

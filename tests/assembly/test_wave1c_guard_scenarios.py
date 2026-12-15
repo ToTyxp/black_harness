@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from threading import Event
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -292,6 +293,36 @@ class GuardPool(peers.LiveRunnerTestBase):
             {"decision": "decline"}, {"decision": "decline"}, {"permissions": {}, "scope": "turn"},
         ])
 
+    def test_s3_relative_denials_are_private_to_concurrent_checkouts_in_one_pool(self):
+        self.config.mkdir(exist_ok=True)
+        (self.config / "approval_policy.json").write_text(json.dumps({"deny_roots": ["private"]}))
+        other = self.path / "other"
+        other.mkdir()
+        cancel = Event()
+        first = replace(self.request, prompt="Idle turn", lease_id="first", generation=1, cancel_check=cancel.is_set)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            pending = executor.submit(self.runner.run_turn, first)
+            try:
+                binding = self.wait_binding("first")
+                second = executor.submit(self.runner.run_turn, replace(self.request, cwd=str(other))).result(2)
+                self.assertTrue(second.ok, second)
+                self.assertEqual(second.pool_instance_id, binding["pool_instance_id"])
+                self.assertFalse(self.runner.read_pool_live_status().stopping)
+            finally:
+                cancel.set()
+            self.assertEqual(pending.result(2).reason, "turn_cancelled")
+        settings = tomllib.loads((self.config / "codex-home/config.toml").read_text())
+        shared = settings["permissions"]["bbx_readonly"]["filesystem"]
+        self.assertEqual(shared[str(self.config)], "none")
+        self.assertEqual(shared[str(self.source_home / "auth.json")], "none")
+        self.assertNotIn(str(Path.cwd() / "private"), shared)
+        for entry, cwd, peer in zip(self.log("thread/start"), (self.cwd, other), (other, self.cwd), strict=True):
+            config = entry["config"]
+            fs = config["permissions"][config["default_permissions"]]["filesystem"]
+            self.assertEqual(fs[str(cwd / "private")], "none")
+            self.assertNotIn(str(peer / "private"), fs)
+            self.assertNotIn(str(cwd / "private"), shared)
+
     def test_s3_resume_rotates_local_policy_and_rejects_stale_profile_or_tmp(self):
         first = self.runner.run_turn(self.request)
         self.assertTrue(first.ok, first)
@@ -344,7 +375,7 @@ class GuardPool(peers.LiveRunnerTestBase):
                     cancel_check=cancelled.is_set if cancel else None,
                 ))
                 self.assertEqual(result.reason, "turn_cancelled" if cancel else "", result)
-                self.wait_idle()
+                self.assertEqual(result.metrics["policy_id"], "guard:rpc_roles.exec.cow")
                 opened = self.log("thread/start")[-1]
                 self.assertTrue(opened["config"]["features"]["multi_agent"])
                 tmp = Path(opened["config"]["shell_environment_policy"]["set"]["TMPDIR"])
@@ -374,7 +405,19 @@ class GuardPool(peers.LiveRunnerTestBase):
         self.assertFalse(list(self.runner.turn_tmp_root.iterdir()))
 
     def test_s3_interrupt_ack_without_child_stop_retains_tmp(self):
+        self.check_unconfirmed_child_stop(cancel=False)
+
+    def test_s3_client_cancel_reports_retained_tmp_without_child_stop(self):
+        self.check_unconfirmed_child_stop(cancel=True)
+
+    def check_unconfirmed_child_stop(self, *, cancel):
         close = peers.InProcessAppServer.close
+        cancelled = Event()
+        approve = self.runner.approval_handler
+
+        def cancel_on_approval(request):
+            cancelled.set()
+            return approve(request)
 
         async def unconfirmed(app):
             await close(app)
@@ -385,10 +428,16 @@ class GuardPool(peers.LiveRunnerTestBase):
             peer.reply(request_id)
 
         with (patch.object(peers.ContractFakeCodex, "interrupt", acknowledge_only),
+              patch.object(self.runner, "approval_handler", cancel_on_approval),
               patch.object(peers.InProcessAppServer, "close", unconfirmed),
               patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.1)):
-            result = self.runner.run_turn(replace(self.request, prompt="Parent completed"))
-        self.assertEqual(len(self.log("turn/interrupt")), 2)
+            result = self.runner.run_turn(replace(
+                self.request, prompt="Hold children" if cancel else "Parent completed",
+                cancel_check=cancelled.is_set if cancel else None,
+            ))
+        if cancel:
+            self.assertEqual((result.exit_code, result.reason), (130, "turn_cancelled"))
+        self.assertEqual(len(self.log("turn/interrupt")), 3 if cancel else 2)
         self.assertTrue(result.pool_exited, result)
         self.assertTrue(result.metrics["turn_tmp_retained"])
         self.assertFalse(result.can_retry_salvage)

@@ -192,6 +192,19 @@ def source_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 
 
+def _path_forms(path: Path) -> tuple[str, str]:
+    return os.path.abspath(path), os.path.realpath(path)
+
+
+def pool_denied_paths(config: Path, host_paths: frozenset[str]) -> tuple[str, ...]:
+    """Bind the shared profile to the host and both homes, independent of the turn checkout."""
+    source = source_home()
+    paths = [config, *(source / name for name in get_guard_policy().paths.codex_home_sensitive_entries)]
+    denied = set(host_paths)
+    denied.update(form for path in paths for form in _path_forms(path))
+    return tuple(sorted(denied))
+
+
 def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
     source = source_home()
     native = _load_native_defaults(source) if source != config / "codex-home" else {}
@@ -243,24 +256,18 @@ def _prune_degraded_models_cache(home: Path, model: str | None) -> None:
 
 
 def _covers_any(candidate: Path, targets: tuple[Path, ...]) -> bool:
-    if not targets:
-        return False
-    forms = {candidate.absolute()}
-    with suppress(OSError, RuntimeError):
-        forms.add(candidate.resolve())
-    return any(target == form or target.is_relative_to(form) for form in forms for target in targets)
+    return any(target.is_relative_to(form) for form in _path_forms(candidate) for target in targets)
 
 
-def _bin_paths(codex_bin: str | None) -> tuple[Path, ...]:
+def checked_bin_paths(config: Path, codex_bin: str | None) -> tuple[Path, ...]:
     if not codex_bin:
         return ()
     raw = Path(codex_bin).expanduser()
-    paths = [raw.absolute()]
-    with suppress(OSError, RuntimeError):
-        resolved = raw.resolve()
-        if resolved not in paths:
-            paths.append(resolved)
-    return tuple(paths)
+    # A directory alias can hide a launcher inside config even when its final target is outside.
+    paths = (Path(os.path.abspath(raw)), raw.parent.resolve() / raw.name, raw.resolve())
+    if _covers_any(config, paths):
+        raise ValueError("Codex executable must be outside config_dir")
+    return paths
 
 
 def prepare_home(
@@ -270,6 +277,7 @@ def prepare_home(
     *,
     codex_bin: str | None = None,
 ) -> Path:
+    protected_bins = checked_bin_paths(config, codex_bin)
     home = config / "codex-home"
     private_directory(home)
     source = source_home()
@@ -278,11 +286,10 @@ def prepare_home(
         _copy_auth(source, home)
     write_private(home / ".env", proxy_settings(proxy))
     denied_set = {str(Path(path).expanduser()) for path in denied_paths}
-    # Never block the isolated codex-home itself or any ancestor of the codex binary/symlink target.
     denied_set.discard(str(home))
-    protected_bins = _bin_paths(codex_bin)
     if protected_bins:
         denied_set = {p for p in denied_set if not _covers_any(Path(p), protected_bins)}
+    denied_set.update(_path_forms(config))
 
     lines: list[str] = [
         'default_permissions = "bbx_readonly"',

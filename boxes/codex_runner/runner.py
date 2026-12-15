@@ -23,18 +23,22 @@ from contracts.runner_contract import (
 from vocab.errors import BbxError
 
 from ._defaults import (
-    CANCEL_POLL_SEC, CONTROL_TIMEOUT, DRAIN_CONTROL_TIMEOUT_FLOOR_SEC, DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC,
-    STARTUP_TIMEOUT,
+    CANCEL_POLL_SEC, CONTROL_TIMEOUT, DETACH_TIMEOUT_SEC, DRAIN_CONTROL_TIMEOUT_FLOOR_SEC,
+    DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC, STARTUP_TIMEOUT,
 )
 from ._stops import read_stop
 from .home import (
-    ProxyCheck, executable, native_config_digest, private_directory, proxy_digest, proxy_preflight, source_home,
+    ProxyCheck, checked_bin_paths, executable, native_config_digest, pool_denied_paths,
+    private_directory, proxy_digest, proxy_preflight, source_home,
 )
 from .transport import (
-    LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
+    LAUNCH_LOCK, LOCK, PACKAGE_ROOT, LineReader, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
 )
 from .wire import APPROVAL_METHODS, approval_payload, encode, valid_lease
+
+
+_CANCEL_RECEIPT_TIMEOUT_SEC = DETACH_TIMEOUT_SEC + CONTROL_TIMEOUT
 
 
 @dataclass
@@ -43,13 +47,13 @@ class _StartReport:
     confirmed: list[str] = field(default_factory=list)
     binding: PoolBinding | None = None
 
-    def interrupted(self, req, exit_code, reason, detail=""):
+    def interrupted(self, req, exit_code, reason, detail="", *, metrics=None):
         binding = self.binding
         return TurnResult(
             False, exit_code, binding.thread_id if binding else req.session_id, reason=reason, detail=detail,
             pool_instance_id=binding.pool_instance_id if binding else None,
             turn_id=binding.turn_id if binding else None,
-            started_attempt_ids=tuple(self.confirmed), start_unknown=self.pending is not None,
+            started_attempt_ids=tuple(self.confirmed), start_unknown=self.pending is not None, metrics=metrics or {},
             can_retry_salvage=reason == "pool_unavailable" and self.pending is None and not self.confirmed,
         )
 
@@ -182,12 +186,12 @@ class CodexRunner:
                 turn["request_id"] = request_id
                 proxy = proxy_preflight(self.proxy_check)
                 codex = executable()
+                checked_bin_paths(self.config_dir, codex)
                 policy = self._resolve_sandbox(turn, codex)
                 turn["sandbox_policy"] = policy.to_dict()
-                denied = set(policy.denied_roots)
-                if self.seatbelt_denied_paths is not None:
-                    denied.update(self.seatbelt_denied_paths(self.config_dir))
-                denied_paths = tuple(sorted(denied))
+                # Passing config_dir to the lookup would expand local rules against the caller's cwd.
+                host_paths = self.seatbelt_denied_paths(None) if self.seatbelt_denied_paths is not None else frozenset()
+                denied_paths = pool_denied_paths(self.config_dir, host_paths)
                 identity = {
                     "codex": codex,
                     "snapshot_root": self.snapshot_root,
@@ -200,8 +204,7 @@ class CodexRunner:
                 return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
 
             self._ensure_pool(identity, proxy, req.cancel_check, denied_paths)
-            response = self._run(turn, identity, req, starts, policy)
-            return _result(req, response)
+            return self._run(turn, identity, req, starts, policy)
         except TurnCancelled:
             return starts.interrupted(req, 130, "turn_cancelled")
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -284,14 +287,17 @@ class CodexRunner:
         raise TimeoutError("Codex pool is still starting or draining")
 
     def _run(self, turn: dict, identity: dict, req: TurnRequest, starts: _StartReport,
-             policy: TurnSandboxPolicy) -> dict:
+             policy: TurnSandboxPolicy) -> TurnResult:
         cancel_check = req.cancel_check
         request = {"action": "run", "identity": identity, "turn": turn}
         with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
             if req.budget:
                 starts.pending = req.budget.attempt_id
             while True:
-                message = stream.read(cancel_check=cancel_check)
+                try:
+                    message = stream.read(cancel_check=cancel_check)
+                except TurnCancelled:
+                    return _cancel_turn(conn, stream, req, starts, policy)
                 if "started_attempt_id" in message:
                     attempt_id = message["started_attempt_id"]
                     if not starts.pending or attempt_id != starts.pending:
@@ -330,7 +336,7 @@ class CodexRunner:
                     }}))
                     continue
                 if "approval_id" not in message:
-                    return message
+                    return _result(req, message)
                 method, params = message["method"], message["params"]
                 if method not in APPROVAL_METHODS or not isinstance(params, dict):
                     raise ValueError("Invalid approval request from pool")
@@ -364,6 +370,25 @@ class CodexRunner:
             except Exception:
                 rule = "guard:rpc.callback_error"
         return encode({**response, "result": approval_payload(method, params), "accepted": False, "rule": rule})
+
+
+def _cancel_turn(conn: socket.socket, stream: LineReader, req: TurnRequest, starts: _StartReport,
+                 policy: TurnSandboxPolicy) -> TurnResult:
+    deadline = time.monotonic() + _CANCEL_RECEIPT_TIMEOUT_SEC
+    try:
+        conn.sendall(encode({"action": "cancel"}))
+        # Skip queued callbacks without granting approvals or reserving another attempt.
+        while (remaining := deadline - time.monotonic()) > 0:
+            reply = stream.read(remaining)
+            if type(reply.get("status")) is int:
+                # Completion may race cancellation. Preserve the pool's stop evidence in either case.
+                reply.update(status=130, reason="turn_cancelled", final="")
+                return _result(req, reply)
+        raise TimeoutError("Pool cancellation timed out")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        retained = policy.turn_tmp and os.path.isdir(policy.turn_tmp)
+        return starts.interrupted(req, 130, "turn_cancelled", f"Stop unconfirmed: {exc}",
+                                  metrics={"turn_tmp_retained": True} if retained else {})
 
 
 def _request(req: TurnRequest) -> dict:

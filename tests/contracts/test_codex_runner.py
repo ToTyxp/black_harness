@@ -217,6 +217,34 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(checks, [("::1", 18795, 1)] * 2)
             self.assertFalse(config.exists())
 
+    def test_codex_binary_or_link_target_inside_config_fails_before_copying_auth(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            config = root / "runtime"
+            config.mkdir()
+            binary = config / "codex"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+            link = root / "linked-codex"
+            link.symlink_to(binary)
+            outward = config / "launcher"
+            outward.symlink_to(sys.executable)
+            alias = root / "alias"
+            alias.symlink_to(config, target_is_directory=True)
+            resolver = Mock(side_effect=sandbox_policy)
+            runner = CodexRunner(config_dir=config, proxy_check=Mock(), sandbox_resolver=resolver)
+            for path in (binary, link, outward, alias / outward.name):
+                with self.subTest(path=path), patch.dict(
+                    os.environ, CODEX_BIN=str(path), BBX_PROXY_HOST="127.0.0.1", BBX_PROXY_PORT="18795",
+                ):
+                    with self.assertRaisesRegex(ValueError, "config_dir"):
+                        prepare_home(config, {}, (str(config),), codex_bin=str(path))
+                    result = runner.run_turn(TurnRequest(temporary, temporary, "Example"))
+                    self.assertEqual((result.phase, result.exit_code), ("preflight", 64), result)
+                    self.assertIn("config_dir", result.detail)
+                    self.assertFalse((config / "codex-home").exists())
+            resolver.assert_not_called()
+
     def test_prepare_home_sets_default_permissions_and_never_blocks_codex_binary_target(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
@@ -250,6 +278,7 @@ class OfflineRunnerTests(unittest.TestCase):
             fs_map = settings["permissions"]["bbx_readonly"]["filesystem"]
             self.assertNotIn(str(source), fs_map)
             self.assertNotIn(str(local_bin.parent), fs_map)
+            self.assertEqual(fs_map[str(config)], "none")
             self.assertEqual(fs_map.get(str(root / ".ssh")), "none")
             for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups"):
                 self.assertEqual(fs_map.get(str(source / name)), "none")
@@ -602,6 +631,7 @@ class RunnerPoolTests(LiveRunnerTestBase):
 
         runner = self.make_runner(policy)
         runner.sandbox_resolver = self.runner.sandbox_resolver = resolve
+        runner.seatbelt_denied_paths = self.runner.seatbelt_denied_paths = lambda _: frozenset({denied})
         readonly = runner.run_turn(replace(self.request, prompt="Bridge approvals"))
         self.assertTrue(readonly.ok, readonly)
         settings = tomllib.loads((self.config / "codex-home/config.toml").read_text(encoding="utf-8"))
@@ -772,6 +802,7 @@ class RunnerRotationTests(LiveRunnerTestBase):
                            filesystem={**policy.filesystem, denied: "none"})
 
         self.runner.sandbox_resolver = resolve
+        self.runner.seatbelt_denied_paths = lambda _: frozenset({denied})
         third = self.runner.run_turn(replace(self.request, session_id=second.session_id))
         self.assertTrue(third.ok, third)
         self.assertNotEqual(second.pool_instance_id, third.pool_instance_id)

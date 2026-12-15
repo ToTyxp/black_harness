@@ -52,10 +52,13 @@ class TurnConnection:
         self.writer.write(encode(message))
         await self.writer.drain()
 
-    async def receive(self) -> None:
+    async def receive(self) -> bool:
+        """Return true only for an explicit cancellation on this turn's connection."""
         try:
             while True:
                 reply = decode(await self.reader.readline())
+                if reply == {"action": "cancel"}:
+                    return True
                 approval_id = reply.get("approval_id")
                 result = reply.get("result")
                 future = self.waiting.get(approval_id) if type(approval_id) is int else None
@@ -65,7 +68,7 @@ class TurnConnection:
                 elif not isinstance(result, dict):
                     raise PoolProtocolError("Invalid approval response")
         except (OSError, ValueError):
-            pass
+            return False
 
     async def approve(self, method: str, params: dict) -> tuple[dict, bool, str]:
         try:
@@ -289,6 +292,8 @@ class Pool(PoolCatalog):
                 result = task.result()
                 if turn.usage.last_updated:
                     self.recent = result["metrics"]
+            elif replies.result():
+                result = turn.result(130, "turn_cancelled")
         finally:
             for pending in (task, replies):
                 if not pending.done():
