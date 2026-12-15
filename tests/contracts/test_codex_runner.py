@@ -27,11 +27,13 @@ from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ._state import State
-from contracts.guard_contract import RpcApprovalDecision
+from contracts.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from contracts.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
 from contracts.runner_contract import PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
-from tests.contracts._codex_runner_test_base import APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase
+from tests.contracts._codex_runner_test_base import (
+    APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase, sandbox_policy, thread_response,
+)
 from tests.contracts._occ_test_base import OccTestBase, command
 from vocab import BbxError
 
@@ -119,13 +121,15 @@ class OfflineRunnerTests(unittest.TestCase):
             transport = create_autospec(PoolTransport, instance=True)
             runner = CodexRunner(
                 config_dir=config, proxy_check=Mock(), transport=transport,
-                seatbelt_denied_paths=lambda _: (denied,),
+                seatbelt_denied_paths=lambda _: (denied,), sandbox_resolver=sandbox_policy,
             )
             request = TurnRequest(temporary, temporary, "Example", cancel_check=cancelled.is_set)
 
             def launch(config_dir, lock, identity, proxy, deadline, denied_paths, *, cancel_check):
                 self.assertEqual(config_dir, config)
-                self.assertEqual(denied_paths, (denied,))
+                self.assertIn(denied, denied_paths)
+                self.assertIn(str(config), denied_paths)
+                self.assertIn(str(Path(temporary).resolve() / "auth.json"), denied_paths)
                 cancelled.set()
                 check_cancelled(cancel_check)
 
@@ -226,14 +230,18 @@ class OfflineRunnerTests(unittest.TestCase):
             local_bin.symlink_to(pkg_bin)
             config = root / "runtime"
             with patch.dict(os.environ, {"CODEX_HOME": str(source)}):
+                policy = sandbox_policy(TurnSandboxRequest(
+                    "exec", "readonly", str(root), str(root), codex_home=str(source), config_dir=str(config),
+                ))
                 home = prepare_home(
                     config,
                     {"HTTP_PROXY": "http://127.0.0.1:18795"},
-                    denied_paths=(str(source), str(local_bin.parent), str(root / ".ssh")),
+                    denied_paths=(*policy.denied_roots, str(source), str(local_bin.parent), str(root / ".ssh")),
                     codex_bin=str(local_bin),
                 )
             settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(settings["default_permissions"], "bbx_readonly")
+            self.assertEqual(settings["shell_environment_policy"]["set"]["GIT_OPTIONAL_LOCKS"], "0")
             self.assertEqual(settings["agents"], {"max_threads": 4, "max_depth": 1})
             self.assertIsNone(inherited_effort(home))
             (source / "config.toml").write_text('model_reasoning_effort = "unsupported"\n', encoding="utf-8")
@@ -306,7 +314,7 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
             if method == "model/list":
                 result = {"data": []}
             elif method == "thread/resume":
-                result = {"thread": {"id": "parent", "cwd": cwd}}
+                result = thread_response(params, "parent")
             elif method == "turn/start":
                 result = {"turn": {"id": "parent-turn"}}
                 notice("turn/started", threadId="parent", turn=result["turn"])
@@ -320,6 +328,7 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
                 return
             elif method == "turn/interrupt":
                 interrupted.add((params["threadId"], params["turnId"]))
+                notice("turn/completed", threadId=params["threadId"], turn={"id": params["turnId"]})
             elif method == "thread/unsubscribe":
                 unsubscribed.add(params["threadId"])
             app.dispatch({"id": request_id, "result": result})
@@ -337,12 +346,14 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.metrics["last_tool_kind"], "commandExecution")
 
         connection = Mock(
-            approve=AsyncMock(return_value=({"decision": "accept"}, True)),
+            approve=AsyncMock(return_value=({"decision": "accept"}, True, "")),
             receive=AsyncMock(side_effect=asyncio.Event().wait),
             send=AsyncMock(side_effect=receive_receipt),
         )
         with patch.object(app, "send", side_effect=send_rpc), patch.object(app, "drain", new_callable=AsyncMock):
-            await pool.run_turn({"identity": identity, "turn": _request(request)}, connection)
+            policy = sandbox_policy(TurnSandboxRequest("exec", "readonly", cwd, cwd, profile_name="bbx_turn_replay"))
+            await pool.run_turn({"identity": identity, "turn": {**_request(request), "sandbox_policy": policy.to_dict()}},
+                                connection)
         connection.approve.assert_awaited_once_with(APPROVALS[0], approval_params)
         connection.send.assert_awaited_once()
 
@@ -359,7 +370,7 @@ class SalvageFakeCodex(FakeCodex):
     def open_thread(self, method, request_id, params):
         self.thread_method = method
         self.cwd = Path(params["cwd"])
-        self.reply(request_id, {"thread": {"id": "worker-session", "cwd": str(self.cwd)}})
+        self.reply(request_id, thread_response(params, "worker-session"))
 
     def write_tail_draft(self):
         # Only detach produces these edits. OCC must wait for them before inspecting the draft.
@@ -583,10 +594,14 @@ class RunnerPoolTests(LiveRunnerTestBase):
             return RpcApprovalDecision(not req.readonly or req.method == APPROVALS[0])
 
         denied = str(self.path / "private")
-        runner = CodexRunner(
-            policy, self.config, "test-snapshot", proxy_check=self.proxy_check, transport=self.transport,
-            seatbelt_denied_paths=lambda _: (denied,),
-        )
+
+        def resolve(req):
+            frozen = sandbox_policy(req)
+            return replace(frozen, denied_roots=(*frozen.denied_roots, denied),
+                           filesystem={**frozen.filesystem, denied: "none"})
+
+        runner = self.make_runner(policy)
+        runner.sandbox_resolver = self.runner.sandbox_resolver = resolve
         readonly = runner.run_turn(replace(self.request, prompt="Bridge approvals"))
         self.assertTrue(readonly.ok, readonly)
         settings = tomllib.loads((self.config / "codex-home/config.toml").read_text(encoding="utf-8"))
@@ -626,10 +641,17 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertEqual([req.readonly for req in seen], [True] * len(APPROVALS) + [False] * len(APPROVALS))
         self.assertEqual([req.params["command"] for req in seen], ["pwd"] * len(seen))
         started = self.log("thread/start")
-        self.assertEqual(started[0].get("permissions"), "bbx_readonly")
-        self.assertNotIn("sandbox", started[0])
-        self.assertEqual(started[1].get("sandbox"), "danger-full-access")
-        self.assertNotIn("permissions", started[1])
+        for entry, approval in zip(started, (seen[0], seen[3]), strict=True):
+            self.assertNotIn("permissions", entry)
+            self.assertNotIn("sandbox", entry)
+            self.assertEqual(entry["approvalsReviewer"], "user")
+            config = entry["config"]
+            frozen = approval.sandbox_policy
+            self.assertEqual(config["default_permissions"], frozen.profile_name)
+            self.assertEqual(config["permissions"], {
+                frozen.profile_name: {"filesystem": dict(frozen.filesystem), "network": {"enabled": False}},
+            })
+            self.assertEqual(config["shell_environment_policy"], {"inherit": "core", "set": dict(frozen.env_set)})
         self.assertEqual([entry["approvalPolicy"] for entry in started], ["on-request", "on-request"])
         self.assertEqual(started[0]["developerInstructions"], DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS)
         self.assertEqual(started[0].get("model"), execution.model)
@@ -735,6 +757,29 @@ class RunnerPoolTests(LiveRunnerTestBase):
 
 
 class RunnerRotationTests(LiveRunnerTestBase):
+    def test_pool_rotates_on_approval_policy_or_guard_denials_change(self) -> None:
+        first = self.runner.run_turn(self.request)
+        self.assertTrue(first.ok, first)
+        (self.config / "approval_policy.json").write_text('{"deny_roots": []}', encoding="utf-8")
+        second = self.runner.run_turn(self.request)
+        self.assertTrue(second.ok, second)
+        self.assertNotEqual(first.pool_instance_id, second.pool_instance_id)
+        denied = str(self.path / "protected")
+
+        def resolve(req):
+            policy = sandbox_policy(req)
+            return replace(policy, denied_roots=(*policy.denied_roots, denied),
+                           filesystem={**policy.filesystem, denied: "none"})
+
+        self.runner.sandbox_resolver = resolve
+        third = self.runner.run_turn(replace(self.request, session_id=second.session_id))
+        self.assertTrue(third.ok, third)
+        self.assertNotEqual(second.pool_instance_id, third.pool_instance_id)
+        settings = tomllib.loads((self.config / "codex-home/config.toml").read_text())
+        self.assertEqual(settings["permissions"]["bbx_readonly"]["filesystem"][denied], "none")
+        config = self.log("thread/resume")[0]["config"]
+        self.assertEqual(config["permissions"][config["default_permissions"]]["filesystem"][denied], "none")
+
     def test_restarts_when_proxy_changes_and_rejects_invalid_structured_output(self) -> None:
         result = self.runner.run_turn(replace(self.request, output_schema=CUSTOM_SCHEMA, prompt="invalid JSON"))
         self.assertEqual((result.ok, result.reason), (False, "receipt_invalid"), result)

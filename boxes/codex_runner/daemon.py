@@ -9,6 +9,7 @@ from itertools import count
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import sys
 import time
@@ -59,26 +60,27 @@ class TurnConnection:
                 result = reply.get("result")
                 future = self.waiting.get(approval_id) if type(approval_id) is int else None
                 if future is not None and not future.done() and isinstance(result, dict):
-                    future.set_result((result, reply.get("accepted") is True))
+                    rule = reply.get("rule")
+                    future.set_result((result, reply.get("accepted") is True, rule if isinstance(rule, str) else ""))
                 elif not isinstance(result, dict):
                     raise PoolProtocolError("Invalid approval response")
         except (OSError, ValueError):
             pass
 
-    async def approve(self, method: str, params: dict) -> tuple[dict, bool]:
+    async def approve(self, method: str, params: dict) -> tuple[dict, bool, str]:
         try:
             return await self._ask({"method": method, "params": params})
         except (OSError, ValueError):
-            return approval_payload(method, params), False
+            return approval_payload(method, params), False, "guard:rpc.callback_error"
 
     async def confirm_start(self, attempt_id: str, binding: PoolBinding | None) -> None:
         await self.send({"started_attempt_id": attempt_id, "pool_binding": asdict(binding) if binding else None})
 
     async def reserve_attempt(self, previous: str) -> str | None:
-        result, _ = await self._ask({"reserve_attempt": previous})
+        result, _, _ = await self._ask({"reserve_attempt": previous})
         return result.get("attempt_id")
 
-    async def _ask(self, message: dict) -> tuple[dict, bool]:
+    async def _ask(self, message: dict) -> tuple[dict, bool, str]:
         request_id = next(self.ids)
         future = asyncio.get_running_loop().create_future()
         self.waiting[request_id] = future
@@ -262,12 +264,20 @@ class Pool(PoolCatalog):
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )
+        temporary = Path(turn.policy.turn_tmp) if turn.policy.turn_tmp else None
+        if temporary is not None:
+            try:
+                temporary.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                temporary.mkdir(mode=0o700, exist_ok=False)
+            except OSError as exc:
+                return turn.result(75, "turn_tmp_unavailable", str(exc))
         task = asyncio.create_task(turn.run())
         self.turns[turn] = task
         if key is not None:
             self.bindings[key] = turn
         replies = asyncio.create_task(connection.receive())
         result = None
+        stopped = False
         try:
             await asyncio.wait((task, replies, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
             if self.app.reader.done():
@@ -295,6 +305,15 @@ class Pool(PoolCatalog):
                     if receipt.request_id and receipt.attempt_id:
                         record_stop(self.config, receipt.request_id, receipt.attempt_id, receipt.binding)
             finally:
+                if temporary is not None:
+                    retained = stopped is not True
+                    if not retained:
+                        try:
+                            shutil.rmtree(temporary)
+                        except OSError:
+                            retained = True
+                    if retained and result is not None:
+                        result["metrics"]["turn_tmp_retained"] = True
                 del self.turns[turn]
                 turn.detached.set()
                 self.last_turn_finished = time.monotonic()
@@ -380,7 +399,7 @@ def main(args: list[str]) -> int:
             "codex": codex,
             "snapshot_root": snapshot_root,
             "proxy_digest": proxy_digest(proxy),
-            "config_digest": native_config_digest(cfg_path),
+            "config_digest": native_config_digest(cfg_path, tuple(denied_paths)),
         }
         asyncio.run(_serve_unix(Pool(cfg_path, identity, proxy, pid=os.getpid(), denied_paths=tuple(denied_paths))))
     except (OSError, ValueError, TimeoutError) as exc:

@@ -40,7 +40,11 @@ def decode(line: bytes) -> dict:
 def approval_payload(method: str, params: dict, decision: RpcApprovalDecision | None = None) -> dict:
     accepted = method in APPROVAL_METHODS and decision is not None and decision.accept is True
     if method == RPC_PERMISSIONS_APPROVAL:
-        return {"permissions": (params.get("permissions") or {}) if accepted else {}, "scope": "turn"}
+        requested = params.get("permissions") if accepted else None
+        granted = {}
+        if isinstance(requested, dict):
+            granted = {key: requested[key] for key in ("fileSystem", "network") if key in requested}
+        return {"permissions": granted, "scope": "turn"}
     return {"decision": "accept" if accepted else "decline"}
 
 
