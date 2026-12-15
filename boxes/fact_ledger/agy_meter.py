@@ -1,6 +1,6 @@
 """Read native planner usage without writing to the transcript or ledger."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 import os
 from pathlib import Path
@@ -16,15 +16,16 @@ def _count(value: object) -> int | None:
 
 def iter_agy_events(
     transcript_path: str | os.PathLike[str], *, session_id: str, workspace: str = "",
+    on_corrupt: Callable[[int], None] | None = None,
 ) -> Iterator[FactEventInput]:
-    """Yield complete planner records in file order. The ledger deduplicates replays."""
+    """Yield planner usage in file order and report any corrupt record count at the end."""
     if not session_id.strip():
         raise ValueError("Expected a non-empty session ID")
     path = Path(transcript_path)
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with open_regular(parent, path.name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-            for row in read_records(stream):
+            for row in read_records(stream, on_corrupt=on_corrupt):
                 if row.get("type") != "PLANNER_RESPONSE":
                     continue
                 created_at = row.get("created_at")

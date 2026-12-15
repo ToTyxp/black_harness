@@ -103,3 +103,12 @@ class AgyMeterTests(unittest.TestCase):
         self.assertIsNone(event.metrics["input_tokens"])
         self.assertIsNone(event.metrics["cached_input_tokens"])
         self.assertEqual(event.metrics["output_tokens"], 0)
+
+    def test_meter_reports_only_corrupt_complete_records(self):
+        self.write_rows({"type": "USER_INPUT"}, self.row)
+        with self.path.open("ab") as stream:
+            stream.write(b'invalid\n\xff\n[]\n{"unfinished":')
+        counts = []
+        event, = iter_agy_events(self.path, session_id="A", on_corrupt=counts.append)
+        self.assertEqual(event.metrics["input_tokens"], 101)
+        self.assertEqual(counts, [3])

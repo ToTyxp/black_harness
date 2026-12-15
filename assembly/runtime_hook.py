@@ -340,16 +340,22 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
     canon_ws = _canon_path_if_exists(ws)
     # Planner usage is independent of plan artifacts and session pointer deduplication.
     if Path(transcript_path).name in _AGY_TRANSCRIPT_NAMES:
-        try:
-            for event in iter_agy_events(transcript_path, session_id=conv_id, workspace=canon_ws):
-                safe_append_event(rt.ledger, event)
-        except Exception as exc:
+        def warn_meter(detail: str) -> None:
             safe_append_event(rt.ledger, FactEventInput(
                 component="runtime_hook", action="stop_check", provider="agy",
                 exit_code=1, is_anomaly=True, anomaly_type="TOOL_EXEC_ERROR",
                 workspace=canon_ws, repo=canon_ws, conversation_id=conv_id,
-                transcript_path=transcript_path, raw_diag=f"agy_meter failed: {type(exc).__name__}",
+                transcript_path=transcript_path, raw_diag=f"agy_meter {detail}",
             ))
+
+        try:
+            for event in iter_agy_events(
+                transcript_path, session_id=conv_id, workspace=canon_ws,
+                on_corrupt=lambda count: warn_meter(f"corrupt_records={count}"),
+            ):
+                safe_append_event(rt.ledger, event)
+        except Exception as exc:
+            warn_meter(f"failed: {type(exc).__name__}")
     if not canon_ws:
         return
     last_input = str(payload.get("lastUserInput") or "")

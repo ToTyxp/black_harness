@@ -1,6 +1,6 @@
 """Private daily JSONL files, serialized by a lock on the ledger directory."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import date
 import fcntl
@@ -96,16 +96,22 @@ def daily_files(dir_fd: int) -> Iterator[str]:
             yield name
 
 
-def read_records(stream: BinaryIO) -> Iterator[dict]:
+def read_records(stream: BinaryIO, *, on_corrupt: Callable[[int], None] | None = None) -> Iterator[dict]:
+    """Report malformed complete records once per scan, excluding an unfinished tail."""
+    corrupt = 0
     for line in stream:
         if not line.endswith(b"\n"):
             break
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):
-            continue
+            record = None
         if isinstance(record, dict):
             yield record
+        else:
+            corrupt += 1
+    if corrupt and on_corrupt is not None:
+        on_corrupt(corrupt)
 
 
 def _truncate_tail(fd: int) -> None:

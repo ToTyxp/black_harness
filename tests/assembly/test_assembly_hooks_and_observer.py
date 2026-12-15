@@ -10,6 +10,7 @@ import subprocess
 import textwrap
 from unittest.mock import patch
 
+from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.runner_contract import TurnRequest, TurnResult
@@ -105,6 +106,30 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
         }
         self.assertEqual(conversations,
                          {"lazy-success", "eager-receipt", "cli-receipt"})
+
+    def test_stop_warns_on_complete_corruption_and_keeps_usage_and_plan_pointer(self) -> None:
+        transcript = self.tmp / "transcript.jsonl"
+        row = {"type": "PLANNER_RESPONSE", "step_index": 0, "created_at": "2026-12-15T01:15:07Z"}
+        transcript.write_text(json.dumps(row) + '\n{"private":', encoding="utf-8")
+        payload = {
+            "conversationId": "conv-corrupt", "transcriptPath": str(transcript),
+            "workspace": str(self.tmp), "artifactDirectoryPath": str(self.tmp),
+        }
+        self.assertEqual(hook_main(["--event", "Stop"], stdin_text=json.dumps(payload), container=self.runtime), 0)
+        self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)], ["agy_response"])
+
+        with transcript.open("ab") as stream:
+            stream.write(b'broken}\n\xff\n')
+            stream.write(json.dumps({**row, "step_index": 1}).encode() + b"\n")
+        payload["lastUserInput"] = "/plan"
+        self.assertEqual(hook_main(["--event", "Stop"], stdin_text=json.dumps(payload), container=self.runtime), 0)
+        first, second, warning, pointer = ledger_rows(self.log_dir)
+        self.assertEqual([first["action"], second["action"]], ["agy_response", "agy_response"])
+        self.assertEqual((warning["action"], warning["is_anomaly"], warning["anomaly_type"]),
+                         ("stop_check", True, "TOOL_EXEC_ERROR"))
+        self.assertNotEqual(warning["exit_code"], 0)
+        self.assertEqual(warning["local_only"]["raw_diag"], "agy_meter corrupt_records=2")
+        self.assertEqual(pointer["preflight_event_id"], "plan_sess_conv-corrupt")
 
     def test_snapshot_hook_dispatch_and_decision_events(self) -> None:
         # 1. Corrupt / empty PreToolUse stdin -> Fail-Closed deny; Stop -> exits 0
