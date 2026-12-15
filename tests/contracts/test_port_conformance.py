@@ -7,6 +7,7 @@ from inspect import Parameter, getmembers, iscoroutinefunction, isfunction, sign
 from io import StringIO
 import json
 from time import monotonic
+from types import MappingProxyType
 from unittest.mock import ANY, call, create_autospec, patch
 
 from assembly import bbx_job_host, container
@@ -64,9 +65,13 @@ class RuntimePortTests(RuntimeTestBase):
     def test_occ_observation_and_invalid_claim_do_not_dispatch(self):
         runner, guard = _port(CodexRunnerPort), _port(SecurityGuardPort)
         occ = WorktreeOccEngine(worker_turn=runner.run_turn, git_fence=guard.check_git_fence)
-        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
+        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0, "repo_error": ""}
         self.assertEqual(occ.observer_status(None), empty)
         self.assertEqual(occ.observer_status(self.tmp, limit=1), empty)
+        repo = self.tmp / "broken"
+        self.init_repo(repo)
+        (repo / ".git/config").write_text("[broken\n")
+        self.assertEqual(occ.observer_status(repo), {**empty, "repo_error": "GIT_FAILED"})
         with self.assertRaises(ValueError):
             occ.observer_status(self.tmp, limit=0)
         with self.assertRaises(BbxError) as error:
@@ -165,7 +170,9 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertEqual(json.loads(stderr.getvalue()), {"code": "LEASE_MISMATCH", "lease_id": "lease"})
 
     def test_observer_combines_only_read_projections(self):
-        self.occ.observer_status.return_value = {"runs": [{"run_id": "run"}], "corrupt_runs": 1}
+        self.occ.observer_status.return_value = MappingProxyType({
+            "runs": (MappingProxyType({"run_id": "run"}),), "corrupt_runs": 1,
+        })
         self.ledger.observer_snapshot.return_value = ObserverLedgerSnapshot(
             events=({"event_id": "event"},), corrupt_events=2,
         )

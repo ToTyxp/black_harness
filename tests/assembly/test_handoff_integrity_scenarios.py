@@ -9,11 +9,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import MappingProxyType
 from unittest.mock import create_autospec, patch
 
 from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
+from boxes.worktree_occ import _delivery, _git
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.lead_contract import SQUAD_AGENT
 from contracts.ledger_contract import FactEventInput
@@ -137,6 +139,66 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
                 self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
                 self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
 
+    def test_hi_s1_delta_crosses_first_child_at_new_tip(self):
+        before = change(self.branch(plan=self.plan), "docs.md")
+        self.review(TRUNK, "trunk_final")
+        tip = change(self.branch(LEFT), "feature.txt")
+        self.review(LEFT, "subbranch", ASSUMPTION)
+        self.cli("merge-branch", LEFT, tip)
+        self.assertNotEqual(before, tip)
+        self.assert_invalid_delta_chain(tip, (0, 1, 1))
+
+    def test_hi_s1_delta_crosses_second_child_at_same_tip(self):
+        self.branch(plan=self.plan)
+        tip = change(self.branch(LEFT), "feature.txt")
+        git(self.branch(RIGHT), "merge", "--ff-only", tip)
+        self.review(LEFT, "subbranch")
+        self.cli("merge-branch", LEFT, tip)
+        self.review(TRUNK, "trunk_seam")
+        self.review(RIGHT, "subbranch", ASSUMPTION)
+        merged = self.cli("merge-branch", RIGHT, tip)
+        self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
+        self.assert_invalid_delta_chain(tip, (1, 2, 2))
+
+    def test_hi_s1_delta_inherits_modeless_intermediate_refresh(self):
+        self.branch(plan=self.plan)
+        tip = change(self.branch(LEFT), "feature.txt")
+        self.review(LEFT, "subbranch", ASSUMPTION)
+        self.cli("merge-branch", LEFT, tip)
+        self.review(TRUNK, "trunk_seam")
+        self.assert_invalid_delta_chain(tip, (1, 1, 1), modeless=True)
+
+    def assert_invalid_delta_chain(self, tip, counts, *, modeless=False):
+        occ = self.runtime.occ
+        for mode in ("gate_only_skip" if modeless else "incremental", "incremental"):
+            with occ.open_branch_review(self.repo, TRUNK) as facts:
+                occ.commit_branch_review(
+                    self.repo, facts, json.loads(PASS.raw_text), review_mode=mode,
+                    gate_only_refresh=mode == "gate_only_skip", frozen_objective_reviewed=True,
+                    prior_reviewed_sha=facts.prior_reviewed_sha, plan_sha256=facts.plan_sha256,
+                )
+        if modeless:
+            # Current writers require a mode on refresh. Remove only that historical field.
+            snapshot = occ.active_branch(self.repo, TRUNK)
+            root, middle, delta = snapshot.reviews
+            _delivery.save_branch_snapshot(_git.repository(self.repo)[1], replace(
+                snapshot, reviews=(root, replace(middle, review_mode=None), delta),
+            ))
+        with occ.open_branch_review(self.repo, TRUNK) as facts:
+            root, middle, delta = facts.reviews
+            self.assertEqual(tuple(r.merged_child_count for r in facts.reviews), counts)
+            self.assertEqual((middle.prior_reviewed_sha, delta.prior_reviewed_sha), (root.reviewed_sha, tip))
+            self.assertEqual(middle.review_mode, None if modeless else "incremental")
+            self.assertIs(middle.gate_only_refresh, modeless)
+        self.assertEqual(self.trunk_status(), "UNREVIEWED")
+        denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
+        self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
+        scope = self.review(TRUNK, "trunk_seam")["scope"]
+        self.assertEqual(scope["reviewed_children_assumptions"], [ASSUMPTION])
+        self.assertEqual(scope["merged_children"][-1]["assumptions"], [ASSUMPTION])
+        self.assertEqual(self.trunk_status(), "FRESH")
+
     def test_hi_s2_new_assumptions_at_new_and_shared_tips_then_unreviewed_child(self):
         trunk = self.branch()
         change(trunk, "contract.txt")
@@ -165,6 +227,20 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
             self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + unreviewed])
             self.assertEqual(scope["reviewed_children_assumptions"], notes)
 
+    @staticmethod
+    def feature_worker(request, *, request_id=None):
+        (Path(request.cwd) / "feature.txt").write_text("done\n")
+        return complete(request, "feature.txt")
+
+    def run_launched_job(self, host, branch, ticket):
+        host.Popen.assert_called_once()
+        with patch.object(bbx_job_host, "build_runtime", return_value=self.runtime):
+            self.assertEqual(bbx_job_host.main(host.Popen.call_args.args[0][3:]), 0)
+        waited = self.cli("wait", "--branch", branch, "--lease-ids", ticket["lease_id"], "--timeout-sec", "0")
+        self.assertEqual((waited["state"], waited["lease_id"], waited["run_id"]),
+                         ("ABSORBED", ticket["lease_id"], ticket["run_id"]))
+        return waited
+
     def test_hi_s3_worker_and_review_share_the_frozen_child_objective(self):
         self.branch()
         for suffix, plan, intent in (("goal", None, None), ("both", self.plan, None),
@@ -173,16 +249,15 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
                 branch = f"{TRUNK}--{suffix}"
                 self.branch(branch, plan=plan)
 
-                def worker(request, *, request_id=None):
-                    (Path(request.cwd) / "feature.txt").write_text("done\n")
-                    return complete(request, "feature.txt")
-
                 options = ["--intent", intent] if intent else []
-                with patch.object(self.runtime.runner, "run_turn", side_effect=worker) as run:
-                    waited = self._submit_wait(
-                        str(self.repo), "--branch", branch, "--request-id", suffix,
+                with (patch.object(bbx_job_host, "subprocess", DEVNULL=subprocess.DEVNULL) as host,
+                      patch.object(self.runtime.runner, "run_turn", side_effect=self.feature_worker) as run):
+                    submitted = self.cli(
+                        "submit", "--branch", branch, "--request-id", suffix,
                         "--allow", "feature.txt", "--verify-cmd", "test -s feature.txt", *options,
                     )
+                    ticket, = submitted["tickets"]
+                    waited = self.run_launched_job(host, branch, ticket)
                 run.assert_called_once()
                 self.assertEqual(run.call_args.kwargs["request_id"], suffix)
                 turn = run.call_args.args[0]
@@ -240,6 +315,59 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
         self.assertEqual(diagnostic, {"code": failure.code, "lease_id": ticket.lease_id})
         self.assertEqual(list(index.iterdir()), [])
 
+    def test_hi_s4_readonly_job_host_log_preserves_single_dispatch_and_absorption(self):
+        self.branch()
+        log = self.log_dir / "job-host.stderr.log"
+        log.touch()
+        log.chmod(0o444)
+        self.addCleanup(log.chmod, 0o600)
+        args = ("submit", "--branch", TRUNK, "--request-id", "once", "--allow", "feature.txt", "--verify-cmd", "true")
+
+        with (patch.object(bbx_job_host, "subprocess", DEVNULL=subprocess.DEVNULL) as host,
+              patch.object(self.runtime.runner, "run_turn", side_effect=self.feature_worker) as run):
+            first = self.cli(*args)
+            self.assertTrue(first["ok"])
+            self.assertIs(first["replayed"], False)
+            ticket, = first["tickets"]
+            self.assertEqual(ticket["state"], "ACTIVE")
+            self.assertEqual(first["job_host_diag_warning"], "JOB_HOST_DIAG_UNAVAILABLE")
+            host.Popen.assert_called_once()
+            self.assertEqual(host.Popen.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            event = ledger_rows(self.log_dir)[-1]
+            self.assertEqual(event["event_id"], first["preflight_event_id"])
+            self.assertEqual((event["action"], event["is_anomaly"], event["exit_code"]), ("submit", True, 0))
+            self.assertEqual(event["local_only"]["raw_diag"], first["job_host_diag_warning"])
+            replay = self.cli(*args)
+            self.assertTrue(replay["ok"])
+            self.assertIs(replay["replayed"], True)
+            self.assertEqual(replay["tickets"], first["tickets"])
+            self.run_launched_job(host, TRUNK, ticket)
+            run.assert_called_once()
+            host.Popen.assert_called_once()
+        self.assertEqual(log.read_bytes(), b"")
+
+    def test_hi_s5_stdio_rejects_upgrade_and_rollback_until_reconnect(self):
+        self.assertEqual(CLI_CONTRACT_VERSION, "11.1")
+        old_bridge = self.tmp / "bridge_11_0.py"
+        old_bridge.write_text(
+            "import runpy, sys\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from contracts import cli_contract\n"
+            "cli_contract.CLI_CONTRACT_VERSION = '11.0'\n"
+            "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
+        )
+        for entry, bridge, runtime in ((old_bridge, "11.0", "11.1"), (test_bbx_mcp.BRIDGE, "11.1", "11.0")):
+            with self.subTest(bridge=bridge, runtime=runtime):
+                binary = test_bbx_mcp.StdioMcpTests.fake_runtime(self.tmp / runtime, "b", version=runtime)
+                env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
+                with mcp_session(entry, env) as session:
+                    session.call("bbx_submit", repo=str(self.repo), branch=TRUNK, request_id="once")
+                    result = session.receive()["result"]
+                self.assertTrue(result["isError"])
+                message = result["content"][0]["text"]
+                self.assertIn(f"contract version changed (bridge {bridge}, runtime {runtime})", message)
+                self.assertIn("Reconnect MCP", message)
+
     def test_hi_s5_real_diff_caps_whitespace_samples_in_receipt_and_prompt(self):
         change(self.branch(), "feature.txt", "line  \n" * 26_000)
         with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as run:
@@ -265,6 +393,7 @@ class HandoffIntegrityScenarios(RuntimeTestBase):
             ("review", branch, {"verdict": "ISSUES_FOUND", "intent_aligned": False, "review_mode": "trunk_seam",
                                 "repo_head_sha": tip, "reviewed_sha": tip, "out_path": "/report", "round": 2}),
             ("submit", submit, {"tickets": identities, "lease_index_warning": "PermissionError",
+                                "job_host_diag_warning": "JOB_HOST_DIAG_UNAVAILABLE",
                                 "request_id": request_id, "replayed": True}),
             ("merge_branch", {**branch, "verified_sha": tip}, {"verified_sha": tip, "main_after": landing}),
             ("exec", {"prompt_text": "inspect"}, {"head_drifted": True, "repo_head_sha": tip, "out": "/output"}),
@@ -330,6 +459,27 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
             "bbx_cli", "probe", 0, repo=str(workspace), workspace=str(workspace), raw_diag=str(self.plan),
         ))
 
+    def test_hi_s6_observer_preserves_events_and_reports_only_git_error_code(self):
+        event = self.event(self.repo)
+        (self.repo / ".git/config").write_text("[private-config\n")
+        status = self.cli("status", "--observer")
+        self.assertEqual(status["repo_error"], "GIT_FAILED")
+        self.assertEqual((status["runs"], status["merges"], status["leases"]), ([], [], []))
+        self.assertEqual([row["event_id"] for row in status["events"]], [event])
+        self.assertNotIn("private-config", json.dumps(status))
+
+        linked = self.tmp / "symlink"
+        linked.mkdir()
+        (linked / ".git").symlink_to(self.repo / ".git")
+        status = self._local_bbx(self.runtime, "status", str(linked), "--observer")
+        self.assertEqual(status["repo_error"], "GIT_METADATA_SYMLINK")
+
+    def test_hi_s6_observer_serializes_nested_readonly_projections(self):
+        run = MappingProxyType({"run_id": "run", "slices": (MappingProxyType({"state": "ACTIVE"}),)})
+        with patch.object(self.runtime.occ, "observer_status", return_value=MappingProxyType({"runs": [run]})):
+            status = self.cli("status", "--observer")
+        self.assertEqual(status["runs"], [{"run_id": "run", "slices": [{"state": "ACTIVE"}]}])
+
     def test_hi_s6_observer_matches_both_worktrees_and_isolates_bad_records(self):
         plain = self.tmp / "plain"
         plain.mkdir()
@@ -338,6 +488,7 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         unrelated = self.event(plain)
         events = [self.event(self.repo), self.event(linked)]
         observer = self._local_bbx(self.runtime, "status", str(plain), "--observer")
+        self.assertEqual(observer["repo_error"], "")
         self.assertEqual((observer["runs"], observer["merges"], observer["leases"]), ([], [], []))
         self.assertEqual([row["event_id"] for row in observer["events"]], [unrelated])
 
