@@ -7,12 +7,10 @@ import os
 from pathlib import Path
 from shlex import join
 import subprocess
-import sys
 import textwrap
 from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger
-from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
 from contracts.cli_contract import CLI_CONTRACT_VERSION
 from contracts.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
@@ -22,6 +20,26 @@ from tests.contracts._occ_test_base import complete
 
 
 class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
+    def test_snapshot_sidecar_reads_runtime_without_creating_state(self) -> None:
+        core = self.snap_a / "bbx-observer/sidecars/bbx_observer/core.mjs"
+        env = {**os.environ, "HOME": str(self.home), "BBX_RUNTIME_BIN": str(self.bbx_bin),
+               "BBX_CONFIG_DIR": str(self.cfg_dir), "BBX_LOG_DIR": str(self.log_dir)}
+        script = """
+const { handleStatus, handlePoolLive } = await import(process.argv[1]);
+console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }), await handlePoolLive()]));
+"""
+        status, pool = json.loads(subprocess.check_output(
+            ["node", "--input-type=module", "-e", script, core.as_uri(), self.tmp.as_uri()],
+            env=env, text=True, timeout=15,
+        ))
+        self.assertTrue(status["ok"], status)
+        self.assertEqual(status["status"]["contract_version"], CLI_CONTRACT_VERSION)
+        self.assertEqual(status["status"]["events"], [])
+        self.assertTrue(pool["ok"], pool)
+        self.assertFalse(pool["pool"]["running"])
+        for directory in (self.cfg_dir, self.log_dir):
+            self.assertEqual(list(directory.iterdir()), [])
+
     def test_post_tool_merge_requires_success_evidence(self) -> None:
         repo = self.tmp / "post"
         self.init_repo(repo)
@@ -245,18 +263,15 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual((code, failed_probe["ok"], failed_probe["proxy_ok"]), (1, False, False))
         self.assertIn("ledger_stats", failed_probe)
 
-        # Trigger one anomaly and verify pure 3-bundle snapshot + observer ro_query!
+        # Compare workspace and global events after a hook anomaly.
         self._run_hook("PreToolUse", "")
         self.assertGreater(_events_bytes(), bytes_after_exec)
 
-        ro_query = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
-        self.assertEqual(len(query(repo, self.log_dir)["events"]), 1)
-
-        ro_global_proc = subprocess.run(
-            [sys.executable, "-B", str(ro_query)],
-            env=self._env(),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertGreaterEqual(len(json.loads(ro_global_proc.stdout)["events"]), 2)
+        before = _events_bytes()
+        code, scoped = self._run_bbx("status", str(repo), "--observer")
+        self.assertEqual(code, 0, scoped)
+        self.assertEqual(len(scoped["events"]), 1)
+        code, overview = self._run_bbx("status", "--observer")
+        self.assertEqual(code, 0, overview)
+        self.assertGreaterEqual(len(overview["events"]), 2)
+        self.assertEqual(_events_bytes(), before)

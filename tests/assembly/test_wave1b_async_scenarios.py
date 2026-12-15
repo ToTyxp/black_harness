@@ -10,8 +10,32 @@ import sys
 import time
 from unittest.mock import patch
 
-from tests.assembly._assembly_test_base import AssemblyTestBase
+from tests.assembly._assembly_test_base import AssemblyTestBase, RuntimeTestBase
 from tests.assembly.fixtures import commit, git, ledger_rows, mcp_session
+
+
+class SubmitReceiptTests(RuntimeTestBase):
+    def test_index_warning_on_submit_and_replay(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        args = ("submit", str(repo), "--branch", "feat/jobs", "--request-id", "same",
+                "--allow", "result", "--verify-cmd", "true", "--intent", "Deliver result")
+        tickets = [{"lease_id": "busy", "generation": 1, "state": "ACTIVE"}]
+        with patch.object(self.runtime.occ, "submit") as submit, patch("assembly.bbx_job_host.subprocess.Popen") as spawn:
+            for replayed in (False, True):
+                submit.return_value = {"tickets": tickets, "replayed": replayed, "lease_index_warning": "PermissionError"}
+                receipt = self._local_bbx(self.runtime, *args)
+                self.assertTrue(receipt["ok"])
+                self.assertEqual(receipt["tickets"], tickets)
+                self.assertIs(receipt["replayed"], replayed)
+                self.assertEqual(receipt["lease_index_warning"], "PermissionError")
+                event = ledger_rows(self.log_dir)[-1]
+                self.assertEqual(event["event_id"], receipt["preflight_event_id"])
+                self.assertEqual((event["action"], event["correlation_id"], event["exit_code"]), ("submit", "same", 0))
+                self.assertTrue(event["is_anomaly"])
+                self.assertEqual(event["anomaly_type"], "LEASE_INDEX_WARNING")
+                self.assertEqual(event["local_only"]["raw_diag"], "PermissionError")
+            spawn.assert_called_once()
 
 
 class AsyncScenarios(AssemblyTestBase):
@@ -284,7 +308,8 @@ raise SystemExit(bbx_cli.main())
         saved = state.read_bytes()
         try:
             state.write_bytes(b"{}")
-            self.assertFalse(self.runtime.runner.read_pool_live_status().running)
+            pool = self.runtime.runner.read_pool_live_status()
+            self.assertEqual((pool.running, pool.reachable, pool.error), (False, False, "pool_unreachable"))
             self.assert_parked(ticket)
         finally:
             state.write_bytes(saved)

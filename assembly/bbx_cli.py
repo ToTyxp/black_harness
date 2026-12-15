@@ -336,10 +336,12 @@ def _lease_receipt(
 ) -> tuple[dict[str, Any], int]:
     receipt = {"ok": True, **result}
     code = 0 if receipt["ok"] else 1
+    warning = result.get("lease_index_warning")
+    anomaly = "TOOL_EXEC_ERROR" if code else "LEASE_INDEX_WARNING" if warning else "NONE"
     event_id = safe_append_event(rt.ledger, FactEventInput(
         component="worktree_occ", action=args.command, exit_code=code,
         workspace=str(args.repo), repo=str(args.repo), duration_ms=int((time.monotonic() - started) * 1000),
-        is_anomaly=bool(code), anomaly_type="TOOL_EXEC_ERROR" if code else "NONE",
+        is_anomaly=bool(code or warning), anomaly_type=anomaly, raw_diag=warning or "",
         correlation_id=getattr(args, "request_id", None) or getattr(args, "lease_id", None),
     ))
     if event_id:
@@ -614,6 +616,10 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
 
 def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
+    if args.observer:
+        payload.update(rt.occ.observer_status(args.repo))
+        payload.update(asdict(rt.ledger.observer_snapshot(str(args.repo or ""))))
+        return payload, 0
     if args.probe or args.stats:
         snap = rt.runner.probe()
         payload.update(asdict(snap))

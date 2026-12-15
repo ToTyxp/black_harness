@@ -79,13 +79,13 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
             }
 
         before = ledger_state()
-        ro_script = self.snap_a / "bbx-observer/sidecars/bbx_observer/ro_query.py"
-        out = json.loads(subprocess.check_output(
-            [sys.executable, "-B", str(ro_script), "--repo", str(repo)],
-            cwd=self.tmp, env=self._env(), text=True, timeout=15,
-        ))
+        code, out = self._run_bbx("status", str(repo), "--observer")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["ok"])
         self.assertEqual(ledger_state(), before)
-        self.assertEqual(set(out), {"runs", "merges", "events", "leases", "usage"})
+        self.assertEqual(set(out), {"ok", "contract_version", "runs", "merges", "events", "leases", "usage",
+                                    "corrupt_runs", "corrupt_merges", "corrupt_events"})
+        self.assertEqual((out["corrupt_runs"], out["corrupt_merges"], out["corrupt_events"]), (0, 0, 0))
         self.assertEqual(out["leases"], [{"lease_id": "busy", "state": "UNKNOWN", "generation": 1}])
         usage = {row["provider"]: row for row in out["usage"]}
         self.assertEqual(usage["codex"]["count"], 2)

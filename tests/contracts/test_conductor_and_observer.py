@@ -14,6 +14,7 @@ import unittest
 
 from contracts.cli_contract import (
     BBX_SUBCOMMANDS,
+    CLI_CONTRACT_VERSION,
     MCP_EXPOSED_SUBCOMMANDS,
     mcp_args_to_cli_argv,
     mcp_tool_name,
@@ -340,7 +341,8 @@ class ConductorTests(unittest.TestCase):
 class ObserverTests(unittest.TestCase):
     def _query(self, repo, logs):
         completed = subprocess.run(
-            [sys.executable, "-B", str(SIDECAR / "ro_query.py"), "--repo", str(repo), "--log-dir", str(logs)],
+            [sys.executable, "-B", str(ROOT / "assembly/bbx_cli.py"), "status", str(repo), "--observer"],
+            env={**os.environ, "BBX_LOG_DIR": str(logs), "BBX_CONFIG_DIR": str(logs.parent / "cfg")},
             check=True, capture_output=True, text=True, timeout=10,
         )
         return json.loads(completed.stdout)
@@ -350,7 +352,9 @@ class ObserverTests(unittest.TestCase):
             root = Path(tmp)
             before = _snapshot(root)
             self.assertEqual(self._query(root, root / "missing-logs"), {
-                "runs": [], "merges": [], "events": [],
+                "ok": True, "contract_version": CLI_CONTRACT_VERSION,
+                "runs": [], "merges": [], "events": [], "leases": [], "usage": [],
+                "corrupt_runs": 0, "corrupt_merges": 0, "corrupt_events": 0,
             })
             self.assertEqual(_snapshot(root), before)
 
@@ -387,7 +391,7 @@ class ObserverTests(unittest.TestCase):
             before = _snapshot(root)
 
             status = self._query(linked, logs)
-            self.assertEqual(set(status), {"runs", "merges", "events"})
+            self.assertTrue(status["ok"])
 
             self.assertEqual(status["runs"], [{
                 "run_id": "modern", "goal": "Ship V10", "staged_slices": 1, "total_slices": 2,
@@ -459,7 +463,9 @@ class ObserverTests(unittest.TestCase):
             (runs / "alias.json").symlink_to(runs / "r.json")
             (runs / "broken.json").write_text("{")
             before = _snapshot(root)
-            rows = self._query(linked, root / "logs")["leases"]
+            status = self._query(linked, root / "logs")
+            self.assertEqual(status["corrupt_runs"], 1)
+            rows = status["leases"]
             self.assertEqual(rows[0]["state"], "UNKNOWN")
             self.assertCountEqual(rows, [
                 {"lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": state,
@@ -496,10 +502,10 @@ class ObserverTests(unittest.TestCase):
             ])
 
     def test_sidecar_has_no_atlas_or_steward_references(self):
-        for name in ("ro_query.py", "main.mjs", "core.mjs", "index.html", "app.js", "styles.css"):
+        for name in ("main.mjs", "core.mjs", "index.html", "app.js", "styles.css"):
             with self.subTest(name=name):
                 self.assertNotRegex((SIDECAR / name).read_text(encoding="utf-8"), r"(?i)atlas|steward")
-        self.assertNotIn("--version", (SIDECAR / "ro_query.py").read_text(encoding="utf-8"))
+        self.assertEqual(list(OBSERVER.rglob("*.py")), [])
 
     def test_sidecar_registers_read_only_routes_and_polls_runtime(self):
         self.assertEqual(json.loads((OBSERVER / "plugin.json").read_text())["name"], "bbx-observer")
@@ -527,6 +533,8 @@ export class Response {
             fake_bbx = root / "runtime with spaces"
             fake_bbx.write_text(
                 "#!/bin/sh\n"
+                'if [ "$#" -eq 3 ] && [ "$1" = status ] && [ "$2" = "$BBX_TEST_REPO" ] && [ "$3" = --observer ]; then\n'
+                '  echo "$BBX_TEST_STATUS_JSON"; exit 0\nfi\n'
                 '[ "$#" -eq 2 ] && [ "$1" = status ] && [ "$2" = --pool ] || exit 1\n'
                 """printf '%s\\n' "$BBX_TEST_POOL_JSON"\n"""
             )
@@ -579,6 +587,8 @@ assert.deepEqual(pool.live_turns, [turn, { turn_id: 'turn-02', tok_per_sec: null
 assert.deepEqual((await getPool({ running: false, active_turns: 0, live_turns: [] })).pool.live_turns, []);
 assert.deepEqual((await getPool({ running: true })).pool.live_turns, []);
 assert.deepEqual((await getPool({ running: true, live_turns: {} })).pool.live_turns, []);
+assert.deepEqual(await getPool({ pool: { running: false, reachable: false } }),
+                 { ok: false, error: 'POOL_UNREACHABLE' });
 const getStatus = route('/api/status');
 assert.deepEqual(await getStatus(), { ok: true, status: null });
 const workspaceUri = pathToFileURL(process.argv[1]).href;
@@ -588,7 +598,8 @@ assert.deepEqual(await getStatus({ workspaceUri }), { ok: true, status: { runs: 
             result = subprocess.run(
                 ["node", "--input-type=module", "-e", script, str(repo)], cwd=sidecar,
                 env={**os.environ, "BBX_RUNTIME_BIN": str(fake_bbx), "BBX_LOG_DIR": str(root / "missing"),
-                     "BBX_PYTHON": sys.executable},
+                     "BBX_TEST_REPO": str(repo),
+                     "BBX_TEST_STATUS_JSON": json.dumps({"runs": [], "merges": [], "events": []})},
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
