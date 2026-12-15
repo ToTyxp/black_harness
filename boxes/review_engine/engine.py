@@ -68,8 +68,7 @@ def _session(plan: str | None, explicit: str | None) -> str | None:
 
 
 def _refresh_report(review: BranchReviewSnapshot, route: Route, gate: str) -> dict[str, Any]:
-    evidence = (f"Carried forward the aligned PASS from review round {review.reviews[-1].round}."
-                if route.prior_sha else "Verified that aligned PASS child merges cover the branch diff.")
+    evidence = f"Carried forward the aligned PASS from review round {review.reviews[-1].round}."
     summary = (f"{evidence} The gate {gate!r} exited 0 at HEAD {review.head_sha} "
                f"with {review.base_ref} at {review.main_base_sha}.")
     return {"verdict": "PASS", "intent_aligned": True, "problem_summary": summary,
@@ -183,12 +182,13 @@ class ReviewEngine(ReviewPort):
                                      focus=focus, extra_protect=request.protect, force_full=True)
 
             instructions, schema = self._templates(session)
-            envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus)
+            envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus,
+                                      multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)))
             turn = self.runner.run_turn(TurnRequest(
                 cwd=str(review.sandbox_cwd), repo=str(review.child_wt), role="review", sandbox="cow",
                 prompt=json.dumps(envelope.to_dict(), ensure_ascii=False, indent=2),
                 model=turn_policy.model, effort=turn_policy.effort, instructions=instructions, output_schema=schema,
-                multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)),
+                multi_agent=envelope.multi_agent,
             ))
             event = self.record_turn_event(self.ledger, repo, turn, started)
             receipt.update(ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,

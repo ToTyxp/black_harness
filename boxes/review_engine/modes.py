@@ -15,6 +15,7 @@ from .report import archived_report
 class ChildEvidence:
     child: MergedChildRecord
     reviewed: bool
+    assumptions: tuple[str, ...] = ()
     open_items: tuple[str, ...] = ()
 
 
@@ -32,7 +33,7 @@ class Route:
         children = self.mode.auto_multi_agent_min_children
         return self.mode.name == "trunk_final" and (
             (files is not None and file_count >= files)
-            or (children is not None and len(self.children) >= children)
+            or (children is not None and sum(not item.reviewed for item in self.children) >= children)
         )
 
 
@@ -42,7 +43,7 @@ def _child_evidence(child: MergedChildRecord, review: BranchReviewSnapshot,
             and child.parent_contract_version == review.contract_version and child.parent_plan_sha256 == digest):
         report = archived_report(child.review_out_path, policy.report_schema)
         if report and report["verdict"] == "PASS" and report["intent_aligned"]:
-            return ChildEvidence(child, True, tuple(report["open_items"]))
+            return ChildEvidence(child, True, tuple(report["assumptions"]), tuple(report["open_items"]))
     return ChildEvidence(child, False)
 
 
@@ -103,6 +104,8 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
     if not trunk and digest is not None and not review.contract.goal.strip():
         full_mode = replace(full_mode, objective_binding=modes["trunk_final"].objective_binding)
     full = Route(full_mode, children)
+    if trunk and any(item.child.review_out_path is None for item in children):
+        return full
     if (force_full or _full_review_requested(focus) or not frozen
             or (review.plan_sha256 is not None and review.plan_sha256 != digest)):
         return full
@@ -129,7 +132,6 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
         covered.update(item.child.changed_files)
     all_reviewed = (trunk and bool(children) and review.merged_children_chain_valid
                     and all(item.reviewed for item in children) and covered.issuperset(review.changed_files))
-    seams = bool(review.trunk_direct_commit_files or any(item.open_items for item in children))
     blocked = _blocked(review, digest)
     if trunk and reusable and children:
         # The merge log is append-only. Two children can land at the same SHA,
@@ -140,20 +142,17 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
             covered_by_prior = item.child.parent_after in landings
             if not item.reviewed and (not covered_by_prior or index >= semantic_count):
                 return full
-            if item.open_items and (not covered_by_prior or index >= last.merged_child_count):
+            new_child = not covered_by_prior or index >= last.merged_child_count
+            if new_child and (all_reviewed or item.assumptions or item.open_items):
                 return Route(modes["trunk_seam"], children) if all_reviewed and not blocked else full
 
     can_skip = not focus and set(extra_protect).issubset(review.contract.protect) and not blocked
-    if can_skip:
-        if (reusable and last.verdict == "PASS" and last.intent_aligned and review.zero_overlap_sync_proven
-                and last.main_base_sha != review.main_base_sha):
-            return Route(modes["gate_only_skip"], children, last.reviewed_sha, tuple(prior["open_items"]))
-        if (all_reviewed and not seams and not review.has_direct_branch_runs and review.contract.gate.strip()
-                and review.head_sha != review.main_base_sha):
-            return Route(modes["gate_only_skip"], children)
+    if (trunk and can_skip and reusable and last.verdict == "PASS" and last.intent_aligned
+            and review.zero_overlap_sync_proven and last.main_base_sha != review.main_base_sha):
+        return Route(modes["gate_only_skip"], children, last.reviewed_sha, tuple(prior["open_items"]))
 
     if reusable and review.incremental_ancestor_valid and review.prior_reviewed_sha == last.reviewed_sha:
         return Route(modes["incremental"], children, last.reviewed_sha)
-    if all_reviewed and seams and not blocked:
+    if all_reviewed and not blocked:
         return Route(modes["trunk_seam"], children)
     return full

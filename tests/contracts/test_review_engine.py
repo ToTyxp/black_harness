@@ -113,7 +113,7 @@ class ReviewEngineExam(TestCase):
         policy = get_review_policy()
         checks = preflight(self.occ, self.review, self.contract.gate, (), policy)
         route = choose_route(self.review, policy, digest=None, frozen=True, prior=None, focus="", extra_protect=())
-        envelope = build_envelope(self.review, route, checks, plan=None, prior=None, focus="")
+        envelope = build_envelope(self.review, route, checks, plan=None, prior=None, focus="", multi_agent=False)
         self.occ.open_branch_review.return_value = nullcontext(self.review)
         outcome = self.engine.run_review(self.request)
         self.assertIsInstance(checks, ReviewPreflightResult)
@@ -166,6 +166,24 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(checks["diff_check"]["whitespace_warnings"], ["a.py:1"])
                 self.assertIs(checks["gate_verified"]["full_suite_verified"], full)
                 self.assertIs(checks["gate_verified"]["forbid_redundant_tests"], full)
+
+    def test_whitespace_warning_limit_on_warn_and_block(self):
+        policy = get_review_policy()
+        blocking = replace(policy, preflight=replace(policy.preflight, whitespace_issues="block"))
+        for count in (0, 50, 51, 26000):
+            warnings = tuple(f"a.py:{i}" for i in range(count))
+            review = replace(self.review, diff_check=ReviewDiffCheck(whitespace_warnings=warnings))
+            receipt, _ = self.run_review(review)
+            details = receipt["preflight_checks"]["diff_check"]
+            self.assertEqual(details, self.prompt()["preflight_checks"]["diff_check"])
+            self.assertEqual(details["whitespace_warnings"], list(warnings[:50]))
+            self.assertEqual(details["whitespace_warning_count"], count)
+            self.assertIs(details["whitespace_warnings_truncated"], count > 50)
+            if count:
+                result = preflight(self.occ, review, self.contract.gate, (), blocking)
+                self.assertEqual(result.reason, "REVIEW_WHITESPACE_ISSUES")
+                for key in result.details:
+                    self.assertEqual(result.to_dict()[key], details[key])
 
     def test_red_gate_uses_only_complete_log_matches_and_never_retries(self):
         tree = self.tree(self.child("a"), self.child("b", changed_files=("b.py", "c.py")))
@@ -307,25 +325,29 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(result["review_mode"], "trunk_final")
         self.assertEqual(result["plan_sha256"], sha256(b"v2").hexdigest())
 
-    def test_sync_skip_preserves_parent_binding_and_open_items(self):
+    def test_subbranch_sync_requires_review_and_parent_binding(self):
         base = "refs/heads/feat/parent"
         parent = ("parent", 3, "digest")
         history = self.history({**PASS, "open_items": ["check docs"]}, base_ref=base,
                                parent_instance_id="parent", parent_contract_version=3, parent_plan_sha256="digest")
         review = replace(history, contract=replace(self.contract, base_ref=base), base_ref=base,
                          parent_objective=parent, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        self.assertEqual(self.run_review(review)[0]["review_mode"], "incremental")
+        self.assertEqual(self.run_review(replace(review, parent_objective=("parent", 4, "other")))[0]["review_mode"],
+                         "subbranch")
+
+    def test_trunk_sync_skip_preserves_open_items(self):
+        history = self.history({**PASS, "open_items": ["check docs"]}, review_mode="trunk_seam")
+        review = replace(history, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
         result, code = self.run_review(review, protect=self.contract.protect)
         self.assertEqual((result["review_mode"], result["skipped_llm"], code), ("gate_only_skip", True, 0))
         self.assertTrue(result["gate_only_refresh"])
         self.assertEqual(result["prior_reviewed_sha"], PRIOR)
         self.runner.run_turn.assert_not_called()
         self.event.assert_not_called()
-        _, snapshot, report = self.occ.commit_branch_review.call_args.args
-        self.assertEqual(snapshot.parent_objective, parent)
+        report = self.occ.commit_branch_review.call_args.args[2]
         self.assertEqual(report["open_items"], ["check docs"])
         self.assertIn("round 1", report["problem_summary"])
-        self.assertEqual(self.run_review(replace(review, parent_objective=("parent", 4, "other")))[0]["review_mode"],
-                         "subbranch")
         for kwargs in ({"focus": "verify"}, {"protect": ("more",)}):
             self.assertFalse(self.run_review(review, **kwargs)[0]["gate_only_refresh"])
 
@@ -363,26 +385,38 @@ class ReviewEngineExam(TestCase):
                 self.assertFalse(result["gate_only_refresh"])
         self.assertEqual(self.runner.run_turn.call_count, 6)
 
-    def test_aggregate_skip_needs_complete_chain_no_direct_runs_and_no_blocker(self):
+    def test_aggregate_requires_seam_with_complete_chain_and_no_blocker(self):
         tree = self.tree(self.child("a"), self.child("b"))
         receipt, code = self.run_review(tree)
-        self.assertEqual((code, receipt["review_mode"]), (0, "gate_only_skip"))
-        self.assertTrue(receipt["skipped_llm"])
-        self.assertEqual(self.occ.commit_branch_review.call_args.args[2].keys(), PASS.keys())
-        self.runner.run_turn.assert_not_called()
+        self.assertEqual((code, receipt["review_mode"]), (0, "trunk_seam"))
+        self.runner.run_turn.assert_called_once()
+        self.assertEqual(self.prompt()["scope"]["changed_files"], [])
         history = self.history(reviewed_sha=HEAD)
         blocker = history.reviews[0]
         unrelated = replace(blocker, round=2, verdict="PASS", frozen_objective_reviewed=False)
-        for change in ({"merged_children_chain_valid": False}, {"has_direct_branch_runs": True},
+        for change in ({"merged_children_chain_valid": False},
                        {"reviews": (replace(blocker, reviewed_sha=PRIOR),)},
                        {"reviews": (blocker,)}, {"reviews": (blocker, unrelated)},
-                       {"contract": replace(self.contract, gate="")}, {"merged_children": ()},
+                       {"merged_children": ()},
                        {"changed_files": ("a.py", "b.py", "unaccounted.py")}):
             with self.subTest(change=change):
                 result, _ = self.run_review(replace(tree, **change), gate="true")
                 self.assertEqual(result["review_mode"], "trunk_final")
         for kwargs in ({"focus": "check this"}, {"protect": ("extra",)}):
-            self.assertEqual(self.run_review(tree, **kwargs)[0]["review_mode"], "trunk_final")
+            self.assertEqual(self.run_review(tree, **kwargs)[0]["review_mode"], "trunk_seam")
+
+    def test_aggregate_pass_and_derived_delta_cannot_authorize_sync(self):
+        history = self.history(PASS, review_mode="gate_only_skip", gate_only_refresh=True, merged_child_count=1)
+        aggregate = history.reviews[0]
+        delta = replace(aggregate, round=2, review_mode="incremental", gate_only_refresh=False,
+                        prior_reviewed_sha=PRIOR)
+        child = self.child(parent_after=PRIOR, report={**PASS, "assumptions": ["docs handled elsewhere"]})
+        for rows in ((aggregate,), (aggregate, delta)):
+            tree = replace(history, reviews=rows, merged_children=(child,), merged_children_chain_valid=True,
+                           prior_covered_landings=(PRIOR,), changed_files=("a.py",),
+                           main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+            self.assertEqual(self.run_review(tree)[0]["review_mode"], "trunk_seam")
+            self.assertEqual(self.prompt()["scope"]["reviewed_children_assumptions"], ["docs handled elsewhere"])
 
     def test_seam_uses_direct_intervals_and_open_items_including_same_file(self):
         for files, items in ((("a.py",), []), ((), ["check wiring"]), (("a.py",), ["check wiring"])):
@@ -408,7 +442,11 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(scope["unreviewed_children"], [second.child_ref])
                 self.assertEqual(scope["merged_children"][1]["changed_files"], ["b.py"])
                 self.assertEqual(scope["changed_files"], ["a.py", "b.py"])
-                self.assertTrue(self.turn().multi_agent)
+                self.assertFalse(self.turn().multi_agent)
+        tree = self.tree(replace(first, review_out_path=None), replace(second, review_out_path=None))
+        self.run_review(tree)
+        self.assertTrue(self.turn().multi_agent)
+        self.assertTrue(self.prompt()["multi_agent"])
         self.run_review(tree, multi_agent=False)
         self.assertFalse(self.turn().multi_agent)
 
@@ -431,7 +469,7 @@ class ReviewEngineExam(TestCase):
                     self.assertEqual(scope["changed_files"], ["a.py", "b.py"])
                     self.assertEqual(scope["unreviewed_children"], [second.child_ref])
                     self.assertEqual(scope["merged_children"][1]["changed_files"], ["b.py"])
-                    self.assertTrue(self.turn().multi_agent)
+                    self.assertFalse(self.turn().multi_agent)
 
     def test_trunk_review_already_covers_child_at_its_merge_commit(self):
         source = "d" * 40
@@ -460,7 +498,7 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(scope["prior_review"], tree.prior_review)
 
     def test_missing_child_evidence_requires_a_linked_full_trunk_review(self):
-        child = self.child(parent_after=PRIOR, merge_parents=(), review_out_path=None)
+        child = self.child(parent_after=PRIOR, merge_parents=(), review_passed=False)
         tree = replace(self.history(PASS, review_mode="trunk_final", merged_child_count=1),
                        merged_children_chain_valid=True, merged_children=(child,), prior_covered_landings=(PRIOR,))
         full = tree.reviews[0]
@@ -468,6 +506,8 @@ class ReviewEngineExam(TestCase):
         delta = replace(full, round=3, review_mode="incremental", prior_reviewed_sha=PRIOR)
         linked = replace(tree, reviews=(full, sync, delta))
         self.assertEqual(self.run_review(linked)[0]["review_mode"], "incremental")
+        exempt = replace(linked, merged_children=(replace(child, review_out_path=None),))
+        self.assertEqual(self.run_review(exempt)[0]["review_mode"], "trunk_final")
         for root in (replace(full, gate_only_refresh=True, review_mode=None),
                      replace(full, review_mode="gate_only_skip", gate_only_refresh=True),
                      replace(full, review_mode="trunk_seam"), replace(full, merged_child_count=0),
@@ -494,6 +534,25 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(scope["diff_range"], f"{BASE}...{HEAD}")
                 self.assertIn(new.child_ref, scope["unreviewed_children"])
 
+    def test_new_child_notes_require_seam_by_landing_and_count(self):
+        first = self.child(parent_after=PRIOR)
+        history = self.history(PASS, review_mode="trunk_final", merged_child_count=1)
+        clean = replace(history, merged_children_chain_valid=True, prior_covered_landings=(PRIOR,),
+                        merged_children=(first, self.child("b")))
+        self.assertEqual(self.run_review(clean)[0]["review_mode"], "trunk_seam")
+        for field in ("assumptions", "open_items"):
+            second = self.child("b", report={**PASS, field: ["docs handled elsewhere"]}, parent_after=PRIOR)
+            for count, covered, mode in ((1, (PRIOR,), "trunk_seam"), (2, (), "trunk_seam"),
+                                         (2, (PRIOR,), "incremental")):
+                history = self.history(PASS, review_mode="trunk_final", merged_child_count=count)
+                tree = replace(history, merged_children_chain_valid=True, merged_children=(first, second),
+                               prior_covered_landings=covered)
+                self.assertEqual(self.run_review(tree)[0]["review_mode"], mode)
+                if mode == "trunk_seam":
+                    scope = self.prompt()["scope"]
+                    self.assertEqual(scope["reviewed_children_" + field], ["docs handled elsewhere"])
+                    self.assertEqual(scope["merged_children"][1][field], ["docs handled elsewhere"])
+
     def test_pending_child_items_require_review_even_with_a_prior_blocker(self):
         child = self.child(report={**PASS, "open_items": ["verify integration"]})
         for report, mode in ((BLOCKED, "trunk_final"), (PASS, "trunk_seam")):
@@ -511,12 +570,14 @@ class ReviewEngineExam(TestCase):
             review = replace(self.review, changed_files=tuple(map(str, range(count))))
             self.run_review(review, multi_agent=requested)
             self.assertIs(self.turn().multi_agent, enabled)
+            self.assertIs(self.prompt()["multi_agent"], enabled)
 
     def test_gate_only_plan_race_widens_review_without_rerunning_gate(self):
         plan = self.root / "plan.md"
         plan.write_bytes(b"v1")
-        tree = self.tree(self.child(parent_plan_sha256=sha256(b"v1").hexdigest()), changed_files=("a.py",),
-                         contract=replace(self.contract, plan=str(plan)))
+        history = self.history(PASS, review_mode="trunk_final", plan_sha256=sha256(b"v1").hexdigest())
+        tree = replace(history, contract=replace(self.contract, plan=str(plan)),
+                       main_base_sha="d" * 40, zero_overlap_sync_proven=True)
 
         def race(*args, **kwargs):
             if kwargs["gate_only_refresh"]:

@@ -4,7 +4,9 @@ from fnmatch import fnmatchcase
 from typing import Any
 from unicodedata import normalize
 
-from contracts.review_contract import ReviewPolicy, ReviewPreflightResult, is_full_suite_gate
+from contracts.review_contract import (
+    MAX_PREFLIGHT_WHITESPACE_WARNINGS, ReviewPolicy, ReviewPreflightResult, is_full_suite_gate,
+)
 from contracts.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
 from vocab import BbxError
 
@@ -64,13 +66,21 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         if any(_matches(parts, pattern) for pattern in patterns):
             violations.append(path)
     diff = review.diff_check
+    warnings = diff.whitespace_warnings
+    whitespace = {
+        "whitespace_warnings": list(warnings[:MAX_PREFLIGHT_WHITESPACE_WARNINGS]),
+        "whitespace_warning_count": len(warnings),
+        "whitespace_warnings_truncated": len(warnings) > MAX_PREFLIGHT_WHITESPACE_WARNINGS,
+    }
     for findings, action, reason, field in (
         (violations, rules.protect_violation, "REVIEW_PROTECT_VIOLATION", "violations"),
         (diff.conflict_markers, rules.conflict_markers, "REVIEW_CONFLICT_MARKERS", "conflict_markers"),
-        (diff.whitespace_warnings, rules.whitespace_issues, "REVIEW_WHITESPACE_ISSUES", "whitespace_warnings"),
     ):
         if findings and action == "block":
             return ReviewPreflightResult(False, {field: findings}, exit_code=1, reason=reason)
+
+    if warnings and rules.whitespace_issues == "block":
+        return ReviewPreflightResult(False, whitespace, exit_code=1, reason="REVIEW_WHITESPACE_ISSUES")
 
     result = occ.verify_checkout(review.sandbox_cwd, gate)
     if not result["ok"] or result["exit_code"] != 0:
@@ -82,7 +92,7 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         "head_verified": True, "base_verified": True,
         "protect_check": {"ok": not violations, "protect": protect, "violations": violations},
         "diff_check": {"ok": not diff.conflict_markers, "conflict_markers": list(diff.conflict_markers),
-                       "whitespace_warnings": list(diff.whitespace_warnings)},
+                       **whitespace},
         "gate_verified": {"ok": True, "command": gate, "exit_code": 0, "full_suite_verified": full,
                           "forbid_redundant_tests": full and rules.forbid_redundant_tests_when_full_suite},
     })
