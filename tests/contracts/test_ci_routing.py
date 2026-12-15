@@ -123,6 +123,7 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual((route.tier, route.paths), ("box-local", (path,)))
                 for name in contracts:
                     self.assertIn(f"tests.contracts.{name}", route.modules)
+                self.assertIn("tests.assembly.test_wave1c_guard_scenarios", route.modules)
                 self.assertIn("tests.assembly.test_wave_a_plan_tree_review2", route.modules)
                 self.assertCountEqual(
                     [module for module in route.modules if module.startswith("tests.assembly.")],
