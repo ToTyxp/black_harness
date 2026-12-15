@@ -58,9 +58,13 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         self._local_bbx(self.runtime, "branch", *args, "--goal", "Review metrics", "--gate", "true")
         metrics = {"subagent_spawns": 1, "step_count": 2}
+        report = json.dumps({
+            "verdict": "PASS", "intent_aligned": True, "problem_summary": "Aligned review.",
+            "issues": [], "assumptions": [], "open_items": [],
+        })
         turns = (
             TurnResult(False, 124, reason="turn_timeout", metrics=metrics),
-            TurnResult(True, 0, raw_text='{"verdict":"PASS","intent_aligned":true}', metrics=metrics),
+            TurnResult(True, 0, raw_text=report, metrics=metrics),
         )
         for turn in turns:
             with self.subTest(ok=turn.ok), patch.object(self.runtime.runner, "run_turn", return_value=turn):
