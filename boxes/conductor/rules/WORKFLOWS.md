@@ -55,9 +55,9 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_submit` 登记与隔离派工
 
-`bbx_submit` 自动从分支快照读取 `plan`（或 `goal`）、`protect`、`agy_session_dir` 以及审查打回（`ISSUES_FOUND`）后的最新 `prior_review` 报告路径（批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集，零拷贝共享 `brain/` 一手原件）。
+`bbx_submit` 从分支快照继承 `plan`、`goal`、`agy_session_dir` 与审查打回后的最新 `prior_review`，只读共享 `brain/` 一手原件。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。子支同时登记计划与目标时，工兵与审查器都以 `branch_goal` 为主，`plan_role="background_only"` 表示 `plan` 仅供参考。切片 `intent` 只补充片内任务。
 
-每次派工传 `repo`、`branch`、唯一的 `request_id` 和聚焦离线 `verify_cmd`。同号原参重放返回已持久化的原票，同号异参报 `REQUEST_CONFLICT`。保存每片的 `ticket`，包括 `request_id`、`run_id`、`slice_id`、`lease_id`、`generation`、`attempt_id` 与 `binding`。票据只证明登记成功。
+每次派工传 `repo`、`branch`、唯一的 `request_id` 和聚焦离线 `verify_cmd`。同号原参重放返回原票，同号异参报 `REQUEST_CONFLICT`。保存每片的 `ticket`，包括 `request_id`、`run_id`、`slice_id`、`lease_id`、`generation`、`attempt_id` 与 `binding`。票据只证明登记成功。`lease_index_warning` 表示派生索引写入失败，保留原票，禁止换号重派。MCP 标记 `evidence_incomplete=true` 时须核对完整回执或归档报告，禁止推定通过。
 
 - **N=1 单任务**。用 `allow` 声明写范围，按需用 `read_pins` 固定依赖，默认省略 `intent`。用仓库相对路径 `context_refs` 指向接口与测试，严禁传宿主 `brain/` 或绝对路径。
 - **N>1 并行切片**。MCP 用扁平 `slices` 数组，逐片填写 `slice_id`、`scope.allowed`，按需附 `intent`、`context_refs` 与 `read_pins`，切片缺省的 `verify_cmd` 继承顶层值。禁止混传顶层 `allow`、`context_refs` 或 `read_pins`。队长用[内联示例](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复)，CLI 脚本可用 `--slices-file`。
@@ -88,7 +88,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 无详案广域摸底用 `bbx_exec(sandbox="readonly", multi_agent=true, prompt_text=...)`；`handoff` 薄接线或解冲突后需要一次性隔离快验排障时可在 `child_wt` 调用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`；主控单发计划核验用 `bbx_exec(sandbox="readonly")` 配合 `PLAN_AUDIT_PROMPT.md`。
 
-开审、归档与合入前均须复核零未处置租约。子分支可主动送审。全案合流后仅树干强制审查，由树干队长统一调用一次 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传 2 键。仅存在 `handoff` 薄接线等现场增量点时填简短 `focus`，跨多模块或多套重门禁时可加 `multi_agent=true`。运行时校验已登记 `child_wt` 干净、双 OID 原子定格 `HEAD` 与快照 `base_ref`、自动落盘只读归档报告并通过 CAS 追加至分支快照 `reviews[]`（实时比对 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`）。
+开审、归档与合入前均须复核零未处置租约。子分支可主动送审。全案合流后由树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传这两键，仅有现场增量时补充 `focus`。审查引擎决定并行方式，提示词仅在信封 `multi_agent == true` 时执行 Map-Reduce。运行时校验 `child_wt` 干净，冻结 `HEAD` 与 `base_ref` 两个 OID，只读归档报告并经 CAS 追加至 `reviews[]`。按 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`。
 
 以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
 
@@ -115,7 +115,9 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 主控在已检出 `feat/*` 的工作树执行原生 Git 合并时，用 `git merge --no-edit <ref>` 显式禁用编辑器。通过守卫配置检查后，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解决冲突并暂存后，用 `env GIT_EDITOR=: git merge --continue` 继续合并，直接执行 `git merge --continue` 会触发确认。
 
-树干 `bbx_review` 实跑冻结总 `gate`。只要存在未审子分支，全案语义审查就必须覆盖它。所有子分支均已有效通过审查时，树干直提或聚合的 `open_items` 仍需核对接缝。“干活审代码，汇总只跑总测试”仅适用于运行时核实已审合流链覆盖全部差异、无待办且满足免审条件的纯汇总，此时返回 `skipped_llm: true`。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
+树干 `bbx_review` 实跑冻结总 `gate`。有未审子支时用 `trunk_final` 覆盖全案。子支全部审查通过时，纯汇总树干也须用 `trunk_seam` 对照父计划逐项查验交付，核对树干直提、跨支接缝及子支 `assumptions` 与 `open_items`。同一 SHA 新增子支的假设或待办也须先审接缝，不能直接进入 `incremental`。
+
+禁止把“干活审代码，汇总只跑总测试”作为树干交付依据。仅树干已有语义审查通过证据且零交集同步 `main` 时，才可用 `gate_only_skip` 刷新。历史纯汇总 `PASS` 及其派生增量若无法连续追溯至树干语义审查，均须重新送审。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
 
 需要将树干合回主干时，先确认工作树干净、审查为 `FRESH`、`PASS` 且 `intent_aligned == true`、`reviewed_sha == verified_sha == HEAD`，在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。子分支只能走 `bbx_merge_branch`。
 
@@ -142,7 +144,9 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_status`、高频恢复与清理
 
-`bbx_status` 严格只读，不建锁、不改权限、不吸纳或释锁。`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要（常规冷启动无需空跑 `bbx_status`）；传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
+`bbx_status` 严格只读，不建锁、不改权限、不吸纳或释锁。`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要。传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
+
+观测面板仅用 CLI 的 `bbx status <repo> --observer` 无锁读取脱敏快照，禁止与 `--probe`、`--stats`、`--pool` 或切片参数混用。坏记录计数非零时保留告警。另查 `bbx status --pool` 时，`reachable=false` 表示失联，不能据此判定空闲。
 
 以下恢复操作受同一租约内核约束，禁止无租约启动或发布。
 
