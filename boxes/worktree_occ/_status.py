@@ -1,13 +1,19 @@
 """Read-only run, merge and branch summaries."""
 
 from dataclasses import asdict
+from datetime import datetime, timezone
 from heapq import nlargest
+import os
+from pathlib import Path
 
 from contracts.worktree_contract import (
+    OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR,
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, WORK_VERIFY_PASS_TAIL_CHARS,
 )
+from vocab import BbxError
 
 from . import _delivery as delivery, _git as g, _lease_state, _review
+from ._state import read_json_with_mtime
 
 
 def _trim_verify_output(tail, limit):
@@ -109,3 +115,118 @@ def _repository_status(repo, state):
         })
     return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges,
             "branches": branches}
+
+
+def _observer_time(value, mtime_ns):
+    if value:
+        if not isinstance(value, str):
+            raise ValueError("Invalid timestamp")
+        return value
+    seconds, nanos = divmod(mtime_ns, 1_000_000_000)
+    return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=nanos // 1000).isoformat()
+
+
+def _observer_lease(lease):
+    if lease is None:
+        return None
+    if not isinstance(lease, dict) or not isinstance(lease.get("state"), str):
+        raise ValueError("Invalid lease state")
+    if lease["state"] not in OPEN_LEASE_STATES:
+        return None
+    if not isinstance(lease.get("lease_id"), str) or not lease["lease_id"]:
+        raise ValueError("Missing lease identity")
+    row = {key: lease[key] for key in ("lease_id", "state", "branch", "run_id", "slice_id")
+           if isinstance(lease.get(key), str)}
+    if type(lease.get("generation")) is int:
+        row["generation"] = lease["generation"]
+    if row["state"] == "ACTIVE":
+        pid = lease.get("job_pid")
+        try:
+            if type(pid) is not int or pid <= 0:
+                raise ProcessLookupError
+            os.kill(pid, 0)
+        except (ProcessLookupError, OverflowError):
+            row["state"] = "UNKNOWN"
+        except PermissionError:
+            pass
+    return row
+
+
+def _observer_run(run, mtime_ns):
+    slices = run.get("slices", {})
+    planned = run.get("planned_slices", [])
+    publications = run.get("publication_leases", [])
+    goal = run.get("goal", "")
+    if (not isinstance(slices, dict) or not isinstance(planned, list)
+            or not isinstance(publications, list) or not isinstance(goal, str)):
+        raise ValueError("Invalid run summary")
+    landed, partial = run.get("landed"), run.get("partial_landed")
+    landing = landed or partial or {}
+    if not isinstance(landing, dict) or not all(isinstance(item, dict) for item in slices.values()):
+        raise ValueError("Invalid run details")
+    timestamp = landing.get("ts") or run.get("updated_at") or run.get("ts")
+    row = {
+        "run_id": run["run_id"], "goal": goal,
+        "staged_slices": sum(bool(item.get("staged_oid")) for item in slices.values()),
+        "total_slices": len(planned or slices),
+        "last_event": "batch_landed" if landed else "batch_partial_landed" if partial else "run_active",
+        "updated_at": _observer_time(timestamp, mtime_ns),
+    }
+    # Only the run snapshot binds leases to job hosts. The index can outlive either.
+    leases = [item.get("lease") for item in slices.values()]
+    leases.extend(publications)
+    return row, [entry for lease in leases if (entry := _observer_lease(lease))]
+
+
+def _observer_merge(record, mtime_ns):
+    row = {key: record[key] for key in ("verified_sha", "target_ref", "main_after") if key in record}
+    if not all(isinstance(value, str) for value in row.values()):
+        raise ValueError("Invalid merge summary")
+    if "run_ids" in record:
+        ids = record["run_ids"]
+        if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+            raise ValueError("Invalid merge run IDs")
+        row["run_ids"] = ids
+    if not row:
+        raise ValueError("Missing merge identity")
+    row["merged_at"] = _observer_time(record.get("merged_at"), mtime_ns)
+    return row
+
+
+def _observer_status(repo, limit):
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("limit must be between 1 and 100")
+    result = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
+    if repo is None:
+        return result
+    metadata = Path(repo) / ".git"
+    if metadata.is_symlink() or not metadata.exists():
+        return result
+    try:
+        _, state = g.repository(repo)
+    except BbxError:
+        return result
+
+    def summaries(name):
+        for path in sorted(state.subdir(name).glob("*.json")):
+            try:
+                if path.is_symlink() or (snapshot := read_json_with_mtime(path)) is None:
+                    continue
+                mtime_ns, record = snapshot
+                if name == RUN_LOCKS_SUBDIR:
+                    if record.get("run_id") != path.stem:
+                        raise ValueError("Mismatched run identity")
+                    row, leases = _observer_run(record, mtime_ns)
+                    result["leases"].extend(leases)
+                    yield (row["updated_at"], mtime_ns), row
+                else:
+                    row = _observer_merge(record, mtime_ns)
+                    yield (row["merged_at"], mtime_ns), row
+            except (BbxError, OSError, ValueError, OverflowError, RecursionError):
+                result[f"corrupt_{name}"] += 1
+
+    for name in (RUN_LOCKS_SUBDIR, "merges"):
+        result[name] = [row for _, row in nlargest(limit, summaries(name), key=lambda item: item[0])]
+    result["leases"].sort(key=lambda row: row["state"] != "UNKNOWN")
+    result["leases"] = result["leases"][:limit]
+    return result

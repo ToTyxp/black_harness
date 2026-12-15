@@ -136,8 +136,8 @@ class LeaseKernel:
                 if prior and prior["request_id"] == request_id:
                     if prior["sha256"] != fingerprint:
                         raise BbxError("lease", "REQUEST_CONFLICT", request_id)
-                    state.project_leases(other)
-                    return {**prior["receipt"], "replayed": True}
+                    warning = state.project_leases(other)
+                    return {**prior["receipt"], "replayed": True, "lease_index_warning": warning}
             maximum = 1 if max_attempts is None else max_attempts
             if type(maximum) is not int or maximum < 1:
                 raise BbxError("lease", "INVALID_MAX_ATTEMPTS")
@@ -151,9 +151,9 @@ class LeaseKernel:
             tickets = _register(self, repo, state, run, dict(zip(manifest, pins)), request_id, model, effort, maximum)
             receipt = {"ok": True, "request_id": request_id, "run_id": run_id, "tickets": tickets}
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
-            state.save_run(run)
+            warning = state.save_run(run)
 
-        return {**receipt, "replayed": False}
+        return {**receipt, "replayed": False, "lease_index_warning": warning}
 
     def open_leases(self, repo, branch):
         _, state = g.repository(repo)

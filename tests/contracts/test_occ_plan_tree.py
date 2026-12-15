@@ -110,7 +110,7 @@ class OccPlanTreeExam(OccTestBase):
             gate = self.engine.verify_checkout(review.sandbox_cwd, review.contract.gate)
             self.assertTrue(gate["ok"], gate)
             self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                             gate_only_refresh=True, review_mode="gate_only_skip")
+                                             frozen_objective_reviewed=True, review_mode="trunk_seam")
 
         receipt = self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
         self.assertEqual(receipt["dest_ref"], self.parent_ref)
@@ -123,6 +123,29 @@ class OccPlanTreeExam(OccTestBase):
         self.engine.merge_main(self.repo, "plan", verified, cleanup=True)
         self.assertEqual(self.engine.merge_branch(self.repo, "plan--one", verified), receipt)
         self.assertIn(str(worker), self.engine.gc(self.repo, apply=True)["removed_clones"])
+
+    def test_trunk_skip_and_derived_incremental_require_semantic_review(self):
+        child = self.add_child("plan--one")
+        verified = self.change(child, "feature.txt")
+        self.review("plan--one")
+        self.engine.merge_branch(self.repo, "plan--one", verified)
+        report = {"verdict": "PASS", "intent_aligned": True}
+        for mode in ("gate_only_skip", "incremental"):
+            with self.subTest(mode=mode):
+                if mode == "incremental":
+                    verified = self.change(self.parent, "extra.txt")
+                with self.engine.open_branch_review(self.repo, "plan") as review:
+                    self.engine.commit_branch_review(
+                        self.repo, review, report, review_mode=mode, gate_only_refresh=mode == "gate_only_skip",
+                        frozen_objective_reviewed=True, prior_reviewed_sha=review.prior_reviewed_sha,
+                    )
+                status = next(row for row in self.engine.status(self.repo)["branches"]
+                              if row["target_ref"] == self.parent_ref)
+                self.assertEqual(status["review_status"], "UNREVIEWED")
+                with self.assertRaises(BbxError) as denied:
+                    self.engine.merge_main(self.repo, "plan", verified)
+                self.assertEqual(denied.exception.code, "DELIVERY_REVIEW_REQUIRED")
+                self.assertEqual(_git.head(self.repo), self.base)
 
     def test_sibling_sync_preserves_chain_and_archive_checks_history_and_base(self):
         protected = replace(self.parent_contract, protect=("upstream*.txt",))

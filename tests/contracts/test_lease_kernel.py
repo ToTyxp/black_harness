@@ -9,8 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from assembly import bbx_job_host
-from boxes.observer_ui.sidecars.bbx_observer.ro_query import query
-from boxes.worktree_occ import WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _state
 from boxes.worktree_occ._state import State, file_lock
 from contracts.runner_contract import PoolBinding, StopConfirmation, TurnResult
 from contracts.worktree_contract import BranchContract, WorkerEvents
@@ -65,6 +64,44 @@ class LeaseKernelExam(OccTestBase):
         self.check_error("SCOPE_CONFLICT", self.submit, "bad", spec("x", "SRC/**"))
         self.check_error("SCOPE_CONFLICT", self.submit, "bad", spec("a", "lib/é/**"), spec("b", "LIB/é/new"))
         self.assertEqual(len(self.engine.open_leases(self.repo, "delivery")), 2)
+
+    def test_index_failure_warns_without_reissuing_or_relaunching_tickets(self):
+        write = _state.write_json
+
+        def fail_index(path, data):
+            if path.parent.name == "leases":
+                raise PermissionError("private index path")
+            write(path, data)
+
+        with patch.object(_state, "write_json", side_effect=fail_index):
+            first = self.submit("readonly", spec("one"))
+            replay = self.submit("readonly", spec("one"))
+        self.assertTrue(first["ok"])
+        self.assertIs(first["replayed"], False)
+        self.assertEqual(first["lease_index_warning"], "PermissionError")
+        self.assertEqual(replay, {**first, "replayed": True})
+        [ticket] = first["tickets"]
+        self.assertEqual(ticket["state"], "ACTIVE")
+        saved = self.repo_state.run(first["run_id"])["request"]["receipt"]
+        self.assertEqual(saved["tickets"], first["tickets"])
+        self.assertNotIn("lease_index_warning", saved)
+        self.check_error("SCOPE_CONFLICT", self.submit, "overlap", spec("one"))
+        recovered = self.submit("readonly", spec("one"))
+        self.assertEqual(recovered, {**replay, "lease_index_warning": None})
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
+            for receipt in (first, replay, recovered):
+                bbx_job_host.launch_jobs(self.runtime, self.repo, receipt)
+        spawn.assert_called_once()
+
+    def test_index_path_error_is_disposable_but_run_write_failure_propagates(self):
+        with patch.object(_state, "write_json", side_effect=PermissionError), self.assertRaises(PermissionError):
+            self.submit("retry", spec("one"))
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+        self.repo_state.subdir("leases").symlink_to(self.root, target_is_directory=True)
+        result = self.submit("retry", spec("one"))
+        self.assertIs(result["replayed"], False)
+        self.assertEqual(result["lease_index_warning"], "BAD_STATE_PATH")
+        self.assertEqual(self.submit("retry", spec("one")), {**result, "replayed": True})
 
     def test_host_exports_once_wait_rechecks_manifest_and_merged_tree_without_locks(self):
         batch = self.submit("batch", spec("one"), spec("two"))
@@ -626,21 +663,23 @@ class LeaseKernelExam(OccTestBase):
     def test_observer_projects_real_wal_until_terminal_exit(self):
         ticket, = self.submit("observe", spec("one"))["tickets"]
         expected = {k: ticket[k] for k in ("lease_id", "state", "branch", "run_id", "slice_id", "generation")}
-        self.assertEqual(query(self.repo)["leases"], [expected])
+        self.assertEqual(self.engine.observer_status(self.repo)["leases"], [expected])
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.engine.observer_status(self.child)["leases"], [{**expected, "state": "UNKNOWN"}])
         projection, = self.repo_state.subdir("leases").glob("*.json")
         projection.write_text("invalid")
         self.check_error("SCOPE_CONFLICT", self.submit, "blocked", spec("one"))
         self.assertIs(self.submit("observe", spec("one"))["replayed"], True)
-        self.assertEqual(query(self.repo)["leases"], [expected])
+        self.assertEqual(self.engine.observer_status(self.repo)["leases"], [expected])
         key = ticket["lease_id"]
         self.job(key)
-        self.assertEqual(query(self.repo)["leases"], [{**expected, "state": "SUBMITTED"}])
+        self.assertEqual(self.engine.observer_status(self.repo)["leases"], [{**expected, "state": "SUBMITTED"}])
         self.assertEqual(self.wait(key)["state"], "ABSORBED")
-        self.assertNotIn("leases", query(self.repo))
+        self.assertEqual(self.engine.observer_status(self.repo)["leases"], [])
         ticket, = self.submit("stop", spec("two"))["tickets"]
         self.assertEqual(self.abort(ticket["lease_id"])["state"], "ABORTED")
         self.check_error("LEASE_MISMATCH", self.job, ticket["lease_id"])
-        self.assertNotIn("leases", query(self.repo))
+        self.assertEqual(self.engine.observer_status(self.repo)["leases"], [])
 
     def test_abort_reconciles_unpublished_checkout_after_contract_change(self):
         ticket, = self.submit("pending", spec("one"))["tickets"]
