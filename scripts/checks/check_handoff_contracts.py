@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import gc
 from inspect import Parameter, Signature
 import os
 from pathlib import Path
@@ -32,10 +33,11 @@ _COMMAND_EVIDENCE = {
     "merge-main": {"main_after"},
     "merge-branch": {"main_after"},
 }
-# Each regex alternative must contain at least one literal marker.
+# Separate literal prefixes so the regex engine can skip unrelated text.
 _STORAGE = (
-    ("worktree_occ", (".git/bbx", '.git"', ".git'", 'bbx"', "bbx'"), re.compile(
-        r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b|(?:git_dir|common(?:_dir)?)\s*[/,]\s*["']bbx["']""")),
+    ("worktree_occ", (), re.compile(r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b""")),
+    ("worktree_occ", (), re.compile(r"""git_dir\s*[/,]\s*["']bbx["']""")),
+    ("worktree_occ", (), re.compile(r"""common(?:_dir)?\s*[/,]\s*["']bbx["']""")),
     ("fact_ledger", ("events/", 'events"', "events'"), re.compile(
         r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
     ("codex_runner", ("pool-state.json", "codex-home", "turn-starts", "turn-stops"),
@@ -90,22 +92,31 @@ def _check_signature(public, actual):
             actual.bind(*args, **{p.name: None for p in keywords})
 
 
-_PORT_BLOCK = re.compile(r"^class[ \t]+\w*Port\b[^\n]*(?:\n(?:[ \t#][^\n]*|(?=\n)))*", re.M)
+_PORT_BLOCK = re.compile(r"\nclass[ \t]+\w*Port\b[^\n]*(?:\n(?:[ \t#][^\n]*|(?=\n)))*")
+
+
+def _top_level_tree(source, file, pattern):
+    # Patterns start with a literal newline for fast search, including line one.
+    if file == _MCP and ";" in source:
+        # A later statement on a line can replace a metadata set.
+        return _declarations(source, file)
+    chunks, end = [], 0
+    for match in pattern.finditer("\n" + source):
+        start = match.start()
+        if file == _MCP and (source.count('"""', end, start) % 2 or source.count("'''", end, start) % 2):
+            # An apparent assignment inside a multiline string is data.
+            return ast.parse(source, file)
+        chunks.extend(("\n" * source.count("\n", end, start), match[0][1:]))
+        end = match.end() - 1
+    try:
+        return ast.parse("".join(chunks), file)
+    except SyntaxError:
+        # A continuation or multiline literal can extend to column zero.
+        return _declarations(source, file)
 
 
 def _contract_ports(source, file):
-    # Keep original line numbers when skipping unrelated policy and data classes.
-    chunks, end = [], 0
-    for match in _PORT_BLOCK.finditer(source):
-        chunks.extend(("\n" * source.count("\n", end, match.start()), match[0]))
-        end = match.end()
-    if not chunks:
-        return {}
-    try:
-        tree = ast.parse("".join(chunks), file)
-    except SyntaxError:
-        # A continuation or multiline literal can extend to column zero.
-        tree = _declarations(source, file)
+    tree = _top_level_tree(source, file, _PORT_BLOCK)
     ports = {}
     for cls in tree.body:
         if (isinstance(cls, ast.ClassDef) and cls.name.endswith("Port")
@@ -119,7 +130,12 @@ def _contract_ports(source, file):
 _BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=indent)[ \t)][^\n]*?)*?:)"
                    r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
 _RUNTIME_NAME = re.compile(r"\b(?:rt|runtime|container)\b")
-_BINDING = re.compile(r"\b(\w+)\s+as\s+(\w+)|\b(\w+)\s*[:=]")
+_RUNTIME_ACCESS = re.compile(r"(?:rt|runtime|container)\s*\.")
+_IMPORT_ALIAS = re.compile(r"\b(\w+)\s+as\s+(\w+)")
+_ASSIGNMENT_BLOCK = r"\w+[ \t]*[:=][^\n]*(?:\n[ \t#)}\]][^\n]*|(?=\n\n)\n)*"
+_ASSIGNMENT = re.compile(r"\n" + _ASSIGNMENT_BLOCK)
+_BINDING = re.compile(r"(?:^|[;:])[ \t]*" + _ASSIGNMENT_BLOCK, re.M)
+_TARGET = re.compile(r"(?:^|[;:=])[ \t]*(\w+)(?=[ \t]*[:=])", re.M)
 
 
 def _stub(match):
@@ -143,16 +159,41 @@ def _assembly_tree(source, file, markers):
         blocks.append(match)
         end = match.end()
     gaps.append(source[end:])
-    for name, alias, target in _BINDING.findall("\n".join(gaps)):
-        if target or name in markers:
-            markers.add(target or alias)
+    module = "\n".join(gaps)
+    for name, alias in _IMPORT_ALIAS.findall(module):
+        if name in markers:
+            markers.add(alias)
+    # A module alias can be annotated, chained or continued across lines.
+    for binding in _BINDING.finditer(module):
+        block = binding[0]
+        # A continued expression can resume at column zero outside the block.
+        if relevant(block) or block.rstrip().endswith("\\") or block.count("(") > block.count(")"):
+            markers.update(_TARGET.findall(block))
     for index, match in enumerate(blocks):
-        gaps[index] += match[0] if match["indent"] or relevant(match[0]) else _stub(match)
+        if match["indent"] or relevant(match[0]):
+            gaps[index] += match[0]
+        elif "@" in gaps[index]:
+            gaps[index] += _stub(match)
+        else:
+            gaps[index] += "\n" * match[0].count("\n")
     try:
         return ast.parse("".join(gaps), file)
     except SyntaxError:
         # A column-zero comment or literal can interrupt an indented body.
         return ast.parse(source, file)
+
+
+_CLASS_HEAD = re.compile(r"^class[ \t]", re.M)
+
+
+def _exported_function(source, file, name):
+    # A staticmethod export needs just its top-level function signature.
+    start = source.rfind("\ndef " + name + "(") + 1
+    match = _BODY.match(source, start)
+    if match and match[1].startswith("def " + name + "("):
+        return ast.parse("\n" * source.count("\n", 0, start) + match[1] + " ...", file).body[0]
+    return next((fn for fn in _declarations(source, file).body
+                 if isinstance(fn, _FUNCTION) and fn.name == name), None)
 
 
 def _implementations(boxes, ports, types, issues):
@@ -171,7 +212,11 @@ def _implementations(boxes, ports, types, issues):
         parsed.add(file)
         box = file.split("/")[1]
         try:
-            tree = _declarations(boxes[file][0], file)
+            source = boxes[file][0]
+            # Bases and static exports resolve through the declaration index.
+            if first := _CLASS_HEAD.search(source):
+                source = "\n" * source.count("\n", 0, first.start()) + source[first.start():]
+            tree = _declarations(source, file)
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
             continue
@@ -180,10 +225,21 @@ def _implementations(boxes, ports, types, issues):
                 classes[box, node.name] = (file, node)
                 exports = [n.value.args[0] for n in node.body if isinstance(n, ast.Assign)
                            and isinstance(n.value, ast.Call) and _name(n.value.func) == "staticmethod" and n.value.args]
-                for base in node.bases + exports:
+                for base in node.bases:
                     parent = locations.get((box, _name(base)))
                     if parent and parent not in parsed:
                         pending.add(parent)
+                for export in exports:
+                    key = box, _name(export)
+                    path = locations.get(key)
+                    if path and key not in functions:
+                        try:
+                            fn = _exported_function(boxes[path][0], path, key[1])
+                        except SyntaxError as exc:
+                            issues.append(Finding(path, exc.lineno, f"cannot scan source: {exc}", _FIX))
+                            continue
+                        if fn:
+                            functions[key] = path, fn
             elif isinstance(node, _FUNCTION):
                 functions[box, node.name] = (file, node)
 
@@ -272,13 +328,12 @@ def _assembly(files, ports, types, issues):
             return resolve(node.values[-1], bindings)
         return None
 
-    leaves = {ast.Name, ast.Constant, ast.arg, ast.Load, ast.Store, ast.Del, ast.alias}
+    leaves = {type(None), str, int, ast.Name, ast.Constant, ast.arg, ast.Load, ast.Store, ast.Del,
+              ast.Import, ast.ImportFrom}
     scopes = _FUNCTION + (ast.Lambda,)
 
     def scan(node, bindings):
         node_type = type(node)
-        if node_type in leaves:
-            return
         if node_type in scopes:
             bindings = bindings.copy()
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
@@ -306,12 +361,12 @@ def _assembly(files, ports, types, issues):
         # Follow parser fields in order without building iterators for each node.
         for field in node._fields:
             value = getattr(node, field)
-            if isinstance(value, ast.AST):
-                scan(value, bindings)
-            elif isinstance(value, list):
+            if type(value) is list:
                 for child in value:
-                    if isinstance(child, ast.AST):
+                    if type(child) not in leaves and isinstance(child, ast.AST):
                         scan(child, bindings)
+            elif type(value) not in leaves and isinstance(value, ast.AST):
+                scan(value, bindings)
 
     for file, tree in files.items():
         aliases = imports[file]
@@ -357,18 +412,20 @@ def _mcp_findings(tree):
             yield Finding(_MCP, line, f"MCP _COMMAND_METADATA[{command!r}] missing handoff keys: {sorted(missing)}", fix)
 
 
+_LITERALS = re.compile(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*(["'][^"'\n]+["'])\s*;""")
+_LAUNCH = re.compile(r"\b(exec(?:File)?|spawn|fork|queryJSON)(?:Sync|Async)?\s*\(\s*([^,\n]+)")
+_BBX_PATH = re.compile(r"""["'`](?:[^"'`]*/)?bbx["'`]""")
+_BBX_NAME = re.compile(r"(?:bin|(?:resolve)?(?:bbx|runtime)(?:Bin|Path)?(?:\(\))?|process\.env\.BBX_RUNTIME_BIN)", re.I)
+
+
 def _observer_launches(file, source):
-    # Check both the child_process invocation and the executable passed to the JSON helper.
-    literals = dict(re.findall(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*(["'][^"'\n]+["'])\s*;""", source))
-    calls = r"\b(exec(?:File)?|spawn|fork|queryJSON)(?:Sync|Async)?\s*\(\s*([^,\n]+)"
-    for match in re.finditer(calls, source):
+    literals = dict(_LITERALS.findall(source))
+    for match in _LAUNCH.finditer(source):
         command = match[2].strip()
         if match[1] == "queryJSON" and (command.startswith("[") or source[:match.start()].endswith("function ")):
             continue
         command = literals.get(command, command)
-        if (re.fullmatch(r"""["'\x60](?:[^"'\x60]*/)?bbx["'\x60]""", command)
-                or re.fullmatch(r"(?:bin|(?:resolve)?(?:bbx|runtime)(?:Bin|Path)?(?:\(\))?|process\.env\.BBX_RUNTIME_BIN)",
-                                command, re.I)):
+        if _BBX_PATH.fullmatch(command) or _BBX_NAME.fullmatch(command):
             continue
         yield Finding(file, source.count("\n", 0, match.start()) + 1,
                       f"observer launches {command}", "invoke bbx status only")
@@ -379,7 +436,7 @@ def _boundaries(file, source):
     for owner, markers, pattern in _STORAGE:
         if owner == "fact_ledger" and "events" not in source:
             continue
-        if file.startswith(f"boxes/{owner}/") or not any(marker in source for marker in markers):
+        if file.startswith(f"boxes/{owner}/") or (markers and not any(marker in source for marker in markers)):
             continue
         for match in pattern.finditer(source):
             line = source.count("\n", 0, match.start()) + 1
@@ -428,13 +485,27 @@ def _layer_sources(root, issues):
 
 
 def scan_repository(root: Path) -> list[Finding]:
+    # Avoid collecting short-lived syntax trees during the scan.
+    enabled = gc.isenabled()
+    if enabled:
+        gc.disable()
+    try:
+        return _scan_repository(root)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def _scan_repository(root: Path) -> list[Finding]:
     issues, ports, assembly, boxes = [], {}, {}, {}
     for file, path, suffix in _layer_sources(root, issues):
         if file.startswith("contracts/") and not file.endswith("_contract.py"):
             continue
         try:
-            with open(path, encoding="utf-8") as stream:
-                source = stream.read()
+            with open(path, "rb", buffering=0) as stream:
+                source = stream.read().decode("utf-8")
+            if "\r" in source:
+                source = source.replace("\r\n", "\n").replace("\r", "\n")
             if file.startswith(("assembly/", "boxes/")):
                 issues.extend(_boundaries(file, source))
             if suffix == ".py":
@@ -461,10 +532,12 @@ def scan_repository(root: Path) -> list[Finding]:
     for file, source in assembly.items():
         try:
             present = {name for name in markers if name in source}
-            if present or any(name in source for name in ("rt.", "runtime.", "container.")):
+            if present or any(m.start() == 0 or source[m.start() - 1] not in "'\""
+                              for m in _RUNTIME_ACCESS.finditer(source)):
                 trees[file] = _assembly_tree(source, file, present)
             if file == _MCP:
-                issues.extend(_mcp_findings(trees.get(file) or _declarations(source, file)))
+                metadata = trees.get(file) or _top_level_tree(source, file, _ASSIGNMENT)
+                issues.extend(_mcp_findings(metadata))
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
     _assembly(trees, ports, types, issues)
