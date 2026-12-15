@@ -20,6 +20,7 @@ from contracts.cli_contract import (
     parse_bbx_subcommand_args,
     validate_bbx_subcommand_options,
 )
+from contracts.guard_contract import load_guard_policy
 from contracts.model_policy import resolve_role_turn_policy
 from contracts.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR
 from scripts.checks.check_model_policy import check_plan_audit_models
@@ -181,6 +182,26 @@ class ConductorTests(unittest.TestCase):
                 self.assertIsNotNone(options)
                 self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals))
 
+    def test_host_confirmation_guides_match_guard_policy(self):
+        policy = load_guard_policy().host_confirmation
+        forced = [
+            *policy.force_ask_bbx,
+            *(f"{cmd} {flag}" for cmd, flags in policy.force_ask_bbx_flags.items() for flag in flags),
+            *policy.release_scripts, *policy.host_programs,
+            *(f"git {cmd}" for cmd in policy.git_force_ask_subcommands),
+            "git push",
+        ]
+        for name in ("GEMINI.md", "WORKFLOWS.md"):
+            with self.subTest(guide=name):
+                guide = self._read(f"rules/{name}")
+                for decision, commands in (("ask", policy.ask_bbx), ("force_ask", forced)):
+                    sentences = [s for s in re.split(r"[。\n]", guide) if f"`{decision}`" in s]
+                    for command in commands:
+                        self.assertTrue(any(f"`{command}`" in s for s in sentences), (command, decision))
+                for anchor in ("guard-policy.json", "host_confirmation", "PAP", "PIP", "PDP", "PEP",
+                               "`policy_id`", "`rule`"):
+                    self.assertIn(anchor, guide)
+
     def test_orchestration_guides_keep_distinct_roles(self):
         gemini = self._read("rules/GEMINI.md")
         workflows = self._read("rules/WORKFLOWS.md")
@@ -288,7 +309,11 @@ class ConductorTests(unittest.TestCase):
         review = self._read("prompts/CODE_REVIEW_PROMPT.md")
         self.assertRegex(review, r"`<base_ref> == base_sha`[^\n]*`HEAD == head_sha`[^\n]*"
                                  r"`refs/heads/main`[^\n]*`main_base_sha`[^\n]*"
-                                 r"`gate`[^\n]*`git diff <base_ref>\.\.\.HEAD`")
+                                 r"`gate`")
+        self.assertIn("`git diff <scope.diff_range> --`", review)
+        self.assertIn("`base_sha...head_sha`", review)
+        self.assertRegex(review, r"`incremental`[^\n]*`prior_reviewed_sha\.\.head_sha`")
+        self.assertNotRegex(review, r"git diff [^`\n]*(?:HEAD|base_ref)|\.\.HEAD")
         self.assertRegex(review, r"`plan`[^\n]*只读打开该一手计划原件[^\n]*锁定目标、功能边界和设计取舍")
         self.assertRegex(review, r"`prior_review`[^\n]*直接只读打开该一手报告[^\n]*上轮 `P0/P1` 阻断项已闭环")
         self.assertRegex(review, r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*根审查者")

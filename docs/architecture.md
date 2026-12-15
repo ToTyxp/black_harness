@@ -35,11 +35,11 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | `vocab/` | 强类型 ID、工作树布局常量与 `BbxError` | 仅用标准库，禁 I/O 和单盒私有枚举 | 契约与总装共享纯值 |
 | `contracts/` | 定义能力、账本与回调协议 | 禁导入黑盒或持有可变全局状态 | 总装与各盒共享契约 |
-| `boxes/security_guard/` | 唯一安全真源：凭据红线、三态会话认证、槽 2 宿主工具裁决、分支锁与快照保护并集、`gate` 与 `verify_cmd` 静态检查、RPC 审批与 Git 对象库围栏 | 不直接读取工作树账本实现、不接管代理出站选路 | `宿主钩子 / 热池审批 / Git 操作 -> 单调放行、询问或拦截` |
+| `boxes/security_guard/` | 按守卫契约签发 `TurnSandboxPolicy`，独占三态认证、槽 2 与 RPC 裁决、Git 围栏 | 不管账本与代理选路 | `SecurityGuardPort` |
 | `boxes/worktree_occ/` | 工作树与锁、jj 切片、候选审计、验测合流、CoW 检出、Git 事实与报告归档 | 不裁决审查模式、不写全局遥测 | `WorktreeOccPort -> BranchReviewSnapshot` |
 | `boxes/review_engine/` | 审查 2.0 唯一审查真源，按 [review-policy.json](../review-policy.json) 硬检、选模式、构造信封并裁决报告 | 不直接操作 Git | [ReviewPort](../contracts/review_contract.py) |
 | `boxes/agy_relay/` | 经 AGY CLI 绑定分支与通信会话，校验唤起或续接事件，记录回传用量 | 不代队长派工或裁决验收 | `LeadPort -> LeadReply` |
-| `boxes/codex_runner/` | 回环代理闭锁预检、继承用户模型配置并叠加沙箱策略的隔离 `CODEX_HOME`、常驻 UNIX 套接字 `codex app-server` 热池、指令与 Schema 透传、只读查池 | 不保留 `-a never` 降级执行栈、不硬编码私有模型别名、不耦合特定审查提示词 | `TurnRequest -> 结构化 TurnResult 与实时池状态` |
+| `boxes/codex_runner/` | 回环代理预检、隔离 `CODEX_HOME`、热池、线程权限核验、临时目录回收与审批转发 | 不定策略与提示词 | `TurnRequest → TurnResult` |
 | `boxes/fact_ledger/` | 管理 `0700/0600` 每日追加事件账本 `events/*.jsonl`、尾部残行恢复、`preflight_event_id` 去重、本地会话指针与脱敏统计摘要 | 不介入仓内 OCC 事务锁、不耦合内部邮件发信或常驻守护进程 | `钩子与 CLI 事件 -> 本地私有账本供仓外工具无锁直读` |
 | `boxes/conductor/` | 主控规则、队长规程、计划核验、审查模板 | 纯声明包，禁止 Python 和自动代答 | 宿主调用 MCP 或 CLI |
 | `boxes/observer_ui/` | 通过 `sidecar_sdk` 只读展示吞吐、活跃工兵、合流与事件 | 禁写接口、架构图谱和私有会话扫描 | 只读账本与 `bbx status --pool` |
@@ -80,8 +80,22 @@ flowchart TB
 ## 4. 全局架构红线
 
 1. **四层单向依赖**：`boxes/` 各盒仅可导入标准库、`vocab/`、`contracts/` 与自身模块。`check_box_boundaries.py` 禁跨盒导入、编排包混入代码及引用废弃标志。
-2. **安全守卫防止 AI 误操作和偷懒（prevent AI slips and laziness）**。`submit` 派工与 `cow` 审查分别使用 jj 工作区与 Git CoW 副本，由 `git_fence` 和 RPC 审批约束写入与 Git 操作。`readonly` 保留内核 `bbx_readonly`，拒绝访问 `~/.netrc` 等凭据，工兵与受限子代理对 brain/ 只读（主控保留自身工件读写权限）。`.bbx-worktrees-*` 下除 `children` 子目录（`child_wt`）外的切片工作树对主控只读，写删操作、切片内非只读命令与指向切片的 `--out` 均返回 `deny`。`PreToolUse` 对空输入或损坏载荷返回 `deny`。主控的 `update-spec` 返回宿主 `ask`，由宿主按用户审批设置裁决。`merge-main`（CLI 与 MCP），以及主控执行 `git merge`（已检出 `feat/*` 且通过守卫检查的非交互合并除外）、`git rebase`、`git reset` 等原生合并或破坏性 Git 命令、`git push`、`gc --apply` 或发布脚本时，钩子均返回带命中项说明的 `force_ask`，嵌套 Shell 超过三层时主控需确认，工兵被拒绝。禁止工兵推送。`untrusted` 会话禁止写文件与执行命令，凭据与 Codex 敏感配置受单调拦截。
+2. **安全守卫**。PAP 由 `guard-policy.json` 与 `contracts/guard_contract.py` 定义，本地仅追加 `deny_roots`。PIP 提供身份、锁与 OCC 绑定。PDP 按角色和沙箱冻结凭证。PEP 包括宿主钩子、线程级 Seatbelt 与 RPC 审批。
+   - 启动和恢复均核验权限档案与 `approvalsReviewer="user"`。Seatbelt 和 RPC 共用凭证，禁联网、读凭据、扩权。RPC 禁 `jj` 与推送。
+   - `exec:readonly` 全只读。可写回合限 `cwd` 与独立 `turn_tmp`（`TMPDIR`），确认停止才回收。`worker:worktree`（含 `branch_jj`）与 `review:cow` 的 `.git` 只读、`.jj` 禁访，RPC 禁写 Git。仅 `exec:cow` 可在副本内写 Git。
+   - 宿主 `preflight` 在独立 CoW 副本跑门禁，不受审查线程沙箱约束。审查按冻结的 `scope.diff_range` 取证。
+   - 工兵与受限子代理只读 brain/，主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，`untrusted` 禁写和执行。主控 `update-spec` 走 `ask`，`merge-main` 等按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`。Shell 嵌套超三层时主控须确认，工兵禁用。
 3. **三级并发锁与候选审计**。共享 Git 目录下仅按 `policy_lock → run_lock → slice_lock` 单向嵌套，物理锁仅保护元数据变更，执行模型或 `verify_cmd` 前全部释放。OCC 独立校验工作区绑定与候选 OID，审计提交身份、符号链接、写入范围和保护路径（含重命名两端），拒绝超过 `2 MiB` 的 blob。
 4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池和旧版 OCC 写操作，释放启动锁后执行快照冒烟。MCP 桥拒绝契约版本不匹配的调用。
 5. **绑定分支实例与保护并集**。分支锁绑定队长的仓库、分支和保护范围，守卫对派工、恢复及 `child_wt` 写入执行锁内保护与当前快照保护的并集。恢复须匹配分支实例，合流复核切片规约与当前快照保护。分支审查输出位于工作树外。
 6. **分支交付**。守卫静态校验 `verify_cmd` 与 `gate`。开审、归档与合入均要求零开放租约（`ACTIVE`、`SUBMITTED`、`UNKNOWN`、`ORPHAN_PARKED`）。`lead` 按 `base_ref` 分流。子支验实例、版本、零租约、工作树洁净与 `verified_sha == HEAD`。树干交卷和合入 `main` 须新鲜 `PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。同步用 `git merge --no-edit <base>`，上游触及保护项时交回主控。
+
+## 5. 顶层策略变动与归因对应表
+
+| PAP 策略 | PIP 事实 | PDP 裁决 | PEP 执行与归因 | 防漂移检查 |
+| :--- | :--- | :--- | :--- | :--- |
+| `model-policy.json` 选模与预算 | 角色、模型目录 | `model_policy` | 查线程设置 | `check_model_policy.py` |
+| `review-policy.json` 模式与判决 | 快照、门禁、历史报告 | `review_engine` | 查 OCC 审查回执 | `check_review_ssot.py` |
+| `guard-policy.json` 路径与权限 | 身份、锁、工作区 | `security_guard` | 查 `policy_id`、钩子 `rule` 与 RPC `denial_rules` | `check_guard_ssot.py` |
+| `repo-layout.json` 布局 | 路径 | 允许清单 | 静态报越界路径 | `check_repo_layout.py` |
+| `doc-budgets.json` 预算 | 行数、词数 | 文件上限 | 静态报超限计数 | `check_docs_and_notes.py` |

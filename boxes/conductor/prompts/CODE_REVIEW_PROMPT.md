@@ -4,13 +4,15 @@
 
 ## 运行时证据与审查范围
 
-读取 JSON 信封，按运行时依据 `review-policy.json` 指定的 `review_mode`、`objective` 与 `scope` 执行，不自行切换模式。信任 `preflight_checks` 已核验的 `<base_ref> == base_sha`、`HEAD == head_sha`（主干基准为 `refs/heads/main`，基准 OID 见 `base_sha` 或 `main_base_sha`）、生效 `protect` 并集、冲突标记检查与 `gate` 结果，不重复检查。行尾空白仅提示。`git diff <base_ref>...HEAD` 只用于要求整支差异的模式。
+读取 JSON 信封，按运行时依据 `review-policy.json` 指定的 `review_mode`、`objective` 与 `scope` 执行，不自行切换模式。信任 `preflight_checks` 已核验的 `<base_ref> == base_sha`、`HEAD == head_sha`（主干基准为 `refs/heads/main`，基准 OID 见 `base_sha` 或 `main_base_sha`）、生效 `protect` 并集、冲突标记检查与 `gate` 结果，不重复检查。行尾空白仅提示。
+
+根审查者与盒内子代理查看差异时，执行 `git diff <scope.diff_range> --`，将占位符替换为信封冻结的 OID 范围。整支差异使用 `base_sha...head_sha`，接缝审查按同一范围限定到指定文件。禁止用副本的分支名或 `HEAD` 重新解析端点。
 
 根审查者与盒内子代理均采用 `gate_verified` 的命令与退出码，禁止重跑已通过的门禁。`full_suite_verified == true` 时禁止重跑已覆盖的同类单测或测试套件，即使换用其他命令也不例外。否则仅按需补跑范围内未覆盖的既有测试。
 
 - `gate_only_skip`：运行时按冻结目标复用有效审查证据，仅验门禁，无差异审查，不调用模型。
 - `subbranch`：审查子分支相对冻结父基准的三点差异。有 `branch_goal` 时以它为主验收判据，随附的 `plan` 仅作背景（`plan_role: "background_only"`）。无 `branch_goal` 且有 `plan` 时，以计划原件为主验收判据（`plan_role: "primary"`），核对本分支承担的目标与边界。两种情况下均不得以其他分支的任务未完成判定子分支漏项。
-- `incremental`：仅复核上轮 `issues` 与 `prior_reviewed_sha..HEAD` 增量。按 `prior_review` 路径直接只读打开该一手报告，确认上轮 `P0/P1` 阻断项已闭环，检查修复引入的回归。未改动部分沿用已有证据。
+- `incremental`：仅复核上轮 `issues` 与 `prior_reviewed_sha..head_sha` 增量。按 `prior_review` 路径直接只读打开该一手报告，确认上轮 `P0/P1` 阻断项已闭环，检查修复引入的回归。未改动部分沿用已有证据。
 - `trunk_seam`：子分支全部有效通过审查时，对照全案专审树干直提的契约、薄接线及跨盒接缝，逐项核对已审子分支聚合的 `open_items`，不重审子分支内部实现。
 - `trunk_final`：对照全案审查整支差异，按子分支分组核对已审与未审改动、树干直提和合流行为。混合树中的每个未审子分支都必须纳入语义审查。
 

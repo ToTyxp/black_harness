@@ -99,6 +99,14 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --agy-session <cid> --instructions <conductor_prompts>/PLAN_AUDIT_PROMPT.md --prompt <plan_scope> --out <audit_out> --model gpt-6.3-astra --effort <level>
 ```
 
+## 主控确认与守卫排障
+
+主控的 `update-spec` 返回宿主 `ask`。按 `guard-policy.json` 的 `host_confirmation`，`merge-main`、`git push`、`gc --apply`、发布脚本 `publish-release.sh` 和 `publish-plugin-release.sh`、宿主程序 `sudo`、`su`、`launchctl`、`security`、`osascript` 触发 `force_ask`。
+
+`git merge`、`git pull`、`git rebase`、`git cherry-pick`、`git reset`、`git update-ref`、`git read-tree`、`git am`、`git filter-branch`、`git filter-repo`、`git replace` 触发 `force_ask`。其中，在已检出的 `feat/*` 上通过守卫检查的非交互合并可免确认。
+
+遇到误拦，先核对 PAP 的 `guard-policy.json` 与本地追加的 `deny_roots`，再查 PIP 的会话身份、分支锁与工作区绑定。按 `policy_id` 定位回合权限，按 `rule` 追查 PDP（`security_guard`）的裁决。裁决正确但执行异常时，检查 PEP 的宿主钩子、线程 Seatbelt 与热池 RPC 审批。
+
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
 子分支通过盒内确定性 `gate` 后即可交卷，无需强制模型审查。队长用只读 Git 确认 `child_wt` 干净且 `verified_sha == HEAD`。主控用 `bbx_merge_branch` 顺次合回冻结父分支，无需人工确认。运行时核验租约、工作树、父子 `protect` 并集与子分支门禁，仅复用同一 SHA 和 `contract_version` 的绿灯证据。

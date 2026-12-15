@@ -18,5 +18,7 @@
 - 每个 Plan 从 `main` 登记一棵树，树干为 `feat/<plan>`。单线 Plan 直接在树干分波派工。多方向 Plan 用 `base=feat/<plan>`（CLI `--base`）登记 `feat/<plan>--<sub>` 子分支。子分支通过盒内确定性 `gate` 即可交卷，`bbx_review` 可选。主控确认工作树干净且 `verified_sha == HEAD`，用 `bbx_merge_branch` 顺次合回冻结父分支。可快进或分叉后改动文件零交集时直接合回，文件重叠时交原队长同步复验。
 - 全案合流后在树干统一执行一次强制 `bbx_review`，纯汇总树干由主控调用。运行时实跑总门禁并决定审查范围，未审子分支必须纳入全案语义审查。主控核对树干审查为 `FRESH`、`PASS` 且 `intent_aligned == true`，工作树干净且 `reviewed_sha == verified_sha == HEAD`。
 - 无人值守的 `/goal` 或仅要求输出审阅结果的任务在干净的 `feat/<slug>` 结束，报告分支、`verified_sha`、累计改动、实测结果、实质假设及遗留问题，跳过合并调用与确认。需要将 Plan 树干合回主干时，先在同回合正文按 [固定五项 PR 审阅摘要](WORKFLOWS.md#pr-审阅摘要) 报告（每条写清主语，用通俗语言，合入目标列出文件数和 `+<ins>/-<del>`），再用 `bbx_merge_main` 或 `bbx merge-main` 提交完整的 `verified_sha` 触发人工确认。
-- 主控调用 `merge-branch` 可直接合回冻结父分支。主控在已检出的 `feat/*` 上执行符合守卫条件的非交互 Git 合并可直接运行，其他 `git merge` 由守卫要求确认。主控的 `update-spec` 返回宿主 `ask`。`merge-main`、`git rebase`、`git reset`、`git push`、`gc --apply` 或发布脚本触发 `force_ask`。
+- 主控调用 `merge-branch` 可直接合回冻结父分支。主控的 `update-spec` 返回宿主 `ask`。按 `guard-policy.json` 的 `host_confirmation`，`merge-main`、`git push`、`gc --apply`、发布脚本 `publish-release.sh` 和 `publish-plugin-release.sh`、宿主程序 `sudo`、`su`、`launchctl`、`security`、`osascript` 触发 `force_ask`。
+- `git merge`、`git pull`、`git rebase`、`git cherry-pick`、`git reset`、`git update-ref`、`git read-tree`、`git am`、`git filter-branch`、`git filter-repo`、`git replace` 触发 `force_ask`。其中，在已检出的 `feat/*` 上通过守卫检查的非交互合并可免确认。
+- 遇到误拦，先核对 PAP 的 `guard-policy.json` 与本地追加的 `deny_roots`，再查 PIP 的会话身份、分支锁与工作区绑定。按 `policy_id` 定位回合权限，按 `rule` 追查 PDP（`security_guard`）的裁决。裁决正确但执行异常时，检查 PEP 的宿主钩子、线程 Seatbelt 与热池 RPC 审批。
 - 现状文档与注释需能由当前提交独立理解。用户明确要求整理仓库时按 [REPO_HYGIENE.md](REPO_HYGIENE.md) 执行。
