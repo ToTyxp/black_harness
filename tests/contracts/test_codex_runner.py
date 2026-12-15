@@ -19,9 +19,9 @@ from unittest.mock import AsyncMock, Mock, create_autospec, patch
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
 from boxes.codex_runner._stops import record_start
 from boxes.codex_runner.app_server import AppServer, TurnRoute
-from boxes.codex_runner.daemon import Pool
+from boxes.codex_runner.daemon import Pool, TurnConnection
 from boxes.codex_runner.home import inherited_effort, prepare_home
-from boxes.codex_runner.runner import _request, _result
+from boxes.codex_runner.runner import _StartReport, _request, _result
 from boxes.codex_runner.transport import LineReader, check_cancelled
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
@@ -39,6 +39,44 @@ from vocab import BbxError
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_live_status_distinguishes_unreachable_from_idle(self):
+        with TemporaryDirectory() as tmp:
+            runner = CodexRunner(config_dir=Path(tmp))
+            idle = PoolLiveSnapshot(running=False)
+            unreachable = PoolLiveSnapshot(running=False, reachable=False, error="pool_unreachable")
+            self.assertEqual(runner.read_pool_live_status(), idle)
+            with os.fdopen(runner._lock_pool(create=True), "rb"):
+                self.assertEqual(runner.read_pool_live_status(), unreachable)
+                status = dict(running=True, stopping=False, pid=123, snapshot_root=tmp,
+                              active_turns=0, live_turns=[], recent_tok_per_sec=None, cache_hit_rate=None)
+                for invalid in ({"running": True}, dict(status, pid=True), dict(status, live_turns={}),
+                                dict(status, active_turns=1), dict(status, cache_hit_rate=2),
+                                dict(status, recent_tok_per_sec=float("nan"))):
+                    with self.subTest(invalid=invalid), patch("boxes.codex_runner.runner.control", return_value=invalid):
+                        self.assertEqual(runner.read_pool_live_status(), unreachable)
+            self.assertEqual(runner.read_pool_live_status(), idle)
+
+    def test_turn_dispatch_requires_explicit_frame_types(self):
+        runner = CodexRunner()
+        req = TurnRequest("/", "/", "Example")
+        conn, stream = Mock(), Mock()
+        with patch("boxes.codex_runner.runner.exchange") as exchange:
+            exchange.return_value.__enter__.return_value = conn, stream
+            for invalid in ({"status": 0}, {"frame_type": "unknown", "status": 0}):
+                stream.read.return_value = invalid
+                with self.assertRaises(PoolProtocolError):
+                    runner._run({}, {}, req, _StartReport(), Mock())
+            result = {"frame_type": "result", "status": 0, "approval_id": 3}
+            stream.read.side_effect = [
+                {"frame_type": "approval", "approval_id": 1, "method": APPROVALS[0], "params": {}},
+                {"frame_type": "reserve_attempt", "approval_id": 2, "reserve_attempt": "a"},
+                result,
+            ]
+            self.assertEqual(runner._run({}, {}, req, _StartReport(), Mock()), result)
+            replies = [json.loads(call.args[0]) for call in conn.sendall.call_args_list]
+            self.assertEqual([(r["frame_type"], r["approval_id"]) for r in replies],
+                             [("approval", 1), ("reserve_attempt", 2)])
+
     def test_missing_stop_requires_matching_start_dead_processes_and_released_lock(self):
         with TemporaryDirectory() as tmp:
             runner = CodexRunner(config_dir=Path(tmp))
@@ -285,6 +323,27 @@ class OfflineRunnerTests(unittest.TestCase):
 
 
 class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_callback_reply_must_match_pending_type(self):
+        reader = asyncio.StreamReader()
+        writer = Mock(drain=AsyncMock())
+        connection = TurnConnection(reader, writer)
+        await connection.confirm_start("a", None)
+        self.assertEqual(json.loads(writer.write.call_args.args[0])["frame_type"], "started_attempt")
+        task = asyncio.create_task(connection.reserve_attempt("a"))
+        try:
+            await asyncio.sleep(0)
+            request = json.loads(writer.write.call_args.args[0])
+            self.assertEqual(request["frame_type"], "reserve_attempt")
+            reader.feed_data(encode({"frame_type": "approval", "approval_id": request["approval_id"],
+                                     "result": {"attempt_id": "b"}}))
+            reader.feed_eof()
+            self.assertFalse(await connection.receive())
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def test_app_server_rejects_retired_and_unknown_approval_methods(self) -> None:
         app = AppServer()
         with patch.object(app, "send") as send:

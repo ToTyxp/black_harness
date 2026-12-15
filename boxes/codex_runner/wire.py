@@ -17,6 +17,20 @@ class PoolProtocolError(ConnectionError):
     pass
 
 
+def turn_frame_type(message: dict) -> str:
+    """Validate daemon frames even while waiting for a cancellation receipt."""
+    kind = message.get("frame_type")
+    if kind in ("approval", "reserve_attempt"):
+        if type(message.get("approval_id")) is not int or message["approval_id"] <= 0:
+            raise PoolProtocolError("Invalid callback ID")
+    elif kind == "result":
+        if type(message.get("status")) is not int:
+            raise PoolProtocolError("Invalid turn result")
+    elif kind != "started_attempt":
+        raise PoolProtocolError("Invalid turn frame type")
+    return kind
+
+
 def valid_lease(lease_id: object, generation: object) -> bool:
     return isinstance(lease_id, str) and bool(lease_id.strip()) and type(generation) is int and generation > 0
 

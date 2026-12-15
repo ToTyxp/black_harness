@@ -50,9 +50,16 @@ class FakeCodex:
     model_list = unknown_method
 
     def initialize(self, method, request_id, params):
+        self.reply(request_id, {
+            "userAgent": "fake-codex/0.177.3", "codexHome": os.environ.get("CODEX_HOME", "/fake-codex"),
+            "platformFamily": "unix", "platformOs": "macos" if sys.platform == "darwin" else sys.platform,
+        })
+
+    def interrupt(self, method, request_id, params):
         self.reply(request_id)
 
-    unsubscribe = interrupt = initialize
+    def unsubscribe(self, method, request_id, params):
+        self.reply(request_id, {"status": "unsubscribed"})
 
     def open_thread(self, method, request_id, params):
         raise NotImplementedError
@@ -91,10 +98,10 @@ def edit_shared_file(cwd, rel, line, value, rebase):
 
 def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted):
     def item_completed(item):
-        notice("item/completed", threadId=tid, turnId=turn_id, item=item)
+        notice("item/completed", threadId=tid, turnId=turn_id, item=item, completedAtMs=time.time_ns() // 1_000_000)
 
     def complete(status, error=None):
-        turn = {"id": turn_id, "status": status}
+        turn = {"id": turn_id, "status": status, "items": []}
         if error:
             turn["error"] = {"message": error}
         notice("turn/completed", threadId=tid, turn=turn)
@@ -120,6 +127,8 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                     "type": "commandExecution",
                     "id": f"cmd-{index}",
                     "command": "false",
+                    "commandActions": [],
+                    "status": "failed",
                     "cwd": str(cwd),
                     "exitCode": 1,
                 })
@@ -194,11 +203,15 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                 "type": "collabAgentToolCall",
                 "id": "spawn-1",
                 "tool": "spawnAgent",
+                "senderThreadId": tid,
+                "agentsStates": {},
+                "status": "completed",
                 "receiverThreadIds": [f"{tid}-child"],
             })
         if "METERED" in prompt_text:
-            usage = {"inputTokens": 100, "cachedInputTokens": 75, "outputTokens": 20}
-            notice("thread/tokenUsage/updated", threadId=tid, tokenUsage={"last": usage, "total": usage})
+            usage = {"inputTokens": 100, "cachedInputTokens": 75, "outputTokens": 20,
+                     "reasoningOutputTokens": 0, "totalTokens": 120}
+            notice("thread/tokenUsage/updated", threadId=tid, turnId=turn_id, tokenUsage={"last": usage, "total": usage})
         item_completed({"type": "agentMessage", "id": "msg-1", "text": out_text})
         complete("completed")
     except Exception as exc:
@@ -243,9 +256,6 @@ class AssemblyFakeCodex(FakeCodex):
         self.threads = {}
         self.active = {}
 
-    def initialize(self, method, request_id, params):
-        self.reply(request_id, {"serverInfo": {"name": "fake-codex", "version": "10.0"}})
-
     def open_thread(self, method, request_id, params):
         try:
             settings = thread_settings(params)
@@ -259,14 +269,21 @@ class AssemblyFakeCodex(FakeCodex):
             "instructions": params.get("developerInstructions", ""),
             "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
         }
+        now = int(time.time())
+        provider = params.get("modelProvider") or "openai"
         self.reply(request_id, {
-            "thread": {"id": tid, "cwd": settings["cwd"]}, "model": params.get("model") or "fake", **settings,
+            "thread": {
+                "id": tid, "sessionId": tid, "cwd": settings["cwd"], "cliVersion": "0.177.3",
+                "createdAt": now, "updatedAt": now, "ephemeral": False, "modelProvider": provider,
+                "preview": "", "projectId": None, "source": "appServer", "status": {"type": "idle"}, "turns": [],
+            },
+            "model": params.get("model") or "fake", "modelProvider": provider, **settings,
         })
 
     def start_turn(self, method, request_id, params):
         tid = params.get("threadId") or next(iter(self.threads))
         turn_id = f"turn-{next(self.ids)}"
-        self.reply(request_id, {"turn": {"id": turn_id}})
+        self.reply(request_id, {"turn": {"id": turn_id, "items": [], "status": "inProgress"}})
         thread = self.threads[tid]
         cwd = Path(thread["cwd"])
         prompt_items = params.get("input") or []
@@ -284,7 +301,7 @@ class AssemblyFakeCodex(FakeCodex):
         thread["prompt"] = prompt_text
         if "TIER_RETRY" in prompt_text and params.get("serviceTier") == "ultrafast":
             self.notice("turn/completed", threadId=tid, turn={
-                "id": turn_id, "status": "failed",
+                "id": turn_id, "status": "failed", "items": [],
                 "error": {"message": "Requested service tier ultrafast is not available for this model"},
             })
             return
@@ -309,7 +326,7 @@ class AssemblyFakeCodex(FakeCodex):
 
     def unsubscribe(self, method, request_id, params):
         self.active.pop(params.get("threadId"), None)
-        self.reply(request_id)
+        super().unsubscribe(method, request_id, params)
 
 
 if __name__ == "__main__" and "app-server" in sys.argv:
