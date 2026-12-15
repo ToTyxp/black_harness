@@ -86,6 +86,11 @@ def _check_store(graph, fence):
 
 
 def inspect_worker(state, run, item, fence):
+    path, _ = inspect_worker_binding(state, run, item, fence)
+    return path
+
+
+def inspect_worker_binding(state, run, item, fence) -> tuple[Path, Path]:
     """Check both directions of the linked checkout without trusting its HEAD or index."""
     path = validate_worker_directory(state, run, item)
     graph = _graph(state, run)
@@ -103,7 +108,7 @@ def inspect_worker(state, run, item, fence):
             raise ValueError("Workspace binding mismatch")
     except (OSError, ValueError) as exc:
         raise BbxError("worktree", "WORKER_GIT_DENY", f"{path}: {exc}") from exc
-    return path
+    return path, graph
 
 
 def _operation(graph):
