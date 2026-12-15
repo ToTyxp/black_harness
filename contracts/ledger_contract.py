@@ -58,6 +58,7 @@ VALID_ANOMALY_TYPES = frozenset({
     "TOOL_EXEC_ERROR",
     "BUDGET_REJECTED",
     "LEDGER_WRITE_FAILED",
+    "LEASE_INDEX_WARNING",
 })
 
 
@@ -91,6 +92,13 @@ class LedgerStatsSummary:
     cache_hit_rate: Optional[float] = None
 
 
+@dataclass(frozen=True)
+class ObserverLedgerSnapshot:
+    events: Tuple[Mapping[str, Any], ...] = ()
+    usage: Tuple[Mapping[str, Any], ...] = ()
+    corrupt_events: int = 0
+
+
 class FactLedgerPort(Protocol):
     """Owns 0700/0600 events/*.jsonl persistence and path-free outbound allowlist projection."""
 
@@ -99,3 +107,5 @@ class FactLedgerPort(Protocol):
     def has_preflight_event(self, preflight_event_id: str) -> bool: ...
 
     def summarize_recent(self, *, workspace: str = "", limit: int = 50) -> LedgerStatsSummary: ...
+
+    def observer_snapshot(self, repo: str = "", *, limit: int = 20) -> ObserverLedgerSnapshot: ...

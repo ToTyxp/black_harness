@@ -446,3 +446,16 @@ class WorktreeOccPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
     def open_leases(self, repo: Path, branch: str) -> Tuple[ScopeLease, ...]: ...
+
+    def run_job(self, repo: Path, *, lease_id: str, generation: int) -> Mapping[str, Any]: ...
+
+    def worker_request_id(self, request: TurnRequest) -> str: ...
+
+    def observer_status(
+        self,
+        repo: Optional[Path],
+        *,
+        limit: int = STATUS_RUNS_LIMIT,
+    ) -> Mapping[str, Any]:
+        """Return a lock-free, redacted run/merge/lease summary with per-file corrupt counts."""
+        ...

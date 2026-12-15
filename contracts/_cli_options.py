@@ -178,6 +178,12 @@ def _option_rules_error(
             return "status slice_id requires run_id"
         if run_id and not repo:
             return "status run_id requires repo"
+        if "--observer" in options:
+            for flag in ("--pool", "--probe", "--stats"):
+                if flag in options:
+                    return f"status --observer conflicts with {flag}"
+            if run_id or slice_id:
+                return "status --observer does not accept run_id or slice_id"
 
     return None
 

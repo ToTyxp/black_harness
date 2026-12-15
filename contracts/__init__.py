@@ -32,6 +32,7 @@ from .ledger_contract import (
     FactEventInput,
     FactLedgerPort,
     LedgerStatsSummary,
+    ObserverLedgerSnapshot,
 )
 from .model_policy import (
     RoleTurnPolicy, escalate_role_effort, get_role_policy, resolve_role_turn_policy, validate_role_effort,
@@ -128,6 +129,7 @@ __all__ = [
     "MAX_CONSECUTIVE_APPROVAL_DENIALS",
     "MAX_CONSECUTIVE_CMD_FAILURES",
     "OPEN_LEASE_STATES",
+    "ObserverLedgerSnapshot",
     "OptionSpec",
     "POLICY_LOCK_FILE",
     "PoolBinding",

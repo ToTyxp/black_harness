@@ -67,7 +67,7 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 | `exec` | `<repo>` | `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>`, `--session <value>`, `--agy-session <value>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `merge-branch` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
-| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats` |
+| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats`, `--observer` |
 | `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <low\|medium\|high>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>`, `--max-attempts <value>`, `--fresh-session`, `--rebase-target` |
 | `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
 | `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |

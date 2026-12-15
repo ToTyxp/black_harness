@@ -154,6 +154,7 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--pool", takes_value=False),
             OptionSpec("--probe", takes_value=False),
             OptionSpec("--stats", takes_value=False),
+            OptionSpec("--observer", takes_value=False, mcp_exposed=False),
         ),
     ),
     "run": SubcommandSpec(

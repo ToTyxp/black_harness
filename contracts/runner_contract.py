@@ -247,6 +247,8 @@ class PoolLiveSnapshot:
     live_turns: Tuple[Mapping[str, Any], ...] = ()
     recent_tok_per_sec: Optional[float] = None
     cache_hit_rate: Optional[float] = None
+    reachable: bool = True
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -261,7 +263,7 @@ class ProbeSnapshot:
 class CodexRunnerPort(Protocol):
     """Headless warm-pool execution substrate with zero orchestration prompt coupling."""
 
-    def run_turn(self, req: TurnRequest) -> TurnResult: ...
+    def run_turn(self, req: TurnRequest, *, request_id: Optional[str] = None) -> TurnResult: ...
 
     def read_pool_live_status(self) -> PoolLiveSnapshot: ...
 
@@ -279,6 +281,17 @@ class CodexRunnerPort(Protocol):
         turn_id: Optional[str] = None,
     ) -> StopConfirmation: ...
 
+    def recorded_stop(
+        self,
+        request_id: str,
+        attempt_id: str,
+        lease_id: str,
+        generation: int,
+        pool: Optional[str],
+        thread: Optional[str],
+        turn: Optional[str],
+    ) -> StopConfirmation: ...
+
     def interrupt_turn(
         self,
         *,
@@ -287,4 +300,6 @@ class CodexRunnerPort(Protocol):
         generation: int,
         thread_id: Optional[str] = None,
         turn_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        attempt_id: Optional[str] = None,
     ) -> StopConfirmation: ...
