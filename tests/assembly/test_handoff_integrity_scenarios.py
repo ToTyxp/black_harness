@@ -238,7 +238,9 @@ class WorkerAndTransportScenarios(_HandoffBase):
         (Path(request.cwd) / "feature.txt").write_text("done\n")
         return complete(request, "feature.txt")
 
-    def run_launched_job(self, host, branch, ticket):
+    def run_launched_job(self, host, branch, submitted):
+        ticket, = submitted["tickets"]
+        self.assertEqual(submitted["run_id"], ticket["run_id"])
         host.Popen.assert_called_once()
         with patch.object(bbx_job_host, "build_runtime", return_value=self.runtime):
             self.assertEqual(bbx_job_host.main(host.Popen.call_args.args[0][3:]), 0)
@@ -262,8 +264,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
                         "submit", "--branch", branch, "--request-id", suffix,
                         "--allow", "feature.txt", "--verify-cmd", "test -s feature.txt", *options,
                     )
-                    ticket, = submitted["tickets"]
-                    waited = self.run_launched_job(host, branch, ticket)
+                    waited = self.run_launched_job(host, branch, submitted)
                 run.assert_called_once()
                 self.assertEqual(run.call_args.kwargs["request_id"], suffix)
                 turn = run.call_args.args[0]
@@ -347,7 +348,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
             self.assertTrue(replay["ok"])
             self.assertIs(replay["replayed"], True)
             self.assertEqual(replay["tickets"], first["tickets"])
-            self.run_launched_job(host, TRUNK, ticket)
+            self.run_launched_job(host, TRUNK, first)
             run.assert_called_once()
             host.Popen.assert_called_once()
         self.assertEqual(log.read_bytes(), b"")
@@ -649,7 +650,7 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         ))
         self.assertEqual(findings, [])
         self.assertLess(cpu_elapsed, 0.080)
-        self.assertLess(wall_elapsed, 0.500)
+        self.assertLess(wall_elapsed, 0.080)
 
         root = self.tmp / "negative"
         for directory in ("contracts", "assembly", "boxes/sample", "boxes/observer_ui"):
