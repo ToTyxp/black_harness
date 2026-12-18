@@ -46,6 +46,22 @@ def takeover(repo, state, branch, draft_sha):
     return _merge_branch_to_base(repo, state, branch, draft_sha, cleanup=False, subbranch=True, takeover=True)
 
 
+def _require_parent_clear(state, dest, delegation):
+    if not delegation or delegation.state != "ACTIVE":
+        leases.require_clear(state, dest, "merge")
+        return
+    # Only an active, scope-audited delivery can coexist with disjoint siblings.
+    if leases.open_for(state, dest):
+        raise BbxError("merge", "OPEN_LEASES", dest)
+    for sibling in _delegations.for_parent(state, dest):
+        if sibling.state != "ACTIVE" or sibling.delegation_id == delegation.delegation_id:
+            continue
+        if (sibling.parent_instance_id != delegation.parent_instance_id
+                or sibling.parent_contract_version != delegation.parent_contract_version
+                or any(leases.patterns_overlap(a, b) for a in delegation.write_scope for b in sibling.write_scope)):
+            raise BbxError("merge", "OPEN_LEASES", dest)
+
+
 def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch, confirm=None, takeover=False):
     target = child_ref(branch)
     verified = parse_commit_oid(verified_sha, phase="merge")
@@ -92,8 +108,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
                     _finish_merge(repo, state, path, pending_path, row)
             leases.require_clear(state, target, "merge")
             if subbranch:
-                leases.require_clear(state, dest, "merge",
-                                     exclude_delegation=delegation.delegation_id if delegation else None)
+                _require_parent_clear(state, dest, delegation)
             snapshot = load_branch_snapshot(state, target)
             if approved is not None and approved != snapshot:
                 raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)

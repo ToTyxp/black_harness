@@ -2,18 +2,48 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _jj_backend
-from boxes.worktree_occ._state import State, file_lock
+from boxes.worktree_occ._state import State, file_lock, write_json
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, complete
 from vocab import BbxError
 
 
 class OccBranchSnapshotExam(OccTestBase):
+    def test_legacy_dep_name_remains_an_ordinary_child_across_snapshot_writes(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        parent = engine.branch_configure(self.repo, "plan", BranchContract())
+        branch = "feat/plan--dep-update"
+        target = _delivery.child_ref(branch)
+        state = self.repo_state
+        checkout = _delivery.child_path(state, target)
+        command(self.repo, "worktree", "add", "-b", branch, str(checkout), parent.target_ref)
+        path = _delivery._instance_path(state, target)
+        record = {"target_ref": target, "instance_id": "inst_legacy", "contract_version": 2,
+                  "contract": {"base_ref": parent.target_ref, "goal": "Update", "gate": "test -f base.txt"}}
+        write_json(path, {**record, "contract": {**record["contract"], "delegation_depth": 1}})
+        with self.assertRaises(BbxError) as damaged:
+            engine.status(self.repo)
+        self.assertEqual(damaged.exception.code, "BAD_BRANCH_SNAPSHOT")
+
+        write_json(path, record)
+        rows = {row["branch"]: row for row in engine.status(self.repo)["branches"]}
+        self.assertEqual(rows[branch]["instance_id"], "inst_legacy")
+        self.assertIn({"target_ref": target, "instance_id": "inst_legacy", "reclaimable": False},
+                      engine.gc(self.repo, apply=True)["branches"])
+        self.assertEqual(json.loads(path.read_bytes()), record)
+        self.assertIsNone(engine.active_branch(self.repo, branch).contract.delegation_id)
+        engine.merge_branch(self.repo, branch, self.base)
+        self.assertEqual(_delivery.load_branch_snapshot(state, target).merged_verified_sha, self.base)
+        with self.assertRaises(BbxError) as denied:
+            engine.branch_configure(self.repo, "plan--dep-new", BranchContract(base_ref=parent.target_ref))
+        self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
+
     def test_cow_checkout_has_independent_files_and_objects(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         (self.repo / "base.txt").write_text("local edit\n", encoding="utf-8")

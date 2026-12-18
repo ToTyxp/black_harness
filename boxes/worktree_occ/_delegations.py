@@ -108,12 +108,18 @@ def lookup(state, target):
 
 
 def require_active_branch(state, target, *, run=None, scope=None):
-    if "--dep-" not in target and not (run and run.get("branch_contract", {}).get("delegation_id")):
+    run_key = run.get("branch_contract", {}).get("delegation_id") if run else None
+    if "--dep-" not in target and not run_key:
         return None
-    lease = lookup(state, target)
+    snapshot = _delivery.load_branch_snapshot(state, target)
+    if not snapshot:
+        raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
+    if not snapshot.contract.delegation_id and not run_key:
+        return None
+    lease = for_child(state, snapshot)
     if (lease.state != "ACTIVE"
             or run is not None and (run["instance_id"] != lease.child_instance_id
-                                    or run["branch_contract"]["delegation_id"] != lease.delegation_id
+                                    or run_key != lease.delegation_id
                                     or run.get("delegation_generation") != lease.generation)):
         raise BbxError("delegate", "DELEGATION_REVOKED", target)
     if scope is not None and not is_subscope(scope, lease.write_scope):

@@ -52,7 +52,9 @@ def _run_state(run, current_instance):
     return "active"
 
 
-def _delegation_summary(lease, children):
+def _delegation_summary(lease, leases):
+    children = [row for row in leases if row.get("branch") == lease.child_branch
+                and row.get("instance_id") == lease.child_instance_id]
     return {
         "delegation_id": lease.delegation_id, "generation": lease.generation,
         "parent_branch": lease.parent_branch, "child_branch": lease.child_branch,
@@ -152,7 +154,7 @@ def _observer_lease(lease):
         return None
     if not isinstance(lease.get("lease_id"), str) or not lease["lease_id"]:
         raise ValueError("Missing lease identity")
-    row = {key: lease[key] for key in ("lease_id", "state", "branch", "run_id", "slice_id")
+    row = {key: lease[key] for key in ("lease_id", "state", "branch", "instance_id", "run_id", "slice_id")
            if isinstance(lease.get(key), str)}
     if type(lease.get("generation")) is int:
         row["generation"] = lease["generation"]
@@ -242,8 +244,7 @@ def _observer_status(repo, limit):
                     lease = _delegations.decode(record)
                     if lease.delegation_id != path.stem:
                         raise ValueError("Mismatched delegation identity")
-                    children = [row for row in result["leases"] if row.get("branch") == lease.child_branch]
-                    yield (lease.state == "ACTIVE", mtime_ns), _delegation_summary(lease, children)
+                    yield (lease.state == "ACTIVE", mtime_ns), _delegation_summary(lease, result["leases"])
                 else:
                     row = _observer_merge(record, mtime_ns)
                     yield (row["merged_at"], mtime_ns), row
@@ -257,4 +258,6 @@ def _observer_status(repo, limit):
         result["delegations"] = [row for _, row in nlargest(limit, summaries("delegations"), key=lambda item: item[0])]
     result["leases"].sort(key=lambda row: row["state"] != "UNKNOWN")
     result["leases"] = result["leases"][:limit]
+    for row in result["leases"]:
+        row.pop("instance_id", None)
     return result

@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _delegations, _delivery, _git, _lease_state, _merge
+from boxes.worktree_occ import WorktreeOccEngine, _delegations, _delivery, _git, _jj_backend, _lease_state, _merge
 from boxes.worktree_occ._state import file_lock, write_json
 from contracts.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -696,6 +696,13 @@ class DelegationExam(OccTestBase):
         commit_paths(checkout, f"Write {name}", name)
         return _git.head(checkout)
 
+    def submit_worker(self, branch, scope):
+        spec = {"slice_id": "work", "intent": "Write one file", "scope": {"allowed": [scope]},
+                "verify_cmd": self.contract.gate}
+        with patch.object(_jj_backend, "require_version"):
+            ticket, = self.engine.submit(self.repo, branch=branch, request_id="worker", slices=[spec])["tickets"]
+        return ticket
+
     def test_open_binds_protection_budget_and_scope_and_forbids_reconfiguration(self):
         with self.assertRaises(BbxError):
             self.delegate(max_parallel=3)
@@ -753,13 +760,16 @@ class DelegationExam(OccTestBase):
         tip = self.change(child, "src/a")
         self.engine.abort_delegation(self.repo, branch=child)
         path = _delivery._instance_path(self.repo_state, _delivery.child_ref(child))
-        snapshot = json.loads(path.read_bytes())
-        del snapshot["contract"]["delegation_id"]
-        write_json(path, snapshot)
-        self.assertIsNone(self.binding(child))
-        with self.assertRaises(BbxError) as rejected:
-            self.engine.merge_branch(self.repo, child, tip)
-        self.assertEqual(rejected.exception.code, "BAD_BRANCH_SNAPSHOT")
+        original = path.read_bytes()
+        for fields in (("delegation_id",), ("delegation_id", "delegation_depth", "allowed_scope")):
+            snapshot = json.loads(original)
+            for key in fields:
+                del snapshot["contract"][key]
+            write_json(path, snapshot)
+            self.assertIsNone(self.binding(child))
+            with self.assertRaises(BbxError) as rejected:
+                self.engine.merge_branch(self.repo, child, tip)
+            self.assertEqual(rejected.exception.code, "BAD_BRANCH_SNAPSHOT")
         self.assertEqual(_git.head(self.parent), self.base)
 
     def test_takeover_checks_draft_ref_and_parent_instance(self):
@@ -793,10 +803,72 @@ class DelegationExam(OccTestBase):
         result = self.engine.shrink_delegation(self.repo, branch=child, allow=["src/a", "src/lib/**"])
         self.assertEqual(result["generation"], 1)
         self.assertEqual(self.engine.active_branch(self.repo, child).contract.allowed_scope, ("src/a", "src/lib/**"))
-        self.delegate(deputy="two", allow=["docs/**"])
-        with self.assertRaises(BbxError) as blocked:
-            self.engine.merge_branch(self.repo, child, _git.head(wt))
+        sibling = self.delegate(deputy="two", allow=["docs/**"])["child_branch"]
+        self.engine.merge_branch(self.repo, child, _git.head(wt))
+        self.assertEqual(self.binding(sibling).delegation_state, "ACTIVE")
+        self.assertEqual(self.binding("plan").active_delegation_scopes, ("docs/**",))
+
+    def test_disjoint_delegations_merge_in_order_before_parent_review(self):
+        first = self.delegate(allow=["src/a"])["child_branch"]
+        second = self.delegate(deputy="two", allow=["src/b"], gate="test -f src/a && test -f src/b")["child_branch"]
+        one = self.change(first, "src/a")
+        two = self.change(second, "src/b")
+        self.engine.merge_branch(self.repo, first, one)
+        self.assertEqual(_git.head(self.parent), one)
+        self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/b",))
+        with self.assertRaises(BbxError) as blocked, self.engine.open_branch_review(self.repo, "plan"):
+            self.fail("Review opened with an active delegation")
         self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+        with self.assertRaises(BbxError) as blocked:
+            self.engine.merge_main(self.repo, "plan", one)
+        self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+        self.engine.merge_branch(self.repo, second, two)
+        self.assertEqual(self.binding("plan").active_delegation_scopes, ())
+        self.assertEqual([self.binding(branch).delegation_state for branch in (first, second)], ["ABSORBED"] * 2)
+        with self.engine.open_branch_review(self.repo, "plan") as review:
+            self.assertEqual([row.verified_sha for row in review.merged_children], [one, two])
+            self.assertTrue(review.merged_children_chain_valid)
+
+    def test_disjoint_siblings_do_not_exempt_open_parent_slices(self):
+        child = self.delegate(allow=["src/a"])["child_branch"]
+        self.delegate(deputy="two", allow=["src/b"])
+        self.submit_worker("plan", "src/c")
+        with self.assertRaises(BbxError) as blocked:
+            self.engine.merge_branch(self.repo, child, self.base)
+        self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+
+    def test_merge_rechecks_sibling_scope_after_unlocked_gate(self):
+        child = self.delegate(allow=["src/a"])["child_branch"]
+        sibling = self.delegate(deputy="two", allow=["src/b"])["child_branch"]
+        tip = self.change(child, "src/a")
+        state = self.repo_state
+
+        def corrupt_scope(*_):
+            lease = _delegations.lookup(state, _delivery.child_ref(sibling))
+            _delegations._save(state, replace(lease, write_scope=("SRC/**",)))
+            return 0
+
+        with self.verifier(side_effect=corrupt_scope) as gate, self.assertRaises(BbxError) as blocked:
+            self.engine.merge_branch(self.repo, child, tip)
+        gate.assert_called_once()
+        self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+        self.assertEqual(_git.head(self.parent), self.base)
+
+    def test_reused_delegation_branch_counts_workers_only_for_their_instance(self):
+        old = self.delegate()
+        branch = old["child_branch"]
+        self.engine.merge_branch(self.repo, branch, self.base, cleanup=True)
+        new = self.delegate()
+        self.assertEqual(new["child_branch"], branch)
+        self.assertNotEqual(new["child_instance_id"], old["child_instance_id"])
+        ticket = self.submit_worker(branch, "src/a")
+        _lease_state.pool_lost(self.repo_state, "pool", ticket["lease_id"])
+        parent = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == "feat/plan")
+        observer = self.engine.observer_status(self.repo)
+        self.assertNotIn("instance_id", observer["leases"][0])
+        for rows in (parent["delegations"], observer["delegations"]):
+            counts = {row["delegation_id"]: (row["open_child_leases"], row["unknown_child_leases"]) for row in rows}
+            self.assertEqual(counts, {old["delegation_id"]: (0, 0), new["delegation_id"]: (1, 1)})
 
     def test_takeover_pins_only_committed_draft_and_recovers_publication(self):
         child = self.delegate(gate="exit 9")["child_branch"]

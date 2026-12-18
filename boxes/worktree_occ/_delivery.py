@@ -29,6 +29,7 @@ _REVIEW_EVIDENCE_FIELDS = (
 )
 _REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
 _CHILD_EVIDENCE_FIELDS = ("changed_files", "review_out_path", "merge_parents")
+_DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
 
 
 def read_pins(repo, tip, inputs):
@@ -129,8 +130,14 @@ def _read_branch_snapshot(state, path):
                 or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
             raise ValueError("Invalid branch instance identity")
         contract = record.get("contract", {})
-        if ("--dep-" in target) != bool(contract.get("delegation_id")):
-            raise ValueError("Missing or misplaced delegation binding")
+        if "--dep-" in target and not contract.get("delegation_id"):
+            # Ordinary children can predate the reserved name. A recorded delegation
+            # remains bound to its instance even if all three fields are stripped.
+            if (not contract or any(key in contract for key in _DELEGATION_FIELDS)
+                    or any(row["child_instance_id"] == identity for row in state.records("delegations"))):
+                raise ValueError("Missing delegation binding")
+        elif "--dep-" not in target and contract.get("delegation_id"):
+            raise ValueError("Misplaced delegation binding")
         coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
         if coordinator not in BRANCH_COORDINATORS:
             raise ValueError("Invalid branch coordinator")
@@ -191,6 +198,10 @@ def load_branch_snapshot(state, target):
 
 def save_branch_snapshot(state, snapshot):
     record = asdict(snapshot)
+    # Preserve the ordinary contract shape across gate, review and merge writes.
+    if "--dep-" in snapshot.target_ref and not snapshot.contract.delegation_id:
+        for key in _DELEGATION_FIELDS:
+            del record["contract"][key]
     # Older readers unpack review rows directly and ignore extra snapshot keys.
     record["review_evidence"] = {
         str(review["round"]): {**{key: review[key] for key in _REVIEW_BINDING},
