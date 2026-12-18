@@ -18,7 +18,7 @@ def relay_verdict(req: HostToolRequest, identity: SessionIdentity,
         request = json.loads(req.last_user_input)
         action, prompt = request["bbx_relay"], request["lock"]
         lock = authenticate(HostToolRequest("invoke_subagent", last_user_input=prompt)).lock
-        if not lock or Path(lock.repo).resolve() != Path(req.cwd or req.workspace).resolve():
+        if not lock or lock.role != "squad_lead" or Path(lock.repo).resolve() != Path(req.cwd or req.workspace).resolve():
             return denied
         status = binding.resolve_child_worktree(Path(lock.repo), lock.branch)
         if not status or not status.registered or normalize_protected_globs(status.protect) != lock.protect:

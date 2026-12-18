@@ -14,7 +14,9 @@ import re
 import stat
 import unicodedata
 
-from contracts.guard_contract import HostToolRequest, SessionIdentity, SubagentLock, TurnSandboxPolicy, get_guard_policy
+from contracts.guard_contract import (
+    HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy, get_guard_policy,
+)
 from contracts.json_strict import load_json_strict
 from contracts.worktree_contract import REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
@@ -39,8 +41,10 @@ SLICE_WORKTREE_WRITE_DENY = (
 _LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
 _LOCK_PROTECT = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|(?:\[(?:\[|[^\s\[\]]+)\]|[^\s\[\]"'])+)"""
 _LOCK = re.compile(
-    r"\[SUBAGENT_LOCK\s+role=squad_lead"
-    rf"\s+branch=(?P<branch>{_LOCK_PATH})\s+repo=(?P<repo>{_LOCK_PATH})"
+    r"\[SUBAGENT_LOCK\s+role=(?P<role>squad_lead|deputy)"
+    rf"\s+branch=(?P<branch>{_LOCK_PATH})"
+    rf"(?:\s+parent=(?P<parent>{_LOCK_PATH})\s+delegation=(?P<delegation>[^\s\]]+)\s+gen=(?P<gen>[1-9][0-9]*))?"
+    rf"\s+repo=(?P<repo>{_LOCK_PATH})"
     rf"(?:\s+protect=(?P<protect>{_LOCK_PROTECT}))?\](?=\s|<|$)"
 )
 _HOST_SYSTEM_PREAMBLE = (
@@ -95,15 +99,28 @@ def matches_protected_globs(rel_path: str, patterns: tuple[str, ...]) -> bool:
 
 
 def _parse_lock(match: re.Match[str]) -> SubagentLock:
-    branch = parse_branch_ref(_lock_path(match["branch"]))
+    branch = parse_branch_ref(_lock_path(match["branch"])).removeprefix("refs/heads/")
     repo = _lock_path(match["repo"])
     if (
-        not branch.startswith("refs/heads/feat/") or not os.path.isabs(repo)
+        not branch.startswith("feat/") or not os.path.isabs(repo)
         or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
     ):
-        raise ValueError("Invalid squad lead lock")
+        raise ValueError("Invalid branch lock")
     protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
-    return SubagentLock("squad_lead", repo=repo, branch=branch.removeprefix("refs/heads/"), protect=protect)
+    if match["role"] == "squad_lead":
+        if match["parent"] or "--dep-" in branch:
+            raise ValueError("Squad leads cannot hold delegation locks")
+        return SubagentLock("squad_lead", repo=repo, branch=branch, protect=protect)
+    if not match["parent"] or "\x00" in match["delegation"]:
+        raise ValueError("Missing delegation binding")
+    parent = parse_branch_ref(_lock_path(match["parent"])).removeprefix("refs/heads/")
+    prefix, _, deputy = branch.partition("--dep-")
+    if parent != prefix or "--dep-" in deputy or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
+        raise ValueError("Invalid delegation branch")
+    return SubagentLock(
+        "deputy", repo=repo, branch=branch, protect=protect, parent_branch=parent,
+        delegation_id=match["delegation"], generation=int(match["gen"]),
+    )
 
 
 def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:
@@ -130,6 +147,7 @@ def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | No
 
 
 def _authenticate_transcript(path: str) -> SessionIdentity:
+    coordinator = None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -154,17 +172,20 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
                     raise ValueError("Invalid transcript content")
                 identity = _identity_from_input(content, user_input=kind == "USER_INPUT")
                 if identity is not None:
-                    return identity
+                    if identity.kind != "coordinator":
+                        return identity
+                    # A host preamble can precede the initial subagent message.
+                    coordinator = identity
     except (OSError, ValueError, RecursionError):
         return SessionIdentity("untrusted", reason="Session transcript is unreadable or malformed.")
-    return SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
+    return coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
 
 
 def authenticate(req: HostToolRequest) -> SessionIdentity:
     transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
-    if transcript is not None and transcript.kind != "untrusted":
+    if transcript is not None and transcript.kind == "locked":
         return transcript
-    direct = _identity_from_input(req.last_user_input, user_input=transcript is None)
+    direct = _identity_from_input(req.last_user_input, user_input=transcript is None or transcript.kind == "coordinator")
     return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
 
 
@@ -235,6 +256,22 @@ def touches_protected_globs(raw: str, root: str, patterns: tuple[str, ...]) -> b
         for path in _path_variants(raw, within_root=nominal)
         for base in (nominal, real) if within(path, base)
     )
+
+
+@dataclass(frozen=True)
+class BranchWriteScope:
+    role: SubagentRole = "squad_lead"
+    protect: tuple[str, ...] = ()
+    allowed: tuple[str, ...] = ()
+
+    def outside_allow(self, raw: str, root: str) -> bool:
+        if self.role != "deputy":
+            return False
+        # Both the requested name and its resolved destination must be leased.
+        return not strict_child(raw, root) or any(
+            not matches_protected_globs(os.path.relpath(resolve(raw), resolve(root)), self.allowed)
+            for resolve in (os.path.abspath, os.path.realpath)
+        )
 
 
 def mutation_descendants(raw: str) -> Iterator[str]:
