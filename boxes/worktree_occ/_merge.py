@@ -1,7 +1,7 @@
 """Publish gated children to their parent and reviewed trunks to main."""
 
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,14 +10,14 @@ from time import monotonic
 from contracts.worktree_contract import BranchInstanceSnapshot, MergedChildRecord, MergeConfirmation
 from vocab import BbxError, parse_commit_oid, parse_run_id
 
-from . import _git as g, _lease_state as leases, _verify
+from . import _delegations, _git as g, _lease_state as leases, _verify
 from ._delivery import (
     _branch_runs, _clean_child_checkout, _finish_landing, _finish_merge, _included_pending_merges,
-    _merge_owner, _unsealed_branch, child_ref, load_branch_snapshot, registered_child, save_branch_snapshot,
+    _merge_owner, _unsealed_branch, child_ref, load_branch_snapshot, read_pins, registered_child, save_branch_snapshot,
 )
 from ._review import _aligned_review, _parent_objective, _plan_sha256, review_status
 from ._state import read_json, write_json
-from .hooks.rules import fold, matches
+from .hooks.rules import check_path, fold, matches
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class _ChildGate:
     checkout: Path
     verified: str
     current: str
+    landing: str | None = field(default=None, compare=False)
 
 
 def _elapsed_ms(start):
@@ -41,22 +42,39 @@ def merge_branch(repo, state, branch, verified_sha, *, cleanup=False):
     return _merge_branch_to_base(repo, state, branch, verified_sha, cleanup=cleanup, subbranch=True)
 
 
-def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch, confirm=None):
+def takeover(repo, state, branch, draft_sha):
+    return _merge_branch_to_base(repo, state, branch, draft_sha, cleanup=False, subbranch=True, takeover=True)
+
+
+def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch, confirm=None, takeover=False):
     target = child_ref(branch)
     verified = parse_commit_oid(verified_sha, phase="merge")
     approved = gated = None
     gate_ms = 0
     while True:
         with state.policy_lock(), ExitStack() as locks:
-            leases.require_clear(state, target, "merge")
             snapshot = load_branch_snapshot(state, target)
             records = state.subdir("merges", create=True)
             paths = _merge_records(records, target, snapshot.instance_id if snapshot else None,
                                    verified, g.ref_oid(repo, target))
             prior = paths[2] or paths[3] or {}
             dest = snapshot.contract.base_ref if snapshot else prior.get("dest_ref", g.MAIN_REF)
-            if subbranch:
-                leases.require_clear(state, dest, "merge")
+            delegation = None
+            if takeover:
+                delegation = _delegations.lookup(state, target)
+                if (delegation.state != "ESCALATED" or delegation.takeover_oid
+                        or delegation.frozen_draft_sha != verified_sha
+                        or g.ref_oid(repo, _delegations.draft_ref(delegation)) != verified):
+                    raise BbxError("delegate", "DRAFT_MISMATCH", target)
+            elif snapshot and snapshot.contract.delegation_id:
+                delegation = _delegations.for_child(state, snapshot)
+                if delegation.state != "ABSORBED" or not prior:
+                    _delegations.require_active_branch(state, target)
+            if prior and bool(prior.get("takeover")) != takeover:
+                raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+            if prior and delegation and (prior.get("delegation_id") != delegation.delegation_id
+                                         or prior.get("delegation_generation") != delegation.generation):
+                raise BbxError("merge", "DELEGATION_MISMATCH", target)
             if subbranch and not dest.startswith("refs/heads/feat/"):
                 raise BbxError("merge", "NOT_A_SUBBRANCH", target)
             if not subbranch and dest != g.MAIN_REF:
@@ -72,17 +90,25 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
             for path, pending_path, row in pending:
                 if pending_path != paths[1]:
                     _finish_merge(repo, state, path, pending_path, row)
+            leases.require_clear(state, target, "merge")
+            if subbranch:
+                leases.require_clear(state, dest, "merge",
+                                     exclude_delegation=delegation.delegation_id if delegation else None)
             snapshot = load_branch_snapshot(state, target)
             if approved is not None and approved != snapshot:
                 raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)
             result = _merge_into(repo, state, target, dest, verified, runs, paths=paths, cleanup=cleanup,
-                                 snapshot=snapshot, confirmed=approved is not None, gated=gated, gate_ms=gate_ms)
+                                 snapshot=snapshot, confirmed=approved is not None, gated=gated, gate_ms=gate_ms,
+                                 delegation=delegation, takeover=takeover)
             if not isinstance(result, (MergeConfirmation, _ChildGate)):
+                if takeover:
+                    return {"ok": True, **asdict(_delegations.lookup(state, target))}
                 return result
         # Gates and human confirmation run without policy, run or Git ref locks.
         if isinstance(result, _ChildGate):
             started = monotonic()
-            checked = _verify.verify_at(result.checkout, result.child.contract.gate, verified, dest, result.current)
+            checked = _verify.verify_at(result.checkout, result.child.contract.gate,
+                                        result.landing or verified, dest, result.current)
             if not checked["ok"]:
                 raise BbxError("merge", "CHILD_GATE_FAILED", checked["output_tail"] or checked["reason"],
                                details={"gate_result": checked})
@@ -175,6 +201,7 @@ def verified_delivery(repo, state, snapshot, verified_sha):
     target = child_ref(snapshot.target_ref)
     with state.policy_lock():
         leases.require_clear(state, target, "delivery")
+        _delegations.require_active_branch(state, target)
         active = _unsealed_branch(repo, state, target)
         if (active.instance_id != snapshot.instance_id or active.coordinator != snapshot.coordinator
                 or active.contract_version != snapshot.contract_version or active.contract != snapshot.contract):
@@ -198,13 +225,27 @@ def _protect(paths, patterns):
             raise BbxError("merge", "GIT_FENCE_DENY", f"Protected path: {path}")
 
 
-def _child_delta(repo, current, verified, patterns):
-    base = g.line(repo, "merge-base", current, verified)
+def _child_delta(repo, request, patterns, delegation):
+    current, verified, parent = request.current, request.verified, request.parent
+    if delegation:
+        base = delegation.base_sha
+        if (delegation.parent_instance_id != parent.instance_id
+                or delegation.parent_contract_version != parent.contract_version
+                or g.line(repo, "merge-base", "--all", current, verified) != base):
+            raise BbxError("merge", "DELEGATION_MISMATCH", request.child.target_ref)
+        read_pins(repo, current, delegation.read_pins)
+    else:
+        base = g.line(repo, "merge-base", current, verified)
     files = g.diff_paths(repo, base, verified)
-    _protect(files, patterns)
+    if delegation:
+        paths = _delegations.touched(repo, base, verified, files)
+        _audit_paths(paths, parent, delegation)
+    else:
+        paths = files
+        _protect(files, patterns)
     if current != base:
         parent_paths = set(map(fold, g.diff_paths(repo, base, current)))
-        overlap = sorted(path for path in files if fold(path) in parent_paths)
+        overlap = sorted(path for path in paths if fold(path) in parent_paths)
         if overlap:
             raise BbxError("merge", "MERGE_OVERLAP_REQUIRES_SYNC", ", ".join(overlap),
                            details={"overlap_files": overlap})
@@ -225,7 +266,16 @@ def _merge_commit(repo, current, verified, target, patterns):
                   tree, "-p", current, "-p", verified, "-m", f"Merge {target}")
 
 
-def _prepare_child(repo, state, request, pending, gated, gate_ms):
+def _audit_paths(paths, parent, lease):
+    scope = {"allowed": lease.write_scope, "protected": parent.contract.protect + lease.protect}
+    try:
+        for path in paths:
+            check_path(path, scope)
+    except ValueError as exc:
+        raise BbxError("merge", "GIT_FENCE_DENY", str(exc)) from exc
+
+
+def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, takeover):
     child, parent = request.child, request.parent
     current, verified = request.current, request.verified
     if gated is not None and request != gated:
@@ -239,12 +289,15 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms):
         raise BbxError("merge", "CHILD_GATE_FAILED", "Child gate is required")
     started = monotonic()
     patterns = tuple(map(fold, parent.contract.protect + child.contract.protect))
-    files, fast_forward = _child_delta(repo, current, verified, patterns)
-    review = _fresh_review(repo, child, verified, current, parent)
+    files, fast_forward = _child_delta(repo, request, patterns, delegation)
+    # A Plan child carrying unreviewed descendants must carry that fact to its own parent.
+    review = None
+    if not delegation and all(row.review_passed for row in child.merged_children):
+        review = _fresh_review(repo, child, verified, current, parent)
     cached = child.gate_verified_sha == verified and child.gate_verified_contract_version == child.contract_version
-    if not cached and not review and gated is None:
+    if not delegation and not cached and not review and gated is None:
         return request
-    if gated is not None:
+    if gated is not None and not delegation:
         save_branch_snapshot(state, replace(child, gate_verified_sha=verified,
                                             gate_verified_contract_version=child.contract_version))
     if pending:
@@ -256,8 +309,16 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms):
         if not matches_source:
             raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
         _protect(g.diff_paths(repo, current, after), patterns)
+    elif gated and gated.landing:
+        after = gated.landing
     else:
         after = verified if fast_forward else _merge_commit(repo, current, verified, child.target_ref, patterns)
+    if delegation:
+        _audit_paths(g.diff_paths(repo, current, after), parent, delegation)
+        if not takeover and gated is None:
+            return replace(request, landing=after)
+        if gated and gated.landing != after:
+            raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
     row = MergedChildRecord(
         child.target_ref, child.instance_id, verified, current, after, review is not None,
         parent_instance_id=parent.instance_id, parent_contract_version=parent.contract_version,
@@ -288,7 +349,8 @@ def _dispositions(repo, state, runs, identity, verified):
     return dispositions
 
 
-def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup, snapshot, confirmed, gated, gate_ms):
+def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup, snapshot, confirmed, gated, gate_ms,
+                delegation, takeover):
     path, pending_path, previous, pending = paths
     cleanup = cleanup or bool(pending and pending.get("cleanup"))
     record = previous or pending
@@ -307,16 +369,18 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         return _finish_merge(repo, state, path, pending_path, record, cleanup=cleanup)
     if previous or (pending and pending["main_before"] != current):
         raise BbxError("merge", "BASE_MOVED" if subbranch else "MAIN_MOVED", verified)
-    if g.ref_oid(repo, target) != verified:
+    source = _delegations.draft_ref(delegation) if takeover else target
+    if g.ref_oid(repo, source) != verified:
         raise BbxError("merge", "CHILD_SHA_MISMATCH", target)
-    if snapshot is None or (child_wt := _clean_child_checkout(repo, state, target, verified)) is None:
+    child_wt = repo if takeover else _clean_child_checkout(repo, state, target, verified)
+    if snapshot is None or child_wt is None:
         raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
     identity = snapshot.instance_id
     after = verified
     if subbranch:
         parent = _registered_parent(repo, state, snapshot, dest_ref)
         request = _ChildGate(snapshot, parent, child_wt, verified, current)
-        prepared = _prepare_child(repo, state, request, pending, gated, gate_ms)
+        prepared = _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, takeover)
         if isinstance(prepared, _ChildGate):
             return prepared
         row, timing = prepared
@@ -340,8 +404,11 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         for field in ("changed_files", "merge_parents"):
             evidence[field] = list(evidence[field])
         record.update(parent_instance_id=parent.instance_id, merged_child=evidence, timing=timing)
+    if delegation:
+        record.update(delegation_id=delegation.delegation_id, delegation_generation=delegation.generation,
+                      takeover=takeover)
     started = monotonic()
-    g.advance(repo, dest_ref, current, after, verify=((target, verified),),
+    g.advance(repo, dest_ref, current, after, verify=((source, verified),),
               recovering=bool(pending), require_checkout=True,
               record=lambda: write_json(pending_path, {**record, "cleanup": cleanup}))
     if subbranch:

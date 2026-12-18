@@ -12,7 +12,7 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError
 
-from . import _delivery as delivery, _git as g, _lease_state, _review
+from . import _delegations, _delivery as delivery, _git as g, _lease_state, _review
 from ._state import read_json_with_mtime
 
 
@@ -50,6 +50,17 @@ def _run_state(run, current_instance):
     if run.get("partial_landed"):
         return "partial"
     return "active"
+
+
+def _delegation_summary(lease, children):
+    return {
+        "delegation_id": lease.delegation_id, "generation": lease.generation,
+        "parent_branch": lease.parent_branch, "child_branch": lease.child_branch,
+        "state": lease.state, "write_scope": list(lease.write_scope),
+        "frozen_draft_sha": lease.frozen_draft_sha, "merged_oid": lease.merged_oid,
+        "takeover_oid": lease.takeover_oid, "open_child_leases": len(children),
+        "unknown_child_leases": sum(row["state"] == "UNKNOWN" for row in children),
+    }
 
 
 def _repository_status(repo, state):
@@ -93,6 +104,11 @@ def _repository_status(repo, state):
     runs = [row for _, row in nlargest(STATUS_RUNS_LIMIT, run_summaries(), key=lambda entry: entry[0])]
     merges = [row for _, row in nlargest(STATUS_RUNS_LIMIT, merge_summaries(), key=lambda entry: entry[0])]
     branches = []
+    delegations = {}
+    for record in state.records("delegations"):
+        lease = _delegations.decode(record)
+        children = leases.get(delivery.child_ref(lease.child_branch), ())
+        delegations.setdefault(lease.parent_instance_id, []).append(_delegation_summary(lease, children))
     main = g.ref_oid(repo, g.MAIN_REF)
     for snapshot in delivery.branch_snapshots(state):
         target = snapshot.target_ref
@@ -104,6 +120,7 @@ def _repository_status(repo, state):
             "branch": target.removeprefix("refs/heads/"), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
             "coordinator": snapshot.coordinator, "open_leases": leases.get(target, []),
+            "delegations": delegations.get(snapshot.instance_id, []),
             "frozen_model": contract.frozen_model, "max_effort": contract.max_effort,
             "max_attempts": contract.max_attempts, "max_parallel": contract.max_parallel,
             "deadline_ts": contract.deadline_ts,
@@ -221,14 +238,23 @@ def _observer_status(repo, limit):
                     row, leases = _observer_run(record, mtime_ns)
                     result["leases"].extend(leases)
                     yield (row["updated_at"], mtime_ns), row
+                elif name == "delegations":
+                    lease = _delegations.decode(record)
+                    if lease.delegation_id != path.stem:
+                        raise ValueError("Mismatched delegation identity")
+                    children = [row for row in result["leases"] if row.get("branch") == lease.child_branch]
+                    yield (lease.state == "ACTIVE", mtime_ns), _delegation_summary(lease, children)
                 else:
                     row = _observer_merge(record, mtime_ns)
                     yield (row["merged_at"], mtime_ns), row
-            except (BbxError, OSError, ValueError, OverflowError, RecursionError):
-                result[f"corrupt_{name}"] += 1
+            except (BbxError, OSError, KeyError, ValueError, OverflowError, RecursionError):
+                key = f"corrupt_{name}"
+                result[key] = result.get(key, 0) + 1
 
     for name in (RUN_LOCKS_SUBDIR, "merges"):
         result[name] = [row for _, row in nlargest(limit, summaries(name), key=lambda item: item[0])]
+    if state.subdir("delegations").exists():
+        result["delegations"] = [row for _, row in nlargest(limit, summaries("delegations"), key=lambda item: item[0])]
     result["leases"].sort(key=lambda row: row["state"] != "UNKNOWN")
     result["leases"] = result["leases"][:limit]
     return result

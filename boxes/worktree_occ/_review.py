@@ -48,10 +48,10 @@ def review_status(repo, snapshot, head_sha, base_sha):
         return "CONTRACT_CHANGED"
     if review.reviewed_sha != head_sha:
         return "HEAD_ADVANCED"
+    # A child can append evidence without advancing its parent's tip at any level.
+    if review.merged_child_count != len(snapshot.merged_children):
+        return "UNREVIEWED"
     if snapshot.contract.base_ref == g.MAIN_REF:
-        # A second child can append a report without advancing the trunk tip.
-        if review.merged_child_count != len(snapshot.merged_children):
-            return "UNREVIEWED"
         if not has_frozen_objective_evidence(snapshot.contract, review, snapshot.reviews):
             return "UNREVIEWED"
     # Child reviews bind both tips. The merge checks disjoint paths before reusing them.
@@ -206,6 +206,8 @@ def open_branch_review(repo, state, target):
         child_wt = registered_child(repo, state, target)
         if snapshot is None or child_wt is None:
             raise BbxError("review", "CHILD_WORKTREE_REQUIRED", target)
+        if snapshot.contract.delegation_id:
+            raise BbxError("review", "DELEGATION_REVIEW_DENIED", target)
         if snapshot.merged_verified_sha:
             raise BbxError("review", "BRANCH_INSTANCE_SEALED", target)
         head_sha = g.ref_oid(repo, target)
@@ -278,7 +280,8 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
     with branch_policy(repo, state, review.target_ref):
         leases.require_clear(state, review.target_ref, "review")
         snapshot = load_branch_snapshot(state, review.target_ref)
-        if snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha:
+        if (snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha
+                or snapshot.contract.delegation_id):
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         if (snapshot.contract_version != review.contract_version
                 or snapshot.contract.base_ref != review.base_ref or snapshot.reviews != review.reviews

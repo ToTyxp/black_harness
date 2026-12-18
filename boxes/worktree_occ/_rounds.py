@@ -11,7 +11,7 @@ from contracts.worktree_contract import AUTO_HEALABLE_REASONS
 from vocab import BbxError
 
 from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
-from . import _lease_state as leases
+from . import _delegations, _lease_state as leases
 from ._spec import _require_run_open, item_for, latest, missing_spec, require_open, slice_base, spec_fields
 from ._state import State, directory, write_bytes_atomic
 
@@ -309,13 +309,16 @@ class SliceRounds:
     def _save(self, state, run_id, sid, attempt, *, finished):
         """Reload and compare the active round inside the caller's slice transaction."""
         run = state.run(run_id)
+        _delegations.require_active_branch(state, run["target_ref"], run=run)
         item = item_for(run, sid)
         previous = latest(item)
         if (not previous or previous["round_id"] != attempt["round_id"] or previous["state"] != "started"
                 or previous.get("owner_pid") != attempt.get("owner_pid")):
             raise BbxError("round", "ROUND_CONFLICT", sid)
         if attempt.get("lease_id") and attempt.get("owner_pid"):
-            row = leases.require_owner(run, item, attempt["lease_id"])
+            # The reporting turn is already parked with its peers. Only its loss evidence may settle.
+            lost = finished and attempt["turn"]["pool_exited"] and attempt["turn"]["pool_instance_id"]
+            row = leases.require_owner(run, item, attempt["lease_id"], "UNKNOWN" if lost else "ACTIVE")
             # A new tier reservation supersedes the preceding turn's stop proof.
             if len(attempt.get("attempt_states", {})) > len(previous.get("attempt_states", {})) > 0:
                 row["turn_id"] = None
@@ -401,6 +404,7 @@ class SliceRounds:
                 raise BbxError("run", "INVALID_MODEL", str(exc)) from exc
         with state.slice_transaction(run_id, sid):
             run = state.run(run_id)
+            _delegations.require_active_branch(state, run["target_ref"], run=run)
             if sid in run["slices"]:
                 item = run["slices"][sid]
                 _budget.require_idle(item)
@@ -528,6 +532,7 @@ class SliceRounds:
                 if turn.ok and (turn.worker_state == "completed" or turn.worker_state == "blocked" and turn.deliverables):
                     with state.slice_transaction(run["run_id"], item["slice_id"]):
                         current = state.run(run["run_id"])
+                        _delegations.require_active_branch(state, current["target_ref"], run=current)
                         leases.require_owner(current, current["slices"][item["slice_id"]], attempt["lease_id"])
                     oid = candidate.export(repo, wt, run, item, attempt)
                     attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])

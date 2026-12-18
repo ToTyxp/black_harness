@@ -15,7 +15,7 @@ from contracts.worktree_contract import (
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
 
-from . import _budget, _git as g, _lease_state as leases, _verify
+from . import _budget, _delegations, _git as g, _lease_state as leases, _verify
 from ._candidate_tree import audit, changes, check_tree
 from ._spec import staged_round
 from ._state import directory, read_json, sync_directory, write_json
@@ -129,6 +129,8 @@ def _read_branch_snapshot(state, path):
                 or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
             raise ValueError("Invalid branch instance identity")
         contract = record.get("contract", {})
+        if ("--dep-" in target) != bool(contract.get("delegation_id")):
+            raise ValueError("Missing or misplaced delegation binding")
         coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
         if coordinator not in BRANCH_COORDINATORS:
             raise ValueError("Invalid branch coordinator")
@@ -163,14 +165,22 @@ def _read_branch_snapshot(state, path):
                 and type(gate.get("contract_version")) is int and gate["contract_version"] == version
                 and gate.get("verified_sha") and gate["verified_sha"] == g.ref_oid(state.common, target)):
             gate_sha = gate["verified_sha"]
-        return BranchInstanceSnapshot(
+        snapshot = BranchInstanceSnapshot(
             target, identity, version,
-            _budget.validate(BranchContract(**{**contract, "protect": tuple(scope_patterns(contract.get("protect", ())))})),
+            _budget.validate(BranchContract(**{
+                **contract, "protect": tuple(scope_patterns(contract.get("protect", ()))),
+                "allowed_scope": tuple(scope_patterns(contract.get("allowed_scope", ()))),
+            })),
             tuple(reviews),
             record.get("merged_verified_sha"),
             tuple(_read_children(record)), coordinator=coordinator,
             gate_verified_sha=gate_sha, gate_verified_contract_version=version if gate_sha else None,
         )
+        if snapshot.contract.delegation_id:
+            # A shrink publishes at the lease rename, including after a snapshot-only interruption.
+            scope = _delegations.for_child(state, snapshot).write_scope
+            snapshot = replace(snapshot, contract=replace(snapshot.contract, allowed_scope=scope))
+        return snapshot
     except (AttributeError, BbxError, KeyError, TypeError, ValueError) as exc:
         raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(path)) from exc
 
@@ -239,6 +249,7 @@ def _unsealed_branch(repo, state, target):
 def active_branch(repo, state, target):
     with state.policy_lock():
         snapshot = _unsealed_branch(repo, state, target)
+        _delegations.require_active_branch(state, target)
         if not g.ref_oid(repo, target) or registered_child(repo, state, target) is None:
             raise BbxError("child", "CHILD_WORKTREE_REQUIRED", target)
         return snapshot
@@ -249,6 +260,10 @@ def child(repo, state, target, *, initial_contract=BranchContract(), coordinator
     path = child_path(state, target)
     short = target.removeprefix("refs/heads/")
     current = g.ref_oid(repo, target)
+    if "--dep-" in target and not initial_contract.delegation_id:
+        _delegations.require_active_branch(state, target)
+        if not current:
+            raise BbxError("child", "TARGET_BRANCH_MISSING", target)
     directories = [entry.path for entry in g.worktrees(repo) if entry.branch == target]
     if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
         raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
@@ -260,6 +275,8 @@ def child(repo, state, target, *, initial_contract=BranchContract(), coordinator
         if os.path.lexists(path):
             raise BbxError("child", "CHILD_PATH_OCCUPIED", str(path))
         if current is None:
+            if _delegations.active_scopes(state, target):
+                raise BbxError("child", "OPEN_LEASES", target)
             _delete_branch_snapshot(state, target)
             g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), initial_contract.base_ref)
         else:
@@ -297,6 +314,8 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
         contract = replace(contract, protect=tuple(dict.fromkeys(scope_patterns(contract.protect))))
     except (AttributeError, TypeError, ValueError) as exc:
         raise BbxError("child", "BAD_BRANCH_CONTRACT", str(exc)) from exc
+    if "--dep-" in target or contract.delegation_id or contract.delegation_depth or contract.allowed_scope:
+        raise BbxError("child", "DELEGATION_MANAGED", target)
     with branch_policy(repo, state, target):
         if reset:
             leases.require_clear(state, target, "child")
@@ -310,6 +329,8 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
         _check_base_chain(repo, state, target, base)
         coordinator = _resolve_coordinator(state, previous, base, coordinator, reset)
         contract = replace(contract, base_ref=base)
+        if _delegations.active_scopes(state, target) and (not previous or contract != previous.contract):
+            raise BbxError("child", "OPEN_LEASES", target)
         _, _, _, snapshot = child(repo, state, target, initial_contract=contract, coordinator=coordinator)
         if reset:
             snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=contract, coordinator=coordinator)
@@ -333,6 +354,8 @@ def _check_base_chain(repo, state, target, base):
         if base == g.MAIN_REF:
             return
         seen.add(base.casefold())
+        if "--dep-" in base:
+            raise BbxError("child", "DELEGATION_DEPTH_EXCEEDED", base)
         parent = load_branch_snapshot(state, base)
         if parent is None:
             return
@@ -343,6 +366,7 @@ def _check_base_chain(repo, state, target, base):
 
 
 def _check_instance(state, target, expected):
+    _delegations.require_active_branch(state, target)
     snapshot = load_branch_snapshot(state, target)
     if snapshot is None or snapshot.instance_id != expected:
         raise BbxError("land", "BRANCH_INSTANCE_MISMATCH", target)
@@ -587,6 +611,7 @@ def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
             run = state.run(run_id)
+            _delegations.require_active_branch(state, run["target_ref"], run=run)
             leases.require_manual_publication(run)
             if run["landed"] is not None:
                 _clear_prepared(repo, run)
@@ -705,6 +730,8 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
             state.save_run(run)
     if previous is None:
         write_json(path, receipt)
+    if record.get("delegation_id"):
+        _delegations.finish_merge(state, record)
     snapshot = load_branch_snapshot(state, target)
     identity = snapshot.instance_id if snapshot else None
     if identity == record["instance_id"]:
@@ -775,14 +802,19 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
     def orphaned(target):
         return g.ref_oid(repo, target) is None and all(entry.branch != target for entry in g.worktrees(repo))
 
+    def reserved(snapshot):
+        if snapshot.contract.delegation_id:
+            return _delegations.for_child(state, snapshot).state == "ACTIVE"
+        return bool(_delegations.active_scopes(state, snapshot.target_ref))
+
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref
-        reclaimable = orphaned(target) and not leases.open_for(state, target)
+        reclaimable = orphaned(target) and not leases.open_for(state, target) and not reserved(snapshot)
         inventory["branches"].append({"target_ref": target, "instance_id": snapshot.instance_id,
                                       "reclaimable": reclaimable})
         if apply and reclaimable:
             with state.policy_lock():
                 if (load_branch_snapshot(state, target) == snapshot and orphaned(target)
-                        and not leases.open_for(state, target)):
+                        and not leases.open_for(state, target) and not reserved(snapshot)):
                     _delete_branch_snapshot(state, target)
                     inventory["removed_branches"].append(target)

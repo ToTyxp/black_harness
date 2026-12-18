@@ -15,7 +15,7 @@ from contracts.worktree_contract import (
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
-from . import _budget, _candidate_tree, _jj_backend as jj
+from . import _budget, _candidate_tree, _delegations, _jj_backend as jj
 from . import _lease_state as leases
 from ._leases import LeaseKernel
 from ._rounds import RoundRequest, SliceRounds
@@ -32,13 +32,15 @@ def _ids(run_id, slice_id):
     return parse_run_id(run_id, phase="worktree"), parse_slice_id(slice_id, phase="worktree")
 
 
-class WorktreeOccEngine(LeaseKernel):
+class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
+        validate_verify_command=None,
     ):
         self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease)
         self._fence = git_fence
+        self._validate_verify_command = validate_verify_command
 
     check_budget = staticmethod(_budget.check_budget)
 
@@ -81,6 +83,7 @@ class WorktreeOccEngine(LeaseKernel):
         manifest = _manifest(repo, slices, run_id)
         jj.require_version()
         with delivery.branch_policy(repo, state, target, run_id=run_id):
+            _delegations.require_active_branch(state, target)
             run = state.run(run_id, required=False)
             if run is None:
                 run = self._init_run(repo, state, run_id, target, goal, manifest)
@@ -114,6 +117,7 @@ class WorktreeOccEngine(LeaseKernel):
         if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
             raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
         child_wt, _, base, snapshot = delivery.child(repo, state, target)
+        delegation = _delegations.require_active_branch(state, target)
         if snapshot.merged_verified_sha:
             raise BbxError("batch-init", "BRANCH_INSTANCE_SEALED", target)
         run = {
@@ -123,6 +127,11 @@ class WorktreeOccEngine(LeaseKernel):
             "child_wt": child_wt, "planned_slices": list(manifest), "manifest": manifest, "slices": {},
             "pending_landing": None, "landed": None, "partial_landed": None,
         }
+        if delegation:
+            run["delegation_generation"] = delegation.generation
+            for value in manifest.values():
+                if not _delegations.is_subscope(value["scope"]["allowed"], delegation.write_scope):
+                    raise BbxError("delegate", "OUTSIDE_DELEGATION_SCOPE", target)
         if snapshot.reviews:
             last = snapshot.reviews[-1]
             if last.contract_version == snapshot.contract_version and last.verdict == "ISSUES_FOUND":
@@ -165,6 +174,7 @@ class WorktreeOccEngine(LeaseKernel):
         _, state = g.repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
+            _delegations.require_active_branch(state, run["target_ref"], run=run)
             item = run["slices"].get(slice_id)
             if item and "reservation" in item and not item.get("claimed"):
                 row = item["lease"]
@@ -201,6 +211,7 @@ class WorktreeOccEngine(LeaseKernel):
         repo, state = g.repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
+            _delegations.require_active_branch(state, run["target_ref"], run=run)
             item = item_for(run, slice_id)
             _budget.require_idle(item)
             leases.prepare_manual(run, item)
@@ -266,9 +277,16 @@ class WorktreeOccEngine(LeaseKernel):
             expected = delivery.child_path(state, target)
             snapshot = delivery.load_branch_snapshot(state, target)
             registered = snapshot is not None and delivery.registered_child(repo, state, target) is not None
+            lease = _delegations.for_child(state, snapshot) if snapshot and snapshot.contract.delegation_id else None
             return BranchWorktreeStatus(child_wt=expected, registered=registered,
                                         protect=snapshot.contract.protect if snapshot else (),
-                                        base_ref=snapshot.contract.base_ref if snapshot else g.MAIN_REF)
+                                        base_ref=snapshot.contract.base_ref if snapshot else g.MAIN_REF,
+                                        delegation_id=lease.delegation_id if lease else "",
+                                        delegation_generation=lease.generation if lease else 0,
+                                        delegation_state=lease.state if lease else "",
+                                        delegation_parent_ref=snapshot.contract.base_ref if lease else "",
+                                        allowed_scope=lease.write_scope if lease else (),
+                                        active_delegation_scopes=_delegations.active_scopes(state, target))
         except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):
             return None
 
@@ -284,6 +302,7 @@ class WorktreeOccEngine(LeaseKernel):
             run = state.run(run_id)
             if identity is None or identity != run.get("instance_id") or run.get("target_ref") != target:
                 return False
+            _delegations.require_active_branch(state, target, run=run)
             required = set(map(fold, scope_patterns(required_protect)))
             if slice_patch is not None:
                 sid, patch = slice_patch
@@ -291,6 +310,7 @@ class WorktreeOccEngine(LeaseKernel):
                 if not item["ready"] and "reservation" not in item:
                     return False
                 value = _patched_spec(item, run, patch)
+                _delegations.require_active_branch(state, target, run=run, scope=value["scope"]["allowed"])
                 return _covers_protection(value, required)
             if required:
                 slices = run["slices"]

@@ -14,6 +14,7 @@ from contracts.worktree_contract import (
 from vocab import BbxError, parse_run_id
 
 from . import _budget, _candidate_tree, _delivery, _git as g, _jj_backend as jj, _lease_state as leases, _verify
+from . import _delegations
 from ._rounds import RoundRequest, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
 
@@ -81,6 +82,7 @@ def _load(state, run_id, sid, lease_id):
     if not row or row["lease_id"] != lease_id:
         raise BbxError("lease", "LEASE_MISMATCH", sid)
     leases.require_owner(run, item, lease_id, row["state"])
+    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
     return run, item, row
 
 
@@ -91,6 +93,7 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
     if _budget.parallel_limit_reached(state, run, len(inputs)):
         raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
     occupied = [pattern for row in active for pattern in row.write_scope]
+    occupied.extend(_delegations.active_scopes(state, run["target_ref"]))
     tickets = []
     for sid in run["planned_slices"]:
         item = run["slices"][sid]
@@ -131,11 +134,13 @@ class LeaseKernel:
             raise BbxError("lease", "INVALID_REQUEST", str(exc)) from exc
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="submit")
         with _delivery.branch_policy(repo, state, target, run_id=run_id):
+            _delegations.require_active_branch(state, target)
             for other in state.records("runs"):
                 prior = other.get("request")
                 if prior and prior["request_id"] == request_id:
                     if prior["sha256"] != fingerprint:
                         raise BbxError("lease", "REQUEST_CONFLICT", request_id)
+                    _delegations.require_active_branch(state, target, run=other)
                     warning = state.project_leases(other)
                     return {**prior["receipt"], "replayed": True, "lease_index_warning": warning}
             maximum = 1 if max_attempts is None else max_attempts
@@ -301,6 +306,7 @@ class LeaseKernel:
         wanted = set(lease_ids)
         deadline = monotonic() + timeout_sec
         while True:
+            _delegations.require_active_branch(state, target)
             expired = monotonic() >= deadline
             found = []
             for run in state.records("runs"):
@@ -359,6 +365,7 @@ def _park_lost(state, lease):
 
 def _validate(repo, state, run, item, row):
     sid = item["slice_id"]
+    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
     leases.require_owner(run, item, row["lease_id"], "SUBMITTED")
     snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
     if snapshot.contract_version != run["contract_version"]:
