@@ -27,9 +27,9 @@ from ._git_scan import git_invocation, git_overrides
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, force_ask_flag, inspect_shell
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, BranchWriteScope, ProtectedPaths, absolute, authenticate, contained,
-    expand_path, matches_protected_globs, mutation_descendants, normalize_protected_globs, path_forms, strict_child,
-    touches_named_slice, touches_protected_globs, touches_review_archive, touches_worktree_root,
+    SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, BranchWriteScope, ProtectedPaths, absolute, allows_path,
+    authenticate, contained, expand_path, matches_protected_globs, mutation_descendants, normalize_protected_globs,
+    path_forms, strict_child, touches_named_slice, touches_protected_globs, touches_review_archive, touches_worktree_root,
 )
 from .shell_guard import ShellCommand, split_commands
 from .relay import relay_verdict
@@ -160,7 +160,7 @@ def _write_scope(lock: SubagentLock, status: BranchWorktreeStatus) -> BranchWrit
 
 def _within_scope(pattern: str, allowed: tuple[str, ...]) -> bool:
     if not has_magic(pattern):
-        return matches_protected_globs(pattern, allowed)
+        return allows_path(pattern, allowed)
     # Matching a glob as a literal path cannot prove containment of all its expansions.
     return pattern in allowed or "**" in allowed or any(
         outer.endswith("/**") and not has_magic(outer[:-3]) and pattern.startswith(outer[:-2])
@@ -190,10 +190,18 @@ def _may_overlap(left: str, right: str) -> bool:
     for a, b in zip(left.split("/"), right.split("/")):
         if "**" in (a, b):
             return True
-        if not has_magic(a) and not matches_protected_globs(a, (b,)):
-            return False
-        if not has_magic(b) and not matches_protected_globs(b, (a,)):
-            return False
+        if not has_magic(a):
+            if not matches_protected_globs(a, (b,)):
+                return False
+        elif not has_magic(b):
+            if not matches_protected_globs(b, (a,)):
+                return False
+        else:
+            for x, y in zip(a, b):
+                if x in "*?[" or y in "*?[":
+                    break
+                if x != y:
+                    return False
     return True
 
 

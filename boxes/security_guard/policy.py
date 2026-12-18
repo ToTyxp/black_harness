@@ -98,6 +98,13 @@ def matches_protected_globs(rel_path: str, patterns: tuple[str, ...]) -> bool:
     return False
 
 
+def allows_path(rel_path: str, allowed: tuple[str, ...]) -> bool:
+    """Root files require an explicit entry or ** in the normalized write scope."""
+    if "/" not in rel_path:
+        return "**" in allowed or _fold_path(rel_path) in allowed
+    return matches_protected_globs(rel_path, allowed)
+
+
 def _parse_lock(match: re.Match[str]) -> SubagentLock:
     branch = parse_branch_ref(_lock_path(match["branch"])).removeprefix("refs/heads/")
     repo = _lock_path(match["repo"])
@@ -269,7 +276,7 @@ class BranchWriteScope:
             return False
         # Both the requested name and its resolved destination must be leased.
         return not strict_child(raw, root) or any(
-            not matches_protected_globs(os.path.relpath(resolve(raw), resolve(root)), self.allowed)
+            not allows_path(os.path.relpath(resolve(raw), resolve(root)), self.allowed)
             for resolve in (os.path.abspath, os.path.realpath)
         )
 

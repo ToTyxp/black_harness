@@ -598,7 +598,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         for command, args in (
             ("delegate", {"action": "shrink", "allow": ["src/ui/**"]}), ("delegate", {"action": "escalate"}),
             ("wait", {"lease_ids": ["one"]}), ("abort", {"lease_id": "one"}),
-            ("submit", {**self.submit, "allow": ["src/ui/**", "test_a.py"]}),
+            ("submit", {**self.submit, "allow": ["src/ui/**", "src/test_a.py"]}),
         ):
             self.assert_bbx("allow", command, {**self.base, **args}, login=self.deputy)
             self.assert_bbx("deny", command, {**self.base, **args, "branch": "feat/x--dep-ui"}, login=self.deputy)
@@ -624,6 +624,24 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         args = {**self.submit, "allow": ["src/ui.py"]}
         self.assert_bbx("deny", "submit", args, login=self.deputy)
         self.assert_bbx("allow", "submit", {**args, "protect": ["src/locked.py"]}, login=self.deputy)
+
+    def test_deputy_submit_and_file_writes_require_explicit_root_paths_or_double_star(self):
+        for pattern, path, action in (
+            ("test_?.py", "test_a.py", "deny"),
+            ("**/*.py", "test_a.py", "deny"),
+            ("TEST_A.py", "test_a.py", "allow"),
+            ("**", "test_a.py", "allow"),
+            ("src/test_?.py", "src/test_a.py", "allow"),
+        ):
+            with self.subTest(pattern=pattern, path=path):
+                self.status = replace(self.status, allowed_scope=(pattern,))
+                rule = "guard:deputy.outside_allow" if action == "deny" else None
+                self.assert_bbx(action, "submit", {**self.submit, "allow": [path]}, login=self.deputy, rule=rule)
+                for tool in ("edit_file", "write_file"):
+                    verdict = self.host(tool, args={"TargetFile": str(self.dep / path)}, login=self.deputy)
+                    self.assertEqual(verdict.action, action)
+                    if rule:
+                        self.assertEqual(verdict.rule, rule)
 
     def test_deputy_writes_require_both_names_in_current_scope(self):
         self.status = replace(self.status, protect=("src/frozen.py",))
@@ -723,6 +741,19 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             self.assertEqual(self.host("write_file", login=self.lock, args={"path": "src/ui.py"}).action, action)
             self.assert_bbx(action, "submit", {**self.submit, "branch": "feat/topic", "allow": ["src/ui.py"]},
                             login=self.lock)
+
+    def test_parent_submit_can_reclaim_disjoint_glob_after_shrink(self):
+        ui, api = "tests/test_ui_*.py", "tests/test_api_*.py"
+        self.parent = replace(self.parent, active_delegation_scopes=(ui, api))
+        self.status = replace(self.status, allowed_scope=(ui, api))
+        submit = {**self.submit, "branch": "feat/topic", "allow": [api]}
+        self.assert_bbx("deny", "submit", submit, login=self.lock, rule="guard:host.branch_protect")
+        self.assert_bbx("allow", "delegate", {**self.base, "action": "shrink", "allow": [ui]}, login=self.deputy)
+        self.parent = replace(self.parent, active_delegation_scopes=(ui,))
+        self.assert_bbx("allow", "submit", submit, login=self.lock)
+        for pattern in (ui, "tests/test_*.py", "tests/test_?i_*.py", "tests/test_[ua]*.py"):
+            self.assert_bbx("deny", "submit", {**submit, "allow": [pattern]}, login=self.lock,
+                            rule="guard:host.branch_protect")
 
 
 class BranchShellTests(_SecurityGuardTestCase):
