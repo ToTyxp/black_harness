@@ -11,10 +11,13 @@ from contracts.cli_contract import (
 )
 from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, get_guard_policy
 from vocab import BbxError
+from vocab.ids import parse_branch_ref
 
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, force_ask_flag, inspect_shell
-from .host_guard import _LEASE_COMMANDS, _bbx_payload_denial, _confirmation_message, _host_denial, _inline_cli_args
+from .host_guard import (
+    _LEASE_COMMANDS, _bbx_payload_denial, _branch_status, _confirmation_message, _host_denial, _inline_cli_args,
+)
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute
 from .shell_guard import split_commands
 
@@ -50,15 +53,27 @@ def _inspect_bbx(
         return _host_denial("BBX dispatch and delivery require the Codex root session.", "guard:host.bbx_role_denied")
     if reason := _bbx_payload_denial(command, args, cwd, paths, lead=False):
         return _host_denial(reason)
-    if command in _LEASE_COMMANDS or command in {"branch", "lead", "merge-main", "merge-branch"}:
+    if command in _LEASE_COMMANDS or command in {"branch", "delegate", "lead", "merge-main", "merge-branch"}:
         repo = Path(absolute(args["repo"], cwd, paths.home)).resolve(strict=True)
         if repo != workspace:
             return _host_denial("BBX target differs from the enabled Codex project.", "guard:host.branch_protect")
         if command == "branch":
             if args.get("coordinator") != "codex":
                 return _host_denial("Use --coordinator codex when registering the branch.", "guard:host.branch_protect")
-        elif binding.active_branch(repo, args["branch"]).coordinator != "codex":
-            return _host_denial("This operation requires a Codex branch instance.", "guard:host.branch_protect")
+        else:
+            branch = args["branch"]
+            if command == "delegate" and args["action"] != "open":
+                # Takeover targets an escalated child. The active instance to authorize is its parent.
+                status = _branch_status(binding, str(repo), branch)
+                branch = branch.partition("--dep-")[0]
+                if (status.registered is not True or not status.delegation_id
+                        or status.delegation_parent_ref != parse_branch_ref(branch)):
+                    return _host_denial("Cannot verify the delegation parent.", "guard:host.branch_protect")
+            snapshot = binding.active_branch(repo, branch)
+            if snapshot.coordinator != "codex" or (
+                command == "delegate" and snapshot.target_ref != parse_branch_ref(branch)
+            ):
+                return _host_denial("This operation requires a Codex branch instance.", "guard:host.branch_protect")
     # merge-main asks only at the OCC boundary, which revalidates after the user responds.
     flag = force_ask_flag(command, args)
     if flag or command in FORCE_ASK_BBX and command != "merge-main":

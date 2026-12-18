@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 from boxes.security_guard import SecurityGuard
 from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
-from contracts.guard_contract import BranchBindingLookup, HostToolRequest
+from contracts.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
 from contracts.worktree_contract import BranchInstanceSnapshot
 from vocab import BranchRef, WORKTREE_ROOT_PREFIX
 
@@ -108,6 +108,52 @@ class CodexGuardTests(unittest.TestCase):
                     self.assertEqual(self.inspect(tool, args, child=True), "deny")
                     self.assertEqual(self.shell(source, child=True), "deny")
                     self.assertEqual(self.inspect(tool, {**args, "repo": str(self.repo.parent)}), "deny")
+
+    def test_delegate_requires_enabled_project_and_codex_parent_for_cli_and_mcp(self):
+        parent = self.branch + "--sub"
+        child = parent + "--dep-docs"
+        ref = BranchRef("refs/heads/" + parent)
+        tool = "mcp__bbx__bbx_delegate"
+        for action, options in (
+            ("open", {"deputy_id": "docs", "allow": ["docs/**"], "goal": "Docs", "gate": "true"}),
+            ("shrink", {"allow": ["docs/a"]}), ("escalate", {}),
+            ("takeover", {"draft_sha": self.sha}), ("abort", {}),
+        ):
+            self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+                self.repo.parent / "child", True, delegation_id="docs", delegation_parent_ref=ref,
+                delegation_state="ESCALATED" if action == "takeover" else "ACTIVE",
+            )
+            for repo, owner, expected in (
+                (self.repo, "codex", "abstain"), (self.repo, "agy", "deny"), (self.repo.parent, "codex", "deny"),
+            ):
+                with self.subTest(action=action, repo=repo, owner=owner):
+                    args = {"repo": str(repo), "action": action,
+                            "branch": parent if action == "open" else child, **options}
+                    argv, _ = mcp_args_to_cli_argv("delegate", args)
+                    source = shlex.join([*self.cli, *argv])
+                    self.binding.active_branch.return_value = BranchInstanceSnapshot(ref, "instance", coordinator=owner)
+                    for inspect, inputs in ((self.shell, (source,)), (self.inspect, (tool, args))):
+                        self.binding.reset_mock()
+                        self.assertEqual(inspect(*inputs), expected)
+                        if repo == self.repo:
+                            self.binding.active_branch.assert_called_once_with(repo, parent)
+                        else:
+                            self.binding.active_branch.assert_not_called()
+                        self.assertEqual(inspect(*inputs, child=True), "deny")
+
+    def test_delegate_abort_requires_registered_parent_binding(self):
+        args = {"repo": str(self.repo), "action": "abort", "branch": self.branch + "--dep-docs"}
+        argv, _ = mcp_args_to_cli_argv("delegate", args)
+        self.binding.active_branch.return_value = BranchInstanceSnapshot(
+            BranchRef("refs/heads/" + self.branch), "instance", coordinator="codex",
+        )
+        for status in (None, BranchWorktreeStatus(
+            self.repo.parent / "child", True, delegation_id="docs", delegation_state="ACTIVE",
+            delegation_parent_ref="refs/heads/feat/other",
+        )):
+            self.binding.resolve_child_worktree.return_value = status
+            self.assertEqual(self.shell(shlex.join([*self.cli, *argv])), "deny")
+            self.assertEqual(self.inspect("mcp__bbx__bbx_delegate", args), "deny")
 
     def test_patch_checks_every_target_and_rename_destination(self):
         for record, action in (
