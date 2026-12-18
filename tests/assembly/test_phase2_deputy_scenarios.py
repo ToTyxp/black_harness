@@ -10,7 +10,10 @@ from threading import Event
 from unittest.mock import patch
 
 from assembly.runtime_hook import handle_pre_tool_use
-from boxes.worktree_occ import _verify
+from boxes.worktree_occ import _delivery, _git, _verify
+from boxes.worktree_occ._state import write_json
+from contracts.cli_contract import mcp_args_to_cli_argv
+from contracts.guard_contract import HostToolRequest
 from contracts.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import git
@@ -159,6 +162,88 @@ class DeputyScenarios(RuntimeTestBase):
         for command in ("git add src/ui && git commit -m wire", opened["gate"]):
             self.tool(lock, "run_command", {"cwd": str(wt), "commandLine": command})
         self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/ui")}, "host.branch_protect")
+
+    def test_2_s1_legacy_parent_updates_leaf_and_manages_deputy_through_mcp_and_cli(self):
+        parent = "feat/plan--dep-update"
+        target = "refs/heads/" + parent
+        # Seed the ordinary Codex instance as stored before the name became reserved.
+        _, state = _git.repository(self.repo)
+        git(self.repo, "worktree", "add", "-b", parent, str(_delivery.child_path(state, target)), "main")
+        write_json(_delivery._instance_path(state, target), {
+            "target_ref": target, "instance_id": "inst_legacy", "coordinator": "codex",
+            "contract": {"base_ref": "refs/heads/main", "goal": "Update", "gate": "test -s src/api"},
+        })
+        leaf = "feat/leaf"
+        self.branch(leaf, "--base", parent)
+        before = self.status(leaf)
+        updated = self.cli("branch", "--branch", leaf, "--goal", "Revised", "--gate", "test -s src/api")
+        self.assertEqual(updated["instance_id"], before["instance_id"])
+        self.assertEqual(updated["contract_version"], before["contract_version"] + 1)
+        self.assertEqual(updated["contract"]["base_ref"], target)
+
+        def mcp_delegate(action, branch, **options):
+            repo = str(self.repo)
+            args = dict(repo=repo, action=action, branch=branch, **options)
+            request = HostToolRequest("mcp__bbx__bbx_delegate", args, cwd=repo, workspace=repo)
+            verdict = self.runtime.guard.inspect_codex_tool(request, subagent=False, branch_binding=self.runtime.occ)
+            self.assertEqual(verdict.action, "abstain", verdict)
+            argv, _ = mcp_args_to_cli_argv("delegate", args)
+            return self._local_bbx(self.runtime, *argv)
+
+        opened = mcp_delegate("open", parent, deputy_id="child", allow=["src/**"], goal="UI", gate="true")
+        child = opened["child_branch"]
+        self.assertEqual(child, "feat/plan--dep-update--dep-child")
+        self.assertEqual(opened["state"], "ACTIVE")
+        self.tool(opened["lock_header"], "bbx_delegate", {
+            "repo": str(self.repo), "branch": child, "action": "shrink", "allow": ["src/ui"],
+        })
+        self.assertEqual(self.delegate("shrink", child, "--allow", "src/ui")["write_scope"], ["src/ui"])
+        self.delegate("open", child, "--deputy-id", "nested", "--allow", "src/ui", "--goal", "Nested",
+                      "--gate", "true", error="DELEGATION_DEPTH_EXCEEDED")
+        contract = ("--goal", "Nested", "--gate", "true")
+        self.cli("branch", "--branch", "feat/nested", "--base", child, *contract,
+                 error="DELEGATION_DEPTH_EXCEEDED")
+        self.assertEqual(mcp_delegate("abort", child)["state"], "ABORTED")
+
+        reserved = "feat/plan--dep-unregistered"
+        git(self.repo, "branch", reserved, "main")
+        self.cli("branch", "--branch", reserved, *contract, error="DELEGATION_MANAGED")
+        self.cli("branch", "--branch", "feat/nested", "--base", reserved, *contract,
+                 error="DELEGATION_DEPTH_EXCEEDED")
+        self.delegate("open", reserved, "--deputy-id", "child", "--allow", "src/ui", "--goal", "UI",
+                      "--gate", "true", error="CHILD_WORKTREE_REQUIRED")
+
+    def test_2_s1_deputy_runs_frozen_gate_with_internal_cd(self):
+        gate = "cd src && python3 -B -m unittest"
+        opened = self.open_deputy(gate=gate)
+        lock, cwd = opened["lock_header"], opened["child_wt"]
+        self.assertEqual(opened["gate"], gate)
+        (Path(cwd) / "src/test_gate.py").write_text(
+            "from pathlib import Path\n"
+            "import unittest\n"
+            "class Gate(unittest.TestCase):\n"
+            "    def test_directory(self):\n"
+            "        self.assertEqual(Path('api').read_text(), 'stable\\n')\n"
+        )
+        self.tool(lock, "run_command", {"cwd": cwd, "commandLine": gate})
+        result = subprocess.run(gate, shell=True, cwd=cwd, capture_output=True, text=True, check=True)
+        self.assertIn("Ran 1 test", result.stderr)
+        self.tool(lock, "run_command", {"cwd": cwd, "commandLine": gate + " -v"}, "host.branch_protect")
+        self.delegate("abort", opened["child_branch"])
+
+        for name, command, rule in (
+            ("escape", gate + " && cd ../.. && pwd", "host.protected_path"),
+            ("outside", gate + " && touch ../outside", "deputy.outside_allow"),
+            ("protected", gate + " && touch private", "deputy.protect"),
+            ("merge", gate + " && git merge main", "deputy.git_denied"),
+        ):
+            with self.subTest(command=command):
+                opened = self.open_deputy(name=name, gate=command)
+                try:
+                    self.tool(opened["lock_header"], "run_command",
+                              {"cwd": opened["child_wt"], "commandLine": opened["gate"]}, rule)
+                finally:
+                    self.delegate("abort", opened["child_branch"])
 
     def test_2_s1_frozen_shell_gate_runs_in_child_and_checks_nested_commands(self):
         gate = "sh -c 'git status'"
