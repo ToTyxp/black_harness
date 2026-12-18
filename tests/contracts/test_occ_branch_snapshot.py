@@ -1,7 +1,8 @@
 """Snapshot checkout isolation and branch contract publication."""
 
+from collections import namedtuple
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import unittest
 from unittest.mock import patch
@@ -15,6 +16,30 @@ from vocab import BbxError
 
 
 class OccBranchSnapshotExam(OccTestBase):
+    def test_ordinary_snapshots_and_runs_unpack_with_the_legacy_branch_contract(self):
+        LegacyContract = namedtuple("LegacyContract", (
+            "protect", "plan", "goal", "gate", "agy_session_dir", "base_ref", "frozen_model",
+            "max_effort", "max_attempts", "max_parallel", "deadline_ts",
+        ))
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Deliver", gate="test -f base.txt", max_parallel=2)
+        parent = engine.branch_configure(self.repo, "delivery", contract)
+        child = engine.branch_configure(self.repo, "leaf", replace(contract, base_ref=parent.target_ref))
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            for _ in range(2):
+                run = self.init(engine, "one")
+                self.assertEqual(run["branch_contract"], json.loads(json.dumps(asdict(contract))))
+        state = self.repo_state
+        frozen = LegacyContract(**state.run("batch")["branch_contract"])
+        self.assertEqual(frozen.max_parallel, 2)
+        engine.merge_branch(self.repo, "leaf", self.base)
+        for snapshot in (parent, child):
+            path = _delivery._instance_path(state, snapshot.target_ref)
+            stored = LegacyContract(**json.loads(path.read_bytes())["contract"])
+            self.assertEqual(stored.base_ref, snapshot.contract.base_ref)
+            self.assertEqual(stored.goal, frozen.goal)
+
     def test_legacy_dep_name_remains_an_ordinary_child_across_snapshot_writes(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         parent = engine.branch_configure(self.repo, "plan", BranchContract())
@@ -38,6 +63,14 @@ class OccBranchSnapshotExam(OccTestBase):
                       engine.gc(self.repo, apply=True)["branches"])
         self.assertEqual(json.loads(path.read_bytes()), record)
         self.assertIsNone(engine.active_branch(self.repo, branch).contract.delegation_id)
+        contract = BranchContract(goal="Updated", gate="test -f base.txt")
+        updated = engine.branch_configure(self.repo, branch, contract)
+        self.assertEqual((updated.instance_id, updated.contract_version), ("inst_legacy", 3))
+        self.assertEqual(updated.contract, replace(contract, base_ref=parent.target_ref))
+        self.assertEqual(engine.branch_configure(self.repo, branch, contract), updated)
+        with self.assertRaises(BbxError) as denied:
+            engine.branch_configure(self.repo, branch, contract, reset=True)
+        self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
         engine.merge_branch(self.repo, branch, self.base)
         self.assertEqual(_delivery.load_branch_snapshot(state, target).merged_verified_sha, self.base)
         with self.assertRaises(BbxError) as denied:

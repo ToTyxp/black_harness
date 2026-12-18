@@ -196,12 +196,18 @@ def load_branch_snapshot(state, target):
     return _read_branch_snapshot(state, _instance_path(state, target))
 
 
+def stored_contract(contract):
+    # Ordinary snapshots and runs must unpack in readers predating delegation.
+    record = asdict(contract)
+    if not contract.delegation_id:
+        for key in _DELEGATION_FIELDS:
+            del record[key]
+    return record
+
+
 def save_branch_snapshot(state, snapshot):
     record = asdict(snapshot)
-    # Preserve the ordinary contract shape across gate, review and merge writes.
-    if "--dep-" in snapshot.target_ref and not snapshot.contract.delegation_id:
-        for key in _DELEGATION_FIELDS:
-            del record["contract"][key]
+    record["contract"] = stored_contract(snapshot.contract)
     # Older readers unpack review rows directly and ignore extra snapshot keys.
     record["review_evidence"] = {
         str(review["round"]): {**{key: review[key] for key in _REVIEW_BINDING},
@@ -266,12 +272,14 @@ def active_branch(repo, state, target):
         return snapshot
 
 
-def child(repo, state, target, *, initial_contract=BranchContract(), coordinator=DEFAULT_COORDINATOR):
-    """Open the child while the caller holds branch_policy."""
+def prepare_child_worktree(repo, state, target, base, *, delegated=False):
+    """Prepare the checkout under branch_policy, without publishing an instance."""
     path = child_path(state, target)
     short = target.removeprefix("refs/heads/")
     current = g.ref_oid(repo, target)
-    if "--dep-" in target and not initial_contract.delegation_id:
+    if delegated and current:
+        raise BbxError("delegate", "DELEGATION_EXISTS", target)
+    if "--dep-" in target and not delegated:
         _delegations.require_active_branch(state, target)
         if not current:
             raise BbxError("child", "TARGET_BRANCH_MISSING", target)
@@ -289,16 +297,22 @@ def child(repo, state, target, *, initial_contract=BranchContract(), coordinator
             if _delegations.active_scopes(state, target):
                 raise BbxError("child", "OPEN_LEASES", target)
             _delete_branch_snapshot(state, target)
-            g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), initial_contract.base_ref)
+            g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), base)
         else:
             g.git(repo, "worktree", "add", "--quiet", "--", str(path), short)
         current = g.ref_oid(repo, target)
+    return str(path), short, current
+
+
+def child(repo, state, target, *, initial_contract=BranchContract(), coordinator=DEFAULT_COORDINATOR):
+    """Open the child while the caller holds branch_policy."""
+    path, short, current = prepare_child_worktree(repo, state, target, initial_contract.base_ref)
     snapshot = load_branch_snapshot(state, target)
     if snapshot is None:
         snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract,
                                           coordinator=coordinator)
         save_branch_snapshot(state, snapshot)
-    return str(path), short, current, snapshot
+    return path, short, current, snapshot
 
 
 def _resolve_coordinator(state, previous, base, requested, reset):
@@ -325,12 +339,14 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
         contract = replace(contract, protect=tuple(dict.fromkeys(scope_patterns(contract.protect))))
     except (AttributeError, TypeError, ValueError) as exc:
         raise BbxError("child", "BAD_BRANCH_CONTRACT", str(exc)) from exc
-    if "--dep-" in target or contract.delegation_id or contract.delegation_depth or contract.allowed_scope:
+    if contract.delegation_id or contract.delegation_depth or contract.allowed_scope:
         raise BbxError("child", "DELEGATION_MANAGED", target)
     with branch_policy(repo, state, target):
+        previous = load_branch_snapshot(state, target) if g.ref_oid(repo, target) is not None else None
+        if "--dep-" in target and (reset or not previous or previous.contract.delegation_id):
+            raise BbxError("child", "DELEGATION_MANAGED", target)
         if reset:
             leases.require_clear(state, target, "child")
-        previous = load_branch_snapshot(state, target) if g.ref_oid(repo, target) is not None else None
         if base_specified is None:
             base_specified = contract.base_ref != g.MAIN_REF
         base = (previous.contract.base_ref if previous and not base_specified
@@ -817,6 +833,14 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
         if snapshot.contract.delegation_id:
             return _delegations.for_child(state, snapshot).state == "ACTIVE"
         return bool(_delegations.active_scopes(state, snapshot.target_ref))
+
+    if apply:
+        for path in state.subdir("instances").glob("*.pending"):
+            with state.policy_lock():
+                try:
+                    _delegations.recover_open(repo, state, path)
+                except (BbxError, OSError) as exc:
+                    inventory.setdefault("warnings", []).append({"path": str(path), "detail": str(exc)})
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref

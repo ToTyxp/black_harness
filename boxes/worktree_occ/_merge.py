@@ -58,7 +58,9 @@ def _require_parent_clear(state, dest, delegation):
             continue
         if (sibling.parent_instance_id != delegation.parent_instance_id
                 or sibling.parent_contract_version != delegation.parent_contract_version
-                or any(leases.patterns_overlap(a, b) for a in delegation.write_scope for b in sibling.write_scope)):
+                or any(leases.patterns_overlap(a, b) for a in delegation.write_scope for b in sibling.write_scope)
+                or any(row.instance_id == sibling.child_instance_id and row.state == "UNKNOWN"
+                       for row in leases.open_for(state, child_ref(sibling.child_branch)))):
             raise BbxError("merge", "OPEN_LEASES", dest)
 
 

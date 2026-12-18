@@ -32,6 +32,13 @@ def _ids(run_id, slice_id):
     return parse_run_id(run_id, phase="worktree"), parse_slice_id(slice_id, phase="worktree")
 
 
+def _batch_receipt(run):
+    # Expose the full frozen contract without adding empty fields to the run WAL.
+    contract = asdict(BranchContract(**run["branch_contract"]))
+    contract["allowed_scope"] = list(contract["allowed_scope"])
+    return {"run_id": run["run_id"], "run": {**run, "branch_contract": contract}}
+
+
 class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
@@ -97,7 +104,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             elif run["landed"] is None and delivery.instance(state, target) != run["instance_id"]:
                 raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", target)
             if all(item["ready"] for item in run["slices"].values()):
-                return {"run_id": run_id, "run": run}
+                return _batch_receipt(run)
 
         def create_worker(sid):
             item = run["slices"][sid]
@@ -111,7 +118,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             with ThreadPoolExecutor(max_workers=len(manifest)) as pool:
                 for future in as_completed(pool.submit(create_worker, sid) for sid in manifest):
                     future.result()
-        return {"run_id": run_id, "run": state.run(run_id)}
+        return _batch_receipt(state.run(run_id))
 
     def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
         if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
@@ -123,7 +130,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         run = {
             "run_id": run_id, "target_ref": target, "goal": snapshot.contract.goal or goal,
             "requested_goal": goal, "base_sha": base, "instance_id": snapshot.instance_id,
-            "contract_version": snapshot.contract_version, "branch_contract": asdict(snapshot.contract),
+            "contract_version": snapshot.contract_version,
+            "branch_contract": delivery.stored_contract(snapshot.contract),
             "child_wt": child_wt, "planned_slices": list(manifest), "manifest": manifest, "slices": {},
             "pending_landing": None, "landed": None, "partial_landed": None,
         }

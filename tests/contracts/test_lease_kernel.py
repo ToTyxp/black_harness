@@ -415,6 +415,39 @@ class DelegatedLeaseExam(_LeaseKernelBase):
     def dispatch(self, key, *slices):
         return self.engine.submit(self.repo, branch=self.branch, request_id=key, slices=slices)
 
+    def failed_workspace(self):
+        with patch.object(_jj_backend, "require_version"):
+            ticket, = self.dispatch("workspace", spec("one"))["tickets"]
+        with patch.object(_jj_backend, "create_worker", side_effect=BbxError("worktree", "CREATE_FAILED")):
+            self.check_error("CREATE_FAILED", self.job, ticket["lease_id"])
+        return ticket
+
+    def test_wait_reports_failed_workspace_after_shrink_and_still_checks_generation(self):
+        ticket = self.failed_workspace()
+        self.engine.shrink_delegation(self.repo, branch=self.branch, allow=["src/two.txt"])
+        result = self.engine.wait_any(self.repo, branch=self.branch, timeout_sec=0)
+        self.assertEqual((result["state"], result["detail"], result["lease_id"]),
+                         ("ESCALATED", "CREATE_FAILED", ticket["lease_id"]))
+        self.assertEqual(self.engine.wait_any(self.repo, branch=self.branch, timeout_sec=0)["pending"], [])
+        state = self.repo_state
+        run = state.run(ticket["run_id"])
+        self.assertTrue(run["slices"]["one"]["reported"])
+        run["delegation_generation"] += 1
+        state.save_run(run)
+        self.check_error("DELEGATION_REVOKED", self.engine.wait_any, self.repo, branch=self.branch,
+                         lease_ids=[ticket["lease_id"]], timeout_sec=0)
+
+    def test_wait_ignores_receipts_from_a_previous_delegation_on_the_same_branch(self):
+        old = self.failed_workspace()
+        self.engine.merge_branch(self.repo, self.branch, self.base, cleanup=True)
+        new = self.engine.open_delegation(self.repo, branch="delivery", deputy_id="api", allow=["src/**"],
+                                          gate=DEFAULT_VERIFY_CMD, goal="New API")
+        self.assertNotEqual(new["child_instance_id"], old["instance_id"])
+        self.assertEqual(self.engine.wait_any(self.repo, branch=self.branch, timeout_sec=0)["pending"], [])
+        self.check_error("LEASE_NOT_FOUND", self.engine.wait_any, self.repo, branch=self.branch,
+                         lease_ids=[old["lease_id"]], timeout_sec=0)
+        self.assertNotIn("reported", self.repo_state.run(old["run_id"])["slices"]["one"])
+
     def test_admission_shrink_and_late_job_fences(self):
         with patch.object(_jj_backend, "require_version"):
             self.check_error("SCOPE_CONFLICT", self.submit, "parent", spec("one"))

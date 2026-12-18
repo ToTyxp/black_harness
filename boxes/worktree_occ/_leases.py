@@ -82,7 +82,9 @@ def _load(state, run_id, sid, lease_id):
     if not row or row["lease_id"] != lease_id:
         raise BbxError("lease", "LEASE_MISMATCH", sid)
     leases.require_owner(run, item, lease_id, row["state"])
-    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
+    # A terminal receipt can outlive the scope released by a shrink.
+    scope = row["write_scope"] if row["state"] in OPEN_LEASE_STATES else None
+    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=scope)
     return run, item, row
 
 
@@ -306,11 +308,13 @@ class LeaseKernel:
         wanted = set(lease_ids)
         deadline = monotonic() + timeout_sec
         while True:
-            _delegations.require_active_branch(state, target)
+            delegation = _delegations.require_active_branch(state, target)
             expired = monotonic() >= deadline
             found = []
             for run in state.records("runs"):
                 if run["target_ref"] != target or "request" not in run:
+                    continue
+                if delegation and run["instance_id"] != delegation.child_instance_id:
                     continue
                 for item in run["slices"].values():
                     if not (row := item.get("lease")):

@@ -6,7 +6,7 @@ import re
 from time import time
 from uuid import uuid4
 
-from contracts.worktree_contract import BranchContract, DelegationLease, ReadPin
+from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot, DelegationLease, ReadPin
 from vocab import BbxError, parse_slice_id
 
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
@@ -73,6 +73,37 @@ def _path(state, key, *, create=False):
 
 def _save(state, lease):
     _state.write_json(_path(state, lease.delegation_id, create=True), asdict(lease))
+
+
+def recover_open(repo, state, pending):
+    """Under policy_lock, roll back only an unpublished registration."""
+    record = _state.read_json(pending)
+    if record is None:
+        return
+    lease = decode(record)
+    target = _delivery.child_ref(lease.child_branch)
+    instance = _delivery._instance_path(state, target)
+    if (pending != instance.with_suffix(".pending") or lease.state != "ACTIVE"
+            or not lease.child_branch.startswith(lease.parent_branch + "--dep-")):
+        raise BbxError("delegate", "DELEGATION_MISMATCH", target)
+    path = _path(state, lease.delegation_id)
+    stored = _state.read_json(path)
+    # A published instance can already have been merged and cleaned up.
+    if stored is not None and stored != record:
+        current = decode(stored)
+        if (current.child_instance_id != lease.child_instance_id or current.delegation_id != lease.delegation_id
+                or current.state == "ACTIVE" and not instance.exists()):
+            raise BbxError("delegate", "DELEGATION_MISMATCH", target)
+    elif not instance.exists():
+        if tip := g.ref_oid(repo, target):
+            if tip != lease.base_sha:
+                raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
+            _delivery._cleanup_child(repo, state, target, tip)
+        if stored is not None:
+            path.unlink()
+            _state.sync_directory(path.parent)
+    pending.unlink()
+    _state.sync_directory(pending.parent)
 
 
 def for_parent(state, target):
@@ -243,13 +274,18 @@ class Delegations:
             parent = _delivery.active_branch(repo, state, target)
             if parent.contract.delegation_depth:
                 raise BbxError("delegate", "DELEGATION_DEPTH_EXCEEDED", target)
+            protect = _patterns(protect, "INVALID_SCOPE")
+            if any("," in pattern for pattern in (*parent.contract.protect, *protect)):
+                raise BbxError("delegate", "INVALID_LOCK_VALUE", "Comma in protect pattern")
+            pending = _delivery._instance_path(state, child).with_suffix(".pending")
+            recover_open(repo, state, pending)
             if g.ref_oid(repo, child) or _delivery.load_branch_snapshot(state, child):
                 raise BbxError("delegate", "DELEGATION_EXISTS", child)
             leases.check_scope(scope, active_scopes(state, target))
             for row in leases.open_for(state, target):
                 leases.check_scope(scope, row.write_scope)
             key = uuid4().hex
-            contract = _contract(parent, key, scope, _patterns(protect, "INVALID_SCOPE"), goal, gate,
+            contract = _contract(parent, key, scope, protect, goal, gate,
                                  max_attempts=max_attempts, max_parallel=max_parallel, deadline_ts=deadline_ts,
                                  max_effort=max_effort)
             tip = g.ref_oid(repo, target)
@@ -259,22 +295,22 @@ class Delegations:
                       f" repo={_lock_value(str(repo))}")
             if contract.protect:
                 header += " protect=" + _lock_value(",".join(contract.protect))
-            base = tip
+            snapshot = BranchInstanceSnapshot(child, f"inst_{uuid4().hex}", contract=contract,
+                                              coordinator=parent.coordinator)
+            now = time()
+            lease = DelegationLease(key, branch, parent.instance_id, parent.contract_version, short,
+                                    snapshot.instance_id, tip, 1, "ACTIVE", scope, pins, contract.protect,
+                                    gate, goal, now, now)
+            # Readers require both records. Publish the instance last, after its lease is durable.
+            _state.write_json(pending, asdict(lease))
             try:
-                wt, _, base, snapshot = _delivery.child(repo, state, child, initial_contract=contract,
-                                                         coordinator=parent.coordinator)
+                wt, _, base = _delivery.prepare_child_worktree(repo, state, child, tip, delegated=True)
                 if base != tip or g.ref_oid(repo, target) != tip:
                     raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
-                now = time()
-                lease = DelegationLease(key, branch, parent.instance_id, parent.contract_version, short,
-                                        snapshot.instance_id, base, 1, "ACTIVE", scope, pins, contract.protect,
-                                        gate, goal, now, now)
                 _save(state, lease)
-            except BaseException:
-                # An atomic rename may have succeeded before directory sync failed.
-                if not _path(state, key).exists() and g.ref_oid(repo, child) == base:
-                    _delivery._cleanup_child(repo, state, child, base)
-                raise
+                _delivery.save_branch_snapshot(state, snapshot)
+            finally:
+                recover_open(repo, state, pending)
             return {"ok": True, **asdict(lease), "child_wt": wt, "lock_header": header + "]"}
 
     def shrink_delegation(self, repo, *, branch, allow):

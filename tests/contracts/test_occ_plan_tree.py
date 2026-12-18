@@ -5,6 +5,8 @@ from dataclasses import replace
 from hashlib import sha256
 from inspect import Parameter, signature
 import json
+import multiprocessing
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -674,6 +676,20 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(_git.head(self.parent), before)
 
 
+def _interrupt_open(repo, stage):
+    owner, name = (_delivery, "save_branch_snapshot") if stage == "instance" else (_delegations, "_save")
+    save = getattr(owner, name)
+
+    def interrupt(state, record):
+        if stage != "checkout":
+            save(state, record)
+        os._exit(72)  # Simulate cancellation without unwinding the registration.
+
+    with patch.object(owner, name, interrupt):
+        WorktreeOccEngine(None).open_delegation(repo, branch="plan", deputy_id="one", allow=["src/**"],
+                                               goal="Deliver", gate="test -f base.txt")
+
+
 class DelegationExam(OccTestBase):
     def setUp(self):
         super().setUp()
@@ -733,6 +749,9 @@ class DelegationExam(OccTestBase):
             self.delegate(deputy="two", allow=["SRC/file"])
         with self.assertRaises(BbxError):
             self.engine.branch_configure(self.repo, child, self.contract, reset=True)
+        with self.assertRaises(BbxError) as denied:
+            self.engine.branch_configure(self.repo, child, self.contract)
+        self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
         with self.assertRaises(BbxError):
             self.engine.branch_configure(self.repo, "plan", self.contract, reset=True)
         for branch in ("plan", child):
@@ -740,6 +759,69 @@ class DelegationExam(OccTestBase):
                 self.fail("Review opened while delegated")
         with self.assertRaises(BbxError):
             self.engine.merge_main(self.repo, "plan", self.base)
+
+    def test_open_rejects_ambiguous_inherited_and_extra_protection_before_registration(self):
+        for inherited in (False, True):
+            patterns = ("src/a,b",)
+            if inherited:
+                self.engine.branch_configure(self.repo, "plan", replace(self.contract, protect=patterns))
+            with self.assertRaises(BbxError) as denied:
+                self.delegate(protect=() if inherited else patterns)
+            self.assertEqual(denied.exception.code, "INVALID_LOCK_VALUE")
+            self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
+            self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref("plan--dep-one")))
+            self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
+
+    def interrupt_open(self, stage):
+        process = multiprocessing.get_context("spawn").Process(target=_interrupt_open, args=(self.repo, stage))
+        process.start()
+        process.join(15)
+        if process.is_alive():
+            process.kill()
+            process.join()
+        self.assertEqual(process.exitcode, 72)
+
+    def test_interrupted_registration_is_unwritable_and_recoverable_by_gc_or_retry(self):
+        branch = "feat/plan--dep-one"
+        for stage in ("checkout", "lease"):
+            self.interrupt_open(stage)
+            self.assertFalse(self.binding(branch).registered)
+            self.assertTrue(self.binding(branch).child_wt.is_dir())
+            self.assertEqual([row["branch"] for row in self.engine.status(self.repo)["branches"]], ["feat/plan"])
+            self.assertEqual(len(self.engine.gc(self.repo)["branches"]), 1)
+            with self.assertRaises(BbxError):
+                self.submit_worker(branch, "src/a")
+            if stage == "checkout":
+                self.engine.gc(self.repo, apply=True)
+                self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref(branch)))
+                self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
+        opened = self.delegate()
+        lease, = self.engine.list_delegations(self.repo, "plan")
+        self.assertEqual(lease.delegation_id, opened["delegation_id"])
+        self.assertTrue(self.binding(branch).registered)
+        self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
+
+    def test_published_registration_survives_interruption_and_cleanup_before_retry(self):
+        self.interrupt_open("instance")
+        lease, = self.engine.list_delegations(self.repo, "plan")
+        self.assertTrue(self.binding(lease.child_branch).registered)
+        self.engine.merge_branch(self.repo, lease.child_branch, self.base, cleanup=True)
+        opened = self.delegate()
+        states = {row.delegation_id: row.state for row in self.engine.list_delegations(self.repo, "plan")}
+        self.assertEqual(states, {lease.delegation_id: "ABSORBED", opened["delegation_id"]: "ACTIVE"})
+
+    def test_recovery_keeps_dirty_unpublished_checkout_and_its_reservation(self):
+        self.interrupt_open("lease")
+        child = self.binding("plan--dep-one")
+        draft = child.child_wt / "src/draft"
+        draft.write_text("local work")
+        self.assertTrue(self.engine.gc(self.repo, apply=True)["warnings"])
+        with self.assertRaises(BbxError) as blocked:
+            self.delegate()
+        self.assertEqual(blocked.exception.code, "DIRTY_CHILD_WORKTREE")
+        self.assertEqual(draft.read_text(), "local work")
+        self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/**",))
+        self.assertFalse(self.binding("plan--dep-one").registered)
 
     def test_failed_registration_and_interrupted_shrink_never_publish_half_a_scope(self):
         with patch.object(_delegations, "_save", side_effect=OSError), self.assertRaises(OSError):
@@ -836,6 +918,25 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError) as blocked:
             self.engine.merge_branch(self.repo, child, self.base)
         self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+
+    def test_unknown_sibling_blocks_delivery_even_if_pool_exits_during_gate(self):
+        child = self.delegate(allow=["src/a"])["child_branch"]
+        sibling = self.delegate(deputy="two", allow=["src/b"])["child_branch"]
+        ticket = self.submit_worker(sibling, "src/b")
+        tip = self.change(child, "src/a")
+
+        def lose_pool(*_):
+            _lease_state.pool_lost(self.repo_state, "pool", ticket["lease_id"])
+            return 0
+
+        with self.verifier(side_effect=lose_pool) as gate:
+            for _ in range(2):
+                with self.assertRaises(BbxError) as blocked:
+                    self.engine.merge_branch(self.repo, child, tip)
+                self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+            gate.assert_called_once()
+        self.assertEqual(_git.head(self.parent), self.base)
+        self.assertEqual(self.binding(child).delegation_state, "ACTIVE")
 
     def test_merge_rechecks_sibling_scope_after_unlocked_gate(self):
         child = self.delegate(allow=["src/a"])["child_branch"]
