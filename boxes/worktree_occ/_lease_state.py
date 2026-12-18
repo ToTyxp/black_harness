@@ -11,7 +11,7 @@ import os
 from time import time
 from uuid import uuid4
 
-from contracts.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
+from contracts.worktree_contract import OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
 from vocab import BbxError
 
 from .hooks.rules import fold, matches
@@ -90,8 +90,13 @@ def open_in_run(run):
         yield projected(row)
 
 
+def runs(state):
+    # DelegationLease alone owns the reservation in delegation-aware readers.
+    return (run for run in state.records(RUN_LOCKS_SUBDIR) if run.get("delegation_sentinel") is not True)
+
+
 def open_for(state, target):
-    return tuple(row for run in state.records("runs") if run["target_ref"] == target for row in open_in_run(run))
+    return tuple(row for run in runs(state) if run["target_ref"] == target for row in open_in_run(run))
 
 
 def require_clear(state, target, phase, *, exclude_delegation=None):
@@ -145,6 +150,8 @@ def prepare_manual(run, item):
 
 
 def require_manual_publication(run):
+    if run.get("delegation_sentinel") is True:
+        raise BbxError("state", "RUN_NOT_FOUND", run["run_id"])
     if "request" in run and (
         not any("recovery" in item for item in run["slices"].values())
         or any(item.get("lease", {}).get("state") in OPEN_LEASE_STATES for item in run["slices"].values())
@@ -197,7 +204,7 @@ def bind(row, pool, thread, turn):
 
 def pool_lost(state, pool, origin):
     with state.policy_lock():
-        for run in state.records("runs"):
+        for run in runs(state):
             affected = [row for item in run["slices"].values() if (row := item.get("lease"))
                         and (row["pool_instance_id"] == pool or row["lease_id"] == origin)
                         and row["state"] == "ACTIVE"]

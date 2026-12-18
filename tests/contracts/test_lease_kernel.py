@@ -415,6 +415,23 @@ class DelegatedLeaseExam(_LeaseKernelBase):
     def dispatch(self, key, *slices):
         return self.engine.submit(self.repo, branch=self.branch, request_id=key, slices=slices)
 
+    def test_sentinel_cannot_be_claimed_and_gc_preserves_a_real_run_after_release(self):
+        lease, = self.engine.list_delegations(self.repo, "delivery")
+        run_id = "delegation-" + lease.delegation_id
+        self.assertFalse(self.engine.run_matches_branch(self.repo, run_id, "delivery"))
+        self.check_error("RUN_NOT_FOUND", self.engine.status, self.repo, run_id)
+        self.check_error("RUN_NOT_FOUND", self.engine.land_batch, self.repo, run_id)
+        self.assertEqual(self.wait()["pending"], [])
+        request = dict(branch="delivery", request_id="side", run_id=run_id, slices=[spec("side", "side")])
+        with patch.object(_jj_backend, "require_version"):
+            self.check_error("RUN_ID_CASE_CONFLICT", self.engine.submit, self.repo, **request)
+            self.engine.abort_delegation(self.repo, branch=self.branch)
+            ticket, = self.engine.submit(self.repo, **request)["tickets"]
+        self.engine.gc(self.repo, apply=True)
+        held, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual(held.lease_id, ticket["lease_id"])
+        self.assertEqual(self.engine.status(self.repo)["total_runs"], 1)
+
     def failed_workspace(self):
         with patch.object(_jj_backend, "require_version"):
             ticket, = self.dispatch("workspace", spec("one"))["tickets"]

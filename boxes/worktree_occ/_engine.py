@@ -125,6 +125,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         return _batch_receipt(state, state.run(run_id))
 
     def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
+        # Physical file names include delegation sentinels and cannot be reused.
         if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
             raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
         child_wt, _, base, snapshot = delivery.child(repo, state, target)
@@ -277,6 +278,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                 raise BbxError("status", "RUN_REQUIRED", "A slice ID requires a run ID")
             return _repository_status(repo, state)
         run = state.run(parse_run_id(run_id, phase="status"))
+        if run.get("delegation_sentinel") is True:
+            raise BbxError("state", "RUN_NOT_FOUND", run_id)
         if slice_id is not None:
             slice_id = parse_slice_id(slice_id, phase="status")
             run["slices"] = {slice_id: item_for(run, slice_id)}
@@ -312,7 +315,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             target = delivery.child_ref(branch)
             identity = delivery.instance(state, target)
             run = state.run(run_id)
-            if identity is None or identity != run.get("instance_id") or run.get("target_ref") != target:
+            if (run.get("delegation_sentinel") is True or identity is None
+                    or identity != run.get("instance_id") or run.get("target_ref") != target):
                 return False
             _delegations.require_active_branch(state, target, run=run)
             required = set(map(fold, scope_patterns(required_protect)))
@@ -346,7 +350,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                      "removed_branches": [], "graphs": [], "removed_graphs": []}
         instances = {}
         receipts = {}
-        for snapshot in state.records("runs"):
+        for snapshot in leases.runs(state):
             identity = snapshot["instance_id"]
             instances.setdefault(identity, []).append(snapshot)
             run_id = snapshot["run_id"]
@@ -377,7 +381,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         # All runs of an instance share one graph. Recheck after releasing the slice and run locks.
         with state.policy_lock():
             current = {}
-            for run in state.records("runs"):
+            for run in leases.runs(state):
                 current.setdefault(run["instance_id"], []).append(run)
             merges = {row["instance_id"]: row for row in state.records("merges")}
             pending = {row["instance_id"] for path in state.subdir("merges").glob(".*.pending")

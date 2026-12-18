@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git, _jj_backend
+from boxes.worktree_occ import _delegations, _delivery, _git, _jj_backend, _lease_state
 from boxes.worktree_occ._state import State, file_lock, write_json
 from contracts.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete
@@ -76,12 +76,66 @@ class OccBranchSnapshotExam(OccTestBase):
                 engine.merge_branch(self.repo, child, self.base)
             else:
                 engine.abort_delegation(self.repo, branch=child)
+            self.assertEqual(state.records("runs"), [])
             check_rollback(count)
             binding = engine.resolve_child_worktree(self.repo, child)
             self.assertEqual(binding.delegation_id, opened["delegation_id"])
             self.assertEqual(binding.delegation_state, "ABSORBED" if action == "merge" else "ABORTED")
         self.assertEqual(len(engine.gc(self.repo)["branches"]), 3)
         engine.status(self.repo)
+
+    def test_rollback_fences_parent_dispatch_review_and_merge_until_revocation(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Plan", gate="test -f base.txt", agy_session_dir=str(self.root))
+        parent = engine.branch_configure(self.repo, "plan", contract)
+        wt = engine.resolve_child_worktree(self.repo, "plan").child_wt
+        (wt / "side").touch()
+        commit_paths(wt, "Plan", "side")
+        tip = _git.head(wt)
+        self.approve_delivery(engine, "plan")
+        opened = engine.open_delegation(self.repo, branch="plan", deputy_id="api", allow=["src/**"],
+                                        gate=contract.gate, goal="API")
+        child = opened["child_branch"]
+        run_id = "delegation-" + opened["delegation_id"]
+        self.assertIs(self.repo_state.run(run_id)["delegation_sentinel"], True)
+        self.assertEqual(engine.open_leases(self.repo, "plan"), ())
+        status = engine.status(self.repo)
+        self.assertEqual((status["total_runs"], status["runs"]), (0, []))
+        self.assertEqual(_delivery._branch_runs(self.repo_state, parent.target_ref), {})
+        observer = engine.observer_status(self.repo)
+        self.assertEqual((observer["runs"], observer["leases"], observer["corrupt_runs"]), ([], [], 0))
+        rows = {row["branch"]: row for row in status["branches"]}
+        self.assertEqual(rows[child]["delegation_state"], "ACTIVE")
+        self.assertNotIn("delegation_id", rows["feat/plan"])
+
+        # 11.1 scans every run and has no independent delegation scope check.
+        with (patch.object(_lease_state, "runs", lambda state: state.records("runs")),
+              patch.object(_delegations, "active_scopes", return_value=()),
+              patch.object(_jj_backend, "require_version")):
+            for scope in ("src/**", "src/a"):
+                if scope == "src/a":
+                    engine.shrink_delegation(self.repo, branch=child, allow=[scope])
+                held, = engine.open_leases(self.repo, "plan")
+                self.assertEqual((held.instance_id, held.run_id, held.state, held.write_scope),
+                                 (parent.instance_id, run_id, "UNKNOWN", (scope,)))
+                with self.assertRaises(BbxError) as conflict:
+                    engine.submit(self.repo, branch="plan", request_id="parent", slices=[
+                        {"slice_id": "a", "intent": "Write", "verify_cmd": contract.gate,
+                         "scope": {"allowed": ["src/a"]}},
+                    ])
+                self.assertEqual(conflict.exception.code, "SCOPE_CONFLICT")
+                with self.assertRaises(BbxError) as review, engine.open_branch_review(self.repo, "plan"):
+                    self.fail("Review opened with a reserved parent scope")
+                self.assertEqual(review.exception.code, "OPEN_LEASES")
+                with self.assertRaises(BbxError) as merge:
+                    engine.merge_main(self.repo, "plan", tip)
+                self.assertEqual(merge.exception.code, "OPEN_LEASES")
+        engine.escalate_delegation(self.repo, branch=child)
+        self.assertEqual(self.repo_state.records("runs"), [])
+        engine.merge_main(self.repo, "plan", tip, cleanup=True)
+        row, = engine.status(self.repo)["branches"]
+        self.assertEqual((row["branch"], row["delegation_id"], row["delegation_state"]),
+                         (child, opened["delegation_id"], "ESCALATED"))
 
     def test_rollback_cannot_merge_clean_committed_revoked_children(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

@@ -720,7 +720,7 @@ def land(repo, state, run_id, *, handoff=False):
 
 
 def _branch_runs(state, target):
-    return {run["run_id"]: run for run in state.records("runs") if run["target_ref"] == target}
+    return {run["run_id"]: run for run in leases.runs(state) if run["target_ref"] == target}
 
 
 @contextmanager
@@ -849,6 +849,10 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
                     _delegations.recover_open(repo, state, path)
                 except (BbxError, OSError) as exc:
                     inventory.setdefault("warnings", []).append({"path": str(path), "detail": str(exc)})
+        if state.subdir("delegations").exists():
+            with state.policy_lock():
+                for record in state.records("delegations"):
+                    _delegations.sync_sentinel(state, _delegations.decode(record))
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref

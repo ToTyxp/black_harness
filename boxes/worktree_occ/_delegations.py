@@ -7,7 +7,9 @@ import re
 from time import time
 from uuid import uuid4
 
-from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot, DelegationLease, ReadPin
+from contracts.worktree_contract import (
+    RUN_LOCKS_SUBDIR, BranchContract, BranchInstanceSnapshot, DelegationLease, ReadPin, ScopeLease,
+)
 from vocab import BbxError, parse_slice_id
 
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
@@ -85,6 +87,43 @@ def _save(state, lease):
     _state.write_json(_path(state, lease.delegation_id, create=True), asdict(lease))
 
 
+def sync_sentinel(state, lease, *, unpublished=False):
+    """Under policy_lock, mirror X for 11.1 readers that only scan run snapshots."""
+    active = lease.state == "ACTIVE" and not unpublished
+    run_id = f"delegation-{parse_slice_id(lease.delegation_id)}"
+    path = state.subdir(RUN_LOCKS_SUBDIR, create=active) / f"{run_id}.json"
+    previous = _state.read_json(path)
+    if previous is not None and (previous.get("delegation_sentinel") is not True
+                                 or previous.get("run_id") != run_id):
+        if active:
+            raise BbxError("delegate", "RUN_ID_CASE_CONFLICT", run_id)
+        return  # The filename can belong to a real run after release.
+    if not active:
+        if previous is not None:
+            path.unlink()
+            _state.sync_directory(path.parent)
+        return
+
+    # A publication lease blocks dispatch and delivery without creating an
+    # abortable worker, a job host or a disposable lease index entry.
+    target = _delivery.child_ref(lease.parent_branch)
+    reservation = ScopeLease(
+        run_id, run_id, lease.parent_branch, lease.parent_instance_id, run_id, "delegation",
+        lease.generation, "UNKNOWN", lease.write_scope, created_ts=lease.created_ts,
+        updated_ts=lease.updated_ts, detail="ACTIVE_DELEGATION",
+    )
+    record = {
+        "delegation_sentinel": True, "run_id": run_id, "target_ref": target,
+        "instance_id": lease.parent_instance_id, "contract_version": lease.parent_contract_version,
+        "base_sha": lease.base_sha, "child_wt": str(_delivery.child_path(state, target)),
+        "goal": lease.goal, "planned_slices": [], "manifest": {}, "slices": {},
+        "pending_landing": None, "landed": None, "partial_landed": None,
+        "publication_leases": [{**asdict(reservation), "write_scope": list(lease.write_scope), "read_pins": []}],
+    }
+    if previous != record:
+        _state.write_json(path, record)
+
+
 def recover_open(repo, state, pending):
     """Under policy_lock, roll back only an unpublished registration."""
     record = _state.read_json(pending)
@@ -112,6 +151,7 @@ def recover_open(repo, state, pending):
         if stored is not None:
             path.unlink()
             _state.sync_directory(path.parent)
+        sync_sentinel(state, lease, unpublished=True)
     pending.unlink()
     _state.sync_directory(pending.parent)
 
@@ -229,6 +269,7 @@ def finish_merge(state, record):
         updated = replace(lease, state="ABSORBED", merged_oid=oid)
     if updated != lease:
         _save(state, replace(updated, updated_ts=time()))
+    sync_sentinel(state, updated)
 
 
 def _dirty(checkout, tip):
@@ -339,6 +380,9 @@ class Delegations:
                 wt, _, base = _delivery.prepare_child_worktree(repo, state, child, tip, delegated=True)
                 if base != tip or g.ref_oid(repo, target) != tip:
                     raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
+                # Reserve before publishing. Shrink and release only after the
+                # authoritative transition, so interruption can only over-reserve.
+                sync_sentinel(state, lease)
                 _save(state, lease)
                 _delivery.save_branch_snapshot(state, snapshot)
             finally:
@@ -369,6 +413,7 @@ class Delegations:
                 raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
             updated = replace(lease, write_scope=scope, updated_ts=time())
             _save(state, updated)
+            sync_sentinel(state, updated)
             return {"ok": True, **asdict(updated)}
 
     def escalate_delegation(self, repo, *, branch, reason="", confirm_stopped=None):
@@ -422,6 +467,7 @@ class Delegations:
             revoked = replace(current, generation=current.generation + 1, state=outcome, reason=reason,
                               updated_ts=time(), frozen_draft_sha=draft, dirty_paths=dirty)
             _save(state, revoked)
+            sync_sentinel(state, revoked)
             return {"ok": True, **asdict(revoked)}
 
     def takeover_delegation(self, repo, *, branch, draft_sha):

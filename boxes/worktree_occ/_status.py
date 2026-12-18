@@ -72,7 +72,9 @@ def _repository_status(repo, state):
 
     def run_summaries():
         nonlocal total_runs
-        for mtime_ns, run in state.iter_records_with_mtime("runs"):
+        for mtime_ns, run in state.iter_records_with_mtime(RUN_LOCKS_SUBDIR):
+            if run.get("delegation_sentinel") is True:
+                continue
             total_runs += 1
             run_id, target = run["run_id"], run["target_ref"]
             for lease in _lease_state.open_in_run(run):
@@ -117,12 +119,16 @@ def _repository_status(repo, state):
         if snapshot.merged_verified_sha or (head := g.ref_oid(repo, target)) is None:
             continue
         contract = snapshot.contract
+        delegation = {}
+        if contract.delegation_id:
+            lease = _delegations.for_child(state, snapshot)
+            delegation = {"delegation_id": lease.delegation_id, "delegation_state": lease.state}
         base = main if contract.base_ref == g.MAIN_REF else g.ref_oid(repo, contract.base_ref)
         branches.append({
             "branch": target.removeprefix("refs/heads/"), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
             "coordinator": snapshot.coordinator, "open_leases": leases.get(target, []),
-            "delegations": delegations.get(snapshot.instance_id, []),
+            "delegations": delegations.get(snapshot.instance_id, []), **delegation,
             "frozen_model": contract.frozen_model, "max_effort": contract.max_effort,
             "max_attempts": contract.max_attempts, "max_parallel": contract.max_parallel,
             "deadline_ts": contract.deadline_ts,
@@ -235,6 +241,8 @@ def _observer_status(repo, limit):
                     continue
                 mtime_ns, record = snapshot
                 if name == RUN_LOCKS_SUBDIR:
+                    if record.get("delegation_sentinel") is True:
+                        continue
                     if record.get("run_id") != path.stem:
                         raise ValueError("Mismatched run identity")
                     row, leases = _observer_run(record, mtime_ns)

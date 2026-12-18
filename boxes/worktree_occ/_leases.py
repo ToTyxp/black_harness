@@ -67,7 +67,7 @@ def _ticket(row):
 
 
 def _locate(state, lease_id, target=None):
-    for run in state.records("runs"):
+    for run in leases.runs(state):
         if target is None or run["target_ref"] == target:
             for sid, item in run["slices"].items():
                 if (row := item.get("lease")) and row["lease_id"] == lease_id:
@@ -137,7 +137,7 @@ class LeaseKernel:
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="submit")
         with _delivery.branch_policy(repo, state, target, run_id=run_id):
             _delegations.require_active_branch(state, target)
-            for other in state.records("runs"):
+            for other in leases.runs(state):
                 prior = other.get("request")
                 if prior and prior["request_id"] == request_id:
                     if prior["sha256"] != fingerprint:
@@ -311,7 +311,7 @@ class LeaseKernel:
             delegation = _delegations.require_active_branch(state, target)
             expired = monotonic() >= deadline
             found = []
-            for run in state.records("runs"):
+            for run in leases.runs(state):
                 if run["target_ref"] != target or "request" not in run:
                     continue
                 if delegation and run["instance_id"] != delegation.child_instance_id:

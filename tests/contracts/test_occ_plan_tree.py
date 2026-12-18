@@ -799,9 +799,12 @@ class DelegationExam(OccTestBase):
                 self.assertFalse(pending.exists())
                 self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref(branch)))
                 self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
+                self.assertEqual(self.repo_state.records("runs"), [])
         opened = self.delegate()
         lease, = self.engine.list_delegations(self.repo, "plan")
         self.assertEqual(lease.delegation_id, opened["delegation_id"])
+        sentinel, = self.repo_state.records("runs")
+        self.assertEqual(sentinel["run_id"], "delegation-" + lease.delegation_id)
         self.assertTrue(self.binding(branch).registered)
         self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
         self.assertFalse(pending.exists())
@@ -825,6 +828,37 @@ class DelegationExam(OccTestBase):
         self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [_delivery.child_ref(child)])
         self.assertEqual(self.repo_state.records("delegation_branches"), [])
         self.assertTrue(self.binding("plan").registered)
+
+    def test_gc_repairs_interrupted_sentinel_updates_only_on_apply(self):
+        opened = self.delegate()
+        child = opened["child_branch"]
+        state = self.repo_state
+        run_id = "delegation-" + opened["delegation_id"]
+        path = state.subdir("runs") / f"{run_id}.json"
+        original = state.run(run_id)
+        path.unlink()
+        self.engine.gc(self.repo)
+        self.assertFalse(path.exists())
+        self.engine.gc(self.repo, apply=True)
+        self.assertEqual(state.run(run_id), original)
+        with (patch.object(_delegations, "sync_sentinel", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
+        self.assertEqual(state.run(run_id), original)
+        self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/a",))
+        self.engine.gc(self.repo, apply=True)
+        held, = _lease_state.open_in_run(state.run(run_id))
+        self.assertEqual(held.write_scope, ("src/a",))
+        with (patch.object(_delegations, "sync_sentinel", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            self.engine.abort_delegation(self.repo, branch=child)
+        self.assertEqual(self.binding("plan").active_delegation_scopes, ())
+        self.engine.gc(self.repo)
+        self.assertTrue(path.exists())
+        self.engine.gc(self.repo, apply=True)
+        self.assertFalse(path.exists())
+        row = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == child)
+        self.assertEqual((row["delegation_id"], row["delegation_state"]), (opened["delegation_id"], "ABORTED"))
 
     def test_recovery_keeps_dirty_unpublished_checkout_and_its_reservation(self):
         self.interrupt_open("lease")
