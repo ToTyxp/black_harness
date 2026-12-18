@@ -118,6 +118,50 @@ class FactLedgerTests(unittest.TestCase):
         record = to_outbound_allowlist_record(local)
         self.assertEqual((record["event_id"], record["action"]), (event_id, "merge_branch"))
 
+    def test_delegation_events_are_redacted_before_append_and_projection(self):
+        secret = "/private/delegation"
+        workspace = secret + "/workspace"
+        actions = ("delegate_open", "delegate_shrink", "delegate_escalate",
+                   "delegate_takeover", "delegate_abort")
+        ids = []
+        for action in actions:
+            event = FactEventInput(
+                "worktree_occ", action, 0, workspace=workspace, repo=secret, duration_ms=12,
+                conversation_id=secret, transcript_path=secret, raw_diag=secret,
+                correlation_id=secret, preflight_event_id=secret,
+                metrics={"write_scope": [secret], "lock_header": secret},
+                merge_telemetry={"child_branch": secret, "verified_sha": "a" * 40},
+            )
+            ids.append(self.ledger.append_event(event))
+
+        rows = [json.loads(line) for daily in sorted(self.events.glob("*.jsonl"))
+                for line in daily.read_bytes().splitlines()]
+        snapshot = self.ledger.observer_snapshot(secret)
+        self.assertEqual([row["action"] for row in snapshot.events], list(reversed(actions)))
+        self.assertEqual(snapshot.usage, ())
+        self.assertNotIn(secret, repr(snapshot))
+        for action, event_id, row in zip(actions, ids, rows, strict=True):
+            projected = to_outbound_allowlist_record(row)
+            for record in (row, projected):
+                self.assertEqual((record["action"], record["event_id"]), (action, event_id))
+                self.assertEqual(record["duration_ms"], 12)
+                self.assertNotIn(secret, json.dumps(record))
+                self.assertNotIn("merge_telemetry", record)
+        self.assertEqual(self.ledger.summarize_recent(workspace=workspace).total_events, 5)
+        self.assertEqual(self.ledger.summarize_recent(workspace=secret).total_events, 0)
+
+    def test_delegation_replay_keeps_key_private_and_reports_one_anomaly(self):
+        event = FactEventInput("bbx_cli", "delegate_abort", 1, is_anomaly=True,
+                               idempotency_key="private-branch:abort")
+        event_id = self.ledger.append_event(event)
+        self.assertEqual(FactLedger(self.root).append_event(event), event_id)
+        for path in self.events.iterdir():
+            if path.is_file():
+                self.assertNotIn(event.idempotency_key.encode(), path.read_bytes())
+        summary = self.ledger.summarize_recent()
+        self.assertEqual((summary.total_events, summary.anomaly_count), (1, 1))
+        self.assertEqual(summary.recent_anomalies[0]["action"], event.action)
+
     def test_daily_symlink_is_neither_read_nor_appended(self):
         self.events.mkdir(parents=True)
         target = self.root / "unrelated.jsonl"

@@ -27,12 +27,15 @@ from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
 from .storage import append_record, daily_files, events_directory, open_regular, read_records, sync_record_file
 
 
+def _digest(value: str) -> str:
+    return hashlib.sha256(os.fsencode(value)).hexdigest()
+
+
 def _repo_hash(repo: str) -> str:
     if not repo:
         return "unknown"
     target = os.path.realpath(repo) if os.path.exists(repo) else repo
-    digest = hashlib.sha256(os.fsencode(target)).hexdigest()
-    return "repo_" + digest[:12]
+    return "repo_" + _digest(target)[:12]
 
 
 _EVENT_FIELDS = {
@@ -120,11 +123,15 @@ class FactLedger:
         key = event.idempotency_key
         if key is not None and (not isinstance(key, str) or not key.strip()):
             raise ValueError("Expected a non-empty idempotency key")
+        action = enum_value(event.action, VALID_ACTIONS, "other_tool")
+        delegation = action.startswith("delegate_")
+        if delegation and key is not None:
+            key = "delegate:" + _digest(key)
         with events_directory(self._log_dir, write=True) as dir_fd:
             if key is not None:
                 if existing := find_key(dir_fd, key):
                     return existing
-            elif event.preflight_event_id:
+            elif not delegation and event.preflight_event_id:
                 if match := _find_preflight(dir_fd, event.preflight_event_id):
                     name, existing = match
                     if event.action == "turn_preflight":
@@ -139,31 +146,40 @@ class FactLedger:
                 "ts_minute": now.strftime("%Y-%m-%dT%H:%MZ"),
                 "repo_hash": _repo_hash(event.repo or event.workspace),
                 "component": enum_value(event.component, VALID_COMPONENTS, "other"),
-                "action": enum_value(event.action, VALID_ACTIONS, "other_tool"),
+                "action": action,
                 "exit_code": event.exit_code,
                 "duration_ms": max(0, event.duration_ms),
                 "is_anomaly": event.is_anomaly,
                 "anomaly_type": anomaly_code(event.anomaly_type, event.is_anomaly),
-                "local_only": {
+            }
+            if provider := enum_value(event.provider, VALID_PROVIDERS, ""):
+                record["provider"] = provider
+            if event.metrics is not None:
+                record["metrics"] = dict(event.metrics)
+            if delegation:
+                # Delegation scopes and lock headers stay out of the local journal too.
+                record = {
+                    **to_outbound_allowlist_record(record),
+                    "ts": record["ts"],
+                    "is_anomaly": record["anomaly_type"] != "NONE",
+                    "local_only": {"workspace_hash": _digest(event.workspace)},
+                }
+            else:
+                record["local_only"] = {
                     "workspace": event.workspace,
                     "repo": event.repo,
                     "conversation_id": event.conversation_id,
                     "transcript_path": event.transcript_path,
                     "raw_diag": event.raw_diag,
-                },
-            }
-            if provider := enum_value(event.provider, VALID_PROVIDERS, ""):
-                record["provider"] = provider
-            if event.preflight_event_id:
-                record["preflight_event_id"] = event.preflight_event_id
+                }
+                if event.preflight_event_id:
+                    record["preflight_event_id"] = event.preflight_event_id
+                if event.correlation_id is not None:
+                    record["correlation_id"] = event.correlation_id
+                if event.merge_telemetry is not None:
+                    record["merge_telemetry"] = dict(event.merge_telemetry)
             if key is not None:
                 record["idempotency_key"] = key
-            if event.correlation_id is not None:
-                record["correlation_id"] = event.correlation_id
-            if event.metrics is not None:
-                record["metrics"] = dict(event.metrics)
-            if event.merge_telemetry is not None:
-                record["merge_telemetry"] = dict(event.merge_telemetry)
             name = f"{now.date().isoformat()}.jsonl"
             append_record(dir_fd, name, record)
             if key is not None:
@@ -216,12 +232,15 @@ class FactLedger:
         recent = deque(maxlen=max(0, limit))
         metric_totals = {"tok_per_sec": 0.0, "cache_hit_rate": 0.0}
         metric_counts = dict.fromkeys(metric_totals, 0)
+        workspace_hash = _digest(workspace)
         with events_directory(self._log_dir) as dir_fd:
             if dir_fd is None:
                 return LedgerStatsSummary(0, 0)
             for _, record in _records(dir_fd):
                 local = record.get("local_only")
-                if workspace and (not isinstance(local, dict) or local.get("workspace") != workspace):
+                if workspace and (not isinstance(local, dict) or (
+                    local.get("workspace") != workspace and local.get("workspace_hash") != workspace_hash
+                )):
                     continue
                 total += 1
                 projected = to_outbound_allowlist_record(record)
