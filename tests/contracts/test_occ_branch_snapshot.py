@@ -15,12 +15,18 @@ from tests.contracts._occ_test_base import OccTestBase, command, complete
 from vocab import BbxError
 
 
+LegacyContract = namedtuple("LegacyContract", (
+    "protect", "plan", "goal", "gate", "agy_session_dir", "base_ref", "frozen_model",
+    "max_effort", "max_attempts", "max_parallel", "deadline_ts",
+))
+LegacySnapshot = namedtuple("LegacySnapshot", (
+    "target_ref", "instance_id", "contract_version", "contract", "reviews", "merged_verified_sha",
+    "merged_children", "coordinator", "review_evidence", "child_evidence", "gate_evidence",
+))
+
+
 class OccBranchSnapshotExam(OccTestBase):
     def test_ordinary_snapshots_and_runs_unpack_with_the_legacy_branch_contract(self):
-        LegacyContract = namedtuple("LegacyContract", (
-            "protect", "plan", "goal", "gate", "agy_session_dir", "base_ref", "frozen_model",
-            "max_effort", "max_attempts", "max_parallel", "deadline_ts",
-        ))
         engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Deliver", gate="test -f base.txt", max_parallel=2)
         parent = engine.branch_configure(self.repo, "delivery", contract)
@@ -39,6 +45,60 @@ class OccBranchSnapshotExam(OccTestBase):
             stored = LegacyContract(**json.loads(path.read_bytes())["contract"])
             self.assertEqual(stored.base_ref, snapshot.contract.base_ref)
             self.assertEqual(stored.goal, frozen.goal)
+
+    def test_delegation_snapshots_unpack_before_and_after_merge_and_abort(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Plan", gate="test -f base.txt", protect=("src/protected.txt",))
+        parent = engine.branch_configure(self.repo, "plan", contract)
+        state = self.repo_state
+
+        def check_rollback(count):
+            snapshots = [LegacySnapshot(**row) for row in state.records("instances")]
+            self.assertEqual(len(snapshots), count)
+            for snapshot in snapshots:
+                stored = LegacyContract(**snapshot.contract)
+                self.assertEqual(stored.gate, contract.gate)
+                if snapshot.instance_id != parent.instance_id:
+                    self.assertEqual(stored.base_ref, parent.target_ref)
+
+        for count, action in enumerate(("merge", "abort"), start=2):
+            opened = engine.open_delegation(self.repo, branch="plan", deputy_id=action, allow=["src/**"],
+                                            gate=contract.gate, goal="Deliver")
+            child = opened["child_branch"]
+            check_rollback(count)
+            engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
+            restored = engine.active_branch(self.repo, child).contract
+            self.assertEqual((restored.delegation_id, restored.delegation_depth, restored.allowed_scope),
+                             (opened["delegation_id"], 1, ("src/a",)))
+            if action == "merge":
+                engine.merge_branch(self.repo, child, self.base)
+            else:
+                engine.abort_delegation(self.repo, branch=child)
+            check_rollback(count)
+            binding = engine.resolve_child_worktree(self.repo, child)
+            self.assertEqual(binding.delegation_id, opened["delegation_id"])
+            self.assertEqual(binding.delegation_state, "ABSORBED" if action == "merge" else "ABORTED")
+        self.assertEqual(len(engine.gc(self.repo)["branches"]), 3)
+        engine.status(self.repo)
+
+    def test_delegated_run_keeps_legacy_contract_and_projects_the_bound_scope(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        engine.branch_configure(self.repo, "plan", BranchContract())
+        opened = engine.open_delegation(self.repo, branch="plan", deputy_id="api", allow=["src/**"],
+                                        gate="test -f base.txt", goal="API")
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            run = engine.batch_init(self.repo, branch=opened["child_branch"], slices=[
+                {"slice_id": "one", "spec": {"intent": "Write", "verify_cmd": "test -f base.txt",
+                                             "scope": {"allowed": ["src/a"], "protected": []}}},
+            ])["run"]
+        stored = LegacyContract(**self.repo_state.run(run["run_id"])["branch_contract"])
+        self.assertEqual(stored.goal, "API")
+        self.assertEqual(run["branch_contract"]["delegation_id"], opened["delegation_id"])
+        self.assertEqual(run["branch_contract"]["allowed_scope"], ["src/**"])
+        engine.shrink_delegation(self.repo, branch=opened["child_branch"], allow=["src/a"])
+        projected = engine.status(self.repo, run["run_id"])["run"]["branch_contract"]
+        self.assertEqual(projected, {**run["branch_contract"], "allowed_scope": ["src/a"]})
 
     def test_legacy_dep_name_remains_an_ordinary_child_across_snapshot_writes(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -68,6 +128,23 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual((updated.instance_id, updated.contract_version), ("inst_legacy", 3))
         self.assertEqual(updated.contract, replace(contract, base_ref=parent.target_ref))
         self.assertEqual(engine.branch_configure(self.repo, branch, contract), updated)
+        leaf = engine.branch_configure(self.repo, "leaf", replace(contract, base_ref=target))
+        revised = engine.branch_configure(self.repo, "leaf", replace(contract, goal="Revised"))
+        self.assertEqual((revised.instance_id, revised.contract.base_ref), (leaf.instance_id, target))
+        opened = engine.open_delegation(self.repo, branch=branch, deputy_id="api", allow=["src/**"],
+                                        goal="API", gate=contract.gate)
+        child = opened["child_branch"]
+        self.assertEqual(child, branch + "--dep-api")
+        self.assertEqual(engine.resolve_child_worktree(self.repo, child).delegation_parent_ref, target)
+        with self.assertRaises(BbxError) as nested:
+            engine.open_delegation(self.repo, branch=child, deputy_id="nested", allow=["src/a"],
+                                   goal="Nested", gate=contract.gate)
+        self.assertEqual(nested.exception.code, "DELEGATION_DEPTH_EXCEEDED")
+        with self.assertRaises(BbxError) as nested:
+            engine.branch_configure(self.repo, "nested", replace(contract, base_ref=child))
+        self.assertEqual(nested.exception.code, "DELEGATION_DEPTH_EXCEEDED")
+        engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
+        self.assertEqual(engine.abort_delegation(self.repo, branch=child)["state"], "ABORTED")
         with self.assertRaises(BbxError) as denied:
             engine.branch_configure(self.repo, branch, contract, reset=True)
         self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
@@ -76,6 +153,18 @@ class OccBranchSnapshotExam(OccTestBase):
         with self.assertRaises(BbxError) as denied:
             engine.branch_configure(self.repo, "plan--dep-new", BranchContract(base_ref=parent.target_ref))
         self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
+
+    def test_unregistered_reserved_ref_cannot_parent_a_branch_or_delegation(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        branch = "feat/plan--dep-unregistered"
+        command(self.repo, "branch", branch, self.base)
+        with self.assertRaises(BbxError) as denied:
+            engine.branch_configure(self.repo, "leaf", BranchContract(base_ref=branch))
+        self.assertEqual(denied.exception.code, "DELEGATION_DEPTH_EXCEEDED")
+        with self.assertRaises(BbxError) as denied:
+            engine.open_delegation(self.repo, branch=branch, deputy_id="api", allow=["src/**"],
+                                   goal="API", gate="true")
+        self.assertEqual(denied.exception.code, "CHILD_WORKTREE_REQUIRED")
 
     def test_cow_checkout_has_independent_files_and_objects(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

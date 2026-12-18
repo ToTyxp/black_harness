@@ -838,16 +838,25 @@ class DelegationExam(OccTestBase):
             self.engine.shrink_delegation(self.repo, branch=child, allow=["src/**/**"])
 
     def test_revoked_branch_cannot_merge_as_an_ordinary_child_if_binding_is_lost(self):
-        child = self.delegate()["child_branch"]
+        opened = self.delegate()
+        child = opened["child_branch"]
         tip = self.change(child, "src/a")
         self.engine.abort_delegation(self.repo, branch=child)
-        path = _delivery._instance_path(self.repo_state, _delivery.child_ref(child))
-        original = path.read_bytes()
-        for fields in (("delegation_id",), ("delegation_id", "delegation_depth", "allowed_scope")):
-            snapshot = json.loads(original)
-            for key in fields:
-                del snapshot["contract"][key]
-            write_json(path, snapshot)
+        state = self.repo_state
+        instance = _delivery._instance_path(state, _delivery.child_ref(child))
+        snapshot = json.loads(instance.read_bytes())
+        write_json(instance, {**snapshot, "instance_id": "inst_legacy"})
+        self.assertIsNone(self.binding(child))
+        write_json(instance, snapshot)
+        path = _delegations._path(state, opened["delegation_id"])
+        original = json.loads(path.read_bytes())
+        for change in ({"child_instance_id": "wrong"}, {"child_branch": "feat/other"},
+                       {"parent_branch": "feat/other"}, {"delegation_id": "wrong"},
+                       {"gate": "true"}, {"protect": []}, None):
+            if change is None:
+                path.unlink()
+            else:
+                write_json(path, {**original, **change})
             self.assertIsNone(self.binding(child))
             with self.assertRaises(BbxError) as rejected:
                 self.engine.merge_branch(self.repo, child, tip)

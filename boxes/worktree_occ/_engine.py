@@ -32,11 +32,15 @@ def _ids(run_id, slice_id):
     return parse_run_id(run_id, phase="worktree"), parse_slice_id(slice_id, phase="worktree")
 
 
-def _batch_receipt(run):
-    # Expose the full frozen contract without adding empty fields to the run WAL.
-    contract = asdict(BranchContract(**run["branch_contract"]))
+def _project_run(state, run):
+    frozen = BranchContract(**run["branch_contract"])
+    contract = asdict(_delegations.restore_contract(state, run["target_ref"], run["instance_id"], frozen))
     contract["allowed_scope"] = list(contract["allowed_scope"])
-    return {"run_id": run["run_id"], "run": {**run, "branch_contract": contract}}
+    return {**run, "branch_contract": contract}
+
+
+def _batch_receipt(state, run):
+    return {"run_id": run["run_id"], "run": _project_run(state, run)}
 
 
 class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
@@ -104,7 +108,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             elif run["landed"] is None and delivery.instance(state, target) != run["instance_id"]:
                 raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", target)
             if all(item["ready"] for item in run["slices"].values()):
-                return _batch_receipt(run)
+                return _batch_receipt(state, run)
 
         def create_worker(sid):
             item = run["slices"][sid]
@@ -118,7 +122,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             with ThreadPoolExecutor(max_workers=len(manifest)) as pool:
                 for future in as_completed(pool.submit(create_worker, sid) for sid in manifest):
                     future.result()
-        return _batch_receipt(state.run(run_id))
+        return _batch_receipt(state, state.run(run_id))
 
     def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
         if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
@@ -276,7 +280,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         if slice_id is not None:
             slice_id = parse_slice_id(slice_id, phase="status")
             run["slices"] = {slice_id: item_for(run, slice_id)}
-        return {"run": run}
+        return {"run": _project_run(state, run) if "delegation_generation" in run else run}
 
     def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]:
         try:

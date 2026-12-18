@@ -130,14 +130,9 @@ def _read_branch_snapshot(state, path):
                 or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
             raise ValueError("Invalid branch instance identity")
         contract = record.get("contract", {})
-        if "--dep-" in target and not contract.get("delegation_id"):
-            # Ordinary children can predate the reserved name. A recorded delegation
-            # remains bound to its instance even if all three fields are stripped.
-            if (not contract or any(key in contract for key in _DELEGATION_FIELDS)
-                    or any(row["child_instance_id"] == identity for row in state.records("delegations"))):
-                raise ValueError("Missing delegation binding")
-        elif "--dep-" not in target and contract.get("delegation_id"):
-            raise ValueError("Misplaced delegation binding")
+        if ("--dep-" in target and not contract
+                or any(key in contract or key in record for key in _DELEGATION_FIELDS)):
+            raise ValueError("Invalid delegation snapshot")
         coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
         if coordinator not in BRANCH_COORDINATORS:
             raise ValueError("Invalid branch coordinator")
@@ -172,22 +167,17 @@ def _read_branch_snapshot(state, path):
                 and type(gate.get("contract_version")) is int and gate["contract_version"] == version
                 and gate.get("verified_sha") and gate["verified_sha"] == g.ref_oid(state.common, target)):
             gate_sha = gate["verified_sha"]
-        snapshot = BranchInstanceSnapshot(
+        frozen = _budget.validate(BranchContract(**{
+            **contract, "protect": tuple(scope_patterns(contract.get("protect", ()))),
+        }))
+        return BranchInstanceSnapshot(
             target, identity, version,
-            _budget.validate(BranchContract(**{
-                **contract, "protect": tuple(scope_patterns(contract.get("protect", ()))),
-                "allowed_scope": tuple(scope_patterns(contract.get("allowed_scope", ()))),
-            })),
+            _delegations.restore_contract(state, target, identity, frozen),
             tuple(reviews),
             record.get("merged_verified_sha"),
             tuple(_read_children(record)), coordinator=coordinator,
             gate_verified_sha=gate_sha, gate_verified_contract_version=version if gate_sha else None,
         )
-        if snapshot.contract.delegation_id:
-            # A shrink publishes at the lease rename, including after a snapshot-only interruption.
-            scope = _delegations.for_child(state, snapshot).write_scope
-            snapshot = replace(snapshot, contract=replace(snapshot.contract, allowed_scope=scope))
-        return snapshot
     except (AttributeError, BbxError, KeyError, TypeError, ValueError) as exc:
         raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(path)) from exc
 
@@ -197,11 +187,10 @@ def load_branch_snapshot(state, target):
 
 
 def stored_contract(contract):
-    # Ordinary snapshots and runs must unpack in readers predating delegation.
+    # Snapshots and runs must unpack in readers predating delegation.
     record = asdict(contract)
-    if not contract.delegation_id:
-        for key in _DELEGATION_FIELDS:
-            del record[key]
+    for key in _DELEGATION_FIELDS:
+        del record[key]
     return record
 
 
@@ -381,9 +370,9 @@ def _check_base_chain(repo, state, target, base):
         if base == g.MAIN_REF:
             return
         seen.add(base.casefold())
-        if "--dep-" in base:
-            raise BbxError("child", "DELEGATION_DEPTH_EXCEEDED", base)
         parent = load_branch_snapshot(state, base)
+        if (parent is None and "--dep-" in base) or (parent and parent.contract.delegation_depth):
+            raise BbxError("child", "DELEGATION_DEPTH_EXCEEDED", base)
         if parent is None:
             return
         if parent.merged_verified_sha or any(row["instance_id"] == parent.instance_id

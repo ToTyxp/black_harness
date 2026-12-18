@@ -1,6 +1,7 @@
 """One-level delegations. The lease owns authorization and the parent scope reservation."""
 
 from dataclasses import asdict, replace
+from hashlib import sha256
 import os
 import re
 from time import time
@@ -11,6 +12,15 @@ from vocab import BbxError, parse_slice_id
 
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
 from .hooks.rules import check_path, fold, matches, scope_patterns
+
+
+# A delegated instance must resolve its lease even after revocation.
+_CHILD_INSTANCE_PREFIX = "inst_dep_"
+
+
+def _delegation_id(identity):
+    # Locate the lease directly without storing its ID in the branch or run.
+    return sha256(identity.encode()).hexdigest()[:32]
 
 
 def _patterns(values, code):
@@ -116,17 +126,40 @@ def active_scopes(state, target, exclude=None):
                  if lease.state == "ACTIVE" and lease.delegation_id != exclude for pattern in lease.write_scope)
 
 
-def for_child(state, snapshot):
-    key = snapshot.contract.delegation_id
-    record = _state.read_json(_path(state, key)) if key else None
+def _bound_lease(state, target, identity, contract):
+    key = _delegation_id(identity)
+    record = _state.read_json(_path(state, key))
     if not record:
-        raise BbxError("delegate", "DELEGATION_NOT_FOUND", snapshot.target_ref)
+        raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
     lease = decode(record)
-    if (lease.delegation_id != key or lease.child_instance_id != snapshot.instance_id
-            or f"refs/heads/{lease.child_branch}" != snapshot.target_ref
-            or f"refs/heads/{lease.parent_branch}" != snapshot.contract.base_ref
-            or snapshot.contract.delegation_depth != 1 or lease.gate != snapshot.contract.gate
-            or lease.protect != snapshot.contract.protect):
+    if (lease.delegation_id != key or lease.child_instance_id != identity
+            or f"refs/heads/{lease.child_branch}" != target
+            or f"refs/heads/{lease.parent_branch}" != contract.base_ref
+            or not lease.child_branch.startswith(lease.parent_branch + "--dep-")
+            or lease.gate != contract.gate or lease.protect != tuple(contract.protect)):
+        raise BbxError("delegate", "DELEGATION_MISMATCH", target)
+    return lease
+
+
+def restore_contract(state, target, identity, contract):
+    if not identity.startswith(_CHILD_INSTANCE_PREFIX):
+        # Ordinary branches can predate the reservation. Reject a changed
+        # instance ID if the lease still identifies this branch.
+        if "--dep-" in target and any(row["child_instance_id"] == identity
+                                      or f"refs/heads/{row['child_branch']}" == target
+                                      for row in state.records("delegations")):
+            raise BbxError("delegate", "DELEGATION_MISMATCH", target)
+        return contract
+    lease = _bound_lease(state, target, identity, contract)
+    return replace(contract, delegation_id=lease.delegation_id, delegation_depth=1,
+                   allowed_scope=lease.write_scope)
+
+
+def for_child(state, snapshot):
+    if not snapshot.contract.delegation_id:
+        raise BbxError("delegate", "DELEGATION_NOT_FOUND", snapshot.target_ref)
+    lease = _bound_lease(state, snapshot.target_ref, snapshot.instance_id, snapshot.contract)
+    if snapshot.contract.delegation_depth != 1 or snapshot.contract.delegation_id != lease.delegation_id:
         raise BbxError("delegate", "DELEGATION_MISMATCH", snapshot.target_ref)
     return lease
 
@@ -139,18 +172,17 @@ def lookup(state, target):
 
 
 def require_active_branch(state, target, *, run=None, scope=None):
-    run_key = run.get("branch_contract", {}).get("delegation_id") if run else None
-    if "--dep-" not in target and not run_key:
+    delegated_run = run is not None and "delegation_generation" in run
+    if "--dep-" not in target and not delegated_run:
         return None
     snapshot = _delivery.load_branch_snapshot(state, target)
     if not snapshot:
         raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
-    if not snapshot.contract.delegation_id and not run_key:
+    if not snapshot.contract.delegation_id and not delegated_run:
         return None
     lease = for_child(state, snapshot)
     if (lease.state != "ACTIVE"
             or run is not None and (run["instance_id"] != lease.child_instance_id
-                                    or run_key != lease.delegation_id
                                     or run.get("delegation_generation") != lease.generation)):
         raise BbxError("delegate", "DELEGATION_REVOKED", target)
     if scope is not None and not is_subscope(scope, lease.write_scope):
@@ -284,7 +316,8 @@ class Delegations:
             leases.check_scope(scope, active_scopes(state, target))
             for row in leases.open_for(state, target):
                 leases.check_scope(scope, row.write_scope)
-            key = uuid4().hex
+            identity = f"{_CHILD_INSTANCE_PREFIX}{uuid4().hex}"
+            key = _delegation_id(identity)
             contract = _contract(parent, key, scope, protect, goal, gate,
                                  max_attempts=max_attempts, max_parallel=max_parallel, deadline_ts=deadline_ts,
                                  max_effort=max_effort)
@@ -295,8 +328,7 @@ class Delegations:
                       f" repo={_lock_value(str(repo))}")
             if contract.protect:
                 header += " protect=" + _lock_value(",".join(contract.protect))
-            snapshot = BranchInstanceSnapshot(child, f"inst_{uuid4().hex}", contract=contract,
-                                              coordinator=parent.coordinator)
+            snapshot = BranchInstanceSnapshot(child, identity, contract=contract, coordinator=parent.coordinator)
             now = time()
             lease = DelegationLease(key, branch, parent.instance_id, parent.contract_version, short,
                                     snapshot.instance_id, tip, 1, "ACTIVE", scope, pins, contract.protect,
@@ -318,7 +350,7 @@ class Delegations:
         target = _delivery.child_ref(branch)
         scope = _patterns(allow, "SCOPE_SHRINK_DENIED")
         with _delivery.branch_policy(repo, state, target):
-            snapshot = _delivery.active_branch(repo, state, target)
+            _delivery.active_branch(repo, state, target)
             lease = require_active_branch(state, target)
             if not lease:
                 raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
@@ -336,8 +368,6 @@ class Delegations:
             if g.ref_oid(repo, target) != tip:
                 raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
             updated = replace(lease, write_scope=scope, updated_ts=time())
-            contract = replace(snapshot.contract, allowed_scope=scope)
-            _delivery.save_branch_snapshot(state, replace(snapshot, contract=contract))
             _save(state, updated)
             return {"ok": True, **asdict(updated)}
 

@@ -336,6 +336,28 @@ class CliContractTests(unittest.TestCase):
             mcp_args_to_cli_argv("merge-branch", {**merge_args, "base": "feat/tree"})
         self.assertEqual(subcommand_from_mcp_tool("bbx_merge_branch"), "merge-branch")
 
+    def test_delegate_mcp_cli_preserves_legacy_parent_with_reserved_separator(self):
+        parent = "feat/plan--dep-update"
+        child = parent + "--dep-api"
+        opening = dict(deputy_id="api", allow=["src/**"], goal="API", gate="true")
+        for action, options in (("open", opening), ("shrink", {"allow": ["src/a"]}),
+                                ("escalate", {}), ("takeover", {"draft_sha": "a" * 40}), ("abort", {})):
+            with self.subTest(action=action):
+                branch = parent if action == "open" else child
+                args = dict(repo="/repo", action=action, branch=branch, **options)
+                argv, payload = mcp_args_to_cli_argv("delegate", args)
+                self.assertIsNone(payload)
+                parsed = decode_bbx_namespace(self.parser.parse_args(argv))
+                self.assertEqual((parsed.action, parsed.branch), (action, branch))
+                flags, operands = parse_bbx_subcommand_args("delegate", argv[1:])
+                self.assertIsNone(validate_bbx_subcommand_options("delegate", flags, positionals=operands))
+        with self.assertRaises(ValueError):
+            mcp_args_to_cli_argv("delegate", dict(opening, repo="/repo", action="open", branch=parent,
+                                                  deputy_id="api--dep-nested"))
+        for invalid in ("feat/plan", parent + "--dep-", parent + "--dep-api/sub"):
+            with self.assertRaises(ValueError):
+                mcp_args_to_cli_argv("delegate", dict(repo="/repo", action="abort", branch=invalid))
+
 
 class McpContractTests(unittest.TestCase):
     def test_bridge_budget_fits_one_serial_round(self):

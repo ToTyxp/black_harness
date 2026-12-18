@@ -155,13 +155,14 @@ def _delegate_error(options: Mapping[str, Any]) -> Optional[str]:
     branch = options["--branch"]
     if not isinstance(branch, str) or not branch.startswith("feat/"):
         return "delegate requires --branch feat/<slug>"
-    parent, marker, deputy = branch.partition("--dep-")
     if action == "open":
-        if marker:
-            return "delegate open requires a parent --branch"
+        # Only OCC can distinguish a registered ordinary parent from a delegation.
+        parent = branch
         deputy = options["--deputy-id"]
-    elif not marker:
-        return f"delegate {action} requires --branch feat/<slug>--dep-<id>"
+    else:
+        parent, marker, deputy = branch.rpartition("--dep-")
+        if not marker:
+            return f"delegate {action} requires --branch feat/<slug>--dep-<id>"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy) or "--dep-" in deputy:
         return "delegate requires a valid deputy slug"
     try:
