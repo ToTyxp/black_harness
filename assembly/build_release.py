@@ -288,6 +288,21 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
+def _historical_guard_rules(runtime: Path) -> set[str]:
+    # The guard contract imports sibling modules from the snapshot's contracts package.
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-c",
+         "import json, sys; sys.path.insert(0, sys.argv[1]); "
+         "from contracts.guard_contract import load_guard_policy; "
+         "print(json.dumps(load_guard_policy().host_confirmation.release_rule_files))",
+         str(runtime.resolve())],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise ValueError(f"Invalid historical guard-policy.json: {result.stderr.strip()}")
+    return set(json.loads(result.stdout))
+
+
 def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
@@ -309,6 +324,8 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
                 raise ValueError(f"Writable entry forbidden inside immutable snapshot: {entry}")
 
     runtime = root / "bbx-runtime"
+    version = _read_contract_version(runtime / "bin/bbx")
+    historical = rollback and version is not None and version.startswith(("10.", "11."))
     guard_contract = runtime / "contracts/guard_contract.py"
     guard_policy = runtime / GUARD_POLICY_PATH.name
     if not guard_contract.is_file():
@@ -322,7 +339,10 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
     else:
         if not guard_policy.is_file():
             raise ValueError(f"Missing release file: {guard_policy.relative_to(root)}")
-        expected_rules = set(load_guard_policy(guard_policy).host_confirmation.release_rule_files)
+        if historical:
+            expected_rules = _historical_guard_rules(runtime)
+        else:
+            expected_rules = set(load_guard_policy(guard_policy).host_confirmation.release_rule_files)
 
     for bundle in ("bbx-conductor", "bbx-observer"):
         # Historical observer snapshots may include a Python query helper.
@@ -340,7 +360,6 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
             raise ValueError(f"Missing release file: {relative}")
 
     # Only a historical V10 CLI may be rolled back without a detached job host.
-    version = _read_contract_version(runtime / "bin/bbx")
     if not (rollback and version and version.startswith("10.")):
         if not (runtime / "assembly/bbx_job_host.py").is_file():
             raise ValueError("Missing release file: bbx-runtime/assembly/bbx_job_host.py")
@@ -351,7 +370,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         for entry in (contract, policy):
             if not entry.is_file():
                 raise ValueError(f"Missing release file: {entry.relative_to(root)}")
-        if rollback and version and version.startswith(("10.", "11.")):
+        if historical:
             # Historical model policies use the validator bundled with the immutable snapshot.
             result = subprocess.run(
                 [sys.executable, "-I", "-B", "-S", "-c",
