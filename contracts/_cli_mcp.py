@@ -51,8 +51,9 @@ _MCP_TOOL_DESCRIPTIONS = {
     "review": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
     "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
     "merge-main": "Merge a verified Plan trunk into main after AGY force_ask or Codex desktop confirmation.",
-    "merge-branch": "Merge a verified child branch into the feat/* parent frozen in its snapshot "
-                    "(coordinator only, without force_ask).",
+    "merge-branch": "Merge a verified child branch into the feat/* parent frozen in its snapshot without force_ask. "
+                    "The coordinator may merge child branches. A squad lead may merge only ACTIVE delegated "
+                    "children directly under their own branch.",
     "status": "Inspect a repository, run, slice, or worker pool.",
     "run": "Run or continue a slice.",
     "land-batch": "Land verified slices on the batch delivery branch.",
