@@ -1,0 +1,377 @@
+"""Exercise deputy authorization, lease transitions and delivery through the assembled runtime."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+
+from assembly.runtime_hook import handle_pre_tool_use
+from boxes.worktree_occ import _verify
+from contracts.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
+from tests.assembly._assembly_test_base import RuntimeTestBase
+from tests.assembly.fixtures import git
+from tests.assembly.test_assembly_branch_review import PASS
+from tests.assembly.test_wave_a_plan_tree_review2 import change
+from vocab import BbxError
+
+
+TRUNK = "feat/plan"
+
+
+class DeputyScenarios(RuntimeTestBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.repo = self.tmp / "project"
+        self.base = self.init_repo(self.repo, {"src/api": "stable\n", "src/private": "private\n"})
+        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
+        # Drive the issued tickets in process so the runner can inject pool and turn events.
+        self.enterContext(patch("assembly.bbx_cli.launch_jobs"))
+        self.parent = self.branch(TRUNK, "--protect", "src/api")
+        self.lead = f'[SUBAGENT_LOCK role=squad_lead branch={TRUNK} repo="{self.repo}" protect=src/api]'
+
+    def cli(self, command, *args, error=None):
+        result = self._local_bbx(self.runtime, command, str(self.repo), *args, expected_code=1 if error else 0)
+        if error:
+            self.assertEqual(result["code"], error, result)
+        return result
+
+    def branch(self, name, *options):
+        receipt = self.cli("branch", "--branch", name, "--goal", f"Deliver {name}", "--gate", "test -s src/api",
+                           *options)
+        return Path(receipt["child_wt"])
+
+    def delegate(self, action, branch, *args, error=None):
+        return self.cli("delegate", "--action", action, "--branch", branch, *args, error=error)
+
+    def open_deputy(self, branch=TRUNK, *, name="ui", allow="src/**", gate="test -s src/ui", pin=None):
+        pins = ("--read-pins", pin) if pin else ()
+        result = self.delegate("open", branch, "--deputy-id", name, "--allow", allow, "--protect", "src/private",
+                               "--goal", "Deliver UI", "--gate", gate, *pins)
+        self.assertEqual((result["state"], result["generation"], result["child_branch"]),
+                         ("ACTIVE", 1, f"{branch}--dep-{name}"))
+        return result
+
+    def status(self, branch):
+        return next(row for row in self.cli("status")["branches"] if row["branch"] == branch)
+
+    def tool(self, lock, name, args, rule=None):
+        payload = {"workspace": str(self.repo), "cwd": str(self.repo), "lastUserInput": lock,
+                   "toolCall": {"name": name, "args": args}}
+        result = handle_pre_tool_use(json.dumps(payload), self.runtime)
+        self.assertEqual(result["decision"], "deny" if rule else "allow", (name, args, result))
+        if rule:
+            self.assertIn(f"[guard:{rule}]", result["reason"], result)
+
+    def submit(self, branch, path, error=None):
+        receipt = self.cli("submit", "--branch", branch, "--request-id", f"{branch}-{path}",
+                           "--allow", path, "--intent", f"Add {path}", "--verify-cmd", f"test -s {path}", error=error)
+        if not error:
+            ticket, = receipt["tickets"]
+            return ticket
+
+    @staticmethod
+    def worker(request, *, request_id):
+        path, = json.loads(request.prompt)["scope"]["allowed"]
+        (Path(request.cwd) / path).write_text("delivered\n")
+        return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem(path, "add"),))
+
+    @contextmanager
+    def pending_turn(self, ticket):
+        """Pause a bound worker before returning its result to the job host."""
+        started, resume = Event(), Event()
+
+        def delayed(request, *, request_id):
+            request.on_pool_binding(PoolBinding("pool", "thread", "turn", request.lease_id, request.generation))
+            result = self.worker(request, request_id=request_id)
+            started.set()
+            if not resume.wait(30):
+                raise TimeoutError("Worker did not resume")
+            return result
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=delayed), ThreadPoolExecutor(1) as pool:
+            job = pool.submit(self._run_ticket, self.repo, ticket)
+            try:
+                self.assertTrue(started.wait(30), "Worker did not bind its turn")
+                yield job
+            finally:
+                resume.set()
+
+    def absorb(self, ticket):
+        result = self.cli("wait", "--branch", ticket["branch"], "--lease-ids", ticket["lease_id"], "--timeout-sec", "0")
+        self.assertEqual((result["state"], result["verify"]["ok"]), ("ABSORBED", True))
+        return result["landed_oid"]
+
+    def review(self, branch, tip, mode="trunk_final"):
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
+            receipt = self.cli("review", "--branch", branch)
+        model.assert_called_once()
+        prompt = json.loads(model.call_args.args[0].prompt)
+        self.assertEqual((receipt["review_mode"], prompt["review_mode"]), (mode, mode))
+        self.assertEqual((receipt["verdict"], receipt["reviewed_sha"], prompt["head_sha"]), ("PASS", tip, tip))
+        self.assertEqual(self.status(branch)["review_status"], "FRESH")
+        return prompt["scope"]
+
+    def test_2_s1_issued_lock_enforces_role_scope_and_parent_ownership(self):
+        opened = self.open_deputy()
+        child, lock, wt = opened["child_branch"], opened["lock_header"], Path(opened["child_wt"])
+        target = {"repo": str(self.repo), "branch": child}
+        merge = {**target, "verified_sha": self.base}
+        launch = {"TypeName": "bbx-deputy-lead", "Prompt": lock + "\nDeliver UI"}
+        self.tool(self.lead, "invoke_subagent", launch)
+        self.tool(self.lead, "invoke_subagent", {**launch, "TypeName": "self"}, "host.subagent_role_denied")
+        self.tool(lock, "invoke_subagent", launch, "deputy.spawn_denied")
+        self.tool(self.lead, "bbx_merge_branch", merge)
+        self.branch("feat/other")
+        other = self.open_deputy("feat/other")
+        self.tool(self.lead, "bbx_merge_branch", {**merge, "branch": other["child_branch"]}, "host.bbx_role_denied")
+        for name, args in (
+            ("bbx_review", target), ("bbx_merge_branch", merge), ("bbx_merge_main", merge),
+            ("bbx_delegate", {**target, "branch": TRUNK, "action": "open", "deputy_id": "nested", "allow": ["src/ui"],
+                              "goal": "Nested", "gate": "true"}),
+        ):
+            with self.subTest(tool=name):
+                self.tool(lock, name, args, "deputy.bbx_role_denied")
+        with self.assertRaises(BbxError) as nested:
+            self.runtime.occ.open_delegation(self.repo, branch=child, deputy_id="nested", allow=("src/ui",),
+                                             goal="Nested", gate="true")
+        self.assertEqual(nested.exception.code, "DELEGATION_DEPTH_EXCEEDED")
+        for command in ("git merge main", "git push origin HEAD"):
+            self.tool(lock, "run_command", {"cwd": str(wt), "commandLine": command}, "deputy.git_denied")
+
+        submit = {**target, "request_id": "ui", "intent": "Add UI", "verify_cmd": opened["gate"]}
+        for path, rule in (("other", "deputy.outside_allow"), ("src/api", "deputy.protect"),
+                           ("src/private", "deputy.protect"), ("src/ui", None)):
+            with self.subTest(path=path):
+                self.tool(lock, "edit_file", {"TargetFile": str(wt / path)}, rule)
+                self.tool(lock, "bbx_submit", {**submit, "allow": [path]}, rule)
+        self.tool(lock, "bbx_wait", {**target, "lease_ids": ["ui"]})
+        for command in ("git add src/ui && git commit -m wire", opened["gate"]):
+            self.tool(lock, "run_command", {"cwd": str(wt), "commandLine": command})
+        self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/ui")}, "host.branch_protect")
+
+    def test_2_s2_shrink_returns_only_untouched_paths_while_worker_runs(self):
+        opened = self.open_deputy(allow="src/done,src/ui,src/free,src/dirty")
+        child, wt = opened["child_branch"], Path(opened["child_wt"])
+        change(wt, "src/done")
+        (wt / "src/dirty").touch()
+        self.submit(TRUNK, "src/free", error="SCOPE_CONFLICT")
+        ticket = self.submit(child, "src/ui")
+        with self.pending_turn(ticket) as job:
+            for scope in ("src/**", ",".join(opened["write_scope"]), "src/ui,src/dirty",
+                          "src/done,src/dirty", "src/done,src/ui"):
+                with self.subTest(scope=scope):
+                    self.delegate("shrink", child, "--allow", scope, error="SCOPE_SHRINK_DENIED")
+            keep = ["src/done", "src/ui", "src/dirty"]
+            self.tool(opened["lock_header"], "bbx_delegate", {
+                "repo": str(self.repo), "branch": child, "action": "shrink", "allow": keep,
+            })
+            result = self.delegate("shrink", child, "--allow", ",".join(keep))
+            self.assertEqual((result["write_scope"], result["generation"], result["gate"]), (keep, 1, opened["gate"]))
+            self.tool(opened["lock_header"], "edit_file", {"path": str(wt / "src/free")}, "deputy.outside_allow")
+            self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/free")})
+            self.submit(child, "src/free", error="OUTSIDE_DELEGATION_SCOPE")
+            parent_ticket = self.submit(TRUNK, "src/free")
+            self.submit(TRUNK, "src/ui", error="SCOPE_CONFLICT")
+        job.result()
+        (wt / "src/dirty").unlink()
+        self.absorb(ticket)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.worker):
+            self._run_ticket(self.repo, parent_ticket)
+        self.absorb(parent_ticket)
+        self.assertEqual((self.parent / "src/free").read_text(), "delivered\n")
+        self.assertEqual((wt / "src/ui").read_text(), "delivered\n")
+
+    def test_2_s2_escalation_fences_late_turn_and_takeover_replays_only_verified_slices(self):
+        opened = self.open_deputy(gate="test -s src/third")
+        child, wt = opened["child_branch"], Path(opened["child_wt"])
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.worker):
+            for path in ("src/first", "src/second"):
+                ticket = self.submit(child, path)
+                self._run_ticket(self.repo, ticket)
+                tip = self.absorb(ticket)
+
+        third = self.submit(child, "src/third")
+        (wt / "src/unfinished").write_text("local edits\n")
+        target = {"repo": str(self.repo), "branch": child}
+        proof = StopConfirmation(True, pool_instance_id="pool", thread_id="thread", turn_id="turn")
+        with (self.pending_turn(third) as job,
+              patch.object(self.runtime.runner, "recorded_stop", return_value=proof) as stopped):
+            self.tool(opened["lock_header"], "bbx_delegate", {**target, "action": "escalate"})
+            frozen = self.delegate("escalate", child, "--reason", "Blocked on third slice")
+            stopped.assert_called_once_with(third["request_id"], third["attempt_id"], third["lease_id"],
+                                            third["generation"], "pool", "thread", "turn")
+            self.assertEqual((frozen["state"], frozen["generation"]), ("ESCALATED", 2))
+            self.assertEqual((frozen["frozen_draft_sha"], frozen["dirty_paths"]), (tip, ["src/unfinished"]))
+            self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/third")})
+            reclaimed = self.submit(TRUNK, "src/third")
+        with self.assertRaises(BbxError) as late:
+            job.result()
+        self.assertEqual(late.exception.code, "DELEGATION_REVOKED")
+        self.assertEqual(git(wt, "rev-parse", "HEAD").stdout.strip(), tip)
+        self.assertEqual(git(self.repo, "rev-parse", "refs/bbx/drafts/" + opened["delegation_id"]).stdout.strip(), tip)
+        self.cli("abort", "--branch", TRUNK, "--lease-id", reclaimed["lease_id"])
+        for tool, args in (
+            ("read_file", {"path": str(wt / "src/api")}), ("edit_file", {"path": str(wt / "src/third")}),
+            ("run_command", {"cwd": str(wt), "commandLine": "git status"}), ("send_message", {}),
+            ("bbx_wait", {**target, "lease_ids": [third["lease_id"]]}), ("unknown", {}),
+        ):
+            with self.subTest(tool=tool):
+                self.tool(opened["lock_header"], tool, args, "deputy.revoked")
+        self.tool(self.lead, "bbx_merge_branch", {**target, "verified_sha": tip}, "host.bbx_role_denied")
+        self.cli("merge-branch", child, tip, error="DELEGATION_REVOKED")
+        self.submit(child, "src/late", error="DELEGATION_REVOKED")
+
+        # Even a new commit on the revoked worktree cannot replace the frozen draft.
+        late_tip = change(wt, "src/unfinished")
+        self.delegate("takeover", child, "--draft-sha", late_tip, error="DRAFT_MISMATCH")
+        self.assertEqual(self.status(TRUNK)["head_sha"], self.base)
+        self.tool(self.lead, "bbx_delegate", {**target, "action": "takeover", "draft_sha": tip})
+        taken = self.delegate("takeover", child, "--draft-sha", tip)
+        self.assertEqual((taken["state"], taken["takeover_oid"]), ("ESCALATED", tip))
+        self.delegate("takeover", child, "--draft-sha", tip, error="DRAFT_MISMATCH")
+        files = ["src/first", "src/second"]
+        self.assertEqual(git(self.parent, "diff", "--name-only", self.base, "HEAD").stdout.splitlines(), files)
+        self.cli("merge-main", TRUNK, tip, error="DELIVERY_REVIEW_REQUIRED")
+        scope = self.review(TRUNK, tip)
+        self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + child])
+        self.assertEqual(scope["changed_files"], files)
+        self.assertEqual(scope["merged_children"][0]["changed_files"], files)
+
+    def test_2_s2_escalation_during_wait_fences_verified_candidate_before_publication(self):
+        opened = self.open_deputy()
+        child = opened["child_branch"]
+        ticket = self.submit(child, "src/ui")
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.worker):
+            self._run_ticket(self.repo, ticket)
+        verify = _verify.verify
+
+        def revoke_after_check(*args):
+            result = verify(*args)
+            self.assertTrue(result["ok"], result)
+            frozen = self.delegate("escalate", child)
+            self.assertIsNone(frozen["frozen_draft_sha"])
+            return result
+
+        with patch.object(_verify, "verify", side_effect=revoke_after_check) as check:
+            self.cli("wait", "--branch", child, "--lease-ids", ticket["lease_id"], "--timeout-sec", "0",
+                     error="DELEGATION_REVOKED")
+        check.assert_called_once()
+        self.assertEqual(self.status(child)["head_sha"], self.base)
+        self.assertFalse((Path(opened["child_wt"]) / "src/ui").exists())
+
+    def test_2_s2_takeover_rechecks_scope_protection_and_read_pins(self):
+        for name, path, error in (("outside", "outside", "GIT_FENCE_DENY"),
+                                  ("protected", "src/private", "GIT_FENCE_DENY"),
+                                  ("pinned", "src/ui", "API_PIN_DRIFT")):
+            with self.subTest(case=name):
+                opened = self.open_deputy(name=name, pin="src/private")
+                child = opened["child_branch"]
+                draft = change(Path(opened["child_wt"]), path)
+                frozen = self.delegate("escalate", child)
+                self.assertEqual(frozen["frozen_draft_sha"], draft)
+                before = change(self.parent, "src/private") if name == "pinned" else self.base
+                self.delegate("takeover", child, "--draft-sha", draft, error=error)
+                self.assertEqual(self.status(TRUNK)["head_sha"], before)
+
+    def test_2_s3_parallel_commits_require_green_composite_before_release(self):
+        opened = self.open_deputy(gate="test -s src/ui && grep -qx compatible config")
+        child, wt = opened["child_branch"], Path(opened["child_wt"])
+        with ThreadPoolExecutor(2) as pool:
+            parent = pool.submit(change, self.parent, "config", "incompatible\n")
+            deputy = pool.submit(change, wt, "src/ui")
+            before, tip = parent.result(), deputy.result()
+        self.cli("merge-branch", child, tip, error="CHILD_GATE_FAILED")
+        status = self.status(TRUNK)
+        self.assertEqual((status["head_sha"], status["delegations"][0]["state"]), (before, "ACTIVE"))
+        self.assertFalse((self.parent / "src/ui").exists())
+
+        # Neither source tree alone satisfies both checks.
+        fixed = change(self.parent, "config", "compatible\n")
+        self.tool(self.lead, "bbx_merge_branch", {"repo": str(self.repo), "branch": child, "verified_sha": tip})
+        merged = self.cli("merge-branch", child, tip)
+        oid = merged["main_after"]
+        self.assertEqual(git(self.parent, "rev-list", "-1", "--parents", "HEAD").stdout.split(), [oid, fixed, tip])
+        self.assertEqual((self.parent / "config").read_text(), "compatible\n")
+        self.assertEqual((self.parent / "src/ui").read_text(), "delivered\n")
+        lease, = self.status(TRUNK)["delegations"]
+        self.assertEqual((lease["state"], lease["merged_oid"]), ("ABSORBED", oid))
+        self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/ui")})
+        self.tool(opened["lock_header"], "send_message", {}, "deputy.revoked")
+        self.submit(TRUNK, "src/ui")
+
+    def test_2_s3_shared_pool_exit_keeps_unknown_child_exclusive_until_confirmed_abort(self):
+        opened = self.open_deputy()
+        child = opened["child_branch"]
+        parent = self.submit(TRUNK, "config")
+        deputy = self.submit(child, "src/ui")
+        for ticket, thread in ((parent, "lead"), (deputy, "deputy")):
+            self.runtime.occ.bind_lease(self.repo, PoolBinding("shared", thread, "turn", ticket["lease_id"],
+                                                              ticket["generation"]))
+        lost = TurnResult(False, 75, session_id="lead", turn_id="turn", pool_instance_id="shared", pool_exited=True)
+        with patch.object(self.runtime.runner, "run_turn", return_value=lost):
+            self._run_ticket(self.repo, parent)
+        for ticket in (parent, deputy):
+            lease, = self.status(ticket["branch"])["open_leases"]
+            self.assertEqual((lease["lease_id"], lease["state"]), (ticket["lease_id"], "UNKNOWN"))
+
+        # Clear the parent job first so only the deputy can block delivery.
+        proof = StopConfirmation(True, pool_instance_id="shared", thread_id="lead", turn_id="turn")
+        with patch.object(self.runtime.runner, "recorded_stop", return_value=proof):
+            self.cli("abort", "--branch", TRUNK, "--lease-id", parent["lease_id"])
+        self.assertFalse(self.status(TRUNK)["open_leases"])
+        with (patch.object(self.runtime.runner, "recorded_stop", return_value=StopConfirmation(False)),
+              patch.object(self.runtime.runner, "interrupt_turn", return_value=StopConfirmation(False)) as interrupt):
+            blocked = self.delegate("abort", child, error="OPEN_CHILD_LEASES")
+        interrupt.assert_called_once_with(pool_instance_id="shared", thread_id="deputy", turn_id="turn",
+                                          lease_id=deputy["lease_id"], generation=deputy["generation"],
+                                          request_id=deputy["request_id"], attempt_id=deputy["attempt_id"])
+        pending, = blocked["open_child_leases"]
+        self.assertEqual((pending["lease_id"], pending["state"]), (deputy["lease_id"], "UNKNOWN"))
+        summary, = self.cli("status", "--observer")["delegations"]
+        self.assertEqual((summary["state"], summary["open_child_leases"], summary["unknown_child_leases"]),
+                         ("ACTIVE", 1, 1))
+        with patch.object(self.runtime.runner, "run_turn") as model:
+            self.cli("review", "--branch", TRUNK, error="OPEN_LEASES")
+        model.assert_not_called()
+        self.cli("merge-branch", child, self.base, error="OPEN_LEASES")
+        self.cli("merge-main", TRUNK, self.base, error="OPEN_LEASES")
+        self.submit(TRUNK, "src/ui", error="SCOPE_CONFLICT")
+        proof = StopConfirmation(True, pool_instance_id="shared", thread_id="deputy", turn_id="turn")
+        with patch.object(self.runtime.runner, "recorded_stop", return_value=proof):
+            aborted = self.delegate("abort", child)
+        self.assertEqual((aborted["state"], aborted["generation"]), ("ABORTED", 2))
+        self.assertFalse(self.status(child)["open_leases"])
+        self.tool(opened["lock_header"], "read_file", {"path": "src/ui"}, "deputy.revoked")
+        self.submit(TRUNK, "src/ui")
+
+    def test_2_s3_plan_subbranch_invalidates_same_tip_review_and_propagates_deputy_changes(self):
+        sub = "feat/plan--sub"
+        wt = self.branch(sub, "--base", TRUNK)
+        before = change(wt, "config")
+        self.review(sub, before, "subbranch")
+        # Isolate merged_child_count from ordinary HEAD invalidation.
+        empty = self.open_deputy(sub, name="check", gate="test -s config")
+        self.cli("merge-branch", empty["child_branch"], before)
+        status = self.status(sub)
+        self.assertEqual((status["head_sha"], status["review_status"]), (before, "UNREVIEWED"))
+
+        opened = self.open_deputy(sub)
+        tip = change(Path(opened["child_wt"]), "src/ui")
+        self.cli("merge-branch", opened["child_branch"], tip)
+        files = ["config", "src/ui"]
+        scope = self.review(sub, tip)
+        self.assertEqual(scope["changed_files"], files)
+        self.assertCountEqual(scope["unreviewed_children"], ["refs/heads/" + dep["child_branch"]
+                                                            for dep in (empty, opened)])
+        merged = self.cli("merge-branch", sub, tip)
+        self.assertFalse(merged["merged_child"]["review_passed"])
+        self.assertIsNone(merged["merged_child"]["review_out_path"])
+        self.cli("merge-main", TRUNK, tip, error="DELIVERY_REVIEW_REQUIRED")
+        final = self.review(TRUNK, tip)
+        self.assertEqual(final["unreviewed_children"], ["refs/heads/" + sub])
+        self.assertEqual(final["changed_files"], files)
+        self.assertEqual(final["merged_children"][0]["changed_files"], files)
