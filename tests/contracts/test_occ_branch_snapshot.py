@@ -11,7 +11,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import State, file_lock, write_json
 from contracts.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command, complete
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete
 from vocab import BbxError
 
 
@@ -46,22 +46,24 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(stored.base_ref, snapshot.contract.base_ref)
             self.assertEqual(stored.goal, frozen.goal)
 
-    def test_delegation_snapshots_unpack_before_and_after_merge_and_abort(self):
+    def test_delegation_snapshots_stay_isolated_before_and_after_merge_and_abort(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Plan", gate="test -f base.txt", protect=("src/protected.txt",))
         parent = engine.branch_configure(self.repo, "plan", contract)
         state = self.repo_state
 
         def check_rollback(count):
-            snapshots = [LegacySnapshot(**row) for row in state.records("instances")]
+            ordinary, = state.records("instances")
+            self.assertEqual(LegacySnapshot(**ordinary).instance_id, parent.instance_id)
+            self.assertEqual(LegacyContract(**ordinary["contract"]).gate, contract.gate)
+            snapshots = [LegacySnapshot(**row) for row in state.records("delegation_branches")]
             self.assertEqual(len(snapshots), count)
             for snapshot in snapshots:
                 stored = LegacyContract(**snapshot.contract)
                 self.assertEqual(stored.gate, contract.gate)
-                if snapshot.instance_id != parent.instance_id:
-                    self.assertEqual(stored.base_ref, parent.target_ref)
+                self.assertEqual(stored.base_ref, parent.target_ref)
 
-        for count, action in enumerate(("merge", "abort"), start=2):
+        for count, action in enumerate(("merge", "abort"), start=1):
             opened = engine.open_delegation(self.repo, branch="plan", deputy_id=action, allow=["src/**"],
                                             gate=contract.gate, goal="Deliver")
             child = opened["child_branch"]
@@ -80,6 +82,43 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(binding.delegation_state, "ABSORBED" if action == "merge" else "ABORTED")
         self.assertEqual(len(engine.gc(self.repo)["branches"]), 3)
         engine.status(self.repo)
+
+    def test_rollback_cannot_merge_clean_committed_revoked_children(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        parent = engine.branch_configure(self.repo, "plan", BranchContract(goal="Plan", gate="test -f base.txt"))
+        checkout = engine.resolve_child_worktree(self.repo, "plan").child_wt
+        subdir = State.subdir
+
+        def legacy_subdir(state, name, *, create=False):
+            # The rollback reader sees only ordinary instances and has no delegation leases.
+            if name in ("delegation_branches", "delegations"):
+                return self.root / "absent" / name
+            return subdir(state, name, create=create)
+
+        for action, revoke in (("escalate", engine.escalate_delegation), ("abort", engine.abort_delegation)):
+            with self.subTest(action=action):
+                opened = engine.open_delegation(self.repo, branch="plan", deputy_id=action, allow=["src/**"],
+                                                gate=parent.contract.gate, goal="Deliver")
+                child = opened["child_branch"]
+                wt = engine.resolve_child_worktree(self.repo, child).child_wt
+                (wt / "src/a").write_text(action)
+                commit_paths(wt, "Deliver", "src/a")
+                tip = _git.head(wt)
+                revoke(self.repo, branch=child)
+                self.assertTrue(_git.clean(wt, expected=tip))
+                with self.assertRaises(BbxError) as denied:
+                    engine.merge_branch(self.repo, child, tip)
+                self.assertEqual(denied.exception.code, "DELEGATION_REVOKED")
+                with patch.object(State, "subdir", legacy_subdir):
+                    for result in (engine.status(self.repo), engine.gc(self.repo, apply=True)):
+                        self.assertFalse(result.get("warnings"))
+                        self.assertEqual([row["target_ref"] for row in result["branches"]], [parent.target_ref])
+                    with self.assertRaises(BbxError) as rejected:
+                        engine.merge_branch(self.repo, child, tip)
+                    self.assertEqual(rejected.exception.code, "NOT_A_SUBBRANCH")
+                self.assertEqual(_git.head(checkout), self.base)
+                for result in (engine.status(self.repo), engine.gc(self.repo)):
+                    self.assertIn(opened["child_instance_id"], {row["instance_id"] for row in result["branches"]})
 
     def test_delegated_run_keeps_legacy_contract_and_projects_the_bound_scope(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

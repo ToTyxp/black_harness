@@ -30,6 +30,7 @@ _REVIEW_EVIDENCE_FIELDS = (
 _REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
 _CHILD_EVIDENCE_FIELDS = ("changed_files", "review_out_path", "merge_parents")
 _DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
+_DELEGATION_BRANCHES = "delegation_branches"
 
 
 def read_pins(repo, tip, inputs):
@@ -83,9 +84,23 @@ def diff_summary(repo, base_sha, head_sha):
             "diff_stat": stat}
 
 
-def _instance_path(state, target, *, create=False):
+def _instance_path(state, target, *, delegated=False, create=False):
     key = sha256(os.fsencode(target)).hexdigest()[:24]
-    return state.subdir("instances", create=create) / f"{key}.json"
+    directory_name = _DELEGATION_BRANCHES if delegated else "instances"
+    return state.subdir(directory_name, create=create) / f"{key}.json"
+
+
+def _stored_instance_path(state, target):
+    ordinary = _instance_path(state, target)
+    # Ordinary branches can predate the reservation of --dep- names.
+    if "--dep-" not in target:
+        return ordinary
+    delegated = _instance_path(state, target, delegated=True)
+    if not os.path.lexists(delegated):
+        return ordinary
+    if os.path.lexists(ordinary):
+        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", target)
+    return delegated
 
 
 def _indexed_children(rows):
@@ -125,7 +140,7 @@ def _read_branch_snapshot(state, path):
     try:
         target = child_ref(record["target_ref"])
         identity = record["instance_id"]
-        if (record["target_ref"] != target or path != _instance_path(state, target)
+        if (record["target_ref"] != target
                 or not isinstance(identity, str) or not identity
                 or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
             raise ValueError("Invalid branch instance identity")
@@ -170,10 +185,11 @@ def _read_branch_snapshot(state, path):
         frozen = _budget.validate(BranchContract(**{
             **contract, "protect": tuple(scope_patterns(contract.get("protect", ()))),
         }))
+        restored = _delegations.restore_contract(state, target, identity, frozen)
+        if path != _instance_path(state, target, delegated=bool(restored.delegation_id)):
+            raise ValueError("Invalid branch instance path")
         return BranchInstanceSnapshot(
-            target, identity, version,
-            _delegations.restore_contract(state, target, identity, frozen),
-            tuple(reviews),
+            target, identity, version, restored, tuple(reviews),
             record.get("merged_verified_sha"),
             tuple(_read_children(record)), coordinator=coordinator,
             gate_verified_sha=gate_sha, gate_verified_contract_version=version if gate_sha else None,
@@ -183,7 +199,7 @@ def _read_branch_snapshot(state, path):
 
 
 def load_branch_snapshot(state, target):
-    return _read_branch_snapshot(state, _instance_path(state, target))
+    return _read_branch_snapshot(state, _stored_instance_path(state, target))
 
 
 def stored_contract(contract):
@@ -214,13 +230,16 @@ def save_branch_snapshot(state, snapshot):
         "instance_id": snapshot.instance_id, "gate": snapshot.contract.gate,
         "verified_sha": gate_sha, "contract_version": gate_version,
     } if gate_sha else {}
-    write_json(_instance_path(state, snapshot.target_ref, create=True), record)
+    # Readers without lease checks must never discover a delegated child in instances/.
+    path = _instance_path(state, snapshot.target_ref, delegated=bool(snapshot.contract.delegation_id), create=True)
+    write_json(path, record)
 
 
 def branch_snapshots(state):
-    for path in sorted(state.subdir("instances").glob("*.json")):
-        if snapshot := _read_branch_snapshot(state, path):
-            yield snapshot
+    for name in ("instances", _DELEGATION_BRANCHES):
+        for path in sorted(state.subdir(name).glob("*.json")):
+            if snapshot := _read_branch_snapshot(state, path):
+                yield snapshot
 
 
 def instance(state, target):
@@ -808,7 +827,7 @@ def _cleanup_child(repo, state, target, tip):
 
 
 def _delete_branch_snapshot(state, target):
-    path = _instance_path(state, target)
+    path = _stored_instance_path(state, target)
     if path.exists():
         path.unlink()
         sync_directory(path.parent)
@@ -824,7 +843,7 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
         return bool(_delegations.active_scopes(state, snapshot.target_ref))
 
     if apply:
-        for path in state.subdir("instances").glob("*.pending"):
+        for path in state.subdir(_DELEGATION_BRANCHES).glob("*.pending"):
             with state.policy_lock():
                 try:
                     _delegations.recover_open(repo, state, path)

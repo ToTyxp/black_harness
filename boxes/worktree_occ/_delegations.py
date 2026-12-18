@@ -92,7 +92,7 @@ def recover_open(repo, state, pending):
         return
     lease = decode(record)
     target = _delivery.child_ref(lease.child_branch)
-    instance = _delivery._instance_path(state, target)
+    instance = _delivery._instance_path(state, target, delegated=True)
     if (pending != instance.with_suffix(".pending") or lease.state != "ACTIVE"
             or not lease.child_branch.startswith(lease.parent_branch + "--dep-")):
         raise BbxError("delegate", "DELEGATION_MISMATCH", target)
@@ -309,7 +309,7 @@ class Delegations:
             protect = _patterns(protect, "INVALID_SCOPE")
             if any("," in pattern for pattern in (*parent.contract.protect, *protect)):
                 raise BbxError("delegate", "INVALID_LOCK_VALUE", "Comma in protect pattern")
-            pending = _delivery._instance_path(state, child).with_suffix(".pending")
+            pending = _delivery._instance_path(state, child, delegated=True, create=True).with_suffix(".pending")
             recover_open(repo, state, pending)
             if g.ref_oid(repo, child) or _delivery.load_branch_snapshot(state, child):
                 raise BbxError("delegate", "DELEGATION_EXISTS", child)

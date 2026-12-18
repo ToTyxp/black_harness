@@ -771,6 +771,7 @@ class DelegationExam(OccTestBase):
             self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
             self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref("plan--dep-one")))
             self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
+            self.assertFalse(list(self.repo_state.subdir("delegation_branches").glob("*.pending")))
 
     def interrupt_open(self, stage):
         process = multiprocessing.get_context("spawn").Process(target=_interrupt_open, args=(self.repo, stage))
@@ -785,6 +786,8 @@ class DelegationExam(OccTestBase):
         branch = "feat/plan--dep-one"
         for stage in ("checkout", "lease"):
             self.interrupt_open(stage)
+            pending, = self.repo_state.subdir("delegation_branches").glob("*.pending")
+            self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
             self.assertFalse(self.binding(branch).registered)
             self.assertTrue(self.binding(branch).child_wt.is_dir())
             self.assertEqual([row["branch"] for row in self.engine.status(self.repo)["branches"]], ["feat/plan"])
@@ -793,6 +796,7 @@ class DelegationExam(OccTestBase):
                 self.submit_worker(branch, "src/a")
             if stage == "checkout":
                 self.engine.gc(self.repo, apply=True)
+                self.assertFalse(pending.exists())
                 self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref(branch)))
                 self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
         opened = self.delegate()
@@ -800,6 +804,7 @@ class DelegationExam(OccTestBase):
         self.assertEqual(lease.delegation_id, opened["delegation_id"])
         self.assertTrue(self.binding(branch).registered)
         self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
+        self.assertFalse(pending.exists())
 
     def test_published_registration_survives_interruption_and_cleanup_before_retry(self):
         self.interrupt_open("instance")
@@ -809,6 +814,17 @@ class DelegationExam(OccTestBase):
         opened = self.delegate()
         states = {row.delegation_id: row.state for row in self.engine.list_delegations(self.repo, "plan")}
         self.assertEqual(states, {lease.delegation_id: "ABSORBED", opened["delegation_id"]: "ACTIVE"})
+
+    def test_gc_keeps_active_orphan_and_collects_only_the_revoked_instance(self):
+        opened = self.delegate()
+        child = opened["child_branch"]
+        command(self.repo, "worktree", "remove", opened["child_wt"])
+        command(self.repo, "branch", "-D", child)
+        self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [])
+        self.engine.abort_delegation(self.repo, branch=child)
+        self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [_delivery.child_ref(child)])
+        self.assertEqual(self.repo_state.records("delegation_branches"), [])
+        self.assertTrue(self.binding("plan").registered)
 
     def test_recovery_keeps_dirty_unpublished_checkout_and_its_reservation(self):
         self.interrupt_open("lease")
@@ -843,7 +859,7 @@ class DelegationExam(OccTestBase):
         tip = self.change(child, "src/a")
         self.engine.abort_delegation(self.repo, branch=child)
         state = self.repo_state
-        instance = _delivery._instance_path(state, _delivery.child_ref(child))
+        instance = _delivery._instance_path(state, _delivery.child_ref(child), delegated=True)
         snapshot = json.loads(instance.read_bytes())
         write_json(instance, {**snapshot, "instance_id": "inst_legacy"})
         self.assertIsNone(self.binding(child))
