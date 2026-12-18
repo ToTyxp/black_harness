@@ -66,9 +66,15 @@ class DeputyScenarios(RuntimeTestBase):
         if rule:
             self.assertIn(f"[guard:{rule}]", result["reason"], result)
 
-    def submit(self, branch, path, error=None):
-        receipt = self.cli("submit", "--branch", branch, "--request-id", f"{branch}-{path}",
-                           "--allow", path, "--intent", f"Add {path}", "--verify-cmd", f"test -s {path}", error=error)
+    def submit(self, branch, path, error=None, *, lock=None, rule=None):
+        request_id, intent, verify = f"{branch}-{path}", f"Add {path}", f"test -s {path}"
+        if lock:
+            self.tool(lock, "bbx_submit", {
+                "repo": str(self.repo), "branch": branch, "request_id": request_id,
+                "allow": [path], "intent": intent, "verify_cmd": verify,
+            }, rule)
+        receipt = self.cli("submit", "--branch", branch, "--request-id", request_id,
+                           "--allow", path, "--intent", intent, "--verify-cmd", verify, error=error)
         if not error:
             ticket, = receipt["tickets"]
             return ticket
@@ -152,6 +158,40 @@ class DeputyScenarios(RuntimeTestBase):
         for command in ("git add src/ui && git commit -m wire", opened["gate"]):
             self.tool(lock, "run_command", {"cwd": str(wt), "commandLine": command})
         self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/ui")}, "host.branch_protect")
+
+    def test_2_s1_root_file_scope_agrees_across_tools_submit_and_merge(self):
+        for name, scope, path, allowed in (
+            ("glob", "test_?.py", "test_a.py", False),
+            ("explicit", "test_b.py", "test_b.py", True),
+            ("all", "**", "test_c.py", True),
+        ):
+            with self.subTest(scope=scope):
+                opened = self.open_deputy(name=name, allow=scope, gate=f"test -s {path}")
+                child, lock, wt = opened["child_branch"], opened["lock_header"], Path(opened["child_wt"])
+                rule = None if allowed else "deputy.outside_allow"
+                for tool in ("edit_file", "write_file"):
+                    self.tool(lock, tool, {"TargetFile": str(wt / path)}, rule)
+                if allowed:
+                    ticket = self.submit(child, path, lock=lock)
+                    with patch.object(self.runtime.runner, "run_turn", side_effect=self.worker):
+                        self._run_ticket(self.repo, ticket)
+                    self.cli("merge-branch", child, self.absorb(ticket))
+                    self.assertEqual((self.parent / path).read_text(), "delivered\n")
+                else:
+                    self.submit(child, path, error="OUTSIDE_DELEGATION_SCOPE", lock=lock, rule=rule)
+                    tip = change(wt, path)
+                    self.cli("merge-branch", child, tip, error="GIT_FENCE_DENY")
+                    self.assertFalse((self.parent / path).exists())
+                    self.delegate("abort", child)
+
+    def test_2_s2_shrink_releases_only_the_disjoint_glob_for_parent_submit(self):
+        ui, api = "tests/test_ui_*.py", "tests/test_api_*.py"
+        opened = self.open_deputy(allow=f"{ui},{api}")
+        self.submit(TRUNK, api, error="SCOPE_CONFLICT", lock=self.lead, rule="host.branch_protect")
+        shrunk = self.delegate("shrink", opened["child_branch"], "--allow", ui)
+        self.assertEqual(shrunk["write_scope"], [ui])
+        self.submit(TRUNK, ui, error="SCOPE_CONFLICT", lock=self.lead, rule="host.branch_protect")
+        self.submit(TRUNK, api, lock=self.lead)
 
     def test_2_s2_shrink_returns_only_untouched_paths_while_worker_runs(self):
         opened = self.open_deputy(allow="src/done,src/ui,src/free,src/dirty")
@@ -276,6 +316,36 @@ class DeputyScenarios(RuntimeTestBase):
                 before = change(self.parent, "src/private") if name == "pinned" else self.base
                 self.delegate("takeover", child, "--draft-sha", draft, error=error)
                 self.assertEqual(self.status(TRUNK)["head_sha"], before)
+
+    def test_2_s3_disjoint_parallel_deputies_merge_in_sequence(self):
+        first = self.open_deputy(allow="src/ui")
+        second = self.open_deputy(name="docs", allow="src/docs", gate="test -s src/docs")
+        with ThreadPoolExecutor(2) as pool:
+            ui = pool.submit(change, Path(first["child_wt"]), "src/ui")
+            docs = pool.submit(change, Path(second["child_wt"]), "src/docs")
+            tips = ui.result(), docs.result()
+
+        def merge(opened, tip):
+            child = opened["child_branch"]
+            self.tool(self.lead, "bbx_merge_branch", {"repo": str(self.repo), "branch": child, "verified_sha": tip})
+            merged = self.cli("merge-branch", child, tip)
+            status = self.status(TRUNK)
+            self.assertEqual(status["head_sha"], merged["main_after"])
+            leases = {row["child_branch"]: row for row in status["delegations"]}
+            self.assertEqual((leases[child]["state"], leases[child]["merged_oid"]), ("ABSORBED", status["head_sha"]))
+            return status["head_sha"], leases
+
+        before, leases = merge(first, tips[0])
+        self.assertEqual(before, tips[0])
+        self.assertEqual(leases[second["child_branch"]]["state"], "ACTIVE")
+        self.cli("review", "--branch", TRUNK, error="OPEN_LEASES")
+        after, leases = merge(second, tips[1])
+        self.assertEqual(leases[first["child_branch"]]["state"], "ABSORBED")
+        self.assertEqual(git(self.parent, "rev-list", "-1", "--parents", "HEAD").stdout.split(), [after, *tips])
+        scope = self.review(TRUNK, after)
+        self.assertCountEqual(scope["unreviewed_children"], ["refs/heads/" + dep["child_branch"]
+                                                            for dep in (first, second)])
+        self.assertEqual(scope["changed_files"], ["src/docs", "src/ui"])
 
     def test_2_s3_parallel_commits_require_green_composite_before_release(self):
         opened = self.open_deputy(gate="test -s src/ui && grep -qx compatible config")
