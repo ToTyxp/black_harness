@@ -94,12 +94,18 @@ def open_for(state, target):
     return tuple(row for run in state.records("runs") if run["target_ref"] == target for row in open_in_run(run))
 
 
-def require_clear(state, target, phase):
-    if open_for(state, target):
+def require_clear(state, target, phase, *, exclude_delegation=None):
+    from . import _delegations
+
+    if open_for(state, target) or _delegations.active_scopes(state, target, exclude_delegation):
         raise BbxError(phase, "OPEN_LEASES", target)
 
 
 def require_available(state, run, scope, *, exclude=None):
+    from . import _delegations
+
+    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=scope)
+    check_scope(scope, _delegations.active_scopes(state, run["target_ref"]))
     for lease in open_for(state, run["target_ref"]):
         if lease.lease_id != exclude:
             check_scope(scope, lease.write_scope)
@@ -148,12 +154,16 @@ def require_manual_publication(run):
 
 def check_publication(state, run):
     """Reacquire write scopes under policy_lock for the staged batch CAS."""
+    from . import _delegations
+
+    _delegations.require_active_branch(state, run["target_ref"], run=run)
     require_manual_publication(run)
     prior = (run.get("partial_landed") or {}).get("slice_heads", {})
     owned = {row["lease_id"] for row in run.get("publication_leases", ())}
     occupied = [pattern for lease in open_for(state, run["target_ref"]) if lease.lease_id not in owned
                 for pattern in lease.write_scope]
     reservations = {}
+    occupied.extend(_delegations.active_scopes(state, run["target_ref"]))
     for sid, item in run["slices"].items():
         if not item["staged_oid"] or sid in prior:
             continue
@@ -163,6 +173,7 @@ def check_publication(state, run):
         if not attempt or not attempt.get("lease_id") or attempt.get("generation") != item["generation"]:
             raise BbxError("lease", "LEASE_REQUIRED", sid)
         scope = attempt["spec"]["scope"]["allowed"]
+        _delegations.require_active_branch(state, run["target_ref"], run=run, scope=scope)
         check_scope(scope, occupied)
         reservations[sid] = ScopeLease(
             attempt["lease_id"], run["run_id"], run["target_ref"].removeprefix("refs/heads/"),
@@ -188,11 +199,14 @@ def pool_lost(state, pool, origin):
     with state.policy_lock():
         for run in state.records("runs"):
             affected = [row for item in run["slices"].values() if (row := item.get("lease"))
-                        and row["pool_instance_id"] == pool and row["lease_id"] != origin and row["state"] == "ACTIVE"]
+                        and (row["pool_instance_id"] == pool or row["lease_id"] == origin)
+                        and row["state"] == "ACTIVE"]
             if affected:
                 with state.run_lock(run["run_id"]):
-                    for row in affected:
+                    for row in sorted(affected, key=lambda entry: entry["slice_id"]):
                         with state.slice_lock(run["run_id"], row["slice_id"]):
+                            if row["lease_id"] == origin and not row["pool_instance_id"]:
+                                row["pool_instance_id"] = pool
                             transition(row, "UNKNOWN", "POOL_EXITED")
                     state.save_run(run)
 

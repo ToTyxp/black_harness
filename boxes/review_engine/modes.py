@@ -101,8 +101,12 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
     trunk = review.base_ref == "refs/heads/main"
     children = tuple(_child_evidence(child, review, digest, policy) for child in review.merged_children)
     full_mode = modes["trunk_final" if trunk else "subbranch"]
-    if not trunk and digest is not None and not review.contract.goal.strip():
-        full_mode = replace(full_mode, objective_binding=modes["trunk_final"].objective_binding)
+    if not trunk:
+        if digest is not None and not review.contract.goal.strip():
+            full_mode = replace(full_mode, objective_binding=modes["trunk_final"].objective_binding)
+        if any(not item.reviewed for item in children):
+            # Group delegated changes for full review while retaining the branch's own objective.
+            return Route(replace(modes["trunk_final"], objective_binding=full_mode.objective_binding), children)
     full = Route(full_mode, children)
     if trunk and any(item.child.review_out_path is None for item in children):
         return full
@@ -133,7 +137,7 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
     all_reviewed = (trunk and bool(children) and review.merged_children_chain_valid
                     and all(item.reviewed for item in children) and covered.issuperset(review.changed_files))
     blocked = _blocked(review, digest)
-    if trunk and reusable and children:
+    if reusable and children:
         # The merge log is append-only. Two children can land at the same SHA,
         # so ancestry alone cannot prove the prior review saw both reports.
         landings = set(review.prior_covered_landings) if review.merged_children_chain_valid else set()

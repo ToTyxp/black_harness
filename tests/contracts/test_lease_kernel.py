@@ -10,10 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from assembly import bbx_job_host
-from boxes.worktree_occ import WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _state
+from boxes.worktree_occ import (
+    WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _lease_state, _state,
+)
 from boxes.worktree_occ._state import State, file_lock
 from contracts.runner_contract import PoolBinding, StopConfirmation, TurnResult
-from contracts.worktree_contract import BranchContract, WorkerEvents
+from contracts.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete
 from vocab import BbxError
 
@@ -401,6 +403,130 @@ class LeaseAdmissionExam(_LeaseKernelBase):
             with patch.object(_jj_backend, "create_worker", side_effect=lost_host):
                 self.check_error("INTERRUPTED", self.job, key)
         self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+
+
+class DelegatedLeaseExam(_LeaseKernelBase):
+    def setUp(self):
+        super().setUp()
+        self.branch = self.engine.open_delegation(
+            self.repo, branch="delivery", deputy_id="api", allow=["src/**"], gate=DEFAULT_VERIFY_CMD, goal="API",
+        )["child_branch"]
+
+    def dispatch(self, key, *slices):
+        return self.engine.submit(self.repo, branch=self.branch, request_id=key, slices=slices)
+
+    def test_admission_shrink_and_late_job_fences(self):
+        with patch.object(_jj_backend, "require_version"):
+            self.check_error("SCOPE_CONFLICT", self.submit, "parent", spec("one"))
+            self.check_error("OUTSIDE_DELEGATION_SCOPE", self.dispatch, "escape", spec("one", "**"))
+            ticket, = self.dispatch("child", spec("one"))["tickets"]
+            self.check_error("OUTSIDE_DELEGATION_SCOPE", self.engine.update_spec, self.repo, ticket["run_id"],
+                             "one", patch={"scope": {"allowed": ["docs/**"]}})
+            self.check_error("SCOPE_SHRINK_DENIED", self.engine.shrink_delegation, self.repo,
+                             branch=self.branch, allow=["src/two.txt"])
+            self.engine.shrink_delegation(self.repo, branch=self.branch, allow=["src/one.txt"])
+            self.submit("released", spec("two"))
+            self.check_error("SCOPE_CONFLICT", self.engine.open_delegation, self.repo, branch="delivery",
+                             deputy_id="two", allow=["src/two.txt"], goal="Two", gate=DEFAULT_VERIFY_CMD)
+            self.assertEqual(self.engine.open_leases(self.repo, self.branch)[0].lease_id, ticket["lease_id"])
+            result = self.engine.escalate_delegation(self.repo, branch=self.branch)
+            self.assertEqual(result["state"], "ESCALATED")
+            self.assertIsNone(result["frozen_draft_sha"])
+            self.check_error("DELEGATION_REVOKED", self.job, ticket["lease_id"])
+            self.check_error("DELEGATION_REVOKED", self.dispatch, "child", spec("one"))
+            self.check_error("DELEGATION_REVOKED", self.engine.bind_lease, self.repo,
+                             PoolBinding("pool", "thread", "turn", ticket["lease_id"], 1))
+            self.check_error("DELEGATION_REVOKED", self.engine.land_batch, self.repo, ticket["run_id"])
+            self.submit("returned", spec("one"))
+
+    def test_shared_exit_keeps_parent_scope_until_stop_confirmed_outside_locks(self):
+        with patch.object(_jj_backend, "require_version"):
+            parent, = self.submit("parent", spec("side", "side"))["tickets"]
+            ticket, = self.dispatch("child", spec("one"))["tickets"]
+        for row in (parent, ticket):
+            self.engine.bind_lease(self.repo, PoolBinding("pool", row["slice_id"], "turn", row["lease_id"], 1))
+        state = self.repo_state
+        _lease_state.pool_lost(state, "pool", parent["lease_id"])
+        for branch in ("delivery", self.branch):
+            self.assertEqual(self.engine.open_leases(self.repo, branch)[0].state, "UNKNOWN")
+        self.check_error("OPEN_CHILD_LEASES", self.engine.escalate_delegation, self.repo, branch=self.branch)
+        blocked = self.engine.abort_delegation(self.repo, branch=self.branch)
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["open_child_leases"][0]["state"], "UNKNOWN")
+        self.check_error("OPEN_LEASES", self.engine.merge_branch, self.repo, self.branch, self.base)
+        with patch.object(State, "policy_lock", side_effect=AssertionError("status took a lock")):
+            rows = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
+            summary, = self.engine.observer_status(self.repo, limit=1)["delegations"]
+            self.assertEqual(rows["feat/delivery"]["delegations"], [summary])
+            self.assertEqual((summary["state"], summary["open_child_leases"], summary["unknown_child_leases"]),
+                             ("ACTIVE", 1, 1))
+            self.assertNotIn("goal", summary)
+
+        def confirm(binding):
+            self.assertEqual(binding["lease_id"], ticket["lease_id"])
+            with file_lock(state.root / POLICY_LOCK_FILE, blocking=False):
+                return StopConfirmation(True, pool_instance_id="pool", thread_id="one", turn_id="turn")
+
+        self.assertEqual(self.engine.abort_delegation(self.repo, branch=self.branch,
+                                                     confirm_stopped=confirm)["state"], "ABORTED")
+        self.assertEqual(self.engine.resolve_child_worktree(self.repo, "delivery").active_delegation_scopes, ())
+
+    def test_shrink_keeps_live_worker_and_revocation_fences_wait_after_verification(self):
+        ticket, = self.dispatch("child", spec("one"))["tickets"]
+        self.engine.shrink_delegation(self.repo, branch=self.branch, allow=["src/one.txt"])
+        self.job(ticket["lease_id"])
+
+        def revoke(*_):
+            self.engine.escalate_delegation(self.repo, branch=self.branch)
+            return 0
+
+        with self.verifier(side_effect=revoke):
+            self.check_error("DELEGATION_REVOKED", self.engine.wait_any, self.repo, branch=self.branch, timeout_sec=0)
+        self.assertEqual(_git.head(self.engine.resolve_child_worktree(self.repo, self.branch).child_wt), self.base)
+
+    def test_wrong_delegation_generation_cannot_use_a_valid_slice_ticket(self):
+        with patch.object(_jj_backend, "require_version"):
+            ticket, = self.dispatch("worker", spec("one"))["tickets"]
+        state = self.repo_state
+        run = state.run(ticket["run_id"])
+        run["delegation_generation"] += 1
+        state.save_run(run)
+        self.check_error("DELEGATION_REVOKED", self.job, ticket["lease_id"])
+        self.check_error("DELEGATION_REVOKED", self.engine.bind_lease, self.repo,
+                         PoolBinding("pool", "thread", "turn", ticket["lease_id"], ticket["generation"]))
+        self.assertNotIn("claimed", state.run(ticket["run_id"])["slices"]["one"])
+
+    def test_late_worker_receipt_cannot_publish_after_stop_confirmation(self):
+        def worker(request):
+            result = self.edit_worker(request)
+            self.engine.abort_delegation(self.repo, branch=self.branch, confirm_stopped=lambda _: StopConfirmation(True))
+            return result
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.dispatch("worker", spec("one"))["tickets"]
+        self.check_error("DELEGATION_REVOKED", self.job, ticket["lease_id"])
+        self.assertEqual(self.engine.list_delegations(self.repo, "delivery")[0].state, "ABORTED")
+        self.assertIsNone(_git.ref_oid(self.repo, _git.imported_ref(ticket["run_id"], "one")))
+        self.assertEqual(_git.head(self.engine.resolve_child_worktree(self.repo, self.branch).child_wt), self.base)
+
+    def test_takeover_includes_absorbed_slices_only(self):
+        first, second, queued = self.dispatch("batch", spec("one"), spec("two"), spec("three"))["tickets"]
+        for ticket in (first, second):
+            key = ticket["lease_id"]
+            self.job(key)
+            result = self.engine.wait_any(self.repo, branch=self.branch, lease_ids=[key], timeout_sec=0)
+            self.assertEqual(result["state"], "ABSORBED", result)
+        frozen = self.engine.escalate_delegation(self.repo, branch=self.branch)
+        self.assertEqual(frozen["frozen_draft_sha"], result["landed_oid"])
+        self.check_error("DELEGATION_REVOKED", self.job, queued["lease_id"])
+        self.engine.takeover_delegation(self.repo, branch=self.branch, draft_sha=result["landed_oid"])
+        for name in ("one", "two"):
+            self.assertEqual((self.child / f"src/{name}.txt").read_text(), name + "\n")
+        self.assertFalse((self.child / "src/three.txt").exists())
+        with self.engine.open_branch_review(self.repo, "delivery") as review:
+            row, = review.merged_children
+            self.assertFalse(row.review_passed)
+            self.assertEqual(row.changed_files, ("src/one.txt", "src/two.txt"))
 
 
 class LeaseRecoveryExam(_LeaseKernelBase):

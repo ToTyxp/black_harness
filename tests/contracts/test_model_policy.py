@@ -21,13 +21,12 @@ class ModelPolicyTests(unittest.TestCase):
             ("review", None, "high"),
             ("exec", None, None),
             ("plan_audit", "gpt-6.3-astra", "xhigh"),
-            ("deputy", "gpt-6.3-astra", "medium"),
         ):
             with self.subTest(role=role):
                 policy = resolve_role_turn_policy(role)
                 self.assertEqual(get_role_policy(role), policy)
                 self.assertEqual((policy.model, policy.effort), (model, effort))
-                levels = WORKER_REASONING_EFFORTS if role in ("worker", "deputy") else VALID_REASONING_EFFORTS
+                levels = WORKER_REASONING_EFFORTS if role == "worker" else VALID_REASONING_EFFORTS
                 self.assertEqual(policy.allowed_efforts, levels)
                 self.assertEqual(policy.service_tier_preference, DEFAULT_SERVICE_TIER_PREFERENCE)
                 for level in levels:
@@ -41,18 +40,18 @@ class ModelPolicyTests(unittest.TestCase):
         self.assertEqual(VALID_SERVICE_TIERS, ("ultrafast", "fast", "default", "flex"))
 
     def test_role_validation_and_escalation(self):
-        self.assertEqual(validate_role_effort("deputy", " LOW "), "low")
+        self.assertEqual(validate_role_effort("worker", " LOW "), "low")
         self.assertIsNone(validate_role_effort("worker", None))
-        self.assertEqual(escalate_role_effort("deputy", None), "high")
-        self.assertEqual(escalate_role_effort("deputy", "high"), "high")
+        self.assertEqual(escalate_role_effort("worker", None), "high")
+        self.assertEqual(escalate_role_effort("worker", "high"), "high")
         self.assertEqual(escalate_role_effort("review", None), "xhigh")
         self.assertEqual(escalate_role_effort("plan_audit", None), "max")
         self.assertEqual(escalate_role_effort("worker", "medium", max_effort="medium"), "medium")
         for level in ("xhigh", "max"):
             with self.assertRaises(ValueError):
-                resolve_role_turn_policy("deputy", effort=level)
+                resolve_role_turn_policy("worker", effort=level)
             with self.assertRaises(ValueError):
-                escalate_role_effort("deputy", "low", max_effort=level)
+                escalate_role_effort("worker", "low", max_effort=level)
         with self.assertRaises(ValueError):
             escalate_role_effort("worker", "high", max_effort="low")
         with self.assertRaises(ValueError):
@@ -71,7 +70,7 @@ class ModelPolicyTests(unittest.TestCase):
         for role, kwargs in (
             ("exec", {"service_tier": "unknown"}),
             ("unknown", {}), ("worker", {"effort": "xhigh"}), ("worker", {"spec_effort": "max"}),
-            ("review", {"effort": ""}), ("exec", {"effort": 1}), ("deputy", {"model": " "}),
+            ("review", {"effort": ""}), ("exec", {"effort": 1}), ("worker", {"model": " "}),
             ("review", {"spec_effort": "low"}), ("plan_audit", {"effort": "unknown"}),
         ):
             with self.subTest(role=role, kwargs=kwargs), self.assertRaises(ValueError):
@@ -89,9 +88,8 @@ class ModelPolicyTests(unittest.TestCase):
                 (("schema_version",), True), (("extra",), 1), (("roles",), {}),
                 (("roles", "worker", "effort"), "max"), (("roles", "review", "effort"), None),
                 (("roles", "exec", "model"), ""), (("roles", "plan_audit", "model"), None),
-                (("roles", "deputy", "typo"), 1), (("worker_max_effort",), "low"),
-                (("roles", "plan_audit", "effort"), None), (("roles", "deputy", "effort"), None),
-                (("roles", "deputy", "effort"), "xhigh"), (("deputy_max_effort",), "max"),
+                (("roles", "worker", "typo"), 1), (("worker_max_effort",), "low"),
+                (("roles", "plan_audit", "effort"), None),
                 (("timeouts",), {}),
                 *((("timeouts", key), bad) for key in ("turn_sec", "model_catalog_sec")
                   for bad in (0, -1, True, "10", None, float("inf"), float("nan"), 10**400)),

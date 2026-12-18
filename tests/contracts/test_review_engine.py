@@ -264,6 +264,51 @@ class ReviewEngineExam(TestCase):
         self.assertNotIn("branch_goal", objective)
         self.assertEqual((objective["plan"], objective["plan_role"]), (str(plan), "primary"))
 
+    def test_plan_subbranch_with_unreviewed_delegation_requires_full_grouped_review(self):
+        plan = self.root / "plan.md"
+        plan.write_bytes(b"Deliver the feature")
+        base = "refs/heads/feat/plan"
+        digest = sha256(plan.read_bytes()).hexdigest()
+        history = self.history(PASS, base_ref=base, review_mode="subbranch", plan_sha256=digest)
+        contract = replace(self.contract, base_ref=base, plan=str(plan))
+        child = self.child("b", child_ref="refs/heads/feat/plan--sub--dep-b", parent_plan_sha256=digest)
+        review = replace(history, branch="feat/plan--sub", target_ref="refs/heads/feat/plan--sub",
+                         base_ref=base, contract=contract, merged_children_chain_valid=True,
+                         trunk_direct_commit_files=("a.py",))
+        for change in ({"review_passed": False, "review_out_path": None}, {"parent_plan_sha256": "stale"}):
+            with self.subTest(change=change):
+                tree = replace(review, merged_children=(replace(child, **change),))
+                receipt, code = self.run_review(tree)
+                self.assertEqual((code, receipt["review_mode"]), (0, "trunk_final"))
+                self.assertIsNone(receipt["prior_reviewed_sha"])
+                scope = self.prompt()["scope"]
+                self.assertEqual(scope["diff_range"], f"{BASE}...{HEAD}")
+                self.assertEqual(scope["changed_files"], ["a.py", "b.py"])
+                self.assertEqual(scope["unreviewed_children"], [child.child_ref])
+                self.assertEqual(scope["merged_children"][0]["changed_files"], ["b.py"])
+                objective = self.prompt()["objective"]
+                self.assertEqual(objective["plan_role"], "background_only")
+                self.assertEqual(objective["objective_binding"],
+                                 get_review_policy().modes["subbranch"].objective_binding)
+
+    def test_unreviewed_delegation_prevents_trunk_sync_skip(self):
+        child = self.child("dep-b", review_passed=False, review_out_path=None, changed_files=("b.py",),
+                           parent_after=PRIOR, merge_parents=())
+        history = self.history(PASS, review_mode="trunk_final", merged_child_count=1)
+        tree = replace(history, merged_children=(child,), merged_children_chain_valid=True,
+                       prior_covered_landings=(PRIOR,), main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        receipt, code = self.run_review(tree)
+        self.assertEqual((code, receipt["review_mode"]), (0, "trunk_final"))
+        self.assertEqual(self.prompt()["scope"]["unreviewed_children"], [child.child_ref])
+
+    def test_subbranch_new_reviewed_child_at_same_landing_invalidates_delta(self):
+        base = "refs/heads/feat/parent"
+        history = self.history(PASS, base_ref=base, review_mode="subbranch", merged_child_count=1)
+        review = replace(history, base_ref=base, contract=replace(self.contract, base_ref=base),
+                         merged_children_chain_valid=True, prior_covered_landings=(PRIOR,),
+                         merged_children=(self.child(parent_after=PRIOR), self.child("b", parent_after=PRIOR)))
+        self.assertEqual(self.run_review(review)[0]["review_mode"], "subbranch")
+
     def test_subbranch_without_a_usable_frozen_objective(self):
         base = "refs/heads/feat/parent"
         contract = replace(self.contract, base_ref=base, goal="  ")
