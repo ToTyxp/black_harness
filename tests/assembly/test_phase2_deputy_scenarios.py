@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import subprocess
 from threading import Event
 from unittest.mock import patch
 
@@ -158,6 +159,43 @@ class DeputyScenarios(RuntimeTestBase):
         for command in ("git add src/ui && git commit -m wire", opened["gate"]):
             self.tool(lock, "run_command", {"cwd": str(wt), "commandLine": command})
         self.tool(self.lead, "edit_file", {"path": str(self.parent / "src/ui")}, "host.branch_protect")
+
+    def test_2_s1_frozen_shell_gate_runs_in_child_and_checks_nested_commands(self):
+        gate = "sh -c 'git status'"
+        opened = self.open_deputy(gate=gate)
+        lock, cwd = opened["lock_header"], opened["child_wt"]
+        self.assertEqual(opened["gate"], gate)
+        self.tool(lock, "run_command", {"cwd": cwd, "commandLine": gate})
+        result = subprocess.run(gate, shell=True, cwd=cwd, capture_output=True, text=True, check=True)
+        self.assertIn(opened["child_branch"], result.stdout)
+        self.tool(lock, "run_command", {"cwd": cwd, "commandLine": "sh -c 'git diff'"}, "host.branch_protect")
+        self.delegate("abort", opened["child_branch"])
+
+        for name, script, rule in (
+            ("merge", "git merge main", "deputy.git_denied"),
+            ("outside", "touch outside", "deputy.outside_allow"),
+            ("protected", "touch src/private", "deputy.protect"),
+        ):
+            with self.subTest(script=script):
+                opened = self.open_deputy(name=name, gate=f"sh -c '{script}'")
+                self.tool(opened["lock_header"], "run_command",
+                          {"cwd": opened["child_wt"], "commandLine": opened["gate"]}, rule)
+                self.delegate("abort", opened["child_branch"])
+
+    def test_2_s1_accented_path_is_reserved_for_deputy_across_tools_submit_and_merge(self):
+        path = "src/é.py"
+        opened = self.open_deputy(allow="src/e*.py", gate=f"test -s {path}")
+        child, lock, wt = opened["child_branch"], opened["lock_header"], Path(opened["child_wt"])
+        for spelling in (path, "src/e\u0301.py"):
+            with self.subTest(path=spelling):
+                self.tool(self.lead, "edit_file", {"path": str(self.parent / spelling)}, "host.branch_protect")
+                self.tool(lock, "edit_file", {"path": str(wt / spelling)})
+        self.submit(TRUNK, path, error="SCOPE_CONFLICT", lock=self.lead, rule="host.branch_protect")
+        ticket = self.submit(child, path, lock=lock)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.worker):
+            self._run_ticket(self.repo, ticket)
+        self.cli("merge-branch", child, self.absorb(ticket))
+        self.assertEqual((self.parent / path).read_text(), "delivered\n")
 
     def test_2_s1_root_file_scope_agrees_across_tools_submit_and_merge(self):
         for name, scope, path, allowed in (
@@ -410,11 +448,20 @@ class DeputyScenarios(RuntimeTestBase):
         self.cli("merge-branch", child, self.base, error="OPEN_LEASES")
         self.cli("merge-main", TRUNK, self.base, error="OPEN_LEASES")
         self.submit(TRUNK, "src/ui", error="SCOPE_CONFLICT")
+        sibling = self.open_deputy(name="docs", allow="docs", gate="test -s docs")
+        tip = change(Path(sibling["child_wt"]), "docs")
+        self.cli("merge-branch", sibling["child_branch"], tip, error="OPEN_LEASES")
+        status = self.status(TRUNK)
+        self.assertEqual(status["head_sha"], self.base)
+        self.assertEqual({row["child_branch"]: row["state"] for row in status["delegations"]},
+                         {child: "ACTIVE", sibling["child_branch"]: "ACTIVE"})
         proof = StopConfirmation(True, pool_instance_id="shared", thread_id="deputy", turn_id="turn")
         with patch.object(self.runtime.runner, "recorded_stop", return_value=proof):
             aborted = self.delegate("abort", child)
         self.assertEqual((aborted["state"], aborted["generation"]), ("ABORTED", 2))
         self.assertFalse(self.status(child)["open_leases"])
+        self.cli("merge-branch", sibling["child_branch"], tip)
+        self.assertEqual(self.status(TRUNK)["head_sha"], tip)
         self.tool(opened["lock_header"], "read_file", {"path": "src/ui"}, "deputy.revoked")
         self.submit(TRUNK, "src/ui")
 
