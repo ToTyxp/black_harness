@@ -4,16 +4,18 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 
 ## 核心能力与三件套正交导出
 
-- **`bbx-runtime`（无头沙箱工兵底座）**。[CLI 契约](contracts/cli_contract.py) 定义唯一对外命令口。CLI 11.1 提供 16 个子命令，无状态 Stdio 桥 `bbx-mcp` 据此派生 13 个工具。主控用 `bbx branch` 冻结分支契约，队长异步派工，独立作业宿主托管切片。`bbx review` 隔离审查并归档报告。运行时提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
-- **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、`bbx-squad-lead` 按需恢复专家、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
+- **`bbx-runtime`（无头沙箱工兵底座）**。[CLI 契约](contracts/cli_contract.py) 定义唯一对外命令口。CLI 12.0 提供 17 个子命令，无状态 Stdio 桥 `bbx-mcp` 据此派生 14 个工具。主控用 `bbx branch` 冻结分支契约，队长异步派工，独立作业宿主托管切片。`bbx review` 隔离审查并归档报告。运行时提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
+- **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、分支队长 `bbx-squad-lead` 与副队长 `bbx-deputy-lead`、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
 - **`bbx-observer`（只读观测侧车）**。通过 `bbx status <repo> --observer` 无锁、零写地查看脱敏批次、租约、合流与账本事件，另用 `bbx status --pool` 查看热池。面板不直读私有存储，不启动常驻任务。`--observer` 仅供 CLI 使用，不能与切片参数、`--pool`、`--probe` 或 `--stats` 混用。
 
 ## MCP 工具
 
-- 核心工具（9 个）包括 `bbx_branch`、`bbx_submit`、`bbx_wait`、`bbx_abort`、`bbx_review`、`bbx_exec`、`bbx_merge_main`、`bbx_merge_branch` 和 `bbx_status`。
+- 核心工具（10 个）包括 `bbx_branch`、`bbx_delegate`、`bbx_submit`、`bbx_wait`、`bbx_abort`、`bbx_review`、`bbx_exec`、`bbx_merge_main`、`bbx_merge_branch` 和 `bbx_status`。
 - 恢复工具（4 个）包括 `bbx_run`、`bbx_land_batch`、`bbx_update_spec` 和 `bbx_reverify`。另有 `lead`、`recast` 和 `gc` 仅支持 CLI。
 
 ## 异步派工与交卷
+
+主队长可用 `bbx_delegate` 将独立子块委派给一层副队长，终验前接手已退租的未动范围。主队长用 `bbx_merge_branch` 合回直属委派支，树干全案审查覆盖未审委派成果。
 
 1. 用 `bbx_submit`（`bbx submit`）提交单片或批量请求。必填 `request_id`，用 `allow` 或各切片的 `scope.allowed` 声明排他写范围（`X`），可用 `read_pins` 指定依赖文件的仓库相对路径（`R-pin`）。运行时登记 `ScopeLease` 并启动独立作业宿主，立即返回每片的票据。原参重试取回原票，同号异参报 `REQUEST_CONFLICT`。
 2. 用 `bbx_status` 只读查看进度。用 `bbx_wait`（`bbx wait`）等待分支上任一未处置租约，也可用 `lease_ids` 限定范围。默认等待 240 秒，超时可再次等待，作业继续运行。MCP 断连后可在新连接中凭租约 ID 继续等待。
@@ -29,7 +31,7 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 
 `bbx_run`、`bbx_land_batch` 与 `bbx_update_spec` 共用租约约束，变更写入范围须重查互斥。开审、归档和合入均要求无未处置租约。
 
-子支通过冻结的 `gate` 即可交卷。树干首次审查时，有未审子支就用 `trunk_final` 审全案。所有子支都通过审查时，即使树干只做合流，也用 `trunk_seam` 对照父计划逐项核验交付，检查子支假设、待办与跨支接缝。合入 `main` 须审查状态为 `FRESH`、裁决为 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。
+子支通过冻结的 `gate` 即可交卷。树干首次审查时，有未审子支或未审委派成果就用 `trunk_final` 审全案。所有子支都通过审查时，即使树干只做合流，也用 `trunk_seam` 对照父计划逐项核验交付，检查子支假设、待办与跨支接缝。合入 `main` 须审查状态为 `FRESH`、裁决为 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。
 
 ## 在 Codex 项目中启用 BBX
 
@@ -61,6 +63,7 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 | Subcommand | Operands | Options |
 | --- | --- | --- |
 | `branch` | `<repo>` | `--branch <value>` (required), `--coordinator <agy\|codex>`, `--base <value>`, `--plan <path>`, `--goal <value>`, `--gate <value>` (required), `--protect <value>`, `--agy-session <value>`, `--frozen-model <value>`, `--max-effort <low\|medium\|high>`, `--max-attempts <value>`, `--max-parallel <value>`, `--deadline-ts <value>`, `--reset` |
+| `delegate` | `<repo>` | `--action <open\|shrink\|escalate\|takeover\|abort>` (required), `--branch <value>` (required), `--deputy-id <value>`, `--allow <value>`, `--read-pins <value>`, `--protect <value>`, `--goal <value>`, `--gate <value>`, `--max-attempts <value>`, `--max-parallel <value>`, `--deadline-ts <value>`, `--max-effort <low\|medium\|high>`, `--draft-sha <value>`, `--reason <value>` |
 | `lead` | `<repo>` | `--branch <value>` (required), `--tier <flash\|inherit>` (required), `--conversation <value>`, `--action <sync\|repair>` |
 | `submit` | `<repo>` | `--branch <value>` (required), `--request-id <value>` (required), `--intent <value>`, `--verify-cmd <value>`, `--allow <value>`, `--read-pins <value>`, `--protect <value>`, `--context-refs <value>`, `--plan <path>`, `--prior-review <path>`, `--agy-session <value>`, `--model <value>`, `--effort <low\|medium\|high>`, `--max-attempts <value>`, `--run-id <value>`, `--slices <value>` or `--slices-file <path>` |
 | `wait` | `<repo>` | `--branch <value>` (required), `--lease-ids <value>`, `--timeout-sec <value>` |

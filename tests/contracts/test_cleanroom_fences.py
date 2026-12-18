@@ -219,6 +219,8 @@ class CleanroomFenceTests(unittest.TestCase):
             "    'review': ('review_mode', 'repo_head_sha', 'head_drifted'),\n"
             "    'exec': {'repo_head_sha', 'head_drifted'},\n"
             "    'submit': {'lease_index_warning', 'job_host_diag_warning', 'replayed'},\n"
+            "    'delegate': {'ok', 'delegation_id', 'generation', 'state', 'child_branch', 'lock_header', "
+            "'frozen_draft_sha', 'merged_oid', 'takeover_oid'},\n"
             "    'merge-main': {'main_after'},\n"
             "    'merge-branch': {'main_after'},\n"
             "}\n"

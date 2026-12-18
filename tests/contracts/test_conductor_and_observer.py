@@ -87,7 +87,7 @@ class ConductorTests(unittest.TestCase):
             self.assertFalse((CONDUCTOR / name).exists())
         for name in (
             "prompts/CODEX.md", "rules/GEMINI.md", "rules/WORKFLOWS.md", "rules/REPO_HYGIENE.md",
-            "agents/bbx-squad-lead.md",
+            "agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md",
             "skills/bbx-plan-max/SKILL.md", "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md",
             f"prompts/{REVIEW_SCHEMA}",
         ):
@@ -102,9 +102,23 @@ class ConductorTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotRegex(path.read_text(encoding="utf-8"), retired, str(path))
 
+    def test_deputy_delegation_is_single_level(self):
+        squad = self._read("agents/bbx-squad-lead.md")
+        deputy = self._read("agents/bbx-deputy-lead.md")
+        for tool in ("invoke_subagent", "manage_subagents"):
+            self.assertRegex(squad, rf"(?m)^tools: .*\b{tool}\b")
+            self.assertNotRegex(deputy, rf"(?m)^tools: .*\b{tool}\b")
+        for anchor in ('Model="flash"', 'Model="inherit"', "lock_header", "bbx_merge_branch",
+                       "--action open", "--action takeover", "--action abort"):
+            self.assertIn(anchor, squad)
+        for anchor in ("[SUBAGENT_LOCK role=deputy", "bbx_submit", "bbx_wait", "bbx_abort",
+                       "--action shrink", "--action escalate", "verified_sha"):
+            self.assertIn(anchor, deputy)
+
     def test_workflow_cli_examples_parse_for_all_subcommands(self):
         examples = set()
         exec_modes = set()
+        delegate_actions = set()
         squad_examples = []
         squad_path = "agents/bbx-squad-lead.md"
         for name in ("rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md", squad_path):
@@ -122,10 +136,13 @@ class ConductorTests(unittest.TestCase):
                         self.assertEqual(command, "submit")
                         self.assertTrue(options["--request-id"])
                         squad_examples.append(json.loads(options["--slices"], object_pairs_hook=self._json_object))
+                    if command == "delegate":
+                        delegate_actions.add(options["--action"])
                     if command == "exec":
                         exec_modes.add((options["--sandbox"], options.get("--instructions", "").split("/")[-1]))
                         self.assertNotIn("--schema", options)
-        self.assertEqual(len(examples), 16)
+        self.assertEqual(len(examples), 17)
+        self.assertEqual(delegate_actions, {"open", "shrink", "escalate", "takeover", "abort"})
         self.assertEqual(examples, set(BBX_SUBCOMMANDS))
         self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
         self.assertEqual(len(squad_examples), 1)
@@ -141,7 +158,7 @@ class ConductorTests(unittest.TestCase):
         workflows = self._read("rules/WORKFLOWS.md")
         rows = re.findall(r"^\| .*? \| `(bbx_\w+)` \| `bbx ([\w-]+)` \|$", workflows, re.M)
         self.assertCountEqual(rows, [(mcp_tool_name(name), name) for name in MCP_EXPOSED_SUBCOMMANDS])
-        self.assertEqual(len(rows), 13)
+        self.assertEqual(len(rows), 14)
 
         squad = self._read("agents/bbx-squad-lead.md")
         blocks = re.findall(r"```json\n(.*?)\n```", squad, re.S)
@@ -159,6 +176,8 @@ class ConductorTests(unittest.TestCase):
         target = {"repo": repo, "run_id": "example", "slice_id": "s1"}
         examples = {
             "branch": {**review, "plan": "/path/to/plan.md", "gate": "make check"},
+            "delegate": {**review, "action": "open", "deputy_id": "search", "allow": submit["allow"],
+                         "goal": "Implement search", "gate": submit["verify_cmd"]},
             "submit": submit,
             "wait": wait,
             "abort": abort,

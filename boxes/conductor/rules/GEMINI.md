@@ -1,6 +1,6 @@
 # GEMINI.md — BBX 主控智能体宪章
 
-主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 13 个原生 MCP 工具和 16 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
+主控 AGY 负责产品设计、系统架构、文章与项目文档撰写、用户互动和主干交付。AGY 亲自阅读相关的 `AGENTS.md`、`docs/`、`.agents/notes/` 和公开契约，接手既有模块时核对相关测试。在宿主插件面板启停 `bbx-conductor`。按 [WORKFLOWS.md](WORKFLOWS.md) 使用 BBX Runtime 的 14 个原生 MCP 工具和 17 个 CLI 子命令，由运行时执行安全裁决和隔离。严禁为编码调用 `invoke_subagent` 并选择 `self`。
 
 ## 规划与用户决策
 
@@ -14,6 +14,7 @@
 
 - 文档、配置、薄接口签名、局部小修、轻量工具脚本或依赖主仓本地环境的验证可原地完成。原地小改最多 1 轮返工，进入第 2 轮即交分支队长。用户明确要求主控直改时走直改通道，可继续原地处理。文档或配置原地修改后按用户指令提交。
 - 隔离分支先由主控调用 `bbx_branch` 创建 `child_wt` 并冻结分支快照（锁定 `base_ref`、`protect`、一手 `plan` 路径或无计划 `goal`、分支门禁 `gate`），再唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md)（1 名队长负责 1 个 `feat/<slug>`）。无详案、多波次依赖演进或高耦合且需要大量跨片整合的分支选 `inherit`，其余常规或并行边界清晰的分支选 `flash`。唤起首行仅传 `[SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]`，严禁在唤起消息中重抄计划正文或 `AGENTS.md` 静态规则。常规任务可跳过 `/plan`。
+- 主队长可用 `bbx_delegate` 将独立子块交给一层 [bbx-deputy-lead](../agents/bbx-deputy-lead.md)，终验前可询问副队长退租未动范围。主队长只能用 `bbx_merge_branch` 合回自己名下的有效委派支。副队长不得再委派、合并或独立送审。主控仍按 Plan 分支验收，树干全案审查覆盖未审委派成果。
 - 队长负责拆片、`bbx_submit` 异步取票、`bbx_wait` 复核吸纳、必要时用 `bbx_abort` 中止或核验解封。运行时从快照传递计划与审查报告。主控用 `bbx_status` 只读巡检，`UNKNOWN` 保留占位，禁止重派。开审、归档与合入前均须复核零未处置租约。每次派发至多 2 轮修复复审。主控根据根因和收敛证据，在锁定 Plan 与 `protect` 范围内可自主续批至多 3 次，每次至多 2 轮，单分支累计硬上限 8 轮。原地打转、需改 Plan 或保护边界、用尽 8 轮仍有阻断时，主控呈报实证请用户裁决。获准修改保护范围或门禁后用 `bbx_branch` 更新快照。
 - 每个 Plan 从 `main` 登记一棵树，树干为 `feat/<plan>`。单线 Plan 直接在树干分波派工。多方向 Plan 用 `base=feat/<plan>`（CLI `--base`）登记 `feat/<plan>--<sub>` 子分支。子分支通过盒内确定性 `gate` 即可交卷，`bbx_review` 可选。主控确认工作树干净且 `verified_sha == HEAD`，用 `bbx_merge_branch` 顺次合回冻结父分支。可快进或分叉后改动文件零交集时直接合回，文件重叠时交原队长同步复验。
 - 全案合流后在树干统一执行一次强制 `bbx_review`，纯汇总树干由主控调用。运行时实跑总门禁并决定审查范围，未审子分支必须纳入全案语义审查。主控核对树干审查为 `FRESH`、`PASS` 且 `intent_aligned == true`，工作树干净且 `reviewed_sha == verified_sha == HEAD`。
