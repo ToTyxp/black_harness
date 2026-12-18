@@ -22,7 +22,7 @@ from contracts.guard_contract import (
     TurnSandboxRequest, get_guard_policy,
 )
 from contracts.lead_contract import RELAY_RESUME, SQUAD_AGENT
-from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
+from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
 from tests.assembly.fixtures import git, init_repo
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
@@ -535,7 +535,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             f'[SUBAGENT_LOCK role=deputy branch={self.branch} parent=feat/topic '
             f'delegation=lease-43 gen=2 repo="{self.repo}" protect=src/locked.py]'
         )
-        self.dep = self.child.parent / "deputy"
+        self.dep = self.child.parent / DELEGATION_WORKTREES_DIR / "deputy"
         (self.dep / "src").mkdir(parents=True)
         self.status = BranchWorktreeStatus(
             self.dep, True, ("src/frozen.py", "src/locked.py"), base_ref="refs/heads/feat/topic",
@@ -555,6 +555,22 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.base = {"repo": str(self.repo), "branch": self.branch}
         self.submit = {**self.base, "request_id": "req", "intent": "Wire UI", "verify_cmd": "true"}
         self.launch = {"TypeName": "bbx-deputy-lead", "Prompt": self.deputy + "\nWire UI"}
+
+    def test_delegation_directory_requires_a_specific_checkout_and_matching_binding(self):
+        root = self.dep.parent
+        for target in (root, root / "*", root / "dep*" / "src"):
+            verdict = self.host(command=f"rm -rf {target}")
+            self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+        self.assertEqual(self.host(command="touch report", cwd=self.dep).action, "abstain")
+        for login, target in ((self.lock, self.dep), (self.deputy, self.child), (self.deputy, root / "other")):
+            edit = self.host("edit_file", login=login, args={"path": str(target / "src/ui.py")})
+            self.assertEqual(edit.action, "deny")
+        self.status = replace(self.status, child_wt=self.child)
+        self.assertEqual(self.host("read_file", login=self.deputy).rule, "guard:deputy.binding_mismatch")
+        for path in (root, self.dep):
+            self.parent = replace(self.parent, child_wt=path)
+            edit = self.host("write_file", login=self.lock, cwd=path, args={"path": str(self.dep / "file")})
+            self.assertEqual(edit.action, "deny")
 
     def test_squad_lock_with_delegation_separator_requires_registered_ordinary_instance(self):
         branch = "feat/plan--dep-update"

@@ -226,7 +226,7 @@ def verified_delivery(repo, state, snapshot, verified_sha):
         if g.ref_oid(repo, target) != verified:
             raise BbxError("delivery", "CHILD_SHA_MISMATCH", target)
         base = active.contract.base_ref
-        if _clean_child_checkout(repo, state, target, verified) is None:
+        if _clean_child_checkout(repo, state, target, verified, delegated=bool(active.contract.delegation_id)) is None:
             raise BbxError("delivery", "CHILD_WORKTREE_REQUIRED", target)
         if base != g.MAIN_REF:
             return None
@@ -391,7 +391,9 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         raise BbxError("merge", "CHILD_SHA_MISMATCH", target)
     if snapshot is None:
         raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
-    child_wt = repo if takeover else _clean_child_checkout(repo, state, target, verified)
+    child_wt = repo if takeover else _clean_child_checkout(
+        repo, state, target, verified, delegated=delegation is not None,
+    )
     if child_wt is None:
         raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
     identity = snapshot.instance_id

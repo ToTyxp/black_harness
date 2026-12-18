@@ -18,7 +18,7 @@ from contracts.guard_contract import (
     HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy, get_guard_policy,
 )
 from contracts.json_strict import load_json_strict
-from contracts.worktree_contract import REVIEW_ARCHIVE_DIR
+from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 
@@ -492,6 +492,8 @@ class ProtectedPaths:
             ):
                 rel = parts[index + 1:]
                 if len(rel) < 2 or rel[0] != CHILD_WORKTREES_DIR or has_magic(rel[1]):
+                    return True
+                if rel[1] == DELEGATION_WORKTREES_DIR and (len(rel) < 3 or has_magic(rel[2])):
                     return True
         return False
 

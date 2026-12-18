@@ -20,6 +20,8 @@ SLICE_LOCKS_SUBDIR = "slices"
 LEASES_SUBDIR = "leases"
 JOBS_SUBDIR = "jobs"
 REQUESTS_SUBDIR = "requests"
+# Separate Git checkouts keep ordinary branch registration from reusing a delegation.
+DELEGATION_WORKTREES_DIR = "delegations"
 DEFAULT_WAIT_TIMEOUT_SEC = 240.0
 LeaseState = Literal[
     "ACTIVE",

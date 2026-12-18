@@ -147,7 +147,7 @@ def recover_open(repo, state, pending):
         if tip := g.ref_oid(repo, target):
             if tip != lease.base_sha:
                 raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
-            _delivery._cleanup_child(repo, state, target, tip)
+            _delivery._cleanup_child(repo, state, target, tip, delegated=True)
         if stored is not None:
             path.unlink()
             _state.sync_directory(path.parent)
@@ -402,7 +402,7 @@ class Delegations:
                     or any(not is_subscope(row.write_scope, scope) for row in leases.open_for(state, target))):
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", target)
             tip = g.ref_oid(repo, target)
-            dirty = _dirty(_delivery.child_path(state, target), tip)
+            dirty = _dirty(_delivery.child_path(state, target, delegated=True), tip)
             try:
                 files = g.diff_paths(repo, lease.base_sha, tip)
                 for path in touched(repo, lease.base_sha, tip, files).union(dirty):

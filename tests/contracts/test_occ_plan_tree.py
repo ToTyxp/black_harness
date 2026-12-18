@@ -12,9 +12,9 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _delegations, _delivery, _git, _jj_backend, _lease_state, _merge
 from boxes.worktree_occ._state import file_lock, write_json
-from contracts.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
+from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
-from vocab import BbxError
+from vocab import BbxError, CHILD_WORKTREES_DIR
 
 
 class OccPlanTreeExam(OccTestBase):
@@ -737,6 +737,11 @@ class DelegationExam(OccTestBase):
         lease, = self.engine.list_delegations(self.repo, "plan")
         self.assertTrue(lease.read_pins[0].blob_oid)
         binding = self.binding(child)
+        children = self.repo_state.workspace_root / CHILD_WORKTREES_DIR
+        self.assertEqual(self.parent.parent, children)
+        key = sha256(_delivery.child_ref(child).encode()).hexdigest()[:16]
+        self.assertEqual(binding.child_wt, children / DELEGATION_WORKTREES_DIR / f"plan--dep-one-{key}")
+        self.assertEqual(opened["child_wt"], str(binding.child_wt))
         self.assertEqual(binding.delegation_id, lease.delegation_id)
         self.assertEqual(binding.delegation_parent_ref, "refs/heads/feat/plan")
         self.assertEqual(binding.protect, ("src/protected.txt", "src/private"))
@@ -859,6 +864,22 @@ class DelegationExam(OccTestBase):
         self.assertFalse(path.exists())
         row = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == child)
         self.assertEqual((row["delegation_id"], row["delegation_state"]), (opened["delegation_id"], "ABORTED"))
+
+    def test_delegation_directory_cannot_redirect_creation_to_ordinary_children(self):
+        root = self.parent.parent / DELEGATION_WORKTREES_DIR
+        root.symlink_to(self.parent.parent, target_is_directory=True)
+        with self.assertRaises(BbxError) as redirected:
+            self.delegate()
+        self.assertEqual(redirected.exception.code, "BAD_STATE_PATH")
+        self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref("plan--dep-one")))
+
+    def test_dirty_delegated_checkout_blocks_cow(self):
+        child = self.delegate()["child_branch"]
+        wt = self.binding(child).child_wt
+        (wt / "src/draft").touch()
+        with self.assertRaises(BbxError) as dirty, self.engine.create_cow_sandbox(wt):
+            self.fail("Opened a CoW diagnostic on uncommitted delegation changes")
+        self.assertEqual(dirty.exception.code, "DIRTY_CHILD_WORKTREE")
 
     def test_recovery_keeps_dirty_unpublished_checkout_and_its_reservation(self):
         self.interrupt_open("lease")

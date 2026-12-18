@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from contracts.worktree_contract import DELEGATION_WORKTREES_DIR
 from vocab import BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g
@@ -51,7 +52,8 @@ def cow_sandbox(repo):
     """Pin committed HEAD and main for diagnostics; require a clean delivery worktree."""
     repo = Path(repo).resolve()
     _, state = g.repository(repo)
-    delivery_child = repo.parent == state.workspace_root / CHILD_WORKTREES_DIR
+    children = state.workspace_root / CHILD_WORKTREES_DIR
+    delivery_child = repo.parent in (children, children / DELEGATION_WORKTREES_DIR)
     lock = state.policy_lock() if delivery_child else nullcontext()
     with lock:
         head_sha = g.head(repo)

@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from contracts.worktree_contract import (
-    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, BranchContract, BranchInstanceSnapshot,
+    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, MergedChildRecord, ReadPin,
 )
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
@@ -247,10 +247,18 @@ def instance(state, target):
     return snapshot.instance_id if snapshot else None
 
 
-def child_path(state, target):
+def child_path(state, target, *, delegated=None):
+    # Legacy ordinary branches can contain --dep-. A pending open owns its path
+    # even before publication, but cannot authorize a registered checkout.
+    if delegated is None and "--dep-" in target:
+        instance = _instance_path(state, target, delegated=True)
+        delegated = os.path.lexists(instance) or os.path.lexists(instance.with_suffix(".pending"))
+    root = state.workspace_root / CHILD_WORKTREES_DIR
+    if delegated:
+        root /= DELEGATION_WORKTREES_DIR
     key = sha256(os.fsencode(target)).hexdigest()[:16]
     stem = target.rsplit("/", 1)[-1][:48]
-    return state.workspace_root / CHILD_WORKTREES_DIR / f"{stem}-{key}"
+    return root / f"{stem}-{key}"
 
 
 def registered_child(repo, state, target):
@@ -282,15 +290,15 @@ def active_branch(repo, state, target):
 
 def prepare_child_worktree(repo, state, target, base, *, delegated=False):
     """Prepare the checkout under branch_policy, without publishing an instance."""
-    path = child_path(state, target)
     short = target.removeprefix("refs/heads/")
     current = g.ref_oid(repo, target)
     if delegated and current:
         raise BbxError("delegate", "DELEGATION_EXISTS", target)
     if "--dep-" in target and not delegated:
-        _delegations.require_active_branch(state, target)
+        delegated = _delegations.require_active_branch(state, target) is not None
         if not current:
             raise BbxError("child", "TARGET_BRANCH_MISSING", target)
+    path = child_path(state, target, delegated=delegated)
     directories = [entry.path for entry in g.worktrees(repo) if entry.branch == target]
     if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
         raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
@@ -298,6 +306,8 @@ def prepare_child_worktree(repo, state, target, base, *, delegated=False):
         raise BbxError("child", "TARGET_BRANCH_MISSING", target)
     if not directories:
         directory(state.workspace_root, create=True)
+        if delegated:
+            directory(state.workspace_root / CHILD_WORKTREES_DIR, create=True)
         directory(path.parent, create=True)
         if os.path.lexists(path):
             raise BbxError("child", "CHILD_PATH_OCCUPIED", str(path))
@@ -774,7 +784,7 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
         if (cleanup or record.get("cleanup")) and tip == verified:
             if cleanup and not (read_json(pending_path) or {}).get("cleanup"):
                 write_json(pending_path, {**receipt, "cleanup": True})
-            _cleanup_child(repo, state, target, verified)
+            _cleanup_child(repo, state, target, verified, delegated=bool(snapshot.contract.delegation_id))
             snapshot = None
         elif (cleanup or record.get("cleanup")) and tip is None and registered_child(repo, state, target) is None:
             _delete_branch_snapshot(state, target)
@@ -805,10 +815,10 @@ def _included_pending_merges(repo, state, targets, *, destinations=()):
             yield path, pending_path, record
 
 
-def _clean_child_checkout(repo, state, target, tip):
+def _clean_child_checkout(repo, state, target, tip, *, delegated):
     checkouts = [entry for entry in g.worktrees(repo) if entry.branch == target]
     if checkouts:
-        expected = child_path(state, target)
+        expected = child_path(state, target, delegated=delegated)
         entry = checkouts[0]
         if len(checkouts) == 1 and entry.path == expected and not expected.is_symlink():
             if entry.locked:
@@ -819,8 +829,8 @@ def _clean_child_checkout(repo, state, target, tip):
     return None
 
 
-def _cleanup_child(repo, state, target, tip):
-    if path := _clean_child_checkout(repo, state, target, tip):
+def _cleanup_child(repo, state, target, tip, *, delegated):
+    if path := _clean_child_checkout(repo, state, target, tip, delegated=delegated):
         g.git(repo, "worktree", "remove", "--", str(path))
     g.git(repo, "update-ref", "--no-deref", "-d", target, tip)
     _delete_branch_snapshot(state, target)

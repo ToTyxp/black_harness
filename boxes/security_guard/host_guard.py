@@ -20,6 +20,7 @@ from contracts.guard_contract import (
     SessionIdentity, SubagentLock, get_guard_policy,
 )
 from contracts.json_strict import load_json_strict
+from contracts.worktree_contract import DELEGATION_WORKTREES_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
 
@@ -80,6 +81,12 @@ def _branch_status(binding: BranchBindingLookup | None, repo: str, branch: str) 
         status = binding.resolve_child_worktree(Path(repo), branch) if binding is not None else None
         if isinstance(status, BranchWorktreeStatus) and status.child_wt.is_absolute():
             child = status.child_wt.resolve()
+            # Only managed worktrees encode the binding type in their directory layout.
+            if touches_worktree_root(str(child)):
+                namespace = (CHILD_WORKTREES_DIR, DELEGATION_WORKTREES_DIR)
+                delegated = child.parent.parts[-2:] == namespace
+                if child.parts[-2:] == namespace or delegated != bool(status.delegation_id):
+                    raise ValueError("Worktree directory conflicts with the branch binding.")
             if child != child.parent and child != Path(repo).resolve():
                 return status
     except Exception:
