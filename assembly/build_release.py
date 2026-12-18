@@ -289,10 +289,14 @@ def build_release_snapshot(
 
 
 def _historical_guard_rules(runtime: Path) -> set[str]:
-    # The guard contract imports sibling modules from the snapshot's contracts package.
+    # Resolve sibling imports without running contracts/__init__.py and its CLI imports.
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-S", "-c",
-         "import json, sys; sys.path.insert(0, sys.argv[1]); "
+         "import json, sys, types; from pathlib import Path; "
+         "sys.path.insert(0, sys.argv[1]); "
+         "contracts = types.ModuleType('contracts'); "
+         "contracts.__path__ = [str(Path(sys.argv[1]) / 'contracts')]; "
+         "sys.modules['contracts'] = contracts; "
          "from contracts.guard_contract import load_guard_policy; "
          "print(json.dumps(load_guard_policy().host_confirmation.release_rule_files))",
          str(runtime.resolve())],
