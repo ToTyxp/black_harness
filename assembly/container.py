@@ -20,7 +20,7 @@ from boxes.fact_ledger import FactLedger
 from boxes.review_engine import ReviewEngine
 from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
-from contracts.guard_contract import GuardVerdict, HostToolRequest
+from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest
 from contracts.ledger_contract import FactEventInput
 from contracts.lead_contract import LeadPort
 from contracts.review_contract import ReviewPort
@@ -105,6 +105,11 @@ class RuntimeContainer:
     review: ReviewPort
     relay: LeadPort
     hooks_dir: Path | None = None
+
+    @property
+    def branch_binding(self) -> BranchBindingLookup:
+        """Keep delegation identity and active scopes together in OCC's worktree snapshot."""
+        return self.occ
 
     def confirm_stopped(self, binding: Mapping[str, Any]) -> StopConfirmation:
         """Only the bound pool can attest that a leased turn has stopped."""

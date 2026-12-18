@@ -48,6 +48,8 @@ _RESULT_METADATA = frozenset({
     "reviewed_sha", "state", "landed_oid", "round", "out", "out_path",
 })
 _COMMAND_METADATA = {
+    "delegate": {"ok", "delegation_id", "generation", "state", "child_branch", "lock_header",
+                 "frozen_draft_sha", "merged_oid", "takeover_oid"},
     "review": {"review_mode", "repo_head_sha", "head_drifted"},
     "exec": {"repo_head_sha", "head_drifted"},
     "submit": {"lease_index_warning", "job_host_diag_warning", "replayed"},

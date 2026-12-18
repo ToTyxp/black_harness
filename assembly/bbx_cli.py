@@ -243,6 +243,46 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     }, 0
 
 
+def _handle_delegate(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    _check_host_paths(rt, "delegate", {"repo": str(args.repo)})
+    started = time.monotonic()
+    if args.action == "open":
+        _check_verifiers(rt, "delegate", args.repo, {"gate": args.gate})
+        result = rt.occ.open_delegation(
+            args.repo, branch=args.branch, deputy_id=args.deputy_id, allow=tuple(args.allow),
+            goal=args.goal, gate=args.gate, read_pins=tuple(args.read_pins or ()),
+            protect=tuple(args.protect or ()), max_effort=args.max_effort,
+            max_attempts=_positive_limit(args.max_attempts, "--max-attempts"),
+            max_parallel=_positive_limit(args.max_parallel, "--max-parallel"),
+            deadline_ts=_deadline(args.deadline_ts),
+        )
+    elif args.action == "shrink":
+        result = rt.occ.shrink_delegation(args.repo, branch=args.branch, allow=tuple(args.allow))
+    elif args.action == "escalate":
+        result = rt.occ.escalate_delegation(
+            args.repo, branch=args.branch, reason=args.reason or "", confirm_stopped=rt.confirm_stopped,
+        )
+    elif args.action == "takeover":
+        result = rt.occ.takeover_delegation(args.repo, branch=args.branch, draft_sha=args.draft_sha)
+    elif args.action == "abort":
+        result = rt.occ.abort_delegation(
+            args.repo, branch=args.branch, reason=args.reason or "", confirm_stopped=rt.confirm_stopped,
+        )
+    else:
+        raise BbxError("cli", "INVALID_ARGUMENTS", "Unknown delegation action", exit_code=2)
+    receipt = {"ok": True, **result}
+    code = 0 if receipt["ok"] else 1
+    event_id = safe_append_event(rt.ledger, FactEventInput(
+        component="worktree_occ", action=f"delegate_{args.action}", exit_code=code,
+        workspace=str(args.repo), repo=str(args.repo), duration_ms=int((time.monotonic() - started) * 1000),
+        is_anomaly=bool(code), anomaly_type="TOOL_EXEC_ERROR" if code else "NONE",
+        correlation_id=result.get("delegation_id"),
+    ))
+    if event_id:
+        receipt["preflight_event_id"] = event_id
+    return receipt, code
+
+
 def _submit_slices(args: Namespace) -> list[dict[str, Any]]:
     if args.slices is None and args.slices_file is None:
         if not (args.verify_cmd or "").strip():
@@ -651,6 +691,7 @@ def _handle_gc(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], i
 
 _HANDLERS = {
     "branch": _handle_branch,
+    "delegate": _handle_delegate,
     "lead": _handle_lead,
     "submit": _handle_submit,
     "wait": _handle_wait,

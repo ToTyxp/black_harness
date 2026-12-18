@@ -181,7 +181,7 @@ def handle_pre_tool_use(raw_stdin: str, rt: RuntimeContainer) -> dict[str, Any]:
         )
         return {"decision": "deny", "reason": f"HOOK_FAIL_CLOSED: {exc}"}
 
-    verdict = rt.guard.evaluate_host_tool(req, branch_binding=rt.occ)
+    verdict = rt.guard.evaluate_host_tool(req, branch_binding=rt.branch_binding)
     if verdict.action in ("deny", "ask", "force_ask"):
         reason = record_hook_verdict(
             rt.ledger, replace(req, workspace=_canon_path_if_exists(req.workspace)), verdict,

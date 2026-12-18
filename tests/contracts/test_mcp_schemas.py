@@ -1,0 +1,112 @@
+"""Delegation schema, bounded receipts and public port handoff."""
+
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, create_autospec
+
+from assembly import bbx_cli, bbx_mcp, runtime_hook
+from assembly.container import RuntimeContainer
+from contracts.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv
+from contracts.guard_contract import BranchWorktreeStatus, GuardVerdict
+from contracts.ledger_contract import FactEventInput
+from contracts.worktree_contract import WorktreeOccPort
+from scripts.checks.check_mcp_schemas import check_tool_schemas
+
+
+class DelegateSchemaTests(unittest.TestCase):
+    def test_schema_rejects_drift(self):
+        tools = build_mcp_tool_schemas()
+        self.assertEqual(check_tool_schemas(tools), [])
+        tool = next(item for item in tools if item["name"] == "bbx_delegate")
+        self.assertTrue(check_tool_schemas([item for item in tools if item != tool]))
+        schema = tool["inputSchema"]
+        variants = {v["properties"]["action"]["enum"][0]: v for v in schema["allOf"][0]["oneOf"]}
+        self.assertEqual(set(variants), {"open", "shrink", "escalate", "takeover", "abort"})
+        variants["shrink"]["properties"]["gate"] = {}
+        self.assertTrue(check_tool_schemas(tools))
+        del variants["shrink"]["properties"]["gate"]
+        variants["takeover"]["required"].remove("draft_sha")
+        self.assertTrue(check_tool_schemas(tools))
+
+    def test_large_receipt_preserves_delegation_evidence(self):
+        evidence = dict(ok=True, delegation_id="d1", generation=2, state="ESCALATED",
+                        child_branch="feat/a--dep-b", lock_header="role=deputy",
+                        frozen_draft_sha="a" * 40, merged_oid=None, takeover_oid="b" * 40)
+        raw = json.dumps({"diagnostics": "x" * MCP_OUTPUT_LIMIT_BYTES, **evidence}).encode()
+        output, incomplete = bbx_mcp._bounded_json(raw, 0, "delegate", None)
+        self.assertFalse(incomplete)
+        payload = json.loads(output)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual({key: payload[key] for key in evidence}, evidence)
+
+
+class DelegateHandoffTests(unittest.TestCase):
+    def setUp(self):
+        guard = Mock()
+        guard.validate_bbx_paths.return_value = None
+        guard.validate_verify_command.return_value = None
+        ledger = Mock()
+        ledger.append_event.return_value = "event-id"
+        self.repo = Path.cwd()
+        self.rt = RuntimeContainer(guard, ledger, Mock(), create_autospec(WorktreeOccPort, instance=True),
+                                   self.repo, self.repo, Mock(), Mock())
+
+    def invoke(self, action, **options):
+        branch = "feat/a" if action == "open" else "feat/a--dep-b"
+        argv, stdin = mcp_args_to_cli_argv("delegate", dict(repo=str(self.repo), branch=branch,
+                                                           action=action, **options))
+        self.assertIsNone(stdin)
+        with redirect_stdout(StringIO()) as output:
+            code = bbx_cli.main(argv, container=self.rt)
+        return code, json.loads(output.getvalue())
+
+    def test_action_dispatch_and_redacted_event(self):
+        cases = {
+            "open": dict(deputy_id="b", allow=["private/**"], goal="private goal", gate="true",
+                         protect=["private/file"], read_pins=["private/pin"], max_attempts=2,
+                         max_parallel=1, deadline_ts=123.5, max_effort="low"),
+            "shrink": dict(allow=["private/sub/**"]),
+            "escalate": dict(reason="private reason"),
+            "takeover": dict(draft_sha="a" * 40),
+            "abort": dict(reason="private reason"),
+        }
+        for action, options in cases.items():
+            with self.subTest(action=action):
+                method = getattr(self.rt.occ, action + "_delegation")
+                method.return_value = {"ok": action != "abort", "delegation_id": "d1", "lock_header": "private"}
+                code, payload = self.invoke(action, **options)
+                self.assertEqual(code, int(action == "abort"), payload)
+                self.assertEqual(payload, {**method.return_value, "preflight_event_id": "event-id"})
+                expected = {key: tuple(v) if isinstance(v, list) else v for key, v in options.items()}
+                if action in ("escalate", "abort"):
+                    expected["confirm_stopped"] = self.rt.confirm_stopped
+                branch = "feat/a" if action == "open" else "feat/a--dep-b"
+                method.assert_called_once_with(self.repo, branch=branch, **expected)
+                event, = self.rt.ledger.append_event.call_args.args
+                self.assertEqual(event, FactEventInput(
+                    "worktree_occ", "delegate_" + action, code, correlation_id="d1",
+                    workspace=str(self.repo), repo=str(self.repo), duration_ms=event.duration_ms,
+                    is_anomaly=bool(code), anomaly_type="TOOL_EXEC_ERROR" if code else "NONE",
+                ))
+        self.rt.guard.validate_verify_command.assert_called_once_with("true", str(self.repo))
+
+    def test_gate_denial_precedes_open(self):
+        self.rt.guard.validate_verify_command.return_value = "denied"
+        code, payload = self.invoke("open", deputy_id="b", allow=["src/**"], goal="work", gate="false")
+        self.assertEqual((code, payload["code"]), (2, "VERIFY_CMD_DISALLOWED"))
+        self.rt.occ.open_delegation.assert_not_called()
+
+    def test_hook_forwards_complete_occ_snapshot(self):
+        snapshot = BranchWorktreeStatus(
+            self.repo, True, delegation_id="d1", delegation_generation=2, delegation_state="ACTIVE",
+            delegation_parent_ref="refs/heads/feat/a", allowed_scope=("a/**",),
+            active_delegation_scopes=("b/**", "c/**"),
+        )
+        self.rt.occ.resolve_child_worktree.return_value = snapshot
+        self.rt.guard.evaluate_host_tool.return_value = GuardVerdict("allow")
+        runtime_hook.handle_pre_tool_use('{"toolCall":{"name":"bbx_delegate"}}', self.rt)
+        binding = self.rt.guard.evaluate_host_tool.call_args.kwargs["branch_binding"]
+        self.assertIs(binding.resolve_child_worktree(self.repo, "feat/a--dep-b"), snapshot)

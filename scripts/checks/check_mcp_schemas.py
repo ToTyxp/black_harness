@@ -13,7 +13,7 @@ from typing import Any, Iterator, Mapping, Sequence
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from contracts.cli_contract import build_mcp_tool_schemas
+from contracts.cli_contract import BBX_SUBCOMMANDS, build_mcp_tool_schemas, mcp_args_to_cli_argv
 
 
 _DICT_SCHEMA_KEYS = ("properties", "$defs", "definitions", "dependentSchemas")
@@ -210,6 +210,54 @@ def _walk_schema(schema: Any, path: str) -> Iterator[Finding]:
                 yield from _walk_schema(subschema, f"{path}.{key}[{idx}]")
 
 
+def _delegate_schema_matches_cli(schema: Mapping[str, Any]) -> bool:
+    """Probe each variant against CLI validation without duplicating action permissions."""
+    options = {opt.flag[2:].replace("-", "_"): opt for opt in BBX_SUBCOMMANDS["delegate"].options}
+    actions = set(options["action"].choices or ())
+    common = {"repo", "branch", "action"}
+    try:
+        props = schema["properties"]
+        if (not actions or set(props) != {"repo", *options} or set(schema["required"]) != common
+                or schema["additionalProperties"] is not False or set(props["action"]["enum"]) != actions
+                or props["allow"]["minItems"] != 1):
+            return False
+        for key in ("repo", "branch", "action", "deputy_id", "goal", "gate", "draft_sha", "reason"):
+            if props[key]["type"] != "string":
+                return False
+        for key in ("allow", "read_pins", "protect"):
+            if props[key]["type"] != "array" or props[key]["items"]["type"] != "string":
+                return False
+        group, = schema["allOf"]
+        for variant in group["oneOf"]:
+            fields = variant["properties"]
+            action, = fields["action"]["enum"]
+            actions.remove(action)
+            required = set(variant["required"])
+            if ("action" not in required or not (common | required) <= fields.keys()
+                    or not fields.keys() <= props.keys() or variant["additionalProperties"] is not False):
+                return False
+            sample = {key: opt.choices[0] if opt.choices else "x" for key, opt in options.items()}
+            sample.update(repo="/repo", action=action, allow=["src/**"], read_pins=["a"], protect=["b"],
+                          max_attempts=2, max_parallel=1, deadline_ts=123.5, draft_sha="a" * 40,
+                          branch="feat/task" if action == "open" else "feat/task--dep-x")
+            minimal = {key: sample[key] for key in common | required}
+            mcp_args_to_cli_argv("delegate", minimal)
+            for key in options.keys() - common:
+                probe = {**minimal, key: sample[key]}
+                if key in required:
+                    del probe[key]
+                try:
+                    mcp_args_to_cli_argv("delegate", probe)
+                    accepted = True
+                except ValueError:
+                    accepted = False
+                if accepted != (key in fields and key not in required):
+                    return False
+        return not actions
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def check_tool_schemas(tools: Sequence[Mapping[str, Any]]) -> list[Finding]:
     """Validate a sequence of MCP tool definitions for host toolbox compatibility."""
     findings: list[Finding] = []
@@ -247,10 +295,15 @@ def check_tool_schemas(tools: Sequence[Mapping[str, Any]]) -> list[Finding]:
             )
             continue
         findings.extend(_walk_schema(input_schema, f"{label}.inputSchema"))
+        if label == "bbx_delegate" and not _delegate_schema_matches_cli(input_schema):
+            findings.append(Finding(label, "delegate schema disagrees with CLI actions",
+                                    "align required and permitted arguments with the delegate grammar"))
 
         if "outputSchema" in tool:
             findings.extend(_walk_schema(tool["outputSchema"], f"{label}.outputSchema"))
 
+    if "bbx_branch" in seen_names and "bbx_delegate" not in seen_names:
+        findings.append(Finding("bbx_delegate", "missing delegate tool", "expose delegate in MCP"))
     return findings
 
 
