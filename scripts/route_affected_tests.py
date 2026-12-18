@@ -65,6 +65,7 @@ CORE_ASSEMBLY = (
     "test_assembly_branch_protection", "test_assembly_branch_review", "test_assembly_handoff",
     "test_assembly_hooks_and_observer", "test_assembly_observer_ledger", "test_bbx_mcp",
     "test_codex_confirmation", "test_lead", "test_codex_hook", "test_codex_mode_install",
+    "test_phase2_deputy_scenarios",
     "test_wave1a_budget_ledger_scenarios", "test_wave1a_occ_scenarios",
     "test_wave1b_async_scenarios", "test_wave1c_guard_scenarios", "test_wave_a_plan_tree_review2",
 )
