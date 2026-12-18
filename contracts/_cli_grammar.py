@@ -36,6 +36,18 @@ class SubcommandSpec:
     options: Tuple[OptionSpec, ...] = ()
 
 
+# Action-specific required and optional flags, shared by CLI validation and MCP schemas.
+_DELEGATE_OPTIONS = {
+    "open": (
+        ("--deputy-id", "--allow", "--goal", "--gate"),
+        ("--read-pins", "--protect", "--max-attempts", "--max-parallel", "--deadline-ts", "--max-effort"),
+    ),
+    "shrink": (("--allow",), ()),
+    "escalate": ((), ("--reason",)),
+    "takeover": (("--draft-sha",), ()),
+    "abort": ((), ("--reason",)),
+}
+
 BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
     "branch": SubcommandSpec(
         "branch",
@@ -54,6 +66,25 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--max-parallel", dest="max_parallel"),
             OptionSpec("--deadline-ts", dest="deadline_ts"),
             OptionSpec("--reset", takes_value=False),
+        ),
+    ),
+    "delegate": SubcommandSpec(
+        "delegate",
+        options=(
+            OptionSpec("--action", required=True, choices=tuple(_DELEGATE_OPTIONS)),
+            OptionSpec("--branch", required=True),
+            OptionSpec("--deputy-id"),
+            OptionSpec("--allow"),
+            OptionSpec("--read-pins"),
+            OptionSpec("--protect"),
+            OptionSpec("--goal"),
+            OptionSpec("--gate"),
+            OptionSpec("--max-attempts"),
+            OptionSpec("--max-parallel"),
+            OptionSpec("--deadline-ts"),
+            OptionSpec("--max-effort", choices=WORKER_REASONING_EFFORTS),
+            OptionSpec("--draft-sha"),
+            OptionSpec("--reason"),
         ),
     ),
     "lead": SubcommandSpec(

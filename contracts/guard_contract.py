@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from .worktree_contract import BranchInstanceSnapshot
 
 AuthKind = Literal["coordinator", "locked", "untrusted"]
-SubagentRole = Literal["squad_lead"]
+SubagentRole = Literal["squad_lead", "deputy"]
 VerdictAction = Literal["allow", "abstain", "deny", "ask", "force_ask"]
 SandboxMode = Literal["readonly", "cow", "worktree"]
 TurnRole = Literal["exec", "review", "worker"]
@@ -58,6 +58,7 @@ class HostConfirmationPolicy:
 @dataclass(frozen=True)
 class HostRolesPolicy:
     squad_lead_bbx: Tuple[str, ...]
+    deputy_bbx: Tuple[str, ...]
     coordinator_extra_bbx: Tuple[str, ...]
     codex_subagent_bbx: Tuple[str, ...]
 
@@ -232,6 +233,9 @@ class SubagentLock:
     repo: str = ""
     branch: str = ""
     protect: Tuple[str, ...] = ()
+    delegation_id: str = ""
+    generation: int = 0
+    parent_branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -240,6 +244,12 @@ class BranchWorktreeStatus:
     registered: bool
     protect: Tuple[str, ...] = ()
     base_ref: str = "refs/heads/main"
+    delegation_id: str = ""
+    delegation_generation: int = 0
+    delegation_state: str = ""
+    delegation_parent_ref: str = ""
+    allowed_scope: Tuple[str, ...] = ()
+    active_delegation_scopes: Tuple[str, ...] = ()
 
 
 class BranchBindingLookup(Protocol):
@@ -477,11 +487,12 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
 
     raw_host_roles = _check_keys(
         root["host_roles"],
-        {"squad_lead_bbx", "coordinator_extra_bbx", "codex_subagent_bbx"},
+        {"squad_lead_bbx", "deputy_bbx", "coordinator_extra_bbx", "codex_subagent_bbx"},
         "host_roles",
     )
     host_roles = HostRolesPolicy(
         squad_lead_bbx=_str_tuple(raw_host_roles["squad_lead_bbx"], "host_roles.squad_lead_bbx"),
+        deputy_bbx=_str_tuple(raw_host_roles["deputy_bbx"], "host_roles.deputy_bbx"),
         coordinator_extra_bbx=_str_tuple(raw_host_roles["coordinator_extra_bbx"], "host_roles.coordinator_extra_bbx"),
         codex_subagent_bbx=_str_tuple(raw_host_roles["codex_subagent_bbx"], "host_roles.codex_subagent_bbx"),
     )

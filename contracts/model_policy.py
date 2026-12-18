@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Mapping, cast
 
 MODEL_POLICY_PATH = Path(__file__).resolve().parents[1] / "model-policy.json"
-_ROLES = {"worker", "review", "exec", "plan_audit", "deputy"}
+_ROLES = {"worker", "review", "exec", "plan_audit"}
 
 
 @dataclass(frozen=True)
@@ -52,19 +52,17 @@ def _model(value: str | None) -> str | None:
 def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
     _check_keys(data, {"schema_version", "reasoning_efforts", "worker_max_effort",
-                       "deputy_max_effort", "timeouts", "service_tiers", "service_tier_preference", "roles"}, "root")
+                       "timeouts", "service_tiers", "service_tier_preference", "roles"}, "root")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("Unsupported model policy schema_version")
     # The wire vocabulary and escalation order are fixed by the protocol.
     if data["reasoning_efforts"] != ["low", "medium", "high", "xhigh", "max"]:
         raise ValueError("Invalid reasoning_efforts")
     efforts = tuple(data["reasoning_efforts"])
-    limits = {}
-    for role in ("worker", "deputy"):
-        cap = data[f"{role}_max_effort"]
-        if cap not in efforts or (role == "deputy" and cap != "high"):
-            raise ValueError(f"Invalid {role}_max_effort")
-        limits[role] = efforts[:efforts.index(cap) + 1]
+    cap = data["worker_max_effort"]
+    if cap not in efforts:
+        raise ValueError("Invalid worker_max_effort")
+    worker_efforts = efforts[:efforts.index(cap) + 1]
 
     _check_keys(data["timeouts"], {"turn_sec", "model_catalog_sec"}, "timeouts")
     timeouts = {}
@@ -85,12 +83,12 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     roles = {}
     for role, defaults in data["roles"].items():
         _check_keys(defaults, {"model", "effort"}, role)
-        allowed = limits.get(role, efforts)
+        allowed = worker_efforts if role == "worker" else efforts
         effort = defaults["effort"]
         if (effort is not None or role != "exec") and effort not in allowed:
             raise ValueError(f"Invalid {role} effort: {effort!r}")
         model = _model(defaults["model"])
-        if role in ("plan_audit", "deputy") and model is None:
+        if role == "plan_audit" and model is None:
             raise ValueError(f"Missing {role} model")
         roles[role] = RoleTurnPolicy(model, effort, allowed, tuple(preference))
     return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), MappingProxyType(roles))
@@ -101,6 +99,10 @@ VALID_REASONING_EFFORTS = _POLICY.reasoning_efforts
 VALID_SERVICE_TIERS = _POLICY.service_tiers
 DEFAULT_TURN_TIMEOUT_SEC = _POLICY.timeouts["turn_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]
+
+
+def get_model_policy() -> ModelPolicy:
+    return _POLICY
 
 
 def get_role_policy(role: str) -> RoleTurnPolicy:

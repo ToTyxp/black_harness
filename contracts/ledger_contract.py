@@ -39,6 +39,11 @@ VALID_ACTIONS = frozenset({
     "land_batch",
     "merge_main",
     "merge_branch",
+    "delegate_open",
+    "delegate_shrink",
+    "delegate_escalate",
+    "delegate_takeover",
+    "delegate_abort",
     "probe",
     "other_tool",
 })

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
-from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _positional_specs
+from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
 from .json_strict import load_json_strict
-from vocab import BbxError
+from vocab import BbxError, parse_branch_ref
 
 _STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids")
 _JSON_ARRAY_ITEMS = {
@@ -134,6 +135,43 @@ def _json_option_error(flag: str, value: Any) -> Optional[str]:
     return None
 
 
+def _delegate_error(options: Mapping[str, Any]) -> Optional[str]:
+    action = options["--action"]
+    required, optional = _DELEGATE_OPTIONS[action]
+    for flag in required:
+        value = options.get(flag)
+        if flag != "--allow" and (not isinstance(value, str) or not value.strip()):
+            return f"delegate {action} requires nonempty {flag}"
+    for flag in options:
+        if flag not in ("--action", "--branch", *required, *optional):
+            return f"delegate {action} does not accept {flag}"
+    if "--allow" in required:
+        try:
+            if not parse_string_list_option("--allow", options.get("--allow", [])):
+                return f"delegate {action} requires nonempty --allow"
+        except ValueError as exc:
+            return str(exc)
+
+    branch = options["--branch"]
+    if not isinstance(branch, str) or not branch.startswith("feat/"):
+        return "delegate requires --branch feat/<slug>"
+    parent, marker, deputy = branch.partition("--dep-")
+    if action == "open":
+        if marker:
+            return "delegate open requires a parent --branch"
+        deputy = options["--deputy-id"]
+    elif not marker:
+        return f"delegate {action} requires --branch feat/<slug>--dep-<id>"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy) or "--dep-" in deputy:
+        return "delegate requires a valid deputy slug"
+    try:
+        parse_branch_ref(parent)
+        parse_branch_ref(f"{parent}--dep-{deputy}")
+    except BbxError:
+        return "Invalid delegation branch name"
+    return None
+
+
 def _option_rules_error(
     subcommand: str, options: Mapping[str, Any], positionals: Sequence[str]
 ) -> Optional[str]:
@@ -155,6 +193,8 @@ def _option_rules_error(
     if subcommand == "branch":
         if not any(options.get(flag, "").strip() for flag in ("--plan", "--goal")):
             return "branch requires --plan or --goal"
+    elif subcommand == "delegate":
+        return _delegate_error(options)
     elif subcommand == "lead":
         if ("--action" in options) != ("--conversation" in options) or not options.get("--conversation", "id").strip():
             return "lead requires --conversation and --action together for a continuation"

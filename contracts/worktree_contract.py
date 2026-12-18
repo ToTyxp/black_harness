@@ -28,9 +28,9 @@ LeaseState = Literal[
     "ABSORBED",
     "UNKNOWN",
     "ABORTED",
-    "ORPHAN_PARKED",
 ]
-OPEN_LEASE_STATES: frozenset[str] = frozenset({"ACTIVE", "SUBMITTED", "UNKNOWN", "ORPHAN_PARKED"})
+OPEN_LEASE_STATES: frozenset[str] = frozenset({"ACTIVE", "SUBMITTED", "UNKNOWN"})
+DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
 DEFAULT_COORDINATOR = "agy"
 BRANCH_COORDINATORS = (DEFAULT_COORDINATOR, "codex")
@@ -58,6 +58,31 @@ StopConfirmCallable = Callable[[Mapping[str, Any]], StopConfirmation]
 class ReadPin:
     path: str
     blob_oid: str = ""
+
+
+@dataclass(frozen=True)
+class DelegationLease:
+    delegation_id: str
+    parent_branch: str
+    parent_instance_id: str
+    parent_contract_version: int
+    child_branch: str
+    child_instance_id: str
+    base_sha: str
+    generation: int
+    state: DelegationState
+    write_scope: Tuple[str, ...]
+    read_pins: Tuple[ReadPin, ...] = ()
+    protect: Tuple[str, ...] = ()
+    gate: str = ""
+    goal: str = ""
+    created_ts: float = 0.0
+    updated_ts: float = 0.0
+    frozen_draft_sha: Optional[str] = None
+    dirty_paths: Tuple[str, ...] = ()
+    merged_oid: Optional[str] = None
+    takeover_oid: Optional[str] = None
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -149,6 +174,9 @@ class BranchContract:
     max_attempts: Optional[int] = None
     max_parallel: Optional[int] = None
     deadline_ts: Optional[float] = None
+    delegation_id: Optional[str] = None
+    delegation_depth: int = 0
+    allowed_scope: Tuple[str, ...] = ()
 
     @property
     def configured(self) -> bool:
@@ -156,6 +184,7 @@ class BranchContract:
             self.plan or self.goal or self.gate or self.protect or self.agy_session_dir
             or self.frozen_model or self.max_effort or self.max_attempts is not None
             or self.max_parallel is not None or self.deadline_ts is not None
+            or self.delegation_id or self.delegation_depth or self.allowed_scope
         )
 
 
@@ -410,6 +439,43 @@ class WorktreeOccPort(Protocol):
     def gc(self, repo: Path, *, apply: bool = False) -> Mapping[str, Any]: ...
 
     def create_cow_sandbox(self, repo: Path) -> AbstractContextManager[Path]: ...
+
+    def open_delegation(
+        self,
+        repo: Path,
+        *,
+        branch: str,
+        deputy_id: str,
+        allow: Sequence[str],
+        goal: str,
+        gate: str,
+        read_pins: Sequence[str] = (),
+        protect: Sequence[str] = (),
+        max_attempts: Optional[int] = None,
+        max_parallel: Optional[int] = None,
+        deadline_ts: Optional[float] = None,
+        max_effort: Optional[str] = None,
+    ) -> Mapping[str, Any]: ...
+
+    def shrink_delegation(
+        self, repo: Path, *, branch: str, allow: Sequence[str],
+    ) -> Mapping[str, Any]: ...
+
+    def escalate_delegation(
+        self, repo: Path, *, branch: str, reason: str = "",
+        confirm_stopped: Optional[StopConfirmCallable] = None,
+    ) -> Mapping[str, Any]: ...
+
+    def takeover_delegation(
+        self, repo: Path, *, branch: str, draft_sha: str,
+    ) -> Mapping[str, Any]: ...
+
+    def abort_delegation(
+        self, repo: Path, *, branch: str, reason: str = "",
+        confirm_stopped: Optional[StopConfirmCallable] = None,
+    ) -> Mapping[str, Any]: ...
+
+    def list_delegations(self, repo: Path, branch: str) -> Tuple[DelegationLease, ...]: ...
 
     def submit(
         self,

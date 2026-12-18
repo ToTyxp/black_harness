@@ -7,7 +7,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
-from ._cli_grammar import BBX_SUBCOMMANDS, OptionSpec, _positional_specs
+from ._cli_grammar import BBX_SUBCOMMANDS, OptionSpec, _DELEGATE_OPTIONS, _positional_specs
 from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
@@ -19,7 +19,9 @@ from vocab import BbxError
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
 MCP_TOOL_PREFIX = "bbx_"
-MCP_CORE_SUBCOMMANDS = ("branch", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status")
+MCP_CORE_SUBCOMMANDS = (
+    "branch", "delegate", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status",
+)
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
 # The host must leave time for the bridge to enforce its own call deadline.
@@ -41,6 +43,7 @@ _MCP_VERIFY_CMD_DESCRIPTION = (
 _MCP_INTEGER_OPTIONS = frozenset({"--expect-round", "--max-attempts", "--max-parallel"})
 _MCP_NUMBER_OPTIONS = frozenset({"--deadline-ts", "--timeout-sec"})
 _MCP_TOOL_DESCRIPTIONS = {
+    "delegate": "Open, shrink, escalate, take over or abort a single-level deputy delegation.",
     "branch": "Initialize or update a delivery branch worktree and its deterministic branch contract snapshot (coordinator only).",
     "submit": "Register an idempotent async slice job (write scope X and optional R-pin read set), launch its detached job host, and immediately return tickets.",
     "wait": "Wait with bounded timeout for any active lease on a branch, verify candidate and R-pin, run verify_cmd lock-free, and CAS-absorb into child_wt.",
@@ -62,6 +65,17 @@ _CONTEXT_REFS_DESCRIPTION = (
 )
 _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
 _MCP_OPTION_DESCRIPTIONS = {
+    "delegate": {
+        "--branch": "Parent feat/<slug> for open, delegated child feat/<slug>--dep-<id> for all other actions.",
+        "--deputy-id": "Short deputy slug required for open.",
+        "--allow": "Nonempty write scope for open or a strict subset of the current scope for shrink.",
+        "--read-pins": "Paths to pin at the parent HEAD on open.",
+        "--protect": "Additional protected globs unioned with the parent protections on open.",
+        "--goal": "Focused child objective required for open.",
+        "--gate": "Deterministic child verification command required for open.",
+        "--draft-sha": "Exact frozen draft SHA required for takeover.",
+        "--reason": "Optional explanation for escalation or abort.",
+    },
     "branch": {
         "--branch": "Plan trunk (feat/<plan>) or child branch (feat/<plan>--<sub*>).",
         "--coordinator": "Set codex for Codex orchestration. Omit to retain the instance or inherit the parent.",
@@ -291,6 +305,18 @@ def build_mcp_tool_schemas() -> list[dict[str, Any]]:
         schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
         if subcommand == "branch":
             schema["allOf"] = [{"anyOf": [{"required": ["plan"]}, {"required": ["goal"]}]}]
+        elif subcommand == "delegate":
+            properties["allow"]["minItems"] = 1
+            variants = []
+            for action, (mandatory, optional) in _DELEGATE_OPTIONS.items():
+                allowed = {key: {} for key in required}
+                allowed.update({_mcp_option_key(flag): {} for flag in (*mandatory, *optional)})
+                allowed["action"] = {"enum": [action]}
+                variants.append({
+                    "properties": allowed, "additionalProperties": False,
+                    "required": ["action", *(_mcp_option_key(flag) for flag in mandatory)],
+                })
+            schema["allOf"] = [{"oneOf": variants}]
         elif subcommand == "exec":
             schema["allOf"] = [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}]
         tools.append({
@@ -444,6 +470,6 @@ def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> li
         patch = arguments.get("patch")
         if isinstance(patch, Mapping) and isinstance(cmd := patch.get("verify_cmd"), str):
             commands.append(cmd)
-    elif subcommand in {"branch", "review"} and isinstance(cmd := arguments.get("gate"), str):
+    elif subcommand in {"branch", "delegate", "review"} and isinstance(cmd := arguments.get("gate"), str):
         commands.append(cmd)
     return commands

@@ -50,8 +50,10 @@
   "host_roles": {
     "squad_lead_bbx": [
       "help", "status", "gc", "run", "reverify", "recast",
-      "submit", "wait", "abort", "review", "land-batch", "exec", "update-spec"
+      "submit", "wait", "abort", "review", "land-batch", "exec", "update-spec",
+      "delegate", "merge-branch"
     ],
+    "deputy_bbx": ["help", "status", "submit", "wait", "abort", "exec", "delegate"],
     "coordinator_extra_bbx": ["branch", "merge-branch", "lead"],
     "codex_subagent_bbx": ["help", "status"]
   },
