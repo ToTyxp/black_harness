@@ -8,9 +8,11 @@ import unittest
 from unittest.mock import Mock
 
 from boxes.security_guard import SecurityGuard
+from boxes.security_guard.codex_guard import _inspect_bbx
+from boxes.security_guard.policy import ProtectedPaths
 from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
 from contracts.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
-from contracts.worktree_contract import BranchInstanceSnapshot
+from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
 from vocab import BranchRef, WORKTREE_ROOT_PREFIX
 
 
@@ -140,6 +142,33 @@ class CodexGuardTests(unittest.TestCase):
                         else:
                             self.binding.active_branch.assert_not_called()
                         self.assertEqual(inspect(*inputs, child=True), "deny")
+
+    def test_delegate_authorizes_the_parent_before_the_last_separator(self):
+        parent = "feat/plan--dep-update"
+        child = parent + "--dep-docs"
+        ref = BranchRef("refs/heads/" + parent)
+        paths = ProtectedPaths.for_host(Path.home(), coordinator=True)
+        args = {"repo": str(self.repo), "action": "abort", "branch": child}
+        for bound_ref, contract, expected in (
+            (ref, BranchContract(), "abstain"),
+            ("refs/heads/feat/plan", BranchContract(), "deny"),
+            (ref, BranchContract(delegation_depth=1, delegation_id="other"), "deny"),
+        ):
+            with self.subTest(bound_ref=bound_ref, contract=contract):
+                self.binding.reset_mock()
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+                    self.repo.parent / "child", True, delegation_id="docs", delegation_parent_ref=bound_ref,
+                )
+                self.binding.active_branch.return_value = BranchInstanceSnapshot(
+                    ref, "instance", contract=contract, coordinator="codex",
+                )
+                verdict = _inspect_bbx("delegate", args, str(self.repo), paths, self.repo, False, self.binding)
+                self.assertEqual(verdict.action, expected)
+                self.binding.resolve_child_worktree.assert_called_once_with(self.repo, child)
+                if bound_ref == ref:
+                    self.binding.active_branch.assert_called_once_with(self.repo, parent)
+                else:
+                    self.binding.active_branch.assert_not_called()
 
     def test_delegate_abort_requires_registered_parent_binding(self):
         args = {"repo": str(self.repo), "action": "abort", "branch": self.branch + "--dep-docs"}

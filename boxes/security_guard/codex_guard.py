@@ -65,13 +65,16 @@ def _inspect_bbx(
             if command == "delegate" and args["action"] != "open":
                 # Takeover targets an escalated child. The active instance to authorize is its parent.
                 status = _branch_status(binding, str(repo), branch)
-                branch = branch.partition("--dep-")[0]
+                branch = branch.rpartition("--dep-")[0]
                 if (status.registered is not True or not status.delegation_id
                         or status.delegation_parent_ref != parse_branch_ref(branch)):
                     return _host_denial("Cannot verify the delegation parent.", "guard:host.branch_protect")
             snapshot = binding.active_branch(repo, branch)
             if snapshot.coordinator != "codex" or (
-                command == "delegate" and snapshot.target_ref != parse_branch_ref(branch)
+                command == "delegate" and (
+                    snapshot.target_ref != parse_branch_ref(branch)
+                    or snapshot.contract.delegation_depth != 0 or snapshot.contract.delegation_id
+                )
             ):
                 return _host_denial("This operation requires a Codex branch instance.", "guard:host.branch_protect")
     # merge-main asks only at the OCC boundary, which revalidates after the user responds.

@@ -21,6 +21,7 @@ from contracts.guard_contract import (
     RPC_PERMISSIONS_APPROVAL, RpcApprovalRequest, SecurityGuardPort, SubagentLock, TurnSandboxPolicy,
     TurnSandboxRequest, get_guard_policy,
 )
+from contracts.lead_contract import RELAY_RESUME, SQUAD_AGENT
 from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
 from tests.assembly.fixtures import git, init_repo
 from vocab.errors import BbxError
@@ -100,6 +101,31 @@ class _SecurityGuardTestCase(unittest.TestCase):
 
 
 class HostAuthenticationTests(_SecurityGuardTestCase):
+    def test_relay_start_and_resume_require_registered_ordinary_branch_with_matching_protect(self):
+        branch = "feat/plan--dep-update"
+        lock = self.lock.replace("feat/topic", branch)[:-1] + " protect=docs/**]"
+        status = BranchWorktreeStatus(self.child, True, ("docs/**",))
+        for action in ("start", "sync", "repair"):
+            request = {"bbx_relay": action, "lock": lock, "tier": "flash"}
+            if action == "start":
+                tool = "invoke_subagent"
+                args = {"TypeName": SQUAD_AGENT, "Prompt": lock, "Model": "flash"}
+            else:
+                request["recipient"] = "lead"
+                tool = "send_message"
+                args = {"Recipient": "lead", "Message": RELAY_RESUME[action]}
+            for binding, expected in (
+                (status, "abstain"), (None, "deny"), (replace(status, registered=False), "deny"),
+                (replace(status, delegation_id="lease"), "deny"), (replace(status, protect=()), "deny"),
+            ):
+                with self.subTest(action=action, binding=binding):
+                    self.binding.resolve_child_worktree.return_value = binding
+                    verdict = self.host(tool, login=json.dumps(request), args=args, cwd=self.repo)
+                    self.assertEqual(verdict.action, expected)
+                    self.binding.resolve_child_worktree.assert_called_with(self.repo, branch)
+                    if expected == "deny":
+                        self.assertEqual(verdict.rule, "guard:host.relay_denied")
+
     def test_relay_routing_uses_the_top_level_json_key(self):
         entry = json.dumps({"tier": "flash", "bbx_relay": "start", "lock": self.lock}, indent=2)
         for login in ("  " + entry, entry.replace("bbx_relay", r"bbx\u005frelay"),
@@ -732,6 +758,51 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.gate = "bash -ec 'make check && git status'"
         command = f"cd {shlex.quote(str(self.dep))} && {self.gate}"
         self.assertEqual(self.host(command=command, login=self.deputy).action, "allow")
+
+    def test_deputy_runs_complete_gate_with_internal_cd_from_worktree_root(self):
+        runner = "python3 -B -m unittest"
+        self.gate = f"cd src && {runner}"
+        opening = {"repo": str(self.repo), "branch": "feat/topic", "action": "open", "deputy_id": "ui",
+                   "allow": ["src/**"], "goal": "UI", "gate": self.gate}
+        self.assert_bbx("allow", "delegate", opening, login=self.lock)
+        prefix = f"cd {shlex.quote(str(self.dep))} && "
+        for cwd, command, action in (
+            (self.dep, self.gate, "allow"), (self.repo, prefix + self.gate, "allow"),
+            (self.repo, self.gate, "deny"), (self.dep / "src", self.gate, "deny"),
+            (self.dep / "src", runner, "deny"), (self.dep, runner, "deny"),
+            (self.dep, self.gate + " && pwd", "deny"), (self.dep, self.gate + " -v", "deny"),
+        ):
+            with self.subTest(cwd=cwd, command=command):
+                verdict = self.host(command=command, cwd=cwd, login=self.deputy)
+                self.assertEqual(verdict.action, action, verdict)
+        self.gate = runner
+        self.assertEqual(self.host(command=f"cd src && {runner}", cwd=self.dep, login=self.deputy).action, "deny")
+
+    def test_frozen_gate_checks_each_directory_and_relative_write(self):
+        (self.dep / "src/escape").symlink_to(self.repo)
+        for gate, rule in (
+            ("cd src && touch ui.py && cd .. && make check", None),
+            ("sh -c 'cd src && python3 -B -m unittest'", None),
+            ("cd src && make check && git reset --hard", "git_denied"),
+            ("cd src && make check && git add frozen.py", "protect"),
+            ("cd src && make check > locked.py", "protect"),
+            ("cd src && make check && touch ../outside.py", "outside_allow"),
+        ):
+            with self.subTest(gate=gate):
+                self.gate = gate
+                verdict = self.host(command=gate, cwd=self.dep, login=self.deputy)
+                self.assertEqual(verdict.action, "deny" if rule else "allow", verdict)
+                if rule:
+                    self.assertEqual(verdict.rule, "guard:deputy." + rule)
+        for gate in (
+            "cd src && cd ../.. && make check", "cd src && cd escape && make check",
+            f"cd src && cd {shlex.quote(str(self.brain))} && make check",
+            f"cd {shlex.quote(str(self.repo))} && pwd", "cd src && sed -i s/a/b/ locked.py",
+        ):
+            with self.subTest(gate=gate):
+                self.gate = gate
+                verdict = self.host(command=gate, cwd=self.dep, login=self.deputy)
+                self.assertEqual(verdict.action, "deny", verdict)
 
     def test_frozen_shell_gate_enforces_nested_branch_rules(self):
         for script, rule in (

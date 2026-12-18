@@ -118,6 +118,7 @@ _FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-
 _IN_PLACE = {"sed": re.compile(r"-[Ealnrsu]*i"), "perl": re.compile(r"-[0-9aclnpsuw]*i")}
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
 BranchLeadMode = Literal["", "repo_readonly", "child_wt"]
+BranchGate = Callable[[ShellCommand, str], bool]
 _CHILD_WRITE_FLAGS = {
     "cp": frozenset({"-R", "-r", "-f", "-i", "-n", "-p", "-v", "--recursive"}),
     "mv": frozenset({"-f", "-i", "-n", "-v"}),
@@ -410,10 +411,11 @@ def _path_denial(
     *,
     write: bool = False,
     patterns: bool = False,
+    require_contained: bool = False,
 ) -> str:
     if paths.touches(raw, include_ancestors=write, git_admin=worker, patterns=patterns):
         return "Command touches a protected path."
-    if boundary and not contained(raw, boundary) and (write or not paths.is_readonly_allowed(raw)):
+    if boundary and not contained(raw, boundary) and (write or require_contained or not paths.is_readonly_allowed(raw)):
         return "Command path is outside the locked checkout."
     return ""
 
@@ -814,7 +816,7 @@ def _branch_write_targets(
 
 def _branch_segment_denial(
     parsed: ParsedSegment, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
-    scope: BranchWriteScope, writes: bool, branch_base_ref: str, branch_gate: Callable[[ShellCommand], bool] | None,
+    scope: BranchWriteScope, writes: bool, branch_base_ref: str, branch_gate: BranchGate | None,
 ) -> str:
     segment, cwd = parsed.segment, parsed.command_cwd
     program, args = parsed.program, parsed.args
@@ -826,9 +828,9 @@ def _branch_segment_denial(
         return "Branch locks require inspectable shell commands."
     # A frozen test runner can extend the program set, never the Git or file-write rules.
     shell_gate = parsed.nested_shell and len(args) == 2 and segment.words == parsed.words
-    if (branch_gate and mode == "child_wt" and program and not parsed.bbx
+    if (branch_gate and mode == "child_wt" and program and not parsed.bbx and not writes
             and (program not in _BRANCH_BUILTINS or shell_gate)
-            and path_forms(cwd) == path_forms(boundary) and branch_gate(segment)):
+            and branch_gate(segment, cwd)):
         return ""
     if segment.assignments or executable and executable[0] != program:
         return "Branch locks require inspectable shell commands."
@@ -1043,7 +1045,7 @@ def _check_segment(
     *,
     assignment_export: bool = False,
     branch_scope: BranchWriteScope = BranchWriteScope(),
-    branch_gate: Callable[[ShellCommand], bool] | None = None,
+    branch_gate: BranchGate | None = None,
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,
@@ -1053,9 +1055,10 @@ def _check_segment(
     path_rule = "guard:rpc.outside_turn_sandbox" if rpc_policy else "guard:host.protected_path"
     words, directories = visible_execution(segment)
     command_cwd = cwd
+    child_wt = branch_lead_mode == "child_wt"
     for directory in directories:
         command_cwd = absolute(os.path.expandvars(directory), command_cwd, paths.home)
-        if reason := _path_denial(command_cwd, paths, boundary, worker):
+        if reason := _path_denial(command_cwd, paths, boundary, worker, require_contained=child_wt):
             return CommandCheck(reason, rule=path_rule), here
     parsed = parse_segment(segment, words, command_cwd, paths)
     program, args = parsed.program, parsed.args
@@ -1073,7 +1076,7 @@ def _check_segment(
         return CommandCheck(str(exc), rule=path_rule), here
     confirm_reason = _confirmation_reason(parsed, paths, worker, git_cwd, head_uncertain=head_uncertain)
     confirm_reasons = (confirm_reason,) if confirm_reason else ()
-    if reason := _path_denial(cwd, paths, boundary, worker):
+    if reason := _path_denial(cwd, paths, boundary, worker, require_contained=child_wt):
         return CommandCheck(reason, rule=path_rule), here
     writes = _writes_files(parsed)
     if rpc_policy and program == "git" and _rpc_git_admin_denied(git_cwd, paths, rpc_policy, writes):
@@ -1151,7 +1154,7 @@ def _check_segment(
             )
             return result, here + slice_destinations
         cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
-        if reason := _path_denial(cwd, paths, boundary, worker):
+        if reason := _path_denial(cwd, paths, boundary, worker, require_contained=child_wt):
             return CommandCheck(reason, rule=path_rule), here
         return result, (cwd if worker else os.path.normpath(cwd),)
     return result, here
@@ -1287,7 +1290,7 @@ def inspect_shell(
     readonly: bool = False,
     depth: int = 0,
     branch_scope: BranchWriteScope = BranchWriteScope(),
-    branch_gate: Callable[[ShellCommand], bool] | None = None,
+    branch_gate: BranchGate | None = None,
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,

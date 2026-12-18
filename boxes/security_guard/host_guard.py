@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from functools import cache
 from glob import has_magic
@@ -461,6 +461,7 @@ def _resolve_squad_lead_shell_scope(
     protected: ProtectedPaths,
     lock: SubagentLock,
     status: BranchWorktreeStatus,
+    frozen_gate: Callable[[], list[ShellCommand]],
 ) -> tuple[list[ShellCommand], str, str, BranchLeadMode] | None:
     """Resolve a branch squad lead's effective shell cwd and boundary from host cwd, leading cd, or git -C."""
     child_wt = str(status.child_wt) if status.registered is True else ""
@@ -483,6 +484,9 @@ def _resolve_squad_lead_shell_scope(
         and not segments[0].words[1].startswith("-")
         and all(seg.separator in ("&&", "|", "") for seg in segments)
     ):
+        # Keep the gate's own cd so every directory change is checked inside the checkout.
+        if child_wt and path_forms(cwd) == path_forms(child_wt) and segments == frozen_gate():
+            return resolve(segments, cwd)
         target = absolute(segments[0].words[1], cwd, protected.home)
         if not protected.touches(target, git_admin=True):
             if scope := resolve(segments[1:], target):
@@ -567,15 +571,10 @@ def _command_verdict(
     if lock is not None:
         if status is None or binding is None:
             return _host_denial("Missing branch binding.", "guard:host.branch_protect")
-        resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status)
-        if resolved is None:
-            chained = sum(bool(segment.words) for segment in segments) > 1
-            return _host_denial(_squad_lead_cwd_denial(lock, status, chained=chained), "guard:host.branch_protect")
-        lead_segments, lead_cwd, boundary, mode = resolved
 
         @cache
         def frozen_gate() -> list[ShellCommand]:
-            # Resolve only for a possible gate runner, once per tool request.
+            # Resolve the frozen command at most once per tool request.
             try:
                 snapshot = binding.active_branch(Path(lock.repo), lock.branch)
                 if snapshot.target_ref == parse_branch_ref(lock.branch) and snapshot.contract.gate:
@@ -584,9 +583,17 @@ def _command_verdict(
                 return []
             return []
 
-        def matches_gate(segment: ShellCommand) -> bool:
+        resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status, frozen_gate)
+        if resolved is None:
+            chained = sum(bool(segment.words) for segment in segments) > 1
+            return _host_denial(_squad_lead_cwd_denial(lock, status, chained=chained), "guard:host.branch_protect")
+        lead_segments, lead_cwd, boundary, mode = resolved
+
+        def matches_gate(segment: ShellCommand, command_cwd: str) -> bool:
             gate = frozen_gate()
-            return gate == lead_segments or gate == [replace(segment, separator="")]
+            if gate == lead_segments:
+                return path_forms(lead_cwd) == path_forms(boundary)
+            return gate == [replace(segment, separator="")] and path_forms(command_cwd) == path_forms(boundary)
 
         check = inspect_shell(
             lead_segments, lead_cwd, protected, boundary=boundary, worker=True,

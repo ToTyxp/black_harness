@@ -6,7 +6,7 @@ from typing import Mapping
 
 from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, SessionIdentity
 from contracts.lead_contract import LEAD_TIERS, RELAY_RESUME, SQUAD_AGENT
-from .policy import authenticate, normalize_protected_globs
+from .policy import normalize_protected_globs, parse_session
 
 
 def relay_verdict(req: HostToolRequest, identity: SessionIdentity,
@@ -17,11 +17,12 @@ def relay_verdict(req: HostToolRequest, identity: SessionIdentity,
     try:
         request = json.loads(req.last_user_input)
         action, prompt = request["bbx_relay"], request["lock"]
-        lock = authenticate(HostToolRequest("invoke_subagent", last_user_input=prompt)).lock
+        lock = parse_session(HostToolRequest("invoke_subagent", last_user_input=prompt)).lock
         if not lock or lock.role != "squad_lead" or Path(lock.repo).resolve() != Path(req.cwd or req.workspace).resolve():
             return denied
         status = binding.resolve_child_worktree(Path(lock.repo), lock.branch)
-        if not status or not status.registered or normalize_protected_globs(status.protect) != lock.protect:
+        if (not status or status.registered is not True or status.delegation_id != ""
+                or normalize_protected_globs(status.protect) != lock.protect):
             return denied
         args = req.args
         if action == "start" and req.tool_name == "invoke_subagent":
