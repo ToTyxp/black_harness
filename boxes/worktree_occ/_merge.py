@@ -372,8 +372,10 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
     source = _delegations.draft_ref(delegation) if takeover else target
     if g.ref_oid(repo, source) != verified:
         raise BbxError("merge", "CHILD_SHA_MISMATCH", target)
+    if snapshot is None:
+        raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
     child_wt = repo if takeover else _clean_child_checkout(repo, state, target, verified)
-    if snapshot is None or child_wt is None:
+    if child_wt is None:
         raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
     identity = snapshot.instance_id
     after = verified

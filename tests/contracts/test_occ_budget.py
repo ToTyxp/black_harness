@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+import json
 from threading import Event
 from time import time
 
@@ -53,9 +54,7 @@ class OccBudgetExam(OccTestBase):
         run = self.init(engine, "one")
         engine.update_spec(self.repo, "batch", "one", patch={"effort": contract.max_effort})
         self.assertEqual(engine.active_branch(self.repo, "delivery").contract, contract)
-        for key, value in asdict(contract).items():
-            if key != "protect":
-                self.assertEqual(run["branch_contract"][key], value)
+        self.assertEqual(run["branch_contract"], json.loads(json.dumps(asdict(contract))))
         for options in ({"model": "other"}, {"effort": "high"}):
             with self.assertRaises(BbxError) as error:
                 engine.run_slice(self.repo, "batch", "one", **options)
