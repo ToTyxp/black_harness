@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
@@ -350,7 +351,19 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         for entry in (contract, policy):
             if not entry.is_file():
                 raise ValueError(f"Missing release file: {entry.relative_to(root)}")
-        load_model_policy(policy)
+        if rollback and version and version.startswith(("10.", "11.")):
+            # Historical model policies use the validator bundled with the immutable snapshot.
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", "-c",
+                 "import runpy, sys; from pathlib import Path; "
+                 "runpy.run_path(sys.argv[1])['load_model_policy'](Path(sys.argv[2]))",
+                 str(contract), str(policy)],
+                capture_output=True, text=True,
+            )
+            if result.returncode:
+                raise ValueError(f"Invalid historical model-policy.json: {result.stderr.strip()}")
+        else:
+            load_model_policy(policy)
 
     review_contract = runtime / "contracts/review_contract.py"
     review_policy = runtime / REVIEW_POLICY_PATH.name

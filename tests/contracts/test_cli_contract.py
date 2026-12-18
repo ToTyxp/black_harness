@@ -50,9 +50,9 @@ class CliContractTests(unittest.TestCase):
         self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "11.1")
+        self.assertEqual(CLI_CONTRACT_VERSION, "12.0")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
-            "branch", "lead", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status",
+            "branch", "delegate", "lead", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
         })
         submit = self.parser.parse_args([
@@ -353,10 +353,10 @@ class McpContractTests(unittest.TestCase):
         self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
 
     def test_tool_schemas(self):
-        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status"))
+        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "delegate", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status"))
         self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))
         tools = json.loads(json.dumps(build_mcp_tool_schemas()))
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 14)
         schemas = {subcommand_from_mcp_tool(tool["name"]): tool["inputSchema"] for tool in tools}
         self.assertEqual(tuple(schemas), MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS)
         for schema in schemas.values():
@@ -364,6 +364,7 @@ class McpContractTests(unittest.TestCase):
             self.assertLessEqual(set(schema["required"]), set(schema["properties"]))
         for name, required, fields in (
             ("branch", ["repo", "branch", "gate"], "repo branch coordinator base plan goal gate protect agy_session frozen_model max_effort max_attempts max_parallel deadline_ts reset"),
+            ("delegate", ["repo", "action", "branch"], "repo action branch deputy_id allow read_pins protect goal gate max_attempts max_parallel deadline_ts max_effort draft_sha reason"),
             ("submit", ["repo", "branch", "request_id"], "repo branch request_id verify_cmd slices intent allow read_pins protect context_refs plan prior_review agy_session model effort max_attempts run_id"),
             ("wait", ["repo", "branch"], "repo branch lease_ids timeout_sec"),
             ("abort", ["repo", "branch", "lease_id"], "repo branch lease_id reason"),
@@ -376,6 +377,8 @@ class McpContractTests(unittest.TestCase):
             self.assertFalse(schemas[name]["additionalProperties"])
             self.assertEqual(schemas[name]["required"], required)
             self.assertEqual(set(schemas[name]["properties"]), set(fields.split()))
+        self.assertEqual(schemas["delegate"]["properties"]["action"]["enum"],
+                         ["open", "shrink", "escalate", "takeover", "abort"])
         self.assertEqual(schemas["branch"]["allOf"], [{"anyOf": [{"required": ["plan"]}, {"required": ["goal"]}]}])
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
         self.assertNotIn("allOf", schemas["submit"])

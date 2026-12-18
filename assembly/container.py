@@ -273,6 +273,7 @@ def build_runtime(
         worker_turn=lambda request: runner.run_turn(request, request_id=occ.worker_request_id(request)),
         worker_events=WorkerEvents(preflight, partial(record_codex_turn_event, ledger)),
         git_fence=guard.check_git_fence, hooks_dir=hooks,
+        validate_verify_command=guard.validate_verify_command,
     )
     return RuntimeContainer(
         guard=guard,

@@ -354,16 +354,16 @@ class WorkerAndTransportScenarios(_HandoffBase):
         self.assertEqual(log.read_bytes(), b"")
 
     def test_hi_s5_stdio_rejects_upgrade_and_rollback_until_reconnect(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "11.1")
-        old_bridge = self.tmp / "bridge_11_0.py"
+        self.assertEqual(CLI_CONTRACT_VERSION, "12.0")
+        old_bridge = self.tmp / "bridge_11_1.py"
         old_bridge.write_text(
             "import runpy, sys\n"
             f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
             "from contracts import cli_contract\n"
-            "cli_contract.CLI_CONTRACT_VERSION = '11.0'\n"
+            "cli_contract.CLI_CONTRACT_VERSION = '11.1'\n"
             "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
         )
-        for entry, bridge, runtime in ((old_bridge, "11.0", "11.1"), (test_bbx_mcp.BRIDGE, "11.1", "11.0")):
+        for entry, bridge, runtime in ((old_bridge, "11.1", "12.0"), (test_bbx_mcp.BRIDGE, "12.0", "11.1")):
             with self.subTest(bridge=bridge, runtime=runtime):
                 binary = test_bbx_mcp.StdioMcpTests.fake_runtime(self.tmp / runtime, "b", version=runtime)
                 env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}

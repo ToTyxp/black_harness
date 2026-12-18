@@ -168,9 +168,9 @@ sys.exit(7 if "--stats" in argv else 0)
             })
             listed = session.receive()
             self.assertEqual(listed["id"], 2)
-            self.assertEqual(len(listed["result"]["tools"]), 13)
+            self.assertEqual(len(listed["result"]["tools"]), 14)
             self.assertEqual({tool["name"] for tool in listed["result"]["tools"]}, {
-                "bbx_branch", "bbx_submit", "bbx_wait", "bbx_abort", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
+                "bbx_branch", "bbx_delegate", "bbx_submit", "bbx_wait", "bbx_abort", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
                 "bbx_merge_branch", "bbx_run", "bbx_land_batch", "bbx_update_spec", "bbx_reverify",
             })
             repo = str(self.root / "repo 'with quotes'")
@@ -453,7 +453,7 @@ sys.exit(7 if "--stats" in argv else 0)
         self.assertTrue(all("slice_dispositions" not in merge for merge in status["merges"]))
 
     def test_hot_swap_checks_new_contract_and_recovers_after_rollback(self):
-        for bridge, runtime in (("11.0", "11.1"), ("11.1", "11.0")):
+        for bridge, runtime in (("11.1", "12.0"), ("12.0", "11.1")):
             with self.subTest(bridge=bridge, runtime=runtime):
                 self._check_hot_swap(bridge, runtime)
 
