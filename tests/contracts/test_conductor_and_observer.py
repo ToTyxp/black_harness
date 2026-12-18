@@ -557,7 +557,9 @@ const document = {
   createElement() { return {}; },
   addEventListener() {},
 };
-const status = { runs: [], merges: [], events: [], repo_error: 'GIT_FAILED', corrupt_events: 2 };
+const status = {
+  runs: [], merges: [], events: [], repo_error: 'GIT_FAILED', corrupt_events: 2, corrupt_delegations: 3,
+};
 const window = { fetch: async () => ({ ok: true, json: async () => ({ ok: true, status, pool: {} }) }) };
 const context = { document, window, setInterval() {} };
 runInNewContext(readFileSync('app.js', 'utf8'), context);
@@ -565,8 +567,10 @@ await new Promise(resolve => setImmediate(resolve));
 assert.equal(ledger.hidden, false);
 assert.match(state.textContent, /GIT_FAILED/);
 assert.match(state.textContent, /事件 2 条/);
+assert.match(state.textContent, /委派记录 3 条/);
 status.repo_error = '';
 status.corrupt_events = 0;
+status.corrupt_delegations = 0;
 await context.refreshLedger();
 assert.equal(state.textContent, '');
 """

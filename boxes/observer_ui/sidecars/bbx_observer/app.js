@@ -160,6 +160,7 @@ async function refreshLedger() {
     const corrupt = [
       ['运行记录', status?.corrupt_runs],
       ['合并记录', status?.corrupt_merges],
+      ['委派记录', status?.corrupt_delegations],
       ['事件', status?.corrupt_events],
     ].filter(([, count]) => count > 0).map(([label, count]) => label + ' ' + count + ' 条');
     const warnings = [];
