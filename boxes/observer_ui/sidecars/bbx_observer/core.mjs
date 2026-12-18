@@ -47,8 +47,6 @@ const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 function summarizeDelegation(row) {
   if (!row || typeof row.child_branch !== 'string' || typeof row.state !== 'string') return null;
   const scope = row.write_scope;
-  const leases = row.open_child_leases;
-  const hasStates = Array.isArray(leases) && leases.every((lease) => typeof lease?.state === 'string');
   return {
     delegation_id: typeof row.delegation_id === 'string' ? row.delegation_id : null,
     parent_branch: typeof row.parent_branch === 'string' ? row.parent_branch : null,
@@ -56,8 +54,8 @@ function summarizeDelegation(row) {
     state: row.state,
     write_scope: Array.isArray(scope) && scope.every((path) => typeof path === 'string')
       ? scope.slice(0, 3).join('、') + (scope.length > 3 ? ` 等 ${scope.length} 项` : '') : null,
-    open_child_leases: Array.isArray(leases) ? leases.length : null,
-    unknown_child_leases: hasStates ? leases.filter((lease) => lease.state === 'UNKNOWN').length : null,
+    open_child_leases: isCount(row.open_child_leases) ? row.open_child_leases : null,
+    unknown_child_leases: isCount(row.unknown_child_leases) ? row.unknown_child_leases : null,
     frozen_draft_sha: typeof row.frozen_draft_sha === 'string' ? row.frozen_draft_sha : null,
   };
 }

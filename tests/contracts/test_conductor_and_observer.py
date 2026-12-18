@@ -658,6 +658,23 @@ const getStatus = route('/api/status');
 assert.deepEqual(await getStatus(), { ok: true, status: null });
 const workspaceUri = pathToFileURL(process.argv[1]).href;
 assert.deepEqual(await getStatus({ workspaceUri }), { ok: true, status: { runs: [], merges: [], events: [] } });
+const delegation = {
+  delegation_id: 'dep-1', generation: 1, parent_branch: 'feat/search', child_branch: 'feat/search--dep-1',
+  state: 'ACTIVE', write_scope: ['src/search'], frozen_draft_sha: null, merged_oid: null, takeover_oid: null,
+};
+async function childCounts(open, unknown) {
+  process.env.BBX_TEST_STATUS_JSON = JSON.stringify({
+    runs: [], merges: [], events: [],
+    delegations: [{ ...delegation, open_child_leases: open, unknown_child_leases: unknown }],
+  });
+  const { status } = await getStatus({ workspaceUri });
+  const [row] = status.delegations;
+  return [row.open_child_leases, row.unknown_child_leases];
+}
+assert.deepEqual(await childCounts(1, 1), [1, 1], '共享池退出');
+assert.deepEqual(await childCounts(0, 0), [0, 0], '正常结束');
+assert.deepEqual(await childCounts(1, -1), [1, null]);
+assert.deepEqual(await childCounts([], 0), [null, 0]);
 """
             before = _snapshot(root)
             result = subprocess.run(
