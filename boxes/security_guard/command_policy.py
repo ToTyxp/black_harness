@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -22,7 +22,7 @@ from .defaults import (
     SHELL_MAX_WORKING_DIRECTORIES,
 )
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, contained, mutation_descendants, path_forms,
+    SLICE_WORKTREE_WRITE_DENY, BranchWriteScope, ProtectedPaths, absolute, contained, mutation_descendants, path_forms,
     touches_named_slice, touches_protected_globs,
 )
 from .shell_guard import (
@@ -129,6 +129,8 @@ _CHILD_WRITE_FLAGS = {
     "unlink": frozenset(),
 }
 _CHILD_GIT_WRITES = frozenset({"add", "commit", "restore", "reset", "merge"})
+_DEPUTY_GIT_DENIED = frozenset({"merge", "rebase", "cherry-pick", "reset", "pull", "push", "replace", "update-ref"})
+_BRANCH_BUILTINS = _SLICE_READONLY_PROGRAMS | SHELLS | _WRITE_COMMANDS | {"git", "cd", ".", "eval", "source"}
 _CHILD_ADD_FLAGS = frozenset({
     "-A", "-N", "-f", "-n", "-u", "-v", "--all", "--force", "--dry-run", "--intent-to-add",
     "--ignore-errors", "--refresh", "--sparse", "--update", "--verbose",
@@ -141,6 +143,8 @@ _CHILD_RESTORE_FLAGS = frozenset({
     "--ignore-unmerged", "--overlay", "--no-overlay",
 })
 _BRANCH_GLOB_DENY = "Command writes to a path protected by the branch lock."
+_OUTSIDE_ALLOW = "Command writes outside the delegated scope."
+_DEPUTY_GIT_DENY = "Deputies cannot merge, rewrite history or publish Git refs."
 _VARIABLE = r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
 _NO_EXPANSION = r"\\[\s\S]|\x60[^\x60]*\x60|\$\$"
 _WORD_VARIABLES = re.compile(r"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|""" + _NO_EXPANSION + "|" + _VARIABLE)
@@ -738,14 +742,28 @@ def _git_changed_paths(
             yield from _git_paths(boundary, *diff, *revision, *specs)
 
 
+def _branch_denial(reason: str, scope: BranchWriteScope) -> CommandCheck:
+    rule = "guard:host.branch_protect"
+    if scope.role == "deputy":
+        if reason == _DEPUTY_GIT_DENY:
+            rule = "guard:deputy.git_denied"
+        elif reason == _OUTSIDE_ALLOW:
+            rule = "guard:deputy.outside_allow"
+        elif reason == _BRANCH_GLOB_DENY:
+            rule = "guard:deputy.protect"
+    return CommandCheck(reason, rule=rule)
+
+
 def _branch_write_denial(
-    raw: str, boundary: str, paths: ProtectedPaths, patterns: tuple[str, ...],
+    raw: str, boundary: str, paths: ProtectedPaths, scope: BranchWriteScope,
 ) -> str:
     if reason := _path_denial(raw, paths, boundary, True, write=True):
         return reason
     if paths.touches_slice_worktree(raw) or touches_named_slice(raw):
         return SLICE_WORKTREE_WRITE_DENY
-    if touches_protected_globs(raw, boundary, patterns):
+    if scope.outside_allow(raw, boundary):
+        return _OUTSIDE_ALLOW
+    if touches_protected_globs(raw, boundary, scope.protect):
         return _BRANCH_GLOB_DENY
     return ""
 
@@ -796,15 +814,21 @@ def _branch_write_targets(
 
 def _branch_segment_denial(
     parsed: ParsedSegment, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
-    patterns: tuple[str, ...], writes: bool, branch_base_ref: str,
+    scope: BranchWriteScope, writes: bool, branch_base_ref: str, branch_gate: Callable[[ShellCommand], bool] | None,
 ) -> str:
     segment, cwd = parsed.segment, parsed.command_cwd
     program, args = parsed.program, parsed.args
     git_subcommand, git_args, git_options = parsed.git_subcommand, parsed.git_args, parsed.git_options
-    if (
-        not segment.literal or segment.assignments or segment.separator not in _CONTROL
-        or (segment.words and segment.words[0] != program)
-    ):
+    if scope.role == "deputy" and git_subcommand in _DEPUTY_GIT_DENIED:
+        return _DEPUTY_GIT_DENY
+    executable = segment.words[segment.assignments:]
+    if not segment.literal or segment.separator not in _CONTROL:
+        return "Branch locks require inspectable shell commands."
+    # A frozen test runner can extend the program set, never the Git or file-write rules.
+    if (branch_gate and mode == "child_wt" and program and not parsed.bbx and program not in _BRANCH_BUILTINS
+            and path_forms(cwd) == path_forms(boundary) and branch_gate(segment)):
+        return ""
+    if segment.assignments or executable and executable[0] != program:
         return "Branch locks require inspectable shell commands."
     if mode == "repo_readonly" and segment.redirects:
         return "The repository is read-only for the branch lock."
@@ -821,15 +845,21 @@ def _branch_segment_denial(
         if mode != "child_wt" or git_subcommand not in _CHILD_GIT_WRITES:
             return "Git operation is outside the branch policy."
         operands, source = _branch_git_paths(git_subcommand, git_args, branch_base_ref)
+        inspect_paths = (scope.protect or scope.role == "deputy") and os.path.lexists(os.path.join(boundary, ".git"))
         for operand in operands:
-            if reason := _branch_write_denial(absolute(operand, git_cwd, paths.home), boundary, paths, patterns):
+            target = absolute(operand, git_cwd, paths.home)
+            reason = _branch_write_denial(target, boundary, paths, scope)
+            if reason == _OUTSIDE_ALLOW and inspect_paths and git_subcommand == "add" and os.path.isdir(target):
+                # Directory pathspecs select files. Check the actual tracked and untracked paths below.
+                continue
+            if reason:
                 return reason
-        if git_subcommand == "merge" or patterns and os.path.lexists(os.path.join(boundary, ".git")):
+        if git_subcommand == "merge" or inspect_paths:
             try:
                 for path in _git_changed_paths(
                     git_subcommand, git_args, git_cwd, boundary, operands, source, branch_base_ref,
                 ):
-                    if reason := _branch_write_denial(os.path.join(boundary, path), boundary, paths, patterns):
+                    if reason := _branch_write_denial(os.path.join(boundary, path), boundary, paths, scope):
                         return reason
             except subprocess.TimeoutExpired:
                 return "Git write paths cannot be verified."
@@ -849,7 +879,7 @@ def _branch_segment_denial(
         for target in _branch_write_targets(program, args, cwd, boundary, paths):
             if os.path.realpath(target) == os.path.realpath(boundary):
                 return "File commands must target a child of the branch checkout."
-            if reason := _branch_write_denial(target, boundary, paths, patterns):
+            if reason := _branch_write_denial(target, boundary, paths, scope):
                 return reason
     elif program and not (mode == "child_wt" and program == "cd"):
         return "Shell program is outside the branch policy."
@@ -882,7 +912,7 @@ def _operand_denial(
 
 def _redirect_denial(
     segment: ShellCommand, cwd: str, paths: ProtectedPaths, boundary: str, worker: bool, readonly: bool,
-    branch_lead_mode: BranchLeadMode, protected_globs: tuple[str, ...],
+    branch_lead_mode: BranchLeadMode, branch_scope: BranchWriteScope,
 ) -> str:
     for operator, word in segment.redirects:
         if branch_lead_mode and ("<<" in operator or not word):
@@ -896,7 +926,7 @@ def _redirect_denial(
             if output and paths.touches_slice_worktree(path, patterns=True):
                 return SLICE_WORKTREE_WRITE_DENY
             if output and branch_lead_mode == "child_wt":
-                if reason := _branch_write_denial(path, boundary, paths, protected_globs):
+                if reason := _branch_write_denial(path, boundary, paths, branch_scope):
                     return reason
     return ""
 
@@ -1010,7 +1040,8 @@ def _check_segment(
     depth: int,
     *,
     assignment_export: bool = False,
-    protected_globs: tuple[str, ...] = (),
+    branch_scope: BranchWriteScope = BranchWriteScope(),
+    branch_gate: Callable[[ShellCommand], bool] | None = None,
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,
@@ -1050,12 +1081,12 @@ def _check_segment(
     if branch_lead_mode:
         try:
             reason = _branch_segment_denial(
-                parsed, boundary, paths, branch_lead_mode, protected_globs, writes, branch_base_ref,
+                parsed, boundary, paths, branch_lead_mode, branch_scope, writes, branch_base_ref, branch_gate,
             )
         except (OSError, ValueError) as exc:
             return CommandCheck(str(exc), rule="guard:host.branch_protect"), here
         if reason:
-            return CommandCheck(reason, rule="guard:host.branch_protect"), here
+            return _branch_denial(reason, branch_scope), here
     nested_shell = parsed.nested_shell
     slice_write = (
         paths.protect_slice_worktrees and bool(program) and program not in {"cd", "cp"}
@@ -1076,9 +1107,10 @@ def _check_segment(
                     return CommandCheck("File command leaves the turn sandbox.", rule=path_rule), here
         except ValueError:
             return CommandCheck("Cannot verify file command targets.", rule="guard:rpc.escalation_denied"), here
-    if reason := _redirect_denial(segment, cwd, paths, boundary, worker, readonly, branch_lead_mode, protected_globs):
-        rule = "guard:host.branch_protect" if reason == _BRANCH_GLOB_DENY else path_rule
-        return CommandCheck(reason, rule=rule), here
+    if reason := _redirect_denial(segment, cwd, paths, boundary, worker, readonly, branch_lead_mode, branch_scope):
+        if reason in (_BRANCH_GLOB_DENY, _OUTSIDE_ALLOW):
+            return _branch_denial(reason, branch_scope), here
+        return CommandCheck(reason, rule=path_rule), here
     if nested_shell and depth >= NESTED_SHELL_MAX_DEPTH:
         if worker:
             return CommandCheck("Nested shell evaluation exceeds inspection depth."), here
@@ -1250,7 +1282,8 @@ def inspect_shell(
     worker: bool = False,
     readonly: bool = False,
     depth: int = 0,
-    protected_globs: tuple[str, ...] = (),
+    branch_scope: BranchWriteScope = BranchWriteScope(),
+    branch_gate: Callable[[ShellCommand], bool] | None = None,
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = "refs/heads/main",
     head_uncertain: bool = False,
@@ -1269,10 +1302,12 @@ def inspect_shell(
             program, *args = segment.words or ("",)
             if program == "git":
                 subcommand, _, _ = git_invocation(tuple(args))
+                if branch_scope.role == "deputy" and subcommand in _DEPUTY_GIT_DENIED:
+                    return _branch_denial(_DEPUTY_GIT_DENY, branch_scope)
                 if subcommand in _CHILD_GIT_WRITES:
                     git_writes.append(subcommand)
             other_writes |= program in _CHILD_WRITE_FLAGS or any(">" in op for op, _ in segment.redirects)
-        checked_writes = {"merge", "restore", "reset"} if protected_globs else {"merge"}
+        checked_writes = {"merge", "restore", "reset"} if branch_scope.protect or branch_scope.allowed else {"merge"}
         if checked_writes.intersection(git_writes) and (len(git_writes) > 1 or other_writes):
             return CommandCheck("Git merge, restore, and reset require a separate write command to check branch protection.")
     locations = {cwd}
@@ -1312,7 +1347,7 @@ def inspect_shell(
             for segment, assignment_export in variants:
                 check, possible_cwds = _check_segment(
                     segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
-                    protected_globs=protected_globs, branch_lead_mode=branch_lead_mode,
+                    branch_scope=branch_scope, branch_lead_mode=branch_lead_mode, branch_gate=branch_gate,
                     branch_base_ref=branch_base_ref, head_uncertain=segment_head_uncertain,
                 )
                 if check.denied:

@@ -21,9 +21,10 @@ from contracts.guard_contract import (
     RPC_PERMISSIONS_APPROVAL, RpcApprovalRequest, SecurityGuardPort, SubagentLock, TurnSandboxPolicy,
     TurnSandboxRequest, get_guard_policy,
 )
+from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
 from tests.assembly.fixtures import git, init_repo
 from vocab.errors import BbxError
-from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 
 
 class _SecurityGuardTestCase(unittest.TestCase):
@@ -76,7 +77,7 @@ class _SecurityGuardTestCase(unittest.TestCase):
         )
 
     def assert_bbx(self, action, subcommand, arguments, *, login="Root request", binding=True,
-                   cli=None, reason=None):
+                   cli=None, reason=None, rule=None):
         if cli is None:
             cli, _ = mcp_args_to_cli_argv(subcommand, arguments, stdin_threshold_bytes=sys.maxsize)
         calls = (("run_command", {"CommandLine": self.bbx(*cli)}), *self.mcp_calls(subcommand, arguments))
@@ -87,6 +88,8 @@ class _SecurityGuardTestCase(unittest.TestCase):
                     self.assertEqual(verdict.action, action)
                 else:
                     self.assertEqual((verdict.action, verdict.reason), (action, reason))
+                if rule is not None:
+                    self.assertEqual(verdict.rule, rule)
 
     def rpc(self, method=RPC_COMMAND_APPROVAL, *, readonly=True, config_dir="", policy=None, **params):
         return self.guard.evaluate_rpc_approval(RpcApprovalRequest(
@@ -496,6 +499,230 @@ class BranchBbxTests(_SecurityGuardTestCase):
         self.assert_bbx("allow", "exec", {**request, "out": str(scratch / "out.json")}, login=self.protected_lock)
         self.assertEqual(self.host(command=self.bbx("exec", str(self.repo), "--prompt-text", "Test", "--out", ""),
                                    login=self.lock).action, "deny")
+
+
+class DelegationGuardTests(_SecurityGuardTestCase):
+    def setUp(self):
+        super().setUp()
+        self.branch = "feat/topic--dep-ui"
+        self.deputy = (
+            f'[SUBAGENT_LOCK role=deputy branch={self.branch} parent=feat/topic '
+            f'delegation=lease-43 gen=2 repo="{self.repo}" protect=src/locked.py]'
+        )
+        self.dep = self.child.parent / "deputy"
+        (self.dep / "src").mkdir(parents=True)
+        self.status = BranchWorktreeStatus(
+            self.dep, True, ("src/frozen.py", "src/locked.py"), base_ref="refs/heads/feat/topic",
+            delegation_id="lease-43", delegation_generation=2, delegation_state="ACTIVE",
+            delegation_parent_ref="refs/heads/feat/topic", allowed_scope=("src/**", "test_?.py"),
+        )
+        self.parent = BranchWorktreeStatus(self.child, True, active_delegation_scopes=("src/**",))
+        self.binding.resolve_child_worktree.side_effect = lambda repo, branch: {
+            "feat/topic": self.parent, self.branch: self.status,
+        }.get(branch)
+        self.binding.active_branch.side_effect = lambda repo, branch: BranchInstanceSnapshot(
+            parse_branch_ref(branch), "instance", contract=BranchContract(
+                gate="make check", delegation_depth=int(branch == self.branch),
+            ),
+        )
+        self.base = {"repo": str(self.repo), "branch": self.branch}
+        self.submit = {**self.base, "request_id": "req", "intent": "Wire UI", "verify_cmd": "true"}
+        self.launch = {"TypeName": "bbx-deputy-lead", "Prompt": self.deputy + "\nWire UI"}
+
+    def test_deputy_lock_and_transcript_keep_the_restricted_identity(self):
+        request = HostToolRequest("read_file", last_user_input=self.deputy)
+        expected = SubagentLock(
+            "deputy", repo=str(self.repo), branch=self.branch, protect=("src/locked.py",),
+            delegation_id="lease-43", generation=2, parent_branch="feat/topic",
+        )
+        self.assertEqual(self.guard.authenticate(request).lock, expected)
+        transcript = self.root / "transcript.jsonl"
+        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "start"}) + "\n" + json.dumps({
+            "type": "SYSTEM_MESSAGE", "content": f"<SYSTEM_MESSAGE>[Message] sender=lead content={self.deputy}",
+        }))
+        continued = replace(request, transcript_path=str(transcript), last_user_input="continue")
+        self.assertEqual(self.guard.authenticate(continued).lock, expected)
+        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "root"}))
+        self.assertEqual(self.guard.authenticate(replace(request, transcript_path=str(transcript))).lock, expected)
+        for bad in (
+            self.deputy.replace("gen=2", "gen=0"), self.deputy.replace("gen=2", "gen=-1"),
+            self.deputy.replace("delegation=lease-43 ", ""), self.deputy.replace("parent=feat/topic", "parent=feat/x"),
+            self.deputy.replace("role=deputy", "role=squad_lead"), self.lock.replace("feat/topic", self.branch),
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.guard.authenticate(replace(request, last_user_input=bad)).kind, "untrusted")
+
+    def test_every_tool_requires_a_live_delegation_before_dispatch(self):
+        active = self.status
+        for changes, rule in (
+            ({"registered": False}, "binding_mismatch"), ({"delegation_id": "other"}, "binding_mismatch"),
+            ({"delegation_parent_ref": "refs/heads/feat/other"}, "binding_mismatch"),
+            ({"delegation_generation": 3}, "revoked"),
+            *(({"delegation_state": state}, "revoked") for state in ("ESCALATED", "ABORTED", "ABSORBED")),
+        ):
+            self.status = replace(active, **changes)
+            for tool in ("read_file", "send_message", "run_command", "invoke_subagent", "bbx_status", "unknown"):
+                with self.subTest(changes=changes, tool=tool):
+                    verdict = self.host(tool, login=self.deputy, args={})
+                    self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy." + rule))
+        self.assertEqual(self.host("read_file", login=self.deputy, binding=None).rule, "guard:deputy.binding_mismatch")
+        transcript = self.root / "deputy.jsonl"
+        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": self.deputy}))
+        relay = HostToolRequest("send_message", transcript_path=str(transcript), last_user_input='{"bbx_relay":"sync"}')
+        self.assertEqual(self.guard.evaluate_host_tool(relay, branch_binding=self.binding).rule, "guard:deputy.revoked")
+
+    def test_deputy_tools_and_bbx_are_closed_by_default(self):
+        for tool in ("invoke_subagent", "manage_subagents", "define_subagent", "unknown", "call_mcp_tool"):
+            verdict = self.host(tool, args={}, login=self.deputy)
+            rule = "tool_denied" if tool in ("unknown", "call_mcp_tool") else "spawn_denied"
+            self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy." + rule))
+        for tool in ("read_file", "manage_task", "send_message"):
+            self.assertEqual(self.host(tool, args={}, login=self.deputy).action, "allow")
+        merge = {**self.base, "verified_sha": "a" * 40}
+        execute = {"repo": str(self.dep), "prompt_text": "Inspect UI"}
+        for command, args in (
+            ("review", self.base), ("merge-branch", merge), ("merge-main", merge),
+            ("exec", {**execute, "sandbox": "cow"}),
+            ("delegate", {**self.base, "action": "abort"}),
+            ("delegate", {**self.base, "action": "takeover", "draft_sha": "b" * 40}),
+            ("delegate", {**self.base, "action": "open", "branch": "feat/topic", "deputy_id": "ui",
+                          "allow": ["src/**"], "goal": "UI", "gate": "true"}),
+            ("delegate", {**self.base, "action": "escalate", "branch": "feat/topic--dep-other"}),
+        ):
+            self.assert_bbx("deny", command, args, login=self.deputy, rule="guard:deputy.bbx_role_denied")
+        self.assert_bbx("allow", "exec", execute, login=self.deputy)
+        self.assert_bbx("allow", "exec", {**execute, "out": str(self.dep / "src/report")}, login=self.deputy)
+        self.assert_bbx("deny", "exec", {**execute, "out": str(self.dep / "other")}, login=self.deputy)
+        self.assert_bbx("deny", "exec", {**execute, "out": str(self.root / "report")}, login=self.deputy)
+        self.assert_bbx("allow", "status", {"repo": str(self.repo)}, login=self.deputy)
+        for command, args in (
+            ("delegate", {"action": "shrink", "allow": ["src/ui/**"]}), ("delegate", {"action": "escalate"}),
+            ("wait", {"lease_ids": ["one"]}), ("abort", {"lease_id": "one"}),
+            ("submit", {**self.submit, "allow": ["src/ui/**", "test_a.py"]}),
+        ):
+            self.assert_bbx("allow", command, {**self.base, **args}, login=self.deputy)
+            self.assert_bbx("deny", command, {**self.base, **args, "branch": "feat/x--dep-ui"}, login=self.deputy)
+
+    def test_deputy_submit_inspects_all_inline_scopes_and_protection(self):
+        for allowed, rule in (
+            (["src/ui.py", "src2/a"], "outside_allow"), (["**"], "outside_allow"),
+            (["test_*.py"], "outside_allow"), ([], "outside_allow"),
+            (["src/FROZEN.py"], "protect"), (["src/locked.py"], "protect"),
+            (["src/*.py"], "protect"), (["src/ui/**"], None),
+        ):
+            batch = [
+                {"slice_id": "one", "scope": {"allowed": ["src/ui.py"]}},
+                {"slice_id": "two", "scope": {"allowed": allowed}},
+            ]
+            for options in ({"allow": allowed}, {"slices": batch}):
+                self.assert_bbx("deny" if rule else "allow", "submit", {**self.submit, **options},
+                                login=self.deputy, rule="guard:deputy." + rule if rule else None)
+        for option in ("--slices=-", "--slices-file=batch.json"):
+            command = self.bbx("submit", str(self.repo), "--branch", self.branch, "--request-id", "req", option)
+            self.assertEqual(self.host(command=command, login=self.deputy).action, "deny")
+        self.status = replace(self.status, protect=("src/frozen.py",))
+        args = {**self.submit, "allow": ["src/ui.py"]}
+        self.assert_bbx("deny", "submit", args, login=self.deputy)
+        self.assert_bbx("allow", "submit", {**args, "protect": ["src/locked.py"]}, login=self.deputy)
+
+    def test_deputy_writes_require_both_names_in_current_scope(self):
+        self.status = replace(self.status, protect=("src/frozen.py",))
+        (self.dep / "src/alias").symlink_to("../outside.py")
+        (self.dep / "alias").symlink_to("src/ui.py")
+        for tool in ("edit_file", "write_file"):
+            for name, rule in (
+                ("outside.py", "outside_allow"), ("src/alias", "outside_allow"), ("alias", "outside_allow"),
+                ("src/locked.py", "protect"), ("src/FROZEN.PY", "protect"), ("src/ui.py", None),
+            ):
+                verdict = self.host(tool, args={"TargetFile": str(self.dep / name)}, login=self.deputy)
+                self.assertEqual(verdict.action, "deny" if rule else "allow")
+                if rule:
+                    self.assertEqual(verdict.rule, "guard:deputy." + rule)
+        self.status = replace(self.status, allowed_scope=("src/api/**",))
+        self.assertEqual(self.host("edit_file", args={"path": "src/ui.py"}, login=self.deputy, cwd=self.dep).action, "deny")
+
+    def test_deputy_shell_checks_visible_writes_and_denies_git_without_confirmation(self):
+        for verb in ("merge", "rebase", "cherry-pick", "reset", "push", "pull", "replace", "update-ref"):
+            command = f"git status && git --no-pager {verb} feat/topic"
+            verdict = self.host(command=command, cwd=self.dep, login=self.deputy)
+            self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.git_denied"))
+        for command in ("git add other.py", "touch src/frozen.py", "echo ok > other.py", "make other"):
+            self.assertEqual(self.host(command=command, cwd=self.dep, login=self.deputy).action, "deny")
+        for command in ("git diff | head -n 5", "touch src/ui.py && git add src/ui.py && git commit -m wire",
+                        "make check", "make check | head -n 5", "echo ok > src/ui.py"):
+            verdict = self.host(command=f"cd {shlex.quote(str(self.dep))} && {command}", login=self.deputy)
+            self.assertEqual(verdict.action, "allow", verdict)
+
+    def test_implicit_git_writes_check_scope_even_without_protected_globs(self):
+        init_repo(self.dep)
+        self.status = replace(self.status, protect=())
+        login = self.deputy.replace(" protect=src/locked.py", "")
+        (self.dep / "src/new.py").touch()
+        for command in ("git add -A", "git add ."):
+            self.assertEqual(self.host(command=command, cwd=self.dep, login=login).action, "allow")
+        (self.dep / "other.py").touch()
+        for command in ("git add -A", "git add ."):
+            verdict = self.host(command=command, cwd=self.dep, login=login)
+            self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.outside_allow"))
+        git(self.dep, "add", "other.py")
+        verdict = self.host(command="git commit -m wire", cwd=self.dep, login=login)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.outside_allow"))
+
+    def test_squad_launch_requires_live_owned_deputies_in_every_prompt(self):
+        for args in (self.launch, {"Subagents": [self.launch]}, self.launch):
+            self.assertEqual(self.host("invoke_subagent", login=self.lock, args=args).action, "allow")
+        for args in (
+            {**self.launch, "TypeName": "self"}, {**self.launch, "TypeName": "bbx-squad-lead"},
+            {**self.launch, "Prompt": "instructions\n" + self.deputy},
+            {**self.launch, "Prompt": self.deputy.replace("gen=2", "gen=1")},
+            {**self.launch, "Prompt": self.deputy.replace(str(self.repo), str(self.outside))},
+            {"Subagents": [self.launch, {"TypeName": "self"}]},
+        ):
+            verdict = self.host("invoke_subagent", login=self.lock, args=args)
+            self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.subagent_role_denied"))
+        for action in ("list", "kill"):
+            self.assertEqual(self.host("manage_subagents", login=self.lock, args={"Action": action}).action, "allow")
+        self.status = replace(self.status, delegation_state="ABORTED")
+        self.assertEqual(self.host("invoke_subagent", login=self.lock, args=self.launch).action, "deny")
+
+    def test_relay_cannot_use_a_deputy_lock_to_launch_a_squad_lead(self):
+        self.status = replace(self.status, protect=("src/locked.py",))
+        request = json.dumps({"bbx_relay": "start", "tier": "flash", "lock": self.deputy})
+        args = {"TypeName": "bbx-squad-lead", "Model": "flash", "Prompt": self.deputy}
+        verdict = self.host("invoke_subagent", login=request, args=args, cwd=self.repo)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.relay_denied"))
+
+    def test_squad_controls_only_its_delegations_and_respects_occupied_paths(self):
+        opening = {**self.base, "branch": "feat/topic", "action": "open", "deputy_id": "other",
+                   "allow": ["api/**"], "goal": "API", "gate": "true"}
+        merge = {**self.base, "verified_sha": "a" * 40}
+        abort = {**self.base, "action": "abort"}
+        takeover = {**self.base, "action": "takeover", "draft_sha": "b" * 40}
+        self.assert_bbx("allow", "delegate", opening, login=self.lock)
+        self.binding.active_branch.side_effect = None
+        self.binding.active_branch.return_value = BranchInstanceSnapshot(
+            parse_branch_ref("feat/topic"), "nested", contract=BranchContract(delegation_depth=1),
+        )
+        self.assert_bbx("deny", "delegate", opening, login=self.lock)
+        self.assert_bbx("deny", "delegate", {**opening, "branch": "feat/other"}, login=self.lock)
+        self.assert_bbx("deny", "delegate", {**self.base, "action": "escalate"}, login=self.lock)
+        self.assert_bbx("allow", "merge-branch", merge, login=self.lock)
+        self.assert_bbx("allow", "delegate", abort, login=self.lock)
+        self.assert_bbx("deny", "delegate", takeover, login=self.lock)
+        self.status = replace(self.status, delegation_state="ESCALATED")
+        self.assert_bbx("allow", "delegate", takeover, login=self.lock)
+        self.assert_bbx("deny", "merge-branch", merge, login=self.lock, rule="guard:host.bbx_role_denied")
+        self.status = replace(self.status, delegation_state="ACTIVE", delegation_parent_ref="refs/heads/feat/other")
+        self.assert_bbx("deny", "merge-branch", merge, login=self.lock, rule="guard:host.bbx_role_denied")
+        self.assert_bbx("deny", "delegate", abort, login=self.lock)
+        self.assertEqual(self.host("invoke_subagent", login=self.lock, args=self.launch).action, "deny")
+        self.assertEqual(self.host(command="touch src/ui.py", login=self.lock).action, "deny")
+        for scopes in (("src/**",), ()):
+            self.parent = replace(self.parent, active_delegation_scopes=scopes)
+            action = "deny" if scopes else "allow"
+            self.assertEqual(self.host("write_file", login=self.lock, args={"path": "src/ui.py"}).action, action)
+            self.assert_bbx(action, "submit", {**self.submit, "branch": "feat/topic", "allow": ["src/ui.py"]},
+                            login=self.lock)
 
 
 class BranchShellTests(_SecurityGuardTestCase):
@@ -1261,7 +1488,7 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
                 self.assertEqual(self.host(command=command, cwd=self.child).action, "force_ask")
                 hook.unlink()
 
-    def test_merge_branch_is_coordinator_only_for_cli_and_mcp(self):
+    def test_non_delegated_merge_branch_is_coordinator_only_for_cli_and_mcp(self):
         args = {"repo": str(self.repo), "branch": "feat/topic--child", "verified_sha": "a" * 40, "cleanup": True}
         self.assert_bbx("allow", "merge-branch", args)
         self.assert_bbx("deny", "merge-branch", args, login=self.lock)
