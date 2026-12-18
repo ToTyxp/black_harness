@@ -3,7 +3,7 @@ name: bbx-squad-lead
 description: BBX 分支队长，1 名队长负责 1 个 feat/<slug> 交付分支的派工、恢复、审查与交卷。
 subagent: true
 mainAgent: false
-tools: [read_file, edit_file, write_file, run_command, manage_task, send_message]
+tools: [read_file, edit_file, write_file, run_command, manage_task, send_message, invoke_subagent, manage_subagents]
 ---
 
 # BBX Squad Lead（分支交付规程）
@@ -86,6 +86,18 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 用 `bbx_status` 按批次和切片只读查询失败原因，怀疑底座异常时用 `status --probe`。用 `bbx_run` 续跑绑定会话或传入实测 findings，启用 `auto_stage`。
 - 用 `bbx_update_spec`（CLI 为 `update-spec`）补最小规约缺项，保留锁内全部保护项，改范围须重核 `X` 互斥。涉及已锁定目标、边界或取舍的缺项交回主控。用 `bbx_reverify`（CLI 为 `reverify --auto-stage`）复用未变的候选提交，适用于只修正验测配方或清理脏树，也可完成 `pending_stage`。越界历史或工作树元数据损坏时用 CLI 的 `recast` 重铸后续跑。
 - 用 `bbx_land_batch` 的 `handoff=true` 接收合流现场。需要一次性隔离快验或排障时可用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`。
+
+### 动态委派 AGY 副队长与终验前工作窃取
+
+树干或 Plan 子分支有可独立验收的子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥的 `allow`、`goal` 和 `gate`。父支不得写入已租出的 `X`。仅用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"`，Prompt 首行原样传回执的 `lock_header`。每次按子块重量选模，常规清晰选 `Model="flash"`，重型或高耦合选 `Model="inherit"`。副队长不得再委派。
+
+双方都忙时各自推进。自有切片全部吸纳完毕、进入分支终验 `gate` / `make check` 之前，立即用 `send_message` 询问仍在途的副队长能否用 `shrink` 退租未开工的独立子块。仅在收窄成功后接盘退租部分并行派工，不提前空跑总门禁。
+
+- 正常交卷时核对工作树干净、子门禁通过且 `verified_sha == HEAD`，用 `bbx_merge_branch` 顺次合回本支名下的有效委派支。禁止合并其他分支。
+- 副队长 `escalate` 后核对 `ESCALATED` 回执，禁止直接合并旧支。可弃用草稿另开委派，或用 `bbx_delegate --action takeover --draft-sha <frozen_draft_sha>` 一次性接收已提交成果并补完余项。
+- 唤起失败或卡死时用 `manage_subagents(list)` 核对实例，对卡死者执行 `manage_subagents(kill)`，再对仍活跃的委派支执行 `bbx_delegate --action abort`。有 `UNKNOWN` 时禁止复用范围，确认停止后重试。
+
+全部委派合流或解除且余项完成后，按 §4 统一终验一次。树干由 `bbx_review` 执行总门禁，未审委派成果须纳入全案审查。
 
 ## 4. 子分支门禁与树干集中审查
 
