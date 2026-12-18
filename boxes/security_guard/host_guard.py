@@ -28,8 +28,9 @@ from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, force_ask_flag, inspect_shell
 from .policy import (
     SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, BranchWriteScope, ProtectedPaths, absolute, allows_path,
-    authenticate, contained, expand_path, matches_protected_globs, mutation_descendants, normalize_protected_globs,
-    path_forms, strict_child, touches_named_slice, touches_protected_globs, touches_review_archive, touches_worktree_root,
+    authenticate, contained, expand_path, matches_protected_globs, mutation_descendants, needs_squad_binding,
+    normalize_protected_globs, parse_session, path_forms, strict_child, touches_named_slice, touches_protected_globs,
+    touches_review_archive, touches_worktree_root,
 )
 from .shell_guard import ShellCommand, split_commands
 from .relay import relay_verdict
@@ -708,7 +709,7 @@ def _branch_tool_write_denial(
 
 
 def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLookup | None = None) -> GuardVerdict:
-    identity = authenticate(req)
+    identity = parse_session(req)
     lock = identity.lock
     deputy = lock is not None and lock.role == "deputy"
     status = None
@@ -719,6 +720,15 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
             return GuardVerdict("deny", str(exc), identity, "guard:deputy.revoked")
         except ValueError as exc:
             return GuardVerdict("deny", str(exc), identity, "guard:deputy.binding_mismatch")
+    elif needs_squad_binding(lock):
+        try:
+            status = _branch_status(branch_binding, lock.repo, lock.branch)
+        except ValueError as exc:
+            return GuardVerdict("deny", str(exc), identity, "guard:host.untrusted")
+        if status.registered is not True or status.delegation_id != "":
+            return GuardVerdict(
+                "deny", "Squad lock requires a registered ordinary branch.", identity, "guard:host.bbx_role_denied",
+            )
     entry = req.last_user_input.lstrip()
     if entry.startswith("{"):
         try:
@@ -766,7 +776,7 @@ def evaluate_host_tool(req: HostToolRequest, *, branch_binding: BranchBindingLoo
             if isinstance(server, str) and (server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_" + MCP_SERVER_KEY)):
                 return GuardVerdict("deny", "Unknown or malformed BBX MCP tool.", identity, "guard:host.invalid_request")
 
-        if lock is not None and not deputy and (shell or writes or mcp is not None):
+        if lock is not None and status is None and (shell or writes or mcp is not None):
             status = _branch_status(branch_binding, lock.repo, lock.branch)
             if status.delegation_id:
                 return GuardVerdict("deny", "Deputy branch requires a deputy lock.", identity, "guard:host.bbx_role_denied")

@@ -232,7 +232,7 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
         lock = text + ' protect="DOCS/, docs/**, Cafe\u0301?.md, Café?.MD"]'
         identity = self.guard.authenticate(HostToolRequest("read_file", last_user_input=lock))
         self.assertEqual(identity.lock, SubagentLock(
-            "squad_lead", repo=str(self.repo), branch="feat/topic", protect=("docs/**", "café?.md"),
+            "squad_lead", repo=str(self.repo), branch="feat/topic", protect=("docs/**", "cafe\u0301?.md"),
         ))
         bracket_glob = self.guard.authenticate(HostToolRequest(
             "read_file", last_user_input=text + " protect=docs/[ab].md]",
@@ -311,7 +311,7 @@ class BranchBbxTests(_SecurityGuardTestCase):
             with self.subTest(subcommand=subcommand):
                 self.assert_bbx("allow", subcommand, args, login=self.protected_lock)
                 self.binding.resolve_child_worktree.assert_called_with(self.repo, "feat/topic")
-                required = () if subcommand == "status" else ("docs/**", "café?.md")
+                required = () if subcommand == "status" else ("docs/**", "cafe\u0301?.md")
                 lookup = (self.repo, "run-1", "feat/topic", required)
                 if subcommand == "update-spec":
                     self.binding.run_matches_branch.assert_called_with(
@@ -420,7 +420,7 @@ class BranchBbxTests(_SecurityGuardTestCase):
         self.binding.run_matches_branch.return_value = False
         self.assert_bbx("deny", "update-spec", {**run, "patch": patch}, login=self.protected_lock)
         self.binding.run_matches_branch.assert_called_with(
-            self.repo, "run-1", "feat/topic", ("docs/**", "café?.md", "frozen.txt"),
+            self.repo, "run-1", "feat/topic", ("docs/**", "cafe\u0301?.md", "frozen.txt"),
             slice_patch=("security", patch),
         )
 
@@ -520,14 +520,46 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.binding.resolve_child_worktree.side_effect = lambda repo, branch: {
             "feat/topic": self.parent, self.branch: self.status,
         }.get(branch)
+        self.gate = "make check"
         self.binding.active_branch.side_effect = lambda repo, branch: BranchInstanceSnapshot(
             parse_branch_ref(branch), "instance", contract=BranchContract(
-                gate="make check", delegation_depth=int(branch == self.branch),
+                gate=self.gate, delegation_depth=int(branch == self.branch),
             ),
         )
         self.base = {"repo": str(self.repo), "branch": self.branch}
         self.submit = {**self.base, "request_id": "req", "intent": "Wire UI", "verify_cmd": "true"}
         self.launch = {"TypeName": "bbx-deputy-lead", "Prompt": self.deputy + "\nWire UI"}
+
+    def test_squad_lock_with_delegation_separator_requires_registered_ordinary_instance(self):
+        branch = "feat/plan--dep-update"
+        login = self.lock.replace("feat/topic", branch)
+        self.binding.resolve_child_worktree.side_effect = None
+        for status, action in (
+            (BranchWorktreeStatus(self.child, True), "allow"),
+            (BranchWorktreeStatus(self.child, False), "deny"),
+            (replace(self.status, child_wt=self.child), "deny"),
+            (None, "deny"),
+        ):
+            with self.subTest(status=status):
+                self.binding.resolve_child_worktree.return_value = status
+                edit = self.host("edit_file", args={"path": "ui.py"}, login=login)
+                self.assertEqual(edit.action, action)
+                self.binding.resolve_child_worktree.assert_called_with(self.repo, branch)
+                self.assert_bbx(action, "submit", {**self.submit, "branch": branch, "allow": ["ui.py"]}, login=login)
+                self.assert_bbx(action, "wait", {**self.base, "branch": branch, "lease_ids": ["one"]}, login=login)
+                self.assertEqual(self.host("manage_subagents", args={"Action": "list"}, login=login).action, action)
+
+    def test_registered_ordinary_parent_with_separator_can_launch_its_bound_deputy(self):
+        parent = "feat/plan--dep-update"
+        self.branch = parent + "--dep-ui"
+        self.status = replace(self.status, delegation_parent_ref=parse_branch_ref(parent))
+        self.binding.resolve_child_worktree.side_effect = lambda repo, branch: {
+            parent: self.parent, self.branch: self.status,
+        }.get(branch)
+        login = self.lock.replace("feat/topic", parent)
+        launch = {**self.launch, "Prompt": self.deputy.replace("feat/topic", parent)}
+        self.assertEqual(self.host("invoke_subagent", login=login, args=launch).action, "allow")
+        self.assertEqual(self.host("invoke_subagent", login=login, args=self.launch).action, "deny")
 
     def test_deputy_lock_and_transcript_keep_the_restricted_identity(self):
         request = HostToolRequest("read_file", last_user_input=self.deputy)
@@ -659,6 +691,24 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.status = replace(self.status, allowed_scope=("src/api/**",))
         self.assertEqual(self.host("edit_file", args={"path": "src/ui.py"}, login=self.deputy, cwd=self.dep).action, "deny")
 
+    def test_delegated_reserved_and_protected_globs_match_decomposed_casefolded_paths(self):
+        scope = ("src/e*.py",)
+        self.parent = replace(self.parent, active_delegation_scopes=scope)
+        original = replace(self.status, allowed_scope=scope)
+        for path in ("src/é.py", "src/E\u0301.PY"):
+            for protected in (False, True):
+                with self.subTest(path=path, protected=protected):
+                    self.status = replace(original, protect=original.protect + (scope if protected else ()))
+                    action = "deny" if protected else "allow"
+                    self.assertEqual(self.host("edit_file", login=self.lock, args={"path": path}).action, "deny")
+                    edit = self.host("edit_file", login=self.deputy, cwd=self.dep, args={"path": path})
+                    self.assertEqual(edit.action, action)
+                    if protected:
+                        self.assertEqual(edit.rule, "guard:deputy.protect")
+                    submit = {**self.submit, "allow": [path]}
+                    self.assert_bbx("deny", "submit", {**submit, "branch": "feat/topic"}, login=self.lock)
+                    self.assert_bbx(action, "submit", submit, login=self.deputy)
+
     def test_deputy_shell_checks_visible_writes_and_denies_git_without_confirmation(self):
         for verb in ("merge", "rebase", "cherry-pick", "reset", "push", "pull", "replace", "update-ref"):
             command = f"git status && git --no-pager {verb} feat/topic"
@@ -670,6 +720,40 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                         "make check", "make check | head -n 5", "echo ok > src/ui.py"):
             verdict = self.host(command=f"cd {shlex.quote(str(self.dep))} && {command}", login=self.deputy)
             self.assertEqual(verdict.action, "allow", verdict)
+
+    def test_deputy_can_run_the_inspectable_shell_gate_accepted_at_open(self):
+        self.gate = "sh -c 'git status'"
+        opening = {"repo": str(self.repo), "branch": "feat/topic", "action": "open", "deputy_id": "ui",
+                   "allow": ["src/**"], "goal": "UI", "gate": self.gate}
+        self.assert_bbx("allow", "delegate", opening, login=self.lock)
+        self.assertEqual(self.host(command=self.gate, cwd=self.dep, login=self.deputy).action, "allow")
+        self.assertEqual(self.host(command=self.gate, cwd=self.repo, login=self.deputy).action, "deny")
+        self.assertEqual(self.host(command="sh -c 'git diff'", cwd=self.dep, login=self.deputy).action, "deny")
+        self.gate = "bash -ec 'make check && git status'"
+        command = f"cd {shlex.quote(str(self.dep))} && {self.gate}"
+        self.assertEqual(self.host(command=command, login=self.deputy).action, "allow")
+
+    def test_frozen_shell_gate_enforces_nested_branch_rules(self):
+        for script, rule in (
+            ("touch src/ui.py", None),
+            ("touch outside.py", "outside_allow"),
+            ("echo ok > src/locked.py", "protect"),
+            ("git add src/frozen.py", "protect"),
+            ("git status && git --no-pager reset --hard", "git_denied"),
+            ("bash -c 'git merge feat/topic'", "git_denied"),
+        ):
+            with self.subTest(script=script):
+                self.gate = shlex.join(["sh", "-c", script])
+                verdict = self.host(command=self.gate, cwd=self.dep, login=self.deputy)
+                self.assertEqual(verdict.action, "deny" if rule else "allow", verdict)
+                if rule:
+                    self.assertEqual(verdict.rule, "guard:deputy." + rule)
+        for gate in ("sh script.sh", "sh -c 'touch $TARGET'", "sh -c 'pwd' extra"):
+            with self.subTest(gate=gate):
+                self.gate = gate
+                self.assertEqual(self.host(command=gate, cwd=self.dep, login=self.deputy).action, "deny")
+        self.gate = "sh -c 'touch src/ui.py'"
+        self.assertEqual(self.host(command=self.gate, login=self.lock).action, "deny")
 
     def test_implicit_git_writes_check_scope_even_without_protected_globs(self):
         init_repo(self.dep)

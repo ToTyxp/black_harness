@@ -62,13 +62,13 @@ def _lock_path(value: str) -> str:
 
 
 def _fold_path(path: str) -> str:
-    return unicodedata.normalize("NFC", path).casefold()
+    return unicodedata.normalize("NFD", path).casefold()
 
 
 def normalize_protected_globs(patterns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     normalized = {}
     for pattern in patterns:
-        pattern = unicodedata.normalize("NFC", pattern.strip())
+        pattern = pattern.strip()
         stripped = pattern.rstrip("/")
         if (
             not stripped or "\x00" in pattern or "\\" in pattern or pattern.startswith("~")
@@ -115,14 +115,15 @@ def _parse_lock(match: re.Match[str]) -> SubagentLock:
         raise ValueError("Invalid branch lock")
     protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
     if match["role"] == "squad_lead":
-        if match["parent"] or "--dep-" in branch:
+        if match["parent"]:
             raise ValueError("Squad leads cannot hold delegation locks")
         return SubagentLock("squad_lead", repo=repo, branch=branch, protect=protect)
     if not match["parent"] or "\x00" in match["delegation"]:
         raise ValueError("Missing delegation binding")
     parent = parse_branch_ref(_lock_path(match["parent"])).removeprefix("refs/heads/")
-    prefix, _, deputy = branch.partition("--dep-")
-    if parent != prefix or "--dep-" in deputy or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
+    prefix = parent + "--dep-"
+    deputy = branch.removeprefix(prefix)
+    if not branch.startswith(prefix) or "--dep-" in deputy or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
         raise ValueError("Invalid delegation branch")
     return SubagentLock(
         "deputy", repo=repo, branch=branch, protect=protect, parent_branch=parent,
@@ -188,12 +189,25 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
     return coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
 
 
-def authenticate(req: HostToolRequest) -> SessionIdentity:
+def parse_session(req: HostToolRequest) -> SessionIdentity:
+    """Read the initial identity before the host verifies instance-dependent locks."""
     transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
     if transcript is not None and transcript.kind == "locked":
         return transcript
     direct = _identity_from_input(req.last_user_input, user_input=transcript is None or transcript.kind == "coordinator")
     return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
+
+
+def needs_squad_binding(lock: SubagentLock | None) -> bool:
+    """The delegation separator can also occur in an ordinary registered branch name."""
+    return lock is not None and lock.role == "squad_lead" and "--dep-" in lock.branch
+
+
+def authenticate(req: HostToolRequest) -> SessionIdentity:
+    identity = parse_session(req)
+    if needs_squad_binding(identity.lock):
+        return SessionIdentity("untrusted", reason="Squad lock requires a registered ordinary branch.")
+    return identity
 
 
 def expand_path(path: str, home: Path) -> str:

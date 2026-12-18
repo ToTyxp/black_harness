@@ -825,7 +825,9 @@ def _branch_segment_denial(
     if not segment.literal or segment.separator not in _CONTROL:
         return "Branch locks require inspectable shell commands."
     # A frozen test runner can extend the program set, never the Git or file-write rules.
-    if (branch_gate and mode == "child_wt" and program and not parsed.bbx and program not in _BRANCH_BUILTINS
+    shell_gate = parsed.nested_shell and len(args) == 2 and segment.words == parsed.words
+    if (branch_gate and mode == "child_wt" and program and not parsed.bbx
+            and (program not in _BRANCH_BUILTINS or shell_gate)
             and path_forms(cwd) == path_forms(boundary) and branch_gate(segment)):
         return ""
     if segment.assignments or executable and executable[0] != program:
@@ -1119,6 +1121,8 @@ def _check_segment(
         nested = inspect_shell(
             split_commands(args[1], paths.home), command_cwd, paths, source=args[1],
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
+            branch_scope=branch_scope, branch_lead_mode=branch_lead_mode, branch_base_ref=branch_base_ref,
+            branch_gate=branch_gate,
             head_uncertain=head_uncertain, rpc_policy=rpc_policy,
         )
         if nested.denied:
