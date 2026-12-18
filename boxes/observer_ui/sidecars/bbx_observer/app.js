@@ -130,6 +130,14 @@ async function refreshLedger() {
           `输出 ${row.output_tokens ?? '—'}`, `推理 ${row.reasoning_tokens ?? '—'}`,
           `耗时 ${row.duration_ms == null ? '—' : row.duration_ms + ' ms'}`,
         ].join(' · '));
+      renderRows('delegations', status.delegations ?? [],
+        (row) => [[row.parent_branch, row.child_branch].filter(Boolean).join(' → '),
+          row.delegation_id, row.state].filter(Boolean).join(' · '),
+        (row) => [
+          `写入范围 X：${row.write_scope || '—'}`,
+          `在途子工兵 ${row.open_child_leases ?? '—'}（其中 UNKNOWN ${row.unknown_child_leases ?? '—'}）`,
+          `冻结草稿 SHA：${row.frozen_draft_sha || '—'}`,
+        ].join(' · '));
       renderRows('leases', status.leases ?? [],
         (row) => [row.branch, row.run_id, row.slice_id, row.lease_id,
           row.generation == null ? '' : `第 ${row.generation} 代`].filter(Boolean).join(' · '),

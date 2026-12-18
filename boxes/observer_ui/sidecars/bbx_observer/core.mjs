@@ -30,6 +30,10 @@ export async function handleStatus(data) {
     if (![status.runs, status.merges, status.events].every(Array.isArray)) {
       throw new Error('Invalid observer status');
     }
+    if ('delegations' in status) {
+      if (!Array.isArray(status.delegations)) throw new Error('Invalid delegations');
+      status.delegations = status.delegations.map(summarizeDelegation).filter(Boolean);
+    }
     return { ok: true, status };
   } catch {
     return { ok: false, error: 'STATUS_QUERY_FAILED' };
@@ -39,6 +43,25 @@ export async function handleStatus(data) {
 const isIdentifier = (value) => typeof value === 'string' && value.length <= 120
   && /^[A-Za-z0-9]/.test(value) && !/[^A-Za-z0-9._-]/.test(value);
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function summarizeDelegation(row) {
+  if (!row || typeof row.child_branch !== 'string' || typeof row.state !== 'string') return null;
+  const scope = row.write_scope;
+  const leases = row.open_child_leases;
+  const hasStates = Array.isArray(leases) && leases.every((lease) => typeof lease?.state === 'string');
+  return {
+    delegation_id: typeof row.delegation_id === 'string' ? row.delegation_id : null,
+    parent_branch: typeof row.parent_branch === 'string' ? row.parent_branch : null,
+    child_branch: row.child_branch,
+    state: row.state,
+    write_scope: Array.isArray(scope) && scope.every((path) => typeof path === 'string')
+      ? scope.slice(0, 3).join('、') + (scope.length > 3 ? ` 等 ${scope.length} 项` : '') : null,
+    open_child_leases: Array.isArray(leases) ? leases.length : null,
+    unknown_child_leases: hasStates ? leases.filter((lease) => lease.state === 'UNKNOWN').length : null,
+    frozen_draft_sha: typeof row.frozen_draft_sha === 'string' ? row.frozen_draft_sha : null,
+  };
+}
+
 const isRate = (value) => Number.isFinite(value) && value >= 0;
 const TURN_FIELDS = {
   session_id: isIdentifier,
