@@ -1,18 +1,19 @@
 """Detached host launch, lease routing and raw CLI decoding at the OCC boundary."""
 
 from contextlib import redirect_stderr
-from dataclasses import replace
+from dataclasses import asdict, replace
 from io import StringIO
 import json
 from pathlib import Path
 import subprocess
 import sys
-from types import MappingProxyType
 from unittest.mock import Mock, create_autospec, patch
 
 from assembly import bbx_job_host
 from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation
-from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, WorktreeOccPort
+from contracts.ports.worktree_contract import (
+    DEFAULT_WAIT_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
+)
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import ledger_rows
 from vocab import BbxError
@@ -25,7 +26,11 @@ class JobHostTests(RuntimeTestBase):
         self.rt = replace(self.runtime, occ=self.occ)
         self.common = (str(self.tmp), "--branch=feat/jobs")
         self.submit = ("submit", *self.common, "--request-id=req")
-        self.tickets = [{"lease_id": "l1", "generation": 2}, {"lease_id": "l2", "generation": 1}]
+        self.tickets = tuple(
+            LeaseTicket(key, "req", "feat/jobs", "inst", "run", sid, generation, "ACTIVE", sid,
+                        TicketBinding("req", key, generation, "inst", "run", sid, sid))
+            for key, generation, sid in (("l1", 2, "one"), ("l2", 1, "two"))
+        )
 
     def test_fresh_batch_launches_detached_once_and_replay_returns_tickets(self):
         slices = [
@@ -35,12 +40,12 @@ class JobHostTests(RuntimeTestBase):
         ]
         args = (*self.submit, "--verify-cmd=true", "--slices", json.dumps(slices), "--protect=README.md")
         self.occ.submit.side_effect = [
-            {"tickets": self.tickets, "replayed": replayed} for replayed in (False, True)
+            SubmitResult("req", "run", self.tickets, replayed) for replayed in (False, True)
         ]
         with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
             for _ in range(2):
                 result = self._local_bbx(self.rt, *args)
-                self.assertEqual(result["tickets"], self.tickets)
+                self.assertEqual(result["tickets"], [asdict(t) for t in self.tickets])
                 self.assertEqual(spawn.call_count, 2)
             spawn.return_value.wait.assert_not_called()
         sent = self.occ.submit.call_args.kwargs
@@ -50,7 +55,7 @@ class JobHostTests(RuntimeTestBase):
         for call, ticket in zip(spawn.call_args_list, self.tickets):
             self.assertEqual(call.args[0], [
                 sys.executable, "-B", str(Path(bbx_job_host.__file__).resolve()), "--",
-                str(self.tmp), ticket["lease_id"], str(ticket["generation"]),
+                str(self.tmp), ticket.lease_id, str(ticket.generation),
             ])
             self.assertTrue(call.kwargs["start_new_session"])
             self.assertTrue(call.kwargs["close_fds"])
@@ -68,9 +73,9 @@ class JobHostTests(RuntimeTestBase):
         log = self.log_dir / "job-host.stderr.log"
         log.touch()
         log.chmod(0o444)
-        ticket = MappingProxyType({**self.tickets[0], "state": "ACTIVE"})
+        ticket = self.tickets[0]
         self.occ.submit.side_effect = [
-            MappingProxyType({"tickets": (ticket,), "replayed": replayed}) for replayed in (False, True)
+            SubmitResult("req", "run", (ticket,), replayed) for replayed in (False, True)
         ]
         self.occ.wait_any.return_value = {"ready": True, "state": "ABSORBED"}
         args = (*self.submit, "--verify-cmd=true", "--allow=src/**")
@@ -78,7 +83,7 @@ class JobHostTests(RuntimeTestBase):
             first = self._local_bbx(self.rt, *args)
             self.assertTrue(first["ok"])
             self.assertFalse(first["replayed"])
-            self.assertEqual(first["tickets"], [dict(ticket)])
+            self.assertEqual(first["tickets"], [asdict(ticket)])
             self.assertEqual(first["job_host_diag_warning"], "JOB_HOST_DIAG_UNAVAILABLE")
             spawn.assert_called_once()
             self.assertEqual(spawn.call_args.kwargs["stderr"], subprocess.DEVNULL)
@@ -102,18 +107,18 @@ class JobHostTests(RuntimeTestBase):
                 self.assertEqual(error["code"], "INVALID_ARGUMENTS")
                 self.assertIn("--allow", error["error"])
         self.occ.submit.assert_not_called()
-        self.occ.submit.return_value = {"tickets": self.tickets[:1], "replayed": True}
+        self.occ.submit.return_value = SubmitResult("req", "run", self.tickets[:1], True)
         self._local_bbx(self.rt, *args, "--allow=**")
         self.assertEqual(self.occ.submit.call_args.kwargs["slices"][0]["scope"]["allowed"], ["**"])
 
     def test_launch_failure_retains_wal_tickets_without_abort(self):
-        self.occ.submit.return_value = {"tickets": self.tickets[:1], "replayed": False}
+        self.occ.submit.return_value = SubmitResult("req", "run", self.tickets[:1], False)
         with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("spawn failed")) as spawn:
             error = self._local_bbx(self.rt, *self.submit, "--verify-cmd=true", "--allow=src/**",
                                     "--read-pins=a,b", "--max-attempts=2", expected_code=1)
         spawn.assert_called_once()
         self.assertEqual(error["code"], "JOB_HOST_START_FAILED")
-        self.assertEqual(error["tickets"], self.tickets[:1])
+        self.assertEqual(error["tickets"], [asdict(self.tickets[0])])
         self.occ.abort_lease.assert_not_called()
         sent = self.occ.submit.call_args.kwargs
         self.assertEqual(sent["slices"][0]["read_pins"], ["a", "b"])
@@ -121,9 +126,10 @@ class JobHostTests(RuntimeTestBase):
 
     def test_ambiguous_launch_authority_rejects_the_entire_batch(self):
         with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
-            for receipt in ({"tickets": self.tickets}, {"replayed": False, "tickets": self.tickets * 2},
-                            {"replayed": False, "tickets": [*self.tickets, {"lease_id": "bad"}]}):
-                with self.subTest(receipt=receipt), self.assertRaises(BbxError):
+            for replayed, tickets in ((None, self.tickets), (False, self.tickets * 2),
+                                      (False, (*self.tickets, {"lease_id": "bad"}))):
+                with self.subTest(tickets=tickets), self.assertRaises(BbxError):
+                    receipt = SubmitResult("req", "run", tickets, replayed)
                     bbx_job_host.launch_jobs(self.rt, self.tmp, receipt)
             spawn.assert_not_called()
 
@@ -148,7 +154,7 @@ class JobHostTests(RuntimeTestBase):
 
         with (patch.object(bbx_job_host, "build_runtime", return_value=self.rt),
               patch.object(bbx_job_host.subprocess, "Popen", side_effect=run_host)):
-            bbx_job_host.launch_jobs(self.rt, self.tmp, {"tickets": self.tickets, "replayed": False})
+            bbx_job_host.launch_jobs(self.rt, self.tmp, SubmitResult("req", "run", self.tickets, False))
         self.assertEqual(exits, [3, 1])
         log = self.log_dir / "job-host.stderr.log"
         self.assertEqual(log.stat().st_mode & 0o077, 0)

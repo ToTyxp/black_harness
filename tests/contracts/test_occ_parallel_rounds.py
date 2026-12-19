@@ -68,10 +68,10 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertFalse((self.repo / "src/two.txt").exists())
         self.approve_delivery(engine)
         merged = engine.merge_main(child, "feat/delivery", landed["landed_oid"], cleanup=True)
-        self.assertEqual(merged["main_before"], self.base)
-        self.assertEqual(merged["main_after"], landed["landed_oid"])
-        self.assertEqual(merged["run_ids"], ["batch"])
-        self.assertEqual(json.loads(Path(merged["merge_record"]).read_bytes())["main_after"], landed["landed_oid"])
+        self.assertEqual(merged.main_before, self.base)
+        self.assertEqual(merged.main_after, landed["landed_oid"])
+        self.assertEqual(merged.run_ids, ("batch",))
+        self.assertEqual(json.loads(Path(merged.merge_record).read_bytes())["main_after"], landed["landed_oid"])
         self.assertTrue((self.repo / "src/one.txt").is_file())
         self.assertEqual(command(self.repo, "status", "--porcelain").stdout, "")
         self.assertFalse(child.exists())
@@ -96,13 +96,13 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(error.exception.code, "SPEC_INCOMPLETE")
         self.assertFalse(engine.open_leases(self.repo, "delivery"))
         receipt = engine.submit(self.repo, branch="delivery", request_id="parallel", slices=slices)
-        tickets = receipt["tickets"]
+        tickets = receipt.tickets
         with ThreadPoolExecutor(2) as pool:
-            jobs = [pool.submit(engine.run_job, self.repo, lease_id=t["lease_id"], generation=t["generation"])
+            jobs = [pool.submit(engine.run_job, self.repo, lease_id=t.lease_id, generation=t.generation)
                     for t in tickets]
             self.assertEqual([job.result()["reason"] for job in jobs], ["TURN_LOOP_BREAKER", ""])
         for ticket, expected in zip(tickets, ("ESCALATED", "ABSORBED")):
-            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket["lease_id"]], timeout_sec=0)
+            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=0)
             self.assertEqual(result["state"], expected, result)
 
     def test_dirty_child_retries_landing_without_dispatch(self):

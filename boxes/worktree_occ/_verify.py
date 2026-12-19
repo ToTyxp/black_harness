@@ -1,5 +1,6 @@
 """Materialize committed objects and run frozen checks in a clean temporary checkout."""
 
+from dataclasses import replace
 import os
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 from threading import current_thread, main_thread
 
-from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC
+from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
 from vocab import BbxError
 
 from . import _git as g
@@ -188,7 +189,7 @@ def _log_facts(log, checkout):
     return empty or (cargo_empty and not cargo_nonempty), tuple(sorted(paths))
 
 
-def verify(repo, oid, command):
+def verify(repo, oid, command) -> VerifyResult:
     try:
         with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
             root = Path(scratch).resolve()
@@ -200,7 +201,7 @@ def verify(repo, oid, command):
         return _setup_failed(command, exc)
 
 
-def verify_checkout(checkout: Path, command: str) -> dict:
+def verify_checkout(checkout: Path, command: str) -> VerifyResult:
     try:
         head = g.head(checkout)
         main = g.ref_oid(checkout, g.MAIN_REF)
@@ -209,7 +210,7 @@ def verify_checkout(checkout: Path, command: str) -> dict:
         return _setup_failed(command, exc)
 
 
-def verify_at(checkout, command, head, base_ref, base_sha):
+def verify_at(checkout, command, head, base_ref, base_sha) -> VerifyResult:
     try:
         with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as gate_checkout:
             main = base_sha if base_ref == g.MAIN_REF else g.ref_oid(gate_checkout, g.MAIN_REF)
@@ -219,8 +220,8 @@ def verify_at(checkout, command, head, base_ref, base_sha):
                 if base_ref != g.MAIN_REF and g.ref_oid(gate_checkout, base_ref) != base_sha:
                     raise ValueError(f"Gate changed the pinned {base_ref}.")
             except (BbxError, ValueError) as exc:
-                result.update(ok=False, exit_code=result["exit_code"] or 1, reason="VERIFY_CHECKOUT_CHANGED",
-                              output_tail=f"{result['output_tail']}\n{exc}".lstrip("\n"))
+                result = replace(result, ok=False, exit_code=result.exit_code or 1, reason="VERIFY_CHECKOUT_CHANGED",
+                                 output_tail=f"{result.output_tail}\n{exc}".lstrip("\n"))
             return result
     except (BbxError, OSError, RuntimeError, ValueError) as exc:
         return _setup_failed(command, exc)
@@ -239,8 +240,7 @@ def _check_pinned_checkout(checkout, head, main):
 
 
 def _setup_failed(command, exc):
-    return {"ok": False, "exit_code": 1, "command": command, "output_tail": str(exc),
-            "reason": "VERIFY_SETUP_FAILED", "vacuous": False, "matched_repo_paths": ()}
+    return VerifyResult(False, 1, command, str(exc), "VERIFY_SETUP_FAILED", False)
 
 
 def _run_check(checkout, command, root):
@@ -260,5 +260,4 @@ def _run_check(checkout, command, root):
         reason = "VERIFY_NONZERO_EXIT"
     else:
         reason = "VERIFY_VACUOUS" if vacuous else ""
-    return {"ok": not reason, "exit_code": rc, "command": command, "output_tail": tail,
-            "reason": reason, "vacuous": vacuous, "matched_repo_paths": paths}
+    return VerifyResult(not reason, rc, command, tail, reason, vacuous, paths)

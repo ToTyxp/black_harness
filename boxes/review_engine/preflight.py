@@ -1,5 +1,6 @@
 """Decide deterministic checks from the pinned checkout and its complete path delta."""
 
+from dataclasses import asdict
 from typing import Any
 
 from contracts.policies.review_policy import MAX_PREFLIGHT_WHITESPACE_WARNINGS, ReviewPolicy, is_full_suite_gate
@@ -54,10 +55,10 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         return ReviewPreflightResult(False, whitespace, exit_code=1, reason="REVIEW_WHITESPACE_ISSUES")
 
     result = occ.verify_checkout(review.sandbox_cwd, gate)
-    if not result["ok"] or result["exit_code"] != 0:
-        attribution = _attribution(review, set(result.get("matched_repo_paths", ())))
-        return ReviewPreflightResult(False, {"gate_result": result, "child_attribution": attribution},
-                                     exit_code=result["exit_code"] or 1, reason="REVIEW_GATE_FAILED")
+    if not result.ok or result.exit_code != 0:
+        attribution = _attribution(review, set(result.matched_repo_paths))
+        return ReviewPreflightResult(False, {"gate_result": asdict(result), "child_attribution": attribution},
+                                     exit_code=result.exit_code or 1, reason="REVIEW_GATE_FAILED")
     full = is_full_suite_gate(gate, policy)
     return ReviewPreflightResult(True, {
         "head_verified": True, "base_verified": True,

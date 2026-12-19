@@ -14,7 +14,8 @@ if not (root / "contracts/primitives/path_rules.py").is_file():
 if not (root / "contracts/primitives/json_strict.py").is_file():
     sys.exit("BBX_PRECOMMIT_REJECT: Missing runtime JSON codec")
 sys.path[:0] = [str(hooks), str(root)]
-from rules import check_changes, raw_changes, scope_patterns
+from rules import check_changes, raw_changes
+from contracts.primitives.path_rules import scope_patterns
 from contracts.primitives.json_strict import loads_strict
 
 

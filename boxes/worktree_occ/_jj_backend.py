@@ -8,9 +8,9 @@ import stat
 import subprocess
 from time import monotonic
 
-from vocab import BbxError
+from vocab import HEADS_PREFIX, BbxError
 
-from . import _delivery, _git as g
+from . import _git as g, _lease_state as leases, _records
 from ._state import directory, read_json, sync_directory, write_json
 
 
@@ -36,11 +36,16 @@ def worker_path(state, run_id, sid):
     return state.workspace_root / run_id / f"wt-{sid}"
 
 
+def physical_workspace_generation(item):
+    """Manual recovery retains the workspace even when the lease generation advances."""
+    return item.get("workspace_generation", item["generation"])
+
+
 def workspace_name(run, item):
     # Neither identifier admits '+', so only separators contain underscores.
     run_id = run["run_id"].replace("_", "+")
     sid = item["slice_id"].replace("_", "+")
-    generation = item.get("workspace_generation", item["generation"])
+    generation = physical_workspace_generation(item)
     return f"{run_id}__{sid}__g{generation}"
 
 
@@ -141,13 +146,13 @@ def create_worker(repo, state, run, item, fence, *, rebuilding=False):
     with state.slice_transaction(run_id, sid, blocking=True):
         lock_ms = (monotonic() - started) * 1000
         current = state.run(run_id)
-        if _delivery.instance(state, current["target_ref"]) != current["instance_id"]:
+        if _records.instance(state, current["target_ref"]) != current["instance_id"]:
             raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", current["target_ref"])
         draft = current["slices"][sid]
         if not draft["ready"]:
             timing = _create_workspace(repo, state, current, draft, fence, started, lock_ms)
             draft.update(ready=True, workspace_timing=timing)
-            state.save_run(current)
+            leases.save_run(state, current)
         return draft["workspace_timing"]
 
 
@@ -176,7 +181,7 @@ def _create_workspace(repo, state, run, item, fence, started, lock_ms):
             g.git(graph, "worktree", "remove", "--", str(path))
         # A new landing can introduce objects absent from the branch graph.
         g.git(graph, "fetch", "--quiet", "--no-tags", "--no-auto-gc", "--no-write-fetch-head",
-              "--", str(repo), f"+{base}:refs/heads/bbx-base")
+              "--", str(repo), f"+{base}:{HEADS_PREFIX}bbx-base")
         _mutate(graph, journal, "--ignore-working-copy", "git", "import")
         adding = monotonic()
         _mutate(graph, journal, "workspace", "add", "--colocate", "-r", base,

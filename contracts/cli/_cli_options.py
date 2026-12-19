@@ -9,7 +9,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
-from vocab import BbxError, parse_branch_ref
+from vocab import DELEGATION_BRANCH_SEP, BbxError, is_ordinary_branch, parse_branch_ref, parse_ordinary_branch_ref
 
 _STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids")
 _JSON_ARRAY_ITEMS = {
@@ -155,18 +155,17 @@ def _delegate_error(options: Mapping[str, Any]) -> Optional[str]:
     if not isinstance(branch, str) or not branch.startswith("feat/"):
         return "delegate requires --branch feat/<slug>"
     if action == "open":
-        # Only OCC can distinguish a registered ordinary parent from a delegation.
         parent = branch
         deputy = options["--deputy-id"]
     else:
-        parent, marker, deputy = branch.rpartition("--dep-")
+        parent, marker, deputy = branch.rpartition(DELEGATION_BRANCH_SEP)
         if not marker:
-            return f"delegate {action} requires --branch feat/<slug>--dep-<id>"
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy) or "--dep-" in deputy:
+            return f"delegate {action} requires --branch feat/<slug>{DELEGATION_BRANCH_SEP}<id>"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy) or not is_ordinary_branch(deputy):
         return "delegate requires a valid deputy slug"
     try:
-        parse_branch_ref(parent)
-        parse_branch_ref(f"{parent}--dep-{deputy}")
+        parse_ordinary_branch_ref(parent)
+        parse_branch_ref(f"{parent}{DELEGATION_BRANCH_SEP}{deputy}")
     except BbxError:
         return "Invalid delegation branch name"
     return None

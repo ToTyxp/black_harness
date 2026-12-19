@@ -373,6 +373,7 @@ class ObserverTests(unittest.TestCase):
             self.assertEqual(self._query(root, root / "missing-logs"), {
                 "ok": True, "contract_version": CLI_CONTRACT_VERSION, "repo_error": "",
                 "runs": [], "merges": [], "events": [], "leases": [], "usage": [],
+                "delegations": [], "corrupt_delegations": 0,
                 "corrupt_runs": 0, "corrupt_merges": 0, "corrupt_events": 0,
             })
             self.assertEqual(_snapshot(root), before)
@@ -431,7 +432,10 @@ class ObserverTests(unittest.TestCase):
                 "run_id": "modern", "goal": "Ship V10", "staged_slices": 1, "total_slices": 2,
                 "last_event": "run_active", "updated_at": "2026-01-05",
             }])
-            self.assertEqual(status["merges"], [{"verified_sha": "a" * 40, "merged_at": "2026-01-03"}])
+            self.assertEqual(status["merges"], [{
+                "verified_sha": "a" * 40, "merged_at": "2026-01-03",
+                "target_ref": None, "main_after": None, "run_ids": [],
+            }])
             self.assertEqual(status["events"], [
                 {"event_id": "newer", "action": "merge_main"}, {"event_id": "older", "action": "probe"},
             ])
@@ -488,11 +492,12 @@ class ObserverTests(unittest.TestCase):
                 slices[state] = {"lease": {
                     "lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": state,
                     "generation": 2, "write_scope": ["private/**"], "detail": "private", "thread_id": "private",
-                    "job_pid": os.getpid() if state == "ACTIVE" else 0,
+                    "instance_id": "private", "job_pid": os.getpid() if state == "ACTIVE" else 0,
                 }}
             _write_records(runs / "r.json", {
                 "run_id": "r", "slices": slices,
-                "publication_leases": [{"lease_id": "publish", "state": "ACTIVE"}],
+                "publication_leases": [{"lease_id": "publish", "state": "ACTIVE", "branch": "feat/a",
+                                        "run_id": "r", "slice_id": "s", "generation": 1, "instance_id": "private"}],
             })
             (runs / "alias.json").symlink_to(runs / "r.json")
             (runs / "broken.json").write_text("{")
@@ -504,7 +509,8 @@ class ObserverTests(unittest.TestCase):
             self.assertCountEqual(rows, [
                 {"lease_id": state, "state": state, "branch": "feat/a", "run_id": "r", "slice_id": state,
                  "generation": 2} for state in OPEN_LEASE_STATES
-            ] + [{"lease_id": "publish", "state": "UNKNOWN"}])
+            ] + [{"lease_id": "publish", "state": "UNKNOWN", "branch": "feat/a",
+                  "run_id": "r", "slice_id": "s", "generation": 1}])
             self.assertEqual(_snapshot(root), before)
 
     def test_query_uses_mtime_ns_for_untimestamped_runs_and_merges(self):
@@ -531,7 +537,8 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(row["last_event"], "batch_partial_landed")
                 self.assertEqual(row["updated_at"], "1970-01-01T00:00:01+00:00")
             self.assertEqual(status["merges"], [
-                {"run_ids": [run_id], "main_after": "a" * 40, "merged_at": "1970-01-01T00:00:01+00:00"}
+                {"run_ids": [run_id], "main_after": "a" * 40, "merged_at": "1970-01-01T00:00:01+00:00",
+                 "verified_sha": None, "target_ref": None}
                 for run_id in ("z-new", "a-old")
             ])
 

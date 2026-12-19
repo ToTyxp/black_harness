@@ -1,7 +1,7 @@
 """ReviewPort exam using immutable OCC facts and isolated port doubles."""
 
 from contextlib import nullcontext
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import FrozenInstanceError, asdict, replace
 from hashlib import sha256
 import json
 import os
@@ -20,7 +20,8 @@ from contracts.policies.review_policy import REVIEW_POLICY_PATH, get_review_poli
 from contracts.ports.review_contract import ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest
 from contracts.ports.runner_contract import CodexRunnerPort, TurnResult
 from contracts.ports.worktree_contract import (
-    BranchContract, BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, ReviewDiffCheck, WorktreeOccPort,
+    BranchContract, BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, ReviewDiffCheck, VerifyResult,
+    WorktreeOccPort,
 )
 from vocab import BbxError
 
@@ -37,7 +38,7 @@ class ReviewEngineExam(TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.occ = Mock(spec=WorktreeOccPort)
-        self.occ.verify_checkout.return_value = {"ok": True, "exit_code": 0}
+        self.occ.verify_checkout.return_value = VerifyResult(True, 0, "make check", "", "", False)
         self.occ.commit_branch_review.side_effect = self.archive
         self.runner = Mock(spec=CodexRunnerPort)
         self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(PASS))
@@ -208,18 +209,18 @@ class ReviewEngineExam(TestCase):
         ):
             with self.subTest(matches=matches):
                 self.occ.verify_checkout.reset_mock()
-                gate = {"ok": False, "exit_code": 7, "output_tail": "a.py", "matched_repo_paths": matches}
+                gate = VerifyResult(False, 7, self.contract.gate, "a.py", "VERIFY_NONZERO_EXIT", False, matches)
                 self.occ.verify_checkout.return_value = gate
                 receipt, code = self.run_review(tree)
                 self.occ.verify_checkout.assert_called_once_with(tree.sandbox_cwd, self.contract.gate)
                 self.assertEqual((receipt["reason"], code, receipt["gate_result"]),
-                                 ("REVIEW_GATE_FAILED", 7, {**gate, "matched_repo_paths": list(matches)}))
+                                 ("REVIEW_GATE_FAILED", 7, {**asdict(gate), "matched_repo_paths": list(matches)}))
                 attribution = receipt["child_attribution"]
                 self.assertEqual(attribution["status"], expected)
                 self.assertEqual([row["match_count"] for row in attribution["candidates"]], counts)
                 if counts:
                     self.assertEqual(attribution["candidates"][0]["child_ref"], tree.merged_children[1].child_ref)
-        self.occ.verify_checkout.return_value = {"ok": False, "exit_code": 0, "reason": "VERIFY_VACUOUS"}
+        self.occ.verify_checkout.return_value = VerifyResult(False, 0, self.contract.gate, "", "VERIFY_VACUOUS", True)
         self.assertEqual(self.run_review()[1], 1)
         self.runner.run_turn.assert_not_called()
         self.occ.commit_branch_review.assert_not_called()

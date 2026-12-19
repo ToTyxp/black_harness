@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delegations, _delivery, _git, _jj_backend, _lease_state
+from boxes.worktree_occ import _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import State, file_lock, write_json
 from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete
@@ -84,7 +84,7 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(len(engine.gc(self.repo)["branches"]), 3)
         engine.status(self.repo)
 
-    def test_rollback_fences_parent_dispatch_review_and_merge_until_revocation(self):
+    def test_delegation_fences_parent_dispatch_review_and_merge_until_revocation(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Plan", gate="test -f base.txt", agy_session_dir=str(self.root))
         parent = engine.branch_configure(self.repo, "plan", contract)
@@ -96,28 +96,23 @@ class OccBranchSnapshotExam(OccTestBase):
         opened = engine.open_delegation(self.repo, branch="plan", deputy_id="api", allow=["src/**"],
                                         gate=contract.gate, goal="API")
         child = opened["child_branch"]
-        run_id = "delegation-" + opened["delegation_id"]
-        self.assertIs(self.repo_state.run(run_id)["delegation_sentinel"], True)
+        self.assertEqual(self.repo_state.records("runs"), [])
         self.assertEqual(engine.open_leases(self.repo, "plan"), ())
         status = engine.status(self.repo)
         self.assertEqual((status["total_runs"], status["runs"]), (0, []))
         self.assertEqual(_delivery._branch_runs(self.repo_state, parent.target_ref), {})
         observer = engine.observer_status(self.repo)
-        self.assertEqual((observer["runs"], observer["leases"], observer["corrupt_runs"]), ([], [], 0))
+        self.assertEqual((observer.runs, observer.leases, observer.corrupt_runs), ((), (), 0))
         rows = {row["branch"]: row for row in status["branches"]}
         self.assertEqual(rows[child]["delegation_state"], "ACTIVE")
         self.assertNotIn("delegation_id", rows["feat/plan"])
 
-        # 11.1 scans every run and has no independent delegation scope check.
-        with (patch.object(_lease_state, "runs", lambda state: state.records("runs")),
-              patch.object(_delegations, "active_scopes", return_value=()),
-              patch.object(_jj_backend, "require_version")):
+        with patch.object(_jj_backend, "require_version"):
             for scope in ("src/**", "src/a"):
                 if scope == "src/a":
                     engine.shrink_delegation(self.repo, branch=child, allow=[scope])
-                held, = engine.open_leases(self.repo, "plan")
-                self.assertEqual((held.instance_id, held.run_id, held.state, held.write_scope),
-                                 (parent.instance_id, run_id, "UNKNOWN", (scope,)))
+                self.assertEqual(engine.open_leases(self.repo, "plan"), ())
+                self.assertEqual(engine.resolve_child_worktree(self.repo, "plan").active_delegation_scopes, (scope,))
                 with self.assertRaises(BbxError) as conflict:
                     engine.submit(self.repo, branch="plan", request_id="parent", slices=[
                         {"slice_id": "a", "intent": "Write", "verify_cmd": contract.gate,
@@ -155,7 +150,6 @@ class OccBranchSnapshotExam(OccTestBase):
                 opened = engine.open_delegation(self.repo, branch="plan", deputy_id=outcome, allow=["src/**"],
                                                 gate=parent.contract.gate, goal="Deliver")
                 child = opened["child_branch"]
-                target = _delivery.child_ref(child)
                 wt = engine.resolve_child_worktree(self.repo, child).child_wt
                 (wt / "src/a").write_text(outcome)
                 commit_paths(wt, "Deliver", "src/a")
@@ -167,14 +161,9 @@ class OccBranchSnapshotExam(OccTestBase):
                     for result in (engine.status(self.repo), engine.gc(self.repo, apply=True)):
                         self.assertFalse(result.get("warnings"))
                         self.assertEqual([row["target_ref"] for row in result["branches"]], [parent.target_ref])
-                    # 11.1 calls child() without a reserved-name or active-lease check.
-                    state = self.repo_state
-                    contract = replace(parent.contract, base_ref=parent.target_ref)
-                    with (state.policy_lock(), patch.object(_delegations, "require_active_branch", return_value=None),
-                          self.assertRaises(BbxError) as occupied):
-                        _delivery.child(self.repo, state, target, initial_contract=contract)
-                    self.assertEqual(occupied.exception.code, "CHILD_PATH_OCCUPIED")
-                    self.assertFalse(_delivery._instance_path(state, target).exists())
+                    with self.assertRaises(BbxError) as occupied:
+                        engine.branch_configure(self.repo, child, parent.contract)
+                    self.assertEqual(occupied.exception.code, "DELEGATION_MANAGED")
                     with self.assertRaises(BbxError) as rejected:
                         engine.merge_branch(self.repo, child, tip)
                     self.assertEqual(rejected.exception.code, "NOT_A_SUBBRANCH")
@@ -213,59 +202,39 @@ class OccBranchSnapshotExam(OccTestBase):
         projected = engine.status(self.repo, run["run_id"])["run"]["branch_contract"]
         self.assertEqual(projected, {**run["branch_contract"], "allowed_scope": ["src/a"]})
 
-    def test_legacy_dep_name_remains_an_ordinary_child_across_snapshot_writes(self):
+    def test_run_binding_does_not_fold_character_class_members_together(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(protect=("src/[ss].py",)))
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            self.init(engine, "one")
+        self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery", ("src/[ss].py",)))
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", ("src/[ß].py",)))
+
+    def test_reserved_names_never_resolve_or_update_an_ordinary_snapshot(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         parent = engine.branch_configure(self.repo, "plan", BranchContract())
-        branch = "feat/plan--dep-update"
-        target = _delivery.child_ref(branch)
         state = self.repo_state
-        checkout = _delivery.child_path(state, target)
-        command(self.repo, "worktree", "add", "-b", branch, str(checkout), parent.target_ref)
-        path = _delivery._instance_path(state, target)
-        record = {"target_ref": target, "instance_id": "inst_legacy", "contract_version": 2,
-                  "contract": {"base_ref": parent.target_ref, "goal": "Update", "gate": "test -f base.txt"}}
-        write_json(path, {**record, "contract": {**record["contract"], "delegation_depth": 1}})
-        with self.assertRaises(BbxError) as damaged:
-            engine.status(self.repo)
-        self.assertEqual(damaged.exception.code, "BAD_BRANCH_SNAPSHOT")
-
-        write_json(path, record)
-        rows = {row["branch"]: row for row in engine.status(self.repo)["branches"]}
-        self.assertEqual(rows[branch]["instance_id"], "inst_legacy")
-        self.assertIn({"target_ref": target, "instance_id": "inst_legacy", "reclaimable": False},
-                      engine.gc(self.repo, apply=True)["branches"])
-        self.assertEqual(json.loads(path.read_bytes()), record)
-        self.assertIsNone(engine.active_branch(self.repo, branch).contract.delegation_id)
-        contract = BranchContract(goal="Updated", gate="test -f base.txt")
-        updated = engine.branch_configure(self.repo, branch, contract)
-        self.assertEqual((updated.instance_id, updated.contract_version), ("inst_legacy", 3))
-        self.assertEqual(updated.contract, replace(contract, base_ref=parent.target_ref))
-        self.assertEqual(engine.branch_configure(self.repo, branch, contract), updated)
-        leaf = engine.branch_configure(self.repo, "leaf", replace(contract, base_ref=target))
-        revised = engine.branch_configure(self.repo, "leaf", replace(contract, goal="Revised"))
-        self.assertEqual((revised.instance_id, revised.contract.base_ref), (leaf.instance_id, target))
-        opened = engine.open_delegation(self.repo, branch=branch, deputy_id="api", allow=["src/**"],
-                                        goal="API", gate=contract.gate)
-        child = opened["child_branch"]
-        self.assertEqual(child, branch + "--dep-api")
-        self.assertEqual(engine.resolve_child_worktree(self.repo, child).delegation_parent_ref, target)
-        with self.assertRaises(BbxError) as nested:
-            engine.open_delegation(self.repo, branch=child, deputy_id="nested", allow=["src/a"],
-                                   goal="Nested", gate=contract.gate)
-        self.assertEqual(nested.exception.code, "DELEGATION_DEPTH_EXCEEDED")
-        with self.assertRaises(BbxError) as nested:
-            engine.branch_configure(self.repo, "nested", replace(contract, base_ref=child))
-        self.assertEqual(nested.exception.code, "DELEGATION_DEPTH_EXCEEDED")
-        engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
-        self.assertEqual(engine.abort_delegation(self.repo, branch=child)["state"], "ABORTED")
-        with self.assertRaises(BbxError) as denied:
-            engine.branch_configure(self.repo, branch, contract, reset=True)
-        self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
-        engine.merge_branch(self.repo, branch, self.base)
-        self.assertEqual(_delivery.load_branch_snapshot(state, target).merged_verified_sha, self.base)
-        with self.assertRaises(BbxError) as denied:
-            engine.branch_configure(self.repo, "plan--dep-new", BranchContract(base_ref=parent.target_ref))
-        self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
+        for branch in ("feat/plan--dep-update", "feat/plan--DEP-other"):
+            target = _delivery.child_ref(branch)
+            command(self.repo, "branch", branch, parent.target_ref)
+            path = state.subdir("instances") / _delivery._instance_path(state, target).name
+            record = {"target_ref": target, "instance_id": "inst_legacy", "contract_version": 2,
+                      "contract": {"base_ref": parent.target_ref, "goal": "Update", "gate": "true"}}
+            write_json(path, record)
+            self.assertIsNone(_delivery.load_branch_snapshot(state, target))
+            with self.assertRaises(BbxError) as damaged:
+                engine.status(self.repo)
+            self.assertEqual(damaged.exception.code, "BAD_BRANCH_SNAPSHOT")
+            for reset in (False, True):
+                with self.assertRaises(BbxError) as denied:
+                    engine.branch_configure(self.repo, branch, BranchContract(goal="Revised"), reset=reset)
+                self.assertEqual(denied.exception.code, "DELEGATION_MANAGED")
+            with self.assertRaises(BbxError):
+                engine.open_delegation(self.repo, branch=branch, deputy_id="api", allow=["src/**"],
+                                       goal="API", gate="true")
+            self.assertEqual(json.loads(path.read_bytes()), record)
+            path.unlink()
 
     def test_unregistered_reserved_ref_cannot_parent_a_branch_or_delegation(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -277,7 +246,7 @@ class OccBranchSnapshotExam(OccTestBase):
         with self.assertRaises(BbxError) as denied:
             engine.open_delegation(self.repo, branch=branch, deputy_id="api", allow=["src/**"],
                                    goal="API", gate="true")
-        self.assertEqual(denied.exception.code, "CHILD_WORKTREE_REQUIRED")
+        self.assertEqual(denied.exception.code, "DELEGATION_DEPTH_EXCEEDED")
 
     def test_cow_checkout_has_independent_files_and_objects(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

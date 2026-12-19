@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple, get_args
 
-from vocab import BbxError, BranchRef, CommitOid
+from vocab import MAIN_REF, BbxError, BranchRef, CommitOid
 from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
@@ -313,7 +313,7 @@ class BranchContract:
     goal: str = ""
     gate: str = ""
     agy_session_dir: Optional[str] = None
-    base_ref: str = "refs/heads/main"
+    base_ref: str = MAIN_REF
     frozen_model: Optional[str] = None
     max_effort: Optional[str] = None
     max_attempts: Optional[int] = None
@@ -347,7 +347,7 @@ class BranchReviewRecord:
     gate_only_refresh: bool = False
     frozen_objective_reviewed: bool = False
     plan_sha256: Optional[str] = None
-    base_ref: BranchRef = BranchRef("refs/heads/main")
+    base_ref: BranchRef = MAIN_REF
     parent_instance_id: Optional[str] = None
     parent_contract_version: Optional[int] = None
     parent_plan_sha256: Optional[str] = None
@@ -453,7 +453,7 @@ class BranchReviewSnapshot:
     diff_stat: str
     prior_review: Optional[str]
     base_refresh_only: bool
-    base_ref: BranchRef = BranchRef("refs/heads/main")
+    base_ref: BranchRef = MAIN_REF
     changed_files: Tuple[str, ...] = ()
     diff_check: ReviewDiffCheck = ReviewDiffCheck()
     prior_reviewed_sha: Optional[CommitOid] = None
@@ -494,7 +494,7 @@ class WorktreeOccPort(Protocol):
 
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
 
-    def verify_checkout(self, checkout: Path, command: str) -> Mapping[str, Any]:
+    def verify_checkout(self, checkout: Path, command: str) -> VerifyResult:
         """Run an isolated gate and return matched_repo_paths collected before truncating output_tail."""
         ...
 
@@ -584,7 +584,7 @@ class WorktreeOccPort(Protocol):
         *,
         cleanup: bool = False,
         confirm: Optional[Callable[[MergeConfirmation], bool]] = None,
-    ) -> Mapping[str, Any]: ...
+    ) -> MergeReceipt: ...
 
     def merge_branch(
         self,
@@ -593,7 +593,7 @@ class WorktreeOccPort(Protocol):
         verified_sha: str,
         *,
         cleanup: bool = False,
-    ) -> Mapping[str, Any]: ...
+    ) -> MergeReceipt: ...
 
     def status(
         self,
@@ -668,7 +668,7 @@ class WorktreeOccPort(Protocol):
         max_attempts: Optional[int] = None,
         default_verify_cmd: Optional[str] = None,
         agy_session_dir: Optional[str] = None,
-    ) -> Mapping[str, Any]: ...
+    ) -> SubmitResult: ...
 
     def wait_any(
         self,
@@ -700,6 +700,6 @@ class WorktreeOccPort(Protocol):
         repo: Optional[Path],
         *,
         limit: int = STATUS_RUNS_LIMIT,
-    ) -> Mapping[str, Any]:
+    ) -> ObserverWorktreeStatus:
         """Return a lock-free, redacted run/merge/lease summary with per-file corrupt counts."""
         ...

@@ -11,10 +11,11 @@ from time import time
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
-from contracts.ports.worktree_contract import OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
-from vocab import BbxError
+from contracts.ports.worktree_contract import LEASES_SUBDIR, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
+from contracts.primitives.path_rules import compile_scope, write_scopes_overlap
+from vocab import BbxError, parse_run_id, parse_slice_id, short_branch_name
 
-from .hooks.rules import fold, matches
+from . import _records, _state
 
 
 def _digest_value(value):
@@ -31,40 +32,61 @@ def digest(value):
     return sha256(dumps_bytes_strict(_digest_value(value), sort_keys=True, separators=(",", ":"))).hexdigest()
 
 
-def patterns_overlap(left, right):
-    """Disprove intersection at a fixed path component, never by listing files."""
-    for a, b in zip(fold(left).split("/"), fold(right).split("/")):
-        if "**" in (a, b):
-            return True
-        if a == b:
-            continue
-        if not any(c in a for c in "*?["):
-            if not matches(a, b):
-                return False
-        elif not any(c in b for c in "*?["):
-            if not matches(b, a):
-                return False
-        else:
-            for x, y in zip(a, b):
-                if x in "*?[" or y in "*?[":
-                    break
-                if x != y:
-                    return False
-    # A file and a descendant also compete for the directory entry.
-    return True
+def scope_conflict(scope, occupied):
+    try:
+        return write_scopes_overlap(compile_scope(scope), compile_scope(occupied))
+    except ValueError as exc:
+        raise BbxError("lease", "INVALID_SCOPE", str(exc)) from exc
 
 
 def check_scope(scope, occupied):
-    for pattern in scope:
-        for other in occupied:
-            if patterns_overlap(pattern, other):
-                raise BbxError("lease", "SCOPE_CONFLICT", f"{pattern} overlaps {other}")
+    if witness := scope_conflict(scope, occupied):
+        raise BbxError("lease", "SCOPE_CONFLICT", witness)
+
+
+def save_run(state, run):
+    state.save_run(run)
+    return project_leases(state, run)
+
+
+def project_leases(state, run) -> str | None:
+    """A disposable index failure cannot invalidate a committed run or its tickets."""
+    try:
+        _write_lease_index(state, run)
+    except BbxError as exc:
+        return exc.code
+    except OSError as exc:
+        return type(exc).__name__
+    return None
+
+
+def _write_lease_index(state, run):
+    active = {lease.slice_id: lease for lease in open_in_run(run)}
+    root = state.subdir(LEASES_SUBDIR, create=bool(active))
+    run_id = parse_run_id(run["run_id"])
+    for sid in run["slices"]:
+        path = root / f"{run_id}+{parse_slice_id(sid)}.json"
+        if sid in active:
+            row = active[sid]
+            data = {key: getattr(row, key) for key in (
+                "lease_id", "state", "branch", "run_id", "slice_id", "generation",
+            )}
+            try:
+                if _state.read_json(path) == data:
+                    continue
+            except BbxError:
+                # A malformed projection has no authority over the lease.
+                pass
+            _state.write_json(path, data)
+        elif path.exists():
+            path.unlink()
+            _state.sync_directory(root)
 
 
 def new_lease(run, item, request_id, attempt_id, pins=()):
     now = time()
     lease = ScopeLease(
-        uuid4().hex, request_id, run["target_ref"].removeprefix("refs/heads/"), run["instance_id"],
+        uuid4().hex, request_id, short_branch_name(run["target_ref"]), run["instance_id"],
         run["run_id"], item["slice_id"], item["generation"], "ACTIVE",
         tuple(item["spec"]["scope"]["allowed"]), tuple(pins), attempt_id, now, now, job_pid=os.getpid(),
     )
@@ -100,8 +122,7 @@ def open_in_run(run):
 
 
 def runs(state):
-    # DelegationLease alone owns the reservation in delegation-aware readers.
-    return (run for run in state.records(RUN_LOCKS_SUBDIR) if run.get("delegation_sentinel") is not True)
+    return state.records(RUN_LOCKS_SUBDIR)
 
 
 def open_for(state, target):
@@ -109,17 +130,13 @@ def open_for(state, target):
 
 
 def require_clear(state, target, phase, *, exclude_delegation=None):
-    from . import _delegations
-
-    if open_for(state, target) or _delegations.active_scopes(state, target, exclude_delegation):
+    if open_for(state, target) or _records.active_scopes(state, target, exclude_delegation):
         raise BbxError(phase, "OPEN_LEASES", target)
 
 
 def require_available(state, run, scope, *, exclude=None):
-    from . import _delegations
-
-    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=scope)
-    check_scope(scope, _delegations.active_scopes(state, run["target_ref"]))
+    _records.require_active_branch(state, run["target_ref"], run=run, scope=scope)
+    check_scope(scope, _records.active_scopes(state, run["target_ref"]))
     for lease in open_for(state, run["target_ref"]):
         if lease.lease_id != exclude:
             check_scope(scope, lease.write_scope)
@@ -130,7 +147,7 @@ def require_owner(run, item, lease_id, expected="ACTIVE"):
     if (not row or row["lease_id"] != lease_id or row["state"] != expected
             or row["instance_id"] != run["instance_id"] or row["generation"] != item["generation"]
             or row["run_id"] != run["run_id"] or row["slice_id"] != item["slice_id"]
-            or row["branch"] != run["target_ref"].removeprefix("refs/heads/")
+            or row["branch"] != short_branch_name(run["target_ref"])
             or list(row["write_scope"]) != item["spec"]["scope"]["allowed"]):
         raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
     if "request" in run and "recovery" not in item:
@@ -159,8 +176,6 @@ def prepare_manual(run, item):
 
 
 def require_manual_publication(run):
-    if run.get("delegation_sentinel") is True:
-        raise BbxError("state", "RUN_NOT_FOUND", run["run_id"])
     if "request" in run and (
         not any("recovery" in item for item in run["slices"].values())
         or any(item.get("lease", {}).get("state") in OPEN_LEASE_STATES for item in run["slices"].values())
@@ -170,16 +185,14 @@ def require_manual_publication(run):
 
 def check_publication(state, run):
     """Reacquire write scopes under policy_lock for the staged batch CAS."""
-    from . import _delegations
-
-    _delegations.require_active_branch(state, run["target_ref"], run=run)
+    _records.require_active_branch(state, run["target_ref"], run=run)
     require_manual_publication(run)
     prior = (run.get("partial_landed") or {}).get("slice_heads", {})
     owned = {row["lease_id"] for row in run.get("publication_leases", ())}
     occupied = [pattern for lease in open_for(state, run["target_ref"]) if lease.lease_id not in owned
                 for pattern in lease.write_scope]
     reservations = {}
-    occupied.extend(_delegations.active_scopes(state, run["target_ref"]))
+    occupied.extend(_records.active_scopes(state, run["target_ref"]))
     for sid, item in run["slices"].items():
         if not item["staged_oid"] or sid in prior:
             continue
@@ -189,10 +202,10 @@ def check_publication(state, run):
         if not attempt or not attempt.get("lease_id") or attempt.get("generation") != item["generation"]:
             raise BbxError("lease", "LEASE_REQUIRED", sid)
         scope = attempt["spec"]["scope"]["allowed"]
-        _delegations.require_active_branch(state, run["target_ref"], run=run, scope=scope)
+        _records.require_active_branch(state, run["target_ref"], run=run, scope=scope)
         check_scope(scope, occupied)
         reservations[sid] = ScopeLease(
-            attempt["lease_id"], run["run_id"], run["target_ref"].removeprefix("refs/heads/"),
+            attempt["lease_id"], run["run_id"], short_branch_name(run["target_ref"]),
             run["instance_id"], run["run_id"], sid, item["generation"], "SUBMITTED", tuple(scope),
             attempt_id=attempt.get("budget", {}).get("attempt_id", ""), candidate_oid=item["staged_oid"],
         )
@@ -224,7 +237,7 @@ def pool_lost(state, pool, origin):
                             if row["lease_id"] == origin and not row["pool_instance_id"]:
                                 row["pool_instance_id"] = pool
                             transition(row, "UNKNOWN", "POOL_EXITED")
-                    state.save_run(run)
+                    save_run(state, run)
 
 
 def result_unknown(turn):
@@ -249,3 +262,29 @@ def finish(item, attempt):
                    manifest_sha256=digest(turn["deliverables"]))
     else:
         transition(row, "ESCALATED", attempt["reason"])
+
+
+def save_delegation(state, lease):
+    _state.write_json(_records.delegation_path(state, lease.delegation_id, create=True), asdict(lease))
+
+
+def finish_merge(state, record):
+    """Complete the same transition on a CAS retry or a recovered journal."""
+    key = record["delegation_id"]
+    lease = _records.decode(_state.read_json(_records.delegation_path(state, key)))
+    if (lease.delegation_id != key or lease.generation != record["delegation_generation"]
+            or lease.child_instance_id != record["instance_id"]
+            or lease.parent_instance_id != record["parent_instance_id"]):
+        raise BbxError("delegate", "DELEGATION_MISMATCH", key)
+    oid = record["main_after"]
+    if record.get("takeover"):
+        if (lease.state != "ESCALATED" or lease.frozen_draft_sha != record["verified_sha"]
+                or lease.takeover_oid not in (None, oid)):
+            raise BbxError("delegate", "DRAFT_MISMATCH", key)
+        updated = replace(lease, takeover_oid=oid)
+    else:
+        if lease.state not in ("ACTIVE", "ABSORBED") or lease.merged_oid not in (None, oid):
+            raise BbxError("delegate", "DELEGATION_REVOKED", key)
+        updated = replace(lease, state="ABSORBED", merged_oid=oid)
+    if updated != lease:
+        save_delegation(state, replace(updated, updated_ts=time()))

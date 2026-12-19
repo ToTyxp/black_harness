@@ -1,7 +1,7 @@
 """Durable batch admission, job-host ownership and verified single-slice absorption."""
 
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 import os
 from time import monotonic, sleep
@@ -9,12 +9,12 @@ from uuid import uuid4
 
 from contracts.ports.runner_contract import PoolBinding, StopConfirmation
 from contracts.ports.worktree_contract import (
-    DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, TicketBinding,
+    DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
-from vocab import BbxError, parse_run_id
+from vocab import BbxError, parse_run_id, short_branch_name
 
 from . import _budget, _candidate_tree, _delivery, _git as g, _jj_backend as jj, _lease_state as leases, _verify
-from . import _delegations
+from . import _records
 from ._rounds import RoundRequest, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
 
@@ -60,10 +60,26 @@ def _host_exited(pid):
 
 
 def _ticket(row):
-    return asdict(LeaseTicket(**{key: row[key] for key in (
+    return LeaseTicket(**{key: row[key] for key in (
         "lease_id", "request_id", "branch", "instance_id", "run_id", "slice_id", "generation", "state",
         "attempt_id",
-    )}, binding=TicketBinding(**_binding(row))))
+    )}, binding=TicketBinding(**_binding(row)))
+
+
+def _replay_receipt(run, request_id, warning):
+    try:
+        receipt = run["request"]["receipt"]
+        tickets = tuple(LeaseTicket(**{**row, "binding": TicketBinding(**row["binding"])})
+                        for row in receipt["tickets"])
+        result = SubmitResult(**{**receipt, "tickets": tickets}, replayed=True, lease_index_warning=warning)
+    except (KeyError, TypeError) as exc:
+        raise BbxError("submit", "INVALID_JOB_RECEIPT") from exc
+    if (result.request_id != request_id or result.run_id != run["run_id"]
+            or [ticket.slice_id for ticket in tickets] != run["planned_slices"]
+            or any(ticket.instance_id != run["instance_id"] or ticket.branch != short_branch_name(run["target_ref"])
+                   for ticket in tickets)):
+        raise BbxError("submit", "INVALID_JOB_RECEIPT")
+    return result
 
 
 def _locate(state, lease_id, target=None):
@@ -84,7 +100,7 @@ def _load(state, run_id, sid, lease_id):
     leases.require_owner(run, item, lease_id, row["state"])
     # A terminal receipt can outlive the scope released by a shrink.
     scope = row["write_scope"] if row["state"] in OPEN_LEASE_STATES else None
-    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=scope)
+    _records.require_active_branch(state, run["target_ref"], run=run, scope=scope)
     return run, item, row
 
 
@@ -95,7 +111,7 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
     if _budget.parallel_limit_reached(state, run, len(inputs)):
         raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
     occupied = [pattern for row in active for pattern in row.write_scope]
-    occupied.extend(_delegations.active_scopes(state, run["target_ref"]))
+    occupied.extend(_records.active_scopes(state, run["target_ref"]))
     tickets = []
     for sid in run["planned_slices"]:
         item = run["slices"][sid]
@@ -115,8 +131,8 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
         tickets.append(_ticket(row))
     for ticket in tickets:
         events = engine._rounds.worker_events
-        _budget.preflight(events, repo, ticket["attempt_id"])
-        run["slices"][ticket["slice_id"]]["preflight_reserved"] = events is not None
+        _budget.preflight(events, repo, ticket.attempt_id)
+        run["slices"][ticket.slice_id]["preflight_reserved"] = events is not None
     return tickets
 
 
@@ -124,7 +140,7 @@ class LeaseKernel:
     """The composition root launches hosts only for a fresh registration."""
 
     def submit(self, repo, *, branch, request_id, slices, run_id=None, model=None, effort=None,
-               max_attempts=None, default_verify_cmd=None, agy_session_dir=None):
+               max_attempts=None, default_verify_cmd=None, agy_session_dir=None) -> SubmitResult:
         repo, state = g.repository(repo)
         target = _delivery.child_ref(branch)
         if not isinstance(request_id, str) or not request_id.strip():
@@ -136,15 +152,15 @@ class LeaseKernel:
             raise BbxError("lease", "INVALID_REQUEST", str(exc)) from exc
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="submit")
         with _delivery.branch_policy(repo, state, target, run_id=run_id):
-            _delegations.require_active_branch(state, target)
+            _records.require_active_branch(state, target)
             for other in leases.runs(state):
                 prior = other.get("request")
                 if prior and prior["request_id"] == request_id:
                     if prior["sha256"] != fingerprint:
                         raise BbxError("lease", "REQUEST_CONFLICT", request_id)
-                    _delegations.require_active_branch(state, target, run=other)
-                    warning = state.project_leases(other)
-                    return {**prior["receipt"], "replayed": True, "lease_index_warning": warning}
+                    _records.require_active_branch(state, target, run=other)
+                    warning = leases.project_leases(state, other)
+                    return _replay_receipt(other, request_id, warning)
             maximum = 1 if max_attempts is None else max_attempts
             if type(maximum) is not int or maximum < 1:
                 raise BbxError("lease", "INVALID_MAX_ATTEMPTS")
@@ -156,11 +172,13 @@ class LeaseKernel:
             jj.require_version()
             run = self._init_run(repo, state, run_id, target, "", manifest, persist=False)
             tickets = _register(self, repo, state, run, dict(zip(manifest, pins)), request_id, model, effort, maximum)
-            receipt = {"ok": True, "request_id": request_id, "run_id": run_id, "tickets": tickets}
+            result = SubmitResult(request_id, run_id, tuple(tickets), replayed=False)
+            receipt = {"ok": result.ok, "request_id": request_id, "run_id": run_id,
+                       "tickets": [asdict(ticket) for ticket in tickets]}
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
-            warning = state.save_run(run)
+            warning = leases.save_run(state, run)
 
-        return {**receipt, "replayed": False, "lease_index_warning": warning}
+        return replace(result, lease_index_warning=warning)
 
     def open_leases(self, repo, branch):
         _, state = g.repository(repo)
@@ -180,7 +198,7 @@ class LeaseKernel:
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             item["claimed"] = True
             row["job_pid"] = os.getpid()
-            state.save_run(run)
+            leases.save_run(state, run)
         try:
             jj.create_worker(repo, state, run, item, self._fence)
             budget = item["reservation"]
@@ -203,7 +221,7 @@ class LeaseKernel:
                         leases.transition(row, "ESCALATED", detail)
                     else:
                         leases.transition(row, "UNKNOWN", "JOB_INTERRUPTED")
-                    state.save_run(run)
+                    leases.save_run(state, run)
             raise
 
     def worker_request_id(self, request):
@@ -237,7 +255,7 @@ class LeaseKernel:
                     or type(binding.generation) is not int or not binding.pool_instance_id):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             leases.bind(row, binding.pool_instance_id, binding.thread_id, binding.turn_id)
-            state.save_run(run)
+            leases.save_run(state, run)
 
     def abort_lease(self, repo, *, branch, lease_id, reason="", confirm_stopped=None):
         repo, state = g.repository(repo)
@@ -261,17 +279,17 @@ class LeaseKernel:
                 if stopped:
                     attempt.pop("owner_pid", None)
                 leases.transition(row, "ABORTED" if stopped else "UNKNOWN", reason)
-                state.save_run(run)
+                leases.save_run(state, run)
                 return {"ok": stopped, **row}
             if row["state"] == "SUBMITTED" or _never_dispatched(run, item, row):
                 if attempt and attempt.get("lease_id") == lease_id:
                     attempt.pop("owner_pid", None)
                 leases.transition(row, "ABORTED", reason)
-                state.save_run(run)
+                leases.save_run(state, run)
                 return {"ok": True, **row}
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
-            state.save_run(run)
+            leases.save_run(state, run)
             binding = _binding(row)
             if attempt and attempt.get("lease_id") == lease_id:
                 # JSON keys are sorted on disk. Reservations use consecutive numeric suffixes.
@@ -295,7 +313,7 @@ class LeaseKernel:
             leases.transition(current, "ABORTED", reason)
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
                 attempt.pop("owner_pid", None)
-            state.save_run(run)
+            leases.save_run(state, run)
             return {"ok": True, **current}
 
     def wait_any(self, repo, *, branch, lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC):
@@ -308,7 +326,7 @@ class LeaseKernel:
         wanted = set(lease_ids)
         deadline = monotonic() + timeout_sec
         while True:
-            delegation = _delegations.require_active_branch(state, target)
+            delegation = _records.require_active_branch(state, target)
             expired = monotonic() >= deadline
             found = []
             for run in leases.runs(state):
@@ -344,7 +362,7 @@ class LeaseKernel:
                         with state.slice_transaction(row.run_id, row.slice_id):
                             run, item, _ = _load(state, row.run_id, row.slice_id, row.lease_id)
                             item["reported"] = True
-                            state.save_run(run)
+                            leases.save_run(state, run)
                     return {"ok": row.state == "ABSORBED", **asdict(row)}
             if expired or not found:
                 return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
@@ -362,14 +380,14 @@ def _park_lost(state, lease):
         # Before handoff a missing submitter is only a projection. The original host can still claim.
         if item.get("claimed") and row["state"] == "ACTIVE":
             leases.transition(row, "UNKNOWN", "JOB_HOST_LOST")
-            state.save_run(run)
+            leases.save_run(state, run)
             return leases.projected(row)
         return current
 
 
 def _validate(repo, state, run, item, row):
     sid = item["slice_id"]
-    _delegations.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
+    _records.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
     leases.require_owner(run, item, row["lease_id"], "SUBMITTED")
     snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
     if snapshot.contract_version != run["contract_version"]:
@@ -449,7 +467,7 @@ def _absorb(repo, state, lease):
             current, draft, owned = recheck()
             leases.transition(owned, "ESCALATED", exc.code)
             draft["reported"] = True
-            state.save_run(current)
+            leases.save_run(state, current)
             return {"ok": False, **owned, "reason": exc.code}
 
     prior = run.get("partial_landed") or {}
@@ -461,20 +479,20 @@ def _absorb(repo, state, lease):
     }
     _delivery._check_landing_protection(repo, run, prepared, protect)
     verified = _verify.verify(repo, merged, attempt["spec"]["verify_cmd"])
-    prepared["verify"] = verified
+    prepared["verify"] = asdict(verified)
 
     with state.slice_transaction(run_id, sid):
         current, draft, owned = recheck()
 
-        if not verified["ok"]:
-            leases.transition(owned, "ESCALATED", verified["reason"])
+        if not verified.ok:
+            leases.transition(owned, "ESCALATED", verified.reason)
             draft["reported"] = True
-            state.save_run(current)
-            return {"ok": False, **owned, "verify": verified, "reason": verified["reason"]}
+            leases.save_run(state, current)
+            return {"ok": False, **owned, "verify": prepared["verify"], "reason": verified.reason}
 
         def record():
             current.update(pending_landing=prepared, prepared_oid=merged)
-            state.save_run(current)
+            leases.save_run(state, current)
             g.publish_ref(repo, _delivery.prepared_ref(current), merged)
 
         g.advance(repo, run["target_ref"], tip, merged, verify=((ref, source),), require_checkout=True,

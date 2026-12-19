@@ -1,6 +1,7 @@
 """Exercise asynchronous delivery through exported entry points and a local app-server."""
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import time
 from unittest.mock import patch
 
+from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
 from tests.assembly._assembly_test_base import AssemblyTestBase, RuntimeTestBase
 from tests.assembly.fixtures import commit, git, ledger_rows, mcp_session
 
@@ -20,13 +22,14 @@ class SubmitReceiptTests(RuntimeTestBase):
         repo.mkdir()
         args = ("submit", str(repo), "--branch", "feat/jobs", "--request-id", "same",
                 "--allow", "result", "--verify-cmd", "true", "--intent", "Deliver result")
-        tickets = [{"lease_id": "busy", "generation": 1, "state": "ACTIVE"}]
+        binding = TicketBinding("same", "busy", 1, "inst", "run", "s1", "attempt")
+        ticket = LeaseTicket("busy", "same", "feat/jobs", "inst", "run", "s1", 1, "ACTIVE", "attempt", binding)
         with patch.object(self.runtime.occ, "submit") as submit, patch("assembly.bbx_job_host.subprocess.Popen") as spawn:
             for replayed in (False, True):
-                submit.return_value = {"tickets": tickets, "replayed": replayed, "lease_index_warning": "PermissionError"}
+                submit.return_value = SubmitResult("same", "run", (ticket,), replayed, "PermissionError")
                 receipt = self._local_bbx(self.runtime, *args)
                 self.assertTrue(receipt["ok"])
-                self.assertEqual(receipt["tickets"], tickets)
+                self.assertEqual(receipt["tickets"], [asdict(ticket)])
                 self.assertIs(receipt["replayed"], replayed)
                 self.assertEqual(receipt["lease_index_warning"], "PermissionError")
                 event = ledger_rows(self.log_dir)[-1]
@@ -282,8 +285,8 @@ from assembly import bbx_cli
 from boxes.worktree_occ import _jj_backend
 _jj_backend.create_worker = lambda *args: os._exit(75)
 def claim(rt, repo, receipt):
-    ticket, = receipt["tickets"]
-    rt.occ.run_job(repo, lease_id=ticket["lease_id"], generation=ticket["generation"])
+    ticket, = receipt.tickets
+    rt.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 bbx_cli.launch_jobs = claim
 raise SystemExit(bbx_cli.main())
 """

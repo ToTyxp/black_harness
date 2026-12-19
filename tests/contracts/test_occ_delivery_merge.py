@@ -11,6 +11,23 @@ from vocab import BbxError
 
 
 class OccDeliveryMergeExam(OccTestBase):
+    def test_landing_rechecks_link_chain_against_latest_protection_on_both_trees(self):
+        (self.repo / "src/hop").symlink_to("protected.txt")
+        commit_paths(self.repo, "Intermediate link", "src")
+        (self.repo / "src/link").symlink_to("hop")
+        commit_paths(self.repo, "Indirect link", "src")
+        link = _git.head(self.repo)
+        (self.repo / "src/other").touch()
+        commit_paths(self.repo, "Unrelated change", "src")
+        other = _git.head(self.repo)
+        for source, landed in ((link, other), (other, link)):
+            prepared = {"commit_map": [{"source_oid": source, "landed_oid": landed, "slice_id": "one"}]}
+            _delivery._check_landing_protection(self.repo, {}, prepared, ("docs/**",))
+            with self.assertRaises(BbxError) as denied:
+                _delivery._check_landing_protection(self.repo, {}, prepared, ("SRC/PROTECTED.txt",))
+            self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+            self.assertIn("protected.txt", str(denied.exception))
+
     def test_landing_protection_matches_unicode_question_mark(self):
         (self.repo / "src/é.py").touch()
         commit_paths(self.repo, "Add protected file", "src")
@@ -39,8 +56,8 @@ class OccDeliveryMergeExam(OccTestBase):
         with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
         merged = engine.merge_main(self.repo, "feat/delivery", resumed["landed_oid"])
-        self.assertEqual(merged["main_before"], self.base)
-        self.assertEqual(merged["main_after"], resumed["landed_oid"])
+        self.assertEqual(merged.main_before, self.base)
+        self.assertEqual(merged.main_after, resumed["landed_oid"])
 
     def test_overlapping_slices_do_not_advance_target(self):
         def worker(request):
@@ -71,10 +88,10 @@ class OccDeliveryMergeExam(OccTestBase):
             {"slice_id": "reader", "scope": {"allowed": ["src/reader.txt"]},
              "intent": "Use dependency", "verify_cmd": DEFAULT_VERIFY_CMD, "read_pins": [dependency]},
         ])
-        run_id = batch["tickets"][0]["run_id"]
-        for ticket in batch["tickets"]:
-            key = ticket["lease_id"]
-            engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+        run_id = batch.tickets[0].run_id
+        for ticket in batch.tickets:
+            key = ticket.lease_id
+            engine.run_job(self.repo, lease_id=key, generation=ticket.generation)
             with self.verifier(return_value=1):
                 result = engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=0)
             self.assertEqual(result["state"], "ESCALATED", result)

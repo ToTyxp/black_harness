@@ -46,12 +46,13 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         with subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(60)"]) as host:
             host.kill()
             host.wait()
-        busy = {"lease_id": "busy", "state": "ACTIVE", "generation": 1}
+        busy = {"lease_id": "busy", "state": "ACTIVE", "generation": 1,
+                "branch": branch, "run_id": run_id, "slice_id": "s1"}
         (state / "leases").mkdir(exist_ok=True)
         (state / "leases/busy.json").write_text(json.dumps(busy))
         run_path = state / "runs" / f"{run_id}.json"
         run = json.loads(run_path.read_text())
-        run["publication_leases"] = [{**busy, "job_pid": host.pid}]
+        run["publication_leases"] = [{**busy, "job_pid": host.pid, "instance_id": run["instance_id"]}]
         run_path.write_text(json.dumps(run))
         transcript = self.tmp / "transcript.jsonl"
         row = {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": "2026-12-14T01:19:37Z",
@@ -87,10 +88,11 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(out["ok"])
         self.assertEqual(ledger_state(), before)
         self.assertEqual(set(out), {"ok", "contract_version", "runs", "merges", "events", "leases", "usage",
+                                    "delegations", "corrupt_delegations",
                                     "corrupt_runs", "corrupt_merges", "corrupt_events", "repo_error"})
         self.assertEqual(out["repo_error"], "")
         self.assertEqual((out["corrupt_runs"], out["corrupt_merges"], out["corrupt_events"]), (0, 0, 0))
-        self.assertEqual(out["leases"], [{"lease_id": "busy", "state": "UNKNOWN", "generation": 1}])
+        self.assertEqual(out["leases"], [{**busy, "state": "UNKNOWN"}])
         usage = {row["provider"]: row for row in out["usage"]}
         self.assertEqual(usage["codex"]["count"], 2)
         self.assertEqual(usage["agy"], {

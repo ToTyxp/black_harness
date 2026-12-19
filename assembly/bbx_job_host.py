@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Iterator, Mapping, Sequence, TextIO
+from typing import Iterator, Sequence, TextIO
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from assembly.container import RuntimeContainer, build_runtime, occ_writer
 from contracts.primitives.json_strict import dumps_strict
+from contracts.ports.worktree_contract import SubmitResult
 from vocab import BbxError
 
 
@@ -32,29 +34,18 @@ def _open_diag_stderr(log_dir: Path) -> Iterator[tuple[TextIO | int, str | None]
         yield stream, None
 
 
-def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: Mapping[str, Any]) -> str | None:
+def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: SubmitResult) -> str | None:
     """Only a fresh WAL registration grants launch authority. Never infer it from lease state."""
-    if receipt.get("ok") is False or receipt.get("replayed") is True:
+    if receipt.replayed:
         return None
-    tickets = receipt.get("tickets")
-    if receipt.get("replayed") is not False or not isinstance(tickets, (list, tuple)) or not tickets:
-        raise BbxError("submit", "INVALID_JOB_RECEIPT")
-    jobs = {}
-    for ticket in tickets:
-        if not isinstance(ticket, Mapping):
-            raise BbxError("submit", "INVALID_JOB_RECEIPT")
-        lease, generation = ticket.get("lease_id"), ticket.get("generation")
-        if (not isinstance(lease, str) or not lease.strip() or lease in jobs
-                or type(generation) is not int or generation < 1):
-            raise BbxError("submit", "INVALID_JOB_RECEIPT")
-        jobs[lease] = generation
 
     # Resolve against the submitting snapshot, never against a later releases/current.
     host = Path(__file__).resolve()
     env = {**os.environ, "BBX_CONFIG_DIR": str(rt.config_dir), "BBX_LOG_DIR": str(rt.log_dir)}
     # Inherit only the release lock so cutover cannot race the child's Python startup.
     with occ_writer(rt.config_dir) as writer_fd, _open_diag_stderr(rt.log_dir) as (stderr, warning):
-        for lease, generation in jobs.items():
+        for ticket in receipt.tickets:
+            lease, generation = ticket.lease_id, ticket.generation
             try:
                 subprocess.Popen(
                     [sys.executable, "-B", str(host), "--", str(repo), lease, str(generation)],
@@ -65,7 +56,7 @@ def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: Mapping[str, Any]) ->
             except (OSError, ValueError) as exc:
                 # The WAL remains authoritative, including jobs whose launch is uncertain.
                 raise BbxError("submit", "JOB_HOST_START_FAILED", str(exc),
-                               details={"lease_id": lease, "tickets": tickets}) from exc
+                               details={"lease_id": lease, "tickets": [asdict(t) for t in receipt.tickets]}) from exc
     return warning
 
 

@@ -5,7 +5,7 @@ import posixpath
 import re
 
 from contracts.primitives.path_rules import (
-    allows_path, compile_scope, fold, is_metadata_path, matches, matches_path_globs, repo_path, scope_patterns,
+    allows_path, compile_scope, fold, is_metadata_path, matches_path_globs, repo_path,
 )
 
 MAX_BLOB_BYTES = 2 * 1024 * 1024
