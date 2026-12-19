@@ -3,13 +3,15 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, create_autospec
+from unittest.mock import Mock, create_autospec, patch
 
-from assembly import bbx_cli, bbx_mcp, runtime_hook
+from assembly import bbx_cli, runtime_hook
 from assembly.container import RuntimeContainer
 from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv
+from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.worktree_contract import WorktreeOccPort
@@ -35,9 +37,8 @@ class DelegateSchemaTests(unittest.TestCase):
         evidence = dict(ok=True, delegation_id="d1", generation=2, state="ESCALATED",
                         child_branch="feat/a--dep-b", lock_header="role=deputy",
                         frozen_draft_sha="a" * 40, merged_oid=None, takeover_oid="b" * 40)
-        raw = json.dumps({"diagnostics": "x" * MCP_OUTPUT_LIMIT_BYTES, **evidence}).encode()
-        output, incomplete = bbx_mcp._bounded_json(raw, 0, "delegate", None)
-        self.assertFalse(incomplete)
+        output = encode_cli_receipt({"details": "x" * MCP_OUTPUT_LIMIT_BYTES, **evidence}, "mcp")
+        self.assertLessEqual(len(output), MCP_OUTPUT_LIMIT_BYTES)
         payload = json.loads(output)
         self.assertTrue(payload["truncated"])
         self.assertEqual({key: payload[key] for key in evidence}, evidence)
@@ -62,6 +63,28 @@ class DelegateHandoffTests(unittest.TestCase):
         with redirect_stdout(StringIO()) as output:
             code = bbx_cli.main(argv, container=self.rt)
         return code, json.loads(output.getvalue())
+
+    def test_output_profile_is_consumed_before_dispatch_and_applies_once(self):
+        details = "三" * MCP_OUTPUT_LIMIT_BYTES
+
+        def status(*args):
+            self.assertNotIn("BBX_OUTPUT_PROFILE", os.environ)
+            return {"details": details, "future_control": "keep"}
+
+        self.rt.occ.status.side_effect = status
+        with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"):
+            for bounded in (True, False):
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(bbx_cli.main(["status", str(self.repo)], container=self.rt), 0)
+                frame = output.getvalue()
+                payload = json.loads(frame)
+                self.assertEqual(payload["future_control"], "keep")
+                if bounded:
+                    self.assertLessEqual(len(frame.encode()), MCP_OUTPUT_LIMIT_BYTES)
+                    self.assertTrue(payload["truncated"])
+                    self.assertNotIn("details", payload)
+                else:
+                    self.assertEqual(payload["details"], details)
 
     def test_action_dispatch_and_redacted_event(self):
         cases = {

@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any, Mapping, Optional
 
-from assembly._defaults import DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR
+from contracts.primitives import runtime_env
 from boxes.agy_relay import AgyRelay
 from boxes.codex_runner import CodexRunner
 from boxes.fact_ledger import FactLedger
@@ -73,15 +73,13 @@ def find_agy_session(raw: str) -> Path | None:
 def resolve_log_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
         return Path(override).expanduser().resolve()
-    raw = os.environ.get("BBX_LOG_DIR", "").strip() or DEFAULT_LOG_DIR
-    return Path(raw).expanduser().resolve()
+    return runtime_env.resolve_log_dir()
 
 
 def resolve_config_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
         return Path(override).expanduser().resolve()
-    raw = os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR
-    return Path(raw).expanduser().resolve()
+    return runtime_env.resolve_config_dir()
 
 
 def resolve_hooks_dir(override: Optional[Path] = None) -> Optional[Path]:

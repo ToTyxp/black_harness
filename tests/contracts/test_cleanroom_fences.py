@@ -215,20 +215,6 @@ class CleanroomFenceTests(unittest.TestCase):
             "    rt.sink.emit(event=1)\n"
             "    build_runtime().service.verify(repo)\n"
         )
-        (root / "assembly/bbx_mcp.py").write_text(
-            "_COMMON = {'request_id', 'instance_id', 'contract_version', 'round'}\n"
-            "_RESULT_METADATA = frozenset({'out', 'out_path', 'verdict', 'reviewed_sha', 'intent_aligned',\n"
-            "                              'tickets', 'state', 'landed_oid', 'verified_sha'}) | _COMMON\n"
-            "_COMMAND_METADATA = {\n"
-            "    'review': ('review_mode', 'repo_head_sha', 'head_drifted'),\n"
-            "    'exec': {'repo_head_sha', 'head_drifted'},\n"
-            "    'submit': {'lease_index_warning', 'job_host_diag_warning', 'replayed'},\n"
-            "    'delegate': {'ok', 'delegation_id', 'generation', 'state', 'child_branch', 'lock_header', "
-            "'frozen_draft_sha', 'merged_oid', 'takeover_oid'},\n"
-            "    'merge-main': {'main_after'},\n"
-            "    'merge-branch': {'main_after'},\n"
-            "}\n"
-        )
         return root
 
     def test_handoff_fence_reparses_unchanged_sources_on_each_scan(self) -> None:
@@ -374,37 +360,6 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertIn("core.mjs:1:", output.getvalue())
         self.assertIn("core.mjs:2:", output.getvalue())
         self.assertIn("core.mjs:4:", output.getvalue())
-
-    def test_handoff_fence_checks_only_mcp_projection_keys(self) -> None:
-        root = self._handoff_root()
-        path = root / "assembly/bbx_mcp.py"
-        original = path.read_text()
-        for key in ("verdict", "request_id", "tickets", "landed_oid", "out"):
-            with self.subTest(key=key):
-                path.write_text(original.replace(repr(key), "'other'") + f"\nmessage = {key!r}\n")
-                issue, = check_handoff_contracts.scan_repository(root)
-                self.assertEqual(issue.file, "assembly/bbx_mcp.py")
-                self.assertIn(key, issue.invariant)
-
-    def test_handoff_fence_requires_evidence_on_each_mcp_command(self) -> None:
-        root = self._handoff_root()
-        path = root / "assembly/bbx_mcp.py"
-        original = path.read_text().splitlines(keepends=True)
-        for command, key in (
-            ("review", "review_mode"), ("review", "repo_head_sha"), ("review", "head_drifted"),
-            ("exec", "repo_head_sha"), ("exec", "head_drifted"),
-            ("submit", "lease_index_warning"), ("submit", "job_host_diag_warning"), ("submit", "replayed"),
-            ("merge-main", "main_after"), ("merge-branch", "main_after"),
-        ):
-            with self.subTest(command=command, key=key):
-                path.write_text("".join(
-                    line.replace(repr(key), "'other'") if line.strip().startswith(f"{command!r}:") else line
-                    for line in original
-                ) + f"_OTHER_METADATA = {{{key!r}}}\n")
-                issue, = check_handoff_contracts.scan_repository(root)
-                self.assertEqual(issue.file, "assembly/bbx_mcp.py")
-                self.assertIn(command, issue.invariant)
-                self.assertIn(key, issue.invariant)
 
     def _review_root(self) -> Path:
         root = self._boundary_root()

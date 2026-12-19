@@ -1,19 +1,17 @@
 """Wire, schema and durable filesystem contracts shared across BBX."""
 
 from io import BytesIO, StringIO
-from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
 import stat
-from tempfile import TemporaryDirectory, TemporaryFile
-import tracemalloc
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from contracts.primitives.atomic_io import file_lock, write_bytes_atomic, write_json_atomic
 from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
-    loads_strict, scan_json_strict, scan_object_fields,
+    loads_strict,
 )
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from vocab import BbxError
@@ -36,7 +34,7 @@ class StrictJsonTests(unittest.TestCase):
         with self.assertRaises(StrictJsonError):
             loads_strict('"\ud800"')
 
-    def test_invalid_payloads_fail_in_both_decoders(self):
+    def test_invalid_payloads_fail(self):
         for raw in (
             b'', b' \n', b'\xef\xbb\xbf{}', '{}'.encode('utf-16'), b'"\xc0\x80"', b'"\xed\xa0\x80"',
             b'{"a":0,"\\u0061":1}', b'[{"a":{"x":0,"x":1}}]', b'{"x":1,"x":2}',
@@ -46,9 +44,8 @@ class StrictJsonTests(unittest.TestCase):
             b'{"s":', b'{"s":[1,2}', b'{"s":false "b":0}', b'["unterminated]',
             b'"\\u123x"', b'"\\a"', b'"a\nb"', b'"x\x1fy"', b'\vnull', b'{} garbage',
         ):
-            for decode in (loads_strict, scan_json_strict):
-                with self.subTest(raw=raw, decode=decode), self.assertRaises(StrictJsonError):
-                    decode(raw)
+            with self.subTest(raw=raw), self.assertRaises(StrictJsonError):
+                loads_strict(raw)
 
     def test_cli_codes_and_phase(self):
         self.assertEqual(load_json_strict("{}"), {})
@@ -70,68 +67,14 @@ class StrictJsonTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 encode({}, allow_nan=True)
 
-
-class ScanTests(unittest.TestCase):
-    def test_top_level_ranges_exclude_space_and_use_bytes(self):
-        data = ' \t{"\\u0061" : ["消息",{},{"a":0}] , "🎫": "x\\"},:", "": -1.2E+2 }\r\n'.encode()
-        spans = scan_object_fields(data)
-        self.assertEqual({key: data[a:b] for key, (a, b) in spans.items()}, {
-            "a": '["消息",{},{"a":0}]'.encode(), "🎫": b'"x\\"},:"', "": b'-1.2E+2',
-        })
-        self.assertEqual(scan_object_fields(data, {"", "missing"}), {"": spans[""]})
-        self.assertEqual(scan_object_fields(b" {} "), {})
-        with self.assertRaises(StrictJsonError):
-            scan_object_fields(b"[]")
-        scan_json_strict(b'[{"x":[]},{"x":[false,null,true]},-0,1e-9,"\\b\\t\\n\\r\\f\\/\\\\"]')
-
-    def test_mmap_checks_unselected_megabytes_and_suffix(self):
-        with TemporaryFile() as stream:
-            stream.write(b'{"ok":true,"ignored":["')
-            stream.write(b'x' * 2_000_000)
-            stream.write(b'"]}')
-            stream.flush()
-            with mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
-                tracing = tracemalloc.is_tracing()
-                if not tracing:
-                    tracemalloc.start()
-                try:
-                    self.assertEqual(scan_object_fields(data, {"ok"}), {"ok": (6, 10)})
-                    if not tracing:
-                        self.assertLess(tracemalloc.get_traced_memory()[1], 1_000_000)
-                finally:
-                    if not tracing:
-                        tracemalloc.stop()
-            for suffix in (b'\\q"]}', b'\xff"]}', b'",{"a":0,"a":1}]}', b'",1e999]}', b'"]}x'):
-                stream.seek(2_000_000)
-                stream.write(suffix)
-                stream.truncate()
-                stream.flush()
-                with mmap(stream.fileno(), 0, access=ACCESS_READ) as data, self.assertRaises(StrictJsonError):
-                    scan_object_fields(data, {"ok"})
-
-    def test_deep_and_wide_objects_and_long_equivalent_keys(self):
-        levels = 2048
-        prefix = b'{"a":[' * levels
-        suffix = b']}' * levels
-        scan_json_strict(prefix + b'null' + suffix)
-        with self.assertRaises(StrictJsonError):
-            scan_json_strict(prefix + b'null' + suffix[:-1])
-        members = b",".join(b'"%d":0' % n for n in range(2000))
-        self.assertEqual(scan_object_fields(b"{" + members + b"}", {"0"}), {"0": (5, 6)})
-        with self.assertRaisesRegex(StrictJsonError, "Duplicate"):
-            scan_json_strict(b"{" + members + b',"1999":1}')
-        key = b"x" * 1_100_000
-        with self.assertRaisesRegex(StrictJsonError, "Duplicate"):
-            scan_object_fields(b'{"' + key + '🎫":0,"'.encode() + key + b'\\ud83c\\udfab":1}', {"ok"})
-
     def test_large_mantissas_and_binary64_overflow_boundary(self):
         threshold = 2**1024 - 2**970
         for raw in (b"1.7976931348623157e308", b"1e-999", b"0e" + b"9" * 10000,
                     b"1" + b"0" * 10000 + b"e-10000", str(threshold - 1).encode() + b".9"):
-            scan_json_strict(raw)
+            loads_strict(raw)
         for raw in (str(threshold).encode() + b".0", b"-0." + b"0" * 10000 + b"2e10309"):
             with self.assertRaises(StrictJsonError):
-                scan_json_strict(raw)
+                loads_strict(raw)
 
 
 class SchemaTests(unittest.TestCase):

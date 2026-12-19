@@ -56,23 +56,6 @@ def _persistent_temp(call):
     return any(isinstance(value, ast.Constant) and not value.value for value in values)
 
 
-def _index_allocations(tree):
-    """A sized truncate immediately after opening a fresh scratch file only allocates space."""
-    for block in ast.walk(tree):
-        body = getattr(block, "body", None)
-        if not isinstance(body, list):
-            continue
-        for assignment, statement in zip(body, body[1:]):
-            match assignment, statement:
-                case (
-                    ast.Assign(targets=[target], value=ast.Call(
-                        func=ast.Attribute(attr="enter_context"), args=[ast.Call(func=ast.Name(id="TemporaryFile"))],
-                    )),
-                    ast.Expr(value=ast.Call(func=ast.Attribute(value=stream, attr="truncate"), args=[_]) as call),
-                ) if ast.unparse(target) == ast.unparse(stream):
-                    yield call
-
-
 def _called_primitives(tree, rel):
     """Resolve direct calls through imported functions, modules and package aliases."""
     imports = {}
@@ -123,7 +106,6 @@ def findings(file, source, offset=0, *, callers=None, report=True):
     if not report:
         return
     aliases = boundaries._call_aliases(tree, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize"))
-    allocations = set(_index_allocations(tree)) if file == JSON_OWNER else set()
     for node in ast.walk(tree):
         modules = []
         if isinstance(node, ast.Import):
@@ -146,7 +128,7 @@ def findings(file, source, offset=0, *, callers=None, report=True):
                 modules = [module]
             if file != ATOMIC_OWNER and (
                 name == "mkstemp" or (name == "NamedTemporaryFile" and _persistent_temp(node))
-                or (name == "truncate" and node not in allocations)
+                or name == "truncate"
             ):
                 yield Finding(file, offset + node.lineno, f"forbidden {name} call", f"use {ATOMIC_OWNER}")
         for module in modules:

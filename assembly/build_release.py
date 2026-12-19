@@ -12,7 +12,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
-from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC
+from contracts.cli.cli_contract import derive_mcp_timeouts
 from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
 from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
@@ -73,17 +73,6 @@ RUNTIME_HOOKS_JSON = {
     }
 }
 
-RUNTIME_MCP_CONFIG = {
-    "mcpServers": {
-        "bbx": {
-            "command": "python3",
-            "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
-            "cwd": "${PLUGIN_ROOT}",
-            "timeoutSeconds": MCP_HOST_TIMEOUT_SEC,
-        },
-    },
-}
-
 CLI_WRAPPER = """#!/usr/bin/env python3
 from pathlib import Path
 import sys
@@ -100,6 +89,21 @@ if __name__ == "__main__":
 
 MCP_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.bbx_mcp")
 HOOK_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.runtime_hook")
+
+
+def _runtime_mcp_config(src_root: Path) -> dict:
+    policy = load_model_policy(src_root / MODEL_POLICY_PATH.name)
+    _, host_timeout = derive_mcp_timeouts(policy.timeouts["turn_sec"])
+    return {
+        "mcpServers": {
+            "bbx": {
+                "command": "python3",
+                "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
+                "cwd": "${PLUGIN_ROOT}",
+                "timeoutSeconds": host_timeout,
+            },
+        },
+    }
 
 
 def _copy_clean_tree(src: Path, dst: Path) -> None:
@@ -215,14 +219,14 @@ def build_release_snapshot(
                 (rt_dir / "hooks.json").write_text(
                     dumps_strict(RUNTIME_HOOKS_JSON, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
-                (rt_dir / "mcp_config.json").write_text(
-                    dumps_strict(RUNTIME_MCP_CONFIG, indent=2) + "\n", encoding="utf-8"
-                )
                 for name in (MODEL_POLICY_PATH.name, REVIEW_POLICY_PATH.name, GUARD_POLICY_PATH.name):
                     policy = src_root / name
                     if policy.is_symlink() or not policy.is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Expected regular {name} in {oid}")
                     shutil.copyfile(policy, rt_dir / name)
+                (rt_dir / "mcp_config.json").write_text(
+                    dumps_strict(_runtime_mcp_config(src_root), indent=2) + "\n", encoding="utf-8"
+                )
                 _copy_clean_tree(src_root / "vocab", rt_dir / "vocab")
                 _copy_clean_tree(src_root / "contracts", rt_dir / "contracts")
                 (rt_dir / "boxes" / "__init__.py").write_text('"""Exported runtime boxes."""\n', encoding="utf-8")
@@ -323,15 +327,16 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
     for relative in (
-        "bbx-runtime/mcp_config.json",
+        "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
+        "bbx-observer/sidecars/bbx_observer/observer_projection.generated.mjs",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
-            "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py",
+            "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
         )),
         *(f"bbx-runtime/contracts/{mod}" for mod in (
             "__init__.py", "policies/__init__.py", "ports/__init__.py", "cli/__init__.py",
             "ports/lead_contract.py", "ports/ledger_contract.py", "ports/runner_contract.py",
             "ports/worktree_contract.py", "cli/cli_contract.py", "cli/_cli_grammar.py",
-            "cli/_cli_options.py", "cli/_cli_mcp.py",
+            "cli/_cli_options.py", "cli/_cli_mcp.py", "cli/receipt_contract.py", "ports/observer_contract.py",
         )),
         *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
         *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),

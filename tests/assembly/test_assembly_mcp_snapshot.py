@@ -9,7 +9,7 @@ import time
 
 from assembly.build_release import validate_release_snapshot
 from assembly.container import OCC_WRITERS_LOCK
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, MCP_HOST_TIMEOUT_SEC, restore_submit_result
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import ledger_rows, mcp_session
 
@@ -49,6 +49,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                     def submit(self, repo, **options):
                         from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
 
+                        assert "BBX_OUTPUT_PROFILE" not in os.environ
                         (repo / "registered").write_text(options["request_id"])
                         identity = dict(request_id=options["request_id"], lease_id="lease", generation=2,
                                         instance_id="instance", run_id="run", slice_id="s1", attempt_id="attempt")
@@ -76,7 +77,9 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                          allow=["result"])
             result = session.receive()["result"]
             self.assertFalse(result["isError"], result)
-            self.assertEqual(json.loads(result["content"][0]["text"])["tickets"][0]["lease_id"], "lease")
+            receipt = restore_submit_result(json.loads(result["content"][0]["text"]))
+            self.assertEqual(receipt.tickets[0].lease_id, "lease")
+            self.assertEqual(receipt.tickets[0].binding.request_id, "req")
         with (self.cfg_dir / OCC_WRITERS_LOCK).open() as lock:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -93,7 +96,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         config = json.loads((runtime / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertEqual(config["mcpServers"]["bbx"], {
             "command": "python3", "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
-            "cwd": "${PLUGIN_ROOT}", "timeoutSeconds": 960,
+            "cwd": "${PLUGIN_ROOT}", "timeoutSeconds": MCP_HOST_TIMEOUT_SEC,
         })
         self.assertEqual(S_IMODE(entry.stat().st_mode), 0o555)
         self.assertTrue((runtime / "assembly" / "bbx_mcp.py").is_file())
@@ -151,6 +154,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                 print(json.dumps({{"contract_version": {CLI_CONTRACT_VERSION!r}}}))
                 sys.exit(0)
             sys.path.insert(0, {str(self.snap_a / "bbx-runtime")!r})
+            from contracts.cli.receipt_contract import encode_cli_receipt
             from boxes.fact_ledger import FactLedger
             from contracts.ports.ledger_contract import FactEventInput
 
@@ -164,7 +168,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                 "run_id": "a" * 32, "branch": "feat/large-submit",
                 "tickets": [{{"lease_id": "lease-1"}}],
             }}
-            print(json.dumps(receipt, ensure_ascii=False))
+            sys.stdout.buffer.write(encode_cli_receipt(receipt, os.environ["BBX_OUTPUT_PROFILE"]))
             '''), encoding="utf-8")
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         arguments = {
@@ -181,7 +185,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         self.assertIs(receipt["ok"], True)
         self.assertEqual(receipt["exit_code"], 0)
         self.assertIs(receipt["truncated"], True)
-        self.assertTrue(receipt["raw_preview"])
+        self.assertNotIn("details", receipt)
         self.assertEqual(receipt["tickets"], [{"lease_id": "lease-1"}])
         self.assertRegex(receipt["run_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(receipt["branch"], "feat/large-submit")

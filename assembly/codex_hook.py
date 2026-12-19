@@ -36,11 +36,12 @@ def _main_checkout(repo: Path, cwd: Path) -> bool:
 
 
 def _child_session(payload: dict, config: Path) -> bool:
+    from contracts.primitives.runtime_env import resolve_codex_home
+
     markers = ("agent_id", "agent_type", "parent_session_id", "parent_thread_id")
     if payload.get("source") == "subagent" or any(payload.get(k) for k in markers):
         return True
-    home = os.environ.get("CODEX_HOME")
-    return bool(home and Path(home).expanduser().resolve().is_relative_to(config))
+    return resolve_codex_home().is_relative_to(config)
 
 
 def _handle(event: str, repo: Path, payload: dict) -> dict:
