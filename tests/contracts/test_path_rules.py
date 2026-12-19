@@ -3,7 +3,7 @@
 import unittest
 
 from contracts.primitives.path_rules import (
-    allows_path, compile_scope, conflicts_path, is_metadata_path, matches_path_globs,
+    allows_path, compile_scope, conflicts_path, is_metadata_path, matches, matches_path_globs,
     scope_contains, strict_shrink, write_scopes_overlap,
 )
 from vocab import (
@@ -67,6 +67,16 @@ class PathRulesTests(unittest.TestCase):
         for path in ("src", "src/long", "src/b/deeper"):
             self.assertTrue(conflicts_path(path, scope))
         self.assertFalse(conflicts_path("src/long/other", scope))
+
+    def test_folded_question_marks_and_class_members(self):
+        scope = compile_scope(("tests/test_??.py",))
+        for name in ("é", "e\u0301", "ß"):
+            path = f"tests/test_{name}.py"
+            self.assertTrue(allows_path(path, scope))
+            self.assertTrue(matches(path, "tests/test_??.py"))
+            self.assertFalse(matches(path, "tests/test_?.py"))
+            self.assertTrue(matches_path_globs(path, ("tests/test_?.py",)))
+            self.assertTrue(matches_path_globs(path, ("tests/test_[éß].py",)))
 
     def test_protection_units_and_metadata(self):
         patterns = ("**/[éß].py", "docs/**/file[0-9].[!x]", "private/")

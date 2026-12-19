@@ -134,6 +134,12 @@ class ReviewEngineExam(TestCase):
         exported["preflight_checks"]["protect_check"]["protect"].clear()
         self.assertEqual(outcome.receipt["preflight_checks"]["protect_check"]["protect"], self.contract.protect)
 
+    def test_preflight_protects_literal_and_class_directory(self):
+        paths = ("app/[ID]/page.tsx", "app/i/page.tsx", "app/id/page.tsx")
+        receipt, code = self.run_review(replace(self.review, changed_files=paths), protect=("app/[id]/**",))
+        self.assertEqual(code, 1)
+        self.assertEqual(receipt["violations"], list(paths[:2]))
+
     def test_preflight_protects_folded_classes_and_metadata(self):
         review = replace(self.review, changed_files=("e.py", "É.py", "s.py", "ß.py", ".jj/repo"))
         receipt, code = self.run_review(review, protect=("[éß].py",))

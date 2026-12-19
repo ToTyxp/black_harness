@@ -16,7 +16,7 @@ from boxes.worktree_occ.hooks.rules import check_path
 from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
 from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -68,6 +68,31 @@ class WorktreeOccExam(OccTestBase):
                     if fields:
                         self.assertIn("BBX_PRECOMMIT_REJECT", result.stderr)
 
+    def test_pre_commit_resolves_existing_index_links(self):
+        hook = Path(__file__).resolve().parents[2] / "boxes/worktree_occ/hooks/pre-commit"
+        scope = self.repo / ".task-tmp/scope.json"
+        scope.parent.mkdir()
+        scope.write_text('{"allowed":["src/**"],"protected":["src/[id]/**"]}', encoding="utf-8")
+        src = self.repo / "src"
+        aliases = {"current": "../private", "route": "[ID]", "other": "i", "meta": "../.jj",
+                   "loop": "link", "safe": "protected.txt", "next": "current", "up": ".."}
+        for name, target in aliases.items():
+            (src / name).symlink_to(target)
+        commit_paths(self.repo, "Aliases", "src")
+        for name in aliases:
+            (src / name).unlink()
+        for target, error in (("CURRENT/data", "outside allowed"), ("next/data", "outside allowed"),
+                              ("route/page", "Protected path"), ("other/page", "Protected path"),
+                              ("meta/repo", "Managed metadata"), ("loop", "cycle"), ("safe", ""),
+                              ("up/../data", "Symlink escapes"), ("missing/data", "Unresolved")):
+            with self.subTest(target=target):
+                (src / "link").symlink_to(target)
+                command(self.repo, "add", "src/link")
+                (src / "link").unlink()
+                result = subprocess.run([hook], cwd=src, env=_git.git_env(), capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(bool(error)), result.stderr)
+                self.assertIn(error, result.stderr)
+
     def test_pre_commit_checks_staged_symlink_target(self):
         hook = Path(__file__).resolve().parents[2] / "boxes/worktree_occ/hooks/pre-commit"
         scope = self.repo / ".task-tmp/scope.json"
@@ -113,19 +138,22 @@ class WorktreeOccExam(OccTestBase):
             self.assertEqual(_git.head(item["wt_real"]), run["base_sha"])
 
     def test_host_audit_rejects_out_of_scope_protected_large_and_escaping_files(self):
+        (self.repo / "src/current").symlink_to("../private")
+        commit_paths(self.repo, "Existing link", "src/current")
+
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
             name = {"outside": "base.txt", "protected": "src/protected.txt",
-                    "large": "src/big.bin", "escape": "src/link"}[sid]
-            if sid == "escape":
-                (Path(request.cwd) / name).symlink_to("../../outside")
+                    "large": "src/big.bin", "escape": "src/link", "indirect": "src/link"}[sid]
+            if sid in ("escape", "indirect"):
+                (Path(request.cwd) / name).symlink_to("../../outside" if sid == "escape" else "current/data")
             else:
                 self.write_content(request, name, b"x" * (2 * 1024 * 1024 + 1 if sid == "large" else 42))
             return complete(request, name)
 
         engine = WorktreeOccEngine(worker)
         cases = {"outside": "outside allowed", "protected": "Protected path",
-                 "large": "exceeds 2 MiB", "escape": "Symlink escapes"}
+                 "large": "exceeds 2 MiB", "escape": "Symlink escapes", "indirect": "Unresolved symlink"}
         self.init(engine, *cases)
         with self.verifier(side_effect=self.verify_output) as execute:
             for sid, message in cases.items():

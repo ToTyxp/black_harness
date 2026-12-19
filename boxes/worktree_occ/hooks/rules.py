@@ -1,5 +1,6 @@
 """Scope, blob and commit rules shared by the hooks and the host audit."""
 
+from functools import lru_cache
 import posixpath
 import re
 
@@ -31,7 +32,7 @@ def raw_changes(output):
         yield next(fields).decode(errors="surrogateescape"), mode, oid
 
 
-def check_changes(changes, scope, git):
+def check_changes(changes, scope, git, *, staged=False):
     changes = tuple(changes)
     blobs = {}
     for path, mode, oid in changes:
@@ -43,15 +44,90 @@ def check_changes(changes, scope, git):
     for oid, size in read_blob_sizes(blobs, git).items():
         if size > MAX_BLOB_BYTES:
             raise ValueError(f"Git blob exceeds 2 MiB: {blobs[oid]}")
-    for path, mode, oid in changes:
-        if mode == b"120000":
-            target = git("cat-file", "blob", oid.decode("ascii")).decode(errors="surrogateescape")
-            if not target or len(target) > 4096 or "\0" in target or target.startswith(("/", "~")):
-                raise ValueError(f"Symlink escapes the checkout: {path}")
-            joined = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-            if joined == ".." or joined.startswith("../"):
-                raise ValueError(f"Symlink escapes the checkout: {path}")
-            check_path(joined, scope)
+
+    @lru_cache(maxsize=128)
+    def read_target(oid):
+        return git("cat-file", "blob", oid.decode("ascii")).decode(errors="surrogateescape")
+
+    links = [(path, oid) for path, mode, oid in changes if mode == b"120000"]
+    if links:
+        entries = _link_entries(changes, git, staged)
+        for path, oid in links:
+            _check_link(path, oid, entries, scope, read_target, staged)
+
+
+def _index_entries(git):
+    for row in git("ls-files", "--stage", "--full-name", "-z", "--", ":/").split(b"\0"):
+        if not row:
+            continue
+        header, name = row.split(b"\t", 1)
+        mode, oid, stage = header.split()
+        if stage != b"0":
+            raise ValueError("Unmerged index entry")
+        yield name.decode(errors="surrogateescape"), mode, oid
+
+
+def _link_entries(changes, git, staged):
+    # Host audits supply a frozen delta. Their checkout index is unrelated.
+    entries = {}
+    for path, mode, oid in (_index_entries(git) if staged else changes):
+        if mode == b"000000":
+            continue
+        key = fold(path)
+        if key in entries:
+            raise ValueError(f"Ambiguous symlink resolution: {path}")
+        entries[key] = mode, oid
+        # A changed descendant proves this prefix is a directory.
+        parent = posixpath.dirname(key)
+        while parent:
+            if parent in entries:
+                if entries[parent][0] != b"040000":
+                    raise ValueError(f"Ambiguous symlink resolution: {path}")
+                break
+            entries[parent] = b"040000", None
+            parent = posixpath.dirname(parent)
+    return entries
+
+
+def _check_link(path, oid, entries, scope, read_target, staged):
+    parts = path.split("/")[:-1]
+    pending = []
+    for _ in range(40):
+        target = read_target(oid)
+        if not target or len(target) > 4096 or "\0" in target or target.startswith(("/", "~")):
+            raise ValueError(f"Symlink escapes the checkout: {path}")
+        pending.extend(reversed(target.split("/")))
+        joined = posixpath.normpath("/".join([*parts, *reversed(pending)]))
+        if joined == ".." or joined.startswith("../"):
+            raise ValueError(f"Symlink escapes the checkout: {path}")
+        check_path(joined, scope)
+        # Expand each link before processing any subsequent '..' component.
+        while pending:
+            part = pending.pop()
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not parts:
+                    raise ValueError(f"Symlink escapes the checkout: {path}")
+                parts.pop()
+                continue
+            current = repo_path("/".join([*parts, part]))
+            if is_metadata_path(current) or matches_path_globs(current, scope["protected"]):
+                raise ValueError(f"Protected path: {current}")
+            entry = entries.get(fold(current))
+            if entry is None:
+                if not staged or pending:
+                    raise ValueError(f"Unresolved symlink target: {current}")
+            elif entry[0] == b"120000":
+                oid = entry[1]
+                break
+            elif entry[0] == b"160000" or (pending and entry[0] != b"040000"):
+                raise ValueError(f"Invalid symlink traversal: {current}")
+            parts.append(part)
+        else:
+            check_path("/".join(parts), scope)
+            return
+    raise ValueError(f"Symlink cycle or too many links: {path}")
 
 
 def read_blob_sizes(blobs, git):

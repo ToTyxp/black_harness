@@ -52,6 +52,13 @@ class _LeaseKernelBase(OccTestBase):
 
 
 class LeaseAdmissionExam(_LeaseKernelBase):
+    def test_folded_question_marks_conflict_in_batch_and_with_active_lease(self):
+        wildcard = spec("wild", "tests/test_??.py")
+        exact = spec("exact", "tests/test_é.py")
+        self.check_error("SCOPE_CONFLICT", self.submit, "batch", wildcard, exact)
+        self.submit("first", exact)
+        self.check_error("SCOPE_CONFLICT", self.submit, "second", wildcard)
+
     def test_concurrent_replay_is_atomic_for_the_whole_batch(self):
         with ThreadPoolExecutor(2) as pool:
             futures = [pool.submit(self.submit, "same", spec("one"), spec("two")) for _ in range(2)]

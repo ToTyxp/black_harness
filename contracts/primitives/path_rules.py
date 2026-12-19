@@ -232,10 +232,13 @@ def _tokens(pattern):
     return tuple(tokens)
 
 
-def _component(value, pattern):
-    tokens = _tokens(unicodedata.normalize("NFC", pattern))
+def _component(value, pattern, protection):
     text = fold(value)
-    if not any(isinstance(token, _Class) or token == "?" for token in tokens):
+    if text == fold(pattern):
+        return True
+    tokens = _tokens(unicodedata.normalize("NFC", pattern))
+    # Ownership counts folded code points. Protection also supports unit globs.
+    if not any(isinstance(token, _Class) or (protection and token == "?") for token in tokens):
         return _wildcard(text, tokens)
     # Class boundaries follow canonical units, literals compare as folded runs.
     units = {}
@@ -246,14 +249,14 @@ def _component(value, pattern):
     return _wildcard(text, tokens, units)
 
 
-def matches(path: str, pattern: str) -> bool:
+def matches(path: str, pattern: str, *, protection: bool = False) -> bool:
     parts = path.split("/")
     offsets = {0}
     for component in pattern.split("/"):
         if component == "**":
             offsets = set(range(min(offsets), len(parts) + 1))
         else:
-            offsets = {i + 1 for i in offsets if i < len(parts) and _component(parts[i], component)}
+            offsets = {i + 1 for i in offsets if i < len(parts) and _component(parts[i], component, protection)}
         if not offsets:
             return False
     return len(parts) in offsets
@@ -261,4 +264,4 @@ def matches(path: str, pattern: str) -> bool:
 
 def matches_path_globs(path: str, patterns) -> bool:
     repo_path(path)
-    return any(matches(path, pattern) for pattern in scope_patterns(patterns))
+    return any(matches(path, pattern, protection=True) for pattern in scope_patterns(patterns))
