@@ -71,7 +71,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             check=check,
         )
 
-    def test_review_policy_and_engine_are_required_except_on_historical_rollback(self) -> None:
+    def test_review_policy_and_engine_are_required_on_historical_rollback(self) -> None:
         snapshot = build_release_snapshot(self.release_repo, self.tmp / "releases", self.first_release, from_git=True)
         runtime = snapshot / "bbx-runtime"
         policy = runtime / "review-policy.json"
@@ -94,7 +94,8 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             if path != engine:
                 with self.assertRaisesRegex(ValueError, "Missing release file"):
                     validate_release_snapshot(snapshot, rollback=True)
-        validate_release_snapshot(snapshot, rollback=True)
+        with self.assertRaisesRegex(ValueError, "review_contract.py"):
+            validate_release_snapshot(snapshot, rollback=True)
         with self.assertRaisesRegex(ValueError, "review_contract.py"):
             validate_release_snapshot(snapshot)
 
@@ -181,7 +182,8 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         policy = snapshot / "bbx-runtime/guard-policy.json"
         data = json.loads(policy.read_bytes())
         self.assertNotIn("deputy_bbx", data["host_roles"])
-        validate_release_snapshot(snapshot, rollback=True)
+        with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
+            validate_release_snapshot(snapshot, rollback=True)
         with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
             validate_release_snapshot(snapshot)
 
@@ -195,7 +197,8 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
     def _build_pre_guard_snapshot(self, rel_dir: Path, sha: str) -> Path:
         snapshot = self._build_historical_snapshot(rel_dir, sha)
         self.assertFalse((snapshot / "bbx-runtime/guard-policy.json").exists())
-        validate_release_snapshot(snapshot, rollback=True)
+        with self.assertRaisesRegex(ValueError, "guard-policy.json"):
+            validate_release_snapshot(snapshot, rollback=True)
         with self.assertRaisesRegex(ValueError, "guard-policy.json"):
             validate_release_snapshot(snapshot)
         return snapshot
@@ -208,8 +211,10 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         snapshot = self._build_pre_guard_snapshot(releases, sha)
         self.assertTrue((snapshot / "bbx-runtime/review-policy.json").is_file())
         self._run_publisher(releases, "--target-sha", self.first_release)
-        self._run_publisher(releases, "--rollback", sha)
-        self.assertEqual((releases / "current").resolve(), snapshot)
+        rejected = self._run_publisher(releases, "--rollback", sha, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("guard-policy.json", rejected.stderr)
+        self.assertEqual((releases / "current").resolve(), releases / self.first_release)
 
     def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
         sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
@@ -249,9 +254,9 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertTrue((self.publish_cfg / ".pool-launch.lock").is_file())
         self.assertFalse(default_launch_lock.exists())
 
-    def test_rollback_preserves_custom_pool_in_pre_rename_mcp_snapshot(self) -> None:
+    def test_rollback_preserves_custom_pool_with_legacy_config_lookup(self) -> None:
         rel_dir = self.publish_root / "releases"
-        legacy_snapshot = self._build_pre_rename_snapshot(rel_dir)
+        legacy_snapshot = build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
         self._run_publisher(rel_dir, "--target-sha", self.first_release)
 
         current = rel_dir / "current"

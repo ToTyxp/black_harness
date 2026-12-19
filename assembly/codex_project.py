@@ -1,10 +1,10 @@
 """Project hook definitions shared by the installer and the local Codex host."""
 
-import json
 from pathlib import Path
 import shlex
 
 from assembly._defaults import CODEX_GUARD_TIMEOUT_SEC, HOOK_TIMEOUT_SEC
+from contracts.primitives.json_strict import loads_strict
 
 HOOKS = ".codex/hooks.json"
 ENTRY = "bbx-runtime/assembly/codex_hook.py"
@@ -23,13 +23,6 @@ def project_hooks(repo: Path, current: Path) -> dict:
         },
         "PreToolUse": group("PreToolUse", CODEX_GUARD_TIMEOUT_SEC),
     }
-
-
-def _unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError("Duplicate key in hooks.json")
-    return obj
 
 
 def installed(hooks: dict, groups: dict) -> bool:
@@ -54,7 +47,7 @@ def installed(hooks: dict, groups: dict) -> bool:
 
 
 def parse_config(raw: bytes | None) -> dict:
-    config = {} if raw is None else json.loads(raw, object_pairs_hook=_unique_object)
+    config = {} if raw is None else loads_strict(raw)
     if not isinstance(config, dict) or not isinstance(config.get("hooks", {}), dict):
         raise ValueError("Invalid hook configuration")
     return config

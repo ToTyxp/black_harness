@@ -4,26 +4,27 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import fcntl
-import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
-from assembly.bbx_mcp import _read_contract_version
-from boxes.security_guard import RELEASE_RULE_FILES
 from contracts.cli_contract import MCP_HOST_TIMEOUT_SEC
 from contracts.guard_contract import GUARD_POLICY_PATH, load_guard_policy
 from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
+from contracts.primitives.json_strict import dumps_strict
 from contracts.review_contract import REVIEW_POLICY_PATH, load_review_policy
 from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
-RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger", "review_engine")
+RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger", "review_engine", "agy_relay")
+RUNTIME_MODULES = (
+    "__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "bbx_job_host.py", "runtime_hook.py",
+    "_defaults.py", "confirmation.py", "codex_project.py", "codex_hook.py",
+)
 RETIRED_POSTHOC_SOURCE_PATHS = (
     "boxes/posthoc_steward", "boxes/arch_atlas", "contracts/atlas_contract.py", "assembly/steward_cli.py",
 )
@@ -209,13 +210,13 @@ def build_release_snapshot(
                 for sub in ("bin", "runtime", "hooks", "boxes"):
                     (rt_dir / sub).mkdir(parents=True, exist_ok=True)
                 (rt_dir / "plugin.json").write_text(
-                    json.dumps(RUNTIME_PLUGIN_JSON, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    dumps_strict(RUNTIME_PLUGIN_JSON, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
                 (rt_dir / "hooks.json").write_text(
-                    json.dumps(RUNTIME_HOOKS_JSON, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    dumps_strict(RUNTIME_HOOKS_JSON, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
                 )
                 (rt_dir / "mcp_config.json").write_text(
-                    json.dumps(RUNTIME_MCP_CONFIG, indent=2) + "\n", encoding="utf-8"
+                    dumps_strict(RUNTIME_MCP_CONFIG, indent=2) + "\n", encoding="utf-8"
                 )
                 for name in (MODEL_POLICY_PATH.name, REVIEW_POLICY_PATH.name, GUARD_POLICY_PATH.name):
                     policy = src_root / name
@@ -227,22 +228,11 @@ def build_release_snapshot(
                 (rt_dir / "boxes" / "__init__.py").write_text('"""Exported runtime boxes."""\n', encoding="utf-8")
                 for box in RUNTIME_BOXES:
                     _copy_clean_tree(src_root / "boxes" / box, rt_dir / "boxes" / box)
-                if (src_root / "boxes/agy_relay").is_dir():
-                    _copy_clean_tree(src_root / "boxes/agy_relay", rt_dir / "boxes/agy_relay")
                 (rt_dir / "assembly").mkdir(parents=True, exist_ok=True)
-                for mod in ("__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "bbx_job_host.py",
-                            "runtime_hook.py"):
+                for mod in RUNTIME_MODULES:
                     if not (src_root / "assembly" / mod).is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing assembly/{mod} in {oid}")
                     shutil.copyfile(src_root / "assembly" / mod, rt_dir / "assembly" / mod)
-                # Historical V10 trees can carry defaults inline.
-                defaults = src_root / "assembly" / "_defaults.py"
-                if defaults.is_file():
-                    shutil.copyfile(defaults, rt_dir / "assembly" / defaults.name)
-                for name in ("confirmation.py", "codex_project.py", "codex_hook.py"):
-                    source = src_root / "assembly" / name
-                    if source.is_file():
-                        shutil.copyfile(source, rt_dir / "assembly" / name)
                 _copy_clean_tree(src_root / "boxes" / "worktree_occ" / "hooks", rt_dir / "hooks")
 
                 bin_bbx = rt_dir / "bin" / "bbx"
@@ -250,10 +240,11 @@ def build_release_snapshot(
                 bin_mcp = rt_dir / "bin" / "bbx-mcp"
                 bin_mcp.write_text(MCP_WRAPPER, encoding="utf-8")
                 manager = src_root / "scripts" / "codex-mode.py"
-                if manager.is_file():
-                    installed = rt_dir / "bin" / "bbx-codex-mode"
-                    shutil.copyfile(manager, installed)
-                    executables.add(installed.resolve())
+                if not manager.is_file():
+                    raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing scripts/codex-mode.py in {oid}")
+                installed = rt_dir / "bin" / "bbx-codex-mode"
+                shutil.copyfile(manager, installed)
+                executables.add(installed.resolve())
                 hook_entry = rt_dir / "runtime" / "runtime_hook.py"
                 hook_entry.write_text(HOOK_WRAPPER, encoding="utf-8")
 
@@ -288,25 +279,6 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
-def _historical_guard_rules(runtime: Path) -> set[str]:
-    # Resolve sibling imports without running contracts/__init__.py and its CLI imports.
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-S", "-c",
-         "import json, sys, types; from pathlib import Path; "
-         "sys.path.insert(0, sys.argv[1]); "
-         "contracts = types.ModuleType('contracts'); "
-         "contracts.__path__ = [str(Path(sys.argv[1]) / 'contracts')]; "
-         "sys.modules['contracts'] = contracts; "
-         "from contracts.guard_contract import load_guard_policy; "
-         "print(json.dumps(load_guard_policy().host_confirmation.release_rule_files))",
-         str(runtime.resolve())],
-        capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise ValueError(f"Invalid historical guard-policy.json: {result.stderr.strip()}")
-    return set(json.loads(result.stdout))
-
-
 def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
@@ -328,30 +300,19 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
                 raise ValueError(f"Writable entry forbidden inside immutable snapshot: {entry}")
 
     runtime = root / "bbx-runtime"
-    version = _read_contract_version(runtime / "bin/bbx")
-    historical = rollback and version is not None and version.startswith(("10.", "11."))
-    guard_contract = runtime / "contracts/guard_contract.py"
-    guard_policy = runtime / GUARD_POLICY_PATH.name
-    if not guard_contract.is_file():
-        raise ValueError(f"Missing release file: {guard_contract.relative_to(root)}")
-    # Only a rollback to a contract predating the policy may omit it.
-    if rollback and not guard_policy.exists():
-        source = guard_contract.read_text(encoding="utf-8")
-        if "GUARD_POLICY_VERSION" in source or "load_guard_policy" in source:
-            raise ValueError(f"Missing release file: {guard_policy.relative_to(root)}")
-        expected_rules = set(RELEASE_RULE_FILES)
-    else:
-        if not guard_policy.is_file():
-            raise ValueError(f"Missing release file: {guard_policy.relative_to(root)}")
-        if historical:
-            expected_rules = _historical_guard_rules(runtime)
-        else:
-            expected_rules = set(load_guard_policy(guard_policy).host_confirmation.release_rule_files)
+    for contract, policy in (
+        ("guard_contract.py", GUARD_POLICY_PATH),
+        ("model_policy.py", MODEL_POLICY_PATH),
+        ("review_contract.py", REVIEW_POLICY_PATH),
+    ):
+        for entry in (runtime / "contracts" / contract, runtime / policy.name):
+            if not entry.is_file():
+                raise ValueError(f"Missing release file: {entry.relative_to(root)}")
+    expected_rules = set(load_guard_policy(runtime / GUARD_POLICY_PATH.name).host_confirmation.release_rule_files)
+    load_model_policy(runtime / MODEL_POLICY_PATH.name)
+    load_review_policy(runtime / REVIEW_POLICY_PATH.name)
 
     for bundle in ("bbx-conductor", "bbx-observer"):
-        # Historical observer snapshots may include a Python query helper.
-        if rollback and bundle == "bbx-observer":
-            continue
         if any((root / bundle).rglob("*.py")):
             raise ValueError(f"{bundle} snapshot must contain zero Python files")
     rules_dir = root / "bbx-conductor/rules"
@@ -359,53 +320,18 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
     if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
 
-    for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/assembly/bbx_mcp.py"):
+    for relative in (
+        "bbx-runtime/mcp_config.json",
+        *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
+        *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),
+        "bbx-runtime/boxes/review_engine/engine.py",
+        "bbx-conductor/agents/bbx-relay.md", "bbx-conductor/prompts/CODEX.md",
+    ):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
 
-    # Only a historical V10 CLI may be rolled back without a detached job host.
-    if not (rollback and version and version.startswith("10.")):
-        if not (runtime / "assembly/bbx_job_host.py").is_file():
-            raise ValueError("Missing release file: bbx-runtime/assembly/bbx_job_host.py")
-    # Pre-policy V10 snapshots contain neither file. A partial pair is always invalid.
-    contract = runtime / "contracts/model_policy.py"
-    policy = runtime / MODEL_POLICY_PATH.name
-    if not rollback or contract.exists() or policy.exists():
-        for entry in (contract, policy):
-            if not entry.is_file():
-                raise ValueError(f"Missing release file: {entry.relative_to(root)}")
-        if historical:
-            # Historical model policies use the validator bundled with the immutable snapshot.
-            result = subprocess.run(
-                [sys.executable, "-I", "-B", "-S", "-c",
-                 "import runpy, sys; from pathlib import Path; "
-                 "runpy.run_path(sys.argv[1])['load_model_policy'](Path(sys.argv[2]))",
-                 str(contract), str(policy)],
-                capture_output=True, text=True,
-            )
-            if result.returncode:
-                raise ValueError(f"Invalid historical model-policy.json: {result.stderr.strip()}")
-        else:
-            load_model_policy(policy)
-
-    review_contract = runtime / "contracts/review_contract.py"
-    review_policy = runtime / REVIEW_POLICY_PATH.name
-    engine = runtime / "boxes/review_engine"
-    # Historical releases predate the entire review package.
-    if not rollback or review_contract.exists() or review_policy.exists() or engine.exists():
-        for entry in (review_contract, review_policy, engine / "__init__.py", engine / "engine.py"):
-            if not entry.is_file():
-                raise ValueError(f"Missing release file: {entry.relative_to(root)}")
-        load_review_policy(review_policy)
-
-    if (root / "bbx-runtime/bin/bbx-codex-mode").is_file():
-        for relative in ("bbx-runtime/assembly/codex_hook.py", "bbx-runtime/assembly/codex_project.py",
-                         "bbx-runtime/assembly/confirmation.py", "bbx-runtime/boxes/agy_relay/__init__.py",
-                         "bbx-conductor/agents/bbx-relay.md", "bbx-conductor/prompts/CODEX.md"):
-            if not (root / relative).is_file():
-                raise ValueError(f"Missing Codex release file: {relative}")
-
     expected_execs = (
+        "bbx-runtime/bin/bbx-codex-mode",
         "bbx-runtime/bin/bbx",
         "bbx-runtime/bin/bbx-mcp",
         "bbx-runtime/runtime/runtime_hook.py",
