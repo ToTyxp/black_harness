@@ -22,7 +22,7 @@ from ._cli_mcp import (
     MCP_SERVER_KEY as MCP_SERVER_KEY,
     MCP_SHUTDOWN_GRACE_SEC as MCP_SHUTDOWN_GRACE_SEC,
     MCP_TOOL_PREFIX as MCP_TOOL_PREFIX,
-    RUNS_HOME_SUBDIR as RUNS_HOME_SUBDIR,
+    derive_mcp_timeouts as derive_mcp_timeouts,
     build_mcp_tool_schemas as build_mcp_tool_schemas,
     extract_mcp_host_path_access as extract_mcp_host_path_access,
     extract_mcp_verify_cmds as extract_mcp_verify_cmds,
@@ -38,7 +38,13 @@ from ._cli_options import (
     validate_bbx_decoded_options as validate_bbx_decoded_options,
     validate_bbx_subcommand_options as validate_bbx_subcommand_options,
 )
+from .receipt_contract import (
+    compact_submit_result as compact_submit_result,
+    encode_cli_receipt as encode_cli_receipt,
+    restore_submit_result as restore_submit_result,
+)
 from contracts.policies.model_policy import VALID_REASONING_EFFORTS as VALID_REASONING_EFFORTS
+from contracts.primitives.runtime_env import RUNS_HOME_SUBDIR as RUNS_HOME_SUBDIR
 
 # The MCP bridge reads this literal from the target runtime snapshot.
 CLI_CONTRACT_VERSION = "12.0"

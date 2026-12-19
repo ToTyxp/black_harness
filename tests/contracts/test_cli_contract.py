@@ -13,6 +13,7 @@ from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
     MCP_CALL_TIMEOUT_SEC,
+    MCP_CHILD_TERM_GRACE_SEC,
     MCP_CORE_SUBCOMMANDS,
     MCP_HOST_TIMEOUT_SEC,
     MCP_RECOVERY_SUBCOMMANDS,
@@ -20,6 +21,7 @@ from contracts.cli.cli_contract import (
     build_bbx_parser,
     build_mcp_tool_schemas,
     decode_bbx_namespace,
+    derive_mcp_timeouts,
     extract_mcp_host_path_access,
     extract_mcp_verify_cmds,
     mcp_args_to_cli_argv,
@@ -366,6 +368,15 @@ class CliContractTests(unittest.TestCase):
 
 
 class McpContractTests(unittest.TestCase):
+    def test_timeout_derivation(self):
+        self.assertEqual(derive_mcp_timeouts(600, 300), (930, 960))
+        self.assertEqual(derive_mcp_timeouts(600.01), (931, 961))
+        self.assertEqual(derive_mcp_timeouts(1, 2), (33, 63))
+        self.assertEqual(MCP_CHILD_TERM_GRACE_SEC, 5.0)
+        for turn, verify in ((True, 300), (0, 300), (float("inf"), 300), (600, False)):
+            with self.assertRaises(ValueError):
+                derive_mcp_timeouts(turn, verify)
+
     def test_bridge_budget_fits_one_serial_round(self):
         # Review runs a gate and a model turn. Wait reserves time for merged-tree verification.
         self.assertGreater(VERIFY_TIMEOUT_SEC, 0)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
@@ -12,7 +12,8 @@ from ._cli_options import (
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
-from contracts.policies.model_policy import WORKER_REASONING_EFFORTS
+from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
+from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 from vocab import DELEGATION_BRANCH_SEP, BbxError
 
 MCP_SERVER_KEY = "bbx"
@@ -23,16 +24,26 @@ MCP_CORE_SUBCOMMANDS = (
 )
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
-# The host must leave time for the bridge to enforce its own call deadline.
-MCP_CALL_TIMEOUT_SEC = 930
-MCP_HOST_TIMEOUT_SEC = 960
+MCP_BRIDGE_HEADROOM_SEC = 30
+MCP_HOST_HEADROOM_SEC = 30
+
+
+def derive_mcp_timeouts(turn_sec: float, verify_sec: int = VERIFY_TIMEOUT_SEC) -> tuple[int, int]:
+    """Allow one turn and verification, then separate bridge and host shutdown margins."""
+    if (type(turn_sec) not in (float, int) or not isfinite(turn_sec) or turn_sec <= 0
+            or type(verify_sec) is not int or verify_sec <= 0):
+        raise ValueError("Expected positive turn and verification timeouts")
+    call = ceil(turn_sec) + verify_sec + MCP_BRIDGE_HEADROOM_SEC
+    return call, call + MCP_HOST_HEADROOM_SEC
+
+
+MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC = derive_mcp_timeouts(DEFAULT_TURN_TIMEOUT_SEC)
 MCP_SHUTDOWN_GRACE_SEC = 5
-MCP_CHILD_TERM_GRACE_SEC = 0.5
+MCP_CHILD_TERM_GRACE_SEC = 5.0
 MCP_IO_POLL_SEC = 0.1
 MCP_OUTPUT_LIMIT_BYTES = 1_048_576
 MCP_PREVIEW_BYTES = 16_384
 MCP_METADATA_VALUE_BYTES = 8_192
-RUNS_HOME_SUBDIR = ".gemini-codex-runs"
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "

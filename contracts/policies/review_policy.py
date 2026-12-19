@@ -45,8 +45,15 @@ class ReviewReportSchemaSpec:
 
 
 @dataclass(frozen=True)
+class RepairBudget:
+    window_rounds: int
+    branch_max_rounds: int
+
+
+@dataclass(frozen=True)
 class ReviewPolicy:
     schema_version: int
+    repair_budget: RepairBudget
     preflight: ReviewPreflightPolicy
     modes: Mapping[str, ReviewModeSpec]
     report_schema: ReviewReportSchemaSpec
@@ -64,9 +71,21 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
     except (OSError, ValueError) as exc:
         raise ValueError(f"Failed to load review policy {path}: {exc}") from exc
 
-    root = check_keys(data, {"schema_version", "preflight", "modes", "report_schema"}, "review policy root")
+    root = check_keys(
+        data, {"schema_version", "repair_budget", "preflight", "modes", "report_schema"}, "review policy root",
+    )
     if type(root["schema_version"]) is not int or root["schema_version"] != 1:
         raise ValueError("Unsupported review policy schema_version")
+
+    raw_budget = check_keys(
+        root["repair_budget"], {"window_rounds", "branch_max_rounds"}, "review policy repair_budget",
+    )
+    repair_budget = RepairBudget(
+        window_rounds=_positive_int(raw_budget["window_rounds"], "repair_budget.window_rounds"),
+        branch_max_rounds=_positive_int(raw_budget["branch_max_rounds"], "repair_budget.branch_max_rounds"),
+    )
+    if repair_budget.window_rounds > repair_budget.branch_max_rounds:
+        raise ValueError("Invalid review policy repair_budget: window exceeds branch limit")
 
     raw_pre = check_keys(
         root["preflight"],
@@ -137,6 +156,7 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
     )
     return ReviewPolicy(
         schema_version=root["schema_version"],
+        repair_budget=repair_budget,
         preflight=preflight,
         modes=MappingProxyType(modes),
         report_schema=report_schema,

@@ -81,8 +81,15 @@ class RpcRoleSandboxPolicy:
 
 
 @dataclass(frozen=True)
+class GuardLimits:
+    max_blob_bytes: int
+    nested_shell_max_depth: int
+
+
+@dataclass(frozen=True)
 class GuardPolicy:
     schema_version: int
+    limits: GuardLimits
     paths: GuardPathsPolicy
     host_confirmation: HostConfirmationPolicy
     host_roles: HostRolesPolicy
@@ -110,11 +117,19 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
 
     root = check_keys(
         data,
-        {"schema_version", "paths", "host_confirmation", "host_roles", "sandboxes", "rpc_roles"},
+        {"schema_version", "limits", "paths", "host_confirmation", "host_roles", "sandboxes", "rpc_roles"},
         "guard policy root",
     )
     if type(root["schema_version"]) is not int or root["schema_version"] != GUARD_POLICY_VERSION:
         raise ValueError("Unsupported guard policy schema_version")
+
+    raw_limits = check_keys(
+        root["limits"], {"max_blob_bytes", "nested_shell_max_depth"}, "guard policy limits",
+    )
+    for key, value in raw_limits.items():
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Invalid guard policy limits.{key}: expected positive integer")
+    limits = GuardLimits(**raw_limits)
 
     raw_paths = check_keys(
         root["paths"],
@@ -290,6 +305,7 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
 
     return GuardPolicy(
         schema_version=root["schema_version"],
+        limits=limits,
         paths=paths,
         host_confirmation=host_confirmation,
         host_roles=host_roles,

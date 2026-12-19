@@ -9,10 +9,10 @@ from contracts.cli.cli_contract import (
     MCP_SHUTDOWN_GRACE_SEC as MCP_SHUTDOWN_GRACE_SEC,
     RUNS_HOME_SUBDIR as RUNS_HOME_SUBDIR,
 )
+from contracts.primitives.runtime_env import runtime_dirs
 
-DEFAULT_LOG_DIR = f"~/{RUNS_HOME_SUBDIR}/logs"
-DEFAULT_CONFIG_DIR = "~/.config/bbx-runtime"
+DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR = runtime_dirs({})
 
 HOOK_TIMEOUT_SEC = 10
 CONFIRM_TIMEOUT_SEC = 90
-CODEX_GUARD_TIMEOUT_SEC = 110
+CODEX_GUARD_TIMEOUT_SEC = CONFIRM_TIMEOUT_SEC + 20

@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEASE_RULE_FILES, SecurityGuard
 from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY
 from contracts.cli.cli_contract import BBX_SUBCOMMANDS, MCP_EXPOSED_SUBCOMMANDS, mcp_args_to_cli_argv, mcp_tool_name
-from contracts.policies.guard_policy import get_guard_policy
+from contracts.policies.guard_policy import GUARD_POLICY_PATH, GuardLimits, get_guard_policy, load_guard_policy
 from contracts.ports.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, HostToolRequest, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL,
     RPC_PERMISSIONS_APPROVAL, RpcApprovalRequest, SecurityGuardPort, SubagentLock, TurnSandboxPolicy,
@@ -28,6 +28,20 @@ from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, BranchCo
 from tests.assembly.fixtures import git, init_repo
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
+
+
+class GuardLimitsTests(unittest.TestCase):
+    def test_limits_require_exact_positive_integers(self):
+        self.assertEqual(get_guard_policy().limits, GuardLimits(2097152, 3))
+        path = Path(self.enterContext(TemporaryDirectory())) / "policy.json"
+        policy = json.loads(GUARD_POLICY_PATH.read_bytes())
+        for field in ("max_blob_bytes", "nested_shell_max_depth"):
+            for value in (True, 0, -1, 1.5, "1"):
+                with self.subTest(field=field, value=value):
+                    limits = {**policy["limits"], field: value}
+                    path.write_text(json.dumps({**policy, "limits": limits}))
+                    with self.assertRaisesRegex(ValueError, f"limits.{field}"):
+                        load_guard_policy(path)
 
 
 class _SecurityGuardTestCase(unittest.TestCase):

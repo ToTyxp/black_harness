@@ -1,5 +1,9 @@
 {
   "schema_version": 1,
+  "limits": {
+    "max_blob_bytes": 2097152,
+    "nested_shell_max_depth": 3
+  },
   "paths": {
     "credential_roots": ["~/.ssh", "~/.aws", "~/.netrc"],
     "credential_filenames": ["auth.json", ".netrc"],

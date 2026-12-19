@@ -8,6 +8,7 @@ import subprocess
 from typing import NamedTuple
 
 from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
+from contracts.primitives.runtime_env import clean_git_env
 from vocab import MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
 from ._state import State
@@ -31,7 +32,7 @@ class WorktreeEntry(NamedTuple):
 
 
 def git_env(extra=None):
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = clean_git_env()
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_GRAFT_FILE=os.devnull,
                GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     env.update(extra or {})

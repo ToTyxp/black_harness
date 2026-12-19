@@ -16,7 +16,7 @@ from boxes.review_engine.modes import choose_route
 from boxes.review_engine.preflight import preflight
 from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.ledger_contract import FactLedgerPort
-from contracts.policies.review_policy import REVIEW_POLICY_PATH, get_review_policy, load_review_policy
+from contracts.policies.review_policy import REVIEW_POLICY_PATH, RepairBudget, get_review_policy, load_review_policy
 from contracts.ports.review_contract import ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest
 from contracts.ports.runner_contract import CodexRunnerPort, TurnResult
 from contracts.ports.worktree_contract import (
@@ -96,6 +96,17 @@ class ReviewEngineExam(TestCase):
 
     def tree(self, *children, **overrides):
         return replace(self.review, merged_children=children, merged_children_chain_valid=True, **overrides)
+
+    def test_repair_budget(self):
+        self.assertEqual(get_review_policy().repair_budget, RepairBudget(2, 8))
+        path = self.root / "policy.json"
+        policy = json.loads(REVIEW_POLICY_PATH.read_bytes())
+        for window, maximum in ((True, 8), (0, 8), (2, 1), (2, 8.0), (2, "8")):
+            with self.subTest(window=window, maximum=maximum):
+                policy["repair_budget"] = {"window_rounds": window, "branch_max_rounds": maximum}
+                path.write_text(json.dumps(policy))
+                with self.assertRaisesRegex(ValueError, "repair_budget"):
+                    load_review_policy(path)
 
     def test_preflight_actions_reject_non_strings_as_value_errors(self):
         path = self.root / "policy.json"
