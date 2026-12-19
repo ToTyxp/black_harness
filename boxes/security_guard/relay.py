@@ -1,11 +1,11 @@
 """Constrain AGY relay turns to the exact squad launch or continuation requested."""
 
-import json
 from pathlib import Path
 from typing import Mapping
 
 from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, SessionIdentity
 from contracts.lead_contract import LEAD_TIERS, RELAY_RESUME, SQUAD_AGENT
+from contracts.primitives.json_strict import loads_strict
 from .policy import normalize_protected_globs, parse_session
 
 
@@ -15,7 +15,7 @@ def relay_verdict(req: HostToolRequest, identity: SessionIdentity,
     if identity.kind != "coordinator" or binding is None:
         return denied
     try:
-        request = json.loads(req.last_user_input)
+        request = loads_strict(req.last_user_input)
         action, prompt = request["bbx_relay"], request["lock"]
         lock = parse_session(HostToolRequest("invoke_subagent", last_user_input=prompt)).lock
         if not lock or lock.role != "squad_lead" or Path(lock.repo).resolve() != Path(req.cwd or req.workspace).resolve():

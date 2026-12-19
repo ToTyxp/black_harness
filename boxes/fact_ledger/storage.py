@@ -4,11 +4,12 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from datetime import date
 import fcntl
-import json
 import os
 from pathlib import Path
 import stat
 from typing import BinaryIO
+
+from contracts.primitives.json_strict import StrictJsonError, dumps_bytes_strict, loads_strict
 
 
 @contextmanager
@@ -103,8 +104,8 @@ def read_records(stream: BinaryIO, *, on_corrupt: Callable[[int], None] | None =
         if not line.endswith(b"\n"):
             break
         try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):
+            record = loads_strict(line)
+        except StrictJsonError:
             record = None
         if isinstance(record, dict):
             yield record
@@ -137,7 +138,7 @@ def sync_record_file(dir_fd: int, name: str) -> None:
 
 
 def append_record(dir_fd: int, name: str, record: dict) -> None:
-    payload = json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    payload = dumps_bytes_strict(record, separators=(",", ":")) + b"\n"
     with open_regular(dir_fd, name, os.O_CREAT | os.O_RDWR | os.O_APPEND) as fd:
         _truncate_tail(fd)
         remaining = memoryview(payload)

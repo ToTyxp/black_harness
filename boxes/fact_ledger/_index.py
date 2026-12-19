@@ -2,10 +2,10 @@
 
 from dataclasses import dataclass, field
 from hashlib import sha256
-import json
 import os
 from uuid import uuid4
 
+from contracts.primitives.json_strict import dumps_bytes_strict, loads_strict
 from vocab import EventId
 
 from .storage import daily_files, open_regular, read_records, sync_record_file
@@ -31,11 +31,11 @@ def _load(dir_fd: int, name: str) -> _DailyKeys | None:
         return None
     if checksum != sha256(payload).hexdigest().encode("ascii"):
         return None
-    return _DailyKeys(**json.loads(payload))
+    return _DailyKeys(**loads_strict(payload))
 
 
 def _save(dir_fd: int, name: str, index: _DailyKeys) -> None:
-    payload = json.dumps(vars(index), separators=(",", ":")).encode("ascii")
+    payload = dumps_bytes_strict(vars(index), separators=(",", ":"))
     temporary = f".keys-{uuid4().hex}.tmp"
     with open_regular(dir_fd, temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as fd:
         try:

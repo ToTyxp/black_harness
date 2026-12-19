@@ -701,6 +701,20 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(result["review_mode"], "trunk_final")
                 self.assertTrue(self.prompt()["scope"]["unreviewed_children"])
 
+    def test_poisoned_review_schema_fails_before_turn(self):
+        self.engine = replace(self.engine, prompts_dir=self.root)
+        (self.root / "CODE_REVIEW_PROMPT.md").write_text("Review", encoding="utf-8")
+        schema = self.root / "CODE_REVIEW_SCHEMA.json"
+        for raw, code in (('{"x":1,"x":2}', "DUPLICATE_KEY"), ('{"x":NaN}', "INVALID_JSON"),
+                          ('{"x":1e999}', "INVALID_JSON")):
+            with self.subTest(raw=raw):
+                schema.write_text(raw, encoding="utf-8")
+                with self.assertRaises(BbxError) as raised:
+                    self.run_review()
+                self.assertEqual((raised.exception.phase, raised.exception.code), ("review", code))
+        self.runner.run_turn.assert_not_called()
+        self.occ.commit_branch_review.assert_not_called()
+
     def test_report_shape_and_verdict_consistency_fail_before_archive(self):
         invalid = [
             [], {"verdict": "PASS", "intent_aligned": True}, {**PASS, "extra": 1}, {**PASS, "intent_aligned": 1},

@@ -150,6 +150,15 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
             with self.subTest(verdict=verdict):
                 self.assertEqual(verdict.rule, "guard:host." + rule)
 
+    def test_poisoned_transcript_overrides_positive_entry_evidence(self):
+        transcript = self.root / "transcript.jsonl"
+        request = HostToolRequest("read_file", transcript_path=str(transcript), last_user_input="Root request")
+        for field in ('"x":1,"x":2', '"x":NaN', '"x":1e999'):
+            with self.subTest(field=field):
+                transcript.write_text('{"type":"USER_INPUT","content":"Root request",' + field + '}\n',
+                                      encoding="utf-8")
+                self.assertEqual(self.guard.authenticate(request).kind, "untrusted")
+
     def test_authentication_uses_positive_transcript_or_entry_evidence(self):
         authenticate = self.guard.authenticate
         transcript = self.root / "transcript.jsonl"

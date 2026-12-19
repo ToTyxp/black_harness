@@ -50,6 +50,21 @@ class FactLedgerTests(unittest.TestCase):
         self.assertEqual(snapshot.corrupt_events, 3)
         self.assertEqual(snapshot.events, ({"action": "probe"}, {"action": "probe"}))
 
+    def test_poisoned_records_are_counted_once_and_skipped_by_queries(self):
+        self.events.mkdir(parents=True)
+        daily = self.events / "2026-01-01.jsonl"
+        daily.write_bytes(
+            b'{"repo_hash":"r","action":"first"}\n'
+            b'{"repo_hash":"r","x":1,"x":2}\n'
+            b'{"repo_hash":"r","x":NaN}\n'
+            b'{"repo_hash":"r","x":1e999}\n'
+            b'{"repo_hash":"r","action":"last"}\n'
+        )
+        snapshot = self.ledger.observer_snapshot()
+        self.assertEqual(snapshot.corrupt_events, 3)
+        self.assertEqual(snapshot.events, ({"action": "last"}, {"action": "first"}))
+        self.assertEqual(self.ledger.summarize_recent().total_events, 2)
+
     def test_observer_linked_worktree_includes_common_repo_and_limits_usage(self):
         repo, linked = self.root.parent / "repo", self.root.parent / "linked"
         init_repo(repo)

@@ -6,7 +6,6 @@ from collections import deque
 from collections.abc import Iterator
 from datetime import datetime, timezone
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -199,20 +198,19 @@ class FactLedger:
         hashes = _observer_hashes(repo)
         recent = []
         corrupt = 0
+
+        def count_corrupt(count: int) -> None:
+            nonlocal corrupt
+            corrupt += count
+
         with events_directory(self._log_dir) as dir_fd:
             if dir_fd is None:
                 return ObserverLedgerSnapshot()
             for name in reversed(list(daily_files(dir_fd))):
                 matches = deque(maxlen=limit - len(recent))
                 with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-                    for line in stream:
-                        if not line.endswith(b"\n"):
-                            break  # An append in progress is not a committed event.
-                        try:
-                            record = json.loads(line)
-                        except (ValueError, RecursionError):
-                            record = None
-                        if not isinstance(record, dict) or not isinstance(record.get("repo_hash"), str):
+                    for record in read_records(stream, on_corrupt=count_corrupt):
+                        if not isinstance(record.get("repo_hash"), str):
                             corrupt += 1
                             continue
                         if not hashes or record["repo_hash"] in hashes:
