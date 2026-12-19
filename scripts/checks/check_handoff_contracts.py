@@ -37,9 +37,9 @@ _COMMAND_EVIDENCE = {
 }
 # Separate literal prefixes so the regex engine can skip unrelated text.
 _STORAGE = (
-    ("worktree_occ", (), re.compile(r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b""")),
-    ("worktree_occ", (), re.compile(r"""git_dir\s*[/,]\s*["']bbx["']""")),
-    ("worktree_occ", (), re.compile(r"""common(?:_dir)?\s*[/,]\s*["']bbx["']""")),
+    ("worktree_occ", (".git",), re.compile(r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b""")),
+    ("worktree_occ", ("git_dir",), re.compile(r"""git_dir\s*[/,]\s*["']bbx["']""")),
+    ("worktree_occ", ("common",), re.compile(r"""common(?:_dir)?\s*[/,]\s*["']bbx["']""")),
     ("fact_ledger", ("events/", 'events"', "events'"), re.compile(
         r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
     ("codex_runner", ("pool-state.json", "codex-home", "turn-starts", "turn-stops"),
@@ -116,9 +116,15 @@ def _top_level_tree(source, file, pattern):
         return _declarations(source, file)
 
 
+# Classes without bases cannot declare a Protocol. Only their decorators
+# and names matter for receipt discovery.
+_PLAIN_CLASS = re.compile(r"^(class \w+:)[ \t]*\n((?:[ \t][^\n]*\n|\n)+)", re.M)
+
+
 def _contract_ports(source, file, receipts, returns):
     try:
-        tree = _declarations(source, file)
+        headers = _PLAIN_CLASS.sub(lambda m: m[1] + " ...\n" + "\n" * m[2].count("\n"), source)
+        tree = _declarations(headers, file)
     except SyntaxError:
         # A column-zero comment or literal can interrupt an indented body.
         tree = ast.parse(source, file)
@@ -147,7 +153,6 @@ _IMPORT_ALIAS = re.compile(r"\b(\w+)\s+as\s+(\w+)")
 _ASSIGNMENT_BLOCK = r"\w+[ \t]*[:=][^\n]*(?:\n[ \t#)}\]][^\n]*|(?=\n\n)\n)*"
 _ASSIGNMENT = re.compile(r"\n" + _ASSIGNMENT_BLOCK)
 _BINDING = re.compile(r"(?:^|[;:])[ \t]*" + _ASSIGNMENT_BLOCK, re.M)
-_TARGET = re.compile(r"(?:^|[;:=])[ \t]*(\w+)(?=[ \t]*[:=])", re.M)
 
 
 def _stub(match):
@@ -162,6 +167,12 @@ def _assembly_tree(source, file, markers):
     def relevant(block):
         return any(marker in block for marker in markers) or _RUNTIME_NAME.search(block)
 
+    def references_marker(node):
+        if isinstance(node, ast.Constant):
+            return node.value in markers
+        name = _name(node)
+        return name in markers or name in {"rt", "runtime", "container"}
+
     # Collect module bindings before filtering functions, including import
     # aliases declared after their callers. Always keep methods for self calls.
     source += "\n"
@@ -175,12 +186,26 @@ def _assembly_tree(source, file, markers):
     for name, alias in _IMPORT_ALIAS.findall(module):
         if name in markers:
             markers.add(alias)
-    # A module alias can be annotated, chained or continued across lines.
+    # Use syntax for candidate bindings. Continuations can resume at column
+    # zero, and keyword arguments inside a call are not module aliases.
     for binding in _BINDING.finditer(module):
         block = binding[0]
-        # A continued expression can resume at column zero outside the block.
         if relevant(block) or block.rstrip().endswith("\\") or block.count("(") > block.count(")"):
-            markers.update(_TARGET.findall(block))
+            try:
+                declarations = _declarations(source, file)
+            except SyntaxError:
+                return ast.parse(source, file)
+            pending = list(reversed(declarations.body))
+            while pending:
+                stmt = pending.pop()
+                if isinstance(stmt, (ast.ClassDef, *_FUNCTION)):
+                    continue
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    pending.extend(reversed(list(ast.iter_child_nodes(stmt))))
+                elif any(references_marker(node) for node in ast.walk(stmt)):
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    markers.update(target.id for target in targets if isinstance(target, ast.Name))
+            break
     for index, match in enumerate(blocks):
         if match["indent"] or relevant(match[0]):
             gaps[index] += match[0]
@@ -555,7 +580,13 @@ def _sources(directory, prefix, issues, production=True):
 
 
 def _layer_sources(root, issues):
-    for name in ("contracts", "boxes", "assembly"):
+    contracts = root / "contracts"
+    ports = contracts / "ports"
+    if not contracts.is_symlink() and not ports.is_symlink() and ports.is_dir():
+        for file, path, suffix in _sources(ports, "contracts/ports/", issues):
+            if file.endswith("_contract.py"):
+                yield file, path, suffix
+    for name in ("boxes", "assembly"):
         layer = root / name
         if not layer.is_symlink() and layer.is_dir():
             yield from _sources(layer, name + "/", issues)
@@ -577,10 +608,6 @@ def _scan_repository(root: Path) -> list[Finding]:
     issues, ports, assembly, boxes = [], {}, {}, {}
     receipts, returns = set(), {}
     for file, path, suffix in _layer_sources(root, issues):
-        if file.startswith("contracts/") and not (
-            file.startswith("contracts/ports/") and file.endswith("_contract.py")
-        ):
-            continue
         try:
             with open(path, "rb", buffering=0) as stream:
                 source = stream.read().decode("utf-8")

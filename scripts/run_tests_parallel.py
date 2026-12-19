@@ -2,6 +2,7 @@
 """Run unittest classes or modules from test directories, files, and module names."""
 
 import argparse
+import ast
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from fnmatch import fnmatchcase
 from importlib import import_module
@@ -14,6 +15,9 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Git fixtures and runtime setup cost more per line, especially when the
+# assembly fixture launches release subprocesses. Inherited costs overlap.
+_BASE_WEIGHTS = {"AssemblyTestBase": 4, "RuntimeTestBase": 2, "OccTestBase": 2, "LiveRunnerTestBase": 2}
 
 
 def _modules(directory):
@@ -43,14 +47,21 @@ def _test_files(target, parser):
     parser.error(f"expected a test directory, Python file or module inside the repository: {target}")
 
 
-def _class_tasks(module):
+def _class_tasks(module, path):
+    size = path.stat().st_size
     try:
         loaded = import_module(module)
     except Exception:
         # Let unittest report the import failure with the other task results.
-        return [module]
+        return [(size, module)]
     if any(hasattr(loaded, name) for name in ("load_tests", "setUpModule", "tearDownModule")):
-        return [module]
+        return [(size, module)]
+    source = path.read_bytes()
+    lines = source.splitlines(keepends=True)
+    sizes = {
+        node.name: sum(map(len, lines[node.lineno - 1:node.end_lineno]))
+        for node in ast.parse(source, filename=str(path)).body if isinstance(node, ast.ClassDef)
+    }
     loader = unittest.TestLoader()
     tasks = []
     for name in dir(loaded):
@@ -58,8 +69,9 @@ def _class_tasks(module):
         if (isinstance(case, type) and issubclass(case, unittest.TestCase)
                 and case not in (unittest.TestCase, unittest.FunctionTestCase)
                 and (loader.getTestCaseNames(case) or hasattr(case, "runTest"))):
-            tasks.append(f"{module}.{name}")
-    return tasks or [module]
+            weight = max(_BASE_WEIGHTS.get(base.__name__, 1) for base in case.__mro__)
+            tasks.append((sizes.get(case.__name__, size) * weight, f"{module}.{name}"))
+    return tasks or [(size, module)]
 
 
 def _run(target, extra_env):
@@ -108,16 +120,17 @@ def main():
             relative = path.relative_to(ROOT)
             module = ".".join(relative.with_suffix("").parts)
             if excluded.isdisjoint((module, path.stem, path.name, relative.as_posix())):
-                modules[module] = path.stat().st_size
+                modules[module] = path
     if not modules:
         parser.error("no test modules found")
 
     sys.path.insert(0, str(ROOT))
-    # Use source size as a rough estimate so heavier modules enter the queue first.
-    ordered = sorted(modules, key=lambda module: (-modules[module], module))
-    tasks = ordered if args.granularity == "module" else [
-        task for module in ordered for task in _class_tasks(module)
-    ]
+    # Schedule longest estimated tasks first across the entire worker queue.
+    if args.granularity == "module":
+        estimates = [(path.stat().st_size, name) for name, path in modules.items()]
+    else:
+        estimates = [task for name, path in sorted(modules.items()) for task in _class_tasks(name, path)]
+    tasks = [name for _, name in sorted(estimates, key=lambda item: (-item[0], item[1]))]
     if any(module.startswith("tests.assembly.") for module in modules):
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
 
