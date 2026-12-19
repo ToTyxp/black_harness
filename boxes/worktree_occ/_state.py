@@ -9,8 +9,7 @@ import threading
 from contracts.primitives import atomic_io
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import load_strict
-from contracts.ports.worktree_contract import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
-from vocab import BbxError
+from vocab import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError
 
 
 _held = threading.local()

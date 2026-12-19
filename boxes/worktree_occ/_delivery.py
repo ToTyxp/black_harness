@@ -10,16 +10,19 @@ from pathlib import Path
 from uuid import uuid4
 
 from contracts.ports.worktree_contract import (
-    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot,
+    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, MergedChildRecord, MergeReceipt, MergeTiming, ReadPin,
 )
 from contracts.primitives.path_rules import fold, repo_path, scope_patterns
-from vocab import BbxError, CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, is_ordinary_branch, parse_run_id, short_branch_name
+from vocab import (
+    BbxError, CHILD_WORKTREES_DIR, DELEGATIONS_SUBDIR, DELEGATION_BRANCHES_SUBDIR, DELEGATION_BRANCH_SEP,
+    DELEGATION_WORKTREES_DIR, INSTANCES_SUBDIR, MERGES_SUBDIR, is_ordinary_branch, parse_run_id, short_branch_name,
+)
 
 from . import _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import audit, changes, check_tree
 from ._records import (
-    _DELEGATION_BRANCHES, _DELEGATION_FIELDS, child_ref, instance_path as _instance_path, normalize_base_ref,
+    _DELEGATION_FIELDS, child_ref, instance_path as _instance_path, normalize_base_ref,
 )
 from ._spec import staged_round, validate_contract
 from ._state import directory, read_json, sync_directory, write_json
@@ -151,7 +154,7 @@ def load_branch_snapshot(state, target):
 
 
 def branch_snapshots(state):
-    for name in ("instances", _DELEGATION_BRANCHES):
+    for name in (INSTANCES_SUBDIR, DELEGATION_BRANCHES_SUBDIR):
         for path in sorted(state.subdir(name).glob("*.json")):
             if snapshot := _read_branch_snapshot(state, path):
                 yield snapshot
@@ -739,7 +742,7 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
 
 
 def _included_pending_merges(repo, state, targets, *, destinations=()):
-    records = state.subdir("merges")
+    records = state.subdir(MERGES_SUBDIR)
     tips = {}
     for pending_path in sorted(records.glob(".*.pending")):
         record = read_json(pending_path)
@@ -825,15 +828,15 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
         return bool(_records.active_scopes(state, snapshot.target_ref))
 
     if apply:
-        for path in state.subdir(_DELEGATION_BRANCHES).glob("*.pending"):
+        for path in state.subdir(DELEGATION_BRANCHES_SUBDIR).glob("*.pending"):
             with state.policy_lock():
                 try:
                     recover_open(repo, state, path)
                 except (BbxError, OSError) as exc:
                     inventory.setdefault("warnings", []).append({"path": str(path), "detail": str(exc)})
-        if state.subdir("delegations").exists():
+        if state.subdir(DELEGATIONS_SUBDIR).exists():
             with state.policy_lock():
-                for record in state.records("delegations"):
+                for record in state.records(DELEGATIONS_SUBDIR):
                     _records.decode(record)
 
     for snapshot in branch_snapshots(state):

@@ -12,7 +12,7 @@ from contracts.ports.worktree_contract import (
     STATUS_RUNS_LIMIT, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
     MergeReceipt, ObserverWorktreeStatus, VerifyResult, WorkerEvents, WorkerTurnCallable,
 )
-from vocab import BbxError, parse_run_id, parse_slice_id
+from vocab import MERGES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
 from . import _budget, _candidate_tree, _delegations, _jj_backend as jj
@@ -125,7 +125,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         return _batch_receipt(state, state.run(run_id))
 
     def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
-        if any(other["run_id"].casefold() == run_id.casefold() for other in state.records("runs")):
+        if any(other["run_id"].casefold() == run_id.casefold() for other in state.records(RUN_LOCKS_SUBDIR)):
             raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
         child_wt, _, base, snapshot = delivery.child(repo, state, target)
         delegation = _records.require_active_branch(state, target)
@@ -361,7 +361,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                     with state.slice_transaction(run_id, sid):
                         run = state.run(run_id)
                         main = g.ref_oid(repo, g.MAIN_REF)
-                        merge = next((row for row in state.records("merges")
+                        merge = next((row for row in state.records(MERGES_SUBDIR)
                                       if row["target_ref"] == run["target_ref"]
                                       and row["instance_id"] == run["instance_id"]
                                       and run_id in row["run_ids"] and main
@@ -385,8 +385,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             current = {}
             for run in leases.runs(state):
                 current.setdefault(run["instance_id"], []).append(run)
-            merges = {row["instance_id"]: row for row in state.records("merges")}
-            pending = {row["instance_id"] for path in state.subdir("merges").glob(".*.pending")
+            merges = {row["instance_id"]: row for row in state.records(MERGES_SUBDIR)}
+            pending = {row["instance_id"] for path in state.subdir(MERGES_SUBDIR).glob(".*.pending")
                        if (row := read_json(path))}
             main = g.ref_oid(repo, g.MAIN_REF)
             for identity, runs in instances.items():

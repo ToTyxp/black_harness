@@ -14,7 +14,7 @@ from boxes.worktree_occ import WorktreeOccEngine, _delivery, _git, _jj_backend, 
 from boxes.worktree_occ._state import file_lock, write_json
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
-from vocab import BbxError, CHILD_WORKTREES_DIR
+from vocab import BbxError, CHILD_WORKTREES_DIR, RUN_LOCKS_SUBDIR
 
 
 class OccPlanTreeExam(OccTestBase):
@@ -901,6 +901,21 @@ class DelegationExam(OccTestBase):
         self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [_delivery.child_ref(child)])
         self.assertEqual(self.repo_state.records("delegation_branches"), [])
         self.assertTrue(self.binding("plan").registered)
+
+    def test_observer_bounds_short_text_without_changing_authoritative_records(self):
+        state = self.repo_state
+        scope = ("界" * 254 + "/") * 16 + "界" * 15 + "🌿"
+        opened = self.delegate()
+        path = _records.delegation_path(state, opened["delegation_id"])
+        write_json(path, {**json.loads(path.read_bytes()), "write_scope": [scope]})
+        goal = "\0" + "🌿" * 2048
+        write_json(state.subdir(RUN_LOCKS_SUBDIR, create=True) / "long.json", {"run_id": "long", "goal": goal})
+
+        status = self.engine.observer_status(self.repo)
+        self.assertEqual(status.runs[0].goal, "\ufffd" + "🌿" * 2047)
+        self.assertEqual(status.delegations[0].write_scope, (scope[:-1],))
+        self.assertEqual(state.run("long")["goal"], goal)
+        self.assertEqual(json.loads(path.read_bytes())["write_scope"], [scope])
 
     def test_observer_isolates_invalid_delegation_evidence(self):
         opened = self.delegate()

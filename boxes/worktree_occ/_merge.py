@@ -9,7 +9,7 @@ from time import monotonic
 
 from contracts.ports.worktree_contract import BranchInstanceSnapshot, MergedChildRecord, MergeConfirmation
 from contracts.primitives.path_rules import fold, is_metadata_path, matches_path_globs
-from vocab import HEADS_PREFIX, BbxError, parse_commit_oid, parse_run_id, short_branch_name
+from vocab import MERGES_SUBDIR, HEADS_PREFIX, BbxError, parse_commit_oid, parse_run_id, short_branch_name
 
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
@@ -74,7 +74,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
     while True:
         with state.policy_lock(), ExitStack() as locks:
             snapshot = load_branch_snapshot(state, target)
-            records = state.subdir("merges", create=True)
+            records = state.subdir(MERGES_SUBDIR, create=True)
             paths = _merge_records(records, target, snapshot.instance_id if snapshot else None,
                                    verified, g.ref_oid(repo, target))
             prior = paths[2] or paths[3] or {}

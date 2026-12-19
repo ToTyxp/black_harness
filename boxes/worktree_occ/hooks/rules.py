@@ -4,11 +4,14 @@ from functools import lru_cache
 import posixpath
 import re
 
+from contracts.policies.guard_policy import load_guard_policy
 from contracts.primitives.path_rules import (
     allows_path, compile_scope, fold, is_metadata_path, matches_path_globs, repo_path,
 )
 
-MAX_BLOB_BYTES = 2 * 1024 * 1024
+MAX_BLOB_BYTES = load_guard_policy().limits.max_blob_bytes
+_MIB = 1 << 20
+BLOB_LIMIT = f"{MAX_BLOB_BYTES // _MIB} MiB" if MAX_BLOB_BYTES % _MIB == 0 else f"{MAX_BLOB_BYTES} bytes"
 TRAILERS = ("BBX-Run", "BBX-Slice", "BBX-Round")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HEADER = re.compile(r"(?:feat|fix|refactor|test|docs|chore)\(([^)]+)\): \S.*")
@@ -43,7 +46,7 @@ def check_changes(changes, scope, git, *, tree_oid):
             blobs[oid] = path
     for oid, size in read_blob_sizes(blobs, git).items():
         if size > MAX_BLOB_BYTES:
-            raise ValueError(f"Git blob exceeds 2 MiB: {blobs[oid]}")
+            raise ValueError(f"Git blob exceeds {BLOB_LIMIT}: {blobs[oid]}")
 
     @lru_cache(maxsize=128)
     def read_target(oid):

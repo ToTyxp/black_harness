@@ -10,7 +10,7 @@ import tempfile
 from threading import current_thread, main_thread
 
 from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
-from vocab import BbxError
+from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _git as g
 from ._candidate_tree import check_tree
@@ -119,7 +119,7 @@ def _execute(checkout, writable, command, log):
                 waiting = False
                 _signal_group(process.pid, signal.SIGKILL)
                 process.wait()
-                return 124
+                return TURN_TIMEOUT_EXIT_CODE
             except (KeyboardInterrupt, SystemExit):
                 waiting = False
                 try:
@@ -254,7 +254,7 @@ def _run_check(checkout, command, root):
         length = log.seek(0, os.SEEK_END)
         log.seek(max(length - VERIFY_OUTPUT_TAIL_BYTES, 0))
         tail = log.read().decode("utf-8", errors="replace")
-    if rc == 124:
+    if rc == TURN_TIMEOUT_EXIT_CODE:
         reason = "VERIFY_TIMEOUT"
     elif rc:
         reason = "VERIFY_NONZERO_EXIT"

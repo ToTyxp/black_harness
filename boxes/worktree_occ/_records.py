@@ -11,6 +11,7 @@ from contracts.ports.worktree_contract import (
 )
 from contracts.primitives.path_rules import compile_scope, scope_contains, scope_patterns
 from vocab import (
+    DELEGATIONS_SUBDIR, DELEGATION_BRANCHES_SUBDIR, INSTANCES_SUBDIR,
     DELEGATION_BRANCH_SEP, HEADS_PREFIX, MAIN_REF, BbxError, is_ordinary_branch,
     parse_branch_ref, parse_slice_id, short_branch_name,
 )
@@ -20,7 +21,6 @@ from ._state import read_json
 
 
 _DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
-_DELEGATION_BRANCHES = "delegation_branches"
 
 
 # A delegated instance must resolve its lease even after revocation.
@@ -57,7 +57,7 @@ def normalize_base_ref(base):
 
 def instance_path(state, target, *, create=False):
     key = sha256(os.fsencode(target)).hexdigest()[:24]
-    directory_name = "instances" if is_ordinary_branch(target) else _DELEGATION_BRANCHES
+    directory_name = INSTANCES_SUBDIR if is_ordinary_branch(target) else DELEGATION_BRANCHES_SUBDIR
     return state.subdir(directory_name, create=create) / f"{key}.json"
 
 
@@ -86,12 +86,12 @@ def decode(record):
 
 
 def delegation_path(state, key, *, create=False):
-    return state.subdir("delegations", create=create) / f"{parse_slice_id(key)}.json"
+    return state.subdir(DELEGATIONS_SUBDIR, create=create) / f"{parse_slice_id(key)}.json"
 
 
 def for_parent(state, target):
     branch = short_branch_name(target)
-    return tuple(decode(record) for record in state.records("delegations") if record["parent_branch"] == branch)
+    return tuple(decode(record) for record in state.records(DELEGATIONS_SUBDIR) if record["parent_branch"] == branch)
 
 
 def active_scopes(state, target, exclude=None):

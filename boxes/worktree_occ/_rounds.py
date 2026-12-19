@@ -1,14 +1,13 @@
 """Slice specification, round execution, recovery and staging."""
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
 from contracts.primitives.json_strict import dumps_strict
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
-from contracts.ports.worktree_contract import AUTO_HEALABLE_REASONS
-from vocab import BbxError
+from vocab import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
 from . import _records, _lease_state as leases
@@ -71,7 +70,7 @@ def resumable_turn_session_id(attempt):
 
 
 def _turn_timed_out(exit_code, reason):
-    return exit_code == 124 or reason == "turn_timeout"
+    return exit_code == TURN_TIMEOUT_EXIT_CODE or reason == "turn_timeout"
 
 
 def _retry_findings(attempt):
@@ -338,7 +337,9 @@ class SliceRounds:
         return result
 
     def _recover(self, repo, state, run, item, previous):
-        turn = previous.get("turn") or _turn_data(TurnResult(False, 75, session_id=previous["session_id"]))
+        turn = previous.get("turn") or _turn_data(
+            TurnResult(False, TEMP_FAILURE_EXIT_CODE, session_id=previous["session_id"])
+        )
         recovered = {**previous, "turn": turn, "state": "finished", "ok": False,
                      "head_sha": item["head_sha"], "reason": "ROUND_INTERRUPTED"}
         try:
@@ -430,50 +431,20 @@ class SliceRounds:
             run, item, attempt = self._start(request, run, resume=resume)
             attempt["note"] = note
             attempt.setdefault("findings", findings)
-            can_retry = not request.lease_id and not reverify and attempt["budget"]["max_attempts"] >= 2
 
-        while True:
-            try:
-                result = self._run_attempt(repo, state, run, item, attempt, track_progress=can_retry)
-                if result["turn"]["pool_exited"] and result["turn"]["pool_instance_id"]:
-                    leases.pool_lost(state, result["turn"]["pool_instance_id"], result["lease_id"])
-                with state.slice_transaction(run_id, sid):
-                    self._save(state, run_id, sid, result, finished=True)
-                    retry = self._retry_request(request, item, result) if can_retry and not result["ok"] else None
-                    if retry is None:
-                        return self._receipt(repo, state, run_id, sid, result, auto_stage)
-                    run, item, attempt = self._start(retry, state.run(run_id), resume=True)
-                    attempt.update(note=note, findings=_retry_findings(result), auto_heal_from=result["round_id"])
-                    can_retry = False
-            except BaseException:
-                with state.slice_transaction(run_id, sid):
-                    self._release_interrupted(state, run_id, sid, attempt)
-                raise
-
-    @staticmethod
-    def _retry_request(request, item, result):
-        if leases.result_unknown(result["turn"]):
-            return None
-        timed_out = _turn_timed_out(result["turn"]["exit_code"], result["reason"])
-        if timed_out:
-            healable = result["fence_ok"] and resumable_turn_session_id(result) and result.get("draft_progress")
-        else:
-            healable = result["reason"] in AUTO_HEALABLE_REASONS or result["reason"] == "DELIVERABLES_MISSING"
-        remaining = result["budget"]["max_attempts"] - _budget.charged(result)
-        if remaining <= 0 or not healable:
-            return None
-        effective = result["turn"]["metrics"].get("effort")
-        if effective is None:
-            effective = result["effort"]
         try:
-            raised = escalate_role_effort("worker", effective, max_effort=result["budget"]["max_effort"])
-        except ValueError as exc:
-            raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
-        return replace(request, max_attempts=remaining, expect_round=len(item["rounds"]),
-                       continuation=timed_out, fresh_session=request.fresh_session and not timed_out,
-                       effort=raised, work_retry=False)
+            result = self._run_attempt(repo, state, run, item, attempt)
+            if result["turn"]["pool_exited"] and result["turn"]["pool_instance_id"]:
+                leases.pool_lost(state, result["turn"]["pool_instance_id"], result["lease_id"])
+            with state.slice_transaction(run_id, sid):
+                self._save(state, run_id, sid, result, finished=True)
+                return self._receipt(repo, state, run_id, sid, result, auto_stage)
+        except BaseException:
+            with state.slice_transaction(run_id, sid):
+                self._release_interrupted(state, run_id, sid, attempt)
+            raise
 
-    def _turn(self, repo, state, run, item, attempt, *, track_progress):
+    def _turn(self, repo, state, run, item, attempt):
         def save():
             with state.slice_transaction(run["run_id"], item["slice_id"]):
                 self._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
@@ -499,7 +470,6 @@ class SliceRounds:
                 lease_id=attempt["lease_id"], generation=attempt["generation"],
                 reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
             )
-            before = set(candidate.draft_entries(wt, attempt["base_sha"])) if track_progress else None
             quota.reserve_attempt()
             try:
                 turn = self.worker_turn(request)
@@ -508,19 +478,18 @@ class SliceRounds:
                                   phase=exc.phase, reason=exc.code, detail=str(exc),
                                   start_unknown=exc.phase not in ("preflight", "budget", "ledger"))
             except Exception as exc:
-                turn = TurnResult(False, 75, session_id=request.session_id, reason="TURN_INTERRUPTED",
-                                  detail=str(exc), can_retry_salvage=True, start_unknown=True)
+                turn = TurnResult(False, TEMP_FAILURE_EXIT_CODE, session_id=request.session_id,
+                                  reason="TURN_INTERRUPTED", detail=str(exc), can_retry_salvage=True, start_unknown=True)
         except BbxError as exc:
             turn = TurnResult(False, exc.exit_code, phase=exc.phase, reason=exc.code, detail=str(exc))
-            before = None
-        return quota.settle(turn), before
+        return quota.settle(turn)
 
-    def _run_attempt(self, repo, state, run, item, attempt, *, track_progress=False):
+    def _run_attempt(self, repo, state, run, item, attempt):
         reverify = attempt["dispatch_kind"] == "reverify"
         if reverify:
             turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
         else:
-            turn, before = self._turn(repo, state, run, item, attempt, track_progress=track_progress)
+            turn = self._turn(repo, state, run, item, attempt)
         attempt.update(turn=_turn_data(turn), worker_state=turn.worker_state, ok=False, staged=False,
                        head_sha=item["head_sha"], fence_ok=False, delta_commits=[],
                        reason=turn.reason or "WORKER_NOT_COMPLETED")
@@ -538,11 +507,6 @@ class SliceRounds:
                     attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])
                 elif _turn_timed_out(turn.exit_code, turn.reason):
                     paths, total = g.dirty_paths(wt, expected=attempt["base_sha"], worker=True)
-                    if before is not None:
-                        # Discarding earlier edits leaves no new draft entry to salvage.
-                        attempt["draft_progress"] = bool(paths) and any(
-                            entry not in before for entry in candidate.draft_entries(wt, attempt["base_sha"])
-                        )
                     attempt.update(dirty_paths=paths, clean=not paths, fence_ok=True)
                     if total > len(paths):
                         attempt["dirty_paths_total"] = total
@@ -562,8 +526,6 @@ class SliceRounds:
                     attempt.update(ok=verified.ok, verify=asdict(verified), reason=verified.reason)
         except BbxError as exc:
             attempt.update(failure=exc.to_payload(), reason=exc.code)
-        if "auto_heal_from" in attempt:
-            attempt["auto_healed"] = attempt["ok"]
         attempt["state"] = "finished"
         return attempt
 

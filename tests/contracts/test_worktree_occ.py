@@ -13,7 +13,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
 from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, ObserverWorktreeStatus, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
@@ -67,6 +67,16 @@ class WorktreeOccExam(OccTestBase):
                     self.assertEqual(result.returncode, 1 if fields else 0, result.stderr)
                     if fields:
                         self.assertIn("BBX_PRECOMMIT_REJECT", result.stderr)
+
+        policy_path = runtime / "guard-policy.json"
+        policy = json.loads(policy_path.read_bytes())
+        policy["limits"]["max_blob_bytes"] = 6
+        policy_path.write_text(json.dumps(policy), encoding="utf-8")
+        scope.write_text('{"allowed":["src/**"],"protected":[]}', encoding="utf-8")
+        result = subprocess.run([runtime / "hooks/pre-commit"], cwd=self.repo, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Git blob exceeds 6 bytes: src/new.txt", result.stderr)
 
     def test_pre_commit_resolves_existing_index_links(self):
         hook = Path(__file__).resolve().parents[2] / "boxes/worktree_occ/hooks/pre-commit"
@@ -234,7 +244,30 @@ class WorktreeOccExam(OccTestBase):
         self.assertEqual(_delivery.diff_summary(self.repo, self.base, self.base),
                          {"changed_files": [], "diff_stat": ""})
 
-    def test_auto_heal_preserves_verify_output_and_failed_stage_diagnostics(self):
+    def test_failed_verification_returns_evidence_before_explicit_continuation(self):
+        calls = []
+
+        def worker(request):
+            calls.append(request)
+            self.write_content(request, "src/check.txt", b"draft" if len(calls) == 1 else b"fixed")
+            return complete(request, session_id="verify-session")
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "check", command_line="grep -q fixed src/check.txt || { echo incorrect; exit 1; }")
+        first = engine.run_slice(self.repo, "batch", "check", max_attempts=2, auto_stage=True)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(first["ok"])
+        self.assertFalse(first["staged"])
+        self.assertEqual(first["reason"], "VERIFY_NONZERO_EXIT")
+        self.assertIn("incorrect", first["verify"]["output_tail"])
+        second = engine.run_slice(self.repo, "batch", "check", continue_turn=True, expect_round=1, auto_stage=True)
+        self.assertTrue(second["staged"], second)
+        self.assertEqual(calls[1].session_id, "verify-session")
+        findings = json.loads(parsed_prompt(calls[1])["findings"])
+        self.assertEqual(findings["round_id"], first["round_id"])
+        self.assertEqual(findings["verify"]["output_tail"], first["verify"]["output_tail"])
+
+    def test_explicit_continuation_preserves_verify_output_and_failed_stage_diagnostics(self):
         tail = "日志" * 512 + "last line\n"
 
         def worker(request):
@@ -242,7 +275,7 @@ class WorktreeOccExam(OccTestBase):
             if parsed_prompt(request)["round_id"] == "r1":
                 self.edit(request)
                 (wt / "scratch").touch()
-                return TurnResult(True, 0, worker_state="completed")
+                return TurnResult(True, 0, session_id="session", worker_state="completed")
             else:
                 (wt / "scratch").unlink()
             return complete(request)
@@ -259,15 +292,20 @@ class WorktreeOccExam(OccTestBase):
             with self.subTest(run_id=run_id), patch.object(_git, "publish_ref", side_effect=fail_stage):
                 self.init(engine, "heal", run_id=run_id, command_line=f"printf '%s' {shlex.quote(tail)}")
                 row = engine.run_slice(self.repo, run_id, "heal", auto_stage=True, max_attempts=2)
+                self.assertFalse(row["ok"])
+                self.assertEqual((row["round_id"], row["reason"]), ("r1", "DELIVERABLES_MISSING"))
+                self.assertFalse(row["staged"])
+                row = engine.run_slice(self.repo, run_id, "heal", auto_stage=True, continue_turn=True,
+                                       expect_round=1, findings=json.dumps(row["failure"]))
                 self.assertIs(row["ok"], ok)
                 self.assertTrue(row["verify"]["ok"], row)
-                self.assertEqual((row["spec_version"], row["auto_heal_from"]), (1, "r1"))
+                self.assertEqual((row["spec_version"], row["round_id"]), (1, "r2"))
                 output = row["verify"]["output_tail"]
                 item = engine.status(self.repo, run_id, "heal")["run"]["slices"]["heal"]
                 attempt = item["rounds"][-1]
                 self.assertEqual(attempt["spec"], item["spec"])
                 self.assertEqual(attempt["verify"]["output_tail"], tail)
-                self.assertEqual(json.loads(attempt["findings"])["reason"], "DELIVERABLES_MISSING")
+                self.assertEqual(json.loads(attempt["findings"])["code"], "DELIVERABLES_MISSING")
                 self.assertEqual(output, tail)
                 self.assertEqual(row["findings"], attempt["findings"])
                 if ok:
@@ -327,7 +365,7 @@ class WorktreeOccExam(OccTestBase):
         self.assertFalse(engine.resolve_child_worktree(self.repo, "delivery").registered)
         self.assertEqual(engine.status(self.repo)["runs"], [])
 
-    def test_auto_heal_escalates_effective_effort_and_keeps_session_and_commits(self):
+    def test_single_round_failure_and_explicit_continuation_keep_session_and_commits(self):
         calls = []
 
         def worker(request):
@@ -351,9 +389,16 @@ class WorktreeOccExam(OccTestBase):
                 engine.update_spec(self.repo, "batch", "heal", patch={"effort": bad})
         engine.update_spec(self.repo, "batch", "heal", patch={"effort": "low"})
         result = engine.run_slice(self.repo, "batch", "heal", max_attempts=2)
+        self.assertFalse(result["ok"])
+        self.assertEqual((result["round_id"], result["reason"]), ("r1", "DELIVERABLES_MISSING"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(self.repo_state.run("batch")["slices"]["heal"]["rounds"]), 1)
+        evidence = {key: result[key] for key in ("round_id", "reason", "failure")}
+        result = engine.run_slice(self.repo, "batch", "heal", continue_turn=True, expect_round=1,
+                                  findings=json.dumps(evidence))
         self.assertTrue(result["ok"], result)
-        self.assertTrue(result["auto_healed"])
-        self.assertEqual([call.effort for call in calls], ["low", escalate_role_effort("worker", "medium")])
+        self.assertEqual(result["round_id"], "r2")
+        self.assertEqual([call.effort for call in calls], ["low", "low"])
         self.assertEqual(calls[1].session_id, "session-1")
         findings = json.loads(parsed_prompt(calls[1])["findings"])
         self.assertEqual((findings["reason"], findings["round_id"]), ("DELIVERABLES_MISSING", "r1"))
@@ -365,7 +410,7 @@ class WorktreeOccExam(OccTestBase):
                                          fresh_session=True)["ok"])
         self.assertIsNone(calls[3].session_id)
 
-    def test_worker_effort_defaults_to_contract_and_caps_auto_escalation(self):
+    def test_worker_effort_defaults_to_contract_and_accepts_explicit_effort(self):
         defaults = resolve_role_turn_policy("worker")
         cap = defaults.allowed_efforts[-1]
         calls = []
@@ -383,8 +428,10 @@ class WorktreeOccExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         self.init(engine, "cap")
         result = engine.run_slice(self.repo, "batch", "cap", max_attempts=2)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(calls), 1)
+        result = engine.run_slice(self.repo, "batch", "cap", continue_turn=True, expect_round=1, effort=cap)
         self.assertTrue(result["ok"], result)
-        self.assertTrue(result["auto_healed"])
         self.assertEqual([call.effort for call in calls], [defaults.effort, cap])
         for call in calls:
             self.assertEqual(call.model, defaults.model)
@@ -408,9 +455,8 @@ class WorktreeOccExam(OccTestBase):
             engine.run_slice(self.repo, "batch", "invalid", model="")
         self.assertEqual(caught.exception.code, "INVALID_MODEL")
         self.assertFalse(calls)
-        with self.assertRaises(BbxError) as caught:
-            engine.run_slice(self.repo, "batch", "invalid", max_attempts=2)
-        self.assertEqual(caught.exception.code, "INVALID_EFFORT")
+        result = engine.run_slice(self.repo, "batch", "invalid", max_attempts=2)
+        self.assertEqual(result["reason"], "NO_COMMITS")
         self.assertEqual(len(calls), 1)
 
     def test_legacy_persisted_xhigh_spec_fails_cleanly_before_start_and_allows_reverify(self):

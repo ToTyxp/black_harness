@@ -270,7 +270,7 @@ class OccWorkRetryExam(OccTestBase):
         })
         self.assertEqual((Path(run["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
 
-    def test_timeout_does_not_auto_heal_on_an_idle_retry(self):
+    def test_idle_continuation_returns_timeout(self):
         requests = []
 
         def worker(request):
@@ -297,7 +297,7 @@ class OccWorkRetryExam(OccTestBase):
         self.assertEqual(row["delta_commits"], [])
         self.assertNotIn("auto_healed", row)
 
-    def test_timeout_counts_edits_to_existing_drafts_but_not_discarded_changes(self):
+    def test_timeout_reports_remaining_draft_after_edit_or_discard(self):
         for action in ("edit", "discard"):
             with self.subTest(action=action):
                 requests = []
@@ -327,9 +327,13 @@ class OccWorkRetryExam(OccTestBase):
                 engine.run_slice(self.repo, action, "timeout")
                 result = engine.run_slice(self.repo, action, "timeout", continue_turn=True, expect_round=1,
                                           max_attempts=2, auto_stage=True)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(result["reason"], "turn_timeout")
                 if action == "edit":
+                    result = engine.run_slice(self.repo, action, "timeout", continue_turn=True, expect_round=2,
+                                              auto_stage=True)
                     self.assertEqual(len(requests), 3)
-                    self.assertTrue(result["auto_healed"], result)
+                    self.assertTrue(result["ok"], result)
                     engine.land_batch(self.repo, action)
                     self.assertEqual((Path(run["child_wt"]) / "src/timeout.txt").read_text(), "updated\n")
                 else:
@@ -337,9 +341,8 @@ class OccWorkRetryExam(OccTestBase):
                     self.assertEqual(result["dirty_paths"], ["src/other.txt"])
                     self.assertNotIn("auto_healed", result)
 
-    def test_timeout_auto_heal_requires_audited_progress_and_bound_session(self):
-        for mode, rounds in (("draft", 2), ("dirty", 2), ("repeated", 2),
-                             ("idle", 1), ("fence", 1), ("unbound", 1)):
+    def test_timeout_returns_evidence_before_explicit_continuation(self):
+        for mode in ("draft", "dirty", "repeated", "idle", "fence", "unbound"):
             with self.subTest(mode=mode):
                 requests = []
                 scratch = "src/scratch.txt"
@@ -366,8 +369,15 @@ class OccWorkRetryExam(OccTestBase):
                 engine = WorktreeOccEngine(worker)
                 self.init(engine, "timeout", run_id=mode)
                 row = engine.run_slice(self.repo, mode, "timeout", max_attempts=2)
-                self.assertEqual(len(requests), rounds, row)
-                if rounds == 2:
+                self.assertEqual(len(requests), 1, row)
+                self.assertFalse(row["ok"], row)
+                self.assertEqual(row["turn"]["exit_code"], 124)
+                self.assertIs(row["fence_ok"], mode != "fence")
+                self.assertEqual(row["reason"], "WORKER_GIT_DENY" if mode == "fence" else "turn_timeout")
+                self.assertNotIn("auto_healed", row)
+                if mode in ("draft", "dirty", "repeated"):
+                    row = engine.run_slice(self.repo, mode, "timeout", continue_turn=True, expect_round=1)
+                    self.assertEqual(len(requests), 2)
                     first = engine.status(self.repo, mode)["run"]["slices"]["timeout"]["rounds"][0]
                     resumed = requests[1]
                     self.assertEqual(resumed.session_id, "timeout-session")
@@ -376,17 +386,9 @@ class OccWorkRetryExam(OccTestBase):
                     findings = json.loads(prompt["findings"])
                     self.assertEqual((findings["reason"], findings["head_sha"]), ("turn_timeout", first["head_sha"]))
                     self.assertEqual(findings["dirty_paths"], [scratch] if mode == "dirty" else ["src/timeout.txt"])
-                    healed = mode != "repeated"
-                    self.assertIs(row["auto_healed"], healed)
-                    self.assertIs(row["ok"], healed)
-                else:
-                    self.assertFalse(row["ok"], row)
-                    self.assertEqual(row["turn"]["exit_code"], 124)
-                    self.assertIs(row["fence_ok"], mode != "fence")
-                    self.assertEqual(row["reason"], "WORKER_GIT_DENY" if mode == "fence" else "turn_timeout")
-                    self.assertNotIn("auto_healed", row)
+                    self.assertIs(row["ok"], mode != "repeated")
 
-    def test_dirty_paths_fold_large_directories_and_limit_auto_heal_findings(self):
+    def test_dirty_paths_fold_large_directories_and_limit_continuation_findings(self):
         limit = _git.DIRTY_PATHS_LIMIT
         loose = [f"loose-{index:02}.tmp" for index in range(limit + 2)]
         expected = ["build/", *loose[:limit - 1]]
@@ -415,7 +417,9 @@ class OccWorkRetryExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         self.init(engine, "heal-paths")
         result = engine.run_slice(self.repo, "batch", "heal-paths", max_attempts=2)
-        self.assertTrue(result["auto_healed"], result)
+        self.assertEqual(result["reason"], "turn_timeout")
+        result = engine.run_slice(self.repo, "batch", "heal-paths", continue_turn=True, expect_round=1)
+        self.assertTrue(result["ok"], result)
         first = engine.status(self.repo, "batch")["run"]["slices"]["heal-paths"]["rounds"][0]
         self.assertEqual(first["dirty_paths"], expected)
         self.assertEqual(first["dirty_paths_total"], len(loose) + 1)

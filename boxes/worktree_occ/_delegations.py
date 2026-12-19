@@ -10,7 +10,7 @@ from contracts.ports.worktree_contract import (
     BranchContract, BranchInstanceSnapshot, DelegationLease,
 )
 from contracts.primitives.path_rules import compile_scope, scope_patterns, strict_shrink
-from vocab import BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_branch_name
+from vocab import MERGES_SUBDIR, BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_branch_name
 
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
 from ._candidate_tree import check_changed_links
@@ -35,7 +35,7 @@ def draft_ref(lease):
 
 def _cancel_unpublished(repo, state, lease):
     # branch_policy has already completed every journal whose CAS won.
-    for path in state.subdir("merges").glob(".*.pending"):
+    for path in state.subdir(MERGES_SUBDIR).glob(".*.pending"):
         record = _state.read_json(path)
         if not record or record.get("delegation_id") != lease.delegation_id:
             continue

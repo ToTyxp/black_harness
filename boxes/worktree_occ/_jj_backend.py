@@ -8,7 +8,7 @@ import stat
 import subprocess
 from time import monotonic
 
-from vocab import HEADS_PREFIX, BbxError
+from vocab import HEADS_PREFIX, MIN_JJ_VERSION, BbxError
 
 from . import _git as g, _lease_state as leases, _records
 from ._state import directory, read_json, sync_directory, write_json
@@ -28,8 +28,9 @@ def _jj(cwd, *args):
 def require_version():
     version = _jj(None, "--version")
     match = re.match(r"jj (\d+)\.(\d+)(?:\.|\s|$)", version)
-    if not match or tuple(map(int, match.groups())) < (0, 48):
-        raise BbxError("worktree", "JJ_VERSION_UNSUPPORTED", f"Expected jj >= 0.48, found {version!r}")
+    if not match or tuple(map(int, match.groups())) < MIN_JJ_VERSION:
+        minimum = ".".join(map(str, MIN_JJ_VERSION))
+        raise BbxError("worktree", "JJ_VERSION_UNSUPPORTED", f"Expected jj >= {minimum}, found {version!r}")
 
 
 def worker_path(state, run_id, sid):

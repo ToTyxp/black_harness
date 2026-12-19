@@ -6,12 +6,13 @@ from heapq import nlargest
 import os
 from pathlib import Path
 
-from contracts.ports.worktree_contract import (
-    OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun,
-    ObserverWorktreeStatus,
-    STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
+from contracts.ports.observer_contract import (
+    ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
 )
-from vocab import BbxError, short_branch_name
+from contracts.ports.worktree_contract import (
+    OPEN_LEASE_STATES, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
+)
+from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, short_branch_name
 
 from . import _delivery as delivery, _git as g, _lease_state, _records, _review
 from ._state import read_json_with_mtime
@@ -34,10 +35,18 @@ def _run_state(run, current_instance):
     return "active"
 
 
+def _short_text(value):
+    # JavaScript counts UTF-16 code units. Drop a split trailing surrogate.
+    limit = 4096
+    preview = value[:limit].replace("\0", "\ufffd")
+    return preview.encode("utf-16-le", errors="replace")[:2 * limit].decode("utf-16-le", errors="ignore")
+
+
 def _delegation_summary(lease, states):
     return ObserverDelegation(
         lease.delegation_id, lease.generation, lease.parent_branch, lease.child_branch,
-        lease.state, lease.write_scope, lease.frozen_draft_sha, lease.merged_oid, lease.takeover_oid,
+        lease.state, tuple(map(_short_text, lease.write_scope)),
+        lease.frozen_draft_sha, lease.merged_oid, lease.takeover_oid,
         len(states), states.count("UNKNOWN"),
     )
 
@@ -70,7 +79,7 @@ def _repository_status(repo, state):
 
     def merge_summaries():
         nonlocal total_merges
-        for mtime_ns, row in state.iter_records_with_mtime("merges"):
+        for mtime_ns, row in state.iter_records_with_mtime(MERGES_SUBDIR):
             total_merges += 1
             rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
             yield rank, {
@@ -84,7 +93,7 @@ def _repository_status(repo, state):
     merges = [row for _, row in nlargest(STATUS_RUNS_LIMIT, merge_summaries(), key=lambda entry: entry[0])]
     branches = []
     delegations = {}
-    for record in state.records("delegations"):
+    for record in state.records(DELEGATIONS_SUBDIR):
         lease = _records.decode(record)
         children = leases.get(delivery.child_ref(lease.child_branch), ())
         delegations.setdefault(lease.parent_instance_id, []).append(asdict(_delegation_summary(
@@ -170,7 +179,7 @@ def _observer_run(run, mtime_ns):
         raise ValueError("Invalid run details")
     timestamp = landing.get("ts") or run.get("updated_at") or run.get("ts")
     row = {
-        "run_id": run["run_id"], "goal": goal,
+        "run_id": run["run_id"], "goal": _short_text(goal),
         "staged_slices": sum(bool(item.get("staged_oid")) for item in slices.values()),
         "total_slices": len(planned or slices),
         "last_event": "batch_landed" if landed else "batch_partial_landed" if partial else "run_active",
@@ -212,7 +221,7 @@ def _observer_status(repo, limit):
     except BbxError as exc:
         return ObserverWorktreeStatus(repo_error=exc.code)
 
-    corrupt = {"runs": 0, "merges": 0, "delegations": 0}
+    corrupt = {RUN_LOCKS_SUBDIR: 0, MERGES_SUBDIR: 0, DELEGATIONS_SUBDIR: 0}
     open_leases = []
     child_states = {}
 
@@ -230,7 +239,7 @@ def _observer_status(repo, limit):
                         open_leases.append(entry)
                         child_states.setdefault((entry.branch, identity), []).append(entry.state)
                     yield (row.updated_at, mtime_ns), row
-                elif name == "delegations":
+                elif name == DELEGATIONS_SUBDIR:
                     lease = _records.decode(record)
                     if lease.delegation_id != path.stem:
                         raise ValueError("Mismatched delegation identity")
@@ -247,11 +256,11 @@ def _observer_status(repo, limit):
 
     # Scan all runs before limiting leases or counting children for each delegation.
     runs = top(RUN_LOCKS_SUBDIR)
-    merges = top("merges")
-    delegations = top("delegations")
+    merges = top(MERGES_SUBDIR)
+    delegations = top(DELEGATIONS_SUBDIR)
     open_leases.sort(key=lambda row: row.state != "UNKNOWN")
     return ObserverWorktreeStatus(
         runs=runs, merges=merges, leases=tuple(open_leases[:limit]), delegations=delegations,
-        corrupt_runs=corrupt["runs"], corrupt_merges=corrupt["merges"],
-        corrupt_delegations=corrupt["delegations"],
+        corrupt_runs=corrupt[RUN_LOCKS_SUBDIR], corrupt_merges=corrupt[MERGES_SUBDIR],
+        corrupt_delegations=corrupt[DELEGATIONS_SUBDIR],
     )

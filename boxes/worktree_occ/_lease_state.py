@@ -11,9 +11,9 @@ from time import time
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
-from contracts.ports.worktree_contract import LEASES_SUBDIR, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
+from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
-from vocab import BbxError, parse_run_id, parse_slice_id, short_branch_name
+from vocab import LEASES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
 from . import _records, _state
 
