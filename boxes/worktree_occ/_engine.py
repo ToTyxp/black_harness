@@ -142,7 +142,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         if delegation:
             run["delegation_generation"] = delegation.generation
             for value in manifest.values():
-                if not _records.is_subscope(value["scope"]["allowed"], delegation.write_scope):
+                if not _records.covers_delegation_scope(value["scope"]["allowed"], delegation.write_scope):
                     raise BbxError("delegate", "OUTSIDE_DELEGATION_SCOPE", target)
         if snapshot.reviews:
             last = snapshot.reviews[-1]

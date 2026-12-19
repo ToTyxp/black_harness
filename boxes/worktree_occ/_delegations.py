@@ -14,8 +14,8 @@ from vocab import BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_bra
 
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
 from ._records import (
-    _CHILD_INSTANCE_PREFIX, _delegation_id, active_scopes, decode, delegation_path, for_parent,
-    is_subscope, lookup, require_active_branch,
+    _CHILD_INSTANCE_PREFIX, _delegation_id, active_scopes, covers_delegation_scope, decode, delegation_path, for_parent,
+    lookup, require_active_branch,
 )
 from ._spec import validate_contract
 from .hooks.rules import check_path
@@ -180,7 +180,7 @@ class Delegations:
             except ValueError as exc:
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", str(exc)) from exc
             if (not narrower
-                    or any(not is_subscope(row.write_scope, scope) for row in leases.open_for(state, target))):
+                    or any(not covers_delegation_scope(row.write_scope, scope) for row in leases.open_for(state, target))):
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", target)
             tip = g.ref_oid(repo, target)
             dirty = _dirty(_delivery.child_path(state, target), tip)
