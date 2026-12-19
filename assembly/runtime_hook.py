@@ -46,14 +46,13 @@ def unwrap_host_command_output(raw: str) -> tuple[str, int | None]:
     return body.strip(), parsed_code
 
 
-def decode_bbx_result_json(raw: str, *, review: bool = False) -> tuple[dict[str, Any] | None, int | None]:
+def decode_bbx_result_json(raw: str) -> tuple[dict[str, Any] | None, int | None]:
     body, exit_code = unwrap_host_command_output(raw)
     if not body:
         return None, exit_code
-    # A progress record cannot prove success when the final review receipt is broken.
-    lines = body.splitlines()
-    fallback = lines[-1:] if review else reversed(lines)
-    for candidate in (body, *(line.strip() for line in fallback if line.strip().startswith("{"))):
+    # Only the final line can be a receipt after progress records.
+    candidates = (body, body.rsplit("\n", 1)[-1]) if "\n" in body else (body,)
+    for candidate in candidates:
         try:
             obj = loads_strict(candidate)
         except ValueError:
@@ -234,8 +233,10 @@ def _post_tool_result(payload: Mapping[str, Any], subcommand: str) -> tuple[dict
                                if isinstance(item, Mapping) and item.get("type") == "text"
                                and isinstance(item.get("text"), str))
 
-    decoded, wrapper_exit = decode_bbx_result_json(raw_output, review=subcommand == "review")
-    decoded = decoded or {}
+    decoded, wrapper_exit = decode_bbx_result_json(raw_output)
+    if decoded is None:
+        failed |= bool(raw_output)
+        decoded = {}
     if subcommand == "review" and decoded.get("ok") is not True:
         failed = True
     decoded_exit = decoded.get("exit_code")

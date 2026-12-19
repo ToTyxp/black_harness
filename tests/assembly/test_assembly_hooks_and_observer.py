@@ -67,6 +67,32 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
         self.assertEqual((error["is_anomaly"], error["anomaly_type"], error["exit_code"]),
                          (True, "TOOL_EXEC_ERROR", 19))
 
+    def test_post_tool_wait_uses_only_the_final_receipt(self) -> None:
+        command = join(["bbx", "wait", str(self.tmp), "--branch", "feat/probe",
+                        "--lease-ids", "probe"])
+        progress = '{"ok":true,"preflight_event_id":"progress"}\n'
+        for output, expected_exit in (
+            ('{"ok":true,"ok":false}', 1),
+            ('{"ok":false,"value":NaN}', 1),
+            (progress + '{"ok":false,"value":1e999}', 1),
+            (progress + '{"ok":', 1),
+            ("Command exited with code 19.\nCommand output:\n{", 19),
+            (progress + '{"ok":true}', 0),
+        ):
+            with self.subTest(output=output):
+                payload = json.dumps({
+                    "cwd": str(self.tmp),
+                    "toolCall": {"name": "run_command", "args": {"commandLine": command}},
+                    "toolResult": output,
+                })
+                before = len(ledger_rows(self.log_dir))
+                self.assertEqual(hook_main(["--event", "PostToolUse"], stdin_text=payload, container=self.runtime), 0)
+                event, = ledger_rows(self.log_dir)[before:]
+                self.assertEqual(event["exit_code"], expected_exit)
+                self.assertEqual(event["is_anomaly"], bool(expected_exit))
+                self.assertEqual(event["anomaly_type"], "TOOL_EXEC_ERROR" if expected_exit else "NONE")
+                self.assertFalse(self.runtime.ledger.has_preflight_event("progress"))
+
     def test_post_tool_merge_requires_success_evidence(self) -> None:
         repo = self.tmp / "post"
         self.init_repo(repo)
@@ -100,6 +126,7 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
         for conversation, call, fields, marked in (
             ("host-error", lazy, {"error": "command failed", "toolResult": output}, False),
             ("error-with-receipt", eager, {"error": True}, False),
+            ("broken-receipt", eager, {"toolResult": '{"ok":true}\n{"ok":false,"value":NaN}'}, False),
             ("mcp-error", eager, {"toolResult": {**output, "isError": True}}, False),
             ("unknown", {**eager, "args": {**arguments, "verified_sha": "f" * 40}}, {}, False),
             ("failed-merge", {**eager, "args": {**arguments, "branch": "feat/another"}}, {}, False),
