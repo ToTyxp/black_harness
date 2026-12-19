@@ -49,7 +49,15 @@ class WorktreeOccExam(OccTestBase):
         command(self.repo, "add", "src/new.txt")
         env = _git.git_env()
         env.pop("PYTHONPATH", None)
+        for key, value in (("runId", "batch"), ("sliceId", "sample"), ("roundId", "r1")):
+            command(self.repo, "config", "--local", f"bbx.{key}", value)
         for location in (hooks, runtime / "hooks"):
+            message = self.root / "message"
+            message.write_text("test(sample): hook\n\nIntent: A\nApproach: B\nVerify: C\n", encoding="utf-8")
+            result = subprocess.run([location / "commit-msg", message], cwd=self.repo / "src", env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("BBX-Round: r1", message.read_text(encoding="utf-8"))
             for fields in ("", *POISON_FIELDS):
                 with self.subTest(location=location, fields=fields):
                     extra = "," + fields if fields else ""
@@ -59,6 +67,22 @@ class WorktreeOccExam(OccTestBase):
                     self.assertEqual(result.returncode, 1 if fields else 0, result.stderr)
                     if fields:
                         self.assertIn("BBX_PRECOMMIT_REJECT", result.stderr)
+
+    def test_pre_commit_checks_staged_symlink_target(self):
+        hook = Path(__file__).resolve().parents[2] / "boxes/worktree_occ/hooks/pre-commit"
+        scope = self.repo / ".task-tmp/scope.json"
+        scope.parent.mkdir()
+        scope.write_text('{"allowed":["src/**"],"protected":["src/[é].py"]}', encoding="utf-8")
+        link = self.repo / "src/link"
+        for target, error in (("../outside", "outside allowed"), ("./É.py", "Protected path"),
+                              ("../src/.git/config", "Managed metadata"), ("e.py", "")):
+            with self.subTest(target=target):
+                link.symlink_to(target)
+                command(self.repo, "add", "src/link")
+                link.unlink()
+                result = subprocess.run([hook], cwd=self.repo, env=_git.git_env(), capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(bool(error)), result.stderr)
+                self.assertIn(error, result.stderr)
 
     def test_observer_distinguishes_missing_symlinked_and_corrupt_git_metadata(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

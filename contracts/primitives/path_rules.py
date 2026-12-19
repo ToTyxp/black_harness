@@ -1,0 +1,264 @@
+"""Positive file ownership and independent protection globs."""
+
+from collections import deque
+from dataclasses import dataclass
+from functools import lru_cache
+import unicodedata
+
+
+def fold(value: str) -> str:
+    return unicodedata.normalize("NFD", value).casefold()
+
+
+def repo_path(path: str) -> str:
+    if (not isinstance(path, str) or not path or len(path) > 4096 or path.startswith("~")
+            or "\0" in path or "\\" in path
+            or any(p in ("", ".", "..") or len(p) > 255 or len(fold(p)) > 512 for p in path.split("/"))):
+        raise ValueError(f"Invalid repository-relative path {path!r}")
+    return path
+
+
+def scope_patterns(patterns):
+    if not isinstance(patterns, (list, tuple)) or len(patterns) > 1024:
+        raise ValueError("Scope patterns must be a bounded string array")
+    result = []
+    budget = 65536
+    for pattern in patterns:
+        if not isinstance(pattern, str) or len(pattern) > 4096:
+            raise ValueError("Invalid scope pattern")
+        pattern = pattern.strip()
+        if pattern.endswith("/"):
+            pattern = pattern.rstrip("/") + "/**"
+        result.append(repo_path(pattern))
+        budget -= max(len(pattern), len(fold(pattern)))
+        if budget < 0:
+            raise ValueError("Scope patterns too large")
+    return result
+
+
+def is_metadata_path(path: str) -> bool:
+    return any(fold(part) in (".git", ".jj", ".task-tmp") for part in path.split("/"))
+
+
+@dataclass(frozen=True)
+class ScopeAtom:
+    dirs: tuple[str, ...]
+    leaf: str | None  # None owns only strict descendants.
+
+
+Scope = tuple[ScopeAtom, ...]
+
+
+def compile_scope(patterns) -> Scope:
+    atoms = []
+    for pattern in scope_patterns(patterns):
+        *dirs, leaf = fold(pattern).split("/")
+        if (any(c in part for part in dirs for c in "*?[")
+                or dirs and ("[" in leaf or "*" in leaf and "?" in leaf)):
+            raise ValueError(f"Unsupported write scope: {pattern!r}")
+        atoms.append(ScopeAtom(tuple(dirs), None if leaf == "**" else leaf))
+    return tuple(atoms)
+
+
+def _wildcard(text, tokens, units=None):
+    """Only the most recent star needs a cursor for extending its match."""
+    i = j = start = 0
+    star = -1
+    while i < len(text):
+        if j < len(tokens) and tokens[j] == "*":
+            star, start = j, i
+            j += 1
+        elif j < len(tokens) and tokens[j] in ("?", text[i]):
+            i += len(units[i]) if units and tokens[j] == "?" and i in units else 1
+            j += 1
+        elif (j < len(tokens) and isinstance(tokens[j], _Class)
+              and i in units and tokens[j].accepts(units[i])):
+            i += len(units[i])
+            j += 1
+        elif star >= 0:
+            start += 1
+            i, j = start, star + 1
+        else:
+            return False
+    return all(token == "*" for token in tokens[j:])
+
+
+def _hit(parts, atom):
+    n = len(atom.dirs)
+    if len(parts) <= n or parts[:n] != atom.dirs:
+        return False
+    if atom.leaf is None:
+        return True
+    if len(parts) != n + 1:
+        return False
+    if not n or not any(c in atom.leaf for c in "*?"):
+        return parts[n] == atom.leaf
+    return _wildcard(parts[n], atom.leaf)
+
+
+def allows_path(path: str, scope: Scope) -> bool:
+    parts = tuple(fold(repo_path(path)).split("/"))
+    return any(_hit(parts, atom) for atom in scope)
+
+
+def _check_product(left, right):
+    # Only leaves in the same directory require a wildcard product.
+    widths = {}
+    for atom in left:
+        if atom.dirs and atom.leaf and any(c in atom.leaf for c in "*?"):
+            widths[atom.dirs] = widths.get(atom.dirs, 0) + 1 + len(atom.leaf)
+    if sum(widths.get(atom.dirs, 0) * (1 + len(atom.leaf or "*")) for atom in right) > 4_000_000:
+        raise ValueError("Write scope product too large")
+
+
+def _covered(atom, outer):
+    # A wildcard as data cannot match a literal. Two such segments force
+    # subtree coverage. Fixed widths cannot cover an unbounded star.
+    probe = atom.dirs + (("*", "*") if atom.leaf is None else (atom.leaf,))
+    variable = atom.dirs and atom.leaf and "*" in atom.leaf
+    return any(_hit(probe, other) for other in outer
+               if not variable or other.leaf is None or "*" in other.leaf)
+
+
+def scope_contains(outer: Scope, inner: Scope) -> bool:
+    _check_product(outer, inner)
+    return all(_covered(atom, outer) for atom in inner)
+
+
+def strict_shrink(inner: Scope, outer: Scope) -> bool:
+    return bool(inner) and scope_contains(outer, inner) and not scope_contains(inner, outer)
+
+
+def _common_leaf(a, b):
+    """0-1 BFS. Empty, dot and double dot prefixes cannot terminate a file."""
+    queue = deque([(0, 0, "")])
+    seen = set()
+    while queue:
+        i, j, word = queue.popleft()
+        state = (i, j, word if word in ("", ".", "..") else unicodedata.combining(word[-1]))
+        if state in seen:
+            continue
+        seen.add(state)
+        x, y = a[i:i+1], b[j:j+1]
+        if not x and not y and word not in ("", ".", ".."):
+            return word
+        if x == "*":
+            queue.appendleft((i + 1, j, word))
+        if y == "*":
+            queue.appendleft((i, j + 1, word))
+        if x and y and (x == y or x in "*?" or y in "*?"):
+            char = x if x not in "*?" else y if y not in "*?" else "a"
+            # A folded filename has canonically ordered combining marks.
+            if word and unicodedata.combining(word[-1]) > unicodedata.combining(char) > 0:
+                continue
+            queue.append((i + (x != "*"), j + (y != "*"), word + char))
+    return None
+
+
+def _conflict(a, b):
+    if len(a.dirs) > len(b.dirs):
+        a, b = b, a
+    n = len(a.dirs)
+    if a.dirs != b.dirs[:n]:
+        return None
+    if n < len(b.dirs):
+        prefix = b.dirs[:n+1]
+        return "/".join(prefix) if _hit(prefix, a) else None
+    if not n:
+        if None in (a.leaf, b.leaf) or a.leaf == b.leaf:
+            return a.leaf or b.leaf or "a"
+        return None
+    for exact, other in ((a, b), (b, a)):
+        if exact.leaf and "*" not in exact.leaf and "?" not in exact.leaf:
+            parts = (*exact.dirs, exact.leaf)
+            return "/".join(parts) if _hit(parts, other) else None
+    leaf = _common_leaf(a.leaf or "*", b.leaf or "*")
+    return "/".join((*a.dirs, leaf)) if leaf else None
+
+
+def write_scopes_overlap(left: Scope, right: Scope) -> str | None:
+    """Shortest conflicting file or file/directory prefix."""
+    best = None
+    _check_product(left, right)
+    _check_product(right, left)
+    for a in left:
+        for b in right:
+            witness = _conflict(a, b)
+            if witness and (best is None or len(witness) < len(best)):
+                best = witness
+    return best
+
+
+def conflicts_path(path: str, reserved: Scope) -> bool:
+    parts = tuple(fold(repo_path(path)).split("/"))
+    return any(_hit(parts[:len(atom.dirs)+1], atom) or atom.dirs[:len(parts)] == parts
+               for atom in reserved)
+
+
+@dataclass(frozen=True)
+class _Class:
+    negate: bool
+    members: frozenset[str]
+    ranges: tuple[tuple[str, str], ...]
+
+    def accepts(self, unit):
+        return self.negate != (unit in self.members or any(lo <= unit <= hi for lo, hi in self.ranges))
+
+
+@lru_cache(maxsize=1024)
+def _tokens(pattern):
+    # Parse ranges before folding. An expanding member remains a single unit.
+    tokens = []
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == "[":
+            negate = pattern.startswith("[!", i)
+            start = i + 1 + negate
+            end = pattern.find("]", start + pattern.startswith("]", start))
+            if end >= 0:
+                members, ranges = set(), []
+                while start < end:
+                    if start + 2 < end and pattern[start+1] == "-":
+                        ranges.append((fold(pattern[start]), fold(pattern[start+2])))
+                        start += 3
+                    else:
+                        members.add(fold(pattern[start]))
+                        start += 1
+                tokens.append(_Class(negate, frozenset(members), tuple(ranges)))
+                i = end + 1
+                continue
+        tokens.extend(fold(pattern[i]))
+        i += 1
+    return tuple(tokens)
+
+
+def _component(value, pattern):
+    tokens = _tokens(unicodedata.normalize("NFC", pattern))
+    text = fold(value)
+    if not any(isinstance(token, _Class) or token == "?" for token in tokens):
+        return _wildcard(text, tokens)
+    # Class boundaries follow canonical units, literals compare as folded runs.
+    units = {}
+    offset = 0
+    for char in unicodedata.normalize("NFC", value):
+        units[offset] = fold(char)
+        offset += len(units[offset])
+    return _wildcard(text, tokens, units)
+
+
+def matches(path: str, pattern: str) -> bool:
+    parts = path.split("/")
+    offsets = {0}
+    for component in pattern.split("/"):
+        if component == "**":
+            offsets = set(range(min(offsets), len(parts) + 1))
+        else:
+            offsets = {i + 1 for i in offsets if i < len(parts) and _component(parts[i], component)}
+        if not offsets:
+            return False
+    return len(parts) in offsets
+
+
+def matches_path_globs(path: str, patterns) -> bool:
+    repo_path(path)
+    return any(matches(path, pattern) for pattern in scope_patterns(patterns))

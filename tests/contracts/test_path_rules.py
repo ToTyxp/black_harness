@@ -1,0 +1,78 @@
+"""File ownership, protection and branch syntax contracts."""
+
+import unittest
+
+from contracts.primitives.path_rules import (
+    allows_path, compile_scope, conflicts_path, is_metadata_path, matches_path_globs,
+    scope_contains, strict_shrink, write_scopes_overlap,
+)
+from vocab import (
+    BbxError, DELEGATION_BRANCH_SEP, HEADS_PREFIX, MAIN_REF, is_ordinary_branch,
+    parse_branch_ref, parse_ordinary_branch_ref, short_branch_name,
+)
+
+
+class PathRulesTests(unittest.TestCase):
+    def test_branch_namespace(self):
+        self.assertEqual(MAIN_REF, HEADS_PREFIX + "main")
+        self.assertEqual(short_branch_name(parse_ordinary_branch_ref("feat/topic")), "feat/topic")
+        delegated = parse_branch_ref("feat/topic" + DELEGATION_BRANCH_SEP + "sub")
+        self.assertFalse(is_ordinary_branch(delegated))
+        for name in (delegated, short_branch_name(delegated).upper()):
+            with self.assertRaises(BbxError):
+                parse_ordinary_branch_ref(name)
+
+    def test_write_language(self):
+        scope = compile_scope(("a/src/", "*.md", "tests/test_*occ*.py", "d/??"))
+        for path in ("a/src/x", "a/src/b/c", "*.md", "tests/test_occ.py", "tests/test_ui_occ2.py", "d/ab"):
+            self.assertTrue(allows_path(path, scope), path)
+        for path in ("a/src", "README.md", "tests/x/test_occ.py", "d/a"):
+            self.assertFalse(allows_path(path, scope), path)
+        for pattern in ("**/*.py", "a/*/x", "d/a?*", "d/[é]", "a/../b", "x"*256):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                compile_scope((pattern,))
+        with self.assertRaises(ValueError):
+            compile_scope(["x"] * 1025)
+
+    def test_wildcard_product_budget(self):
+        patterns = compile_scope(tuple(f"d/{i}*" + "a"*200 for i in range(12)))
+        with self.assertRaisesRegex(ValueError, "product"):
+            write_scopes_overlap(patterns, patterns)
+        with self.assertRaisesRegex(ValueError, "product"):
+            scope_contains(patterns, patterns)
+
+    def test_representatives(self):
+        outer = compile_scope(("d/*a*", "d/??", "src/**"))
+        inner = compile_scope(("d/a*.py", "d/b?", "src/sub/**"))
+        self.assertTrue(strict_shrink(inner, outer))
+        self.assertFalse(strict_shrink(outer + inner, outer))
+        self.assertFalse(scope_contains(compile_scope(("d/?", "d/??")), compile_scope(("d/*",))))
+        self.assertFalse(scope_contains(compile_scope(("d/*",)), compile_scope(("d/**",))))
+        self.assertFalse(scope_contains(compile_scope(("src/**",)), compile_scope(("src",))))
+        self.assertTrue(scope_contains(compile_scope(("**",)), outer))
+
+    def test_shortest_conflict(self):
+        for a, b, expected in (
+            ("src/*_a.py", "src/*_b.py", None), ("src/ab*", "src/*ba", "src/aba"),
+            ("d/*", "d/*", "d/a"), ("d/?.", "d/.?", None),
+            ("src", "src/a.py", "src"), ("d/a?", "d/ab/c", "d/ab"),
+            ("*.md", "README.md", None), ("dir/**", "dir", "dir"),
+        ):
+            left, right = compile_scope((a,)), compile_scope((b,))
+            with self.subTest(a=a, b=b):
+                self.assertEqual(write_scopes_overlap(left, right), expected)
+                self.assertEqual(write_scopes_overlap(right, left), expected)
+        scope = compile_scope(("src/long/sub", "src/b"))
+        self.assertEqual(write_scopes_overlap(scope, scope), "src/b")
+        for path in ("src", "src/long", "src/b/deeper"):
+            self.assertTrue(conflicts_path(path, scope))
+        self.assertFalse(conflicts_path("src/long/other", scope))
+
+    def test_protection_units_and_metadata(self):
+        patterns = ("**/[éß].py", "docs/**/file[0-9].[!x]", "private/")
+        for path in ("É.py", "x/e\u0301.py", "x/y/ß.py", "docs/file3.Y", "private", "private/sub"):
+            self.assertTrue(matches_path_globs(path, patterns), path)
+        for path in ("e.py", "s.py", "docs/file3.x", "docs/filea.Y"):
+            self.assertFalse(matches_path_globs(path, patterns), path)
+        for path in (".git/config", "x/.JJ/repo", ".TASK-TMP/scope.json"):
+            self.assertTrue(is_metadata_path(path))

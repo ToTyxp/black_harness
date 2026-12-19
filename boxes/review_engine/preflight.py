@@ -1,41 +1,12 @@
 """Decide deterministic checks from the pinned checkout and its complete path delta."""
 
-from fnmatch import fnmatchcase
 from typing import Any
-from unicodedata import normalize
 
 from contracts.policies.review_policy import MAX_PREFLIGHT_WHITESPACE_WARNINGS, ReviewPolicy, is_full_suite_gate
 from contracts.ports.review_contract import ReviewPreflightResult
 from contracts.ports.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
+from contracts.primitives.path_rules import is_metadata_path, matches_path_globs, scope_patterns
 from vocab import BbxError
-
-
-def _parts(value: str) -> list[str]:
-    return normalize("NFD", value).casefold().split("/")
-
-
-def _pattern(value: str) -> list[str]:
-    value = value.strip()
-    if value.endswith("/"):
-        value = value.rstrip("/") + "/**"
-    parts = _parts(value)
-    if value.startswith("~") or "\\" in value or "\0" in value or any(p in ("", ".", "..") for p in parts):
-        raise BbxError("review", "INVALID_ARGUMENTS", f"Invalid protection pattern: {value!r}", exit_code=2)
-    return parts
-
-
-def _matches(parts: list[str], pattern: list[str]) -> bool:
-    # A single wildcard stays inside its path component. ** consumes zero or more.
-    offsets = {0}
-    for token in pattern:
-        if token == "**":
-            offsets = set(range(min(offsets), len(parts) + 1))
-        else:
-            offsets = {i + 1 for i in offsets if i < len(parts)
-                       and (parts[i] == token or fnmatchcase(parts[i], token))}
-        if not offsets:
-            return False
-    return len(parts) in offsets
 
 
 def _attribution(review: BranchReviewSnapshot, paths: set[str]) -> dict[str, Any]:
@@ -58,12 +29,13 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         raise BbxError("review", "INVALID_REVIEW_SNAPSHOT", "Incomplete branch identity or inconsistent frozen base.")
     rules = policy.preflight
     protect = list(dict.fromkeys((*review.contract.protect, *extra_protect)))
-    patterns = [_pattern(p) for p in protect]
-    violations = []
-    for path in review.changed_files:
-        parts = _parts(path)
-        if any(_matches(parts, pattern) for pattern in patterns):
-            violations.append(path)
+    try:
+        patterns = scope_patterns(protect)
+        metadata = {path for path in review.changed_files if is_metadata_path(path)}
+        violations = [path for path in review.changed_files
+                      if path in metadata or matches_path_globs(path, patterns)]
+    except ValueError as exc:
+        raise BbxError("review", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
     diff = review.diff_check
     warnings = diff.whitespace_warnings
     whitespace = {
@@ -72,7 +44,7 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         "whitespace_warnings_truncated": len(warnings) > MAX_PREFLIGHT_WHITESPACE_WARNINGS,
     }
     for findings, action, reason, field in (
-        (violations, rules.protect_violation, "REVIEW_PROTECT_VIOLATION", "violations"),
+        (violations, "block" if metadata else rules.protect_violation, "REVIEW_PROTECT_VIOLATION", "violations"),
         (diff.conflict_markers, rules.conflict_markers, "REVIEW_CONFLICT_MARKERS", "conflict_markers"),
     ):
         if findings and action == "block":

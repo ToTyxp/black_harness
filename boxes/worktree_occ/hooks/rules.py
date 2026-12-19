@@ -1,9 +1,11 @@
 """Scope, blob and commit rules shared by the hooks and the host audit."""
 
-import fnmatch
 import posixpath
 import re
-import unicodedata
+
+from contracts.primitives.path_rules import (
+    allows_path, compile_scope, fold, is_metadata_path, matches, matches_path_globs, repo_path, scope_patterns,
+)
 
 MAX_BLOB_BYTES = 2 * 1024 * 1024
 TRAILERS = ("BBX-Run", "BBX-Slice", "BBX-Round")
@@ -12,51 +14,13 @@ HEADER = re.compile(r"(?:feat|fix|refactor|test|docs|chore)\(([^)]+)\): \S.*")
 TRAILER = re.compile(r"^\s*(BBX-(?:Run|Slice|Round))\s*:", re.IGNORECASE)
 
 
-def fold(path):
-    return unicodedata.normalize("NFD", path).casefold()
-
-
-def repo_path(path):
-    if (not isinstance(path, str) or not path or path.startswith("~") or "\0" in path or "\\" in path
-            or any(part in ("", ".", "..") for part in path.split("/"))):
-        raise ValueError(f"Invalid repository-relative path {path!r}")
-    return path
-
-
-def scope_patterns(patterns):
-    if not isinstance(patterns, (list, tuple)) or any(not isinstance(pattern, str) for pattern in patterns):
-        raise ValueError("Scope patterns must be a string array")
-    normalized = []
-    for pattern in patterns:
-        pattern = pattern.strip()
-        normalized.append(repo_path(pattern.rstrip("/")) + ("/**" if pattern.endswith("/") else ""))
-    return normalized
-
-
-def matches(path, pattern):
-    parts = path.split("/")
-    offsets = {0}
-    for component in pattern.split("/"):
-        if component == "**":
-            offsets = set(range(min(offsets), len(parts) + 1))
-        else:
-            offsets = {offset + 1 for offset in offsets if offset < len(parts)
-                       and (parts[offset] == component or fnmatch.fnmatchcase(parts[offset], component))}
-        if not offsets:
-            return False
-    return len(parts) in offsets
-
-
 def check_path(path, scope):
     repo_path(path)
-    if any(fold(part) in (".git", ".jj") for part in path.split("/")) or fold(path.split("/")[0]) == ".task-tmp":
+    if is_metadata_path(path):
         raise ValueError(f"Managed metadata cannot be committed: {path}")
-    if any(matches(fold(path), fold(pattern)) for pattern in scope["protected"]):
+    if matches_path_globs(path, scope["protected"]):
         raise ValueError(f"Protected path: {path}")
-    allowed = [fold(pattern) for pattern in scope["allowed"]]
-    folded = fold(path)
-    if not ("**" in allowed or folded in allowed
-            or "/" in path and any(matches(folded, pattern) for pattern in allowed)):
+    if not allows_path(path, compile_scope(scope["allowed"])):
         raise ValueError(f"Path outside allowed scope: {path}")
 
 
@@ -68,6 +32,7 @@ def raw_changes(output):
 
 
 def check_changes(changes, scope, git):
+    changes = tuple(changes)
     blobs = {}
     for path, mode, oid in changes:
         check_path(path, scope)
@@ -81,9 +46,12 @@ def check_changes(changes, scope, git):
     for path, mode, oid in changes:
         if mode == b"120000":
             target = git("cat-file", "blob", oid.decode("ascii")).decode(errors="surrogateescape")
-            joined = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-            if not target or target.startswith(("/", "~")) or joined == ".." or joined.startswith("../"):
+            if not target or len(target) > 4096 or "\0" in target or target.startswith(("/", "~")):
                 raise ValueError(f"Symlink escapes the checkout: {path}")
+            joined = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+            if joined == ".." or joined.startswith("../"):
+                raise ValueError(f"Symlink escapes the checkout: {path}")
+            check_path(joined, scope)
 
 
 def read_blob_sizes(blobs, git):

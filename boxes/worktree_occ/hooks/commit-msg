@@ -6,6 +6,11 @@ import subprocess
 import sys
 
 sys.dont_write_bytecode = True
+hooks = Path(__file__).resolve().parent
+root = hooks.parents[2] if hooks.parts[-3:] == ("boxes", "worktree_occ", "hooks") else hooks.parent
+if not (root / "contracts/primitives/path_rules.py").is_file():
+    sys.exit("BBX_COMMIT_MSG_REJECT: Missing runtime path rules")
+sys.path[:0] = [str(hooks), str(root)]
 from rules import body_lines
 
 try:

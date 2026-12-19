@@ -13,6 +13,10 @@ CommitOid = NewType("CommitOid", str)
 EventId = NewType("EventId", str)
 BranchRef = NewType("BranchRef", str)
 
+HEADS_PREFIX = "refs/heads/"
+MAIN_REF = BranchRef(HEADS_PREFIX + "main")
+DELEGATION_BRANCH_SEP = "--dep-"
+
 WORKTREE_ROOT_PREFIX = ".bbx-worktrees-"
 CHILD_WORKTREES_DIR = "children"
 
@@ -45,10 +49,26 @@ def parse_commit_oid(raw: object, *, phase: str = "vocab") -> CommitOid:
     return CommitOid(raw.lower())
 
 
+def short_branch_name(ref: str) -> str:
+    return ref.removeprefix(HEADS_PREFIX)
+
+
+def is_ordinary_branch(ref: str) -> bool:
+    """Syntactic reservation, independent of branch existence."""
+    return DELEGATION_BRANCH_SEP not in short_branch_name(ref).casefold()
+
+
+def parse_ordinary_branch_ref(raw: object, *, phase: str = "vocab") -> BranchRef:
+    ref = parse_branch_ref(raw, phase=phase)
+    if not is_ordinary_branch(ref):
+        raise BbxError(phase, "BAD_BRANCH", f"Reserved delegation branch: {raw!r}")
+    return ref
+
+
 def parse_branch_ref(raw: object, *, forbid_main: bool = True, phase: str = "vocab") -> BranchRef:
     if not isinstance(raw, str) or not raw.strip():
         raise BbxError(phase, "BAD_BRANCH", f"Invalid branch name: {raw!r}")
-    short = raw.removeprefix("refs/heads/")
+    short = short_branch_name(raw)
     if forbid_main and short.casefold() == "main":
         raise BbxError(phase, "MAIN_BRANCH_DENY", "Target branch must not be main")
     if (
@@ -62,4 +82,4 @@ def parse_branch_ref(raw: object, *, forbid_main: bool = True, phase: str = "voc
         or any(not _SAFE_REF_SEGMENT_RE.fullmatch(part) or part.endswith(".lock") for part in short.split("/"))
     ):
         raise BbxError(phase, "BAD_BRANCH", f"Invalid branch name: {raw!r}")
-    return BranchRef(f"refs/heads/{short}")
+    return BranchRef(HEADS_PREFIX + short)
