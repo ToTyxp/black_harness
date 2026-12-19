@@ -47,8 +47,15 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                         pass
 
                     def submit(self, repo, **options):
+                        from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
+
                         (repo / "registered").write_text(options["request_id"])
-                        return {"replayed": False, "tickets": [{"lease_id": "lease", "generation": 2}]}
+                        identity = dict(request_id=options["request_id"], lease_id="lease", generation=2,
+                                        instance_id="instance", run_id="run", slice_id="s1", attempt_id="attempt")
+                        ticket = LeaseTicket(**identity, branch=options["branch"], state="ACTIVE",
+                                             binding=TicketBinding(**identity))
+                        return SubmitResult(request_id=ticket.request_id, run_id=ticket.run_id,
+                                            tickets=(ticket,), replayed=False)
 
                     def run_job(self, repo, *, lease_id, generation):
                         assert (repo / "registered").read_text() == "req"
