@@ -191,9 +191,9 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
 def parse_session(req: HostToolRequest) -> SessionIdentity:
     """Read the initial identity before the host verifies instance-dependent locks."""
     transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
-    if transcript is not None and transcript.kind == "locked":
+    if transcript is not None and transcript.kind != "coordinator":
         return transcript
-    direct = _identity_from_input(req.last_user_input, user_input=transcript is None or transcript.kind == "coordinator")
+    direct = _identity_from_input(req.last_user_input, user_input=True)
     return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
 
 

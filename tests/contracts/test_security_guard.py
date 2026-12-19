@@ -635,6 +635,26 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.guard.authenticate(replace(request, last_user_input=bad)).kind, "untrusted")
 
+    def test_poisoned_deputy_transcript_cannot_fall_back_to_squad_lock(self):
+        request = HostToolRequest("manage_subagents", {"Action": "list"}, last_user_input=self.lock)
+        self.assertEqual(self.guard.evaluate_host_tool(request, branch_binding=self.binding).action, "allow")
+
+        transcript = self.root / "deputy.jsonl"
+        request = replace(request, transcript_path=str(transcript))
+        record = json.dumps({"type": "USER_INPUT", "content": self.deputy})
+        transcript.write_text(record + "\n", encoding="utf-8")
+        verdict = self.guard.evaluate_host_tool(request, branch_binding=self.binding)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.spawn_denied"))
+
+        for field in ('"x":1,"x":2', '"x":NaN', '"x":1e999'):
+            with self.subTest(field=field):
+                transcript.write_text(record[:-1] + "," + field + "}\n", encoding="utf-8")
+                identity = self.guard.authenticate(request)
+                verdict = self.guard.evaluate_host_tool(request, branch_binding=self.binding)
+                self.assertEqual((identity.kind, identity.lock), ("untrusted", None))
+                self.assertEqual(verdict.identity, identity)
+                self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.untrusted"))
+
     def test_every_tool_requires_a_live_delegation_before_dispatch(self):
         active = self.status
         for changes, rule in (
