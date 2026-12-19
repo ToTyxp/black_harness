@@ -3,12 +3,17 @@ PYTHON ?= python3
 AFFECTED_BASE := $(if $(filter-out undefined,$(origin BASE_SHA)),--base-sha "$(BASE_SHA)")
 BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null)
 
-.PHONY: check-fast check-affected check-core check
+.PHONY: gen check-fast check-affected check-core check
+
+gen:
+	PYTHONPATH=. $(PYTHON) -B scripts/gen_cli_reference.py --write
+	PYTHONPATH=. $(PYTHON) -B scripts/gen_observer_projection.py --write
 
 check-fast:
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_repo_layout.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast
 	PYTHONPATH=. $(PYTHON) -B scripts/gen_cli_reference.py --check
+	PYTHONPATH=. $(PYTHON) -B scripts/gen_observer_projection.py --check
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_box_boundaries.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_primitives_ssot.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_handoff_contracts.py

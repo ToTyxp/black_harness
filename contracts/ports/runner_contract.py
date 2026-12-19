@@ -10,6 +10,7 @@ from contracts.policies.guard_policy import SandboxMode, TurnRole
 from contracts.policies.model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, escalate_role_effort, resolve_role_turn_policy, validate_role_effort,
 )
+from .observer_contract import LiveTurnPublic, PoolLivePublic
 from .guard_contract import RpcApprovalDecision, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest
 
 ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
@@ -246,6 +247,14 @@ class PoolLiveSnapshot:
     cache_hit_rate: Optional[float] = None
     reachable: bool = True
     error: str = ""
+
+    def to_public(self) -> PoolLivePublic:
+        turns = tuple(turn for row in self.live_turns if isinstance(row, Mapping)
+                      if (turn := LiveTurnPublic.from_mapping(row)) is not None)
+        return PoolLivePublic(
+            running=self.running, stopping=self.stopping, active_turns=self.active_turns,
+            live_turns=turns, recent_tok_per_sec=self.recent_tok_per_sec, cache_hit_rate=self.cache_hit_rate,
+        )
 
 
 @dataclass(frozen=True)

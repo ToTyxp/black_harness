@@ -8,21 +8,19 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple, get_args
 
-from vocab import MAIN_REF, BbxError, BranchRef, CommitOid
+from vocab import (
+    DELEGATION_WORKTREES_DIR, JOBS_SUBDIR, LEASES_SUBDIR, MAIN_REF, POLICY_LOCK_FILE,
+    REQUESTS_SUBDIR, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError, BranchRef, CommitOid,
+)
+from .observer_contract import (
+    DelegationState, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
+)
 from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
 # Unidirectional three-tier lock hierarchy under <common_git>/bbx/ (resolved via git rev-parse --git-common-dir):
 # 1. POLICY_LOCK_FILE -> 2. RUN_LOCKS_SUBDIR/<run_id>.lock -> 3. SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock
 # All physical flocks are held only for millisecond metadata transitions and released before LLM/verify_cmd execution.
-POLICY_LOCK_FILE = ".policy.lock"
-RUN_LOCKS_SUBDIR = "runs"
-SLICE_LOCKS_SUBDIR = "slices"
-LEASES_SUBDIR = "leases"
-JOBS_SUBDIR = "jobs"
-REQUESTS_SUBDIR = "requests"
-# Separate Git checkouts keep ordinary branch registration from reusing a delegation.
-DELEGATION_WORKTREES_DIR = "delegations"
 DEFAULT_WAIT_TIMEOUT_SEC = 240.0
 LeaseState = Literal[
     "ACTIVE",
@@ -33,7 +31,6 @@ LeaseState = Literal[
     "ABORTED",
 ]
 OPEN_LEASE_STATES: frozenset[str] = frozenset({"ACTIVE", "SUBMITTED", "UNKNOWN"})
-DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
 DEFAULT_COORDINATOR = "agy"
 BRANCH_COORDINATORS = (DEFAULT_COORDINATOR, "codex")
@@ -192,80 +189,6 @@ class VerifyResult:
                 or not isinstance(self.matched_repo_paths, tuple)
                 or not all(isinstance(path, str) for path in self.matched_repo_paths)):
             raise ValueError("Invalid verification result")
-
-
-@dataclass(frozen=True)
-class ObserverRun:
-    run_id: str
-    goal: str
-    staged_slices: int
-    total_slices: int
-    last_event: str
-    updated_at: str
-
-
-@dataclass(frozen=True)
-class ObserverMerge:
-    merged_at: str
-    verified_sha: Optional[CommitOid] = None
-    target_ref: Optional[BranchRef] = None
-    main_after: Optional[CommitOid] = None
-    run_ids: Tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class ObserverLease:
-    lease_id: str
-    state: Literal["ACTIVE", "SUBMITTED", "UNKNOWN"]
-    branch: str
-    run_id: str
-    slice_id: str
-    generation: int
-
-
-@dataclass(frozen=True)
-class ObserverDelegation:
-    delegation_id: str
-    generation: int
-    parent_branch: str
-    child_branch: str
-    state: DelegationState
-    write_scope: Tuple[str, ...]
-    frozen_draft_sha: Optional[CommitOid]
-    merged_oid: Optional[CommitOid]
-    takeover_oid: Optional[CommitOid]
-    open_child_leases: int
-    unknown_child_leases: int
-
-
-@dataclass(frozen=True)
-class ObserverWorktreeStatus:
-    runs: Tuple[ObserverRun, ...] = ()
-    merges: Tuple[ObserverMerge, ...] = ()
-    leases: Tuple[ObserverLease, ...] = ()
-    delegations: Tuple[ObserverDelegation, ...] = ()
-    corrupt_runs: int = 0
-    corrupt_merges: int = 0
-    corrupt_delegations: int = 0
-    repo_error: str = ""
-
-    def __post_init__(self) -> None:
-        # Exact row types exclude private records and subclasses carrying additional fields.
-        for rows, kind in ((self.runs, ObserverRun), (self.merges, ObserverMerge),
-                           (self.leases, ObserverLease), (self.delegations, ObserverDelegation)):
-            if type(rows) is not tuple or any(type(row) is not kind for row in rows):
-                raise TypeError(f"Expected a tuple of {kind.__name__}")
-            for row in rows:
-                for field in fields(kind):
-                    value = getattr(row, field.name)
-                    if value is None or type(value) in (str, int):
-                        continue
-                    if type(value) is not tuple or any(type(item) is not str for item in value):
-                        raise TypeError(f"Invalid observer field {kind.__name__}.{field.name}")
-        if type(self.repo_error) is not str or any(type(count) is not int or count < 0 for count in (
-            self.corrupt_runs, self.corrupt_merges, self.corrupt_delegations,
-        )):
-            raise ValueError("Invalid observer diagnostics")
 
 
 class WorkerBudgetPort(Protocol):

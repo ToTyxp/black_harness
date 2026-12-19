@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Protocol, Tuple
 
 from vocab import EventId
+from .observer_contract import ObserverEvent, ObserverLedgerSnapshot, ObserverUsage
 
 VALID_PROVIDERS = frozenset({"codex", "agy"})
 
@@ -95,13 +96,6 @@ class LedgerStatsSummary:
     recent_anomalies: Tuple[Mapping[str, Any], ...] = ()
     avg_tok_per_sec: Optional[float] = None
     cache_hit_rate: Optional[float] = None
-
-
-@dataclass(frozen=True)
-class ObserverLedgerSnapshot:
-    events: Tuple[Mapping[str, Any], ...] = ()
-    usage: Tuple[Mapping[str, Any], ...] = ()
-    corrupt_events: int = 0
 
 
 class FactLedgerPort(Protocol):
