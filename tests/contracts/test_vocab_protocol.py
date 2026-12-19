@@ -18,6 +18,7 @@ class ProtocolTests(unittest.TestCase):
             "RUN_LOCKS_SUBDIR": "runs",
             "SLICE_LOCKS_SUBDIR": "slices",
             "LEASES_SUBDIR": "leases",
+            "JJ_SUBDIR": "jj",
             "JOBS_SUBDIR": "jobs",
             "REQUESTS_SUBDIR": "requests",
             "MERGES_SUBDIR": "merges",

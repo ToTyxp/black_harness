@@ -8,7 +8,7 @@ import stat
 import subprocess
 from time import monotonic
 
-from vocab import HEADS_PREFIX, MIN_JJ_VERSION, BbxError
+from vocab import HEADS_PREFIX, JJ_SUBDIR, MIN_JJ_VERSION, BbxError
 
 from . import _git as g, _lease_state as leases, _records
 from ._state import directory, read_json, sync_directory, write_json
@@ -135,7 +135,7 @@ def _mutate(graph, journal, *args):
 
 
 def _journal(state, run, *, create=False):
-    return state.subdir("jj", create=create) / f"{run['instance_id']}.json"
+    return state.subdir(JJ_SUBDIR, create=create) / f"{run['instance_id']}.json"
 
 
 def create_worker(repo, state, run, item, fence, *, rebuilding=False):

@@ -96,12 +96,15 @@ class CleanroomFenceTests(unittest.TestCase):
             "TURN_TIMEOUT_EXIT_CODE = 125", "MIN_JJ_VERSION = (0, 49)",
             "policy = root / ('approval_' + 'policy.json')", "lock = '.policy.lock'",
             "root / 'runs'", "root.joinpath('leases')", "state.subdir('slices')",
+            "state.subdir('jj', create=True)", "state.records('jj')", "state.iter_records_with_mtime('jj')",
+            "state.subdir(name='jj')", "state.records(name='runs')", "state.iter_records_with_mtime(name='merges')",
             "open('.git/bbx/requests/one')", "JOBS_SUBDIR = 'jobs'",
         ):
             with self.subTest(source=source):
                 issue, = check_hardcoding_ssot.findings(file, source)
                 self.assertEqual(issue.line, len(source.splitlines()))
-        clean = ("from vocab import JOBS_SUBDIR, TURN_TIMEOUT_EXIT_CODE\n"
+        clean = ("from vocab import JJ_SUBDIR, JOBS_SUBDIR, TURN_TIMEOUT_EXIT_CODE\n"
+                 "state.subdir(JJ_SUBDIR)\nsubprocess.run(['jj', '--version'])\n"
                  "root / JOBS_SUBDIR\npayload = {'runs': result['slices'], 'jobs': data.get('jobs')}\n"
                  "sys.exit(TURN_TIMEOUT_EXIT_CODE)\nmask = 1 << 1000000000")
         self.assertFalse(list(check_hardcoding_ssot.findings(file, clean)))

@@ -94,7 +94,8 @@ def _layout(value, parent):
         return False
     return ("bbx" in parts or isinstance(parent, ast.BinOp) and isinstance(parent.op, (ast.Div, ast.Add))
             or isinstance(parent, ast.Call) and _name(parent.func) in
-            {"Path", "PurePath", "PurePosixPath", "open", "join", "joinpath", "subdir", "glob", "rglob"}
+            {"Path", "PurePath", "PurePosixPath", "open", "join", "joinpath", "glob", "rglob",
+             "subdir", "records", "iter_records_with_mtime"}
             or any(_name(t).isupper() or _name(t).endswith(("_dir", "_path", "_subdir"))
                    for t in _targets(parent)))
 
@@ -137,13 +138,17 @@ def _python_findings(file, source):
         if value is None:
             continue
         targets = {_name(target).lstrip("_") for target in _targets(parent)}
+        if isinstance(parent, ast.JoinedStr):
+            parent = parents[parent]
+        if isinstance(parent, ast.keyword) and parent.arg == "name":
+            parent = parents[parent]
         fields = {key.lower() for key in targets} & _BUDGETS
         if value == _MAX_BLOB_BYTES or fields and type(value) in (int, float):
             field = "max_blob_bytes" if value == _MAX_BLOB_BYTES else min(fields)
             yield Finding(file, node.lineno, f"hardcoded {field}", "use the validated policy field")
         elif file != PROTOCOL_OWNER and (
             targets & _PROTOCOL_NAMES or value == protocol.MIN_JJ_VERSION or value in _EXITS
-            or isinstance(value, str) and _layout(value, parents[parent] if isinstance(parent, ast.JoinedStr) else parent)
+            or isinstance(value, str) and _layout(value, parent)
         ):
             yield Finding(file, node.lineno, f"hardcoded protocol value {value!r}", f"use {PROTOCOL_OWNER}")
 
