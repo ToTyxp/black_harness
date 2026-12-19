@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from assembly import bbx_mcp
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
-from tests.assembly._assembly_test_base import REPO_ROOT
+from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
 from tests.assembly.fixtures import init_repo, mcp_session
 
 
@@ -42,6 +42,30 @@ class BridgeShutdownTests(unittest.TestCase):
         with patch.object(bbx_mcp, "monotonic", side_effect=lambda: now):
             bridge.finish()
         self.assertEqual(waits, [bbx_mcp.MCP_SHUTDOWN_GRACE_SEC, 0])
+
+
+class DelegationStatusTests(RuntimeTestBase):
+    def test_cli_and_mcp_preserve_full_delegation_write_scope(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", os.defpath), "TMPDIR": str(self.tmp)}
+        scope = ("界" * 254 + "/") * 16 + "界" * 15 + "🌿"
+        branch = "feat/plan"
+        with patch.dict(os.environ, env, clear=True):
+            self._local_bbx(self.runtime, "branch", str(repo), "--branch", branch,
+                            "--goal", "Plan", "--gate", "test -f README.md")
+            self._local_bbx(self.runtime, "delegate", str(repo), "--action", "open", "--branch", branch,
+                            "--deputy-id", "one", "--allow", scope, "--goal", "Deliver", "--gate", "test -f README.md")
+            cli = self._local_bbx(self.runtime, "status", str(repo))
+        with mcp_session(BRIDGE, env) as session:
+            session.call("bbx_status", repo=str(repo))
+            result = session.receive()["result"]
+        self.assertFalse(result["isError"], result)
+        for source, status in (("cli", cli), ("mcp", json.loads(result["content"][0]["text"]))):
+            with self.subTest(source=source):
+                self.assertIs(status["ok"], True)
+                parent = next(row for row in status["branches"] if row["branch"] == branch)
+                self.assertEqual(parent["delegations"][0]["write_scope"], [scope])
 
 
 class StdioMcpTests(unittest.TestCase):

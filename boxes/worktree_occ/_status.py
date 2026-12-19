@@ -42,10 +42,10 @@ def _short_text(value):
     return preview.encode("utf-16-le", errors="replace")[:2 * limit].decode("utf-16-le", errors="ignore")
 
 
-def _delegation_summary(lease, states):
+def _delegation_summary(lease, states, *, write_scope):
     return ObserverDelegation(
         lease.delegation_id, lease.generation, lease.parent_branch, lease.child_branch,
-        lease.state, tuple(map(_short_text, lease.write_scope)),
+        lease.state, write_scope,
         lease.frozen_draft_sha, lease.merged_oid, lease.takeover_oid,
         len(states), states.count("UNKNOWN"),
     )
@@ -98,6 +98,7 @@ def _repository_status(repo, state):
         children = leases.get(delivery.child_ref(lease.child_branch), ())
         delegations.setdefault(lease.parent_instance_id, []).append(asdict(_delegation_summary(
             lease, [row["state"] for row in children if row["instance_id"] == lease.child_instance_id],
+            write_scope=lease.write_scope,
         )))
     main = g.ref_oid(repo, g.MAIN_REF)
     for snapshot in delivery.branch_snapshots(state):
@@ -244,7 +245,9 @@ def _observer_status(repo, limit):
                     if lease.delegation_id != path.stem:
                         raise ValueError("Mismatched delegation identity")
                     states = child_states.get((lease.child_branch, lease.child_instance_id), ())
-                    yield (lease.state == "ACTIVE", mtime_ns), _delegation_summary(lease, states)
+                    yield (lease.state == "ACTIVE", mtime_ns), _delegation_summary(
+                        lease, states, write_scope=tuple(map(_short_text, lease.write_scope)),
+                    )
                 else:
                     row = _observer_merge(record, mtime_ns)
                     yield (row.merged_at, mtime_ns), row

@@ -905,9 +905,11 @@ class DelegationExam(OccTestBase):
     def test_observer_bounds_short_text_without_changing_authoritative_records(self):
         state = self.repo_state
         scope = ("界" * 254 + "/") * 16 + "界" * 15 + "🌿"
-        opened = self.delegate()
+        opened = self.delegate(allow=(scope,))
         path = _records.delegation_path(state, opened["delegation_id"])
-        write_json(path, {**json.loads(path.read_bytes()), "write_scope": [scope]})
+        parent = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == "feat/plan")
+        self.assertEqual(parent["delegations"][0]["write_scope"], (scope,))
+
         goal = "\0" + "🌿" * 2048
         write_json(state.subdir(RUN_LOCKS_SUBDIR, create=True) / "long.json", {"run_id": "long", "goal": goal})
 
