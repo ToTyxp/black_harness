@@ -2,6 +2,7 @@
 
 from contracts.ports.review_contract import ReviewEnvelope, ReviewPreflightResult
 from contracts.ports.worktree_contract import BranchReviewSnapshot
+from vocab import MAIN_REF
 
 from .modes import Route
 
@@ -14,7 +15,7 @@ def build_envelope(review: BranchReviewSnapshot, route: Route, checks: ReviewPre
         objective["branch_goal"] = review.contract.goal
     if plan:
         objective["plan"] = plan
-        background = review.base_ref != "refs/heads/main" and "branch_goal" in objective
+        background = review.base_ref != MAIN_REF and "branch_goal" in objective
         objective["plan_role"] = "background_only" if background else "primary"
     if focus:
         objective["focus"] = focus

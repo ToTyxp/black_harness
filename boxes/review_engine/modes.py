@@ -7,7 +7,7 @@ from typing import Any
 from contracts.policies.review_policy import ReviewModeSpec, ReviewPolicy
 from contracts.ports.review_contract import has_frozen_objective_evidence
 from contracts.ports.worktree_contract import BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord
-from vocab import CommitOid
+from vocab import MAIN_REF, CommitOid
 
 from .report import archived_report
 
@@ -99,7 +99,7 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
                  frozen: bool, prior: dict[str, Any] | None, focus: str,
                  extra_protect: tuple[str, ...], force_full: bool = False) -> Route:
     modes = policy.modes
-    trunk = review.base_ref == "refs/heads/main"
+    trunk = review.base_ref == MAIN_REF
     children = tuple(_child_evidence(child, review, digest, policy) for child in review.merged_children)
     full_mode = modes["trunk_final" if trunk else "subbranch"]
     if not trunk:

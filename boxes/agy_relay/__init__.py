@@ -15,7 +15,7 @@ from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELA
 from contracts.primitives.atomic_io import file_lock, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
-from vocab import BbxError
+from vocab import BbxError, short_branch_name
 
 
 def _field(value: str) -> str:
@@ -28,7 +28,7 @@ def _field(value: str) -> str:
 
 
 def _lock(repo: Path, snapshot: BranchInstanceSnapshot) -> str:
-    branch = snapshot.target_ref.removeprefix("refs/heads/")
+    branch = short_branch_name(snapshot.target_ref)
     protect = snapshot.contract.protect
     if any("," in item for item in protect):
         raise BbxError("lead", "INVALID_LOCK_FIELD", "A comma in a protection pattern is ambiguous.")

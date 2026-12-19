@@ -26,7 +26,7 @@ from contracts.ports.lead_contract import LeadPort
 from contracts.ports.review_contract import ReviewPort
 from contracts.ports.runner_contract import StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import WorkerEvents
-from vocab import BbxError, parse_branch_ref, parse_commit_oid
+from vocab import HEADS_PREFIX, BbxError, parse_branch_ref, parse_commit_oid
 
 
 AGY_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -189,7 +189,7 @@ def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str |
         oid = parse_commit_oid(verified_sha)
     except BbxError:
         return None
-    if not ref.startswith("refs/heads/feat/"):
+    if not ref.startswith(HEADS_PREFIX + "feat/"):
         return None
     digest = sha256(f"{repo}\0{ref}\0{oid}".encode("utf-8", "surrogateescape")).hexdigest()
     return f"merge_cli_{digest}"
