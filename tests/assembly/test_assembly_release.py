@@ -87,6 +87,8 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         runtime = self.snap_a / "bbx-runtime"
         for relative in (
             "boxes/agy_relay/__init__.py", "bin/bbx-codex-mode", "assembly/_defaults.py",
+            "contracts/policies/guard_policy.py", "contracts/policies/review_policy.py",
+            "contracts/ports/runner_contract.py", "contracts/cli/cli_contract.py", "contracts/cli/_cli_mcp.py",
             "contracts/primitives/__init__.py", "contracts/primitives/atomic_io.py",
             "contracts/primitives/json_strict.py", "contracts/primitives/schema.py",
         ):
@@ -177,7 +179,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         host.parent.chmod(0o755)
         host.unlink()
         host.parent.chmod(0o555)
-        contract = runtime / "contracts/cli_contract.py"
+        contract = runtime / "contracts/cli/cli_contract.py"
         contract.chmod(0o644)
         contract.write_text('CLI_CONTRACT_VERSION = "10.6"\n')
         contract.chmod(0o444)
@@ -272,9 +274,11 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
         runtime.chmod(0o755)
-        (runtime / "guard-policy.json").unlink()
+        policy = runtime / "guard-policy.json"
+        saved = self.tmp / policy.name
+        policy.rename(saved)
         runtime.chmod(0o555)
-        contract = runtime / "contracts/guard_contract.py"
+        contract = runtime / "contracts/ports/guard_contract.py"
         for source in ("", "GUARD_POLICY_VERSION = 1", "def load_guard_policy(): pass"):
             with self.subTest(source=source):
                 contract.chmod(0o644)
@@ -282,6 +286,9 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                 contract.chmod(0o444)
                 with self.assertRaisesRegex(ValueError, "guard-policy.json"):
                     validate_release_snapshot(self.snap_a, rollback=True)
+        runtime.chmod(0o755)
+        saved.rename(policy)
+        runtime.chmod(0o555)
         contract.parent.chmod(0o755)
         contract.unlink()
         contract.parent.chmod(0o555)
@@ -313,7 +320,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
     def test_rollback_rejects_snapshot_without_either_policy_file(self) -> None:
         self._use_local_snapshot()
         target = self._copy_shared_snapshot("b" * 40)
-        for relative in ("bbx-runtime/contracts/model_policy.py", "bbx-runtime/model-policy.json"):
+        for relative in ("bbx-runtime/contracts/policies/model_policy.py", "bbx-runtime/model-policy.json"):
             entry = target / relative
             entry.parent.chmod(0o755)
             entry.unlink()
@@ -326,7 +333,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
 
         with self.assertRaisesRegex(ValueError, "model_policy.py"):
             validate_release_snapshot(target, rollback=True)
-        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/contracts/model_policy.py"):
+        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/contracts/policies/model_policy.py"):
             build_release_snapshot(REPO_ROOT, self.releases_dir, target.name)
 
     def test_release_build_is_idempotent(self) -> None:

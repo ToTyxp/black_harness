@@ -11,7 +11,7 @@ from time import time
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
-from contracts.worktree_contract import OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
+from contracts.ports.worktree_contract import OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
 from vocab import BbxError
 
 from .hooks.rules import fold, matches

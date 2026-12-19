@@ -4,10 +4,10 @@ from dataclasses import asdict, dataclass, replace
 import os
 from pathlib import Path
 
-from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
 from contracts.primitives.json_strict import dumps_strict
-from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
-from contracts.worktree_contract import AUTO_HEALABLE_REASONS
+from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
+from contracts.ports.worktree_contract import AUTO_HEALABLE_REASONS
 from vocab import BbxError
 
 from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify

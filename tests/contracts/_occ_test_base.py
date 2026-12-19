@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import _git, _verify
-from contracts.runner_contract import DeliverableItem, TurnResult
-from contracts.worktree_contract import BranchContract
+from contracts.ports.runner_contract import DeliverableItem, TurnResult
+from contracts.ports.worktree_contract import BranchContract
 
 
 DEFAULT_VERIFY_CMD = "test -f base.txt"

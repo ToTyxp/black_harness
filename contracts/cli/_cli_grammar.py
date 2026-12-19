@@ -6,10 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
-from .worktree_contract import BRANCH_COORDINATORS
-from .lead_contract import LEAD_TIERS, RELAY_RESUME
+from contracts.ports.worktree_contract import BRANCH_COORDINATORS
+from contracts.ports.lead_contract import LEAD_TIERS, RELAY_RESUME
 
-from .model_policy import WORKER_REASONING_EFFORTS, resolve_role_turn_policy
+from contracts.policies.model_policy import WORKER_REASONING_EFFORTS, resolve_role_turn_policy
 
 _REVIEW = resolve_role_turn_policy("review")
 _EXEC = resolve_role_turn_policy("exec")

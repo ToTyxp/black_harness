@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
-from .primitives.json_strict import dumps_strict, load_json_strict
+from contracts.primitives.json_strict import dumps_strict, load_json_strict
 from vocab import BbxError, parse_branch_ref
 
 _STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids")

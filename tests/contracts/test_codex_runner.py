@@ -27,9 +27,9 @@ from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ._state import State
-from contracts.guard_contract import RpcApprovalDecision, TurnSandboxRequest
-from contracts.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
-from contracts.runner_contract import PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
+from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
+from contracts.policies.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
+from contracts.ports.runner_contract import PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase, sandbox_policy, thread_response,
@@ -141,7 +141,7 @@ class OfflineRunnerTests(unittest.TestCase):
         models = {"review": None, "exec": "exec-model", "worker": "worker-model"}
         defaults = {role: replace(resolve_role_turn_policy(role), model=model)
                     for role, model in models.items()}
-        with patch("contracts.model_policy.get_role_policy", side_effect=defaults.__getitem__):
+        with patch("contracts.policies.model_policy.get_role_policy", side_effect=defaults.__getitem__):
             for role, sandbox in (("review", "cow"), ("exec", "cow"), ("worker", "worktree")):
                 with self.subTest(role=role):
                     req = TurnRequest(".", ".", "Example", role=role, sandbox=sandbox)

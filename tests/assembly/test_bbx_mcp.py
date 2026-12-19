@@ -13,8 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from assembly import bbx_mcp
-from contracts.cli_contract import CLI_CONTRACT_VERSION
-from contracts.worktree_contract import STATUS_RUNS_LIMIT
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import init_repo, mcp_session
 
@@ -63,8 +63,8 @@ class StdioMcpTests(unittest.TestCase):
         root = releases / (tag * 40) / "bbx-runtime"
         target = root / "bin" / "bbx"
         target.parent.mkdir(parents=True)
-        (root / "contracts").mkdir()
-        (root / "contracts" / "cli_contract.py").write_text(f"CLI_CONTRACT_VERSION = {version!r}\n", encoding="utf-8")
+        (root / "contracts" / "cli").mkdir(parents=True)
+        (root / "contracts" / "cli" / "cli_contract.py").write_text(f"CLI_CONTRACT_VERSION = {version!r}\n", encoding="utf-8")
         target.write_text(
             '''import json
 import os
@@ -477,7 +477,7 @@ sys.exit(7 if "--stats" in argv else 0)
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
-        contract = initial.parents[1] / "contracts" / "cli_contract.py"
+        contract = initial.parents[1] / "contracts" / "cli" / "cli_contract.py"
         contract.write_text(contract.read_text(encoding="utf-8").replace(
             f'CLI_CONTRACT_VERSION = "{CLI_CONTRACT_VERSION}"', f'CLI_CONTRACT_VERSION = "{bridge}"',
         ), encoding="utf-8")

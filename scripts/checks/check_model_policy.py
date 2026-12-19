@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from contracts.model_policy import resolve_role_turn_policy
+from contracts.policies.model_policy import resolve_role_turn_policy
 
 
 def check_plan_audit_models(conductor: Path) -> list[str]:

@@ -13,11 +13,12 @@ import re
 import stat
 import unicodedata
 
-from contracts.guard_contract import (
-    HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy, get_guard_policy,
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import (
+    HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy,
 )
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
-from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
+from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 

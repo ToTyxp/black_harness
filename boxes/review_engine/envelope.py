@@ -1,7 +1,7 @@
 """Build a single JSON review request with pinned ranges and primary-source paths."""
 
-from contracts.review_contract import ReviewEnvelope, ReviewPreflightResult
-from contracts.worktree_contract import BranchReviewSnapshot
+from contracts.ports.review_contract import ReviewEnvelope, ReviewPreflightResult
+from contracts.ports.worktree_contract import BranchReviewSnapshot
 
 from .modes import Route
 

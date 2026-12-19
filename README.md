@@ -4,7 +4,7 @@ BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔�
 
 ## 核心能力与三件套正交导出
 
-- **`bbx-runtime`（无头沙箱工兵底座）**。[CLI 契约](contracts/cli_contract.py) 定义唯一对外命令口。CLI 12.0 提供 17 个子命令，无状态 Stdio 桥 `bbx-mcp` 据此派生 14 个工具。主控用 `bbx branch` 冻结分支契约，队长异步派工，独立作业宿主托管切片。`bbx review` 隔离审查并归档报告。运行时提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
+- **`bbx-runtime`（无头沙箱工兵底座）**。[CLI 契约](contracts/cli/cli_contract.py) 定义唯一对外命令口。CLI 12.0 提供 17 个子命令，无状态 Stdio 桥 `bbx-mcp` 据此派生 14 个工具。主控用 `bbx branch` 冻结分支契约，队长异步派工，独立作业宿主托管切片。`bbx review` 隔离审查并归档报告。运行时提供 `bbx exec --sandbox readonly|cow`、`bbx status --probe`、回环代理闭锁、`codex app-server` 热池、分槽 Fail-Closed 宿主钩子与追加事实账本。
 - **`bbx-conductor`（0 行 Python 纯编排规则包）**：独立导出主控宪章、派工手册、分支队长 `bbx-squad-lead` 与副队长 `bbx-deputy-lead`、`/bbx-plan-max` 只读核验技能及审查指令模板；首锚点采用宿主原生计划 `Proceed`，尾锚点由底座钩子对 `merge-main` 返回 `force_ask` 强制人工逐次确认，可在宿主插件面板直接开关。
 - **`bbx-observer`（只读观测侧车）**。通过 `bbx status <repo> --observer` 无锁、零写地查看脱敏批次、租约、合流与账本事件，另用 `bbx status --pool` 查看热池。面板不直读私有存储，不启动常驻任务。`--observer` 仅供 CLI 使用，不能与切片参数、`--pool`、`--probe` 或 `--stats` 混用。
 

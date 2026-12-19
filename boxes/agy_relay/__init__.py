@@ -11,10 +11,10 @@ from tempfile import TemporaryFile
 from time import monotonic
 from uuid import UUID
 
-from contracts.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
+from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.worktree_contract import BranchInstanceSnapshot
+from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError
 
 

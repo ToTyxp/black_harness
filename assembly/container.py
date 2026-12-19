@@ -20,12 +20,12 @@ from boxes.fact_ledger import FactLedger
 from boxes.review_engine import ReviewEngine
 from boxes.security_guard import SecurityGuard
 from boxes.worktree_occ import WorktreeOccEngine
-from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest
-from contracts.ledger_contract import FactEventInput
-from contracts.lead_contract import LeadPort
-from contracts.review_contract import ReviewPort
-from contracts.runner_contract import StopConfirmation, TurnResult
-from contracts.worktree_contract import WorkerEvents
+from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest
+from contracts.ports.ledger_contract import FactEventInput
+from contracts.ports.lead_contract import LeadPort
+from contracts.ports.review_contract import ReviewPort
+from contracts.ports.runner_contract import StopConfirmation, TurnResult
+from contracts.ports.worktree_contract import WorkerEvents
 from vocab import BbxError, parse_branch_ref, parse_commit_oid
 
 

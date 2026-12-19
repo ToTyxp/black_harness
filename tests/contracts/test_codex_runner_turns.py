@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.codex_runner.runner import _result
-from contracts.model_policy import resolve_role_turn_policy
-from contracts.runner_contract import BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
-from contracts.guard_contract import RpcApprovalDecision
+from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.ports.runner_contract import BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
+from contracts.ports.guard_contract import RpcApprovalDecision
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, InProcessAppServer, LiveRunnerTestBase, sandbox_policy, thread_response,
 )

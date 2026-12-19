@@ -196,7 +196,7 @@ def _run_smoke_checks(plugins_dir: Path) -> None:
             [
                 sys.executable, "-B", "-c",
                 "from contracts.primitives.json_strict import dumps_strict; "
-                "from contracts.cli_contract import MCP_EXPOSED_SUBCOMMANDS, mcp_tool_name; "
+                "from contracts.cli.cli_contract import MCP_EXPOSED_SUBCOMMANDS, mcp_tool_name; "
                 "print(dumps_strict([mcp_tool_name(c) for c in MCP_EXPOSED_SUBCOMMANDS]))",
             ],
             cwd=plugins_dir / "bbx-runtime",

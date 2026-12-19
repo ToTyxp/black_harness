@@ -6,10 +6,11 @@ from dataclasses import replace
 from pathlib import Path
 import re
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     MCP_PLUGIN_SERVER_NAMES, MCP_TOOL_PREFIX, mcp_args_to_cli_argv, normalize_host_mcp_tool,
 )
-from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, get_guard_policy
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest
 from vocab import BbxError
 from vocab.ids import parse_branch_ref
 

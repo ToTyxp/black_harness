@@ -5,8 +5,8 @@ import subprocess
 from unittest.mock import patch
 
 from assembly.confirmation import confirm_merge
-from contracts.cli_contract import mcp_args_to_cli_argv
-from contracts.worktree_contract import MergeConfirmation
+from contracts.cli.cli_contract import mcp_args_to_cli_argv
+from contracts.ports.worktree_contract import MergeConfirmation
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import git
 

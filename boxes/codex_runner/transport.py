@@ -13,7 +13,7 @@ from threading import Thread
 import time
 from typing import Protocol
 
-from contracts.runner_contract import CancelCheck
+from contracts.ports.runner_contract import CancelCheck
 
 from ._defaults import CANCEL_POLL_SEC, CONTROL_TIMEOUT, POOL_LOCK_POLL_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .wire import MESSAGE_LIMIT, PoolProtocolError, decode, encode, read_state

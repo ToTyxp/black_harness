@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from contracts.guard_contract import SandboxAccess, TurnSandboxPolicy, TurnSandboxRequest, get_guard_policy
+from contracts.policies.guard_policy import SandboxAccess, get_guard_policy
+from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 
 from .policy import RUNS_ROOT, expand_path, path_forms, within, worker_readonly_paths, worker_seatbelt_denied_paths
 

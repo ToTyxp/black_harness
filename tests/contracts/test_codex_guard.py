@@ -10,9 +10,9 @@ from unittest.mock import Mock
 from boxes.security_guard import SecurityGuard
 from boxes.security_guard.codex_guard import _inspect_bbx
 from boxes.security_guard.policy import ProtectedPaths
-from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
-from contracts.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
-from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
+from contracts.cli.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
+from contracts.ports.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
+from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
 from vocab import BranchRef, WORKTREE_ROOT_PREFIX
 
 

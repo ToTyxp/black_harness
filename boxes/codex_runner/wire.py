@@ -4,8 +4,8 @@ import os
 from pathlib import Path
 import stat
 
-from contracts.guard_contract import RPC_APPROVAL_METHODS as APPROVAL_METHODS
-from contracts.guard_contract import RPC_PERMISSIONS_APPROVAL, RpcApprovalDecision
+from contracts.ports.guard_contract import RPC_APPROVAL_METHODS as APPROVAL_METHODS
+from contracts.ports.guard_contract import RPC_PERMISSIONS_APPROVAL, RpcApprovalDecision
 from contracts.primitives.json_strict import StrictJsonError, dumps_bytes_strict, loads_strict
 
 

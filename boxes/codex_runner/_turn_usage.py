@@ -2,7 +2,7 @@
 
 import time
 
-from contracts.runner_contract import VALID_TOOL_KINDS
+from contracts.ports.runner_contract import VALID_TOOL_KINDS
 
 from .app_server import turn_id
 

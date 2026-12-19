@@ -20,10 +20,10 @@ from assembly.container import (
     record_hook_verdict, safe_append_event,
 )
 from boxes.fact_ledger import iter_agy_events
-from contracts.cli_contract import normalize_host_mcp_tool
-from contracts.guard_contract import HostToolRequest
+from contracts.cli.cli_contract import normalize_host_mcp_tool
+from contracts.ports.guard_contract import HostToolRequest
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
-from contracts.ledger_contract import FactEventInput
+from contracts.ports.ledger_contract import FactEventInput
 from vocab import BbxError
 
 HookEvent = Literal["PreToolUse", "PostToolUse", "Stop"]

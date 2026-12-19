@@ -14,7 +14,7 @@ import tomllib
 from unittest.mock import patch
 
 from boxes.fact_ledger import to_outbound_allowlist_record
-from contracts.ledger_contract import FactEventInput
+from contracts.ports.ledger_contract import FactEventInput
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge

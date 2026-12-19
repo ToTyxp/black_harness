@@ -9,7 +9,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import State, write_json
-from contracts.worktree_contract import (
+from contracts.ports.worktree_contract import (
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, BranchContract,
 )
 from tests.contracts._occ_test_base import OccTestBase, command

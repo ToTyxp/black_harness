@@ -14,8 +14,8 @@ from boxes.worktree_occ import (
     WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _lease_state, _state,
 )
 from boxes.worktree_occ._state import State, file_lock
-from contracts.runner_contract import PoolBinding, StopConfirmation, TurnResult
-from contracts.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
+from contracts.ports.runner_contract import PoolBinding, StopConfirmation, TurnResult
+from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete
 from vocab import BbxError
 

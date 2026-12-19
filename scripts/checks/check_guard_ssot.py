@@ -160,7 +160,7 @@ def _confirmation_findings(file, text, policy):
 def scan_repository(root: Path) -> list[Finding]:
     # The contract also validates the default policy on import.
     try:
-        from contracts.guard_contract import load_guard_policy
+        from contracts.policies.guard_policy import load_guard_policy
 
         policy = load_guard_policy(root / "guard-policy.json")
     except (ValueError, TypeError) as exc:

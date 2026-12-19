@@ -12,11 +12,11 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
-from contracts.cli_contract import MCP_HOST_TIMEOUT_SEC
-from contracts.guard_contract import GUARD_POLICY_PATH, load_guard_policy
-from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
+from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC
+from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
+from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
+from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
 from contracts.primitives.json_strict import dumps_strict
-from contracts.review_contract import REVIEW_POLICY_PATH, load_review_policy
 from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
@@ -300,15 +300,17 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
                 raise ValueError(f"Writable entry forbidden inside immutable snapshot: {entry}")
 
     runtime = root / "bbx-runtime"
-    for contract, policy in (
-        ("guard_contract.py", GUARD_POLICY_PATH),
-        ("model_policy.py", MODEL_POLICY_PATH),
-        ("review_contract.py", REVIEW_POLICY_PATH),
+    guard_path = runtime / GUARD_POLICY_PATH.name
+    if not guard_path.is_file():
+        raise ValueError(f"Missing release file: {guard_path.relative_to(root)}")
+    expected_rules = set(load_guard_policy(guard_path).host_confirmation.release_rule_files)
+    for relative in (
+        "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
+        "contracts/policies/model_policy.py", MODEL_POLICY_PATH.name,
+        "contracts/ports/review_contract.py", "contracts/policies/review_policy.py", REVIEW_POLICY_PATH.name,
     ):
-        for entry in (runtime / "contracts" / contract, runtime / policy.name):
-            if not entry.is_file():
-                raise ValueError(f"Missing release file: {entry.relative_to(root)}")
-    expected_rules = set(load_guard_policy(runtime / GUARD_POLICY_PATH.name).host_confirmation.release_rule_files)
+        if not (runtime / relative).is_file():
+            raise ValueError(f"Missing release file: bbx-runtime/{relative}")
     load_model_policy(runtime / MODEL_POLICY_PATH.name)
     load_review_policy(runtime / REVIEW_POLICY_PATH.name)
 
@@ -324,6 +326,12 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         "bbx-runtime/mcp_config.json",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "schema.py",
+        )),
+        *(f"bbx-runtime/contracts/{mod}" for mod in (
+            "__init__.py", "policies/__init__.py", "ports/__init__.py", "cli/__init__.py",
+            "ports/lead_contract.py", "ports/ledger_contract.py", "ports/runner_contract.py",
+            "ports/worktree_contract.py", "cli/cli_contract.py", "cli/_cli_grammar.py",
+            "cli/_cli_options.py", "cli/_cli_mcp.py",
         )),
         *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
         *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),

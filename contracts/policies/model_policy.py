@@ -8,10 +8,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, cast
 
-from .primitives.json_strict import loads_strict
-from .primitives.schema import check_keys, non_empty_str, str_tuple
+from contracts.primitives.json_strict import loads_strict
+from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 
-MODEL_POLICY_PATH = Path(__file__).resolve().parents[1] / "model-policy.json"
+MODEL_POLICY_PATH = Path(__file__).resolve().parents[2] / "model-policy.json"
 _ROLES = {"worker", "review", "exec", "plan_audit"}
 
 

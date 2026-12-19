@@ -10,10 +10,10 @@ import shutil
 import sys
 from types import MappingProxyType
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args, validate_bbx_subcommand_options,
 )
-from contracts.guard_contract import ExtractedBbxCommand
+from contracts.ports.guard_contract import ExtractedBbxCommand
 
 from .policy import RUNS_ROOT, absolute, expand_path
 from .shell_guard import PYTHON, ShellCommand, split_commands

@@ -75,7 +75,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         snapshot = build_release_snapshot(self.release_repo, self.tmp / "releases", self.first_release, from_git=True)
         runtime = snapshot / "bbx-runtime"
         policy = runtime / "review-policy.json"
-        contract = runtime / "contracts/review_contract.py"
+        contract = runtime / "contracts/ports/review_contract.py"
         engine = runtime / "boxes/review_engine"
         self.assertEqual(policy.read_bytes(), (REPO_ROOT / policy.name).read_bytes())
         for path in (policy, contract, engine / "engine.py"):
@@ -223,7 +223,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
         snapshot = self._build_pre_guard_snapshot(rel_dir, sha)
         self.assertFalse((snapshot / "bbx-runtime/model-policy.json").exists())
-        self.assertFalse((snapshot / "bbx-runtime/contracts/model_policy.py").exists())
+        self.assertFalse((snapshot / "bbx-runtime/contracts/policies/model_policy.py").exists())
         return snapshot
 
     def test_publish_checks_current_pre_rename_snapshot_pool(self) -> None:

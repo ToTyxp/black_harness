@@ -5,8 +5,8 @@ from collections.abc import Mapping
 from pathlib import Path
 import time
 
-from contracts.model_policy import MODEL_CATALOG_TIMEOUT_SEC
-from contracts.runner_contract import (
+from contracts.policies.model_policy import MODEL_CATALOG_TIMEOUT_SEC
+from contracts.ports.runner_contract import (
     MODEL_CATALOG_REFRESH_TTL_SEC, MODEL_CATALOG_RETRY_COOLDOWN_SEC,
     SERVICE_TIER_FALLBACK_TTL_SEC,
 )

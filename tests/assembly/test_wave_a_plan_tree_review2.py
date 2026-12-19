@@ -14,9 +14,9 @@ from unittest.mock import patch
 from assembly import bbx_mcp
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from boxes.worktree_occ import _delivery, _git, _merge, _verify
-from contracts.cli_contract import CLI_CONTRACT_VERSION
-from contracts.review_contract import get_review_policy
-from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.policies.review_policy import get_review_policy
+from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
 from scripts.checks import check_review_ssot
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
 from tests.assembly.fixtures import commit, git
@@ -473,7 +473,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
 
     def test_wa_s4_review_fence_rejects_foreign_envelopes_and_templates(self):
         root = self.tmp / "sources"
-        for name in ("review-policy.json", "contracts/review_contract.py",
+        for name in ("review-policy.json", "contracts/ports/review_contract.py",
                      "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
                      "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                      "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
@@ -498,7 +498,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
     def test_wa_s4_readonly_release_and_historical_rollback(self):
         snapshot = build_release_snapshot(REPO_ROOT, self.tmp / "releases", self.base)
         runtime = snapshot / "bbx-runtime"
-        for name in ("review-policy.json", "contracts/review_contract.py", "boxes/review_engine/engine.py"):
+        for name in ("review-policy.json", "contracts/ports/review_contract.py", "boxes/review_engine/engine.py"):
             self.assertEqual((runtime / name).read_bytes(), (REPO_ROOT / name).read_bytes())
         for entry in (snapshot, *snapshot.rglob("*")):
             self.assertFalse(entry.stat().st_mode & 0o222, entry)

@@ -12,9 +12,9 @@ from unittest.mock import patch
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.worktree_occ import _delivery, _git, _verify
 from boxes.worktree_occ._state import write_json
-from contracts.cli_contract import mcp_args_to_cli_argv
-from contracts.guard_contract import HostToolRequest
-from contracts.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
+from contracts.cli.cli_contract import mcp_args_to_cli_argv
+from contracts.ports.guard_contract import HostToolRequest
+from contracts.ports.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import git
 from tests.assembly.test_assembly_branch_review import PASS

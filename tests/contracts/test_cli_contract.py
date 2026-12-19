@@ -9,7 +9,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
     MCP_CALL_TIMEOUT_SEC,
@@ -31,12 +31,13 @@ from contracts.cli_contract import (
     validate_bbx_decoded_options,
     validate_bbx_subcommand_options,
 )
-from contracts.guard_contract import BranchWorktreeStatus
-from contracts.runner_contract import (
-    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT,
-    VALID_REASONING_EFFORTS, WORKER_REASONING_EFFORTS, escalate_effort, resolve_worker_effort,
+from contracts.ports.guard_contract import BranchWorktreeStatus
+from contracts.policies.model_policy import (
+    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT, VALID_REASONING_EFFORTS,
+    WORKER_REASONING_EFFORTS,
 )
-from contracts.worktree_contract import (
+from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
+from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, WorktreeOccPort,
 )

@@ -53,7 +53,7 @@ CONTAMINATION_PATTERNS = (
     (
         re.compile(r"--backend\b"),
         "legacy --backend flag is forbidden in V10",
-        "remove --backend and route turns through contracts/runner_contract.py",
+        "remove --backend and route turns through contracts/ports/runner_contract.py",
     ),
     (
         re.compile(r"\.intent\.json\b"),

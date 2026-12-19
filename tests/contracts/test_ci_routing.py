@@ -196,9 +196,9 @@ class RoutingTests(unittest.TestCase):
     def test_release_inputs_override_core_routing(self):
         self.write("doc-budgets.json")
         for path in (
-            "model-policy.json", "contracts/model_policy.py",
-            "guard-policy.json", "contracts/guard_contract.py",
-            "review-policy.json", "contracts/review_contract.py",
+            "model-policy.json", "contracts/policies/model_policy.py",
+            "guard-policy.json", "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
+            "review-policy.json", "contracts/ports/review_contract.py", "contracts/policies/review_policy.py",
             "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
             "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
             "boxes/security_guard/defaults.py", "scripts/publish-release.sh", "repo-layout.json",
@@ -211,8 +211,8 @@ class RoutingTests(unittest.TestCase):
                 self.write(path)
                 route = router.route_changes(self.root, self.base)
                 self.assertEqual(route.tier, "release-full")
-                if path in ("guard-policy.json", "contracts/guard_contract.py",
-                            "review-policy.json", "contracts/review_contract.py"):
+                if path in ("guard-policy.json", "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
+                            "review-policy.json", "contracts/ports/review_contract.py", "contracts/policies/review_policy.py"):
                     self.assertEqual(route.reason, f"release or shared test input {path!r}")
                 (self.root / path).unlink()
 

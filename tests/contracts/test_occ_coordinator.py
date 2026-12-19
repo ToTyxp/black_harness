@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from boxes.worktree_occ import WorktreeOccEngine, _git
 from boxes.worktree_occ._state import file_lock
-from contracts.worktree_contract import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, BranchContract, MergeConfirmation
+from contracts.ports.worktree_contract import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, BranchContract, MergeConfirmation
 from tests.contracts._occ_test_base import OccTestBase, commit_paths
 from vocab import BbxError
 

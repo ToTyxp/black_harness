@@ -7,7 +7,7 @@ from pathlib import Path
 import stat
 import tempfile
 
-from contracts.runner_contract import parse_deliverables
+from contracts.ports.runner_contract import parse_deliverables
 from vocab import BbxError
 
 from . import _git as g

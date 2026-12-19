@@ -13,9 +13,9 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
-from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
-from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
+from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
+from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
 from vocab import BbxError
 

@@ -15,14 +15,15 @@ from unittest.mock import Mock, patch
 
 from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEASE_RULE_FILES, SecurityGuard
 from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY, matches_protected_globs
-from contracts.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
-from contracts.guard_contract import (
+from contracts.cli.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, HostToolRequest, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL,
     RPC_PERMISSIONS_APPROVAL, RpcApprovalRequest, SecurityGuardPort, SubagentLock, TurnSandboxPolicy,
-    TurnSandboxRequest, get_guard_policy,
+    TurnSandboxRequest,
 )
-from contracts.lead_contract import RELAY_RESUME, SQUAD_AGENT
-from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
+from contracts.ports.lead_contract import RELAY_RESUME, SQUAD_AGENT
+from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
 from tests.assembly.fixtures import git, init_repo
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref

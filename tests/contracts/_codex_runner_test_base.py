@@ -28,8 +28,9 @@ from boxes.codex_runner.daemon import Pool, SessionHandler
 from boxes.codex_runner.model_tiers import resolve_service_tier_candidates
 from boxes.codex_runner.transport import check_cancelled, control, new_socket_path, remove_socket
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
-from contracts.guard_contract import TurnSandboxPolicy, TurnSandboxRequest, get_guard_policy
-from contracts.runner_contract import CancelCheck, TurnRequest
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
+from contracts.ports.runner_contract import CancelCheck, TurnRequest
 from tests.assembly.fake_codex_server import FakeCodex
 
 

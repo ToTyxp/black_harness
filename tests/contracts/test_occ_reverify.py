@@ -3,7 +3,7 @@
 import unittest
 
 from boxes.worktree_occ import WorktreeOccEngine
-from contracts.runner_contract import TurnResult
+from contracts.ports.runner_contract import TurnResult
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
 

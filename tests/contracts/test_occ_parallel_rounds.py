@@ -9,9 +9,9 @@ import unittest
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
 from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
-from contracts.model_policy import resolve_role_turn_policy
-from contracts.runner_contract import TurnResult
-from contracts.worktree_contract import BranchContract
+from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.ports.runner_contract import TurnResult
+from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
 from vocab import BbxError
 

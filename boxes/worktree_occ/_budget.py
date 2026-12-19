@@ -5,9 +5,9 @@ from math import isfinite
 import os
 from time import monotonic, time
 
-from contracts.model_policy import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, resolve_role_turn_policy
-from contracts.runner_contract import BudgetEnvelope, TurnResult
-from contracts.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
+from contracts.policies.model_policy import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, resolve_role_turn_policy
+from contracts.ports.runner_contract import BudgetEnvelope, TurnResult
+from contracts.ports.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
 from vocab import BbxError
 
 from . import _lease_state as leases

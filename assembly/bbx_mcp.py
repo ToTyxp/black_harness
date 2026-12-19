@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     CLI_CONTRACT_VERSION,
     MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS,
     MCP_CHILD_TERM_GRACE_SEC,
@@ -89,7 +89,7 @@ def _runtime_bin() -> Path:
 
 
 def _read_contract_version(target: Path) -> str | None:
-    contract = target.parent.parent / "contracts" / "cli_contract.py"
+    contract = target.parent.parent / "contracts" / "cli" / "cli_contract.py"
     if not contract.is_file():
         return None
     for node in ast.parse(contract.read_bytes()).body:

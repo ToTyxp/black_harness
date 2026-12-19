@@ -11,8 +11,8 @@ from types import MappingProxyType
 from unittest.mock import Mock, create_autospec, patch
 
 from assembly import bbx_job_host
-from contracts.runner_contract import PoolLiveSnapshot, StopConfirmation
-from contracts.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, WorktreeOccPort
+from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation
+from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, WorktreeOccPort
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import ledger_rows
 from vocab import BbxError

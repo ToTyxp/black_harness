@@ -16,7 +16,7 @@ from boxes.codex_runner.turn import (
     normalize_service_tier, resolve_service_tier_candidates, should_fallback_service_tier,
     was_service_tier_silently_dropped,
 )
-from contracts.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS, MODEL_CATALOG_TIMEOUT_SEC
+from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS, MODEL_CATALOG_TIMEOUT_SEC
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 

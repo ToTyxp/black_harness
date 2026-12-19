@@ -7,7 +7,7 @@ import re
 from time import time
 from uuid import uuid4
 
-from contracts.worktree_contract import (
+from contracts.ports.worktree_contract import (
     RUN_LOCKS_SUBDIR, BranchContract, BranchInstanceSnapshot, DelegationLease, ReadPin, ScopeLease,
 )
 from vocab import BbxError, parse_slice_id

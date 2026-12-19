@@ -6,7 +6,7 @@ from heapq import nlargest
 import os
 from pathlib import Path
 
-from contracts.worktree_contract import (
+from contracts.ports.worktree_contract import (
     OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR,
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
 )

@@ -14,7 +14,7 @@ import signal
 import sys
 import time
 
-from contracts.runner_contract import MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, PoolBinding, StopConfirmation
+from contracts.ports.runner_contract import MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, PoolBinding, StopConfirmation
 
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC
 from ._stops import record_start, record_stop

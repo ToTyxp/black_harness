@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 
 from contracts.primitives.json_strict import loads_strict
-from contracts.runner_contract import PoolBinding, StopConfirmation
+from contracts.ports.runner_contract import PoolBinding, StopConfirmation
 
 from .home import private_directory, write_private
 from .wire import MESSAGE_LIMIT, encode, valid_lease

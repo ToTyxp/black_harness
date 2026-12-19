@@ -13,7 +13,7 @@ from typing import Any, Iterator, Mapping, Sequence
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from contracts.cli_contract import BBX_SUBCOMMANDS, build_mcp_tool_schemas, mcp_args_to_cli_argv
+from contracts.cli.cli_contract import BBX_SUBCOMMANDS, build_mcp_tool_schemas, mcp_args_to_cli_argv
 
 
 _DICT_SCHEMA_KEYS = ("properties", "$defs", "definitions", "dependentSchemas")
@@ -39,7 +39,7 @@ class Finding:
     fix: str
 
     def format(self) -> str:
-        return f"contracts/cli_contract.py:1: [mcp-schemas] {self.location}: {self.reason} -> Fix: {self.fix}"
+        return f"contracts/cli/cli_contract.py:1: [mcp-schemas] {self.location}: {self.reason} -> Fix: {self.fix}"
 
 
 def check_regex_compatibility(pattern: str) -> list[str]:

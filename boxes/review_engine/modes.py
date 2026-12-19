@@ -4,8 +4,9 @@ from dataclasses import dataclass, replace
 import re
 from typing import Any
 
-from contracts.review_contract import ReviewModeSpec, ReviewPolicy, has_frozen_objective_evidence
-from contracts.worktree_contract import BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord
+from contracts.policies.review_policy import ReviewModeSpec, ReviewPolicy
+from contracts.ports.review_contract import has_frozen_objective_evidence
+from contracts.ports.worktree_contract import BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord
 from vocab import CommitOid
 
 from .report import archived_report

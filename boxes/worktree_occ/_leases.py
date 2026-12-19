@@ -7,8 +7,8 @@ import os
 from time import monotonic, sleep
 from uuid import uuid4
 
-from contracts.runner_contract import PoolBinding, StopConfirmation
-from contracts.worktree_contract import (
+from contracts.ports.runner_contract import PoolBinding, StopConfirmation
+from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket,
 )
 from vocab import BbxError, parse_run_id

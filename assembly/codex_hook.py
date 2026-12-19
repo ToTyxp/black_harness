@@ -46,7 +46,7 @@ def _child_session(payload: dict, config: Path) -> bool:
 def _handle(event: str, repo: Path, payload: dict) -> dict:
     from assembly.codex_project import ENTRY, PROMPT, is_enabled
     from assembly.container import build_runtime, record_hook_verdict
-    from contracts.guard_contract import HostToolRequest
+    from contracts.ports.guard_contract import HostToolRequest
 
     if not isinstance(payload, dict) or payload.get("hook_event_name") != event:
         raise ValueError("Unexpected Codex hook event")

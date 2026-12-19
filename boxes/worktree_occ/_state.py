@@ -9,7 +9,7 @@ import threading
 from contracts.primitives import atomic_io
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import load_strict
-from contracts.worktree_contract import LEASES_SUBDIR, POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
+from contracts.ports.worktree_contract import LEASES_SUBDIR, POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from ._lease_state import open_in_run

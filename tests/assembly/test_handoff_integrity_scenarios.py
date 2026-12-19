@@ -16,11 +16,11 @@ from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _delivery, _git
-from contracts.cli_contract import CLI_CONTRACT_VERSION
-from contracts.lead_contract import SQUAD_AGENT
-from contracts.ledger_contract import FactEventInput
-from contracts.runner_contract import CodexRunnerPort, StopConfirmation
-from contracts.worktree_contract import LeaseTicket, WorktreeOccPort
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.ports.lead_contract import SQUAD_AGENT
+from contracts.ports.ledger_contract import FactEventInput
+from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation
+from contracts.ports.worktree_contract import LeaseTicket, WorktreeOccPort
 from scripts.checks import check_handoff_contracts
 from tests.assembly import test_bbx_mcp
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, release_snapshot
@@ -359,7 +359,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
         old_bridge.write_text(
             "import runpy, sys\n"
             f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
-            "from contracts import cli_contract\n"
+            "from contracts.cli import cli_contract\n"
             "cli_contract.CLI_CONTRACT_VERSION = '11.1'\n"
             "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
         )
@@ -653,9 +653,9 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         self.assertLess(wall_elapsed, 0.080)
 
         root = self.tmp / "negative"
-        for directory in ("contracts", "assembly", "boxes/sample", "boxes/observer_ui"):
+        for directory in ("contracts/ports", "assembly", "boxes/sample", "boxes/observer_ui"):
             (root / directory).mkdir(parents=True)
-        (root / "contracts/sample_contract.py").write_text("class SamplePort(Protocol):\n    def read(self): ...\n")
+        (root / "contracts/ports/sample_contract.py").write_text("class SamplePort(Protocol):\n    def read(self): ...\n")
         (root / "boxes/sample/service.py").write_text("class SampleEngine:\n    def read(self): pass\n")
         (root / "assembly/container.py").write_text(
             "class RuntimeContainer:\n    service: SampleEngine\n"
@@ -699,8 +699,8 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path.cwd()))
 from assembly.container import build_runtime
-from contracts.review_contract import ReviewRequest
-from contracts.runner_contract import TurnResult
+from contracts.ports.review_contract import ReviewRequest
+from contracts.ports.runner_contract import TurnResult
 
 rt = build_runtime()
 with patch.object(rt.runner, "run_turn", return_value=TurnResult(True, 0, raw_text=sys.stdin.read())) as run:

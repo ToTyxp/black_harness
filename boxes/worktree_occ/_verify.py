@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from threading import current_thread, main_thread
 
-from contracts.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC
+from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC
 from vocab import BbxError
 
 from . import _git as g

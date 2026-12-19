@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
-from contracts.runner_contract import TurnResult
+from contracts.ports.runner_contract import TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 

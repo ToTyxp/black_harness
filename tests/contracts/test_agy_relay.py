@@ -11,10 +11,10 @@ from uuid import uuid4
 
 from boxes.agy_relay import AgyRelay, _report
 from boxes.security_guard import SecurityGuard
-from contracts.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
-from contracts.lead_contract import LEAD_TIERS, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
+from contracts.ports.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
+from contracts.ports.lead_contract import LEAD_TIERS, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock
-from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
+from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
 from vocab import BbxError
 
 

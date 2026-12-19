@@ -1,6 +1,6 @@
 """Defaults for runtime entry points and release configuration."""
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     MCP_CHILD_TERM_GRACE_SEC as MCP_CHILD_TERM_GRACE_SEC,
     MCP_IO_POLL_SEC as MCP_IO_POLL_SEC,
     MCP_METADATA_VALUE_BYTES as MCP_METADATA_VALUE_BYTES,

@@ -13,15 +13,15 @@ from unittest.mock import ANY, call, create_autospec, patch
 from assembly import bbx_job_host, container
 from boxes.review_engine import ReviewEngine
 from boxes.worktree_occ import WorktreeOccEngine
-from contracts.guard_contract import SecurityGuardPort
-from contracts.lead_contract import LeadPort
-from contracts.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
-from contracts.model_policy import resolve_role_turn_policy
-from contracts.review_contract import ReviewOutcome, ReviewPort, ReviewRequest
-from contracts.runner_contract import (
+from contracts.ports.guard_contract import SecurityGuardPort
+from contracts.ports.lead_contract import LeadPort
+from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
+from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.ports.review_contract import ReviewOutcome, ReviewPort, ReviewRequest
+from contracts.ports.runner_contract import (
     BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
 )
-from contracts.worktree_contract import (
+from contracts.ports.worktree_contract import (
     BranchContract, BranchReviewRecord, BranchReviewSnapshot, WorkerEvents, WorktreeOccPort,
 )
 from tests.assembly._assembly_test_base import RuntimeTestBase

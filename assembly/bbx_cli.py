@@ -25,16 +25,16 @@ from assembly.container import (
     RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key,
     occ_writer, record_codex_turn_event, record_rejection, safe_append_event,
 )
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
     extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
-from contracts.ledger_contract import FactEventInput
-from contracts.model_policy import RoleTurnPolicy, resolve_role_turn_policy
-from contracts.review_contract import ReviewRequest
-from contracts.runner_contract import TurnRequest
-from contracts.worktree_contract import (
+from contracts.ports.ledger_contract import FactEventInput
+from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_policy
+from contracts.ports.review_contract import ReviewRequest
+from contracts.ports.runner_contract import TurnRequest
+from contracts.ports.worktree_contract import (
     BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC,
 )
 from vocab import BbxError, parse_commit_oid

@@ -6,9 +6,9 @@ from contextlib import suppress
 import math
 import time
 
-from contracts.guard_contract import TurnSandboxPolicy
-from contracts.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
-from contracts.runner_contract import (
+from contracts.ports.guard_contract import TurnSandboxPolicy
+from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
+from contracts.ports.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, PoolBinding,
 )
 

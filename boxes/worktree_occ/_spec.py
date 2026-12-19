@@ -3,8 +3,8 @@
 from collections.abc import Mapping
 from dataclasses import asdict
 
-from contracts.model_policy import validate_role_effort
-from contracts.worktree_contract import SLICE_SPEC_FIELDS, SliceScope, SliceSpec
+from contracts.policies.model_policy import validate_role_effort
+from contracts.ports.worktree_contract import SLICE_SPEC_FIELDS, SliceScope, SliceSpec
 from vocab import BbxError, parse_slice_id
 
 from . import _git as g

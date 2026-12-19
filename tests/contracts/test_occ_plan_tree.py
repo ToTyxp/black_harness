@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _delegations, _delivery, _git, _jj_backend, _lease_state, _merge
 from boxes.worktree_occ._state import file_lock, write_json
-from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
+from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError, CHILD_WORKTREES_DIR
 

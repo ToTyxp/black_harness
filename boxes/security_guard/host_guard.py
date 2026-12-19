@@ -10,16 +10,17 @@ import os
 from pathlib import Path
 import shlex
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     MCP_PLUGIN_SERVER_NAMES, MCP_SERVER_KEY, MCP_TOOL_PREFIX, extract_mcp_host_path_access, extract_mcp_verify_cmds,
     mcp_args_to_cli_argv, normalize_host_mcp_tool,
 )
-from contracts.guard_contract import (
-    BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest,
-    SessionIdentity, SubagentLock, get_guard_policy,
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import (
+    BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest, SessionIdentity,
+    SubagentLock,
 )
 from contracts.primitives.json_strict import load_json_strict, loads_strict
-from contracts.worktree_contract import DELEGATION_WORKTREES_DIR
+from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
 

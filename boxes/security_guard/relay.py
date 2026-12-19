@@ -3,8 +3,8 @@
 from pathlib import Path
 from typing import Mapping
 
-from contracts.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, SessionIdentity
-from contracts.lead_contract import LEAD_TIERS, RELAY_RESUME, SQUAD_AGENT
+from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, SessionIdentity
+from contracts.ports.lead_contract import LEAD_TIERS, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.json_strict import loads_strict
 from .policy import normalize_protected_globs, parse_session
 

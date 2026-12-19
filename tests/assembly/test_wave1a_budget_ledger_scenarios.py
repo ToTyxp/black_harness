@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from assembly.bbx_mcp import _Bridge
 from boxes.codex_runner.transport import LineReader
-from contracts.runner_contract import ProbeSnapshot, TurnResult
+from contracts.ports.runner_contract import ProbeSnapshot, TurnResult
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import ledger_rows
 

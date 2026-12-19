@@ -4,10 +4,9 @@ from fnmatch import fnmatchcase
 from typing import Any
 from unicodedata import normalize
 
-from contracts.review_contract import (
-    MAX_PREFLIGHT_WHITESPACE_WARNINGS, ReviewPolicy, ReviewPreflightResult, is_full_suite_gate,
-)
-from contracts.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
+from contracts.policies.review_policy import MAX_PREFLIGHT_WHITESPACE_WARNINGS, ReviewPolicy, is_full_suite_gate
+from contracts.ports.review_contract import ReviewPreflightResult
+from contracts.ports.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
 from vocab import BbxError
 
 

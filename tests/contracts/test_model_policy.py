@@ -5,13 +5,13 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from contracts import escalate_role_effort, get_role_policy, resolve_role_turn_policy, validate_role_effort
-from contracts.model_policy import MODEL_POLICY_PATH, load_model_policy
-from contracts.runner_contract import (
-    DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC,
-    DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS, VALID_SERVICE_TIERS,
-    WORKER_REASONING_EFFORTS, escalate_effort, resolve_worker_effort,
+from contracts.policies.model_policy import (
+    MODEL_POLICY_PATH, escalate_role_effort, get_role_policy, load_model_policy, resolve_role_turn_policy,
+    validate_role_effort,
+    DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS,
+    VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS,
 )
+from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
 
 
 class ModelPolicyTests(unittest.TestCase):

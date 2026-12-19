@@ -76,7 +76,7 @@ def findings(file, source):
     if (not file.endswith(".py") or not file.startswith(("assembly/", "boxes/"))
             or file.startswith(_ENGINE)):
         return
-    from contracts.review_contract import REVIEW_MODES
+    from contracts.policies.review_policy import REVIEW_MODES
 
     tree = ast.parse(source, filename=file)
     builders = _BUILDERS | {alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
@@ -146,7 +146,7 @@ def _skip_findings(tree):
 
 
 def _contract_findings(root):
-    file = "contracts/review_contract.py"
+    file = "contracts/ports/review_contract.py"
     try:
         tree = ast.parse((root / file).read_bytes(), file)
     except (OSError, SyntaxError, ValueError) as exc:
@@ -266,9 +266,9 @@ def _check_schema(text, spec):
 
 
 def scan_repository(root: Path) -> list[Finding]:
-    # Import inside the guard because the contract also validates its default policy on import.
+    # Import inside the guard because the loader also validates its default policy on import.
     try:
-        from contracts.review_contract import ReviewMode, load_review_policy
+        from contracts.policies.review_policy import ReviewMode, load_review_policy
 
         policy = load_review_policy(root / "review-policy.json")
     except (ValueError, TypeError) as exc:
@@ -279,7 +279,7 @@ def scan_repository(root: Path) -> list[Finding]:
         issues.append(Finding(_ENGINE + "envelope.py", 1, "missing ReviewEnvelope builder", _POLICY_FIX))
     modes = set(policy.modes)
     if set(get_args(ReviewMode)) != modes:
-        issues.append(Finding("contracts/review_contract.py", 1, "ReviewMode differs from policy modes", _POLICY_FIX))
+        issues.append(Finding("contracts/policies/review_policy.py", 1, "ReviewMode differs from policy modes", _POLICY_FIX))
     try:
         prompt = (root / _PROMPT).read_text(encoding="utf-8")
         issues.extend(_prompt_findings(prompt))

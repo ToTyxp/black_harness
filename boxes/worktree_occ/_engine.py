@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 from uuid import uuid4
 
-from contracts.guard_contract import BranchWorktreeStatus
-from contracts.worktree_contract import (
+from contracts.ports.guard_contract import BranchWorktreeStatus
+from contracts.ports.worktree_contract import (
     STATUS_RUNS_LIMIT, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
     WorkerEvents, WorkerTurnCallable,
 )

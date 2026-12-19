@@ -9,8 +9,8 @@ from pathlib import Path
 import re
 import tempfile
 
-from contracts.review_contract import has_frozen_objective_evidence
-from contracts.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
+from contracts.ports.review_contract import has_frozen_objective_evidence
+from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
 from vocab import BbxError
 
 from . import _git as g, _lease_state as leases

@@ -6,8 +6,8 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from contracts.guard_contract import RpcApprovalDecision
-from contracts.runner_contract import BudgetEnvelope
+from contracts.ports.guard_contract import RpcApprovalDecision
+from contracts.ports.runner_contract import BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 

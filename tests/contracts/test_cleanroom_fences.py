@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from contracts import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
+from contracts.cli.cli_contract import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import (
     check_box_boundaries, check_guard_ssot, check_handoff_contracts, check_no_test_backdoors,
     check_review_ssot, plugin_sources,
@@ -173,7 +173,8 @@ class CleanroomFenceTests(unittest.TestCase):
 
     def _handoff_root(self) -> Path:
         root = self._boundary_root()
-        (root / "contracts/sample_contract.py").write_text(
+        (root / "contracts/ports").mkdir()
+        (root / "contracts/ports/sample_contract.py").write_text(
             "class SamplePort(Protocol):\n"
             "    def lookup(self, repo, /, key, *, limit=1): ...\n"
             "    def finish(self, *, identity): ...\n"
@@ -233,7 +234,7 @@ class CleanroomFenceTests(unittest.TestCase):
         with patch.object(check_handoff_contracts.ast, "parse", wraps=check_handoff_contracts.ast.parse) as parse:
             self.assertEqual(check_handoff_contracts.scan_repository(root), [])
         parsed = {call.args[1] for call in parse.call_args_list}
-        for path in ("contracts/sample_contract.py", "boxes/sample/engine.py", "assembly/caller.py"):
+        for path in ("contracts/ports/sample_contract.py", "boxes/sample/engine.py", "assembly/caller.py"):
             self.assertIn(path, parsed)
 
     def test_handoff_fence_binds_assembly_calls_to_declared_ports(self) -> None:
@@ -261,7 +262,7 @@ class CleanroomFenceTests(unittest.TestCase):
                 self.assertEqual((issue.file, issue.line), ("assembly/caller.py", 7))
                 self.assertIn(method, issue.invariant)
         caller.write_text(
-            "from contracts.sample_contract import SamplePort as Public\n"
+            "from contracts.ports.sample_contract import SamplePort as Public\n"
             "def run(client: Public):\n"
             "    lookup = client.lookup\n"
             "    lookup(repo)\n"
@@ -291,7 +292,7 @@ class CleanroomFenceTests(unittest.TestCase):
                 issue, = check_handoff_contracts.scan_repository(root)
                 self.assertIn(method, issue.invariant)
                 path.write_text(original)
-        (root / "contracts/new_contract.py").write_text("class NewPort(Protocol):\n    def read(self): ...\n")
+        (root / "contracts/ports/new_contract.py").write_text("class NewPort(Protocol):\n    def read(self): ...\n")
         issue, = check_handoff_contracts.scan_repository(root)
         self.assertIn("NewPort", issue.invariant)
 
@@ -371,7 +372,7 @@ class CleanroomFenceTests(unittest.TestCase):
 
     def _review_root(self) -> Path:
         root = self._boundary_root()
-        for relative in ("review-policy.json", "contracts/review_contract.py",
+        for relative in ("review-policy.json", "contracts/ports/review_contract.py",
                          "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                          "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
             path = root / relative
@@ -419,7 +420,7 @@ class CleanroomFenceTests(unittest.TestCase):
         root = self._review_root()
         prompt = "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md"
         builder = "boxes/review_engine/envelope.py"
-        contract = "contracts/review_contract.py"
+        contract = "contracts/ports/review_contract.py"
         for file, old, new, field in (
             (contract, "multi_agent: bool = False", "other: bool = False", "multi_agent"),
             (contract, "**vars(self)", '"scope": {}, "objective": {}', "multi_agent"),

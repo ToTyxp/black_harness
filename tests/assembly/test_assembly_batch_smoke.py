@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from contracts.runner_contract import TurnRequest, TurnResult
-from contracts.worktree_contract import BranchContract
+from contracts.ports.runner_contract import TurnRequest, TurnResult
+from contracts.ports.worktree_contract import BranchContract
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
 from tests.contracts import test_occ_stage_recovery

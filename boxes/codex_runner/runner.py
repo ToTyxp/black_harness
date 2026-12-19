@@ -12,10 +12,11 @@ import stat
 from threading import Thread
 import time
 
-from contracts.guard_contract import RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest, get_guard_policy
-from contracts.model_policy import resolve_role_turn_policy
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest
+from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.primitives.json_strict import loads_strict
-from contracts.runner_contract import (
+from contracts.ports.runner_contract import (
     ApprovalHandler, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,

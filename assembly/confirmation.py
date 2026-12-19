@@ -3,7 +3,7 @@
 import subprocess
 
 from assembly._defaults import CONFIRM_TIMEOUT_SEC
-from contracts.worktree_contract import MergeConfirmation
+from contracts.ports.worktree_contract import MergeConfirmation
 
 
 _DIALOG = """

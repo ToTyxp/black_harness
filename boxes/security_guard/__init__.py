@@ -1,6 +1,6 @@
 """Public facade for the host and worker security boundary."""
 
-from contracts.guard_contract import SecurityGuardPort
+from contracts.ports.guard_contract import SecurityGuardPort
 
 from .bbx_command import classify_bbx_command
 from .codex_guard import inspect_codex_tool

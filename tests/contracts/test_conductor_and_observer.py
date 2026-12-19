@@ -12,7 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from contracts.cli_contract import (
+from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
     MCP_EXPOSED_SUBCOMMANDS,
@@ -21,9 +21,9 @@ from contracts.cli_contract import (
     parse_bbx_subcommand_args,
     validate_bbx_subcommand_options,
 )
-from contracts.guard_contract import load_guard_policy
-from contracts.model_policy import resolve_role_turn_policy
-from contracts.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR
+from contracts.policies.guard_policy import load_guard_policy
+from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR
 from scripts.checks.check_model_policy import check_plan_audit_models
 from tests.assembly.fixtures import git, init_repo
 

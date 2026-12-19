@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from contracts.cli_contract import BBX_SUBCOMMANDS
+from contracts.cli.cli_contract import BBX_SUBCOMMANDS
 
 BEGIN = "<!-- BEGIN GENERATED: bbx-cli-subcommands -->"
 END = "<!-- END GENERATED: bbx-cli-subcommands -->"

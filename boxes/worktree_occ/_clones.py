@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from contracts.worktree_contract import DELEGATION_WORKTREES_DIR
+from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR
 from vocab import BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g

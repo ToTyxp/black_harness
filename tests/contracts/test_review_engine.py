@@ -14,14 +14,12 @@ from boxes.review_engine import ReviewEngine
 from boxes.review_engine.envelope import build_envelope
 from boxes.review_engine.modes import choose_route
 from boxes.review_engine.preflight import preflight
-from contracts.guard_contract import SecurityGuardPort
-from contracts.ledger_contract import FactLedgerPort
-from contracts.review_contract import (
-    REVIEW_POLICY_PATH, ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest,
-    get_review_policy, load_review_policy,
-)
-from contracts.runner_contract import CodexRunnerPort, TurnResult
-from contracts.worktree_contract import (
+from contracts.ports.guard_contract import SecurityGuardPort
+from contracts.ports.ledger_contract import FactLedgerPort
+from contracts.policies.review_policy import REVIEW_POLICY_PATH, get_review_policy, load_review_policy
+from contracts.ports.review_contract import ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest
+from contracts.ports.runner_contract import CodexRunnerPort, TurnResult
+from contracts.ports.worktree_contract import (
     BranchContract, BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, ReviewDiffCheck, WorktreeOccPort,
 )
 from vocab import BbxError

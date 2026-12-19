@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 from uuid import uuid4
 
-from contracts.ledger_contract import (
+from contracts.ports.ledger_contract import (
     FactEventInput,
     LedgerStatsSummary,
     ObserverLedgerSnapshot,

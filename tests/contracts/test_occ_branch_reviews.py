@@ -14,9 +14,9 @@ from boxes.review_engine import ReviewEngine
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _review
 from boxes.worktree_occ._state import write_json
-from contracts.review_contract import ReviewRequest
-from contracts.runner_contract import TurnResult
-from contracts.worktree_contract import BranchContract, MergedChildRecord
+from contracts.ports.review_contract import ReviewRequest
+from contracts.ports.runner_contract import TurnResult
+from contracts.ports.worktree_contract import BranchContract, MergedChildRecord
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 

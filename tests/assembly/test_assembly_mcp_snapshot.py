@@ -9,7 +9,7 @@ import time
 
 from assembly.build_release import validate_release_snapshot
 from assembly.container import OCC_WRITERS_LOCK
-from contracts.cli_contract import CLI_CONTRACT_VERSION
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import ledger_rows, mcp_session
 
@@ -25,7 +25,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         host.parent.chmod(0o555)
         with self.assertRaisesRegex(ValueError, "bbx_job_host"):
             validate_release_snapshot(self.snap_a, rollback=True)
-        contract = runtime / "contracts/cli_contract.py"
+        contract = runtime / "contracts/cli/cli_contract.py"
         contract.chmod(0o644)
         contract.write_text('CLI_CONTRACT_VERSION = "10.6"\n')
         contract.chmod(0o444)
@@ -145,7 +145,7 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                 sys.exit(0)
             sys.path.insert(0, {str(self.snap_a / "bbx-runtime")!r})
             from boxes.fact_ledger import FactLedger
-            from contracts.ledger_contract import FactEventInput
+            from contracts.ports.ledger_contract import FactEventInput
 
             event = FactLedger(os.environ["BBX_LOG_DIR"]).append_event(FactEventInput(
                 component="worktree_occ", action="submit", exit_code=0, repo=sys.argv[-1],

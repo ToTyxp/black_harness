@@ -11,8 +11,8 @@ from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
-from .primitives.json_strict import dumps_strict, load_json_strict
-from .model_policy import WORKER_REASONING_EFFORTS
+from contracts.primitives.json_strict import dumps_strict, load_json_strict
+from contracts.policies.model_policy import WORKER_REASONING_EFFORTS
 from vocab import BbxError
 
 MCP_SERVER_KEY = "bbx"
@@ -61,7 +61,7 @@ _MCP_TOOL_DESCRIPTIONS = {
 }
 _DELIVERY_BRANCH_DESCRIPTION = "Delivery branch name (feat/<slug>)."
 _CONTEXT_REFS_DESCRIPTION = (
-    "Repository-relative file paths only (e.g. 'contracts/cli_contract.py'). Never pass host brain/ or absolute paths."
+    "Repository-relative file paths only (e.g. 'contracts/cli/cli_contract.py'). Never pass host brain/ or absolute paths."
 )
 _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
 _MCP_OPTION_DESCRIPTIONS = {

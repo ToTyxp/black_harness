@@ -13,7 +13,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from typing import Literal
 
-from contracts.guard_contract import TurnSandboxPolicy, get_guard_policy
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.guard_contract import TurnSandboxPolicy
 
 from ._git_scan import git_invocation, git_overrides
 from ._segment import ParsedSegment, parse_segment, program_name

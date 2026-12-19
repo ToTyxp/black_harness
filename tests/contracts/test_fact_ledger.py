@@ -17,7 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
-from contracts.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
+from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
 from tests.assembly.fixtures import git, init_repo
 from vocab import BbxError
 
@@ -256,7 +256,7 @@ class FactLedgerTests(unittest.TestCase):
 import json
 import sys
 from boxes.fact_ledger import FactLedger
-from contracts.ledger_contract import FactEventInput
+from contracts.ports.ledger_contract import FactEventInput
 
 loads = json.loads
 def check_suffix(data, *args, **kwargs):

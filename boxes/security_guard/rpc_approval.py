@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import shlex
 
-from contracts.guard_contract import (
+from contracts.ports.guard_contract import (
     RPC_APPROVAL_METHODS, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL,
     RpcApprovalDecision, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest,
 )

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import write_json
-from contracts.worktree_contract import BranchContract
+from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 

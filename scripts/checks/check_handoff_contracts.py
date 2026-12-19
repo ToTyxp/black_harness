@@ -501,7 +501,9 @@ def scan_repository(root: Path) -> list[Finding]:
 def _scan_repository(root: Path) -> list[Finding]:
     issues, ports, assembly, boxes = [], {}, {}, {}
     for file, path, suffix in _layer_sources(root, issues):
-        if file.startswith("contracts/") and not file.endswith("_contract.py"):
+        if file.startswith("contracts/") and not (
+            file.startswith("contracts/ports/") and file.endswith("_contract.py")
+        ):
             continue
         try:
             with open(path, "rb", buffering=0) as stream:

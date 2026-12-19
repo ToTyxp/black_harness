@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from time import monotonic
 
-from contracts.worktree_contract import BranchInstanceSnapshot, MergedChildRecord, MergeConfirmation
+from contracts.ports.worktree_contract import BranchInstanceSnapshot, MergedChildRecord, MergeConfirmation
 from vocab import BbxError, parse_commit_oid, parse_run_id
 
 from . import _delegations, _git as g, _lease_state as leases, _verify

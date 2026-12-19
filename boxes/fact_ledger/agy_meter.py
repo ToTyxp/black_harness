@@ -5,7 +5,7 @@ from datetime import datetime
 import os
 from pathlib import Path
 
-from contracts.ledger_contract import FactEventInput
+from contracts.ports.ledger_contract import FactEventInput
 
 from .storage import open_regular, read_records
 

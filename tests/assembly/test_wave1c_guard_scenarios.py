@@ -20,7 +20,7 @@ from assembly.codex_project import project_hooks
 from assembly.container import build_runtime
 from boxes.codex_runner.app_server import AppServer
 from boxes.codex_runner.turn import _check_security, _thread_params
-from contracts.guard_contract import (
+from contracts.ports.guard_contract import (
     RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL,
     RpcApprovalRequest, TurnSandboxRequest,
 )
@@ -504,7 +504,7 @@ class GuardRelease(AssemblyTestBase):
 
         # b4a06db has review policy and a guard contract predating the JSON policy.
         self.assertTrue((runtime / "review-policy.json").is_file())
-        contract = runtime / "contracts/guard_contract.py"
+        contract = runtime / "contracts/ports/guard_contract.py"
         contract.chmod(0o644)
         contract.write_text("class SecurityGuardPort: pass\n")
         contract.chmod(0o444)
@@ -514,7 +514,7 @@ class GuardRelease(AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
 
         # Older snapshots also predate the review contract, policy and engine.
-        for path in ("contracts/review_contract.py", "review-policy.json", "boxes/review_engine"):
+        for path in ("contracts/ports/review_contract.py", "review-policy.json", "boxes/review_engine"):
             entry = runtime / path
             entry.parent.chmod(0o755)
             if entry.is_dir():

@@ -9,10 +9,10 @@ from unittest.mock import Mock, create_autospec
 
 from assembly import bbx_cli, bbx_mcp, runtime_hook
 from assembly.container import RuntimeContainer
-from contracts.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv
-from contracts.guard_contract import BranchWorktreeStatus, GuardVerdict
-from contracts.ledger_contract import FactEventInput
-from contracts.worktree_contract import WorktreeOccPort
+from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv
+from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
+from contracts.ports.ledger_contract import FactEventInput
+from contracts.ports.worktree_contract import WorktreeOccPort
 from scripts.checks.check_mcp_schemas import check_tool_schemas
 
 

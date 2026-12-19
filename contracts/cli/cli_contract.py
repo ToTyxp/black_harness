@@ -38,7 +38,7 @@ from ._cli_options import (
     validate_bbx_decoded_options as validate_bbx_decoded_options,
     validate_bbx_subcommand_options as validate_bbx_subcommand_options,
 )
-from .model_policy import VALID_REASONING_EFFORTS as VALID_REASONING_EFFORTS
+from contracts.policies.model_policy import VALID_REASONING_EFFORTS as VALID_REASONING_EFFORTS
 
 # The MCP bridge reads this literal from the target runtime snapshot.
 CLI_CONTRACT_VERSION = "12.0"

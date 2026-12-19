@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _git, _jj_backend
-from contracts.runner_contract import DeliverableItem, TurnResult
+from contracts.ports.runner_contract import DeliverableItem, TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 

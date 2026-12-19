@@ -1,6 +1,6 @@
 """Canonical release rule file list and guard defaults owned by boxes/security_guard."""
 
-from contracts.guard_contract import get_guard_policy
+from contracts.policies.guard_policy import get_guard_policy
 
 RELEASE_RULE_FILES = get_guard_policy().host_confirmation.release_rule_files
 

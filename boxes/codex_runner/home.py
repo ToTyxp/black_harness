@@ -12,8 +12,8 @@ import socket
 import stat
 import tomllib
 
-from contracts.guard_contract import get_guard_policy
-from contracts.model_policy import VALID_REASONING_EFFORTS
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.policies.model_policy import VALID_REASONING_EFFORTS
 from contracts.primitives.atomic_io import write_bytes_atomic
 from contracts.primitives.json_strict import dumps_bytes_strict, dumps_strict, loads_strict
 from vocab.errors import BbxError

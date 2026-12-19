@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
-from contracts.worktree_contract import (
+from contracts.ports.worktree_contract import (
     BRANCH_COORDINATORS, DEFAULT_COORDINATOR, DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, MergedChildRecord, ReadPin,
 )
