@@ -17,7 +17,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 # Git fixtures and runtime setup cost more per line, especially when the
 # assembly fixture launches release subprocesses. Inherited costs overlap.
-_BASE_WEIGHTS = {"AssemblyTestBase": 4, "RuntimeTestBase": 2, "OccTestBase": 2, "LiveRunnerTestBase": 2}
+_BASE_WEIGHTS = {"RuntimeTestBase": 10, "OccTestBase": 8, "AssemblyTestBase": 8, "LiveRunnerTestBase": 4}
 
 
 def _modules(directory):
@@ -53,9 +53,9 @@ def _class_tasks(module, path):
         loaded = import_module(module)
     except Exception:
         # Let unittest report the import failure with the other task results.
-        return [(size, module)]
+        return [(False, size, module)]
     if any(hasattr(loaded, name) for name in ("load_tests", "setUpModule", "tearDownModule")):
-        return [(size, module)]
+        return [(False, size, module)]
     source = path.read_bytes()
     lines = source.splitlines(keepends=True)
     sizes = {
@@ -70,8 +70,8 @@ def _class_tasks(module, path):
                 and case not in (unittest.TestCase, unittest.FunctionTestCase)
                 and (loader.getTestCaseNames(case) or hasattr(case, "runTest"))):
             weight = max(_BASE_WEIGHTS.get(base.__name__, 1) for base in case.__mro__)
-            tasks.append((sizes.get(case.__name__, size) * weight, f"{module}.{name}"))
-    return tasks or [(size, module)]
+            tasks.append((weight > 1, sizes.get(case.__name__, size) * weight, f"{module}.{name}"))
+    return tasks or [(False, size, module)]
 
 
 def _run(target, extra_env):
@@ -125,12 +125,13 @@ def main():
         parser.error("no test modules found")
 
     sys.path.insert(0, str(ROOT))
-    # Schedule longest estimated tasks first across the entire worker queue.
+    # Queue integration fixtures first, then prefer longer tasks within each group.
     if args.granularity == "module":
-        estimates = [(path.stat().st_size, name) for name, path in modules.items()]
+        estimates = [(False, path.stat().st_size, name) for name, path in modules.items()]
     else:
         estimates = [task for name, path in sorted(modules.items()) for task in _class_tasks(name, path)]
-    tasks = [name for _, name in sorted(estimates, key=lambda item: (-item[0], item[1]))]
+    estimates.sort(key=lambda item: (not item[0], -item[1], item[2]))
+    tasks = [name for _, _, name in estimates]
     if any(module.startswith("tests.assembly.") for module in modules):
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
 
