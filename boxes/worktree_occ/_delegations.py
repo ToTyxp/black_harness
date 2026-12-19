@@ -13,6 +13,7 @@ from contracts.primitives.path_rules import compile_scope, scope_patterns, stric
 from vocab import BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_branch_name
 
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
+from ._candidate_tree import check_changed_links
 from ._records import (
     _CHILD_INSTANCE_PREFIX, _delegation_id, active_scopes, covers_delegation_scope, decode, delegation_path, for_parent,
     lookup, require_active_branch,
@@ -188,6 +189,7 @@ class Delegations:
                 files = g.diff_paths(repo, lease.base_sha, tip)
                 for path in touched(repo, lease.base_sha, tip, files).union(dirty):
                     check_path(path, {"allowed": scope, "protected": ()})
+                check_changed_links(repo, lease.base_sha, tip, {"allowed": scope, "protected": lease.protect})
             except ValueError as exc:
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", str(exc)) from exc
             if g.ref_oid(repo, target) != tip:

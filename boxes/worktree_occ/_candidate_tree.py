@@ -22,6 +22,11 @@ def changes(repo, parent, commit):
                                      "-z", *_DIFF, parent, commit)))
 
 
+def check_changed_links(repo, parent, tip, scope):
+    links = (entry for entry in changes(repo, parent, tip) if entry[1] == b"120000")
+    check_changes(links, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
+
+
 def check_tree(repo, tip):
     spellings = {}
     paths = g.output(repo, "ls-tree", "-r", "-t", "--name-only", "-z", tip).split(b"\0")[:-1]

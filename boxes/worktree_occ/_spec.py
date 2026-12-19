@@ -176,7 +176,11 @@ def _bind_spec(value, run):
     if run.get("prior_review"):
         value["prior_review"] = run["prior_review"]
     scope = value["scope"]
-    value["scope"] = {**scope, "protected": list(dict.fromkeys([*scope["protected"], *contract["protect"]]))}
+    protected = list(dict.fromkeys([*scope["protected"], *contract["protect"]]))
+    try:
+        value["scope"] = {**scope, "protected": scope_patterns(protected)}
+    except ValueError as exc:
+        raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
     return value
 
 

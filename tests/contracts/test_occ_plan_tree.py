@@ -475,6 +475,34 @@ class OccPlanTreeExam(OccTestBase):
         tip = self.change(self.checkout("leaf"), "src/allowed")
         self.assertEqual(self.engine.merge_branch(self.repo, "leaf", tip).main_after, tip)
 
+    def test_fast_forward_checks_parent_protection_on_link_target(self):
+        contract = replace(self.parent_contract, protect=("SRC/PROTECTED.txt",))
+        self.engine.branch_configure(self.repo, "plan", contract)
+        child = self.add_child("leaf")
+        (child / "src/link").symlink_to("protected.txt")
+        commit_paths(child, "Add link", "src/link")
+        with self.assertRaises(BbxError) as denied:
+            self.engine.merge_branch(self.repo, "leaf", _git.head(child))
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertIn("src/protected.txt", denied.exception.message)
+        self.assertEqual(_git.head(self.parent), self.base)
+
+    def test_diverged_merge_resolves_child_link_through_parent_tree(self):
+        self.child_contract = replace(self.child_contract, protect=("src/protected.txt",))
+        self.change(self.parent, "src/hop")
+        child = self.add_child("leaf")
+        (child / "src/link").symlink_to("hop")
+        commit_paths(child, "Add link", "src/link")
+        (self.parent / "src/hop").unlink()
+        (self.parent / "src/hop").symlink_to("protected.txt")
+        commit_paths(self.parent, "Redirect hop", "src/hop")
+        current = _git.head(self.parent)
+        with self.assertRaises(BbxError) as denied:
+            self.engine.merge_branch(self.repo, "leaf", _git.head(child))
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertIn("src/protected.txt", denied.exception.message)
+        self.assertEqual(_git.head(self.parent), current)
+
     def test_merge_checks_parent_unicode_question_mark_protection(self):
         protected = replace(self.parent_contract, protect=("src/?.py",))
         self.engine.branch_configure(self.repo, "plan", protected)
@@ -783,6 +811,20 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError):
             self.engine.merge_main(self.repo, "plan", self.base)
 
+    def test_submit_checks_deduplicated_protection_budget_before_issuing_ticket(self):
+        patterns = tuple(f"protected/{index}" for index in range(600))
+        self.engine.branch_configure(self.repo, "plan", replace(self.contract, protect=patterns))
+        spec = {"slice_id": "work", "intent": "Write", "verify_cmd": self.contract.gate,
+                "scope": {"allowed": ["src/**"], "protected": [f"extra/{i}" for i in range(600)]}}
+        with patch.object(_jj_backend, "require_version"):
+            with self.assertRaises(BbxError) as denied:
+                self.engine.submit(self.repo, branch="plan", request_id="worker", slices=[spec])
+            self.assertEqual(denied.exception.code, "BAD_SLICE_SPEC")
+            self.assertFalse(self.engine.open_leases(self.repo, "plan"))
+            spec["scope"]["protected"] = list(patterns)
+            result = self.engine.submit(self.repo, branch="plan", request_id="worker", slices=[spec])
+            self.assertEqual(len(result.tickets), 1)
+
     def test_oversized_protection_union_never_publishes_a_pending_delegation(self):
         patterns = tuple(f"protected/{index}" for index in range(1024))
         self.engine.branch_configure(self.repo, "plan", replace(self.contract, protect=patterns))
@@ -967,6 +1009,30 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError) as stale:
             self.engine.takeover_delegation(self.repo, branch=child, draft_sha=tip)
         self.assertEqual(stale.exception.code, "DELEGATION_MISMATCH")
+        self.assertEqual(_git.head(self.parent), self.base)
+
+    def test_shrink_and_merge_enforce_scope_on_committed_link_target(self):
+        child = self.delegate(allow=["src/**", "base.txt"])["child_branch"]
+        wt = self.binding(child).child_wt
+        (wt / "src/link").symlink_to("../base.txt")
+        commit_paths(wt, "Link to base", "src/link")
+        with self.assertRaises(BbxError) as denied:
+            self.engine.shrink_delegation(self.repo, branch=child, allow=["src/**"])
+        self.assertEqual(denied.exception.code, "SCOPE_SHRINK_DENIED")
+        self.assertIn("base.txt", denied.exception.message)
+        self.engine.shrink_delegation(self.repo, branch=child, allow=["src/link", "base.txt"])
+        self.engine.merge_branch(self.repo, child, _git.head(wt))
+        self.assertTrue((self.parent / "src/link").is_symlink())
+
+    def test_merge_rejects_link_outside_delegation(self):
+        child = self.delegate()["child_branch"]
+        wt = self.binding(child).child_wt
+        (wt / "src/link").symlink_to("../base.txt")
+        commit_paths(wt, "Link outside scope", "src/link")
+        with self.assertRaises(BbxError) as denied:
+            self.engine.merge_branch(self.repo, child, _git.head(wt))
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertIn("base.txt", denied.exception.message)
         self.assertEqual(_git.head(self.parent), self.base)
 
     def test_shrink_checks_all_dirty_and_committed_paths(self):

@@ -12,6 +12,7 @@ from contracts.primitives.path_rules import fold, is_metadata_path, matches_path
 from vocab import HEADS_PREFIX, BbxError, parse_commit_oid, parse_run_id, short_branch_name
 
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
+from ._candidate_tree import check_changed_links
 from ._delivery import (
     _branch_runs, _clean_child_checkout, _finish_landing, _finish_merge, _included_pending_merges,
     _merge_owner, _unsealed_branch, child_ref, load_branch_snapshot, read_pins, registered_child, save_branch_snapshot,
@@ -334,6 +335,11 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
         after = gated.landing
     else:
         after = verified if fast_forward else _merge_commit(repo, current, verified, child.target_ref, patterns)
+    scope = {"allowed": delegation.write_scope if delegation else ("**",), "protected": patterns}
+    try:
+        check_changed_links(repo, current, after, scope)
+    except ValueError as exc:
+        raise BbxError("merge", "GIT_FENCE_DENY", str(exc)) from exc
     if delegation:
         _audit_paths(g.diff_paths(repo, current, after), patterns, delegation)
         if not takeover and gated is None:
