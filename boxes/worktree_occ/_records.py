@@ -143,7 +143,7 @@ def lookup(state, target):
     return data.lease
 
 
-def is_subscope(scope, allowed):
+def covers_delegation_scope(scope, allowed):
     try:
         return bool(scope) and scope_contains(compile_scope(allowed), compile_scope(scope))
     except ValueError as exc:
@@ -159,7 +159,7 @@ def require_active_branch(state, target, *, run=None, scope=None):
             or run is not None and (run["instance_id"] != lease.child_instance_id
                                     or run.get("delegation_generation") != lease.generation)):
         raise BbxError("delegate", "DELEGATION_REVOKED", target)
-    if scope is not None and not is_subscope(scope, lease.write_scope):
+    if scope is not None and not covers_delegation_scope(scope, lease.write_scope):
         raise BbxError("delegate", "OUTSIDE_DELEGATION_SCOPE", target)
     return lease
 
