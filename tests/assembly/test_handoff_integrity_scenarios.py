@@ -20,7 +20,7 @@ from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.ports.lead_contract import SQUAD_AGENT
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation
-from contracts.ports.worktree_contract import LeaseTicket, WorktreeOccPort
+from contracts.ports.worktree_contract import LeaseTicket, TicketBinding, WorktreeOccPort
 from scripts.checks import check_handoff_contracts
 from tests.assembly import test_bbx_mcp
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, release_snapshot
@@ -310,11 +310,11 @@ class WorkerAndTransportScenarios(_HandoffBase):
                 self.assertEqual(event["local_only"]["raw_diag"], receipt["lease_index_warning"])
                 if not replayed:
                     raw_ticket, = receipt["tickets"]
-                    ticket = LeaseTicket(**raw_ticket)
+                    ticket = LeaseTicket(**{**raw_ticket, "binding": TicketBinding(**raw_ticket["binding"])})
                     self.assertEqual((ticket.state, ticket.request_id, ticket.run_id),
                                      ("ACTIVE", "same", receipt["run_id"]))
-                    self.assertEqual(ticket.binding["lease_id"], ticket.lease_id)
-                    self.assertEqual(ticket.binding["attempt_id"], ticket.attempt_id)
+                    self.assertEqual(ticket.binding.lease_id, ticket.lease_id)
+                    self.assertEqual(ticket.binding.attempt_id, ticket.attempt_id)
                     saved = json.loads((index.parent / "runs" / (receipt["run_id"] + ".json")).read_bytes())
                 self.assertEqual(receipt["tickets"], saved["request"]["receipt"]["tickets"])
         job.assert_called_once_with(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
