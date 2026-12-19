@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import shlex
+import shutil
+import subprocess
 from threading import Barrier
 import unittest
 from unittest.mock import patch
@@ -13,12 +15,51 @@ from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.worktree_contract import WorktreeOccPort
-from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
+from contracts.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
+from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
 from vocab import BbxError
 
 
+POISON_FIELDS = ('"x":0,"x":1', '"x":NaN', '"x":1e999')
+
+
 class WorktreeOccExam(OccTestBase):
+    def test_run_rejects_invalid_json_as_bad_state_record(self):
+        state = self.repo_state
+        path = state.subdir(RUN_LOCKS_SUBDIR, create=True) / "batch.json"
+        for fields in POISON_FIELDS:
+            with self.subTest(fields=fields):
+                path.write_text('{"run_id":"batch",' + fields + '}', encoding="utf-8")
+                with self.assertRaises(BbxError) as error:
+                    state.run("batch")
+                self.assertEqual(error.exception.code, "BAD_STATE_RECORD")
+
+    def test_pre_commit_standalone_checks_scope_in_both_layouts(self):
+        source = Path(__file__).resolve().parents[2]
+        hooks = source / "boxes/worktree_occ/hooks"
+        runtime = self.root / "bbx-runtime"
+        shutil.copytree(hooks, runtime / "hooks")
+        for package in ("contracts", "vocab"):
+            shutil.copytree(source / package, runtime / package, ignore=shutil.ignore_patterns("__pycache__"))
+        for policy in source.glob("*-policy.json"):
+            shutil.copyfile(policy, runtime / policy.name)
+        scope = self.repo / ".task-tmp/scope.json"
+        scope.parent.mkdir()
+        (self.repo / "src/new.txt").write_text("content", encoding="utf-8")
+        command(self.repo, "add", "src/new.txt")
+        env = _git.git_env()
+        env.pop("PYTHONPATH", None)
+        for location in (hooks, runtime / "hooks"):
+            for fields in ("", *POISON_FIELDS):
+                with self.subTest(location=location, fields=fields):
+                    extra = "," + fields if fields else ""
+                    scope.write_text('{"allowed":["src/**"],"protected":[]' + extra + '}', encoding="utf-8")
+                    result = subprocess.run([location / "pre-commit"], cwd=self.repo / "src", env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1 if fields else 0, result.stderr)
+                    if fields:
+                        self.assertIn("BBX_PRECOMMIT_REJECT", result.stderr)
+
     def test_observer_distinguishes_missing_symlinked_and_corrupt_git_metadata(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}

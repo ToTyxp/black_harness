@@ -4,22 +4,31 @@ The run snapshot is the WAL. A single rename publishes the entire request,
 its tickets, reservations and scopes. No secondary index can release a scope.
 """
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, is_dataclass, replace
 from hashlib import sha256
-import json
 import os
 from time import time
 from uuid import uuid4
 
+from contracts.primitives.json_strict import dumps_bytes_strict
 from contracts.worktree_contract import OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
 from vocab import BbxError
 
 from .hooks.rules import fold, matches
 
 
+def _digest_value(value):
+    if is_dataclass(value):
+        return asdict(value)
+    if isinstance(value, dict):
+        return {key: _digest_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_digest_value(item) for item in value]
+    return value
+
+
 def digest(value):
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False,
-                             default=asdict).encode()).hexdigest()
+    return sha256(dumps_bytes_strict(_digest_value(value), sort_keys=True, separators=(",", ":"))).hexdigest()
 
 
 def patterns_overlap(left, right):

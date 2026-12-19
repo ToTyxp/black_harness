@@ -1,14 +1,14 @@
 """Atomic OCC snapshots and kernel locks shared by linked Git worktrees."""
 
-from contextlib import contextmanager
-import fcntl
-import json
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import stat
-import tempfile
 import threading
 
+from contracts.primitives import atomic_io
+from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
+from contracts.primitives.json_strict import load_strict
 from contracts.worktree_contract import LEASES_SUBDIR, POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR
 from vocab import BbxError, parse_run_id, parse_slice_id
 
@@ -27,46 +27,18 @@ def directory(path: Path, *, create=False):
 
 @contextmanager
 def file_lock(path, *, blocking=True):
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
-            raise BbxError("lock", "BAD_LOCK_PATH", str(path))
+    with ExitStack() as stack:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            stack.enter_context(atomic_io.file_lock(path, blocking=blocking))
         except BlockingIOError as exc:
             raise BbxError("lock", "SLICE_LOCK_BUSY", str(path)) from exc
-        if not os.path.samestat(opened, path.lstat()):
-            raise BbxError("lock", "BAD_LOCK_PATH", str(path))
+        except ValueError as exc:
+            raise BbxError("lock", "BAD_LOCK_PATH", str(path)) from exc
         yield
-    finally:
-        os.close(fd)
-
-
-def sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def write_bytes_atomic(path, data, *, mode=0o600):
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fchmod(stream.fileno(), mode)
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-        sync_directory(path.parent)
-    finally:
-        Path(name).unlink(missing_ok=True)
 
 
 def write_json(path, data):
-    write_bytes_atomic(path, (json.dumps(data, ensure_ascii=True, sort_keys=True) + "\n").encode("utf-8"))
+    atomic_io.write_json_atomic(path, data)
 
 
 def read_json(path):
@@ -84,7 +56,7 @@ def read_json_with_mtime(path):
             opened = os.fstat(stream.fileno())
             if not stat.S_ISREG(opened.st_mode):
                 raise ValueError("Expected a regular file")
-            data = json.load(stream)
+            data = load_strict(stream)
             if not isinstance(data, dict):
                 raise ValueError("Expected a JSON object")
             return opened.st_mtime_ns, data

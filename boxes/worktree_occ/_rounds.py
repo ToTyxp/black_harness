@@ -1,11 +1,11 @@
 """Slice specification, round execution, recovery and staging."""
 
 from dataclasses import asdict, dataclass, replace
-import json
 import os
 from pathlib import Path
 
 from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
+from contracts.primitives.json_strict import dumps_strict
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from contracts.worktree_contract import AUTO_HEALABLE_REASONS
 from vocab import BbxError
@@ -75,7 +75,7 @@ def _turn_timed_out(exit_code, reason):
 
 
 def _retry_findings(attempt):
-    return json.dumps({key: attempt[key] for key in (
+    return dumps_strict({key: attempt[key] for key in (
         "round_id", "reason", "failure", "verify", "head_sha", "dirty_paths", "dirty_paths_total",
     ) if key in attempt}, ensure_ascii=False)
 
@@ -139,7 +139,7 @@ def _prompt(run, item, attempt, note, findings):
         and run["goal"] != frozen_spec.get("intent")
     ):
         payload["goal"] = run["goal"]
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return dumps_strict(payload, ensure_ascii=False, indent=2)
 
 
 def _turn_data(turn):
