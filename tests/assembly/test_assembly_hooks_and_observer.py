@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,9 @@ from unittest.mock import patch
 from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
-from contracts.ports.runner_contract import TurnRequest, TurnResult
+from contracts.ports.ledger_contract import ObserverLedgerSnapshot
+from contracts.ports.runner_contract import PoolLivePublic, TurnRequest, TurnResult
+from contracts.ports.worktree_contract import ObserverWorktreeStatus
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
@@ -33,11 +36,9 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
             ["node", "--input-type=module", "-e", script, core.as_uri(), self.tmp.as_uri()],
             env=env, text=True, timeout=15,
         ))
-        self.assertTrue(status["ok"], status)
-        self.assertEqual(status["status"]["contract_version"], CLI_CONTRACT_VERSION)
-        self.assertEqual(status["status"]["events"], [])
-        self.assertTrue(pool["ok"], pool)
-        self.assertFalse(pool["pool"]["running"])
+        public = {**asdict(ObserverWorktreeStatus()), **asdict(ObserverLedgerSnapshot())}
+        self.assertEqual(status, {"ok": True, "status": json.loads(json.dumps(public))})
+        self.assertEqual(pool, {"ok": True, "pool": json.loads(json.dumps(asdict(PoolLivePublic(False))))})
         for directory in (self.cfg_dir, self.log_dir):
             self.assertEqual(list(directory.iterdir()), [])
 

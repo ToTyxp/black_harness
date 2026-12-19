@@ -15,11 +15,13 @@ from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _delivery, _git
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, encode_cli_receipt
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, MCP_OUTPUT_LIMIT_BYTES, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.runner_contract import CodexRunnerPort, PoolLiveSnapshot, StopConfirmation
-from contracts.ports.worktree_contract import LeaseTicket, ObserverRun, ObserverWorktreeStatus, TicketBinding, WorktreeOccPort
+from contracts.ports.worktree_contract import (
+    LeaseTicket, ObserverDelegation, ObserverMerge, ObserverRun, ObserverWorktreeStatus, TicketBinding, WorktreeOccPort,
+)
 from scripts.checks import check_handoff_contracts
 from tests.assembly import test_bbx_mcp
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, release_snapshot
@@ -402,7 +404,8 @@ class WorkerAndTransportScenarios(_HandoffBase):
             ("submit", submit, {"tickets": identities, "lease_index_warning": "PermissionError",
                                 "job_host_diag_warning": "JOB_HOST_DIAG_UNAVAILABLE",
                                 "request_id": request_id, "replayed": True}),
-            ("merge_branch", {**branch, "verified_sha": tip}, {"verified_sha": tip, "main_after": landing}),
+            ("merge_branch", {**branch, "verified_sha": tip},
+             {"verified_sha": tip, "main_after": landing, "parent_after": landing}),
             ("exec", {"prompt_text": "inspect"}, {"head_drifted": True, "repo_head_sha": tip, "out": "/output"}),
             ("wait", branch, {"state": "ABSORBED", "landed_oid": landing, "request_id": request_id}),
         ]
@@ -428,7 +431,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
                     expected = {**fields, "instance_id": "instance", "contract_version": CLI_CONTRACT_VERSION}
                     receipt = {"ok": True, "details": {"verdict": "PASS", "text": "x" * (1 << 20)}, **expected}
                     if command == "merge_branch":
-                        receipt["merged_child"] = {"merge_parents": [self.base, tip]}
+                        receipt["merged_child"] = {"parent_after": landing, "merge_parents": [self.base, tip]}
                     data = transmit(command, args, receipt, incomplete=command == "review")
                     if command == "review":
                         self.assertEqual(data["out_path"], fields["out_path"])
@@ -492,6 +495,23 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         with patch.object(self.runtime.occ, "observer_status", return_value=ObserverWorktreeStatus(runs=(run,))):
             status = self.cli("status", "--observer")
         self.assertEqual(status["runs"], [asdict(run)])
+
+    def test_observer_rejects_oversized_rows_without_emitting_partial_data(self):
+        goal = "界" * (MCP_OUTPUT_LIMIT_BYTES // 3 + 1)
+        scope = ("src/" + "a" * 100,) * 10000
+        delegation = ObserverDelegation("d", 1, "feat/a", "feat/b", "ACTIVE", scope, None, None, None, 0, 0)
+        for snapshot in (
+            ObserverWorktreeStatus(runs=(ObserverRun("r", goal, 0, 1, "run_active", "2026-01-01"),)),
+            ObserverWorktreeStatus(merges=(ObserverMerge("2026-01-01", run_ids=("r" * 100,) * 11000),)),
+            ObserverWorktreeStatus(delegations=(delegation,)),
+        ):
+            with patch.object(self.runtime.occ, "observer_status", return_value=snapshot):
+                failure = self.cli("status", "--observer", expected_code=1)
+            self.assertIs(failure["ok"], False)
+            self.assertIs(failure["evidence_incomplete"], True)
+            self.assertEqual(failure["code"], "OBSERVER_OUTPUT_LIMIT_EXCEEDED")
+            self.assertTrue({"runs", "merges", "delegations"}.isdisjoint(failure))
+            self.assertLessEqual(len(encode_cli_receipt(failure)), MCP_OUTPUT_LIMIT_BYTES)
 
     def test_hi_s6_observer_matches_both_worktrees_and_isolates_bad_records(self):
         plain = self.tmp / "plain"

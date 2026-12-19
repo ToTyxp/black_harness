@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -14,7 +15,9 @@ import tomllib
 from unittest.mock import patch
 
 from boxes.fact_ledger import to_outbound_allowlist_record
-from contracts.ports.ledger_contract import FactEventInput
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.ports.ledger_contract import FactEventInput, ObserverLedgerSnapshot
+from contracts.ports.worktree_contract import ObserverWorktreeStatus
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
@@ -87,9 +90,11 @@ class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(code, 0, out)
         self.assertTrue(out["ok"])
         self.assertEqual(ledger_state(), before)
-        self.assertEqual(set(out), {"ok", "contract_version", "runs", "merges", "events", "leases", "usage",
-                                    "delegations", "corrupt_delegations",
-                                    "corrupt_runs", "corrupt_merges", "corrupt_events", "repo_error"})
+        self.assertEqual(out["contract_version"], CLI_CONTRACT_VERSION)
+        public = {field.name for model in (ObserverWorktreeStatus, ObserverLedgerSnapshot) for field in fields(model)}
+        self.assertEqual(set(out), {"ok", "contract_version"} | public)
+        for private in (row["content"], str(repo), str(transcript), run["instance_id"]):
+            self.assertNotIn(private, json.dumps(out))
         self.assertEqual(out["repo_error"], "")
         self.assertEqual((out["corrupt_runs"], out["corrupt_merges"], out["corrupt_events"]), (0, 0, 0))
         self.assertEqual(out["leases"], [{**busy, "state": "UNKNOWN"}])
