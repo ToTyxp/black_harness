@@ -45,7 +45,7 @@ class OccMergeCleanupExam(OccTestBase):
 
         self.approve_delivery(engine)
         merged = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
-        self.assertEqual(merged["main_after"], verified)
+        self.assertEqual(merged.main_after, verified)
         self.assertEqual(_git.head(self.repo), verified)
         self.assertFalse(child.exists())
 
@@ -109,11 +109,11 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertEqual(_git.head(child), verified)
         receipts = {row["instance_id"]: row for row in state.records("merges")}
         self.assertEqual(set(receipts), {first.instance_id, second.instance_id})
-        self.assertEqual(receipts[first.instance_id]["main_before"], first_receipt["main_before"])
+        self.assertEqual(receipts[first.instance_id]["main_before"], first_receipt.main_before)
         self.assertIsNone(third.merged_verified_sha)
         self.approve_delivery(engine)
         third_receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
-        self.assertEqual(third_receipt["instance_id"], third.instance_id)
+        self.assertEqual(third_receipt.instance_id, third.instance_id)
         self.assertFalse(child.exists())
         self.assertIsNone(_delivery.load_branch_snapshot(state, third.target_ref))
 
@@ -140,10 +140,10 @@ class OccMergeCleanupExam(OccTestBase):
         later = engine.merge_main(self.repo, second.target_ref, verified)
         self.assertFalse(second_path.exists())
         self.assertEqual(list(records.glob(".*.pending")), [])
-        self.assertNotEqual(earlier["merge_record"], later["merge_record"])
+        self.assertNotEqual(earlier.merge_record, later.merge_record)
         for child, receipt in ((first, earlier), (second, later)):
-            self.assertEqual(receipt["instance_id"], child.instance_id)
-            self.assertEqual(receipt["target_ref"], child.target_ref)
+            self.assertEqual(receipt.instance_id, child.instance_id)
+            self.assertEqual(receipt.target_ref, child.target_ref)
             self.assertEqual(engine.merge_main(self.repo, child.target_ref, verified, cleanup=True), receipt)
         command(self.repo, "branch", "feat/unregistered", verified)
         with self.assertRaises(BbxError) as conflict:
@@ -224,7 +224,7 @@ class OccMergeCleanupExam(OccTestBase):
         verified = _git.head(child)
         self.approve_delivery(engine)
         merged = engine.merge_main(self.repo, "feat/delivery", verified)
-        self.assertEqual(merged["slice_dispositions"], {"batch": {
+        self.assertEqual(merged.slice_dispositions, {"batch": {
             "landed": "engine_landed", "resolved": "coordinator_resolved",
             "dirty": "coordinator_resolved", "moved": "coordinator_resolved",
         }})

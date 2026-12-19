@@ -2,13 +2,27 @@
 
 from collections.abc import Mapping
 from dataclasses import asdict
+from math import isfinite
 
-from contracts.policies.model_policy import validate_role_effort
+from contracts.policies.model_policy import WORKER_REASONING_EFFORTS, resolve_role_turn_policy, validate_role_effort
 from contracts.ports.worktree_contract import SLICE_SPEC_FIELDS, SliceScope, SliceSpec
-from vocab import BbxError, parse_slice_id
+from contracts.primitives.path_rules import compile_scope, fold, repo_path, scope_patterns
+from vocab import HEADS_PREFIX, BbxError, parse_slice_id
 
 from . import _git as g
-from .hooks.rules import fold, repo_path, scope_patterns
+
+
+def validate_contract(contract):
+    resolve_role_turn_policy("worker", model=contract.frozen_model)
+    if contract.max_effort is not None and contract.max_effort not in WORKER_REASONING_EFFORTS:
+        raise ValueError("Invalid max_effort")
+    for limit in (contract.max_attempts, contract.max_parallel):
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("Attempt and parallel limits must be positive integers")
+    deadline = contract.deadline_ts
+    if deadline is not None and (type(deadline) not in (int, float) or not isfinite(deadline) or deadline <= 0):
+        raise ValueError("Invalid deadline_ts")
+    return contract
 
 
 def spec_fields(value):
@@ -30,6 +44,7 @@ def spec(raw):
         if not isinstance(scope, Mapping) or scope.keys() - {"allowed", "protected"}:
             raise ValueError("Scope uses allowed and protected path arrays")
         normalized = {"scope": {key: scope_patterns(scope.get(key, ())) for key in ("allowed", "protected")}}
+        compile_scope(normalized["scope"]["allowed"])
         for key in ("intent", "verify_cmd", "goal"):
             value = raw.get(key, "")
             if not isinstance(value, str):
@@ -118,7 +133,7 @@ def _manifest(repo, slices, run_id):
         sid, value = _slice_input(raw)
         if sid.casefold() in seen:
             raise BbxError("batch-init", "DUPLICATE_SLICE", sid)
-        g.git(repo, "check-ref-format", f"refs/heads/work/{run_id}/{sid}")
+        g.git(repo, "check-ref-format", f"{HEADS_PREFIX}work/{run_id}/{sid}")
         manifest[sid] = spec(value)
         seen.add(sid.casefold())
     if not manifest:
@@ -169,5 +184,10 @@ def _patched_spec(item, run, patch):
     return _bind_spec(spec({**spec_fields(item["spec"]), **patch}), run)
 
 
+def protection_keys(patterns):
+    # Folding a whole character class can equate distinct guards such as [ß] and [ss].
+    return {pattern if "[" in pattern else fold(pattern) for pattern in scope_patterns(patterns)}
+
+
 def _covers_protection(value, required):
-    return required.issubset(map(fold, scope_patterns(value["scope"]["protected"])))
+    return required.issubset(protection_keys(value["scope"]["protected"]))

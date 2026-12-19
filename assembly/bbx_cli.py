@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, fields, is_dataclass
 import math
 import os
 from pathlib import Path
@@ -35,7 +35,7 @@ from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_po
 from contracts.ports.review_contract import ReviewRequest
 from contracts.ports.runner_contract import TurnRequest
 from contracts.ports.worktree_contract import (
-    BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC,
+    BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, MergeReceipt,
 )
 from vocab import BbxError, parse_commit_oid
 
@@ -144,6 +144,8 @@ def _write_exec_output(path: Path, content: str) -> None:
 
 def _emit(payload: Mapping[str, Any]) -> None:
     def plain(value: Any) -> Any:
+        if is_dataclass(value):
+            return {f.name: plain(getattr(value, f.name)) for f in fields(value)}
         if isinstance(value, Mapping):
             return {key: plain(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
@@ -347,9 +349,10 @@ def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         default_verify_cmd=args.verify_cmd, agy_session_dir=agy_session_dir,
     )
     warning = launch_jobs(rt, args.repo, result)
+    payload = asdict(result)
     if isinstance(warning, str) and warning:
-        result = {**result, "job_host_diag_warning": warning}
-    return _lease_receipt(rt, args, result, started)
+        payload["job_host_diag_warning"] = warning
+    return _lease_receipt(rt, args, payload, started)
 
 
 def _handle_wait(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
@@ -505,10 +508,16 @@ def _handle_land_batch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
     return {"ok": True, **res}, 0
 
 
+def _merge_payload(receipt: MergeReceipt) -> dict[str, Any]:
+    # asdict cannot deepcopy the immutable nested disposition maps.
+    return {field.name: value for field in fields(receipt) if (value := getattr(receipt, field.name)) is not None}
+
+
 def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     started = time.monotonic()
-    res = dict(rt.occ.merge_main(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup),
-                                 confirm=confirm_merge))
+    res = _merge_payload(rt.occ.merge_main(
+        args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup), confirm=confirm_merge,
+    ))
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(
@@ -532,7 +541,7 @@ def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
 
 def _handle_merge_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     started = time.monotonic()
-    res = dict(rt.occ.merge_branch(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup)))
+    res = _merge_payload(rt.occ.merge_branch(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup)))
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(
@@ -667,7 +676,7 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
 def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
     if args.observer:
-        payload.update(rt.occ.observer_status(args.repo))
+        payload.update(asdict(rt.occ.observer_status(args.repo)))
         payload.update(asdict(rt.ledger.observer_snapshot(str(args.repo or ""))))
         return payload, 0
     if args.probe or args.stats:

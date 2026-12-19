@@ -1,7 +1,7 @@
 """End-to-end handoff evidence across branch, worker, transport and release boundaries."""
 
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 import fcntl
 from io import StringIO
 import json
@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from types import MappingProxyType
 from unittest.mock import create_autospec, patch
 
 from assembly import bbx_job_host, runtime_hook
@@ -20,7 +19,7 @@ from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.ports.lead_contract import SQUAD_AGENT
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation
-from contracts.ports.worktree_contract import LeaseTicket, TicketBinding, WorktreeOccPort
+from contracts.ports.worktree_contract import LeaseTicket, ObserverRun, ObserverWorktreeStatus, TicketBinding, WorktreeOccPort
 from scripts.checks import check_handoff_contracts
 from tests.assembly import test_bbx_mcp
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, release_snapshot
@@ -484,10 +483,10 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         self.assertEqual(status["repo_error"], "GIT_METADATA_SYMLINK")
 
     def test_hi_s6_observer_serializes_nested_readonly_projections(self):
-        run = MappingProxyType({"run_id": "run", "slices": (MappingProxyType({"state": "ACTIVE"}),)})
-        with patch.object(self.runtime.occ, "observer_status", return_value=MappingProxyType({"runs": [run]})):
+        run = ObserverRun("run", "Deliver", 0, 1, "run_active", "2026-01-01")
+        with patch.object(self.runtime.occ, "observer_status", return_value=ObserverWorktreeStatus(runs=(run,))):
             status = self.cli("status", "--observer")
-        self.assertEqual(status["runs"], [{"run_id": "run", "slices": [{"state": "ACTIVE"}]}])
+        self.assertEqual(status["runs"], [asdict(run)])
 
     def test_hi_s6_observer_matches_both_worktrees_and_isolates_bad_records(self):
         plain = self.tmp / "plain"

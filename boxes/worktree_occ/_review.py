@@ -11,7 +11,7 @@ import tempfile
 
 from contracts.ports.review_contract import has_frozen_objective_evidence
 from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
-from vocab import BbxError
+from vocab import short_branch_name, BbxError
 
 from . import _git as g, _lease_state as leases
 from ._clones import cow_sandbox_at
@@ -240,7 +240,7 @@ def open_branch_review(repo, state, target):
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
         yield BranchReviewSnapshot(
-            target.removeprefix("refs/heads/"), target, child_wt, checkout, snapshot.instance_id,
+            short_branch_name(target), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, base_ref=base_ref,
             changed_files=changed, diff_check=check, reviews=snapshot.reviews, prior_reviewed_sha=prior,

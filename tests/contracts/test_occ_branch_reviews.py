@@ -90,10 +90,10 @@ class OccBranchReviewArchiveExam(OccTestBase):
             'printf "%10000s" x && exit 2'
         )
         result = engine.verify_checkout(self.repo, gate)
-        self.assertFalse(result["ok"])
-        self.assertNotIn("protected.txt", result["output_tail"])
-        self.assertEqual(len(result["output_tail"]), 8192)
-        self.assertEqual(result["matched_repo_paths"], ("base.txt", "src/protected.txt"))
+        self.assertFalse(result.ok)
+        self.assertNotIn("protected.txt", result.output_tail)
+        self.assertEqual(len(result.output_tail), 8192)
+        self.assertEqual(result.matched_repo_paths, ("base.txt", "src/protected.txt"))
 
     def test_branch_work_inherits_only_latest_blocking_review_of_frozen_contract(self):
         prompts = []
@@ -131,9 +131,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
                 self.repo, branch="delivery", request_id=sid, run_id=sid, default_verify_cmd="test -f base.txt",
                 slices=[{"slice_id": sid, "scope": {"allowed": ["src/**"], "protected": ["src/protected.txt"]}}],
             )
-            [ticket] = receipt["tickets"]
-            key = ticket["lease_id"]
-            engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+            [ticket] = receipt.tickets
+            key = ticket.lease_id
+            engine.run_job(self.repo, lease_id=key, generation=ticket.generation)
             result = engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=0)
             self.assertEqual(result["state"], "ABSORBED", result)
             return prompts[-1]
@@ -186,11 +186,11 @@ class OccBranchReviewArchiveExam(OccTestBase):
                     slices=[{"slice_id": "one", "intent": intent, "goal": "override", "plan": "override",
                              "scope": {"allowed": ["src/one.txt"]}}],
                 )
-                [ticket] = receipt["tickets"]
-                frozen = engine.status(self.repo, receipt["run_id"])["run"]["slices"]["one"]["spec"]
+                [ticket] = receipt.tickets
+                frozen = engine.status(self.repo, receipt.run_id)["run"]["slices"]["one"]["spec"]
                 self.assertEqual((frozen["goal"], frozen.get("plan")), (contract.goal, source))
-                engine.run_job(self.repo, lease_id=ticket["lease_id"], generation=ticket["generation"])
-                result = engine.wait_any(self.repo, branch=branch, lease_ids=[ticket["lease_id"]], timeout_sec=0)
+                engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+                result = engine.wait_any(self.repo, branch=branch, lease_ids=[ticket.lease_id], timeout_sec=0)
                 self.assertEqual(result["state"], "ABSORBED", result)
                 payload = prompts[-1]
                 self.assertEqual(payload["branch_goal"], contract.goal)
@@ -330,8 +330,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
                 '&& touch "$TMPDIR/gate-probe" && printf "%s\\n" "$TMPDIR"'
             )
             checked = engine.verify_checkout(review.sandbox_cwd, gate)
-            self.assertTrue(checked["ok"], checked)
-            self.assertFalse(Path(checked["output_tail"].strip()).exists())
+            self.assertTrue(checked.ok, checked)
+            self.assertFalse(Path(checked.output_tail.strip()).exists())
             with self.assertRaises(BbxError) as moved:
                 engine.commit_branch_review(self.repo, review, report)
             self.assertEqual(moved.exception.code, "BRANCH_REVIEW_CAS_FAILED")
@@ -371,8 +371,8 @@ class OccBranchReviewArchiveExam(OccTestBase):
         with engine.open_branch_review(self.repo, "delivery") as review:
             checkout = review.sandbox_cwd
             checked = engine.verify_checkout(checkout, 'touch build-output && printf "%s\\n" "$PWD"')
-            self.assertTrue(checked["ok"], checked)
-            gate_checkout = Path(checked["output_tail"].strip())
+            self.assertTrue(checked.ok, checked)
+            gate_checkout = Path(checked.output_tail.strip())
             self.assertNotEqual(gate_checkout, checkout)
             self.assertFalse(gate_checkout.exists())
             for gate, detail in (
@@ -385,9 +385,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
             ):
                 with self.subTest(gate=gate):
                     checked = engine.verify_checkout(checkout, gate)
-                    self.assertEqual((checked["ok"], checked["exit_code"], checked["reason"]),
+                    self.assertEqual((checked.ok, checked.exit_code, checked.reason),
                                      (False, 1, "VERIFY_CHECKOUT_CHANGED"))
-                    self.assertIn(detail, checked["output_tail"])
+                    self.assertIn(detail, checked.output_tail)
                     self.assertEqual((_git.head(checkout), _git.ref_oid(checkout, _git.MAIN_REF)),
                                      (review.head_sha, review.main_base_sha))
                     self.assertEqual(command(checkout, "status", "--porcelain").stdout, "")

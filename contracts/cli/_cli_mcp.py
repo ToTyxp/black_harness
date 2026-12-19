@@ -13,7 +13,7 @@ from ._cli_options import (
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
 from contracts.policies.model_policy import WORKER_REASONING_EFFORTS
-from vocab import BbxError
+from vocab import DELEGATION_BRANCH_SEP, BbxError
 
 MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
@@ -66,7 +66,8 @@ _CONTEXT_REFS_DESCRIPTION = (
 _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
 _MCP_OPTION_DESCRIPTIONS = {
     "delegate": {
-        "--branch": "Parent feat/<slug> for open, delegated child feat/<slug>--dep-<id> for all other actions.",
+        "--branch": (f"Ordinary parent feat/<slug> without {DELEGATION_BRANCH_SEP} for open, "
+                     f"delegated child feat/<slug>{DELEGATION_BRANCH_SEP}<id> for all other actions."),
         "--deputy-id": "Short deputy slug required for open.",
         "--allow": "Nonempty write scope for open or a strict subset of the current scope for shrink.",
         "--read-pins": "Paths to pin at the parent HEAD on open.",
@@ -312,6 +313,9 @@ def build_mcp_tool_schemas() -> list[dict[str, Any]]:
                 allowed = {key: {} for key in required}
                 allowed.update({_mcp_option_key(flag): {} for flag in (*mandatory, *optional)})
                 allowed["action"] = {"enum": [action]}
+                if action == "open":
+                    reserved = "".join(f"[{c}{c.upper()}]" if c.isalpha() else c for c in DELEGATION_BRANCH_SEP)
+                    allowed["branch"] = {"not": {"pattern": reserved}}
                 variants.append({
                     "properties": allowed, "additionalProperties": False,
                     "required": ["action", *(_mcp_option_key(flag) for flag in mandatory)],

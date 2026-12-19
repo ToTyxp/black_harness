@@ -8,11 +8,10 @@ import subprocess
 from typing import NamedTuple
 
 from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
-from vocab import BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
+from vocab import MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
 from ._state import State
 
-MAIN_REF = "refs/heads/main"
 REF_ROOT = "refs/bbx/v10"
 _WORKER_PATHS = (".", ":(top,exclude).task-tmp", ":(top,exclude).jj")
 _TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")

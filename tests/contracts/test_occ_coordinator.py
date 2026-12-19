@@ -263,7 +263,7 @@ class OccCoordinatorExam(OccTestBase):
         self.assertIsNone(self.engine.verified_delivery(self.repo, before, tip))
         self.review("leaf")
         merged = self.engine.merge_branch(self.repo, "leaf", tip)
-        self.assertTrue(merged["merged_child"]["review_passed"])
+        self.assertTrue(merged.merged_child.review_passed)
         with self.assertRaises(BbxError) as sealed:
             self.engine.verified_delivery(self.repo, before, tip)
         self.assertEqual(sealed.exception.code, "BRANCH_INSTANCE_SEALED")

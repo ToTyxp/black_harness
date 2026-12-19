@@ -1,7 +1,6 @@
 """Frozen branch limits and recoverable per-slice worker attempts."""
 
 from dataclasses import asdict, replace
-from math import isfinite
 import os
 from time import monotonic, time
 
@@ -12,19 +11,6 @@ from vocab import BbxError
 
 from . import _lease_state as leases
 from ._spec import latest
-
-
-def validate(contract):
-    resolve_role_turn_policy("worker", model=contract.frozen_model)
-    if contract.max_effort is not None and contract.max_effort not in WORKER_REASONING_EFFORTS:
-        raise ValueError("Invalid max_effort")
-    for limit in (contract.max_attempts, contract.max_parallel):
-        if limit is not None and (type(limit) is not int or limit < 1):
-            raise ValueError("Attempt and parallel limits must be positive integers")
-    deadline = contract.deadline_ts
-    if deadline is not None and (type(deadline) not in (int, float) or not isfinite(deadline) or deadline <= 0):
-        raise ValueError("Invalid deadline_ts")
-    return contract
 
 
 def check_budget(contract: BranchContract, model: str | None, effort: str | None, attempts: int) -> None:

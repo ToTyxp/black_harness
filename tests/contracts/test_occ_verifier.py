@@ -26,7 +26,7 @@ class OccVerifierExam(OccTestBase):
             '&& test "$HOME" = "$TMPDIR"'
         )
         verify = _verify.verify(self.repo, self.base, frozen)
-        self.assertTrue(verify["ok"], verify)
+        self.assertTrue(verify.ok, verify)
         self.assertFalse((self.repo / "local-cache.tmp").exists())
 
     def test_verifier_signals_stop_the_process_group(self):
@@ -89,17 +89,17 @@ class OccVerifierExam(OccTestBase):
         with patch.dict("os.environ", {"PATH": f"/caller/bin:{os.environ['PATH']}", "RUSTUP_HOME": "/caller/rustup",
                                        "CARGO_HOME": "/caller/cargo"}):
             result = _verify.verify(self.repo, self.base, command_line)
-        self.assertTrue(result["ok"], result)
+        self.assertTrue(result.ok, result)
         for output in ("Ran 0 tests in 0.000s", "collected 0 items", "=== no tests ran ===",
                        "No test files found, exiting with code 0", "running 0 tests"):
             with self.subTest(output=output):
                 result = _verify.verify(self.repo, self.base, f"printf '%s\\n' '{output}'")
-                self.assertEqual(result["reason"], "VERIFY_VACUOUS")
+                self.assertEqual(result.reason, "VERIFY_VACUOUS")
         for output in ("running 1 test", "test result: ok. 2 passed"):
             result = _verify.verify(self.repo, self.base, f"printf '%s\\n' 'running 0 tests' '{output}'")
-            self.assertTrue(result["ok"], result)
+            self.assertTrue(result.ok, result)
         result = _verify.verify(self.repo, self.base, "printf 'no tests ran\\n'; exit 5")
-        self.assertEqual(result["reason"], "VERIFY_NONZERO_EXIT")
+        self.assertEqual(result.reason, "VERIFY_NONZERO_EXIT")
 
     def test_verify_js_cache_paths_and_pnpm_configuration(self):
         cache = self.home / ".cache/bbx-verify"
@@ -113,7 +113,7 @@ class OccVerifierExam(OccTestBase):
         if pnpm := shutil.which("pnpm"):
             frozen += f' && test "$({shlex.quote(pnpm)} config get store-dir)" = "$pnpm_config_store_dir"'
         result = _verify.verify(self.repo, self.base, f"set -- {shlex.quote(str(cache))}; {frozen}")
-        self.assertTrue(result["ok"], result)
+        self.assertTrue(result.ok, result)
         for name in ("npm", "pnpm-store", "yarn", "yarn-global"):
             self.assertTrue((cache / name).is_dir())
             self.assertEqual(list((cache / name).glob(".write-check-*")), [])
@@ -142,7 +142,7 @@ class OccVerifierExam(OccTestBase):
                 result = _verify.verify(self.repo, self.base, frozen)
         else:
             result = _verify.verify(self.repo, self.base, frozen)
-        self.assertTrue(result["ok"], result)
+        self.assertTrue(result.ok, result)
 
 
 if __name__ == "__main__":

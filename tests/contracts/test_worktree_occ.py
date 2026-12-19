@@ -15,7 +15,7 @@ from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
+from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, ObserverWorktreeStatus, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -111,15 +111,14 @@ class WorktreeOccExam(OccTestBase):
 
     def test_observer_distinguishes_missing_symlinked_and_corrupt_git_metadata(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0}
         for repo in (None, self.home):
-            self.assertEqual(engine.observer_status(repo), {**empty, "repo_error": ""})
+            self.assertEqual(engine.observer_status(repo), ObserverWorktreeStatus())
 
         (self.home / ".git").symlink_to(self.root / "missing")
-        self.assertEqual(engine.observer_status(self.home), {**empty, "repo_error": "GIT_METADATA_SYMLINK"})
+        self.assertEqual(engine.observer_status(self.home), ObserverWorktreeStatus(repo_error="GIT_METADATA_SYMLINK"))
 
         (self.repo / ".git/config").write_text("[broken\n")
-        self.assertEqual(engine.observer_status(self.repo), {**empty, "repo_error": "GIT_FAILED"})
+        self.assertEqual(engine.observer_status(self.repo), ObserverWorktreeStatus(repo_error="GIT_FAILED"))
 
     def test_batch_init_creates_workspaces_concurrently(self):
         create = _jj_backend.create_worker
@@ -207,11 +206,11 @@ class WorktreeOccExam(OccTestBase):
             agy_session_dir=str(session), slices=[{"slice_id": "readme", "intent": "Write README",
                                                   "verify_cmd": "test -f README.md", "scope": {"allowed": ["**"]}}],
         )
-        [ticket] = receipt["tickets"]
-        key = ticket["lease_id"]
-        job = engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+        [ticket] = receipt.tickets
+        key = ticket.lease_id
+        job = engine.run_job(self.repo, lease_id=key, generation=ticket.generation)
         self.assertEqual(list(job["turn"]["assumptions"]), ["README is new"])
-        run = engine.status(self.repo, receipt["run_id"])["run"]
+        run = engine.status(self.repo, receipt.run_id)["run"]
         self.assertTrue(engine.resolve_child_worktree(self.repo, "delivery").registered)
         self.assertEqual(run["target_ref"], "refs/heads/feat/delivery")
         self.assertEqual(run["base_sha"], self.base)
@@ -295,15 +294,15 @@ class WorktreeOccExam(OccTestBase):
             entry.get("spec", entry)["scope"] = {"allowed": [f"src/{entry['slice_id']}.txt"]}
         receipt = engine.submit(self.repo, branch="delivery", request_id="parallel", slices=slices,
                                 default_verify_cmd=default, agy_session_dir=session)
-        tickets = receipt["tickets"]
-        self.assertEqual([t["slice_id"] for t in tickets], ["flat", "nested", "override"])
+        tickets = receipt.tickets
+        self.assertEqual([t.slice_id for t in tickets], ["flat", "nested", "override"])
         with ThreadPoolExecutor(3) as pool:
-            jobs = [pool.submit(engine.run_job, self.repo, lease_id=t["lease_id"], generation=t["generation"])
+            jobs = [pool.submit(engine.run_job, self.repo, lease_id=t.lease_id, generation=t.generation)
                     for t in tickets]
             for ticket, job in zip(tickets, jobs):
-                self.assertEqual(list(job.result()["turn"]["assumptions"]), [ticket["slice_id"]])
+                self.assertEqual(list(job.result()["turn"]["assumptions"]), [ticket.slice_id])
         for ticket in tickets:
-            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket["lease_id"]], timeout_sec=0)
+            result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=0)
             self.assertEqual(result["state"], "ABSORBED", result)
         diff = _delivery.diff_summary(self.repo, self.base, result["landed_oid"])
         self.assertEqual(diff["changed_files"], ["src/flat.txt", "src/nested.txt", "src/override.txt"])

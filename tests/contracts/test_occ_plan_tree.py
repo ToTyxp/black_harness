@@ -1,7 +1,7 @@
 """Plan tree configuration, merge recovery, and aggregate review evidence."""
 
 from collections import namedtuple
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from inspect import Parameter, signature
 import json
@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _delegations, _delivery, _git, _jj_backend, _lease_state, _merge
+from boxes.worktree_occ import WorktreeOccEngine, _delivery, _git, _jj_backend, _lease_state, _merge, _records
 from boxes.worktree_occ._state import file_lock, write_json
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -79,9 +79,9 @@ class OccPlanTreeExam(OccTestBase):
             self.repo, branch="plan--one", request_id="leaf", run_id="child-run", default_verify_cmd="test -f base.txt",
             slices=[{"slice_id": "leaf", "intent": "Add leaf", "scope": {"allowed": ["src/**"]}}],
         )
-        [ticket] = receipt["tickets"]
-        key = ticket["lease_id"]
-        self.engine.run_job(self.repo, lease_id=key, generation=ticket["generation"])
+        [ticket] = receipt.tickets
+        key = ticket.lease_id
+        self.engine.run_job(self.repo, lease_id=key, generation=ticket.generation)
         result = self.engine.wait_any(self.repo, branch="plan--one", lease_ids=[key], timeout_sec=0)
         self.assertEqual(result["state"], "ABSORBED", result)
         verified = result["landed_oid"]
@@ -110,12 +110,12 @@ class OccPlanTreeExam(OccTestBase):
             self.assertFalse(review.has_direct_branch_runs)
             self.assertFalse(child.exists())
             gate = self.engine.verify_checkout(review.sandbox_cwd, review.contract.gate)
-            self.assertTrue(gate["ok"], gate)
+            self.assertTrue(gate.ok, gate)
             self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
                                              frozen_objective_reviewed=True, review_mode="trunk_seam")
 
         receipt = self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
-        self.assertEqual(receipt["dest_ref"], self.parent_ref)
+        self.assertEqual(receipt.dest_ref, self.parent_ref)
         [child_record] = self.engine.branch_configure(self.repo, "plan", self.parent_contract).merged_children
         self.assertTrue(child_record.review_passed)
         self.assertEqual(child_record.parent_contract_version, 1)
@@ -206,9 +206,9 @@ class OccPlanTreeExam(OccTestBase):
 
     def merge_without_review_credit(self, branch, verified):
         result = self.engine.merge_branch(self.repo, branch, verified)
-        self.assertFalse(result["merged_child"]["review_passed"])
-        self.assertIsNone(result["merged_child"]["review_out_path"])
-        self.assertEqual(_git.head(self.parent), result["main_after"])
+        self.assertFalse(result.merged_child.review_passed)
+        self.assertIsNone(result.merged_child.review_out_path)
+        self.assertEqual(_git.head(self.parent), result.main_after)
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertEqual(facts.merged_children[-1].verified_sha, verified)
             self.assertFalse(facts.merged_children[-1].review_passed)
@@ -254,7 +254,7 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual((reviewed.main_base_sha, reviewed.reviewed_sha), (one, two))
         with self.verifier(side_effect=AssertionError("repeated child gate")):
             receipt = self.engine.merge_branch(self.repo, "two", two)
-        self.assertEqual(receipt["merged_child"]["merge_parents"], [one, two])
+        self.assertEqual(receipt.merged_child.merge_parents, (one, two))
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertTrue(facts.merged_children_chain_valid)
             self.assertTrue(facts.merged_children[-1].review_passed)
@@ -275,10 +275,10 @@ class OccPlanTreeExam(OccTestBase):
         prior = self.engine.active_branch(self.repo, "plan")
         self.review("plan")
         with self.assertRaises(BbxError) as delivery:
-            self.engine.verified_delivery(self.repo, prior, merged["main_after"])
+            self.engine.verified_delivery(self.repo, prior, merged.main_after)
         self.assertEqual(delivery.exception.code, "DELIVERY_REVIEW_REQUIRED")
         with self.assertRaises(BbxError) as merge:
-            self.engine.merge_main(self.repo, "plan", merged["main_after"])
+            self.engine.merge_main(self.repo, "plan", merged.main_after)
         self.assertEqual(merge.exception.code, "NON_FAST_FORWARD")
 
     def test_direct_deletion_after_upstream_sync_survives_equal_interval_trees(self):
@@ -468,6 +468,13 @@ class OccPlanTreeExam(OccTestBase):
             ])
             self.assertTrue(all(r.plan_sha256 == digest for r in review.reviews))
 
+    def test_parent_and_child_share_one_protection_budget_for_repeated_patterns(self):
+        patterns = tuple(f"protected/{index}" for index in range(600))
+        self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, protect=patterns))
+        self.engine.branch_configure(self.repo, "leaf", replace(self.child_contract, protect=patterns))
+        tip = self.change(self.checkout("leaf"), "src/allowed")
+        self.assertEqual(self.engine.merge_branch(self.repo, "leaf", tip).main_after, tip)
+
     def test_merge_checks_parent_unicode_question_mark_protection(self):
         protected = replace(self.parent_contract, protect=("src/?.py",))
         self.engine.branch_configure(self.repo, "plan", protected)
@@ -514,7 +521,7 @@ class OccPlanTreeExam(OccTestBase):
         two = self.change(second, "two.txt")
         self.review("plan--two")
         merged = self.engine.merge_branch(self.repo, "plan--two", two)
-        self.assertEqual(merged["merged_child"]["parent_contract_version"], updated.contract_version)
+        self.assertEqual(merged.merged_child.parent_contract_version, updated.contract_version)
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertEqual([row.parent_contract_version for row in review.merged_children],
                              [updated.contract_version - 1, updated.contract_version])
@@ -530,8 +537,8 @@ class OccPlanTreeExam(OccTestBase):
         commit_paths(third, "Competing change", "one.txt")
         three = _git.head(third)
         ff = self.engine.merge_branch(self.repo, "one", one)
-        self.assertEqual(ff["main_after"], one)
-        self.assertEqual(set(ff["timing"]), {"child_gate_ms", "merge_construct_ms", "cas_checkout_ms"})
+        self.assertEqual(ff.main_after, one)
+        self.assertEqual(set(asdict(ff.timing)), {"child_gate_ms", "merge_construct_ms", "cas_checkout_ms"})
         (self.parent / "one.txt").write_text("integration\n")
         commit_paths(self.parent, "Integrate one", "one.txt")
         before = _git.head(self.parent)
@@ -559,10 +566,10 @@ class OccPlanTreeExam(OccTestBase):
             receipt = self.engine.merge_branch(self.repo, "two", two)
             self.assertEqual(receipt, self.engine.merge_branch(self.repo, "two", two))
         self.assertFalse(pending.exists())
-        self.assertEqual(receipt["main_after"], after)
-        self.assertEqual(receipt["verified_sha"], two)
-        self.assertEqual(receipt["merged_child"]["merge_parents"], [before, two])
-        self.assertEqual(set(receipt["timing"]), set(ff["timing"]))
+        self.assertEqual(receipt.main_after, after)
+        self.assertEqual(receipt.verified_sha, two)
+        self.assertEqual(receipt.merged_child.merge_parents, (before, two))
+        self.assertEqual(set(asdict(receipt.timing)), set(asdict(ff.timing)))
         (self.parent / "two.txt").write_text("follow up\n")
         commit_paths(self.parent, "Integrate two", "two.txt")
         with self.engine.open_branch_review(self.repo, "plan") as facts:
@@ -688,7 +695,7 @@ class OccPlanTreeExam(OccTestBase):
 
 
 def _interrupt_open(repo, stage):
-    owner, name = (_delivery, "save_branch_snapshot") if stage == "instance" else (_delegations, "_save")
+    owner, name = (_delivery, "save_branch_snapshot") if stage == "instance" else (_lease_state, "save_delegation")
     save = getattr(owner, name)
 
     def interrupt(state, record):
@@ -727,7 +734,7 @@ class DelegationExam(OccTestBase):
         spec = {"slice_id": "work", "intent": "Write one file", "scope": {"allowed": [scope]},
                 "verify_cmd": self.contract.gate}
         with patch.object(_jj_backend, "require_version"):
-            ticket, = self.engine.submit(self.repo, branch=branch, request_id="worker", slices=[spec])["tickets"]
+            ticket, = self.engine.submit(self.repo, branch=branch, request_id="worker", slices=[spec]).tickets
         return ticket
 
     def test_open_binds_protection_budget_and_scope_and_forbids_reconfiguration(self):
@@ -776,6 +783,15 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError):
             self.engine.merge_main(self.repo, "plan", self.base)
 
+    def test_oversized_protection_union_never_publishes_a_pending_delegation(self):
+        patterns = tuple(f"protected/{index}" for index in range(1024))
+        self.engine.branch_configure(self.repo, "plan", replace(self.contract, protect=patterns))
+        with self.assertRaises(BbxError) as denied:
+            self.delegate(protect=["extra"])
+        self.assertEqual(denied.exception.code, "BAD_BRANCH_CONTRACT")
+        self.assertFalse(list(self.repo_state.subdir("delegation_branches").glob("*.pending")))
+        self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
+
     def test_open_rejects_ambiguous_inherited_and_extra_protection_before_registration(self):
         for inherited in (False, True):
             patterns = ("src/a,b",)
@@ -819,9 +835,8 @@ class DelegationExam(OccTestBase):
         opened = self.delegate()
         lease, = self.engine.list_delegations(self.repo, "plan")
         self.assertEqual(lease.delegation_id, opened["delegation_id"])
-        sentinel, = self.repo_state.records("runs")
-        self.assertEqual(sentinel["run_id"], "delegation-" + lease.delegation_id)
         self.assertTrue(self.binding(branch).registered)
+        self.assertEqual(self.repo_state.records("runs"), [])
         self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
         self.assertFalse(pending.exists())
 
@@ -845,36 +860,28 @@ class DelegationExam(OccTestBase):
         self.assertEqual(self.repo_state.records("delegation_branches"), [])
         self.assertTrue(self.binding("plan").registered)
 
-    def test_gc_repairs_interrupted_sentinel_updates_only_on_apply(self):
+    def test_observer_isolates_invalid_delegation_evidence(self):
         opened = self.delegate()
-        child = opened["child_branch"]
         state = self.repo_state
-        run_id = "delegation-" + opened["delegation_id"]
-        path = state.subdir("runs") / f"{run_id}.json"
-        original = state.run(run_id)
-        path.unlink()
-        self.engine.gc(self.repo)
-        self.assertFalse(path.exists())
+        path = _records.delegation_path(state, opened["delegation_id"])
+        record = json.loads(path.read_bytes())
+        for field in ("takeover_oid", "merged_oid", "frozen_draft_sha", "child_instance_id"):
+            with self.subTest(field=field):
+                write_json(path, {**record, field: {"instance_id": "private"}})
+                status = self.engine.observer_status(self.repo)
+                self.assertEqual((status.delegations, status.corrupt_delegations), ((), 1))
+
+    def test_gc_preserves_authoritative_scope_without_creating_runs(self):
+        child = self.delegate()["child_branch"]
+        self.engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
+        for apply in (False, True):
+            self.engine.gc(self.repo, apply=apply)
+            self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/a",))
+            self.assertEqual(self.repo_state.records("runs"), [])
+        self.engine.abort_delegation(self.repo, branch=child)
         self.engine.gc(self.repo, apply=True)
-        self.assertEqual(state.run(run_id), original)
-        with (patch.object(_delegations, "sync_sentinel", side_effect=KeyboardInterrupt),
-              self.assertRaises(KeyboardInterrupt)):
-            self.engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
-        self.assertEqual(state.run(run_id), original)
-        self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/a",))
-        self.engine.gc(self.repo, apply=True)
-        held, = _lease_state.open_in_run(state.run(run_id))
-        self.assertEqual(held.write_scope, ("src/a",))
-        with (patch.object(_delegations, "sync_sentinel", side_effect=KeyboardInterrupt),
-              self.assertRaises(KeyboardInterrupt)):
-            self.engine.abort_delegation(self.repo, branch=child)
         self.assertEqual(self.binding("plan").active_delegation_scopes, ())
-        self.engine.gc(self.repo)
-        self.assertTrue(path.exists())
-        self.engine.gc(self.repo, apply=True)
-        self.assertFalse(path.exists())
-        row = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == child)
-        self.assertEqual((row["delegation_id"], row["delegation_state"]), (opened["delegation_id"], "ABORTED"))
+        self.assertEqual(self.repo_state.records("runs"), [])
 
     def test_delegation_directory_cannot_redirect_creation_to_ordinary_children(self):
         root = self.parent.parent / DELEGATION_WORKTREES_DIR
@@ -906,12 +913,12 @@ class DelegationExam(OccTestBase):
         self.assertFalse(self.binding("plan--dep-one").registered)
 
     def test_failed_registration_and_interrupted_shrink_never_publish_half_a_scope(self):
-        with patch.object(_delegations, "_save", side_effect=OSError), self.assertRaises(OSError):
+        with patch.object(_lease_state, "save_delegation", side_effect=OSError), self.assertRaises(OSError):
             self.delegate()
         self.assertFalse(self.binding("plan--dep-one").registered)
         self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
         child = self.delegate(allow=["**"])["child_branch"]
-        with patch.object(_delegations, "_save", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(_lease_state, "save_delegation", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.engine.shrink_delegation(self.repo, branch=child, allow=["src/**"])
         self.assertEqual(self.engine.active_branch(self.repo, child).contract.allowed_scope, ("**",))
         self.assertEqual(self.binding("plan").active_delegation_scopes, ("**",))
@@ -925,12 +932,12 @@ class DelegationExam(OccTestBase):
         tip = self.change(child, "src/a")
         self.engine.abort_delegation(self.repo, branch=child)
         state = self.repo_state
-        instance = _delivery._instance_path(state, _delivery.child_ref(child), delegated=True)
+        instance = _delivery._instance_path(state, _delivery.child_ref(child))
         snapshot = json.loads(instance.read_bytes())
         write_json(instance, {**snapshot, "instance_id": "inst_legacy"})
         self.assertIsNone(self.binding(child))
         write_json(instance, snapshot)
-        path = _delegations._path(state, opened["delegation_id"])
+        path = _records.delegation_path(state, opened["delegation_id"])
         original = json.loads(path.read_bytes())
         for change in ({"child_instance_id": "wrong"}, {"child_branch": "feat/other"},
                        {"parent_branch": "feat/other"}, {"delegation_id": "wrong"},
@@ -1017,7 +1024,7 @@ class DelegationExam(OccTestBase):
         tip = self.change(child, "src/a")
 
         def lose_pool(*_):
-            _lease_state.pool_lost(self.repo_state, "pool", ticket["lease_id"])
+            _lease_state.pool_lost(self.repo_state, "pool", ticket.lease_id)
             return 0
 
         with self.verifier(side_effect=lose_pool) as gate:
@@ -1036,8 +1043,8 @@ class DelegationExam(OccTestBase):
         state = self.repo_state
 
         def corrupt_scope(*_):
-            lease = _delegations.lookup(state, _delivery.child_ref(sibling))
-            _delegations._save(state, replace(lease, write_scope=("SRC/**",)))
+            lease = _records.lookup(state, _delivery.child_ref(sibling))
+            _lease_state.save_delegation(state, replace(lease, write_scope=("SRC/**",)))
             return 0
 
         with self.verifier(side_effect=corrupt_scope) as gate, self.assertRaises(BbxError) as blocked:
@@ -1054,9 +1061,9 @@ class DelegationExam(OccTestBase):
         self.assertEqual(new["child_branch"], branch)
         self.assertNotEqual(new["child_instance_id"], old["child_instance_id"])
         ticket = self.submit_worker(branch, "src/a")
-        _lease_state.pool_lost(self.repo_state, "pool", ticket["lease_id"])
+        _lease_state.pool_lost(self.repo_state, "pool", ticket.lease_id)
         parent = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == "feat/plan")
-        observer = self.engine.observer_status(self.repo)
+        observer = asdict(self.engine.observer_status(self.repo))
         self.assertNotIn("instance_id", observer["leases"][0])
         for rows in (parent["delegations"], observer["delegations"]):
             counts = {row["delegation_id"]: (row["open_child_leases"], row["unknown_child_leases"]) for row in rows}

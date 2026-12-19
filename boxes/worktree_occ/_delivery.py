@@ -11,16 +11,19 @@ from uuid import uuid4
 
 from contracts.ports.worktree_contract import (
     BRANCH_COORDINATORS, DEFAULT_COORDINATOR, DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot,
-    BranchReviewRecord, MergedChildRecord, ReadPin,
+    BranchReviewRecord, MergedChildRecord, MergeReceipt, MergeTiming, ReadPin,
 )
-from contracts.primitives.path_rules import matches_path_globs
-from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
+from contracts.primitives.path_rules import fold, repo_path, scope_patterns
+from vocab import BbxError, CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, is_ordinary_branch, parse_run_id, short_branch_name
 
-from . import _budget, _delegations, _git as g, _lease_state as leases, _verify
+from . import _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import audit, changes, check_tree
-from ._spec import staged_round
+from ._records import (
+    _DELEGATION_BRANCHES, _DELEGATION_FIELDS, child_ref, instance_path as _instance_path, normalize_base_ref,
+)
+from ._spec import staged_round, validate_contract
 from ._state import directory, read_json, sync_directory, write_json
-from .hooks.rules import check_changes, fold, repo_path, scope_patterns
+from .hooks.rules import check_changes
 
 
 _REVIEW_EVIDENCE_FIELDS = (
@@ -30,8 +33,6 @@ _REVIEW_EVIDENCE_FIELDS = (
 )
 _REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
 _CHILD_EVIDENCE_FIELDS = ("changed_files", "review_out_path", "merge_parents")
-_DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
-_DELEGATION_BRANCHES = "delegation_branches"
 
 
 def read_pins(repo, tip, inputs):
@@ -60,22 +61,6 @@ def read_pins(repo, tip, inputs):
     return pins
 
 
-def child_ref(branch):
-    if isinstance(branch, str) and "/" not in branch and branch.casefold() != "main" and branch != "HEAD":
-        branch = f"feat/{branch}"
-    target = parse_branch_ref(branch, phase="child")
-    if not target.startswith("refs/heads/feat/"):
-        raise BbxError("child", "BAD_CHILD_BRANCH", "Child branches use feat/*")
-    return target
-
-
-def normalize_base_ref(base):
-    ref = parse_branch_ref(base, forbid_main=False, phase="child")
-    if ref != g.MAIN_REF and not ref.startswith("refs/heads/feat/"):
-        raise BbxError("child", "BAD_BASE_BRANCH", "Base branches use main or feat/*")
-    return ref
-
-
 def diff_summary(repo, base_sha, head_sha):
     if base_sha == head_sha:
         return {"changed_files": [], "diff_stat": ""}
@@ -83,25 +68,6 @@ def diff_summary(repo, base_sha, head_sha):
     stat = g.line(repo, "diff", "--no-ext-diff", "--stat", base_sha, head_sha, "--")
     return {"changed_files": [os.fsdecode(path) for path in names.removesuffix(b"\0").split(b"\0") if path],
             "diff_stat": stat}
-
-
-def _instance_path(state, target, *, delegated=False, create=False):
-    key = sha256(os.fsencode(target)).hexdigest()[:24]
-    directory_name = _DELEGATION_BRANCHES if delegated else "instances"
-    return state.subdir(directory_name, create=create) / f"{key}.json"
-
-
-def _stored_instance_path(state, target):
-    ordinary = _instance_path(state, target)
-    # Ordinary branches can predate the reservation of --dep- names.
-    if "--dep-" not in target:
-        return ordinary
-    delegated = _instance_path(state, target, delegated=True)
-    if not os.path.lexists(delegated):
-        return ordinary
-    if os.path.lexists(ordinary):
-        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", target)
-    return delegated
 
 
 def _indexed_children(rows):
@@ -135,26 +101,13 @@ def _read_children(record):
 
 
 def _read_branch_snapshot(state, path):
-    record = read_json(path)
-    if record is None:
+    data = _records.read_instance(state, path)
+    if data is None:
         return None
+    record, restored, _ = data
     try:
-        target = child_ref(record["target_ref"])
-        identity = record["instance_id"]
-        if (record["target_ref"] != target
-                or not isinstance(identity, str) or not identity
-                or Path(identity).name != identity or identity in (".", "..") or "\0" in identity):
-            raise ValueError("Invalid branch instance identity")
-        contract = record.get("contract", {})
-        if ("--dep-" in target and not contract
-                or any(key in contract or key in record for key in _DELEGATION_FIELDS)):
-            raise ValueError("Invalid delegation snapshot")
+        target, identity = record["target_ref"], record["instance_id"]
         coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
-        if coordinator not in BRANCH_COORDINATORS:
-            raise ValueError("Invalid branch coordinator")
-        base = contract.get("base_ref", g.MAIN_REF)
-        if normalize_base_ref(base) != base:
-            raise ValueError("Invalid branch instance base")
         version = record.get("contract_version", 1)
         review_evidence = record.get("review_evidence", {})
         rows = record.get("reviews", ())
@@ -179,16 +132,10 @@ def _read_branch_snapshot(state, path):
             }))
         gate = record.get("gate_evidence")
         gate_sha = None
-        if (isinstance(gate, dict) and gate.get("instance_id") == identity and gate.get("gate") == contract.get("gate")
+        if (isinstance(gate, dict) and gate.get("instance_id") == identity and gate.get("gate") == restored.gate
                 and type(gate.get("contract_version")) is int and gate["contract_version"] == version
                 and gate.get("verified_sha") and gate["verified_sha"] == g.ref_oid(state.common, target)):
             gate_sha = gate["verified_sha"]
-        frozen = _budget.validate(BranchContract(**{
-            **contract, "protect": tuple(scope_patterns(contract.get("protect", ()))),
-        }))
-        restored = _delegations.restore_contract(state, target, identity, frozen)
-        if path != _instance_path(state, target, delegated=bool(restored.delegation_id)):
-            raise ValueError("Invalid branch instance path")
         return BranchInstanceSnapshot(
             target, identity, version, restored, tuple(reviews),
             record.get("merged_verified_sha"),
@@ -200,11 +147,18 @@ def _read_branch_snapshot(state, path):
 
 
 def load_branch_snapshot(state, target):
-    return _read_branch_snapshot(state, _stored_instance_path(state, target))
+    return _read_branch_snapshot(state, _instance_path(state, target))
+
+
+def branch_snapshots(state):
+    for name in ("instances", _DELEGATION_BRANCHES):
+        for path in sorted(state.subdir(name).glob("*.json")):
+            if snapshot := _read_branch_snapshot(state, path):
+                yield snapshot
 
 
 def stored_contract(contract):
-    # Snapshots and runs must unpack in readers predating delegation.
+    # The delegation lease is the sole authority for the current write scope.
     record = asdict(contract)
     for key in _DELEGATION_FIELDS:
         del record[key]
@@ -231,31 +185,13 @@ def save_branch_snapshot(state, snapshot):
         "instance_id": snapshot.instance_id, "gate": snapshot.contract.gate,
         "verified_sha": gate_sha, "contract_version": gate_version,
     } if gate_sha else {}
-    # Readers without lease checks must never discover a delegated child in instances/.
-    path = _instance_path(state, snapshot.target_ref, delegated=bool(snapshot.contract.delegation_id), create=True)
+    path = _instance_path(state, snapshot.target_ref, create=True)
     write_json(path, record)
 
 
-def branch_snapshots(state):
-    for name in ("instances", _DELEGATION_BRANCHES):
-        for path in sorted(state.subdir(name).glob("*.json")):
-            if snapshot := _read_branch_snapshot(state, path):
-                yield snapshot
-
-
-def instance(state, target):
-    snapshot = load_branch_snapshot(state, target)
-    return snapshot.instance_id if snapshot else None
-
-
-def child_path(state, target, *, delegated=None):
-    # Legacy ordinary branches can contain --dep-. A pending open owns its path
-    # even before publication, but cannot authorize a registered checkout.
-    if delegated is None and "--dep-" in target:
-        instance = _instance_path(state, target, delegated=True)
-        delegated = os.path.lexists(instance) or os.path.lexists(instance.with_suffix(".pending"))
+def child_path(state, target):
     root = state.workspace_root / CHILD_WORKTREES_DIR
-    if delegated:
+    if not is_ordinary_branch(target):
         root /= DELEGATION_WORKTREES_DIR
     key = sha256(os.fsencode(target)).hexdigest()[:16]
     stem = target.rsplit("/", 1)[-1][:48]
@@ -283,7 +219,7 @@ def _unsealed_branch(repo, state, target):
 def active_branch(repo, state, target):
     with state.policy_lock():
         snapshot = _unsealed_branch(repo, state, target)
-        _delegations.require_active_branch(state, target)
+        _records.require_active_branch(state, target)
         if not g.ref_oid(repo, target) or registered_child(repo, state, target) is None:
             raise BbxError("child", "CHILD_WORKTREE_REQUIRED", target)
         return snapshot
@@ -291,15 +227,15 @@ def active_branch(repo, state, target):
 
 def prepare_child_worktree(repo, state, target, base, *, delegated=False):
     """Prepare the checkout under branch_policy, without publishing an instance."""
-    short = target.removeprefix("refs/heads/")
+    short = short_branch_name(target)
     current = g.ref_oid(repo, target)
     if delegated and current:
         raise BbxError("delegate", "DELEGATION_EXISTS", target)
-    if "--dep-" in target and not delegated:
-        delegated = _delegations.require_active_branch(state, target) is not None
+    if not is_ordinary_branch(target) and not delegated:
+        _records.require_active_branch(state, target)
         if not current:
             raise BbxError("child", "TARGET_BRANCH_MISSING", target)
-    path = child_path(state, target, delegated=delegated)
+    path = child_path(state, target)
     directories = [entry.path for entry in g.worktrees(repo) if entry.branch == target]
     if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
         raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
@@ -307,13 +243,13 @@ def prepare_child_worktree(repo, state, target, base, *, delegated=False):
         raise BbxError("child", "TARGET_BRANCH_MISSING", target)
     if not directories:
         directory(state.workspace_root, create=True)
-        if delegated:
+        if not is_ordinary_branch(target):
             directory(state.workspace_root / CHILD_WORKTREES_DIR, create=True)
         directory(path.parent, create=True)
         if os.path.lexists(path):
             raise BbxError("child", "CHILD_PATH_OCCUPIED", str(path))
         if current is None:
-            if _delegations.active_scopes(state, target):
+            if _records.active_scopes(state, target):
                 raise BbxError("child", "OPEN_LEASES", target)
             _delete_branch_snapshot(state, target)
             g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), base)
@@ -354,16 +290,14 @@ def _resolve_coordinator(state, previous, base, requested, reset):
 
 def branch_configure(repo, state, target, contract, *, reset, base_specified, coordinator):
     try:
-        _budget.validate(contract)
+        validate_contract(contract)
         contract = replace(contract, protect=tuple(dict.fromkeys(scope_patterns(contract.protect))))
     except (AttributeError, TypeError, ValueError) as exc:
         raise BbxError("child", "BAD_BRANCH_CONTRACT", str(exc)) from exc
-    if contract.delegation_id or contract.delegation_depth or contract.allowed_scope:
+    if not is_ordinary_branch(target) or contract.delegation_id or contract.delegation_depth or contract.allowed_scope:
         raise BbxError("child", "DELEGATION_MANAGED", target)
     with branch_policy(repo, state, target):
         previous = load_branch_snapshot(state, target) if g.ref_oid(repo, target) is not None else None
-        if "--dep-" in target and (reset or not previous or previous.contract.delegation_id):
-            raise BbxError("child", "DELEGATION_MANAGED", target)
         if reset:
             leases.require_clear(state, target, "child")
         if base_specified is None:
@@ -375,7 +309,7 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
         _check_base_chain(repo, state, target, base)
         coordinator = _resolve_coordinator(state, previous, base, coordinator, reset)
         contract = replace(contract, base_ref=base)
-        if _delegations.active_scopes(state, target) and (not previous or contract != previous.contract):
+        if _records.active_scopes(state, target) and (not previous or contract != previous.contract):
             raise BbxError("child", "OPEN_LEASES", target)
         _, _, _, snapshot = child(repo, state, target, initial_contract=contract, coordinator=coordinator)
         if reset:
@@ -392,6 +326,8 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
 def _check_base_chain(repo, state, target, base):
     seen = {target.casefold()}
     while True:
+        if not is_ordinary_branch(base):
+            raise BbxError("child", "DELEGATION_DEPTH_EXCEEDED", base)
         if base.casefold() in seen:
             raise BbxError("child", "BASE_BRANCH_CYCLE", base)
         if g.ref_oid(repo, base) is None:
@@ -401,8 +337,6 @@ def _check_base_chain(repo, state, target, base):
             return
         seen.add(base.casefold())
         parent = load_branch_snapshot(state, base)
-        if (parent is None and "--dep-" in base) or (parent and parent.contract.delegation_depth):
-            raise BbxError("child", "DELEGATION_DEPTH_EXCEEDED", base)
         if parent is None:
             return
         if parent.merged_verified_sha or any(row["instance_id"] == parent.instance_id
@@ -412,7 +346,7 @@ def _check_base_chain(repo, state, target, base):
 
 
 def _check_instance(state, target, expected):
-    _delegations.require_active_branch(state, target)
+    _records.require_active_branch(state, target)
     snapshot = load_branch_snapshot(state, target)
     if snapshot is None or snapshot.instance_id != expected:
         raise BbxError("land", "BRANCH_INSTANCE_MISMATCH", target)
@@ -485,8 +419,8 @@ def _shared_commands(shared, path_commands):
 def _shared_failure(repo, tip, commands):
     for cmd in sorted(commands):
         result = _verify.verify(repo, tip, cmd)
-        if not result["ok"]:
-            return {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": result}
+        if not result.ok:
+            return {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": asdict(result)}
     return None
 
 
@@ -626,7 +560,7 @@ def reconcile_landing(repo, state, run):
     run["pending_landing"] = None
     run.pop("prepared_oid")
     run.pop("publication_leases", None)
-    state.save_run(run)
+    leases.save_run(state, run)
     return False
 
 
@@ -637,7 +571,7 @@ def _finish_landing(repo, state, run, prepared):
         run.update(landed=prepared, partial_landed=None)
     run["pending_landing"] = None
     run.pop("publication_leases", None)
-    state.save_run(run)
+    leases.save_run(state, run)
     _clear_prepared(repo, run)
 
 
@@ -647,17 +581,19 @@ def _check_landing_protection(repo, run, prepared, protect):
     prior_count = len((run.get("partial_landed") or {}).get("commit_map", ()))
     for row in prepared["commit_map"][prior_count:]:
         for oid in dict.fromkeys((row["source_oid"], row["landed_oid"])):
-            for path, _, _ in changes(repo, oid + "^", oid):
-                if matches_path_globs(path, protect):
-                    raise BbxError("land", "GIT_FENCE_DENY",
-                                   f"Protected path: {path}. Redispatch slice {row['slice_id']} with current protection.")
+            try:
+                check_changes(changes(repo, oid + "^", oid), {"allowed": ("**",), "protected": protect},
+                              lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=oid)
+            except ValueError as exc:
+                raise BbxError("land", "GIT_FENCE_DENY",
+                               f"{exc}. Redispatch slice {row['slice_id']} with current protection.") from exc
 
 
 def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
             run = state.run(run_id)
-            _delegations.require_active_branch(state, run["target_ref"], run=run)
+            _records.require_active_branch(state, run["target_ref"], run=run)
             leases.require_manual_publication(run)
             if run["landed"] is not None:
                 _clear_prepared(repo, run)
@@ -695,7 +631,7 @@ def land(repo, state, run_id, *, handoff=False):
             run["publication_leases"] = [asdict(row) for sid, row in reservations.items()
                                          if sid in prepared["slice_heads"]]
             run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
-            state.save_run(run)
+            leases.save_run(state, run)
             g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
 
         try:
@@ -713,7 +649,7 @@ def land(repo, state, run_id, *, handoff=False):
                     if run["pending_landing"] is not None:
                         run["pending_landing"] = None
                         run.pop("publication_leases", None)
-                        state.save_run(run)
+                        leases.save_run(state, run)
                     _clear_prepared(repo, run)
                     return prepared
                 checks = prepared.get("staged_checks")
@@ -773,11 +709,11 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
         if (run is not None and run["target_ref"] == target and run["instance_id"] == record["instance_id"]
                 and not run.get("merged_verified_sha")):
             run["merged_verified_sha"] = verified
-            state.save_run(run)
+            leases.save_run(state, run)
     if previous is None:
         write_json(path, receipt)
     if record.get("delegation_id"):
-        _delegations.finish_merge(state, record)
+        leases.finish_merge(state, record)
     snapshot = load_branch_snapshot(state, target)
     identity = snapshot.instance_id if snapshot else None
     if identity == record["instance_id"]:
@@ -785,7 +721,7 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
         if (cleanup or record.get("cleanup")) and tip == verified:
             if cleanup and not (read_json(pending_path) or {}).get("cleanup"):
                 write_json(pending_path, {**receipt, "cleanup": True})
-            _cleanup_child(repo, state, target, verified, delegated=bool(snapshot.contract.delegation_id))
+            _cleanup_child(repo, state, target, verified)
             snapshot = None
         elif (cleanup or record.get("cleanup")) and tip is None and registered_child(repo, state, target) is None:
             _delete_branch_snapshot(state, target)
@@ -795,7 +731,11 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
     if pending_path.exists():
         pending_path.unlink()
         sync_directory(path.parent)
-    return {**receipt, "merge_record": str(path)}
+    return MergeReceipt(**{
+        **receipt, "merge_record": str(path), "run_ids": tuple(receipt["run_ids"]),
+        "merged_child": _merged_child(receipt["merged_child"]) if "merged_child" in receipt else None,
+        "timing": MergeTiming(**receipt["timing"]) if "timing" in receipt else None,
+    })
 
 
 def _included_pending_merges(repo, state, targets, *, destinations=()):
@@ -816,10 +756,10 @@ def _included_pending_merges(repo, state, targets, *, destinations=()):
             yield path, pending_path, record
 
 
-def _clean_child_checkout(repo, state, target, tip, *, delegated):
+def _clean_child_checkout(repo, state, target, tip):
     checkouts = [entry for entry in g.worktrees(repo) if entry.branch == target]
     if checkouts:
-        expected = child_path(state, target, delegated=delegated)
+        expected = child_path(state, target)
         entry = checkouts[0]
         if len(checkouts) == 1 and entry.path == expected and not expected.is_symlink():
             if entry.locked:
@@ -830,18 +770,49 @@ def _clean_child_checkout(repo, state, target, tip, *, delegated):
     return None
 
 
-def _cleanup_child(repo, state, target, tip, *, delegated):
-    if path := _clean_child_checkout(repo, state, target, tip, delegated=delegated):
+def _cleanup_child(repo, state, target, tip):
+    if path := _clean_child_checkout(repo, state, target, tip):
         g.git(repo, "worktree", "remove", "--", str(path))
     g.git(repo, "update-ref", "--no-deref", "-d", target, tip)
     _delete_branch_snapshot(state, target)
 
 
 def _delete_branch_snapshot(state, target):
-    path = _stored_instance_path(state, target)
+    path = _instance_path(state, target)
     if path.exists():
         path.unlink()
         sync_directory(path.parent)
+
+
+def recover_open(repo, state, pending):
+    """Under policy_lock, roll back only an unpublished registration."""
+    record = read_json(pending)
+    if record is None:
+        return
+    lease = _records.decode(record)
+    target = child_ref(lease.child_branch)
+    instance = _instance_path(state, target)
+    if (is_ordinary_branch(target) or pending != instance.with_suffix(".pending") or lease.state != "ACTIVE"
+            or not lease.child_branch.startswith(lease.parent_branch + DELEGATION_BRANCH_SEP)):
+        raise BbxError("delegate", "DELEGATION_MISMATCH", target)
+    path = _records.delegation_path(state, lease.delegation_id)
+    stored = read_json(path)
+    # A published instance can already have been merged and cleaned up.
+    if stored is not None and stored != record:
+        current = _records.decode(stored)
+        if (current.child_instance_id != lease.child_instance_id or current.delegation_id != lease.delegation_id
+                or current.state == "ACTIVE" and not instance.exists()):
+            raise BbxError("delegate", "DELEGATION_MISMATCH", target)
+    elif not instance.exists():
+        if tip := g.ref_oid(repo, target):
+            if tip != lease.base_sha:
+                raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
+            _cleanup_child(repo, state, target, tip)
+        if stored is not None:
+            path.unlink()
+            sync_directory(path.parent)
+    pending.unlink()
+    sync_directory(pending.parent)
 
 
 def collect_branch_snapshots(repo, state, inventory, *, apply):
@@ -850,20 +821,20 @@ def collect_branch_snapshots(repo, state, inventory, *, apply):
 
     def reserved(snapshot):
         if snapshot.contract.delegation_id:
-            return _delegations.for_child(state, snapshot).state == "ACTIVE"
-        return bool(_delegations.active_scopes(state, snapshot.target_ref))
+            return _records.for_child(state, snapshot).state == "ACTIVE"
+        return bool(_records.active_scopes(state, snapshot.target_ref))
 
     if apply:
         for path in state.subdir(_DELEGATION_BRANCHES).glob("*.pending"):
             with state.policy_lock():
                 try:
-                    _delegations.recover_open(repo, state, path)
+                    recover_open(repo, state, path)
                 except (BbxError, OSError) as exc:
                     inventory.setdefault("warnings", []).append({"path": str(path), "detail": str(exc)})
         if state.subdir("delegations").exists():
             with state.policy_lock():
                 for record in state.records("delegations"):
-                    _delegations.sync_sentinel(state, _delegations.decode(record))
+                    _records.decode(record)
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref

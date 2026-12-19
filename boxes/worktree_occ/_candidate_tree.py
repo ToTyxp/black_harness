@@ -8,10 +8,11 @@ import stat
 import tempfile
 
 from contracts.ports.runner_contract import parse_deliverables
+from contracts.primitives.path_rules import fold, is_metadata_path, repo_path
 from vocab import BbxError
 
 from . import _git as g
-from .hooks.rules import MAX_BLOB_BYTES, body_lines, check_changes, check_path, fold, raw_changes, repo_path
+from .hooks.rules import MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
 
@@ -27,7 +28,7 @@ def check_tree(repo, tip):
     for name in paths:
         path = repo_path(os.fsdecode(name))
         key = fold(path)
-        if key in spellings or any(fold(part) == ".git" for part in path.split("/")):
+        if key in spellings or is_metadata_path(path):
             raise BbxError("audit", "UNSAFE_TREE", path)
         spellings[key] = path
 

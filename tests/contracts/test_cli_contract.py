@@ -337,10 +337,15 @@ class CliContractTests(unittest.TestCase):
             mcp_args_to_cli_argv("merge-branch", {**merge_args, "base": "feat/tree"})
         self.assertEqual(subcommand_from_mcp_tool("bbx_merge_branch"), "merge-branch")
 
-    def test_delegate_mcp_cli_preserves_legacy_parent_with_reserved_separator(self):
-        parent = "feat/plan--dep-update"
+    def test_delegate_mcp_cli_rejects_reserved_parent(self):
+        parent = "feat/plan"
         child = parent + "--dep-api"
         opening = dict(deputy_id="api", allow=["src/**"], goal="API", gate="true")
+        for reserved in ("feat/plan--dep-update", "feat/plan--DEP-update"):
+            with self.assertRaises(ValueError):
+                mcp_args_to_cli_argv("delegate", dict(opening, repo="/repo", action="open", branch=reserved))
+            with self.assertRaises(ValueError):
+                mcp_args_to_cli_argv("delegate", dict(repo="/repo", action="abort", branch=reserved + "--dep-api"))
         for action, options in (("open", opening), ("shrink", {"allow": ["src/a"]}),
                                 ("escalate", {}), ("takeover", {"draft_sha": "a" * 40}), ("abort", {})):
             with self.subTest(action=action):

@@ -1,13 +1,12 @@
 """Exercise runtime handoffs with doubles restricted to the public Port signatures."""
 
 from contextlib import nullcontext, redirect_stderr
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from inspect import Parameter, getmembers, iscoroutinefunction, isfunction, signature
 from io import StringIO
 import json
 from time import monotonic
-from types import MappingProxyType
 from unittest.mock import ANY, call, create_autospec, patch
 
 from assembly import bbx_job_host, container
@@ -22,7 +21,8 @@ from contracts.ports.runner_contract import (
     BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
 )
 from contracts.ports.worktree_contract import (
-    BranchContract, BranchReviewRecord, BranchReviewSnapshot, WorkerEvents, WorktreeOccPort,
+    BranchContract, BranchReviewRecord, BranchReviewSnapshot, ObserverRun, ObserverWorktreeStatus, VerifyResult,
+    WorkerEvents, WorktreeOccPort,
 )
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from vocab import BbxError
@@ -65,13 +65,13 @@ class RuntimePortTests(RuntimeTestBase):
     def test_occ_observation_and_invalid_claim_do_not_dispatch(self):
         runner, guard = _port(CodexRunnerPort), _port(SecurityGuardPort)
         occ = WorktreeOccEngine(worker_turn=runner.run_turn, git_fence=guard.check_git_fence)
-        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0, "repo_error": ""}
+        empty = ObserverWorktreeStatus()
         self.assertEqual(occ.observer_status(None), empty)
         self.assertEqual(occ.observer_status(self.tmp, limit=1), empty)
         repo = self.tmp / "broken"
         self.init_repo(repo)
         (repo / ".git/config").write_text("[broken\n")
-        self.assertEqual(occ.observer_status(repo), {**empty, "repo_error": "GIT_FAILED"})
+        self.assertEqual(occ.observer_status(repo), replace(empty, repo_error="GIT_FAILED"))
         with self.assertRaises(ValueError):
             occ.observer_status(self.tmp, limit=0)
         with self.assertRaises(BbxError) as error:
@@ -170,9 +170,8 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertEqual(json.loads(stderr.getvalue()), {"code": "LEASE_MISMATCH", "lease_id": "lease"})
 
     def test_observer_combines_only_read_projections(self):
-        self.occ.observer_status.return_value = MappingProxyType({
-            "runs": (MappingProxyType({"run_id": "run"}),), "corrupt_runs": 1,
-        })
+        run = ObserverRun("run", "", 0, 1, "run_active", "2026-01-01")
+        self.occ.observer_status.return_value = ObserverWorktreeStatus(runs=(run,), corrupt_runs=1)
         self.ledger.observer_snapshot.return_value = ObserverLedgerSnapshot(
             events=({"event_id": "event"},), corrupt_events=2,
         )
@@ -180,7 +179,7 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertEqual(self.occ.method_calls, [call.observer_status(self.tmp)])
         self.assertEqual(self.ledger.method_calls, [call.observer_snapshot(str(self.tmp))])
         self.assertEqual(self.runner.method_calls, [])
-        self.assertEqual((receipt["runs"], receipt["events"]), ([{"run_id": "run"}], [{"event_id": "event"}]))
+        self.assertEqual((receipt["runs"], receipt["events"]), ([asdict(run)], [{"event_id": "event"}]))
         self.assertEqual((receipt["corrupt_runs"], receipt["corrupt_events"]), (1, 2))
 
     def review_snapshot(self):
@@ -200,7 +199,7 @@ class PortHandoffTests(RuntimeTestBase):
 
     def test_failed_gate_returns_through_review_port_without_turn_or_archive(self):
         snapshot = self.review_snapshot()
-        self.occ.verify_checkout.return_value = {"ok": False, "exit_code": 7}
+        self.occ.verify_checkout.return_value = VerifyResult(False, 7, snapshot.contract.gate, "", "VERIFY_NONZERO_EXIT", False)
         review = _port(ReviewPort)
         review.run_review.side_effect = self.rt.review.run_review
         receipt = self._local_bbx(replace(self.rt, review=review), "review", str(self.tmp),
@@ -218,7 +217,7 @@ class PortHandoffTests(RuntimeTestBase):
         snapshot = self.review_snapshot()
         contract = snapshot.contract
         digest = sha256(self.plan_content).hexdigest()
-        self.occ.verify_checkout.return_value = {"ok": True, "exit_code": 0}
+        self.occ.verify_checkout.return_value = VerifyResult(True, 0, contract.gate, "", "", False)
         report = {"verdict": "PASS", "intent_aligned": True, "problem_summary": "Delivered a.py",
                   "issues": [], "assumptions": ["Uses the default configuration"], "open_items": []}
         self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(report))

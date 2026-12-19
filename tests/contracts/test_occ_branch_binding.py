@@ -11,6 +11,7 @@ from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import State, write_json
 from contracts.ports.worktree_contract import (
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, BranchContract,
+    ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
 )
 from tests.contracts._occ_test_base import OccTestBase, command
 from vocab import BbxError
@@ -156,7 +157,7 @@ class OccBranchBindingExam(OccTestBase):
 
     def test_observer_does_not_initialize_missing_state_or_lock_workspaces(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        empty = {"runs": [], "merges": [], "leases": [], "corrupt_runs": 0, "corrupt_merges": 0, "repo_error": ""}
+        empty = ObserverWorktreeStatus()
         missing = self.root / "missing"
         with patch.object(State, "policy_lock", side_effect=AssertionError("observer acquired a lock")):
             for repo in (None, missing, self.home, self.repo):
@@ -173,11 +174,14 @@ class OccBranchBindingExam(OccTestBase):
             "run_id": "first", "goal": "Deliver", "planned_slices": ["a", "b"],
             "slices": {"a": {"staged_oid": self.base, "lease": {
                 "lease_id": "claimed", "job_pid": os.getpid(), "state": "ACTIVE", "detail": "secret",
+                "branch": "feat/test", "instance_id": "private", "slice_id": "a", "run_id": "first", "generation": 1,
             }}}, "landed": {"ts": "2026-01-02"}, "ts": "2026-01-01", **private,
         })
         write_json(runs / "second.json", {
             "run_id": "second", "partial_landed": {"landed_oid": self.base},
-            "publication_leases": [{"lease_id": "lost", "state": "ACTIVE", "generation": 2, **private}],
+            "publication_leases": [{"lease_id": "lost", "state": "ACTIVE", "generation": 2,
+                                    "branch": "feat/test", "instance_id": "private", "slice_id": "b",
+                                    "run_id": "second", **private}],
         })
         write_json(merges / "a.json", {"main_after": self.base, "run_ids": ["first"], **private})
         write_json(merges / "b.json", {"verified_sha": self.base, "merged_at": "2026-01-03", **private})
@@ -192,27 +196,27 @@ class OccBranchBindingExam(OccTestBase):
 
         before = snapshot()
         result = engine.observer_status(self.repo)
-        self.assertEqual(result["repo_error"], "")
-        self.assertEqual((result["corrupt_runs"], result["corrupt_merges"]), (1, 2))
         stamp = "1970-01-01T00:00:01+00:00"
-        self.assertEqual(result["runs"], [
-            {"run_id": "first", "goal": "Deliver", "staged_slices": 1, "total_slices": 2,
-             "last_event": "batch_landed", "updated_at": "2026-01-02"},
-            {"run_id": "second", "goal": "", "staged_slices": 0, "total_slices": 0,
-             "last_event": "batch_partial_landed", "updated_at": stamp},
-        ])
-        self.assertEqual(result["merges"], [
-            {"verified_sha": self.base, "merged_at": "2026-01-03"},
-            {"main_after": self.base, "run_ids": ["first"], "merged_at": stamp},
-        ])
-        self.assertEqual(result["leases"], [
-            {"lease_id": "lost", "state": "UNKNOWN", "generation": 2},
-            {"lease_id": "claimed", "state": "ACTIVE"},
-        ])
+        self.assertEqual(result, ObserverWorktreeStatus(
+            runs=(ObserverRun("first", "Deliver", 1, 2, "batch_landed", "2026-01-02"),
+                  ObserverRun("second", "", 0, 0, "batch_partial_landed", stamp)),
+            merges=(ObserverMerge("2026-01-03", verified_sha=self.base),
+                    ObserverMerge(stamp, main_after=self.base, run_ids=("first",))),
+            leases=(ObserverLease("lost", "UNKNOWN", "feat/test", "second", "b", 2),
+                    ObserverLease("claimed", "ACTIVE", "feat/test", "first", "a", 1)),
+            corrupt_runs=1, corrupt_merges=2,
+        ))
         limited = engine.observer_status(self.repo, limit=1)
-        self.assertEqual(limited, {key: value[:1] if isinstance(value, list) else value
-                                   for key, value in result.items()})
+        self.assertEqual(limited, replace(result, runs=result.runs[:1], merges=result.merges[:1],
+                                          leases=result.leases[:1]))
         self.assertEqual(snapshot(), before)
+
+    def test_merge_status_only_projects_run_ids(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        merges = self.repo_state.subdir("merges", create=True)
+        write_json(merges / "old.json", {"verified_sha": self.base, "runs": ["obsolete"]})
+        self.assertEqual(engine.status(self.repo)["merges"][0]["runs"], [])
+        self.assertEqual(engine.observer_status(self.repo).merges[0].run_ids, ())
 
     def test_repository_status_ranks_live_runs_before_newer_stale_runs(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
