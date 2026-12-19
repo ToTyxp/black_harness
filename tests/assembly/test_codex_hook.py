@@ -88,6 +88,17 @@ class CodexProjectHookTests(AssemblyTestBase):
             else:
                 self.assertIn(rule, result["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_corrupt_snapshot_policy_fails_closed_during_import(self):
+        policy = self.snap_a / "bbx-runtime/model-policy.json"
+        policy.chmod(0o600)
+        policy.write_text("{", encoding="utf-8")
+        result = self.invoke("PreToolUse", tool_name="Bash", tool_input={"command": "git status"})
+        output = result["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "PreToolUse")
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertTrue(output["permissionDecisionReason"])
+        self.assertTrue(self.invoke("SessionStart", source="startup")["systemMessage"])
+
     def test_explicit_refusal_for_bad_input_or_stale_installation(self):
         def assert_denied(**options):
             result = self.invoke("PreToolUse", **options)

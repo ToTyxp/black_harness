@@ -11,8 +11,6 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from contracts.primitives.json_strict import dumps_strict, load_strict
-
 _ENTRY = Path(__file__).resolve()
 _CURRENT = _ENTRY.parents[3] / "current"
 _ROOT_STARTS = frozenset({"startup", "resume", "compact", "clear", "fork"})
@@ -104,12 +102,21 @@ def main() -> int:
     parser.add_argument("--event", required=True, choices=("SessionStart", "PreToolUse"))
     args = parser.parse_args()
     try:
-        result = _handle(args.event, args.repo, load_strict(sys.stdin.buffer))
+        from contracts.primitives.json_strict import dumps_strict, load_strict
+
+        output = dumps_strict(_handle(args.event, args.repo, load_strict(sys.stdin.buffer)))
     except Exception:
-        # A failing hook process may let Codex execute the tool. Return an explicit refusal.
-        reason = "BBX could not verify the project hook. Check the active release and project registration."
-        result = _deny(reason) if args.event == "PreToolUse" else {"systemMessage": reason}
-    print(dumps_strict(result))
+        # Loading the codec can itself fail when snapshot policies are corrupt.
+        if args.event == "PreToolUse":
+            output = (
+                '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",'
+                '"permissionDecisionReason":"BBX could not verify the project hook. '
+                'Check the active release and project registration."}}'
+            )
+        else:
+            output = ('{"systemMessage":"BBX could not verify the project hook. '
+                      'Check the active release and project registration."}')
+    print(output)
     return 0
 
 

@@ -81,7 +81,7 @@ markers = Path(os.environ["BBX_TEST_MARKERS"])
 receipt = markers / "receipt.json"
 if receipt.exists():
     sys.stdout.buffer.write(receipt.read_bytes())
-    sys.exit(0)
+    sys.exit(7 if "--stats" in argv else 0)
 if prompt.startswith("long"):
     if prompt.startswith("long-stubborn"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -498,7 +498,7 @@ sys.exit(7 if "--stats" in argv else 0)
             session.call("bbx_status", 5)
             self.assertTrue(session.receive()["result"]["isError"])
 
-    def test_invalid_success_receipts_fail_closed(self):
+    def test_invalid_receipts_fail_closed(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
             for size in (0, 1_300_000):
                 prefix = '{"ok":true,"details":"' + "x" * size + '"'
@@ -512,10 +512,18 @@ sys.exit(7 if "--stats" in argv else 0)
                         data = json.loads(result["content"][0]["text"])
                         self.assertFalse(data["ok"])
                         self.assertTrue(data["evidence_incomplete"])
-            for raw in (b"[]", b"null", b'{"bad":"\xff"}', b""):
+            for raw in (b"[]", b"null", b'{"ok":true,"bad":"\xff"}', b""):
                 (self.root / "receipt.json").write_bytes(raw)
-                session.call("bbx_status", repo=str(self.root))
-                self.assertTrue(session.receive()["result"]["isError"])
+                for code in (0, 7):
+                    with self.subTest(raw=raw, code=code):
+                        session.call("bbx_status", repo=str(self.root), stats=bool(code))
+                        result = session.receive()["result"]
+                        self.assertTrue(result["isError"])
+                        data = json.loads(result["content"][0]["text"])
+                        self.assertIs(data["ok"], False)
+                        self.assertIs(data["evidence_incomplete"], True)
+                        self.assertEqual(data["exit_code"], code)
+                        self.assertNotIn("bad", data)
 
     def test_oversized_receipts_preserve_command_evidence(self):
         branch = {"branch": "feat/batch"}

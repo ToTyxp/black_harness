@@ -336,10 +336,14 @@ def _capture(
 
     if bounded_stdout is not None:
         output = bounded_stdout
-    elif code == 0:
-        output = stdout.decode("utf-8")
-    else:
+    elif len(stdout) > _OUTPUT_LIMIT:
         output = decode(stdout, "stdout")
+    else:
+        try:
+            output = stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            # Never parse a receipt repaired with replacement characters.
+            output, incomplete = "", True
     return code, output, decode(stderr, "stderr"), incomplete
 
 
@@ -352,19 +356,15 @@ def _output_result(code: int, stdout: str, incomplete: bool) -> dict[str, Any]:
         decoded = loads_strict(stdout)
     except (ValueError, RecursionError):
         decoded = None
-    if code == 0:
-        if isinstance(decoded, dict):
-            return _tool_result(stdout, failed=incomplete)
+    if not isinstance(decoded, dict):
         payload = {"ok": False, "exit_code": code, "evidence_incomplete": True}
-    elif isinstance(decoded, dict):
-        if decoded.get("exit_code") == code:
-            return _tool_result(stdout, failed=True)
+        if code and stdout:
+            payload["output"] = stdout
+    elif code == 0 or decoded.get("exit_code") == code:
+        return _tool_result(stdout, failed=bool(code) or incomplete)
+    else:
         decoded["exit_code"] = code
         payload = decoded
-    else:
-        payload = {"ok": False, "exit_code": code, "output": stdout}
-        if incomplete:
-            payload["evidence_incomplete"] = True
     return _tool_result(dumps_strict(payload, ensure_ascii=False), failed=True)
 
 
