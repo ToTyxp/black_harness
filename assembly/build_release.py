@@ -322,6 +322,9 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
 
     for relative in (
         "bbx-runtime/mcp_config.json",
+        *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
+            "__init__.py", "atomic_io.py", "json_strict.py", "schema.py",
+        )),
         *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
         *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),
         "bbx-runtime/boxes/review_engine/engine.py",

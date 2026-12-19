@@ -3,13 +3,16 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from assembly.codex_project import is_enabled
+from contracts.primitives import atomic_io
 from tests.assembly.fixtures import git, init_repo
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/codex-mode.py"
@@ -45,6 +48,49 @@ class CodexModeInstallTests(unittest.TestCase):
             return
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
+
+    def fail_enable_sync(self, target, *, concurrent=None):
+        sync = atomic_io.sync_directory
+        failed = False
+
+        def fail_once(directory):
+            nonlocal failed
+            if directory == target.parent and not failed:
+                failed = True
+                self.assertTrue(target.is_file())
+                if concurrent is not None:
+                    target.write_bytes(concurrent)
+                raise OSError("directory sync failed")
+            sync(directory)
+
+        with patch.object(sys, "path", sys.path.copy()), patch.dict(os.environ, BBX_RELEASES_DIR=str(self.releases)):
+            manage = runpy.run_path(str(SCRIPT))["_manage"]
+            with patch.object(atomic_io, "sync_directory", fail_once), self.assertRaisesRegex(OSError, "directory sync"):
+                manage(self.repo, self.repo / ".git", "enable")
+
+    def test_directory_sync_failure_unwinds_both_files(self):
+        self.exclude.parent.mkdir(exist_ok=True)
+        original = b"# local rules"
+        for target in self.exclude, self.hooks:
+            with self.subTest(target=target):
+                self.exclude.write_bytes(original)
+                self.fail_enable_sync(target)
+                self.assertFalse(self.hooks.exists())
+                self.assertEqual(self.exclude.read_bytes(), original)
+
+    def test_directory_sync_failure_restores_existing_hooks(self):
+        self.hooks.parent.mkdir()
+        original = b'{"description": "mine"}'
+        self.hooks.write_bytes(original)
+        self.fail_enable_sync(self.hooks)
+        self.assertEqual(self.hooks.read_bytes(), original)
+        self.assertFalse(self.exclude.exists())
+
+    def test_concurrent_hook_edit_stays_ignored_after_sync_failure(self):
+        edited = b'{"description": "concurrent"}'
+        self.fail_enable_sync(self.hooks, concurrent=edited)
+        self.assertEqual(self.hooks.read_bytes(), edited)
+        self.assertEqual(git(self.repo, "status", "--porcelain").stdout, "")
 
     def test_invalid_json_is_never_rewritten(self):
         self.hooks.parent.mkdir()

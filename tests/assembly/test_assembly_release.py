@@ -33,7 +33,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         with self.assertRaisesRegex(ValueError, "Missing release file: bbx-conductor/prompts/CODEX.md"):
             validate_release_snapshot(self.snap_a)
 
-    def _run_publisher(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _run_publisher(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
                 "bash", str(REPO_ROOT / "scripts/publish-release.sh"),
@@ -41,7 +41,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                 "--plugins-dir", str(self.plugins_dir),
                 *args,
             ],
-            env=self._env(),
+            env=self._env() if env is None else env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -82,10 +82,14 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
         self.assertIn(relative, str(raised.exception))
 
-    def test_release_and_rollback_require_relay_and_codex_manager(self):
+    def test_release_and_rollback_require_runtime_files(self):
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
-        for relative in ("boxes/agy_relay/__init__.py", "bin/bbx-codex-mode", "assembly/_defaults.py"):
+        for relative in (
+            "boxes/agy_relay/__init__.py", "bin/bbx-codex-mode", "assembly/_defaults.py",
+            "contracts/primitives/__init__.py", "contracts/primitives/atomic_io.py",
+            "contracts/primitives/json_strict.py", "contracts/primitives/schema.py",
+        ):
             entry = runtime / relative
             entry.parent.chmod(0o755)
             saved = self.tmp / entry.name
@@ -129,6 +133,28 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             for name in ("pre-commit", "commit-msg"):
                 hook = hooks / name
                 self.assertTrue(hook.is_file() and os.access(hook, os.X_OK), hook)
+
+    def test_rollback_without_primitives_fails_before_drain_and_switch(self):
+        self._use_local_snapshot()
+        target = self._copy_shared_snapshot("b" * 40)
+        contracts = target / "bbx-runtime/contracts"
+        contracts.chmod(0o755)
+        (contracts / "primitives").chmod(0o755)
+        (contracts / "primitives").rename(self.tmp / "primitives")
+        contracts.chmod(0o555)
+        current = self.releases_dir / "current"
+        before = current.lstat()
+
+        rollback = self._run_publisher(
+            "--rollback", target.name, "--config-dir", str(self.cfg_dir),
+            env={**os.environ, "HOME": str(self.home)},
+        )
+        self.assertEqual(rollback.returncode, 1, rollback.stderr)
+        self.assertIn("Release preparation failed: Missing release file: bbx-runtime/contracts/primitives/",
+                      rollback.stderr)
+        self.assertEqual(list(self.cfg_dir.iterdir()), [])
+        self.assertTrue(os.path.samestat(before, current.lstat()))
+        self.assertEqual(os.readlink(current), str(self.snap_a))
 
     def test_publish_rejects_rollback_to_four_bundle_snapshot(self) -> None:
         self._use_local_snapshot()

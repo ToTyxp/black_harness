@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from assembly._defaults import RUNS_HOME_SUBDIR
 from assembly.codex_project import ENTRY, HOOKS, PROMPT, installed, parse_config, project_hooks
-from contracts.primitives.atomic_io import write_bytes_atomic
+from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import dumps_strict
 
 EXCLUDE = f"# BBX Codex mode (local)\n/{HOOKS}\n".encode()
@@ -42,7 +42,17 @@ def _replace(path, old, new):
         return
     path.parent.mkdir(exist_ok=True)
     mode = path.stat().st_mode & 0o777 if old is not None else 0o600
-    write_bytes_atomic(path, new, mode=mode)
+    try:
+        write_bytes_atomic(path, new, mode=mode)
+    except BaseException:
+        # Directory sync can fail after replacement. Only undo our own bytes.
+        if _read(path) == new:
+            if old is None:
+                path.unlink()
+                sync_directory(path.parent)
+            else:
+                write_bytes_atomic(path, old, mode=mode)
+        raise
 
 
 def _is_tracked(repo):
@@ -97,7 +107,9 @@ def _manage(repo, git_dir, action):
                 raise ValueError(f"Git ignore rules expose {HOOKS}")
             _replace(path, raw, new)
         except BaseException:
-            _replace(exclude, updated, ignored)
+            # Keep newly installed ignore rules while an unexpected hook remains.
+            if raw is not None or _read(path) is None:
+                _replace(exclude, updated, ignored)
             raise
 
     return {
