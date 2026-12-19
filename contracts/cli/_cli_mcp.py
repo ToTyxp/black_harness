@@ -38,8 +38,9 @@ def derive_mcp_timeouts(turn_sec: float, verify_sec: int = VERIFY_TIMEOUT_SEC) -
 
 
 MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC = derive_mcp_timeouts(DEFAULT_TURN_TIMEOUT_SEC)
-MCP_SHUTDOWN_GRACE_SEC = 5
 MCP_CHILD_TERM_GRACE_SEC = 5.0
+# Workers need time after SIGKILL to reap children and flush cancellation responses.
+MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
 MCP_IO_POLL_SEC = 0.1
 MCP_OUTPUT_LIMIT_BYTES = 1_048_576
 MCP_PREVIEW_BYTES = 16_384

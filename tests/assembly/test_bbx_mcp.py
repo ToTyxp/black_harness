@@ -20,6 +20,7 @@ from tests.assembly.fixtures import init_repo, mcp_session
 
 
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
+CHILD_CLEANUP_TIMEOUT_SEC = bbx_mcp.MCP_CHILD_TERM_GRACE_SEC + 2
 
 
 class BridgeShutdownTests(unittest.TestCase):
@@ -40,7 +41,7 @@ class BridgeShutdownTests(unittest.TestCase):
             bridge._workers.add(Mock(join=join))
         with patch.object(bbx_mcp, "monotonic", side_effect=lambda: now):
             bridge.finish()
-        self.assertEqual(waits, [5, 0])
+        self.assertEqual(waits, [bbx_mcp.MCP_SHUTDOWN_GRACE_SEC, 0])
 
 
 class StdioMcpTests(unittest.TestCase):
@@ -285,7 +286,7 @@ sys.exit(7 if "--stats" in argv else 0)
             session.send("ping", request_id="ping")
             self.assertEqual(session.receive(timeout=2), {"jsonrpc": "2.0", "id": "ping", "result": {}})
             session.send("notifications/cancelled", requestId=1.0)
-            done = session.receive(timeout=5)
+            done = session.receive(timeout=CHILD_CLEANUP_TIMEOUT_SEC)
             self.assertIs(type(done["id"]), float)
             self.assertEqual(done["id"], 1.0)
             self.assertTrue(done["result"]["isError"])
@@ -304,7 +305,7 @@ sys.exit(7 if "--stats" in argv else 0)
                 session.call("bbx_exec", request_id, repo=str(self.root), prompt_text=prompt)
             pids = {prompt: self.wait_for_processes(prompt) for prompt in calls.values()}
             session.proc.stdin.close()
-            self.assertEqual(session.proc.wait(timeout=5), 0)
+            self.assertEqual(session.proc.wait(timeout=bbx_mcp.MCP_SHUTDOWN_GRACE_SEC + 2), 0)
             for _ in range(len(calls)):
                 response = session.receive(timeout=1)
                 self.assertTrue(response["result"]["isError"])
@@ -329,7 +330,7 @@ sys.exit(7 if "--stats" in argv else 0)
             session.call("bbx_exec", repo=str(self.root), prompt_text="long")
             pid = self.wait_for_processes("long")
             expire.touch()
-            result = session.receive(timeout=6)["result"]
+            result = session.receive(timeout=CHILD_CLEANUP_TIMEOUT_SEC)["result"]
             self.assertTrue(result["isError"])
             self.assertIn("timed out", result["content"][0]["text"])
             self.assert_processes_stopped(pid, "long")

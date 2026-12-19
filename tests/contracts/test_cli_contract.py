@@ -388,7 +388,7 @@ class McpContractTests(unittest.TestCase):
     def test_host_budget_leaves_bridge_shutdown_headroom(self):
         host_headroom = MCP_HOST_TIMEOUT_SEC - MCP_CALL_TIMEOUT_SEC
         self.assertEqual(host_headroom, 30)
-        self.assertGreater(MCP_SHUTDOWN_GRACE_SEC, 0)
+        self.assertGreater(MCP_SHUTDOWN_GRACE_SEC, MCP_CHILD_TERM_GRACE_SEC)
         self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
 
     def test_tool_schemas(self):
