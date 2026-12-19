@@ -329,6 +329,9 @@ def _branch_tool_write_denial(
         return _host_denial("Cannot verify branch write scope.", outside)
     if status.registered is not True or not all(contained(path, child) for path in targets):
         return _host_denial("Tool edit target is outside the registered branch worktree.", outside)
+    subtree = tool in _DIRECTORY_MUTATIONS and (
+        tool.endswith("_directory") or any(os.path.isdir(path) for path in targets)
+    )
     for path in _branch_tool_targets(tool, targets, args, cwd, protected.home):
         if tool in _DIRECTORY_MUTATIONS and not path_forms(path).isdisjoint(path_forms(child)):
             return _host_denial("Directory changes must target a child of the branch checkout.", outside)
@@ -336,9 +339,9 @@ def _branch_tool_write_denial(
             return _host_denial(SLICE_WORKTREE_WRITE_DENY)
         if protected.touches(path, include_ancestors=True, git_admin=True) or not contained(path, child):
             return _host_denial("Tool touches a protected path or leaves the registered branch worktree.", protect)
-        if scope.outside_allow(path, child):
+        if scope.outside_allow(path, child, subtree=subtree):
             return _host_denial("Tool writes outside the delegated scope.", outside)
-        if scope.blocked(path, child, subtree=tool in _DIRECTORY_MUTATIONS):
+        if scope.blocked(path, child, subtree=subtree):
             return _host_denial("Tool writes to a path protected by the branch lock.", protect)
     return None
 

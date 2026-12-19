@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 import os
 import re
+import stat
 from typing import Literal
 
 from ._segment import ParsedSegment
@@ -74,8 +75,10 @@ def _path_denial(
     return ""
 
 
-def _transfer_operands(args: tuple[str, ...]) -> tuple[list[str], str]:
+def _transfer_operands(args: tuple[str, ...]) -> tuple[list[str], str, bool, bool]:
     operands = []
+    direct = False
+    recursive = False
     target_dir = ""
     words = iter(args)
     for word in words:
@@ -84,12 +87,16 @@ def _transfer_operands(args: tuple[str, ...]) -> tuple[list[str], str]:
             break
         if word.startswith("--"):
             option, attached, value = word.partition("=")
+            direct |= len(option) >= 5 and "--no-target-directory".startswith(option)
+            recursive |= len(option) > 2 and ("--recursive".startswith(option) or "--archive".startswith(option))
             if len(option) > 2 and "--target-directory".startswith(option):
                 target_dir = value if attached else next(words, "")
             elif len(option) >= 4 and "--suffix".startswith(option) and not attached:
                 next(words, None)
         elif word.startswith("-") and word != "-":
             for index, flag in enumerate(word[1:], start=2):
+                direct |= flag == "T"
+                recursive |= flag in "arR"
                 if flag in "tS":
                     value = word[index:] or next(words, "")
                     if flag == "t":
@@ -97,24 +104,40 @@ def _transfer_operands(args: tuple[str, ...]) -> tuple[list[str], str]:
                     break
         else:
             operands.append(word)
-    return operands, target_dir
+    return operands, target_dir, recursive, direct
+
+
+def _transfer_targets(source: str, destination: str, *, into_directory: bool, copy: bool) -> Iterator[str]:
+    if into_directory:
+        yield os.path.join(destination, os.path.basename(os.path.normpath(source)))
+        # A trailing slash or final dot can copy the contents directly into the destination.
+        if not copy or not (source.endswith(os.sep) or os.path.basename(source) == "."):
+            return
+    yield destination
 
 
 def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Iterator[str]:
-    operands, target_dir = _transfer_operands(args)
+    operands, target_dir, recursive, direct = _transfer_operands(args)
     if not target_dir and len(operands) < 2:
         return
     target = target_dir or operands.pop()
     for destination in path_candidates(target, cwd, paths.home):
         yield destination
-        if target_dir or os.path.isdir(destination):
-            for source in operands:
-                yield os.path.join(destination, os.path.basename(source.rstrip(os.sep)))
+        into_directory = bool(target_dir) or not direct and _is_directory(destination)
+        for operand in operands:
+            source = absolute(operand, cwd, paths.home)
+            if recursive and paths.touches(source, patterns=True):
+                raise ValueError("Cannot copy a protected source.")
+            for path in _transfer_targets(source, destination, into_directory=into_directory, copy=True):
+                yield path
+                if recursive and _recursive_copy_directory(source):
+                    for child, _ in _copy_descendants(source, path):
+                        yield child
 
 
 def _directory_mutation_operands(program: str, args: tuple[str, ...]) -> list[str]:
     if program == "mv":
-        operands, target_dir = _transfer_operands(args)
+        operands, target_dir, _, _ = _transfer_operands(args)
         return operands if target_dir else operands[:-1]
     if program not in {"rm", "chmod", "chown", "chgrp"}:
         return []
@@ -151,23 +174,59 @@ def _branch_write_denial(
         return reason
     if paths.touches_slice_worktree(raw) or touches_named_slice(raw):
         return SLICE_WORKTREE_WRITE_DENY
-    if scope.outside_allow(raw, boundary):
+    if scope.outside_allow(raw, boundary, subtree=subtree):
         return _OUTSIDE_ALLOW
     if scope.blocked(raw, boundary, subtree=subtree):
         return _BRANCH_GLOB_DENY
     return ""
 
 
+def _copy_descendants(source: str, target: str, *, parent_fd: int | None = None) -> Iterator[tuple[str, bool]]:
+    """Map each source entry to its write path without following directory links."""
+    if parent_fd is None and os.path.islink(target):
+        raise ValueError("Cannot verify symbolic links in a recursive copy.")
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                child = os.path.join(target, entry.name)
+                mode = os.stat(entry.name, dir_fd=fd, follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode) or os.path.islink(child):
+                    raise ValueError("Cannot verify symbolic links in a recursive copy.")
+                directory = stat.S_ISDIR(mode)
+                yield child, directory
+                if directory:
+                    yield from _copy_descendants(entry.name, child, parent_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _recursive_copy_directory(source: str) -> bool:
+    mode = os.lstat(source.rstrip(os.sep) or os.sep).st_mode
+    if stat.S_ISLNK(mode):
+        raise ValueError("Cannot verify symbolic links in a recursive copy.")
+    return stat.S_ISDIR(mode)
+
+
+def _is_directory(path: str, *, missing: bool = False) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return missing
+
+
 def _branch_write_targets(
     program: str, args: tuple[str, ...], cwd: str, boundary: str, paths: ProtectedPaths,
-) -> Iterator[str]:
+) -> Iterator[tuple[str, bool]]:
     operands = []
+    recursive = False
     literal = False
     for arg in args:
         if arg == "--" and not literal:
             literal = True
         elif not literal and arg.startswith("-") and arg != "-":
             flags = _CHILD_WRITE_FLAGS[program]
+            recursive |= arg == "--recursive" or not arg.startswith("--") and any(c in arg for c in "rR")
             if arg not in flags and (arg.startswith("--") or any("-" + flag not in flags for flag in arg[1:])):
                 raise ValueError("File command option is outside the branch write policy.")
         elif not arg:
@@ -181,26 +240,33 @@ def _branch_write_targets(
         for source in operands:
             if reason := _path_denial(source, paths, boundary, True, write=program == "mv"):
                 raise ValueError(reason)
-            target = os.path.join(destination, os.path.basename(os.path.normpath(source))) if (
-                os.path.isdir(destination)
-            ) else destination
-            yield target
+            if program == "cp" and recursive:
+                directory = _recursive_copy_directory(source)
+            else:
+                directory = _is_directory(source, missing=program == "mv")
             if program == "mv":
-                yield source
-            if program == "cp" and source.endswith(os.sep):
-                yield destination
+                yield source, directory
+            targets = _transfer_targets(source, destination, into_directory=_is_directory(destination),
+                                        copy=program == "cp")
+            for target in targets:
+                yield target, directory
+                if program == "cp" and directory:
+                    if not recursive:
+                        raise ValueError("Directory copy requires a recursive option.")
+                    yield from _copy_descendants(source, target)
     else:
         if not operands and program != "tee":
             raise ValueError("File commands require explicit targets.")
-        yield from operands
+        for operand in operands:
+            yield operand, program == "rm" and recursive and _is_directory(operand, missing=True)
 
 
 def branch_file_denial(parsed: ParsedSegment, context: BranchCommand) -> str:
     if context.mode != "child_wt":
         return "Shell program is outside the branch policy."
     program, boundary, paths = parsed.program, context.boundary, context.paths
-    subtree = program in {"mv", "rm", "rmdir", "cp"}
-    for target in _branch_write_targets(program, parsed.args, parsed.command_cwd, boundary, paths):
+    targets = _branch_write_targets(program, parsed.args, parsed.command_cwd, boundary, paths)
+    for target, subtree in targets:
         if os.path.realpath(target) == os.path.realpath(boundary):
             return "File commands must target a child of the branch checkout."
         if reason := _branch_write_denial(target, boundary, paths, context.scope, subtree=subtree):
@@ -210,15 +276,20 @@ def branch_file_denial(parsed: ParsedSegment, context: BranchCommand) -> str:
 
 def _operand_denial(
     parsed: ParsedSegment, cwd: str, git_cwd: str, paths: ProtectedPaths, boundary: str,
-    worker: bool, *, writes: bool, slice_write: bool, branch_scope: BranchWriteScope,
+    worker: bool, *, writes: bool, slice_write: bool, child_wt: bool, branch_scope: BranchWriteScope,
 ) -> str:
     program, args, command_cwd = parsed.program, parsed.args, parsed.command_cwd
     if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
         return SLICE_WORKTREE_WRITE_DENY
-    if paths.protect_slice_worktrees and program == "cp" and any(
-        paths.touches_slice_worktree(target, patterns=True) for target in _copy_targets(args, command_cwd, paths)
-    ):
-        return SLICE_WORKTREE_WRITE_DENY
+    if paths.protect_slice_worktrees and program == "cp" and not child_wt:
+        try:
+            for target in _copy_targets(args, command_cwd, paths):
+                if paths.touches_slice_worktree(target, patterns=True):
+                    return SLICE_WORKTREE_WRITE_DENY
+                if reason := _path_denial(target, paths, boundary, worker, write=True, patterns=True):
+                    return reason
+        except (OSError, ValueError):
+            return "Cannot verify copy targets."
     for path in parsed.operand_paths(cwd, git_cwd, paths):
         if slice_write and paths.touches_slice_worktree(path, patterns=True):
             return SLICE_WORKTREE_WRITE_DENY

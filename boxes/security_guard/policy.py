@@ -18,7 +18,8 @@ from contracts.ports.guard_contract import (
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
 from contracts.primitives.path_rules import (
-    Scope, allows_path, conflicts_path, fold, is_metadata_path, matches, matches_path_globs, scope_patterns,
+    Scope, ScopeAtom, allows_path, conflicts_path, fold, is_metadata_path, matches, matches_path_globs,
+    scope_contains, scope_patterns,
 )
 from vocab.errors import BbxError
 from vocab.ids import (
@@ -271,11 +272,13 @@ class BranchWriteScope:
     allowed: Scope = ()
     reserved: Scope = ()
 
-    def outside_allow(self, raw: str, root: str) -> bool:
+    def outside_allow(self, raw: str, root: str, *, subtree: bool = False) -> bool:
         if self.role != "deputy":
             return False
         return not strict_child(raw, root) or any(
-            not allows_path(path, self.allowed) for path in _relative_paths(raw, root, targets_only=True)
+            not allows_path(path, self.allowed)
+            or subtree and not scope_contains(self.allowed, (ScopeAtom(tuple(fold(path).split("/")), None),))
+            for path in _relative_paths(raw, root, targets_only=True)
         )
 
     def blocked(self, raw: str, root: str, *, subtree: bool = False) -> bool:

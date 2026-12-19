@@ -248,7 +248,7 @@ def _check_segment(
     # A literal nested script has its own parser and frozen environment below.
     if not (rpc_policy and nested_shell):
         if reason := _operand_denial(
-            parsed, cwd, git_cwd, paths, boundary, worker, writes=writes, slice_write=slice_write,
+            parsed, cwd, git_cwd, paths, boundary, worker, writes=writes, slice_write=slice_write, child_wt=child_wt,
             branch_scope=branch_scope,
         ):
             if reason == _BRANCH_GLOB_DENY:
@@ -256,10 +256,10 @@ def _check_segment(
             return CommandCheck(reason, rule=path_rule), here
     if rpc_policy and program in _CHILD_WRITE_FLAGS:
         try:
-            for target in _branch_write_targets(program, args, command_cwd, boundary, paths):
+            for target, _ in _branch_write_targets(program, args, command_cwd, boundary, paths):
                 if paths.touches(target, include_ancestors=True, write=True):
                     return CommandCheck("File command leaves the turn sandbox.", rule=path_rule), here
-        except ValueError:
+        except (OSError, ValueError):
             return CommandCheck("Cannot verify file command targets.", rule="guard:rpc.escalation_denied"), here
     if reason := _redirect_denial(segment, cwd, paths, boundary, worker, readonly, branch_lead_mode, branch_scope):
         if reason in (_BRANCH_GLOB_DENY, _OUTSIDE_ALLOW):

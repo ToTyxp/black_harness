@@ -229,6 +229,16 @@ class DeputyScenarios(RuntimeTestBase):
                           {"cwd": opened["child_wt"], "commandLine": opened["gate"]}, rule)
                 self.delegate("abort", opened["child_branch"])
 
+    def test_deputy_lock_and_snapshot_share_the_protection_budget(self):
+        protect = ",".join(f"src/p{i}" for i in range(600))
+        opened = self.delegate("open", TRUNK, "--deputy-id", "ui", "--allow", "src/**", "--protect", protect,
+                               "--goal", "Deliver UI", "--gate", "test -s src/ui")
+        lock, wt = opened["lock_header"], Path(opened["child_wt"])
+        self.assertIn("src/p599", lock)
+        self.tool(lock, "edit_file", {"path": str(wt / "src/ui")})
+        self.tool(lock, "edit_file", {"path": str(wt / "src/p599")}, "deputy.protect")
+        self.submit(opened["child_branch"], "src/ui", lock=lock)
+
     def test_2_s1_accented_path_is_reserved_for_deputy_across_tools_submit_and_merge(self):
         path = "src/é.py"
         opened = self.open_deputy(allow="src/e*.py", gate=f"test -s {path}")

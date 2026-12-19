@@ -854,6 +854,64 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                     if rule:
                         self.assertEqual(verdict.rule, rule)
 
+    def test_disjoint_lock_and_snapshot_still_enforce_union_budget(self):
+        lock = self.deputy.replace("src/locked.py", ",".join(f"src/a{i}" for i in range(600)))
+        self.status = replace(self.status, protect=tuple(f"src/b{i}" for i in range(600)))
+        verdict = self.host("edit_file", args={"path": str(self.dep / "src/ui")}, login=lock)
+        self.assertEqual(verdict.action, "deny")
+
+    def test_directory_writes_require_node_and_all_descendants(self):
+        tree = self.dep / "src/tree"
+        tree.mkdir()
+        (tree / "file").touch()
+        self.status = replace(self.status, allowed_scope=("src/*", "src/tree/**"))
+        for command in ("mv src/tree src/new", "cp -R src/tree src/new"):
+            with self.subTest(command=command):
+                verdict = self.host(command=command, login=self.deputy, cwd=self.dep)
+                self.assertEqual(verdict.rule, "guard:deputy.outside_allow")
+        self.status = replace(self.status, allowed_scope=("src/*",))
+        with patch("os.scandir", side_effect=AssertionError("Check scope before disk discovery")):
+            for command in ("rm -rf src/tree", "mv src/tree src/new", "cp -r src/tree src/new"):
+                verdict = self.host(command=command, login=self.deputy, cwd=self.dep)
+                self.assertEqual(verdict.rule, "guard:deputy.outside_allow")
+        self.status = replace(self.status, allowed_scope=("src/tree/**",))
+        self.assertEqual(self.host(command="rm -rf src/tree", login=self.deputy, cwd=self.dep).rule,
+                         "guard:deputy.outside_allow")
+
+    def test_recursive_copy_checks_mapped_descendants_and_links(self):
+        source = self.dep / "template/a/b"
+        target = self.dep / "src/out/template/a/b"
+        source.mkdir(parents=True)
+        target.mkdir(parents=True)
+        command = "cp -Rp template src/out"
+        (source / "file").touch()
+        self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "allow")
+        for name in ("auth.json", ".git", ".jj", ".task-tmp"):
+            with self.subTest(name=name):
+                (source / name).touch()
+                self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "deny")
+                (source / name).unlink()
+        for link in (source / "alias", target / "file"):
+            with self.subTest(link=link):
+                link.symlink_to(self.dep / "src/locked.py")
+                self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "deny")
+                link.unlink()
+        (self.dep / "link").symlink_to("template/a/b/file")
+        self.assertEqual(self.host(command="cp -R link src/out", login=self.deputy, cwd=self.dep).action, "deny")
+        with patch("os.scandir", side_effect=PermissionError("unreadable")):
+            self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "deny")
+
+    def test_plain_file_writes_keep_exact_protection_and_reservations(self):
+        self.status = replace(self.status, protect=("**/*.py",), active_worker_scopes=("src/busy",))
+        (self.dep / "src/local.txt").touch()
+        for command in ("rm src/local.txt", "rm -rf src/local.txt", "mv src/local.txt src/out",
+                        "cp src/local.txt src/out"):
+            with self.subTest(command=command):
+                self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "allow")
+        for command in ("rm src/test.py", "mv src/local.txt src/busy", "cp src/local.txt src/test.py"):
+            self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).rule,
+                             "guard:deputy.protect")
+
     def test_deputy_cannot_expand_or_cross_scope_through_intermediate_links(self):
         for pattern in ("src/**", "other/**"):
             self.status = replace(self.status, allowed_scope=("src/**",))
@@ -1112,6 +1170,12 @@ class BranchShellTests(_SecurityGuardTestCase):
         self.assertEqual(self.host("write_file", login=self.lock, args={"path": "local.txt"}).action, "deny")
         self.assertEqual(self.host(command="touch local.txt", login=self.lock).action, "deny")
         self.assertEqual(self.host(command="ls", login=self.lock, cwd=self.repo).action, "allow")
+
+    def test_recursive_protect_does_not_block_plain_file_tools(self):
+        lock = self.lock[:-1] + " protect=**/*.py]"
+        (self.child / "local.txt").touch()
+        self.assertEqual(self.host("delete_file", args={"path": "local.txt"}, login=lock).action, "allow")
+        self.assertEqual(self.host("delete_directory", args={"path": "tree"}, login=lock).action, "deny")
 
     def test_branch_shell_whitelists_and_protected_targets(self):
         init_repo(self.repo)
@@ -1903,6 +1967,21 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
                 verdict = self.host(command=command, cwd=cwd)
                 self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
 
+    def test_coordinator_recursive_copy_checks_nested_targets(self):
+        source = self.wt / "template/nested"
+        target = self.wt / "out/template/nested"
+        source.mkdir(parents=True)
+        target.mkdir(parents=True)
+        command = "cp -R template out"
+        (source / "file").touch()
+        self.assertEqual(self.host(command=command).action, "abstain")
+        (target / "file").symlink_to(self.slice / "file")
+        self.assertEqual(self.host(command=command).action, "deny")
+        self.assertEqual(self.host(command="cp -RT template out/template").action, "deny")
+        (target / "file").unlink()
+        (source / "auth.json").touch()
+        self.assertEqual(self.host(command=command).action, "deny")
+
     def test_coordinator_shell_allows_slice_reads_and_child_writes(self):
         for command, cwd in (
             ("ls .task-tmp", self.slice),
@@ -2019,12 +2098,16 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
         alias.symlink_to(workspace, target_is_directory=True)
         report = self.repo / "report"
         report.touch()
+        (self.slice / "reports").mkdir()
+        backup = str(self.root / "backup")
+        # Copying the entire slice would recreate its .task-tmp metadata.
+        self.assertEqual(self.host(command=shlex.join(("cp", "-R", str(self.slice), backup))).action, "deny")
         for argv in (
             ("rm", "-rf", str(deep)), ("rm", "-rf", str(alias)),
             ("rm", "--", "-r", str(workspace)), ("chmod", "700", str(workspace)),
             ("chmod", "-R", "600", str(report)), ("touch", str(report)),
             ("mv", str(report), str(workspace)), ("mv", str(deep), str(workspace)),
-            ("cp", "-R", str(self.slice), str(self.root / "backup")),
+            ("cp", "-R", str(self.slice / "reports"), backup),
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(self.host(command=shlex.join(argv)).action, "abstain")

@@ -98,7 +98,9 @@ def _protect_patterns(patterns: object) -> tuple[str, ...]:
 
 
 def _effective_protect(lock: SubagentLock, status: BranchWorktreeStatus) -> tuple[str, ...]:
-    return normalize_protected_globs((*lock.protect, *status.protect))
+    locked = normalize_protected_globs(lock.protect)
+    snapshot = normalize_protected_globs(status.protect)
+    return normalize_protected_globs(tuple(dict.fromkeys((*locked, *snapshot))))
 
 
 def _write_scope(lock: SubagentLock, status: BranchWorktreeStatus) -> BranchWriteScope:
