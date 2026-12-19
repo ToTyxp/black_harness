@@ -54,7 +54,7 @@ def _same_objective(review: BranchReviewSnapshot, row: BranchReviewRecord, diges
 
 
 def _semantic_child_count(review: BranchReviewSnapshot, digest: str | None) -> int:
-    # Only a full trunk review covers children without their own evidence.
+    # Only a grouped full review covers children without their own evidence.
     # Delta and sync rounds inherit that prefix through consecutive SHA links.
     row = review.reviews[-1]
     if row.round != len(review.reviews):
@@ -120,7 +120,8 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
                 and prior["verdict"] == last.verdict and prior["intent_aligned"] == last.intent_aligned)
     if reusable and not trunk:
         parent = (last.parent_instance_id, last.parent_contract_version, last.parent_plan_sha256)
-        reusable = parent == (review.parent_objective or (None, None, None))
+        reusable = (parent == (review.parent_objective or (None, None, None))
+                    and last.merged_child_count == len(children))
 
     # Syncing the same base tip can change the three-dot diff even for an empty HEAD delta.
     if reusable:

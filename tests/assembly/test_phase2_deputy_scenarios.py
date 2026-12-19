@@ -15,7 +15,7 @@ from contracts.cli.cli_contract import mcp_args_to_cli_argv
 from contracts.ports.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import git
-from tests.assembly.test_assembly_branch_review import PASS
+from tests.assembly.test_assembly_branch_review import ISSUES, PASS
 from tests.assembly.test_wave_a_plan_tree_review2 import change
 from vocab import BbxError
 
@@ -532,6 +532,33 @@ class DeputyScenarios(RuntimeTestBase):
         self.assertEqual(self.status(TRUNK)["head_sha"], tip)
         self.tool(opened["lock_header"], "read_file", {"path": "src/ui"}, "deputy.revoked")
         self.submit(TRUNK, "src/ui")
+
+    def test_dual_objective_subbranch_repairs_follow_grouped_deputy_review(self):
+        sub = "feat/plan--sub"
+        plan = self.tmp / "plan.md"
+        plan.write_text("Integrate the UI.\n")
+        wt = self.branch(sub, "--base", TRUNK, "--plan", str(plan))
+        deputy = self.open_deputy(sub)
+        tip = change(Path(deputy["child_wt"]), "src/ui")
+        self.cli("merge-branch", deputy["child_branch"], tip)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=(ISSUES, ISSUES, PASS)) as model:
+            prior = self.cli("review", "--branch", sub)
+            prompt = json.loads(model.call_args.args[0].prompt)
+            self.assertEqual(prior["review_mode"], "trunk_final")
+            self.assertEqual(prompt["scope"]["unreviewed_children"], ["refs/heads/" + deputy["child_branch"]])
+            for fix in ("first fix", "second fix"):
+                tip = change(wt, "src/ui", fix + "\n")
+                receipt = self.cli("review", "--branch", sub)
+                prompt = json.loads(model.call_args.args[0].prompt)
+                self.assertEqual(receipt["review_mode"], "incremental")
+                self.assertEqual(receipt["prior_reviewed_sha"], prior["reviewed_sha"])
+                self.assertEqual(prompt["scope"]["diff_range"], f"{prior['reviewed_sha']}..{tip}")
+                self.assertEqual(prompt["scope"]["prior_review"], prior["out_path"])
+                self.assertEqual(prompt["objective"]["branch_goal"], f"Deliver {sub}")
+                self.assertEqual(prompt["objective"]["plan_role"], "background_only")
+                prior = receipt
+        self.assertEqual(prior["verdict"], "PASS")
+        self.assertFalse(self.cli("merge-branch", sub, tip)["merged_child"]["review_passed"])
 
     def test_2_s3_plan_subbranch_invalidates_same_tip_review_and_propagates_deputy_changes(self):
         sub = "feat/plan--sub"
