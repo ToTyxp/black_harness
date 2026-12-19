@@ -1,7 +1,7 @@
 """Contract exams for local fact persistence and path-free outbound allowlist projection."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import errno
@@ -18,7 +18,7 @@ from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
-from contracts.ports.observer_contract import ObserverEvent, ObserverLedgerSnapshot, ObserverUsage
+from contracts.ports.observer_contract import ObserverLedgerSnapshot, ObserverUsage
 from tests.assembly.fixtures import git, init_repo
 from vocab import BbxError
 
@@ -49,7 +49,17 @@ class FactLedgerTests(unittest.TestCase):
         snapshot = self.ledger.observer_snapshot(workspace)
         self.assertEqual(state(), before)
         self.assertEqual(snapshot.corrupt_events, 3)
-        self.assertEqual(snapshot.events, (ObserverEvent(action="probe"), ObserverEvent(action="probe")))
+        expected = ({"action": "probe"}, {"action": "probe"})
+        self.assertEqual(snapshot.events, expected)
+        self.assertEqual(asdict(snapshot)["events"], expected)
+
+    def test_observer_preserves_zero_and_false_only_for_matching_fields(self):
+        self.events.mkdir(parents=True)
+        (self.events / "2026-01-01.jsonl").write_bytes(
+            b'{"repo_hash":"r","exit_code":false,"is_anomaly":0,"raw_diag":"private"}\n'
+            b'{"repo_hash":"r","exit_code":0,"is_anomaly":false,"action":null}\n'
+        )
+        self.assertEqual(self.ledger.observer_snapshot().events, ({"exit_code": 0, "is_anomaly": False}, {}))
 
     def test_poisoned_records_are_counted_once_and_skipped_by_queries(self):
         self.events.mkdir(parents=True)
@@ -63,7 +73,7 @@ class FactLedgerTests(unittest.TestCase):
         )
         snapshot = self.ledger.observer_snapshot()
         self.assertEqual(snapshot.corrupt_events, 3)
-        self.assertEqual(snapshot.events, (ObserverEvent(action="last"), ObserverEvent(action="first")))
+        self.assertEqual(snapshot.events, ({"action": "last"}, {"action": "first"}))
         self.assertEqual(self.ledger.summarize_recent().total_events, 2)
 
     def test_observer_linked_worktree_includes_common_repo_and_limits_usage(self):
@@ -81,7 +91,7 @@ class FactLedgerTests(unittest.TestCase):
         self.ledger.append_event(replace(event, repo=str(self.root.parent)))
         with patch.dict(os.environ, GIT_DIR=str(self.root / "missing")):
             snapshot = self.ledger.observer_snapshot(str(linked), limit=3)
-        self.assertEqual([row.event_id for row in snapshot.events], [agy_id, linked_id, main_id])
+        self.assertEqual([row["event_id"] for row in snapshot.events], [agy_id, linked_id, main_id])
         self.assertNotIn("secret", repr(snapshot))
         self.assertEqual(snapshot.usage, (
             ObserverUsage("codex", 2, duration_ms=24),
@@ -154,7 +164,7 @@ class FactLedgerTests(unittest.TestCase):
         rows = [json.loads(line) for daily in sorted(self.events.glob("*.jsonl"))
                 for line in daily.read_bytes().splitlines()]
         snapshot = self.ledger.observer_snapshot(secret)
-        self.assertEqual([row.action for row in snapshot.events], list(reversed(actions)))
+        self.assertEqual([row["action"] for row in snapshot.events], list(reversed(actions)))
         self.assertEqual(snapshot.usage, ())
         self.assertNotIn(secret, repr(snapshot))
         for action, event_id, row in zip(actions, ids, rows, strict=True):

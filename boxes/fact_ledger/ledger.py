@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import fields
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
 import subprocess
+from typing import get_args, get_type_hints
 from uuid import uuid4
 
 from contracts.ports.ledger_contract import (
@@ -38,9 +40,10 @@ def _repo_hash(repo: str) -> str:
     return "repo_" + _digest(target)[:12]
 
 
+_EVENT_HINTS = get_type_hints(ObserverEvent)
 _EVENT_FIELDS = {
-    "event_id": str, "ts": str, "component": str, "action": str,
-    "exit_code": int, "is_anomaly": bool, "anomaly_type": str,
+    field.name: tuple(kind for kind in get_args(_EVENT_HINTS[field.name]) if kind is not type(None))
+    for field in fields(ObserverEvent)
 }
 _TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
 
@@ -220,9 +223,7 @@ class FactLedger:
                 if len(recent) == limit:
                     break
         events = tuple(
-            ObserverEvent(**{
-                key: row[key] for key, kind in _EVENT_FIELDS.items() if type(row.get(key)) is kind
-            })
+            {key: row[key] for key, kinds in _EVENT_FIELDS.items() if type(row.get(key)) in kinds}
             for row in recent
         )
         return ObserverLedgerSnapshot(events, tuple(_usage(recent)), corrupt)
