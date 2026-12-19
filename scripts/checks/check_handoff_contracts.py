@@ -167,12 +167,6 @@ def _assembly_tree(source, file, markers):
     def relevant(block):
         return any(marker in block for marker in markers) or _RUNTIME_NAME.search(block)
 
-    def references_marker(node):
-        if isinstance(node, ast.Constant):
-            return node.value in markers
-        name = _name(node)
-        return name in markers or name in {"rt", "runtime", "container"}
-
     # Collect module bindings before filtering functions, including import
     # aliases declared after their callers. Always keep methods for self calls.
     source += "\n"
@@ -186,26 +180,12 @@ def _assembly_tree(source, file, markers):
     for name, alias in _IMPORT_ALIAS.findall(module):
         if name in markers:
             markers.add(alias)
-    # Use syntax for candidate bindings. Continuations can resume at column
-    # zero, and keyword arguments inside a call are not module aliases.
+    # A module alias can make any function relevant. Keep the entire module
+    # for binding resolution, including continuations at column zero.
     for binding in _BINDING.finditer(module):
         block = binding[0]
         if relevant(block) or block.rstrip().endswith("\\") or block.count("(") > block.count(")"):
-            try:
-                declarations = _declarations(source, file)
-            except SyntaxError:
-                return ast.parse(source, file)
-            pending = list(reversed(declarations.body))
-            while pending:
-                stmt = pending.pop()
-                if isinstance(stmt, (ast.ClassDef, *_FUNCTION)):
-                    continue
-                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-                    pending.extend(reversed(list(ast.iter_child_nodes(stmt))))
-                elif any(references_marker(node) for node in ast.walk(stmt)):
-                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-                    markers.update(target.id for target in targets if isinstance(target, ast.Name))
-            break
+            return ast.parse(source, file)
     for index, match in enumerate(blocks):
         if match["indent"] or relevant(match[0]):
             gaps[index] += match[0]
@@ -320,6 +300,32 @@ def _implementations(boxes, ports, types, issues):
                     issues.append(Finding(path, fn.lineno, f"{name} incompatible with {port}.{method}: {exc}", _FIX))
     for port in ports.keys() - found:
         issues.append(Finding("boxes/", 1, f"missing implementation of {port}", _FIX))
+
+
+def _return_names(node):
+    """Collect type references without treating literal values as types."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if node.value.isidentifier():
+            yield node.value
+        else:
+            try:
+                expression = ast.parse(node.value, mode="eval")
+            except SyntaxError:
+                return
+            yield from _return_names(expression.body)
+    elif isinstance(node, ast.Subscript):
+        wrapper = _name(node.value)
+        if wrapper == "Literal":
+            return
+        if wrapper == "Annotated" and isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            yield from _return_names(node.slice.elts[0])
+        else:
+            yield from _return_names(node.slice)
+    elif isinstance(node, (ast.Name, ast.Attribute)):
+        yield _name(node)
+    elif isinstance(node, (ast.Tuple, ast.List, ast.BinOp)):
+        for child in ast.iter_child_nodes(node):
+            yield from _return_names(child)
 
 
 def _annotation(node, types, receipts):
@@ -532,13 +538,12 @@ def _observer_launches(file, source):
 
 def _boundaries(file, source):
     lines = None
-    has_bbx = "bbx" in source
     for owner, markers, pattern in _STORAGE:
         if owner == "fact_ledger" and "events" not in source:
             continue
-        if owner == "worktree_occ" and not has_bbx:
+        if file.startswith(f"boxes/{owner}/"):
             continue
-        if file.startswith(f"boxes/{owner}/") or (markers and not any(marker in source for marker in markers)):
+        if not any(marker in source for marker in markers):
             continue
         for match in pattern.finditer(source):
             line = source.count("\n", 0, match.start()) + 1
@@ -629,6 +634,8 @@ def _scan_repository(root: Path) -> list[Finding]:
         except (OSError, ValueError, SyntaxError) as exc:
             issues.append(Finding(file, getattr(exc, "lineno", 1), f"cannot scan source: {exc}", _FIX))
 
+    # Resolve across all contract files, including nested and forward references.
+    receipts.intersection_update(name for annotation in returns.values() for name in _return_names(annotation))
     types = {port: port for port in ports}
     for port in ports:
         for suffix in ("", "Engine", "Impl"):
