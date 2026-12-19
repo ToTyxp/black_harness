@@ -554,24 +554,33 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-const state = {}, ledger = {};
+const state = {}, ledger = {}, delegations = [];
 const document = {
   getElementById(id) {
     if (id === 'workspace-state') return state;
     if (id === 'ledger') return ledger;
+    if (id === 'delegations') return {
+      replaceChildren() { delegations.length = 0; }, append(item) { delegations.push(item); },
+    };
     return { dataset: {}, addEventListener() {}, replaceChildren() {}, append() {} };
   },
-  createElement() { return {}; },
+  createElement() { return { append(...children) { this.children = children; } }; },
   addEventListener() {},
 };
 const status = {
   runs: [], merges: [], events: [], repo_error: 'GIT_FAILED', corrupt_events: 2, corrupt_delegations: 3,
+  delegations: [{ generation: 3, write_scope: ['a', 'b', 'c', 'd'], merged_oid: 'abc', takeover_oid: 'def' }],
 };
 const window = { fetch: async () => ({ ok: true, json: async () => ({ ok: true, status, pool: {} }) }) };
 const context = { document, window, setInterval() {} };
 runInNewContext(readFileSync('app.js', 'utf8'), context);
 await new Promise(resolve => setImmediate(resolve));
 assert.equal(ledger.hidden, false);
+const [label, detail] = delegations[0].children;
+assert.match(label.textContent, /第 3 代/);
+assert.match(detail.textContent, /a、b、c 等 4 项/);
+assert.match(detail.textContent, /合并 OID：abc/);
+assert.match(detail.textContent, /接管 OID：def/);
 assert.match(state.textContent, /GIT_FAILED/);
 assert.match(state.textContent, /事件 2 条/);
 assert.match(state.textContent, /委派记录 3 条/);
@@ -609,6 +618,8 @@ export class Response {
             fake_bbx = root / "runtime with spaces"
             fake_bbx.write_text(
                 "#!/bin/sh\n"
+                'echo "/private/runtime diagnostic" >&2\n'
+                'case "$BBX_TEST_POOL_JSON" in fail) exit 1;; timeout) exec sleep 10;; esac\n'
                 'if [ "$#" -eq 3 ] && [ "$1" = status ] && [ "$2" = "$BBX_TEST_REPO" ] && [ "$3" = --observer ]; then\n'
                 '  echo "$BBX_TEST_STATUS_JSON"; exit 0\nfi\n'
                 '[ "$#" -eq 2 ] && [ "$1" = status ] && [ "$2" = --pool ] || exit 1\n'
@@ -684,13 +695,26 @@ async function childCounts(open, unknown) {
 }
 assert.deepEqual(await childCounts(1, 1), [1, 1], '共享池退出');
 assert.deepEqual(await childCounts(0, 0), [0, 0], '正常结束');
-assert.deepEqual(await childCounts(1, -1), [1, null]);
-assert.deepEqual(await childCounts([], 0), [null, 0]);
+assert.deepEqual(await childCounts(1, -1), [1, undefined]);
+assert.deepEqual(await childCounts([], 0), [undefined, 0]);
+const failure = error => ({ ok: false, error });
+assert.deepEqual(await getPool({ running: 1 }), failure('INVALID_STATUS'));
+assert.deepEqual(await getPool({ ok: false, error: '/private/runtime' }), failure('QUERY_FAILED'));
+process.env.BBX_TEST_STATUS_JSON = '{"runs":[],"merges":[]}';
+assert.deepEqual(await getStatus({ workspaceUri }), failure('INVALID_STATUS'));
+process.env.BBX_TEST_STATUS_JSON = '/private/invalid';
+assert.deepEqual(await getStatus({ workspaceUri }), failure('INVALID_JSON'));
+process.env.BBX_TEST_POOL_JSON = 'fail';
+assert.deepEqual(await route('/api/pool-live')(), failure('QUERY_FAILED'));
+process.env.BBX_TEST_POOL_JSON = 'timeout';
+assert.deepEqual(await route('/api/pool-live')(), failure('QUERY_TIMEOUT'));
+process.env.BBX_RUNTIME_BIN += '.missing';
+assert.deepEqual(await getStatus({ workspaceUri }), failure('RUNTIME_UNAVAILABLE'));
 """
             before = _snapshot(root)
             result = subprocess.run(
                 ["node", "--input-type=module", "-e", script, str(repo)], cwd=sidecar,
-                env={**os.environ, "BBX_RUNTIME_BIN": str(fake_bbx), "BBX_LOG_DIR": str(root / "missing"),
+                env={**os.environ, "BBX_RUNTIME_BIN": f"  {fake_bbx}  ", "BBX_LOG_DIR": str(root / "missing"),
                      "BBX_TEST_REPO": str(repo),
                      "BBX_TEST_STATUS_JSON": json.dumps({"runs": [], "merges": [], "events": []})},
                 capture_output=True, text=True, timeout=15,

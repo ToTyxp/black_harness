@@ -87,6 +87,7 @@ class ProjectionTests(unittest.TestCase):
         script = """
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { handleStatus, handlePoolLive } from './core.mjs';
 import { projectObserverStatus, projectPoolLive } from './observer_projection.generated.mjs';
 const {status, pool} = JSON.parse(readFileSync(0, 'utf8'));
 function inject(input) {
@@ -100,6 +101,11 @@ function inject(input) {
 }
 assert.deepEqual(projectObserverStatus(inject(status)), status);
 assert.deepEqual(projectPoolLive(inject(pool)), pool);
+process.env.BBX_RUNTIME_BIN = process.argv[1];
+process.env.BBX_TEST_REPLY = JSON.stringify({ok: true, ...inject(status)});
+assert.deepEqual(await handleStatus({workspaceUri: 'file:///workspace'}), {ok: true, status});
+process.env.BBX_TEST_REPLY = JSON.stringify({ok: true, pool: inject(pool)});
+assert.deepEqual(await handlePoolLive(), {ok: true, pool});
 assert.throws(() => projectObserverStatus({runs: [], merges: []}), /INVALID_STATUS/);
 assert.throws(() => projectPoolLive({running: 1}), /INVALID_STATUS/);
 assert.throws(() => projectPoolLive({reachable: false}), /POOL_UNREACHABLE/);
@@ -112,5 +118,9 @@ const projected = projectObserverStatus({runs: [], merges: [], events: [{action:
 assert.deepEqual(projected.events, [{action: 'probe'}]);
 assert.deepEqual(projected.delegations, [{open_child_leases: 0}]);
 """
-        subprocess.run(["node", "--input-type=module", "-e", script], check=True,
-                       cwd=generator.OUTPUT.parent, input=json.dumps(data), text=True)
+        with TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / "bbx"
+            runtime.write_text('#!/bin/sh\nprintf "%s" "$BBX_TEST_REPLY"\n')
+            runtime.chmod(0o700)
+            subprocess.run(["node", "--input-type=module", "-e", script, str(runtime)], check=True,
+                           cwd=generator.OUTPUT.parent, input=json.dumps(data), text=True, timeout=10)
