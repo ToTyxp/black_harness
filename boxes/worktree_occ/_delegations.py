@@ -15,7 +15,7 @@ from vocab import BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_bra
 from . import _budget, _delivery, _git as g, _lease_state as leases, _state
 from ._candidate_tree import check_changed_links
 from ._records import (
-    _CHILD_INSTANCE_PREFIX, _delegation_id, active_scopes, covers_delegation_scope, decode, delegation_path, for_parent,
+    _CHILD_INSTANCE_PREFIX, _delegation_id, covers_delegation_scope, decode, delegation_path, for_parent,
     lookup, require_active_branch,
 )
 from ._spec import validate_contract
@@ -135,9 +135,7 @@ class Delegations:
             _delivery.recover_open(repo, state, pending)
             if g.ref_oid(repo, child) or _delivery.load_branch_snapshot(state, child):
                 raise BbxError("delegate", "DELEGATION_EXISTS", child)
-            leases.check_scope(scope, active_scopes(state, target))
-            for row in leases.open_for(state, target):
-                leases.check_scope(scope, row.write_scope)
+            leases.check_scope(scope, leases.occupied_scopes(state, target))
             identity = f"{_CHILD_INSTANCE_PREFIX}{uuid4().hex}"
             key = _delegation_id(identity)
             contract = _contract(parent, key, scope, protect, goal, gate,

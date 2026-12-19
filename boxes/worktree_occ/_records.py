@@ -39,7 +39,8 @@ def _delegation_id(identity):
 
 
 def child_ref(branch):
-    if isinstance(branch, str) and "/" not in branch and branch.casefold() != "main" and branch != "HEAD":
+    if (isinstance(branch, str) and "/" not in branch and branch != "HEAD"
+            and branch.casefold() != short_branch_name(MAIN_REF)):
         branch = f"feat/{branch}"
     target = parse_branch_ref(branch, phase="child")
     if not target.startswith(HEADS_PREFIX + "feat/"):
@@ -94,8 +95,8 @@ def for_parent(state, target):
 
 
 def active_scopes(state, target, exclude=None):
-    return tuple(pattern for lease in for_parent(state, target)
-                 if lease.state == "ACTIVE" and lease.delegation_id != exclude for pattern in lease.write_scope)
+    return tuple(lease.write_scope for lease in for_parent(state, target)
+                 if lease.state == "ACTIVE" and lease.delegation_id != exclude)
 
 
 def _bound_lease(state, target, identity, contract):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from errno import ELOOP
 from glob import has_magic, iglob
 import os
 from pathlib import Path
@@ -384,33 +383,40 @@ def worker_readonly_paths(home: Path) -> frozenset[str]:
 
 
 def _directory_denial(
-    path: str, depth: int, root: str, protect: tuple[str, ...], *, dir_fd: int | None = None,
+    paths: ProtectedPaths, path: str, slice_depth: int, root: str, protect: tuple[str, ...],
+    *, dir_fd: int | None = None,
 ) -> str:
-    """Discover managed roots and sensitive aliases after the lexical scope checks."""
-    try:
-        name = (path.rstrip(os.sep) or os.sep) if dir_fd is None else os.path.basename(path)
-        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-    except (FileNotFoundError, NotADirectoryError):
-        return ""
-    except OSError as exc:
-        if exc.errno == ELOOP:
+    """Only managed-root discovery is depth limited. Never follow directory links."""
+    if dir_fd is None:
+        name = path.rstrip(os.sep) or os.sep
+        try:
+            mode = os.lstat(name).st_mode
+        except FileNotFoundError:
             return ""
-        raise
+        if stat.S_ISLNK(mode) and path.endswith(os.sep):
+            return "Cannot verify directory mutation through a symbolic link."
+        if not stat.S_ISDIR(mode):
+            return ""
+    else:
+        name = os.path.basename(path)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
                 child = os.path.join(path, entry.name)
-                if root and (is_metadata_path(entry.name) or fold(entry.name) in _CREDENTIAL_NAMES):
+                if is_metadata_path(entry.name) or fold(entry.name) in _CREDENTIAL_NAMES:
                     return "Directory contains protected metadata or credentials."
-                if root and entry.is_symlink() and (
-                    not contained(child, root) or touches_protected_globs(child, root, protect)
+                mode = os.stat(entry.name, dir_fd=fd, follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode) and (
+                    paths.touches(child, include_ancestors=True)
+                    or root and (not contained(child, root) or touches_protected_globs(child, root, protect))
                 ):
                     return "Directory contains a link to a protected path."
-                if not entry.is_dir(follow_symlinks=False):
+                if not stat.S_ISDIR(mode):
                     continue
-                if fold(entry.name).startswith(WORKTREE_ROOT_PREFIX):
+                if slice_depth > 0 and fold(entry.name).startswith(WORKTREE_ROOT_PREFIX):
                     return SLICE_WORKTREE_WRITE_DENY
-                if depth > 1 and (reason := _directory_denial(child, depth - 1, root, protect, dir_fd=fd)):
+                if reason := _directory_denial(paths, child, slice_depth - 1, root, protect, dir_fd=fd):
                     return reason
         return ""
     finally:
@@ -461,13 +467,12 @@ class ProtectedPaths:
     def directory_denial(
         self, raw: str, *, root: str = "", protect: tuple[str, ...] = (), patterns: bool = False,
     ) -> str:
-        if not self.protect_slice_worktrees:
-            return ""
-        if reason := _directory_denial(raw, SLICE_WORKTREE_SCAN_MAX_DEPTH, root, protect):
+        slice_depth = SLICE_WORKTREE_SCAN_MAX_DEPTH if self.protect_slice_worktrees else 0
+        if reason := _directory_denial(self, raw, slice_depth, root, protect):
             return reason
         if patterns and has_magic(raw):
             for match in iglob(raw):
-                if reason := _directory_denial(match, SLICE_WORKTREE_SCAN_MAX_DEPTH, root, protect):
+                if reason := _directory_denial(self, match, slice_depth, root, protect):
                     return reason
         return ""
 

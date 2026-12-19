@@ -37,7 +37,7 @@ from contracts.ports.runner_contract import TurnRequest
 from contracts.ports.worktree_contract import (
     BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, MergeReceipt,
 )
-from vocab import BbxError, parse_commit_oid
+from vocab import MAIN_REF, BbxError, parse_commit_oid, short_branch_name
 
 
 class _JsonArgumentParser(ArgumentParser):
@@ -239,7 +239,7 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     )
     status = rt.occ.resolve_child_worktree(args.repo, args.branch)
     return {
-        "ok": True, "branch": snapshot.target_ref.removeprefix("refs/heads/"),
+        "ok": True, "branch": short_branch_name(snapshot.target_ref),
         "child_wt": str(status.child_wt) if status else None, **asdict(snapshot),
     }, 0
 
@@ -638,7 +638,7 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     _check_host_paths(rt, "lead", {"repo": str(args.repo)})
     snapshot = rt.occ.active_branch(args.repo, args.branch)
     reply = rt.relay.dispatch(args.repo, snapshot, args.tier, conversation=args.conversation, action=args.action)
-    branch = snapshot.target_ref.removeprefix("refs/heads/")
+    branch = short_branch_name(snapshot.target_ref)
     metadata = {
         "branch": branch, "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
         "conversation": reply.conversation, "recipient": reply.recipient, "tier": args.tier,
@@ -651,7 +651,7 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     if report.get("branch") != branch:
         raise BbxError("lead", "LEAD_BRANCH_MISMATCH", branch, details=metadata)
     sha = report.get("verified_sha")
-    trunk = snapshot.contract.base_ref == "refs/heads/main"
+    trunk = snapshot.contract.base_ref == MAIN_REF
     if not isinstance(sha, str) or not sha:
         raise BbxError("lead", "LEAD_NOT_VERIFIED", branch, details=details)
     if trunk and (report.get("review_verdict") != "PASS" or report.get("intent_aligned") is not True

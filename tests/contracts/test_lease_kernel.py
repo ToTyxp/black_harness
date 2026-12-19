@@ -52,6 +52,38 @@ class _LeaseKernelBase(OccTestBase):
 
 
 class LeaseAdmissionExam(_LeaseKernelBase):
+    @patch.object(_jj_backend, "require_version")
+    def test_large_delegations_keep_independent_scope_limits(self, _version):
+        paths = []
+        for deputy in ("a", "b"):
+            allowed = [f"{deputy}/{i}" for i in range(600)]
+            self.engine.open_delegation(self.repo, branch="delivery", deputy_id=deputy, allow=allowed,
+                                        goal="Deliver", gate=DEFAULT_VERIFY_CMD)
+            paths.extend(allowed)
+        binding = self.engine.resolve_child_worktree(self.repo, "delivery")
+        self.assertCountEqual(binding.active_delegation_scopes, paths)
+        self.submit("free", spec("free"))
+        self.check_error("SCOPE_CONFLICT", self.submit, "busy", spec("busy", "b/599"))
+
+    @patch.object(_jj_backend, "require_version")
+    def test_scope_limits_apply_per_lease_in_either_batch_order(self, _version):
+        for order in (("a", "b", "c"), ("c", "b", "a")):
+            with self.subTest(order=order):
+                slices = []
+                for sid in order:
+                    item = spec(sid)
+                    item["scope"]["allowed"] = [f"{sid}/{i}" for i in range(1 if sid == "c" else 600)]
+                    slices.append(item)
+                result = self.submit("".join(order), *slices)
+                self.assertEqual(tuple(ticket.slice_id for ticket in result.tickets), order)
+                self.check_error("SCOPE_CONFLICT", self.submit, "busy", spec("busy", "b/599"))
+                extra = self.submit("extra-" + order[0], spec("extra", "other"))
+                for ticket in (*result.tickets, *extra.tickets):
+                    self.abort(ticket.lease_id)
+        invalid = spec("large")
+        invalid["scope"]["allowed"] = [f"src/{i}" for i in range(1025)]
+        self.check_error("BAD_SLICE_SPEC", self.submit, "invalid", invalid)
+
     def test_disjoint_leaf_globs_and_wal_replay_validate_the_entire_batch(self):
         slices = (spec("one", "tests/*_a.py"), spec("two", "tests/*_b.py"))
         with patch.object(_jj_backend, "require_version"):

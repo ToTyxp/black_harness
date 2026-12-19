@@ -14,12 +14,12 @@ from contracts.ports.guard_contract import (
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR
 from contracts.primitives.json_strict import loads_strict
 from contracts.primitives.path_rules import (
-    compile_scope, is_metadata_path, matches_path_globs, scope_contains, scope_patterns, strict_shrink,
+    Scope, compile_scope, is_metadata_path, matches_path_globs, scope_contains, scope_patterns, strict_shrink,
     write_scopes_overlap,
 )
 from vocab.ids import (
-    CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, is_ordinary_branch, parse_branch_ref, parse_run_id, parse_slice_id,
-    short_branch_name,
+    CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, MAIN_REF, is_ordinary_branch, parse_branch_ref, parse_run_id,
+    parse_slice_id, short_branch_name,
 )
 
 from .command_policy import inspect_shell
@@ -103,10 +103,15 @@ def _effective_protect(lock: SubagentLock, status: BranchWorktreeStatus) -> tupl
     return normalize_protected_globs(tuple(dict.fromkeys((*locked, *snapshot))))
 
 
+def _reservations(*groups: tuple[str, ...]) -> Scope:
+    # OCC validates each lease before projecting its patterns into the flat snapshot.
+    return tuple(atom for group in groups for pattern in group for atom in compile_scope((pattern,)))
+
+
 def _write_scope(lock: SubagentLock, status: BranchWorktreeStatus) -> BranchWriteScope:
     return BranchWriteScope(
         lock.role, _effective_protect(lock, status), compile_scope(status.allowed_scope),
-        compile_scope((*status.active_delegation_scopes, *status.active_worker_scopes)),
+        _reservations(status.active_delegation_scopes, status.active_worker_scopes),
     )
 
 
@@ -134,7 +139,7 @@ def _submit_denial(
     try:
         allowed = compile_scope(status.allowed_scope) if deputy else ()
         # Worker replay belongs to OCC. Only delegations and earlier slices compete here.
-        occupied = compile_scope(status.active_delegation_scopes) if status else ()
+        occupied = [_reservations(status.active_delegation_scopes)] if status and status.active_delegation_scopes else []
         if not (deputy or occupied or "slices" in args or "allow" in args):
             return None
         for patterns in _submit_scopes(args):
@@ -146,9 +151,10 @@ def _submit_denial(
                 literal = atom.leaf is not None and (not atom.dirs or not any(c in atom.leaf for c in "*?"))
                 if is_metadata_path(pattern) or literal and required and matches_path_globs(pattern, required):
                     return _host_denial("Slice targets a protected path.", protect)
-            if witness := write_scopes_overlap(scope, occupied):
-                return _host_denial(f"Slice write scopes conflict at {witness}.", protect)
-            occupied += scope
+            for other in occupied:
+                if witness := write_scopes_overlap(scope, other):
+                    return _host_denial(f"Slice write scopes conflict at {witness}.", protect)
+            occupied.append(scope)
     except (AttributeError, TypeError, ValueError):
         return _host_denial("Invalid or unverifiable slice scope.", outside)
     return None
@@ -249,7 +255,7 @@ def _check_branch_bbx(
             return "Delegation shrink must narrow the active write scope."
     if subcommand in _LEASE_COMMANDS or subcommand == "review":
         branch = args["branch"]
-        if "/" not in branch and branch != "HEAD" and branch.casefold() != "main":
+        if "/" not in branch and branch != "HEAD" and branch.casefold() != short_branch_name(MAIN_REF):
             branch = f"feat/{branch}"
         if short_branch_name(parse_branch_ref(branch)) != lock.branch:
             return f"BBX {subcommand} targets a different branch."

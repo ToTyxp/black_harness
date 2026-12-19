@@ -300,11 +300,14 @@ def _operand_denial(
         )
         if reason := _path_denial(path, paths, boundary, worker, write=writes and not git_dir, patterns=True):
             return reason
-    if slice_write:
+    if slice_write or paths.turn is not None:
         for operand in _directory_mutation_operands(program, args):
             target = absolute(operand, command_cwd, paths.home)
-            if reason := paths.directory_denial(target, root=boundary, protect=branch_scope.protect, patterns=True):
-                return reason if reason == SLICE_WORKTREE_WRITE_DENY else _BRANCH_GLOB_DENY
+            if reason := paths.directory_denial(target, root=boundary, protect=branch_scope.protect,
+                                                patterns=not worker):
+                if child_wt and reason != SLICE_WORKTREE_WRITE_DENY:
+                    return _BRANCH_GLOB_DENY
+                return reason
     return ""
 
 

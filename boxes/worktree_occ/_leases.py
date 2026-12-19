@@ -107,19 +107,16 @@ def _load(state, run_id, sid, lease_id):
 def _register(engine, repo, state, run, inputs, request_id, model, effort, maximum):
     snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
     contract = snapshot.contract
-    active = leases.open_for(state, run["target_ref"])
     if _budget.parallel_limit_reached(state, run, len(inputs)):
         raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
-    occupied = [pattern for row in active for pattern in row.write_scope]
-    occupied.extend(_records.active_scopes(state, run["target_ref"]))
+    occupied = leases.occupied_scopes(state, run["target_ref"])
     tickets = []
     for sid in run["planned_slices"]:
         item = run["slices"][sid]
         if missing := missing_spec(item["spec"]):
             raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
         scope = item["spec"]["scope"]["allowed"]
-        leases.check_scope(scope, occupied)
-        occupied.extend(scope)
+        occupied.append(leases.check_scope(scope, occupied))
         pins = _delivery.read_pins(repo, run["base_sha"], inputs[sid])
         request = RoundRequest(repo, state, run["run_id"], sid, model=model, effort=effort)
         policy = _worker_policy(request, run, item)

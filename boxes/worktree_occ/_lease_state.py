@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
 from contracts.ports.worktree_contract import LEASES_SUBDIR, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR, ReadPin, ScopeLease
-from contracts.primitives.path_rules import compile_scope, write_scopes_overlap
+from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
 from vocab import BbxError, parse_run_id, parse_slice_id, short_branch_name
 
 from . import _records, _state
@@ -32,16 +32,30 @@ def digest(value):
     return sha256(dumps_bytes_strict(_digest_value(value), sort_keys=True, separators=(",", ":"))).hexdigest()
 
 
-def scope_conflict(scope, occupied):
+def _compile(patterns) -> Scope:
     try:
-        return write_scopes_overlap(compile_scope(scope), compile_scope(occupied))
+        return compile_scope(patterns)
     except ValueError as exc:
         raise BbxError("lease", "INVALID_SCOPE", str(exc)) from exc
 
 
-def check_scope(scope, occupied):
-    if witness := scope_conflict(scope, occupied):
-        raise BbxError("lease", "SCOPE_CONFLICT", witness)
+def _overlap(left: Scope, right: Scope):
+    try:
+        return write_scopes_overlap(left, right)
+    except ValueError as exc:
+        raise BbxError("lease", "INVALID_SCOPE", str(exc)) from exc
+
+
+def scope_conflict(scope, occupied):
+    return _overlap(_compile(scope), _compile(occupied))
+
+
+def check_scope(patterns, occupied: list[Scope]) -> Scope:
+    scope = _compile(patterns)
+    for other in occupied:
+        if witness := _overlap(scope, other):
+            raise BbxError("lease", "SCOPE_CONFLICT", witness)
+    return scope
 
 
 def save_run(state, run):
@@ -129,6 +143,21 @@ def open_for(state, target):
     return tuple(row for run in runs(state) if run["target_ref"] == target for row in open_in_run(run))
 
 
+def worker_patterns(state, target):
+    patterns = []
+    for lease in open_for(state, target):
+        _compile(lease.write_scope)
+        patterns.extend(lease.write_scope)
+    return tuple(patterns)
+
+
+def occupied_scopes(state, target, exclude=()) -> list[Scope]:
+    # Keep the input and wildcard product budgets local to each lease.
+    occupied = [_compile(row.write_scope) for row in open_for(state, target) if row.lease_id not in exclude]
+    occupied.extend(_compile(scope) for scope in _records.active_scopes(state, target))
+    return occupied
+
+
 def require_clear(state, target, phase, *, exclude_delegation=None):
     if open_for(state, target) or _records.active_scopes(state, target, exclude_delegation):
         raise BbxError(phase, "OPEN_LEASES", target)
@@ -136,10 +165,7 @@ def require_clear(state, target, phase, *, exclude_delegation=None):
 
 def require_available(state, run, scope, *, exclude=None):
     _records.require_active_branch(state, run["target_ref"], run=run, scope=scope)
-    check_scope(scope, _records.active_scopes(state, run["target_ref"]))
-    for lease in open_for(state, run["target_ref"]):
-        if lease.lease_id != exclude:
-            check_scope(scope, lease.write_scope)
+    check_scope(scope, occupied_scopes(state, run["target_ref"], (exclude,)))
 
 
 def require_owner(run, item, lease_id, expected="ACTIVE"):
@@ -189,10 +215,8 @@ def check_publication(state, run):
     require_manual_publication(run)
     prior = (run.get("partial_landed") or {}).get("slice_heads", {})
     owned = {row["lease_id"] for row in run.get("publication_leases", ())}
-    occupied = [pattern for lease in open_for(state, run["target_ref"]) if lease.lease_id not in owned
-                for pattern in lease.write_scope]
+    occupied = occupied_scopes(state, run["target_ref"], owned)
     reservations = {}
-    occupied.extend(_records.active_scopes(state, run["target_ref"]))
     for sid, item in run["slices"].items():
         if not item["staged_oid"] or sid in prior:
             continue

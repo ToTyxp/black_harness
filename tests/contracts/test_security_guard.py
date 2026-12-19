@@ -672,6 +672,18 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                 rule = "guard:deputy.protect" if login == self.deputy else "guard:host.branch_protect"
                 self.assert_bbx(action, "submit", args, login=login, rule=rule if action == "deny" else "")
 
+    def test_large_reservation_snapshots_allow_unrelated_writes_and_submissions(self):
+        paths = tuple(f"src/{i}" for i in range(1200))
+        args = {**self.submit, "branch": "feat/topic", "allow": ["src/free"]}
+        for field in ("active_worker_scopes", "active_delegation_scopes"):
+            with self.subTest(field=field):
+                self.parent = BranchWorktreeStatus(self.child, True, **{field: paths})
+                for path, action in (("src/free", "allow"), ("src/1199", "deny"), ("src", "deny")):
+                    self.assertEqual(self.host("edit_file", args={"path": path}, login=self.lock).action, action)
+                self.assertEqual(self.host(command="touch src/free", login=self.lock).action, "allow")
+                self.assert_bbx("allow", "submit", args, login=self.lock)
+        self.assert_bbx("deny", "submit", {**args, "allow": ["src/1199"]}, login=self.lock)
+
     def test_multihop_links_and_class_members_preserve_intermediate_protection(self):
         self.parent = replace(self.parent, protect=("src/[ß].md", "src/[é].md", "hidden/**"),
                               active_delegation_scopes=())
@@ -900,6 +912,26 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.assertEqual(self.host(command="cp -R link src/out", login=self.deputy, cwd=self.dep).action, "deny")
         with patch("os.scandir", side_effect=PermissionError("unreadable")):
             self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "deny")
+
+    def test_directory_mutations_check_deep_credentials_and_metadata(self):
+        self.parent = replace(self.parent, active_delegation_scopes=())
+        for root, login in ((self.dep, self.deputy), (self.child, self.lock), (self.wt, "Root request")):
+            deep = root / "src/tree/a/b"
+            deep.mkdir(parents=True)
+            for command in ("rm -rf src/tree", "mv src/tree src/moved"):
+                with self.subTest(root=root, command=command):
+                    self.assertNotEqual(self.host(command=command, cwd=root, login=login).action, "deny")
+                    for name in ("auth.json", ".NETRC", ".git", ".JJ", ".task-tmp"):
+                        (deep / name).touch()
+                        self.assertEqual(self.host(command=command, cwd=root, login=login).action, "deny", name)
+                        (deep / name).unlink()
+                    with patch("os.scandir", side_effect=PermissionError("unreadable")):
+                        self.assertEqual(self.host(command=command, cwd=root, login=login).action, "deny")
+            if login != self.deputy:
+                (deep / "auth.json").touch()
+                for tool, args in (("delete_directory", {"path": "src/tree"}),
+                                   ("move_directory", {"source": "src/tree", "destination": "src/new"})):
+                    self.assertEqual(self.host(tool, args=args, cwd=root, login=login).action, "deny")
 
     def test_plain_file_writes_keep_exact_protection_and_reservations(self):
         self.status = replace(self.status, protect=("**/*.py",), active_worker_scopes=("src/busy",))
@@ -1176,6 +1208,24 @@ class BranchShellTests(_SecurityGuardTestCase):
         (self.child / "local.txt").touch()
         self.assertEqual(self.host("delete_file", args={"path": "local.txt"}, login=lock).action, "allow")
         self.assertEqual(self.host("delete_directory", args={"path": "tree"}, login=lock).action, "deny")
+
+    def test_move_file_checks_actual_destination_in_existing_directory(self):
+        lock = self.lock[:-1] + " protect=**/*.py]"
+        (self.child / "local.txt").touch()
+        (self.child / "out").mkdir()
+        args = {"SourcePath": "local.txt", "DestinationPath": "out"}
+        for tool in ("move_file", "rename_file"):
+            with self.subTest(tool=tool):
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, True)
+                self.assertEqual(self.host(tool, args=args, login=lock).action, "allow")
+                self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+                    self.child, True, active_worker_scopes=("out/other.txt",),
+                )
+                self.assertEqual(self.host(tool, args=args, login=lock).action, "allow")
+                for status in (BranchWorktreeStatus(self.child, True, protect=("out/local.txt",)),
+                               BranchWorktreeStatus(self.child, True, active_worker_scopes=("out/local.txt",))):
+                    self.binding.resolve_child_worktree.return_value = status
+                    self.assertEqual(self.host(tool, args=args, login=lock).rule, "guard:host.branch_protect")
 
     def test_branch_shell_whitelists_and_protected_targets(self):
         init_repo(self.repo)
@@ -2408,6 +2458,19 @@ class TurnSandboxTests(_SecurityGuardTestCase):
 
 
 class RpcApprovalTests(_SecurityGuardTestCase):
+    def test_recursive_mutations_check_deep_credentials_and_metadata(self):
+        deep = self.wt / "tree/a/b"
+        deep.mkdir(parents=True)
+        for command in ("rm -rf tree", "mv tree moved"):
+            with self.subTest(command=command):
+                self.assertTrue(self.rpc(command=command, readonly=False).accept)
+                for name in ("auth.json", ".NETRC", ".git", ".JJ", ".task-tmp"):
+                    (deep / name).touch()
+                    self.assertFalse(self.rpc(command=command, readonly=False).accept, name)
+                    (deep / name).unlink()
+                with patch("os.scandir", side_effect=PermissionError("unreadable")):
+                    self.assertFalse(self.rpc(command=command, readonly=False).accept)
+
     def test_verify_command_uses_worker_static_checks(self):
         validate = self.guard.validate_verify_command
         for command in ("python3 -B -m unittest", "git status", "sh -c 'git status'", "rm -rf local-build"):

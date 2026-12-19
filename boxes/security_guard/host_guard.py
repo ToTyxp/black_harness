@@ -25,6 +25,7 @@ from ._bbx_policy import (
     _effective_protect, _host_denial, _inline_cli_args, _lead_delegation_allowed, _reserved_branch, _submit_denial,
     _write_scope,
 )
+from ._file_policy import _is_directory
 from ._git_scan import git_invocation, git_overrides
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, force_ask_flag, inspect_shell
@@ -294,28 +295,32 @@ def _bbx_verdict(
     return GuardVerdict("allow")
 
 
-def _branch_tool_targets(
+def _tool_write_targets(
     tool: str, targets: list[str], args: Mapping, cwd: str, home: Path,
-) -> Iterator[str]:
-    yield from targets
+) -> Iterator[tuple[str, bool]]:
     if tool not in _MOVE_TOOLS:
+        for path in targets:
+            yield path, tool in _DIRECTORY_MUTATIONS and (tool.endswith("_directory") or _is_directory(path))
         return
+    if len(targets) != 2:
+        raise ValueError("Move and rename require explicit source and destination paths.")
     paths = {key.replace("_", ""): value for key, value in args.items()}
     source = next((paths[key] for key in ("sourcepath", "source", "oldpath", "path") if key in paths), None)
     dest = next((paths[key] for key in ("destinationpath", "destination", "newpath", "targetpath") if key in paths), None)
     if isinstance(source, str) and isinstance(dest, str):
         pairs = [(absolute(source, cwd, home), absolute(dest, cwd, home))]
-    elif len(targets) == 2:
-        pairs = [tuple(targets), tuple(reversed(targets))]
     else:
-        raise ValueError("Move and rename require explicit source and destination paths.")
+        pairs = [tuple(targets), tuple(reversed(targets))]
     for src, dst in pairs:
-        if os.path.isdir(dst):
-            yield os.path.join(dst, os.path.basename(os.path.normpath(src)))
+        subtree = tool.endswith("_directory") or _is_directory(src, missing=True)
+        yield src, subtree
+        if _is_directory(dst):
+            dst = os.path.join(dst, os.path.basename(os.path.normpath(src)))
+        yield dst, subtree or _is_directory(dst)
 
 
 def _branch_tool_write_denial(
-    tool: str, targets: list[str], args: Mapping, cwd: str, lock: SubagentLock, status: BranchWorktreeStatus,
+    tool: str, targets: list[tuple[str, bool]], lock: SubagentLock, status: BranchWorktreeStatus,
     protected: ProtectedPaths,
 ) -> GuardVerdict | None:
     outside = "guard:deputy.outside_allow" if lock.role == "deputy" else "guard:host.branch_protect"
@@ -327,12 +332,9 @@ def _branch_tool_write_denial(
         scope = _write_scope(lock, status)
     except ValueError:
         return _host_denial("Cannot verify branch write scope.", outside)
-    if status.registered is not True or not all(contained(path, child) for path in targets):
+    if status.registered is not True or not all(contained(path, child) for path, _ in targets):
         return _host_denial("Tool edit target is outside the registered branch worktree.", outside)
-    subtree = tool in _DIRECTORY_MUTATIONS and (
-        tool.endswith("_directory") or any(os.path.isdir(path) for path in targets)
-    )
-    for path in _branch_tool_targets(tool, targets, args, cwd, protected.home):
+    for path, subtree in targets:
         if tool in _DIRECTORY_MUTATIONS and not path_forms(path).isdisjoint(path_forms(child)):
             return _host_denial("Directory changes must target a child of the branch checkout.", outside)
         if touches_named_slice(path) or protected.touches_slice_worktree(path):
@@ -388,17 +390,24 @@ def _edit_tool(ctx: _ToolContext) -> GuardVerdict:
     paths, tool = ctx.paths, ctx.req.tool_name.lower()
     if any(paths.touches_slice_worktree(path) for path in ctx.targets or [ctx.cwd]):
         return _host_denial(SLICE_WORKTREE_WRITE_DENY)
+    targets = list(_tool_write_targets(tool, ctx.targets, ctx.args, ctx.cwd, paths.home))
     if ctx.identity.lock:
         denial = _branch_tool_write_denial(
-            tool, ctx.targets, ctx.args, ctx.cwd, ctx.identity.lock, ctx.status, paths,
+            tool, targets, ctx.identity.lock, ctx.status, paths,
         )
         if denial:
             return denial
+    elif tool in _MOVE_TOOLS:
+        for path, _ in targets:
+            if paths.touches_slice_worktree(path):
+                return _host_denial(SLICE_WORKTREE_WRITE_DENY)
+            if paths.touches(path, include_ancestors=True):
+                return _host_denial("Tool touches a protected path.")
     if tool in _DIRECTORY_MUTATIONS:
         root = str(ctx.status.child_wt) if ctx.status else ""
         protect = _effective_protect(ctx.identity.lock, ctx.status) if ctx.identity.lock else ()
-        for path in ctx.targets:
-            if reason := paths.directory_denial(path, root=root, protect=protect):
+        for path, subtree in targets:
+            if subtree and (reason := paths.directory_denial(path, root=root, protect=protect)):
                 return _host_denial(reason, "guard:host.branch_protect")
     return GuardVerdict("allow")
 

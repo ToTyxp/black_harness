@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Optional, Protocol, Tuple
 
 from contracts.policies.review_policy import ReviewMode
+from vocab import MAIN_REF
 from .worktree_contract import BranchContract, BranchReviewRecord
 
 
@@ -30,7 +31,7 @@ class ReviewRequest:
 def has_frozen_objective_evidence(
     contract: BranchContract, record: BranchReviewRecord, history: Tuple[BranchReviewRecord, ...],
 ) -> bool:
-    if contract.base_ref == "refs/heads/main":
+    if contract.base_ref == MAIN_REF:
         # Delta and sync rounds inherit only the same prefix of the child merge log.
         while record.review_mode in ("incremental", "gate_only_skip"):
             if record.frozen_objective_reviewed is not True or not 1 < record.round <= len(history):

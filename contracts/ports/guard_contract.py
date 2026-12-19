@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Protocol, Tup
 from contracts.policies.guard_policy import (
     SandboxAccess, SandboxMode, TurnRole, VALID_SANDBOX_ACCESS, VALID_SANDBOX_MODES, VALID_TURN_ROLES,
 )
+from vocab import MAIN_REF
 
 if TYPE_CHECKING:
     from .worktree_contract import BranchInstanceSnapshot
@@ -167,7 +168,7 @@ class BranchWorktreeStatus:
     child_wt: Path
     registered: bool
     protect: Tuple[str, ...] = ()
-    base_ref: str = "refs/heads/main"
+    base_ref: str = MAIN_REF
     delegation_id: str = ""
     delegation_generation: int = 0
     delegation_state: str = ""
