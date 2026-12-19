@@ -13,7 +13,7 @@ from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import check_path
 from contracts.model_policy import DEFAULT_TURN_TIMEOUT_SEC, escalate_role_effort, resolve_role_turn_policy
 from contracts.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.worktree_contract import WORK_VERIFY_PASS_TAIL_CHARS, WorktreeOccPort
+from contracts.worktree_contract import WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
 
@@ -135,7 +135,7 @@ class WorktreeOccExam(OccTestBase):
                          {"changed_files": [], "diff_stat": ""})
 
     def test_auto_heal_preserves_verify_output_and_failed_stage_diagnostics(self):
-        tail = "日志" * WORK_VERIFY_PASS_TAIL_CHARS + "last line\n"
+        tail = "日志" * 512 + "last line\n"
 
         def worker(request):
             wt = Path(request.cwd)

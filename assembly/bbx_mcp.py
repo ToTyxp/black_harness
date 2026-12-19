@@ -6,7 +6,6 @@ from __future__ import annotations
 import ast
 from contextlib import ExitStack
 from functools import partial
-import json
 from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
@@ -37,7 +36,7 @@ from contracts.cli_contract import (
     mcp_args_to_cli_argv,
     subcommand_from_mcp_tool,
 )
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict, scan_object_fields
 from vocab import BbxError
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -153,7 +152,7 @@ def _members(data: mmap, start: int, end: int) -> Iterator[tuple[str | None, int
         elif depth == 1:
             if token == b":":
                 if offset - field_start <= _METADATA_VALUE_BYTES:
-                    key = json.loads(data[field_start:offset])
+                    key = loads_strict(data[field_start:offset])
                 value_start = offset + 1
             elif token in (b",", b"}", b"]"):
                 if (key is not None or offset - value_start > _METADATA_VALUE_BYTES
@@ -177,10 +176,10 @@ def _compact_tickets(data: mmap, start: int, end: int) -> list[dict[str, Any]]:
         identity = {}
         for key, first, last in _members(data, left, right):
             if key in _TICKET_IDENTITY and last - first <= _METADATA_VALUE_BYTES:
-                identity[key] = json.loads(data[first:last])
+                identity[key] = loads_strict(data[first:last])
         if len(identity) != len(_TICKET_IDENTITY):
             raise ValueError("Incomplete ticket identity")
-        remaining -= len(json.dumps(identity, separators=(",", ":"), allow_nan=False)) + 1
+        remaining -= len(dumps_strict(identity, separators=(",", ":"))) + 1
         if remaining < 0:
             raise ValueError("Ticket identities exceed the output limit")
         tickets.append(identity)
@@ -193,7 +192,7 @@ def _bounded_json(data: mmap, code: int, command: str, request_id: str | None) -
     failure = {**result, "ok": False, "evidence_incomplete": True}
 
     def encode(payload: dict[str, Any]) -> str:
-        return json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        return dumps_strict(payload, separators=(",", ":"))
 
     def keep_request_id(value: Any) -> bool:
         # Reserve the complete replay key even if only the failure receipt fits.
@@ -207,16 +206,13 @@ def _bounded_json(data: mmap, code: int, command: str, request_id: str | None) -
     fields = _RESULT_METADATA.union(_COMMAND_METADATA.get(command, ()))
     incomplete = request_id is not None and not keep_request_id(request_id)
     try:
-        for field, start, end in _members(data, 0, len(data)):
-            if field not in fields:
-                continue
+        for field, (start, end) in scan_object_fields(data, fields).items():
             try:
                 if field == "request_id":
-                    if end - start > _OUTPUT_LIMIT or not keep_request_id(json.loads(data[start:end])):
+                    if end - start > _OUTPUT_LIMIT or not keep_request_id(loads_strict(data[start:end])):
                         incomplete = True
                 elif end - start <= _METADATA_VALUE_BYTES:
-                    value = json.loads(data[start:end])
-                    json.dumps(value, allow_nan=False)
+                    value = loads_strict(data[start:end])
                     if field not in ("ok", "exit_code") or type(value) is type(result[field]):
                         result[field] = value
                 elif field == "tickets":
@@ -229,7 +225,7 @@ def _bounded_json(data: mmap, code: int, command: str, request_id: str | None) -
             except (ValueError, RecursionError):
                 # Keep scanning for request_id even after a ticket overflow.
                 incomplete = True
-    except (ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
         incomplete = True
 
     incomplete = incomplete or result.get("verdict") == "ISSUES_FOUND"
@@ -348,7 +344,7 @@ def _output_result(code: int, stdout: str, incomplete: bool) -> dict[str, Any]:
     if code == 0:
         return _tool_result(stdout, failed=incomplete)
     try:
-        decoded = json.loads(stdout)
+        decoded = loads_strict(stdout)
     except (ValueError, RecursionError):
         decoded = None
     if isinstance(decoded, dict):
@@ -358,7 +354,7 @@ def _output_result(code: int, stdout: str, incomplete: bool) -> dict[str, Any]:
         payload = decoded
     else:
         payload = {"ok": False, "exit_code": code, "output": stdout}
-    return _tool_result(json.dumps(payload, ensure_ascii=False), failed=True)
+    return _tool_result(dumps_strict(payload, ensure_ascii=False), failed=True)
 
 
 def _response(request_id: Any, **body: Any) -> dict[str, Any]:
@@ -381,7 +377,7 @@ class _Bridge:
     def _send(self, response: dict[str, Any] | list[dict[str, Any]] | None) -> None:
         if response is None:
             return
-        line = json.dumps(response)
+        line = dumps_strict(response)
         with self._write_lock:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
@@ -397,7 +393,7 @@ class _Bridge:
             if diagnostic:
                 print(diagnostic, file=sys.stderr)
             try:
-                status = json.loads(output)
+                status = loads_strict(output)
                 version = status.get("contract_version") if isinstance(status, dict) else None
             except (ValueError, RecursionError):
                 pass
@@ -419,7 +415,7 @@ class _Bridge:
             from assembly.container import record_rejection
 
             record_rejection("INVALID_ARGUMENTS")
-            return _tool_result(json.dumps({"ok": False, "error": str(exc)}), failed=True)
+            return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
         try:
             target = _runtime_bin()
             version = self._runtime_version(target, cancelled, deadline)
@@ -435,7 +431,7 @@ class _Bridge:
                 print(stderr, file=sys.stderr)
             return _output_result(code, stdout, incomplete)
         except Exception as exc:
-            return _tool_result(json.dumps({"ok": False, "error": str(exc)}), failed=True)
+            return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
 
     def _run_call(
         self, key: tuple[type, Any], params: dict[str, Any], cancelled: Event,

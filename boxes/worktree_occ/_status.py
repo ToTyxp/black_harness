@@ -8,31 +8,12 @@ from pathlib import Path
 
 from contracts.worktree_contract import (
     OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR,
-    STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, WORK_VERIFY_PASS_TAIL_CHARS,
+    STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
 )
 from vocab import BbxError
 
 from . import _delegations, _delivery as delivery, _git as g, _lease_state, _review
 from ._state import read_json_with_mtime
-
-
-def _trim_verify_output(tail, limit):
-    if len(tail) <= limit:
-        return tail
-    prefix = "...(truncated)\n"
-    if limit <= len(prefix):
-        return prefix[:limit]
-    return prefix + tail[-(limit - len(prefix)):]
-
-
-def _compact_work_result(row):
-    result = {key: value for key, value in row.items() if key != "spec"}
-    verify = result.get("verify")
-    if result.get("ok") is True and isinstance(verify, dict) and verify.get("ok") is True:
-        result.pop("findings", None)
-        if isinstance(tail := verify.get("output_tail"), str):
-            result["verify"] = {**verify, "output_tail": _trim_verify_output(tail, WORK_VERIFY_PASS_TAIL_CHARS)}
-    return result
 
 
 def _is_live_run(run, current_instance):

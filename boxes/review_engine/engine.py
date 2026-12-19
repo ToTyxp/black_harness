@@ -2,7 +2,6 @@
 
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +9,7 @@ import time
 from typing import Any, Callable
 
 from contracts.guard_contract import SecurityGuardPort
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import dumps_strict, load_json_strict
 from contracts.ledger_contract import FactLedgerPort
 from contracts.model_policy import resolve_role_turn_policy
 from contracts.review_contract import ReviewOutcome, ReviewPort, ReviewRequest, get_review_policy
@@ -186,7 +185,7 @@ class ReviewEngine(ReviewPort):
                                       multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)))
             turn = self.runner.run_turn(TurnRequest(
                 cwd=str(review.sandbox_cwd), repo=str(review.child_wt), role="review", sandbox="cow",
-                prompt=json.dumps(envelope.to_dict(), ensure_ascii=False, indent=2),
+                prompt=dumps_strict(envelope.to_dict(), ensure_ascii=False, indent=2),
                 model=turn_policy.model, effort=turn_policy.effort, instructions=instructions, output_schema=schema,
                 multi_agent=envelope.multi_agent,
             ))

@@ -7,7 +7,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Protocol, Tuple
 
-from .json_strict import load_json_strict
+from .primitives.json_strict import loads_strict
+from .primitives.schema import check_keys, non_empty_str, str_tuple
 
 if TYPE_CHECKING:
     from .worktree_contract import BranchInstanceSnapshot
@@ -373,33 +374,6 @@ class SecurityGuardPort(Protocol):
     def resolve_turn_sandbox(self, req: TurnSandboxRequest) -> TurnSandboxPolicy: ...
 
 
-def _check_keys(value: Any, expected: set[str], field_name: str, *, optional: set[str] | None = None) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise ValueError(f"Invalid guard policy {field_name}: expected JSON object")
-    allowed = expected | (optional or set())
-    keys = set(value.keys())
-    if not expected.issubset(keys) or not keys.issubset(allowed):
-        raise ValueError(
-            f"Invalid guard policy {field_name}: expected {sorted(expected)}, optional {sorted(optional or ())}"
-        )
-    return value
-
-
-def _non_empty_str(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip() or value != value.strip() or "\x00" in value:
-        raise ValueError(f"Invalid guard policy {field_name}: expected trimmed non-empty string")
-    return value
-
-
-def _str_tuple(value: Any, field_name: str) -> Tuple[str, ...]:
-    if not isinstance(value, list) or not value:
-        raise ValueError(f"Invalid guard policy {field_name}: expected non-empty list")
-    items = tuple(_non_empty_str(item, f"{field_name}[]") for item in value)
-    if len(set(items)) != len(items):
-        raise ValueError(f"Invalid guard policy {field_name}: duplicate entries")
-    return items
-
-
 def _bool_value(value: Any, field_name: str) -> bool:
     if type(value) is not bool:
         raise ValueError(f"Invalid guard policy {field_name}: expected boolean")
@@ -414,19 +388,19 @@ def _access_value(value: Any, field_name: str) -> SandboxAccess:
 
 def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
     try:
-        data = load_json_strict(path.read_text(encoding="utf-8"), phase="guard_policy")
-    except Exception as exc:
+        data = loads_strict(path.read_bytes())
+    except (OSError, ValueError) as exc:
         raise ValueError(f"Failed to load guard policy {path}: {exc}") from exc
 
-    root = _check_keys(
+    root = check_keys(
         data,
         {"schema_version", "paths", "host_confirmation", "host_roles", "sandboxes", "rpc_roles"},
-        "root",
+        "guard policy root",
     )
     if type(root["schema_version"]) is not int or root["schema_version"] != GUARD_POLICY_VERSION:
         raise ValueError("Unsupported guard policy schema_version")
 
-    raw_paths = _check_keys(
+    raw_paths = check_keys(
         root["paths"],
         {
             "credential_roots",
@@ -437,21 +411,21 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
             "worker_readonly_roots",
             "worker_denied_roots",
         },
-        "paths",
+        "guard policy paths",
     )
     paths = GuardPathsPolicy(
-        credential_roots=_str_tuple(raw_paths["credential_roots"], "paths.credential_roots"),
-        credential_filenames=_str_tuple(raw_paths["credential_filenames"], "paths.credential_filenames"),
-        codex_sensitive_paths=_str_tuple(raw_paths["codex_sensitive_paths"], "paths.codex_sensitive_paths"),
-        codex_home_sensitive_entries=_str_tuple(
-            raw_paths["codex_home_sensitive_entries"], "paths.codex_home_sensitive_entries",
+        credential_roots=str_tuple(raw_paths["credential_roots"], "guard policy paths.credential_roots"),
+        credential_filenames=str_tuple(raw_paths["credential_filenames"], "guard policy paths.credential_filenames"),
+        codex_sensitive_paths=str_tuple(raw_paths["codex_sensitive_paths"], "guard policy paths.codex_sensitive_paths"),
+        codex_home_sensitive_entries=str_tuple(
+            raw_paths["codex_home_sensitive_entries"], "guard policy paths.codex_home_sensitive_entries",
         ),
-        runs_root=_non_empty_str(raw_paths["runs_root"], "paths.runs_root"),
-        worker_readonly_roots=_str_tuple(raw_paths["worker_readonly_roots"], "paths.worker_readonly_roots"),
-        worker_denied_roots=_str_tuple(raw_paths["worker_denied_roots"], "paths.worker_denied_roots"),
+        runs_root=non_empty_str(raw_paths["runs_root"], "guard policy paths.runs_root"),
+        worker_readonly_roots=str_tuple(raw_paths["worker_readonly_roots"], "guard policy paths.worker_readonly_roots"),
+        worker_denied_roots=str_tuple(raw_paths["worker_denied_roots"], "guard policy paths.worker_denied_roots"),
     )
 
-    raw_confirm = _check_keys(
+    raw_confirm = check_keys(
         root["host_confirmation"],
         {
             "ask_bbx",
@@ -462,54 +436,60 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
             "git_force_ask_subcommands",
             "release_rule_files",
         },
-        "host_confirmation",
+        "guard policy host_confirmation",
     )
     raw_flags = raw_confirm["force_ask_bbx_flags"]
     if not isinstance(raw_flags, dict) or not raw_flags:
         raise ValueError("Invalid guard policy host_confirmation.force_ask_bbx_flags: expected non-empty object")
     flags_map = {
-        _non_empty_str(cmd, "host_confirmation.force_ask_bbx_flags"): _str_tuple(
-            vals, f"host_confirmation.force_ask_bbx_flags.{cmd}",
+        non_empty_str(cmd, "guard policy host_confirmation.force_ask_bbx_flags"): str_tuple(
+            vals, f"guard policy host_confirmation.force_ask_bbx_flags.{cmd}",
         )
         for cmd, vals in raw_flags.items()
     }
     host_confirmation = HostConfirmationPolicy(
-        ask_bbx=_str_tuple(raw_confirm["ask_bbx"], "host_confirmation.ask_bbx"),
-        force_ask_bbx=_str_tuple(raw_confirm["force_ask_bbx"], "host_confirmation.force_ask_bbx"),
+        ask_bbx=str_tuple(raw_confirm["ask_bbx"], "guard policy host_confirmation.ask_bbx"),
+        force_ask_bbx=str_tuple(raw_confirm["force_ask_bbx"], "guard policy host_confirmation.force_ask_bbx"),
         force_ask_bbx_flags=MappingProxyType(flags_map),
-        release_scripts=_str_tuple(raw_confirm["release_scripts"], "host_confirmation.release_scripts"),
-        host_programs=_str_tuple(raw_confirm["host_programs"], "host_confirmation.host_programs"),
-        git_force_ask_subcommands=_str_tuple(
-            raw_confirm["git_force_ask_subcommands"], "host_confirmation.git_force_ask_subcommands",
+        release_scripts=str_tuple(raw_confirm["release_scripts"], "guard policy host_confirmation.release_scripts"),
+        host_programs=str_tuple(raw_confirm["host_programs"], "guard policy host_confirmation.host_programs"),
+        git_force_ask_subcommands=str_tuple(
+            raw_confirm["git_force_ask_subcommands"], "guard policy host_confirmation.git_force_ask_subcommands",
         ),
-        release_rule_files=_str_tuple(raw_confirm["release_rule_files"], "host_confirmation.release_rule_files"),
+        release_rule_files=str_tuple(
+            raw_confirm["release_rule_files"], "guard policy host_confirmation.release_rule_files",
+        ),
     )
 
-    raw_host_roles = _check_keys(
+    raw_host_roles = check_keys(
         root["host_roles"],
         {"squad_lead_bbx", "deputy_bbx", "coordinator_extra_bbx", "codex_subagent_bbx"},
-        "host_roles",
+        "guard policy host_roles",
     )
     host_roles = HostRolesPolicy(
-        squad_lead_bbx=_str_tuple(raw_host_roles["squad_lead_bbx"], "host_roles.squad_lead_bbx"),
-        deputy_bbx=_str_tuple(raw_host_roles["deputy_bbx"], "host_roles.deputy_bbx"),
-        coordinator_extra_bbx=_str_tuple(raw_host_roles["coordinator_extra_bbx"], "host_roles.coordinator_extra_bbx"),
-        codex_subagent_bbx=_str_tuple(raw_host_roles["codex_subagent_bbx"], "host_roles.codex_subagent_bbx"),
+        squad_lead_bbx=str_tuple(raw_host_roles["squad_lead_bbx"], "guard policy host_roles.squad_lead_bbx"),
+        deputy_bbx=str_tuple(raw_host_roles["deputy_bbx"], "guard policy host_roles.deputy_bbx"),
+        coordinator_extra_bbx=str_tuple(
+            raw_host_roles["coordinator_extra_bbx"], "guard policy host_roles.coordinator_extra_bbx",
+        ),
+        codex_subagent_bbx=str_tuple(raw_host_roles["codex_subagent_bbx"], "guard policy host_roles.codex_subagent_bbx"),
     )
 
-    raw_sandboxes = _check_keys(root["sandboxes"], set(_SANDBOX_MODES_SET), "sandboxes")
+    raw_sandboxes = check_keys(root["sandboxes"], set(_SANDBOX_MODES_SET), "guard policy sandboxes")
     sandboxes: dict[str, SandboxTemplatePolicy] = {}
     for name in VALID_SANDBOX_MODES:
-        entry = _check_keys(
+        entry = check_keys(
             raw_sandboxes[name],
             {"root_access", "cwd_access", "private_tmp", "network_access", "env_set"},
-            f"sandboxes.{name}",
+            f"guard policy sandboxes.{name}",
         )
         raw_env = entry["env_set"]
         if not isinstance(raw_env, dict):
             raise ValueError(f"Invalid guard policy sandboxes.{name}.env_set: expected JSON object")
         env_map = {
-            _non_empty_str(k, f"sandboxes.{name}.env_set"): _non_empty_str(v, f"sandboxes.{name}.env_set.{k}")
+            non_empty_str(k, f"guard policy sandboxes.{name}.env_set"): non_empty_str(
+                v, f"guard policy sandboxes.{name}.env_set.{k}",
+            )
             for k, v in raw_env.items()
         }
         sandboxes[name] = SandboxTemplatePolicy(
@@ -521,10 +501,10 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
             env_set=MappingProxyType(env_map),
         )
 
-    raw_rpc_roles = _check_keys(root["rpc_roles"], set(_TURN_ROLES_SET), "rpc_roles")
+    raw_rpc_roles = check_keys(root["rpc_roles"], set(_TURN_ROLES_SET), "guard policy rpc_roles")
     rpc_roles: dict[str, Mapping[str, RpcRoleSandboxPolicy]] = {}
     for role_name in VALID_TURN_ROLES:
-        role_block = _check_keys(raw_rpc_roles[role_name], {"sandboxes"}, f"rpc_roles.{role_name}")
+        role_block = check_keys(raw_rpc_roles[role_name], {"sandboxes"}, f"guard policy rpc_roles.{role_name}")
         raw_role_sandboxes = role_block["sandboxes"]
         if not isinstance(raw_role_sandboxes, dict) or not raw_role_sandboxes:
             raise ValueError(f"Invalid guard policy rpc_roles.{role_name}.sandboxes: expected non-empty object")
@@ -532,10 +512,10 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
         for sb_name, sb_raw in raw_role_sandboxes.items():
             if sb_name not in _SANDBOX_MODES_SET:
                 raise ValueError(f"Invalid guard policy rpc_roles.{role_name}.sandboxes.{sb_name}: unknown sandbox")
-            sb_entry = _check_keys(
+            sb_entry = check_keys(
                 sb_raw,
                 {"git_dir_access", "jj_dir_access", "allow_git_write", "allow_jj"},
-                f"rpc_roles.{role_name}.sandboxes.{sb_name}",
+                f"guard policy rpc_roles.{role_name}.sandboxes.{sb_name}",
                 optional={"graph_git_dir_access", "graph_jj_dir_access"},
             )
             git_dir_access = _access_value(

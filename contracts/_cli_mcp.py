@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
@@ -12,7 +11,7 @@ from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
-from .json_strict import load_json_strict
+from .primitives.json_strict import dumps_strict, load_json_strict
 from .model_policy import WORKER_REASONING_EFFORTS
 from vocab import BbxError
 
@@ -365,7 +364,7 @@ def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
         elif opt.flag == "--patch":
             _validate_mcp_slice(opt.flag, value, for_patch=True)
         try:
-            return json.dumps(value, ensure_ascii=False, allow_nan=False)
+            return dumps_strict(value, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError(f"{opt.flag} requires a JSON value") from exc
     if opt.file_operand:

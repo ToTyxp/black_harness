@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from functools import cache
 from glob import has_magic
-import json
 import os
 from pathlib import Path
 import shlex
@@ -19,7 +18,7 @@ from contracts.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest,
     SessionIdentity, SubagentLock, get_guard_policy,
 )
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import load_json_strict, loads_strict
 from contracts.worktree_contract import DELEGATION_WORKTREES_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id, parse_slice_id
@@ -137,7 +136,7 @@ def _inline_cli_args(command: ExtractedBbxCommand, repo: str) -> dict:
     args = {flag.removeprefix("--").replace("-", "_"): value for flag, value in command.options.items()}
     for key in ("slices", "patch", "protect", "allow"):
         if key in args and args[key] != "-":
-            args[key] = json.loads(args[key])
+            args[key] = loads_strict(args[key])
     if repo:
         args["repo"] = repo
     if command.subcommand in {"merge-main", "merge-branch"}:

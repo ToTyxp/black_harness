@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from errno import ELOOP
 from fnmatch import fnmatchcase
 from glob import has_magic, iglob
-import json
 import os
 from pathlib import Path
 import re
@@ -17,7 +16,7 @@ import unicodedata
 from contracts.guard_contract import (
     HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy, get_guard_policy,
 )
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import StrictJsonError, loads_strict
 from contracts.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
@@ -167,7 +166,7 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
                     break
                 if len(line) > TRANSCRIPT_MAX_RECORD_BYTES:
                     raise ValueError("Transcript entry exceeds its size limit")
-                record = json.loads(line)
+                record = loads_strict(line)
                 if not isinstance(record, dict):
                     raise ValueError("Invalid transcript entry")
                 kind = record.get("type")
@@ -344,8 +343,8 @@ def _local_denied_paths(config: Path, checkout: str, home: Path) -> set[str]:
     if len(raw) > APPROVAL_POLICY_MAX_BYTES:
         raise ValueError("Approval policy is too large")
     try:
-        settings = load_json_strict(raw.decode("utf-8"), phase="approval_policy")
-    except BbxError as exc:
+        settings = loads_strict(raw)
+    except StrictJsonError as exc:
         raise ValueError("Invalid approval policy") from exc
     roots = settings.get("deny_roots", []) if isinstance(settings, dict) else None
     if not isinstance(roots, list) or not all(isinstance(p, str) and p.strip() for p in roots):

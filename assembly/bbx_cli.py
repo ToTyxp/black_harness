@@ -6,7 +6,6 @@ from __future__ import annotations
 from argparse import ArgumentParser, Namespace
 from contextlib import nullcontext
 from dataclasses import asdict
-import json
 import math
 import os
 from pathlib import Path
@@ -30,7 +29,7 @@ from contracts.cli_contract import (
     CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
     extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
 from contracts.ledger_contract import FactEventInput
 from contracts.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.review_contract import ReviewRequest
@@ -151,7 +150,7 @@ def _emit(payload: Mapping[str, Any]) -> None:
             return [plain(item) for item in value]
         return value
 
-    sys.stdout.write(json.dumps(plain(payload), ensure_ascii=False) + "\n")
+    sys.stdout.write(dumps_strict(plain(payload), ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
 
@@ -636,7 +635,7 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
         "conversation": reply.conversation, "recipient": reply.recipient, "tier": args.tier,
         "relay_usage": dict(reply.usage), "relay_duration_ms": reply.duration_ms,
     }
-    report = json.loads(reply.report_json)
+    report = loads_strict(reply.report_json)
     details = {**metadata, "report": report}
     if report.get("error"):
         raise BbxError("lead", "LEAD_BLOCKED", str(report["error"]), details=details)

@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import load_json_strict
 from scripts.checks._common import Finding
 from scripts.checks.plugin_sources import sources
 from vocab import BbxError

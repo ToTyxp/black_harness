@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import re
@@ -23,7 +22,7 @@ from assembly.container import (
 from boxes.fact_ledger import iter_agy_events
 from contracts.cli_contract import normalize_host_mcp_tool
 from contracts.guard_contract import HostToolRequest
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
 from contracts.ledger_contract import FactEventInput
 from vocab import BbxError
 
@@ -56,8 +55,8 @@ def decode_bbx_result_json(raw: str, *, review: bool = False) -> tuple[dict[str,
     fallback = lines[-1:] if review else reversed(lines)
     for candidate in (body, *(line.strip() for line in fallback if line.strip().startswith("{"))):
         try:
-            obj = load_json_strict(candidate, phase="hook") if review else json.loads(candidate)
-        except (BbxError, ValueError):
+            obj = loads_strict(candidate)
+        except ValueError:
             continue
         if isinstance(obj, dict):
             return obj, exit_code
@@ -392,7 +391,7 @@ def main(argv: Sequence[str] | None = None, *, stdin_text: str | None = None, co
     try:
         args = parser.parse_args(argv)
     except SystemExit:
-        sys.stdout.write(json.dumps({"decision": "deny", "reason": "HOOK_FAIL_CLOSED: missing --event"}) + "\n")
+        sys.stdout.write(dumps_strict({"decision": "deny", "reason": "HOOK_FAIL_CLOSED: missing --event"}) + "\n")
         return 0
 
     rt = container or build_runtime()
@@ -400,7 +399,7 @@ def main(argv: Sequence[str] | None = None, *, stdin_text: str | None = None, co
     event: HookEvent = args.event
     if event == "PreToolUse":
         decision = handle_pre_tool_use(raw, rt)
-        sys.stdout.write(json.dumps(decision, ensure_ascii=False) + "\n")
+        sys.stdout.write(dumps_strict(decision, ensure_ascii=False) + "\n")
         sys.stdout.flush()
         return 0
     if event == "PostToolUse":

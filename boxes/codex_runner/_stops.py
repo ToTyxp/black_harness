@@ -7,9 +7,8 @@ import os
 from pathlib import Path
 import stat
 
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import loads_strict
 from contracts.runner_contract import PoolBinding, StopConfirmation
-from vocab import BbxError
 
 from .home import private_directory, write_private
 from .wire import MESSAGE_LIMIT, encode, valid_lease
@@ -45,7 +44,7 @@ def _read(path: Path):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > MESSAGE_LIMIT):
             return None
-        data = load_json_strict(stream.read(MESSAGE_LIMIT + 1).decode())
+        data = loads_strict(stream.read(MESSAGE_LIMIT + 1))
     return data
 
 
@@ -74,7 +73,7 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
         except FileNotFoundError:
             data = _read(config / "turn-starts" / path.name)
             check_exit = True
-    except (OSError, ValueError, BbxError):
+    except (OSError, ValueError):
         return unknown
     if not isinstance(data, dict) or not valid_lease(data.get("lease_id"), data.get("generation")):
         return unknown

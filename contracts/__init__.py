@@ -23,7 +23,7 @@ from .guard_contract import (
     SubagentRole,
     VerdictAction,
 )
-from .json_strict import load_json_strict
+from .primitives.json_strict import load_json_strict
 from .ledger_contract import (
     VALID_ACTIONS,
     VALID_ANOMALY_TYPES,

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, cast
+
+from .primitives.json_strict import loads_strict
+from .primitives.schema import check_keys, non_empty_str, str_tuple
 
 MODEL_POLICY_PATH = Path(__file__).resolve().parents[1] / "model-policy.json"
 _ROLES = {"worker", "review", "exec", "plan_audit"}
@@ -29,30 +31,14 @@ class ModelPolicy:
     roles: Mapping[str, RoleTurnPolicy]
 
 
-def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate model policy key: {key}")
-        result[key] = value
-    return result
-
-
-def _check_keys(value, keys, field):
-    if not isinstance(value, dict) or value.keys() != keys:
-        raise ValueError(f"Invalid model policy {field}: expected {sorted(keys)}")
-
-
 def _model(value: str | None) -> str | None:
-    if value is not None and (not isinstance(value, str) or not value or value != value.strip()):
-        raise ValueError(f"Invalid model: {value!r}")
-    return value
+    return None if value is None else non_empty_str(value, "model")
 
 
 def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
-    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-    _check_keys(data, {"schema_version", "reasoning_efforts", "worker_max_effort",
-                       "timeouts", "service_tiers", "service_tier_preference", "roles"}, "root")
+    data = loads_strict(path.read_bytes())
+    check_keys(data, {"schema_version", "reasoning_efforts", "worker_max_effort",
+                      "timeouts", "service_tiers", "service_tier_preference", "roles"}, "model policy root")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("Unsupported model policy schema_version")
     # The wire vocabulary and escalation order are fixed by the protocol.
@@ -64,7 +50,7 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         raise ValueError("Invalid worker_max_effort")
     worker_efforts = efforts[:efforts.index(cap) + 1]
 
-    _check_keys(data["timeouts"], {"turn_sec", "model_catalog_sec"}, "timeouts")
+    check_keys(data["timeouts"], {"turn_sec", "model_catalog_sec"}, "model policy timeouts")
     timeouts = {}
     for key, value in data["timeouts"].items():
         if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
@@ -74,15 +60,14 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     if data["service_tiers"] != ["ultrafast", "fast", "default", "flex"]:
         raise ValueError("Invalid service_tiers")
     tiers = tuple(data["service_tiers"])
-    preference = data["service_tier_preference"]
-    if (not isinstance(preference, list) or not preference or any(t not in tiers for t in preference)
-            or len(set(preference)) != len(preference)):
+    preference = str_tuple(data["service_tier_preference"], "service_tier_preference")
+    if any(t not in tiers for t in preference):
         raise ValueError("Invalid service_tier_preference")
 
-    _check_keys(data["roles"], _ROLES, "roles")
+    check_keys(data["roles"], _ROLES, "model policy roles")
     roles = {}
     for role, defaults in data["roles"].items():
-        _check_keys(defaults, {"model", "effort"}, role)
+        check_keys(defaults, {"model", "effort"}, f"model policy {role}")
         allowed = worker_efforts if role == "worker" else efforts
         effort = defaults["effort"]
         if (effort is not None or role != "exec") and effort not in allowed:
@@ -90,7 +75,7 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         model = _model(defaults["model"])
         if role == "plan_audit" and model is None:
             raise ValueError(f"Missing {role} model")
-        roles[role] = RoleTurnPolicy(model, effort, allowed, tuple(preference))
+        roles[role] = RoleTurnPolicy(model, effort, allowed, preference)
     return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), MappingProxyType(roles))
 
 
@@ -99,10 +84,6 @@ VALID_REASONING_EFFORTS = _POLICY.reasoning_efforts
 VALID_SERVICE_TIERS = _POLICY.service_tiers
 DEFAULT_TURN_TIMEOUT_SEC = _POLICY.timeouts["turn_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]
-
-
-def get_model_policy() -> ModelPolicy:
-    return _POLICY
 
 
 def get_role_policy(role: str) -> RoleTurnPolicy:

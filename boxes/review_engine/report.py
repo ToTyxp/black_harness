@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any
 
-from contracts.json_strict import load_json_strict
+from contracts.primitives.json_strict import load_json_strict
 from contracts.review_contract import ReviewReportSchemaSpec
 from vocab import BbxError
 

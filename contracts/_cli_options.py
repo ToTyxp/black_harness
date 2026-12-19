@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
-from .json_strict import load_json_strict
+from .primitives.json_strict import dumps_strict, load_json_strict
 from vocab import BbxError, parse_branch_ref
 
 _STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids")
@@ -102,7 +101,7 @@ def parse_bbx_subcommand_args(
     for flag in _STRING_LIST_OPTIONS:
         if flag in options:
             try:
-                options[flag] = json.dumps(parse_string_list_option(flag, options[flag]))
+                options[flag] = dumps_strict(parse_string_list_option(flag, options[flag]))
             except ValueError:
                 return None, []
     return options, positionals
