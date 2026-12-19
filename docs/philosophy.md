@@ -15,7 +15,7 @@ flowchart TB
     Vocab["极薄公共语汇核（Shared Vocabulary IR · vocab/）：强类型 ID · BbxError · 通用纯值词汇"]
 
     subgraph IRPlane["契约接缝平面（Contract / IR Plane · contracts/）"]
-        IR_Cap["能力契约 IR（cli · guard · worktree · runner）"]
+        IR_Cap["能力契约 IR（ports · guard · worktree · runner · review · lead）"]
         Bus["事件与事实账本 IR（ledger_contract 广播事实 / 旁路观测）"]
     end
 
@@ -47,15 +47,17 @@ flowchart TB
 
 只有 `assembly/` 认识全部黑盒。盒间禁止导入彼此的实现，能力调用走公开 Port，审计走事实账本，跨盒数据限不可变纯值与不透明 ID。测试与静态围栏留在盒外，单盒可独立重写。
 
-**共享原语有单一所有者**。`contracts/primitives/` 只收至少两个跨盒或跨层调用方共用的确定性编解码、原子 I/O、路径代数与 Schema 校验原语。仅依赖标准库、`vocab/` 与自身，禁止反向依赖领域契约。每项能力须配 AST 门禁阻止重复实现，单盒逻辑留在盒内。
+**契约只向下依赖**。`contracts/` 自底向上分为 `primitives`（确定性原语）、`policies`（三策略 Schema 与加载器）、`ports`（能力协议与不可变控制面数据）、`cli`（命令语法与 MCP 投影）。原语只依赖标准库、`vocab/` 与自身，至少两个跨盒或跨层调用方共用，AST 门禁保证单一所有者。单盒逻辑留在盒内。
 
-**最小传递口**。对外命令由 `contracts/cli_contract.py` 统一定义，MCP 按命令投影，宿主钩子只翻译事件。对模型统一走 `codex app-server` 官方协议和任务信封。新增能力先扩公开契约，禁止私读其他盒的存储或手抄方法白名单。
+**写所有权与保护围栏正交**。`ScopeAtom` 表达 `allow`，决定委派包含与并发互斥。`protect` 只减写权限，不能把禁写子树让给另一租约，否则一方创建同名祖先文件就能阻断另一方建目录。保护模式先分词再对字面量做 NFD + casefold，避免折叠拆散字符类成员。
+
+**最小传递口**。`contracts/cli/cli_contract.py` 统一定义命令，宿主钩子只翻译事件。模型走 `codex app-server` 官方协议和任务信封。新增能力先扩公开契约，禁私读邻盒存储或手抄方法白名单。
 
 ## 2. 留下核心思想，让更强的模型方便干事（软件工程版 Bitter Lesson）
 
 盒内用标准原语和显式调用，禁用隐式副作用或多层状态机弥补模型弱点。机械检查留在 `scripts/checks/`，模型演进时可独立调整，整盒重写仍以 `contracts/` 与 `tests/` 为准。
 
-未来更强的模型一秒就能看懂代码怎么跑，唯一猜不出的是**业务意图与踩过的物理暗雷**，因此用受控文档与 Git 历史留住核心思想且防上下文爆炸：能编译成 `scripts/checks/` 报错的规矩绝不堆成长散文；常驻门面（`AGENTS.md`、`docs/architecture.md`）受 `doc-budgets.json` 硬锁并保持 HEAD 独立可解；设计取舍归入 `.agents/notes/implemented/`，高诱惑暗雷归入 `.agents/notes/rejected/` 废案博物馆；逃逸事故逐篇归入 `docs/postmortem/` 并同变更焊成门禁；局部改动意图浓缩进 Git 提交微卡片供 `git blame` 追溯。
+受管文档保留业务意图与物理约束，常驻门面受 `doc-budgets.json` 限制并保持 HEAD 独立可解。设计取舍归 `.agents/notes/implemented/`，废案归 `.agents/notes/rejected/`，逃逸事故逐篇归 `docs/postmortem/` 并配门禁。局部改动意图随 Git 提交记录。
 
 **交接保留一手证据**。分支快照冻结目标、基准和保护范围，工兵与审查器按同一主次读取 `branch_goal`、`plan` 与最新 `prior_review`。各角色直接读取共享原件与根目录 `AGENTS.md`，不向审查器预填成果总结。写保护、基准与报告落点由运行时校验。提示词只给意图与判据，不复写策略阈值，仅阻断本次差异可证的 `P0/P1` 问题。回执压缩须保留裁决与取证依据，证据不全显式标明。
 
