@@ -91,6 +91,8 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             "contracts/ports/runner_contract.py", "contracts/cli/cli_contract.py", "contracts/cli/_cli_mcp.py",
             "contracts/primitives/__init__.py", "contracts/primitives/atomic_io.py",
             "contracts/primitives/json_strict.py", "contracts/primitives/schema.py",
+            "vocab/protocol.py", "contracts/primitives/runtime_env.py",
+            "contracts/ports/observer_contract.py", "contracts/cli/receipt_contract.py",
         ):
             entry = runtime / relative
             entry.parent.chmod(0o755)
@@ -104,6 +106,16 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             entry.parent.chmod(0o755)
             saved.rename(entry)
             entry.parent.chmod(0o555)
+
+    def test_release_requires_generated_observer_projection(self):
+        self._use_local_snapshot()
+        projection = self.snap_a / "bbx-observer/sidecars/bbx_observer/observer_projection.generated.mjs"
+        projection.parent.chmod(0o755)
+        projection.unlink()
+        projection.parent.chmod(0o555)
+        for rollback in (False, True):
+            with self.assertRaisesRegex(ValueError, "observer_projection.generated.mjs"):
+                validate_release_snapshot(self.snap_a, rollback=rollback)
 
     def test_rollback_rejects_python_in_observer(self) -> None:
         self._use_local_snapshot()

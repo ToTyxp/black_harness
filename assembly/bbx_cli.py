@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
 from contextlib import nullcontext
-from dataclasses import asdict, fields, is_dataclass
+from dataclasses import asdict, fields
 import math
 import os
 from pathlib import Path
@@ -26,10 +26,12 @@ from assembly.container import (
     occ_writer, record_codex_turn_event, record_rejection, safe_append_event,
 )
 from contracts.cli.cli_contract import (
-    CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
+    CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, MCP_OUTPUT_LIMIT_BYTES, build_bbx_parser, decode_bbx_namespace,
     extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
-from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
+from contracts.cli.receipt_contract import encode_cli_receipt
+from contracts.primitives.json_strict import load_json_strict, loads_strict
+from contracts.primitives.runtime_env import OutputProfile, clean_git_env, consume_output_profile
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewRequest
@@ -105,7 +107,7 @@ def _repo_head(repo: Path) -> str:
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
-            env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+            env=clean_git_env(),
             capture_output=True, text=True, check=True,
         )
     except (OSError, subprocess.CalledProcessError) as exc:
@@ -142,17 +144,12 @@ def _write_exec_output(path: Path, content: str) -> None:
         raise BbxError("exec", "OUTPUT_WRITE_FAILED", f"{path}: {exc}") from exc
 
 
-def _emit(payload: Mapping[str, Any]) -> None:
-    def plain(value: Any) -> Any:
-        if is_dataclass(value):
-            return {f.name: plain(getattr(value, f.name)) for f in fields(value)}
-        if isinstance(value, Mapping):
-            return {key: plain(item) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [plain(item) for item in value]
-        return value
-
-    sys.stdout.write(dumps_strict(plain(payload), ensure_ascii=False) + "\n")
+def _emit(payload: Mapping[str, Any], profile: OutputProfile, *, observer: bool = False) -> None:
+    frame = encode_cli_receipt(payload, profile)
+    # The sidecar also bounds direct CLI reads. Never present a partial snapshot as complete.
+    if observer and len(frame) > MCP_OUTPUT_LIMIT_BYTES:
+        raise BbxError("observer", "OBSERVER_OUTPUT_LIMIT_EXCEEDED", details={"evidence_incomplete": True})
+    sys.stdout.write(frame.decode("utf-8"))
     sys.stdout.flush()
 
 
@@ -541,7 +538,10 @@ def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
 
 def _handle_merge_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     started = time.monotonic()
-    res = _merge_payload(rt.occ.merge_branch(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup)))
+    receipt = rt.occ.merge_branch(args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup))
+    res = _merge_payload(receipt)
+    if receipt.merged_child is not None:
+        res["parent_after"] = receipt.merged_child.parent_after
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(
@@ -688,7 +688,8 @@ def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     if args.repo is not None:
         payload.update(rt.occ.status(args.repo, args.run_id, args.slice_id))
     if args.pool or args.repo is None:
-        payload["pool"] = asdict(rt.runner.read_pool_live_status())
+        pool = rt.runner.read_pool_live_status()
+        payload["pool"] = {**asdict(pool.to_public()), "reachable": pool.reachable}
     return payload, 0
 
 
@@ -725,9 +726,11 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         description="Headless BBX V10 sandboxed worker & OCC runtime",
         resolve_repo=False,
     )
+    profile: OutputProfile = "cli"
     rt = container
     args = None
     try:
+        profile = consume_output_profile()
         parsed = parser.parse_args(argv)
         try:
             args = decode_bbx_namespace(parsed)
@@ -738,7 +741,7 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         rt = container if container is not None else build_runtime()
         with nullcontext() if args.command in ("status", "exec") else occ_writer(rt.config_dir):
             payload, code = args.handler(rt, args)
-        _emit(payload)
+        _emit(payload, profile, observer=args.command == "status" and args.observer)
         return code
     except BbxError as exc:
         invalid_input = exc.code in {
@@ -749,10 +752,10 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         if args is None or invalid_input or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
             record_rejection(exc.code, ledger=rt.ledger if rt else None, exit_code=exc.exit_code or 1,
                              repo=str(getattr(args, "repo", "") or ""), budget=exc.phase == "budget")
-        _emit(exc.to_payload())
+        _emit(exc.to_payload(), profile)
         return exc.exit_code or 1
     except Exception as exc:
-        _emit({"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)})
+        _emit({"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)}, profile)
         return 1
 
 

@@ -49,6 +49,11 @@ function renderRows(id, rows, labelFor, detailFor, timeFor) {
   }
 }
 
+function formatScope(scope) {
+  if (!scope?.length) return '—';
+  return scope.slice(0, 3).join('、') + (scope.length > 3 ? ` 等 ${scope.length} 项` : '');
+}
+
 function renderLiveTurns(turns) {
   const list = byId('live-turns');
   list.replaceChildren();
@@ -132,11 +137,13 @@ async function refreshLedger() {
         ].join(' · '));
       renderRows('delegations', status.delegations ?? [],
         (row) => [[row.parent_branch, row.child_branch].filter(Boolean).join(' → '),
-          row.delegation_id, row.state].filter(Boolean).join(' · '),
+          row.delegation_id, row.generation == null ? '' : `第 ${row.generation} 代`, row.state].filter(Boolean).join(' · '),
         (row) => [
-          `写入范围 X：${row.write_scope || '—'}`,
+          `写入范围 X：${formatScope(row.write_scope)}`,
           `在途子工兵 ${row.open_child_leases ?? '—'}（其中 UNKNOWN ${row.unknown_child_leases ?? '—'}）`,
           `冻结草稿 SHA：${row.frozen_draft_sha || '—'}`,
+          `合并 OID：${row.merged_oid || '—'}`,
+          `接管 OID：${row.takeover_oid || '—'}`,
         ].join(' · '));
       renderRows('leases', status.leases ?? [],
         (row) => [row.branch, row.run_id, row.slice_id, row.lease_id,

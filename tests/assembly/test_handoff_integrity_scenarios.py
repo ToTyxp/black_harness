@@ -15,11 +15,13 @@ from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _delivery, _git
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, MCP_OUTPUT_LIMIT_BYTES, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
 from contracts.ports.ledger_contract import FactEventInput
-from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation
-from contracts.ports.worktree_contract import LeaseTicket, ObserverRun, ObserverWorktreeStatus, TicketBinding, WorktreeOccPort
+from contracts.ports.runner_contract import CodexRunnerPort, PoolLiveSnapshot, StopConfirmation
+from contracts.ports.worktree_contract import (
+    LeaseTicket, ObserverDelegation, ObserverMerge, ObserverRun, ObserverWorktreeStatus, TicketBinding, WorktreeOccPort,
+)
 from scripts.checks import check_handoff_contracts
 from tests.assembly import test_bbx_mcp
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, release_snapshot
@@ -214,6 +216,7 @@ class ChildReviewScenarios(_HandoffBase):
             merged = self.cli("merge-branch", child, tip)
             self.assertEqual(merged["main_after"], tip)
             self.assertTrue(merged["merged_child"]["review_passed"])
+            self.assertEqual(merged["parent_after"], merged["merged_child"]["parent_after"])
             if child == RIGHT:
                 self.assertEqual(merged["main_before"], tip)
                 self.assertEqual(self.trunk_status(), "UNREVIEWED")
@@ -353,16 +356,16 @@ class WorkerAndTransportScenarios(_HandoffBase):
         self.assertEqual(log.read_bytes(), b"")
 
     def test_hi_s5_stdio_rejects_upgrade_and_rollback_until_reconnect(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "12.0")
-        old_bridge = self.tmp / "bridge_11_1.py"
+        self.assertEqual(CLI_CONTRACT_VERSION, "13.0")
+        old_bridge = self.tmp / "bridge_12_0.py"
         old_bridge.write_text(
             "import runpy, sys\n"
             f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
             "from contracts.cli import cli_contract\n"
-            "cli_contract.CLI_CONTRACT_VERSION = '11.1'\n"
+            "cli_contract.CLI_CONTRACT_VERSION = '12.0'\n"
             "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
         )
-        for entry, bridge, runtime in ((old_bridge, "11.1", "12.0"), (test_bbx_mcp.BRIDGE, "12.0", "11.1")):
+        for entry, bridge, runtime in ((old_bridge, "12.0", "13.0"), (test_bbx_mcp.BRIDGE, "13.0", "12.0")):
             with self.subTest(bridge=bridge, runtime=runtime):
                 binary = test_bbx_mcp.StdioMcpTests.fake_runtime(self.tmp / runtime, "b", version=runtime)
                 env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
@@ -401,15 +404,17 @@ class WorkerAndTransportScenarios(_HandoffBase):
             ("submit", submit, {"tickets": identities, "lease_index_warning": "PermissionError",
                                 "job_host_diag_warning": "JOB_HOST_DIAG_UNAVAILABLE",
                                 "request_id": request_id, "replayed": True}),
-            ("merge_branch", {**branch, "verified_sha": tip}, {"verified_sha": tip, "main_after": landing}),
+            ("merge_branch", {**branch, "verified_sha": tip},
+             {"verified_sha": tip, "main_after": landing, "parent_after": landing}),
             ("exec", {"prompt_text": "inspect"}, {"head_drifted": True, "repo_head_sha": tip, "out": "/output"}),
             ("wait", branch, {"state": "ABSORBED", "landed_oid": landing, "request_id": request_id}),
         ]
         with mcp_session(test_bbx_mcp.BRIDGE, env) as session:
             def transmit(command, args, receipt, *, incomplete):
-                raw = json.dumps(receipt)
-                self.assertGreater(len(raw), 1 << 20)
-                (self.tmp / "receipt.json").write_text(raw)
+                self.assertGreater(len(json.dumps(receipt)), 1 << 20)
+                frame = encode_cli_receipt(receipt, "mcp")
+                self.assertLessEqual(len(frame), 1 << 20)
+                (self.tmp / "receipt.json").write_bytes(frame)
                 session.call("bbx_" + command, repo=str(self.repo), **args)
                 result = session.receive()["result"]
                 body = result["content"][0]["text"]
@@ -425,20 +430,19 @@ class WorkerAndTransportScenarios(_HandoffBase):
                 with self.subTest(command=command):
                     expected = {**fields, "instance_id": "instance", "contract_version": CLI_CONTRACT_VERSION}
                     receipt = {"ok": True, "details": {"verdict": "PASS", "text": "x" * (1 << 20)}, **expected}
-                    if command == "submit":
-                        receipt["tickets"] = [{"binding": {"state": "nested", "text": "}" * 12000}, **identity}
-                                              for identity in identities]
                     if command == "merge_branch":
-                        receipt["merged_child"] = {"merge_parents": [self.base, tip]}
+                        receipt["merged_child"] = {"parent_after": landing, "merge_parents": [self.base, tip]}
                     data = transmit(command, args, receipt, incomplete=command == "review")
-                    self.assertEqual({key: data[key] for key in expected}, expected)
+                    if command == "review":
+                        self.assertEqual(data["out_path"], fields["out_path"])
+                        self.assertEqual(data["verdict"], fields["verdict"])
+                    else:
+                        self.assertEqual({key: data[key] for key in expected}, expected)
 
-            oversized = [{**identities[0], "lease_id": f"l{i}", "slice_id": "x" * 6000} for i in range(180)]
-            for fields in ({"request_id": request_id}, {}):
-                with self.subTest(receipt_has_id=bool(fields)):
-                    data = transmit("submit", submit, {"tickets": oversized, "ok": True, **fields}, incomplete=True)
-                    self.assertEqual(data["request_id"], request_id)
-                    self.assertNotIn("tickets", data)
+            oversized = {"ok": True, "request_id": request_id, "future_control": "x" * (1 << 20)}
+            data = transmit("submit", submit, oversized, incomplete=True)
+            self.assertEqual(data["request_id"], request_id)
+            self.assertNotIn("future_control", data)
 
 
 class ObserverAndReleaseScenarios(_HandoffBase):
@@ -460,7 +464,11 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         ))
         self.assertEqual(calls, [[str(binary), "status", str(workspace), "--observer"],
                                  [str(binary), "status", "--pool"]])
-        return status, live
+        expected = self._local_bbx(self.runtime, "status", str(workspace), "--observer")
+        self.assertIs(expected.pop("ok"), True)
+        self.assertEqual(expected.pop("contract_version"), CLI_CONTRACT_VERSION)
+        self.assertEqual(status, {"ok": True, "status": expected})
+        return status["status"], live
 
     def event(self, workspace):
         return self.runtime.ledger.append_event(FactEventInput(
@@ -487,6 +495,23 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         with patch.object(self.runtime.occ, "observer_status", return_value=ObserverWorktreeStatus(runs=(run,))):
             status = self.cli("status", "--observer")
         self.assertEqual(status["runs"], [asdict(run)])
+
+    def test_observer_rejects_oversized_rows_without_emitting_partial_data(self):
+        goal = "界" * (MCP_OUTPUT_LIMIT_BYTES // 3 + 1)
+        scope = ("src/" + "a" * 100,) * 10000
+        delegation = ObserverDelegation("d", 1, "feat/a", "feat/b", "ACTIVE", scope, None, None, None, 0, 0)
+        for snapshot in (
+            ObserverWorktreeStatus(runs=(ObserverRun("r", goal, 0, 1, "run_active", "2026-01-01"),)),
+            ObserverWorktreeStatus(merges=(ObserverMerge("2026-01-01", run_ids=("r" * 100,) * 11000),)),
+            ObserverWorktreeStatus(delegations=(delegation,)),
+        ):
+            with patch.object(self.runtime.occ, "observer_status", return_value=snapshot):
+                failure = self.cli("status", "--observer", expected_code=1)
+            self.assertIs(failure["ok"], False)
+            self.assertIs(failure["evidence_incomplete"], True)
+            self.assertEqual(failure["code"], "OBSERVER_OUTPUT_LIMIT_EXCEEDED")
+            self.assertTrue({"runs", "merges", "delegations"}.isdisjoint(failure))
+            self.assertLessEqual(len(encode_cli_receipt(failure)), MCP_OUTPUT_LIMIT_BYTES)
 
     def test_hi_s6_observer_matches_both_worktrees_and_isolates_bad_records(self):
         plain = self.tmp / "plain"
@@ -525,6 +550,20 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
             with self.subTest(extra=extra):
                 self.cli("status", *extra, "--observer", expected_code=2)
 
+    def test_pool_exposes_only_public_turn_fields_and_reachability(self):
+        snapshot = PoolLiveSnapshot(
+            running=True, pid=123, snapshot_root="/private", error="secret", active_turns=1,
+            live_turns=({"session_id": "session", "step_count": 3, "lease_id": "private",
+                         "pool_instance_id": "private", "last_tool_kind": {"secret": True}},),
+        )
+        with patch.object(self.runtime.runner, "read_pool_live_status", return_value=snapshot):
+            pool = self._local_bbx(self.runtime, "status", "--pool")["pool"]
+        public = json.loads(json.dumps(asdict(snapshot.to_public())))
+        self.assertEqual(pool, {**public, "reachable": True})
+        self.assertEqual(pool["live_turns"][0]["step_count"], 3)
+        self.assertNotIn("private", json.dumps(pool))
+        self.assertNotIn("secret", json.dumps(pool))
+
     def test_hi_s6_locked_pool_without_socket_is_unreachable_in_cli_and_sidecar(self):
         snapshot = self.enterContext(release_snapshot())
         lock = self.cfg_dir / LOCK
@@ -532,9 +571,9 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         with lock.open("rb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             pool = self._local_bbx(self.runtime, "status", "--pool")["pool"]
-            self.assertEqual((pool["running"], pool["reachable"], pool["error"]), (False, False, "pool_unreachable"))
-            status, live = self.sidecar(snapshot, self.repo)
-            self.assertEqual(status, {"ok": True, "status": self.cli("status", "--observer")})
+            self.assertEqual((pool["running"], pool["reachable"]), (False, False))
+            self.assertNotIn("error", pool)
+            _, live = self.sidecar(snapshot, self.repo)
             self.assertEqual(live, {"ok": False, "error": "POOL_UNREACHABLE"})
         self.assertTrue(self._local_bbx(self.runtime, "status", "--pool")["pool"]["reachable"])
 
@@ -630,7 +669,7 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         # Use the same live app-server schema exports and wire exchange as the contract exam.
         test_codex_protocol_schema.CodexProtocolSchemaTest("test_protocol").debug()
 
-    def test_hi_s8_handoff_fence_accepts_repository_and_identifies_five_violations(self):
+    def test_hi_s8_handoff_fence_accepts_repository_and_identifies_four_violations(self):
         # Time the first scan in a fresh interpreter, excluding interpreter startup.
         script = """
 import json
@@ -668,15 +707,12 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
             "def read(rt: RuntimeContainer):\n    return rt.service.read().get('ok')\n"
         )
         (root / "boxes/observer_ui/private.py").touch()
-        mcp = "assembly/bbx_mcp.py"
-        (root / mcp).write_text((REPO_ROOT / mcp).read_text().replace('"verdict"', '"removed"'))
         findings = check_handoff_contracts.scan_repository(root)
         expected = {
             "assembly/container.py": "SamplePort.undeclared",
             "assembly/read.py": "worktree_occ",
             "assembly/receipt.py": "typed receipt ReadReceipt",
             "boxes/observer_ui/private.py": "zero Python",
-            mcp: "verdict",
         }
         self.assertCountEqual([issue.file for issue in findings], expected)
         for issue in findings:
@@ -693,8 +729,7 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
             self.assertFalse(path.stat().st_mode & 0o222, path)
         event = self.event(self.repo)
         status, live = self.sidecar(snapshot, self.repo)
-        self.assertEqual(status, {"ok": True, "status": self.cli("status", "--observer")})
-        self.assertEqual([row["event_id"] for row in status["status"]["events"]], [event])
+        self.assertEqual([row["event_id"] for row in status["events"]], [event])
         self.assertTrue(live["ok"], live)
         self.assertIs(live["pool"]["running"], False)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit Port bindings, private storage and bounded receipts without importing runtime modules."""
+"""Audit Port bindings, private storage and typed receipts without importing runtime modules."""
 
 import argparse
 import ast
@@ -18,23 +18,9 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[2]
-_MCP = "assembly/bbx_mcp.py"
 _OBSERVER = "boxes/observer_ui/"
 _FIX = "align assembly and the box implementation with the public Port"
 _FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
-_RESULT_EVIDENCE = {
-    "verdict", "intent_aligned", "reviewed_sha", "verified_sha", "out_path", "out",
-    "state", "landed_oid", "request_id", "instance_id", "contract_version", "round", "tickets",
-}
-_COMMAND_EVIDENCE = {
-    "delegate": {"ok", "delegation_id", "generation", "state", "child_branch", "lock_header",
-                 "frozen_draft_sha", "merged_oid", "takeover_oid"},
-    "review": {"review_mode", "repo_head_sha", "head_drifted"},
-    "exec": {"repo_head_sha", "head_drifted"},
-    "submit": {"lease_index_warning", "job_host_diag_warning", "replayed"},
-    "merge-main": {"main_after"},
-    "merge-branch": {"main_after"},
-}
 # Separate literal prefixes so the regex engine can skip unrelated text.
 _STORAGE = (
     ("worktree_occ", (".git",), re.compile(r"""\.git(?:/|["']\s*\)?\s*[/,+]\s*["'])bbx\b""")),
@@ -96,26 +82,6 @@ def _check_signature(public, actual):
             actual.bind(*args, **{p.name: None for p in keywords})
 
 
-def _top_level_tree(source, file, pattern):
-    # Patterns start with a literal newline for fast search, including line one.
-    if file == _MCP and ";" in source:
-        # A later statement on a line can replace a metadata set.
-        return _declarations(source, file)
-    chunks, end = [], 0
-    for match in pattern.finditer("\n" + source):
-        start = match.start()
-        if file == _MCP and (source.count('"""', end, start) % 2 or source.count("'''", end, start) % 2):
-            # An apparent assignment inside a multiline string is data.
-            return ast.parse(source, file)
-        chunks.extend(("\n" * source.count("\n", end, start), match[0][1:]))
-        end = match.end() - 1
-    try:
-        return ast.parse("".join(chunks), file)
-    except SyntaxError:
-        # A continuation or multiline literal can extend to column zero.
-        return _declarations(source, file)
-
-
 # Classes without bases cannot declare a Protocol. Only their decorators
 # and names matter for receipt discovery.
 _PLAIN_CLASS = re.compile(r"^(class \w+:)[ \t]*\n((?:[ \t][^\n]*\n|\n)+)", re.M)
@@ -143,7 +109,7 @@ def _contract_ports(source, file, receipts, returns):
     return ports
 
 
-# Signature and metadata checks only need declarations. Preserve line numbers,
+# Signature checks only need declarations. Preserve line numbers,
 # decorators, bases and aliases when eliding indented function bodies.
 _BODY = re.compile(r"^((?P<indent>    |)(?:async )?def \w+\([^\n]*?(?:\n(?P=indent)[ \t)][^\n]*?)*?:)"
                    r"[ \t]*(?:#[^\n]*)?\n((?:(?P=indent)[ \t][^\n]*\n|\n)+)", re.M)
@@ -151,7 +117,6 @@ _RUNTIME_NAME = re.compile(r"\b(?:rt|runtime|container)\b")
 _RUNTIME_ACCESS = re.compile(r"(?:rt|runtime|container)\s*\.")
 _IMPORT_ALIAS = re.compile(r"\b(\w+)\s+as\s+(\w+)")
 _ASSIGNMENT_BLOCK = r"\w+[ \t]*[:=][^\n]*(?:\n[ \t#)}\]][^\n]*|(?=\n\n)\n)*"
-_ASSIGNMENT = re.compile(r"\n" + _ASSIGNMENT_BLOCK)
 _BINDING = re.compile(r"(?:^|[;:])[ \t]*" + _ASSIGNMENT_BLOCK, re.M)
 
 
@@ -478,45 +443,6 @@ def _assembly(files, ports, types, issues, receipts, returns):
         scan(tree, runtime_names.copy())
 
 
-def _mcp_findings(tree):
-    sets, commands = {}, {}
-
-    def keys(node):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return {node.value}
-        if isinstance(node, ast.Name):
-            return sets.get(node.id, set())
-        if isinstance(node, ast.Call) and _name(node.func) in ("set", "frozenset") and node.args:
-            return keys(node.args[0])
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-            return keys(node.left) | keys(node.right)
-        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-            return set().union(*(keys(item) for item in node.elts))
-        if isinstance(node, ast.Starred):
-            return keys(node.value)
-        return set()
-
-    for stmt in tree.body:
-        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
-            name = _name(stmt.targets[0] if isinstance(stmt, ast.Assign) else stmt.target)
-            if name == "_COMMAND_METADATA":
-                commands.clear()
-                if isinstance(stmt.value, ast.Dict):
-                    for key, value in zip(stmt.value.keys, stmt.value.values):
-                        if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                            commands[key.value] = (value.lineno, keys(value))
-            elif name:
-                sets[name] = keys(stmt.value)
-
-    fix = "retain verdict and handoff evidence in the bounded receipt projection"
-    if missing := _RESULT_EVIDENCE - sets.get("_RESULT_METADATA", set()):
-        yield Finding(_MCP, 1, f"MCP _RESULT_METADATA missing handoff keys: {sorted(missing)}", fix)
-    for command, required in _COMMAND_EVIDENCE.items():
-        line, retained = commands.get(command, (1, set()))
-        if missing := required - retained:
-            yield Finding(_MCP, line, f"MCP _COMMAND_METADATA[{command!r}] missing handoff keys: {sorted(missing)}", fix)
-
-
 _LITERALS = re.compile(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*(["'][^"'\n]+["'])\s*;""")
 _LAUNCH = re.compile(r"\b(exec(?:File)?|spawn|fork|queryJSON)(?:Sync|Async)?\s*\(\s*([^,\n]+)")
 _BBX_PATH = re.compile(r"""["'`](?:[^"'`]*/)?bbx["'`]""")
@@ -649,9 +575,6 @@ def _scan_repository(root: Path) -> list[Finding]:
             if present or any(m.start() == 0 or source[m.start() - 1] not in "'\""
                               for m in _RUNTIME_ACCESS.finditer(source)):
                 trees[file] = _assembly_tree(source, file, present)
-            if file == _MCP:
-                metadata = trees.get(file) or _top_level_tree(source, file, _ASSIGNMENT)
-                issues.extend(_mcp_findings(metadata))
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
     _assembly(trees, ports, types, issues, receipts, returns)

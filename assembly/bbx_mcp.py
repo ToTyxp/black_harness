@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import ast
-from contextlib import ExitStack
 from functools import partial
-from mmap import ACCESS_READ, mmap
 import os
 from pathlib import Path
 import re
@@ -14,10 +12,9 @@ import selectors
 import signal
 import subprocess
 import sys
-from tempfile import TemporaryFile
 from threading import Event, Lock, Thread, current_thread
 from time import monotonic, sleep
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -27,7 +24,6 @@ from contracts.cli.cli_contract import (
     MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS,
     MCP_CHILD_TERM_GRACE_SEC,
     MCP_IO_POLL_SEC,
-    MCP_METADATA_VALUE_BYTES as _METADATA_VALUE_BYTES,
     MCP_OUTPUT_LIMIT_BYTES as _OUTPUT_LIMIT,
     MCP_PREVIEW_BYTES as _PREVIEW_BYTES,
     MCP_SHUTDOWN_GRACE_SEC,
@@ -36,32 +32,15 @@ from contracts.cli.cli_contract import (
     mcp_args_to_cli_argv,
     subcommand_from_mcp_tool,
 )
-from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict, scan_object_fields
+from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
+from contracts.primitives.runtime_env import resolve_runtime_bin_override
 from vocab import BbxError
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-_RESULT_METADATA = frozenset({
-    "ok", "exit_code", "preflight_event_id", "run_id", "child_wt", "head_sha", "branch",
-    "reason", "code", "error", "summary", "request_id", "lease_id", "ticket", "tickets",
-    "instance_id", "contract_version", "verdict", "intent_aligned", "verified_sha",
-    "reviewed_sha", "state", "landed_oid", "round", "out", "out_path",
-})
-_COMMAND_METADATA = {
-    "delegate": {"ok", "delegation_id", "generation", "state", "child_branch", "lock_header",
-                 "frozen_draft_sha", "merged_oid", "takeover_oid"},
-    "review": {"review_mode", "repo_head_sha", "head_drifted"},
-    "exec": {"repo_head_sha", "head_drifted"},
-    "submit": {"lease_index_warning", "job_host_diag_warning", "replayed"},
-    "merge-main": {"main_after"},
-    "merge-branch": {"main_after"},
-}
-_TICKET_IDENTITY = ("lease_id", "run_id", "slice_id", "state", "generation")
-_JSON_TOKEN = re.compile(rb'[{\[}\],:"]')
-_JSON_STRING_TOKEN = re.compile(rb'\\.|"', re.DOTALL)
 
 
 def _runtime_bin() -> Path:
-    if override := os.environ.get("BBX_RUNTIME_BIN"):
+    if override := resolve_runtime_bin_override():
         candidate = Path(override).expanduser()
     else:
         root = Path(__file__).resolve().parents[1]
@@ -124,132 +103,13 @@ def _stop_child(child: subprocess.Popen) -> None:
     child.wait()
 
 
-def _json_delimiters(data: mmap, start: int, end: int) -> Iterator[tuple[bytes, int]]:
-    """Scan structural JSON punctuation without loading the strings between it."""
-    position = start
-    while match := _JSON_TOKEN.search(data, position, end):
-        position = match.end()
-        if match[0] != b'"':
-            yield match[0], match.start()
-            continue
-        for token in _JSON_STRING_TOKEN.finditer(data, position, end):
-            if token[0] == b'"':
-                position = token.end()
-                break
-        else:
-            return
-
-
-def _members(data: mmap, start: int, end: int) -> Iterator[tuple[str | None, int, int]]:
-    """Yield direct object fields or array elements as byte ranges."""
-    depth = 0
-    key = None
-    for token, offset in _json_delimiters(data, start, end):
-        if depth == 0:
-            if token not in (b"{", b"["):
-                break
-            field_start = value_start = offset + 1
-        elif depth == 1:
-            if token == b":":
-                if offset - field_start <= _METADATA_VALUE_BYTES:
-                    key = loads_strict(data[field_start:offset])
-                value_start = offset + 1
-            elif token in (b",", b"}", b"]"):
-                if (key is not None or offset - value_start > _METADATA_VALUE_BYTES
-                        or data[value_start:offset].strip()):
-                    yield key, value_start, offset
-                field_start = value_start = offset + 1
-                key = None
-        if token in (b"{", b"["):
-            depth += 1
-        elif token in (b"}", b"]"):
-            depth -= 1
-            if depth == 0:
-                return
-    raise ValueError("Incomplete JSON container")
-
-
-def _compact_tickets(data: mmap, start: int, end: int) -> list[dict[str, Any]]:
-    tickets = []
-    remaining = _OUTPUT_LIMIT
-    for _, left, right in _members(data, start, end):
-        identity = {}
-        for key, first, last in _members(data, left, right):
-            if key in _TICKET_IDENTITY and last - first <= _METADATA_VALUE_BYTES:
-                identity[key] = loads_strict(data[first:last])
-        if len(identity) != len(_TICKET_IDENTITY):
-            raise ValueError("Incomplete ticket identity")
-        remaining -= len(dumps_strict(identity, separators=(",", ":"))) + 1
-        if remaining < 0:
-            raise ValueError("Ticket identities exceed the output limit")
-        tickets.append(identity)
-    return tickets
-
-
-def _bounded_json(data: mmap, code: int, command: str, request_id: str | None) -> tuple[str, bool]:
-    """Keep command evidence ahead of diagnostics when the receipt is oversized."""
-    result: dict[str, Any] = {"ok": code == 0, "exit_code": code, "truncated": True}
-    failure = {**result, "ok": False, "evidence_incomplete": True}
-
-    def encode(payload: dict[str, Any]) -> str:
-        return dumps_strict(payload, separators=(",", ":"))
-
-    def keep_request_id(value: Any) -> bool:
-        # Reserve the complete replay key even if only the failure receipt fits.
-        if not isinstance(value, str) or not value.strip():
-            return False
-        if len(encode({**failure, "request_id": value})) > _OUTPUT_LIMIT:
-            return False
-        result["request_id"] = failure["request_id"] = value
-        return True
-
-    fields = _RESULT_METADATA.union(_COMMAND_METADATA.get(command, ()))
-    incomplete = request_id is not None and not keep_request_id(request_id)
-    try:
-        for field, (start, end) in scan_object_fields(data, fields).items():
-            try:
-                if field == "request_id":
-                    if end - start > _OUTPUT_LIMIT or not keep_request_id(loads_strict(data[start:end])):
-                        incomplete = True
-                elif end - start <= _METADATA_VALUE_BYTES:
-                    value = loads_strict(data[start:end])
-                    if field not in ("ok", "exit_code") or type(value) is type(result[field]):
-                        result[field] = value
-                elif field == "tickets":
-                    result[field] = _compact_tickets(data, start, end)
-                elif field in {"reason", "code", "error", "summary"}:
-                    fragment = data[start:start + _METADATA_VALUE_BYTES]
-                    result[field] = fragment.decode("utf-8", errors="ignore").lstrip().removeprefix('"')
-                else:
-                    incomplete = True
-            except (ValueError, RecursionError):
-                # Keep scanning for request_id even after a ticket overflow.
-                incomplete = True
-    except (OSError, ValueError, RecursionError):
-        incomplete = True
-
-    incomplete = incomplete or result.get("verdict") == "ISSUES_FOUND"
-    if incomplete:
-        result.update(ok=False, evidence_incomplete=True)
-    result["raw_preview"] = data[:_PREVIEW_BYTES].decode("utf-8", errors="replace")
-    output = encode(result)
-    if len(output) <= _OUTPUT_LIMIT:
-        return output, incomplete
-    for key in ("raw_preview", "summary", "reason", "error", "code"):
-        result.pop(key, None)
-    output = encode(result)
-    if len(output) <= _OUTPUT_LIMIT:
-        return output, incomplete
-    result.pop("tickets", None)
-    result.update(ok=False, evidence_incomplete=True)
-    output = encode(result)
-    return (output if len(output) <= _OUTPUT_LIMIT else encode(failure)), True
+class _OutputLimitExceeded(Exception):
+    pass
 
 
 def _capture(
     target: Path, argv: list[str], payload: str | None, cancelled: Event, deadline: float,
-    *, request_id: str | None = None,
-) -> tuple[int, str, str, bool]:
+) -> tuple[int, str, str]:
     if cancelled.is_set():
         raise ValueError("BBX tool call cancelled")
     command = [str(target)]
@@ -262,10 +122,9 @@ def _capture(
         stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "BBX_OUTPUT_PROFILE": "mcp"},
         start_new_session=True,
-    ) as child, selectors.DefaultSelector() as selector, ExitStack() as capture_files:
-        json_output = None
+    ) as child, selectors.DefaultSelector() as selector:
         try:
             selector.register(child.stdout, selectors.EVENT_READ, stdout)
             selector.register(child.stderr, selectors.EVENT_READ, stderr)
@@ -300,58 +159,46 @@ def _capture(
                             selector.unregister(key.fileobj)
                             key.fileobj.close()
                     else:
-                        chunk = os.read(key.fd, 65536)
-                        if chunk:
-                            buffer = key.data
-                            if buffer is stdout and json_output is not None:
-                                json_output.write(chunk)
-                            elif len(buffer) <= _OUTPUT_LIMIT:
-                                limit = _OUTPUT_LIMIT + 1 - len(buffer)
-                                buffer.extend(chunk[:limit])
-                                if buffer is stdout and len(buffer) > _OUTPUT_LIMIT:
-                                    json_output = capture_files.enter_context(TemporaryFile())
-                                    json_output.write(buffer)
-                                    json_output.write(chunk[limit:])
-                        else:
+                        buffer = key.data
+                        room = _OUTPUT_LIMIT + 1 - len(buffer)
+                        chunk = os.read(key.fd, min(room, 65536) if buffer is stdout else 65536)
+                        if not chunk:
                             selector.unregister(key.fileobj)
+                            continue
+                        buffer.extend(chunk[:room])
+                        if buffer is stdout and len(buffer) > _OUTPUT_LIMIT:
+                            raise _OutputLimitExceeded
         except BaseException:
             _stop_child(child)
             raise
 
-        if json_output is not None:
-            json_output.flush()
-            with mmap(json_output.fileno(), 0, access=ACCESS_READ) as data:
-                bounded_stdout, incomplete = _bounded_json(data, code, argv[0], request_id)
-                # Preserve bounded plain-text diagnostics from failed commands.
-                if code and incomplete and not stdout.lstrip().startswith((b"{", b"[")):
-                    bounded_stdout = None
-        else:
-            bounded_stdout, incomplete = None, False
-
-    def decode(buffer: bytearray, stream: str) -> str:
-        result = buffer[:_OUTPUT_LIMIT].decode("utf-8", errors="replace")
-        if len(buffer) > _OUTPUT_LIMIT:
-            result += f"\n[BBX {stream} truncated at {_OUTPUT_LIMIT} bytes]"
-        return result
-
-    if bounded_stdout is not None:
-        output = bounded_stdout
-    elif len(stdout) > _OUTPUT_LIMIT:
-        output = decode(stdout, "stdout")
-    else:
-        try:
-            output = stdout.decode("utf-8")
-        except UnicodeDecodeError:
-            # Never parse a receipt repaired with replacement characters.
-            output, incomplete = "", True
-    return code, output, decode(stderr, "stderr"), incomplete
+    diagnostic = stderr[:_OUTPUT_LIMIT].decode("utf-8", errors="replace")
+    if len(stderr) > _OUTPUT_LIMIT:
+        diagnostic += f"\n[BBX stderr truncated at {_OUTPUT_LIMIT} bytes]"
+    try:
+        output = stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        # Never parse a receipt repaired with replacement characters.
+        output = ""
+    return code, output, diagnostic
 
 
-def _tool_result(text: str, *, failed: bool = False) -> dict[str, Any]:
+def _limit_text(request_id: str | None = None) -> str:
+    payload = {"ok": False, "code": "MCP_OUTPUT_LIMIT_EXCEEDED", "evidence_incomplete": True}
+    if request_id is not None:
+        text = dumps_strict({**payload, "request_id": request_id}, ensure_ascii=False, separators=(",", ":"))
+        if len(text.encode("utf-8")) <= _OUTPUT_LIMIT:
+            return text
+    return dumps_strict(payload)
+
+
+def _tool_result(text: str, *, failed: bool = False, request_id: str | None = None) -> dict[str, Any]:
+    if len(text.encode("utf-8")) > _OUTPUT_LIMIT:
+        text, failed = _limit_text(request_id), True
     return {"content": [{"type": "text", "text": text}], "isError": failed}
 
 
-def _output_result(code: int, stdout: str, incomplete: bool) -> dict[str, Any]:
+def _output_result(code: int, stdout: str, request_id: str | None = None) -> dict[str, Any]:
     try:
         decoded = loads_strict(stdout)
     except (ValueError, RecursionError):
@@ -359,13 +206,15 @@ def _output_result(code: int, stdout: str, incomplete: bool) -> dict[str, Any]:
     if not isinstance(decoded, dict):
         payload = {"ok": False, "exit_code": code, "evidence_incomplete": True}
         if code and stdout:
-            payload["output"] = stdout
+            payload["output"] = stdout.encode("utf-8")[:_PREVIEW_BYTES].decode("utf-8", "ignore")
     elif code == 0 or decoded.get("exit_code") == code:
-        return _tool_result(stdout, failed=bool(code) or incomplete)
+        failed = bool(code) or decoded.get("ok") is False or decoded.get("evidence_incomplete") is True
+        return _tool_result(stdout, failed=failed)
     else:
         decoded["exit_code"] = code
         payload = decoded
-    return _tool_result(dumps_strict(payload, ensure_ascii=False), failed=True)
+    text = dumps_strict(payload, ensure_ascii=False, separators=(",", ":"))
+    return _tool_result(text, failed=True, request_id=request_id)
 
 
 def _response(request_id: Any, **body: Any) -> dict[str, Any]:
@@ -400,7 +249,7 @@ class _Bridge:
         # Each uncached probe follows the cancellation and deadline of its own call.
         version = _read_contract_version(target)
         if version is None:
-            _, output, diagnostic, _ = _capture(target, ["status", "--probe"], None, cancelled, deadline)
+            _, output, diagnostic = _capture(target, ["status", "--probe"], None, cancelled, deadline)
             if diagnostic:
                 print(diagnostic, file=sys.stderr)
             try:
@@ -427,6 +276,7 @@ class _Bridge:
 
             record_rejection("INVALID_ARGUMENTS")
             return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
+        request_id = arguments.get("request_id")
         try:
             target = _runtime_bin()
             version = self._runtime_version(target, cancelled, deadline)
@@ -435,12 +285,12 @@ class _Bridge:
                     f"BBX snapshot contract version changed (bridge {CLI_CONTRACT_VERSION}, "
                     f"runtime {version or 'unknown'}). Reconnect MCP to refresh schemas."
                 )
-            code, stdout, stderr, incomplete = _capture(
-                target, argv, payload, cancelled, deadline, request_id=arguments.get("request_id"),
-            )
+            code, stdout, stderr = _capture(target, argv, payload, cancelled, deadline)
             if stderr:
                 print(stderr, file=sys.stderr)
-            return _output_result(code, stdout, incomplete)
+            return _output_result(code, stdout, request_id)
+        except _OutputLimitExceeded:
+            return _tool_result(_limit_text(request_id), failed=True)
         except Exception as exc:
             return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
 

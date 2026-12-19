@@ -88,7 +88,7 @@ class PrimitiveGateTests(unittest.TestCase):
                 self.assertFalse(list(gate.findings(gate.ATOMIC_OWNER, source)))
         self.assertFalse(list(gate.findings("boxes/a.py", "NamedTemporaryFile()\nNamedTemporaryFile(delete=True)")))
         scratch = "f = stack.enter_context(TemporaryFile())\nf.truncate(size)\nf.truncate()"
-        self.assertEqual([i.line for i in gate.findings(gate.JSON_OWNER, scratch)], [3])
+        self.assertEqual([i.line for i in gate.findings(gate.JSON_OWNER, scratch)], [2, 3])
 
     def test_single_box_imports_and_tests_do_not_establish_reuse(self):
         path = "contracts/primitives/example.py"

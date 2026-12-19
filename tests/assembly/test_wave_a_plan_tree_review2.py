@@ -340,8 +340,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
         threshold = get_review_policy().modes["trunk_final"].auto_multi_agent_min_files
         bridge = bbx_mcp._Bridge()
 
-        def local_cli(target, argv, payload, cancelled, deadline, *, request_id=None):
-            return 0, json.dumps(self._local_bbx(self.runtime, *argv)), "", False
+        def local_cli(target, argv, payload, cancelled, deadline):
+            return 0, json.dumps(self._local_bbx(self.runtime, *argv)), ""
 
         self.enterContext(patch.object(bridge, "_runtime_version", return_value=CLI_CONTRACT_VERSION))
         self.enterContext(patch.object(bbx_mcp, "_capture", side_effect=local_cli))

@@ -12,6 +12,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from assembly.build_release import _extract_git_commit_tree, build_release_snapshot, validate_release_snapshot
+from contracts.cli.cli_contract import derive_mcp_timeouts
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import commit, git, init_repo
@@ -32,16 +33,22 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         shutil.copy2(REPO_ROOT / "review-policy.json", cls.release_repo)
         shutil.copy2(REPO_ROOT / "guard-policy.json", cls.release_repo)
         # Exercise the historical config lookup in a commit with the required model policy.
-        container = cls.release_repo / "assembly/container.py"
-        current = container.read_text(encoding="utf-8")
-        config_lookup = 'os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
+        runtime_env = cls.release_repo / "contracts/primitives/runtime_env.py"
+        current = runtime_env.read_text(encoding="utf-8")
+        config_lookup = 'source.get("BBX_CONFIG_DIR", "")'
         if current.count(config_lookup) != 1:
             raise AssertionError("Expected one config lookup to replace in the rollback fixture")
-        legacy_lookup = 'os.environ.get("CODEX_BLACKBOX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR'
-        container.write_text(current.replace(config_lookup, legacy_lookup), encoding="utf-8")
+        legacy_lookup = 'source.get("CODEX_BLACKBOX_CONFIG_DIR", "")'
+        runtime_env.write_text(current.replace(config_lookup, legacy_lookup), encoding="utf-8")
         cls.legacy_release = init_repo(cls.release_repo)
-        container.write_text(current, encoding="utf-8")
+        runtime_env.write_text(current, encoding="utf-8")
+        policy_path = cls.release_repo / "model-policy.json"
+        original = policy_path.read_bytes()
+        policy = json.loads(original)
+        policy["timeouts"]["turn_sec"] = 721.25
+        policy_path.write_text(json.dumps(policy))
         cls.first_release = commit(cls.release_repo, "-am", "chore: v10 release 1")
+        policy_path.write_bytes(original)
         (cls.release_repo / "README.md").write_text("# V10 Release 2\n", encoding="utf-8")
         cls.second_release = commit(cls.release_repo, "-am", "chore: v10 release 2")
 
@@ -70,6 +77,15 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             timeout=60,
             check=check,
         )
+
+    def test_pinned_policy_determines_reproducible_mcp_config(self):
+        configs = []
+        for name in ("one", "two"):
+            snapshot = build_release_snapshot(self.release_repo, self.tmp / name, self.first_release, from_git=True)
+            configs.append((snapshot / "bbx-runtime/mcp_config.json").read_bytes())
+        self.assertEqual(configs[0], configs[1])
+        server = json.loads(configs[0])["mcpServers"]["bbx"]
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(721.25)[1])
 
     def test_review_policy_and_engine_are_required_on_historical_rollback(self) -> None:
         snapshot = build_release_snapshot(self.release_repo, self.tmp / "releases", self.first_release, from_git=True)

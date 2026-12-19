@@ -44,7 +44,6 @@ MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
 MCP_IO_POLL_SEC = 0.1
 MCP_OUTPUT_LIMIT_BYTES = 1_048_576
 MCP_PREVIEW_BYTES = 16_384
-MCP_METADATA_VALUE_BYTES = 8_192
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "
