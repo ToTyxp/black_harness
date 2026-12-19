@@ -174,15 +174,19 @@ class BranchWorktreeStatus:
     delegation_state: str = ""
     delegation_parent_ref: str = ""
     allowed_scope: Tuple[str, ...] = ()
-    active_delegation_scopes: Tuple[str, ...] = ()
+    # Each inner tuple is one lease with its own scope and overlap budgets.
+    active_delegation_scopes: tuple[tuple[str, ...], ...] = ()
     # Includes submitted and unknown workers until their write reservations close.
-    active_worker_scopes: Tuple[str, ...] = ()
+    active_worker_scopes: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.active_worker_scopes, tuple) or not all(
-            isinstance(scope, str) for scope in self.active_worker_scopes
-        ):
-            raise TypeError("active_worker_scopes must be a tuple of path patterns")
+        for field in ("active_delegation_scopes", "active_worker_scopes"):
+            scopes = getattr(self, field)
+            if not isinstance(scopes, tuple) or not all(
+                isinstance(scope, tuple) and all(isinstance(pattern, str) for pattern in scope)
+                for scope in scopes
+            ):
+                raise TypeError(f"{field} must be a tuple of path pattern tuples")
 
 
 class BranchBindingLookup(Protocol):

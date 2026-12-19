@@ -59,7 +59,7 @@ class LeaseAdmissionExam(_LeaseKernelBase):
             allowed = [f"{deputy}/{i}" for i in range(600)]
             self.engine.open_delegation(self.repo, branch="delivery", deputy_id=deputy, allow=allowed,
                                         goal="Deliver", gate=DEFAULT_VERIFY_CMD)
-            paths.extend(allowed)
+            paths.append(tuple(allowed))
         binding = self.engine.resolve_child_worktree(self.repo, "delivery")
         self.assertCountEqual(binding.active_delegation_scopes, paths)
         self.submit("free", spec("free"))
@@ -90,7 +90,7 @@ class LeaseAdmissionExam(_LeaseKernelBase):
             result = self.submit("same", *slices)
             self.assertEqual(self.submit("same", *slices), replace(result, replayed=True))
             binding = self.engine.resolve_child_worktree(self.repo, "delivery")
-            self.assertEqual(binding.active_worker_scopes, ("tests/*_a.py", "tests/*_b.py"))
+            self.assertEqual(binding.active_worker_scopes, (("tests/*_a.py",), ("tests/*_b.py",)))
             self.check_error("SCOPE_CONFLICT", self.submit, "conflict", spec("file", "tests/??_b.py"))
             state = self.repo_state
             run = state.run(result.run_id)
@@ -116,11 +116,11 @@ class LeaseAdmissionExam(_LeaseKernelBase):
             return self.engine.resolve_child_worktree(self.repo, "delivery").active_worker_scopes
 
         with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual(scopes(), ("src/one.txt",))
+            self.assertEqual(scopes(), (("src/one.txt",),))
         lease = run["slices"]["one"].pop("lease")
         run["publication_leases"] = [{**lease, "state": "SUBMITTED"}]
         state.save_run(run)
-        self.assertEqual(scopes(), ("src/one.txt",))
+        self.assertEqual(scopes(), (("src/one.txt",),))
         run.pop("publication_leases")
         state.save_run(run)
         self.assertEqual(scopes(), ())

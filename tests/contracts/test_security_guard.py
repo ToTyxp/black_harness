@@ -556,7 +556,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             delegation_id="lease-43", delegation_generation=2, delegation_state="ACTIVE",
             delegation_parent_ref="refs/heads/feat/topic", allowed_scope=("src/**", "test_?.py"),
         )
-        self.parent = BranchWorktreeStatus(self.child, True, active_delegation_scopes=("src/**",))
+        self.parent = BranchWorktreeStatus(self.child, True, active_delegation_scopes=(("src/**",),))
         self.binding.resolve_child_worktree.side_effect = lambda repo, branch: {
             "feat/topic": self.parent, self.branch: self.status,
         }.get(branch)
@@ -635,8 +635,8 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                             self.assertIsNone(actual.identity)
 
     def test_reservations_cover_absent_parents_and_worker_writes(self):
-        self.parent = replace(self.parent, active_delegation_scopes=("src/sub/ui.py",),
-                              active_worker_scopes=("tests/test_*_a.py", "api/private/**"))
+        self.parent = replace(self.parent, active_delegation_scopes=(("src/sub/ui.py",),),
+                              active_worker_scopes=(("tests/test_*_a.py", "api/private/**"),))
         for target in ("src", "src/sub", "src/sub/ui.py", "tests", "tests/test_x_a.py", "api", "api/private"):
             with self.subTest(target=target):
                 for tool in ("write_file", "delete_directory"):
@@ -655,7 +655,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             self.assertEqual(self.host(command="touch " + path, login=self.lock).action, "allow")
         self.assert_bbx("deny", "exec", dict(repo=str(self.repo), prompt_text="test", out=str(self.child / "api")),
                         login=self.lock, rule="guard:host.branch_protect")
-        self.status = replace(self.status, active_worker_scopes=("src/busy",))
+        self.status = replace(self.status, active_worker_scopes=(("src/busy",),))
         self.assertEqual(self.host(command="touch src/busy", cwd=self.dep, login=self.deputy).rule,
                          "guard:deputy.protect")
 
@@ -677,7 +677,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         args = {**self.submit, "branch": "feat/topic", "allow": ["src/free"]}
         for field in ("active_worker_scopes", "active_delegation_scopes"):
             with self.subTest(field=field):
-                self.parent = BranchWorktreeStatus(self.child, True, **{field: paths})
+                self.parent = BranchWorktreeStatus(self.child, True, **{field: (paths[:600], paths[600:])})
                 for path, action in (("src/free", "allow"), ("src/1199", "deny"), ("src", "deny")):
                     self.assertEqual(self.host("edit_file", args={"path": path}, login=self.lock).action, action)
                 self.assertEqual(self.host(command="touch src/free", login=self.lock).action, "allow")
@@ -934,7 +934,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                     self.assertEqual(self.host(tool, args=args, cwd=root, login=login).action, "deny")
 
     def test_plain_file_writes_keep_exact_protection_and_reservations(self):
-        self.status = replace(self.status, protect=("**/*.py",), active_worker_scopes=("src/busy",))
+        self.status = replace(self.status, protect=("**/*.py",), active_worker_scopes=(("src/busy",),))
         (self.dep / "src/local.txt").touch()
         for command in ("rm src/local.txt", "rm -rf src/local.txt", "mv src/local.txt src/out",
                         "cp src/local.txt src/out"):
@@ -972,7 +972,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
 
     def test_delegated_reserved_and_protected_globs_match_decomposed_casefolded_paths(self):
         scope = ("src/e*.py",)
-        self.parent = replace(self.parent, active_delegation_scopes=scope)
+        self.parent = replace(self.parent, active_delegation_scopes=(scope,))
         original = replace(self.status, allowed_scope=scope)
         for path in ("src/é.py", "src/E\u0301.PY"):
             for protected in (False, True):
@@ -1143,7 +1143,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.assert_bbx("deny", "delegate", abort, login=self.lock)
         self.assertEqual(self.host("invoke_subagent", login=self.lock, args=self.launch).action, "deny")
         self.assertEqual(self.host(command="touch src/ui.py", login=self.lock).action, "deny")
-        for scopes in (("src/**",), ()):
+        for scopes in ((("src/**",),), ()):
             self.parent = replace(self.parent, active_delegation_scopes=scopes)
             action = "deny" if scopes else "allow"
             self.assertEqual(self.host("write_file", login=self.lock, args={"path": "src/ui.py"}).action, action)
@@ -1152,12 +1152,12 @@ class DelegationGuardTests(_SecurityGuardTestCase):
 
     def test_parent_submit_can_reclaim_disjoint_glob_after_shrink(self):
         ui, api = "tests/test_ui_*.py", "tests/test_api_*.py"
-        self.parent = replace(self.parent, active_delegation_scopes=(ui, api))
+        self.parent = replace(self.parent, active_delegation_scopes=((ui, api),))
         self.status = replace(self.status, allowed_scope=(ui, api))
         submit = {**self.submit, "branch": "feat/topic", "allow": [api]}
         self.assert_bbx("deny", "submit", submit, login=self.lock, rule="guard:host.branch_protect")
         self.assert_bbx("allow", "delegate", {**self.base, "action": "shrink", "allow": [ui]}, login=self.deputy)
-        self.parent = replace(self.parent, active_delegation_scopes=(ui,))
+        self.parent = replace(self.parent, active_delegation_scopes=((ui,),))
         self.assert_bbx("allow", "submit", submit, login=self.lock)
         for pattern in (ui, "tests/test_*.py", "tests/test_?i_*.py", "tests/test_[ua]*.py"):
             self.assert_bbx("deny", "submit", {**submit, "allow": [pattern]}, login=self.lock,
@@ -1219,11 +1219,11 @@ class BranchShellTests(_SecurityGuardTestCase):
                 self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, True)
                 self.assertEqual(self.host(tool, args=args, login=lock).action, "allow")
                 self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
-                    self.child, True, active_worker_scopes=("out/other.txt",),
+                    self.child, True, active_worker_scopes=(("out/other.txt",),),
                 )
                 self.assertEqual(self.host(tool, args=args, login=lock).action, "allow")
                 for status in (BranchWorktreeStatus(self.child, True, protect=("out/local.txt",)),
-                               BranchWorktreeStatus(self.child, True, active_worker_scopes=("out/local.txt",))):
+                               BranchWorktreeStatus(self.child, True, active_worker_scopes=(("out/local.txt",),))):
                     self.binding.resolve_child_worktree.return_value = status
                     self.assertEqual(self.host(tool, args=args, login=lock).rule, "guard:host.branch_protect")
 
@@ -1959,6 +1959,17 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
 
 
 class SliceBoundaryTests(_SecurityGuardTestCase):
+    def test_glob_writes_check_matched_metadata_and_credentials(self):
+        metadata = self.child / ".task-tmp"
+        metadata.mkdir()
+        (metadata / "scope.json").touch()
+        (self.child / "auth.json").touch()
+        (self.child / "ordinary").mkdir()
+        for command in ("rm -rf .task-*", "rm .task-*/scope.json", "touch .task-*/new", "rm auth.*"):
+            with self.subTest(command=command):
+                self.assertEqual(self.host(command=command, cwd=self.child).action, "deny")
+        self.assertEqual(self.host(command="rm -rf ordin*", cwd=self.child).action, "abstain")
+
     def test_host_metadata_writes_are_denied(self):
         for path in (".task-tmp/scope.json", "nested/.JJ/repo", ".Git/config"):
             for login in ("root", self.lock):

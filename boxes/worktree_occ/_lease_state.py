@@ -143,12 +143,12 @@ def open_for(state, target):
     return tuple(row for run in runs(state) if run["target_ref"] == target for row in open_in_run(run))
 
 
-def worker_patterns(state, target):
-    patterns = []
+def worker_scopes(state, target):
+    scopes = []
     for lease in open_for(state, target):
         _compile(lease.write_scope)
-        patterns.extend(lease.write_scope)
-    return tuple(patterns)
+        scopes.append(lease.write_scope)
+    return tuple(scopes)
 
 
 def occupied_scopes(state, target, exclude=()) -> list[Scope]:

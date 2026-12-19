@@ -791,7 +791,7 @@ class DelegationExam(OccTestBase):
         self.assertEqual(binding.delegation_id, lease.delegation_id)
         self.assertEqual(binding.delegation_parent_ref, "refs/heads/feat/plan")
         self.assertEqual(binding.protect, ("src/protected.txt", "src/private"))
-        self.assertEqual(binding.allowed_scope, self.binding("plan").active_delegation_scopes)
+        self.assertEqual((binding.allowed_scope,), self.binding("plan").active_delegation_scopes)
         contract = self.engine.active_branch(self.repo, child).contract
         self.assertEqual((contract.max_parallel, contract.max_attempts, contract.deadline_ts), (2, 3, None))
         with self.assertRaises(BbxError):
@@ -918,7 +918,7 @@ class DelegationExam(OccTestBase):
         self.engine.shrink_delegation(self.repo, branch=child, allow=["src/a"])
         for apply in (False, True):
             self.engine.gc(self.repo, apply=apply)
-            self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/a",))
+            self.assertEqual(self.binding("plan").active_delegation_scopes, (("src/a",),))
             self.assertEqual(self.repo_state.records("runs"), [])
         self.engine.abort_delegation(self.repo, branch=child)
         self.engine.gc(self.repo, apply=True)
@@ -951,7 +951,7 @@ class DelegationExam(OccTestBase):
             self.delegate()
         self.assertEqual(blocked.exception.code, "DIRTY_CHILD_WORKTREE")
         self.assertEqual(draft.read_text(), "local work")
-        self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/**",))
+        self.assertEqual(self.binding("plan").active_delegation_scopes, (("src/**",),))
         self.assertFalse(self.binding("plan--dep-one").registered)
 
     def test_failed_registration_and_interrupted_shrink_never_publish_half_a_scope(self):
@@ -963,7 +963,7 @@ class DelegationExam(OccTestBase):
         with patch.object(_lease_state, "save_delegation", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.engine.shrink_delegation(self.repo, branch=child, allow=["src/**"])
         self.assertEqual(self.engine.active_branch(self.repo, child).contract.allowed_scope, ("**",))
-        self.assertEqual(self.binding("plan").active_delegation_scopes, ("**",))
+        self.assertEqual(self.binding("plan").active_delegation_scopes, (("**",),))
         self.engine.shrink_delegation(self.repo, branch=child, allow=["src/**"])
         with self.assertRaises(BbxError):
             self.engine.shrink_delegation(self.repo, branch=child, allow=["src/**/**"])
@@ -1052,7 +1052,7 @@ class DelegationExam(OccTestBase):
         sibling = self.delegate(deputy="two", allow=["docs/**"])["child_branch"]
         self.engine.merge_branch(self.repo, child, _git.head(wt))
         self.assertEqual(self.binding(sibling).delegation_state, "ACTIVE")
-        self.assertEqual(self.binding("plan").active_delegation_scopes, ("docs/**",))
+        self.assertEqual(self.binding("plan").active_delegation_scopes, (("docs/**",),))
 
     def test_disjoint_delegations_merge_in_order_before_parent_review(self):
         first = self.delegate(allow=["src/a"])["child_branch"]
@@ -1061,7 +1061,7 @@ class DelegationExam(OccTestBase):
         two = self.change(second, "src/b")
         self.engine.merge_branch(self.repo, first, one)
         self.assertEqual(_git.head(self.parent), one)
-        self.assertEqual(self.binding("plan").active_delegation_scopes, ("src/b",))
+        self.assertEqual(self.binding("plan").active_delegation_scopes, (("src/b",),))
         with self.assertRaises(BbxError) as blocked, self.engine.open_branch_review(self.repo, "plan"):
             self.fail("Review opened with an active delegation")
         self.assertEqual(blocked.exception.code, "OPEN_LEASES")

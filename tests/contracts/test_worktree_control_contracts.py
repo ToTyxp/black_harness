@@ -84,11 +84,13 @@ class WorktreeControlTests(TestCase):
             replace(status, merges=(ObserverMerge("now", run_ids=(private,)),))
 
     def test_worker_scopes_are_distinct_from_delegations(self):
-        status = BranchWorktreeStatus(Path("/child"), True, active_delegation_scopes=("docs/**",))
+        status = BranchWorktreeStatus(Path("/child"), True, active_delegation_scopes=(("docs/**",),))
         self.assertEqual(status.active_worker_scopes, ())
-        busy = replace(status, active_worker_scopes=("src/**",))
-        self.assertEqual(busy.active_delegation_scopes, ("docs/**",))
+        busy = replace(status, active_worker_scopes=(("src/**",),))
+        self.assertEqual(busy.active_delegation_scopes, (("docs/**",),))
         with self.assertRaises(FrozenInstanceError):
             busy.active_worker_scopes = ()
-        with self.assertRaises(TypeError):
-            replace(status, active_worker_scopes=["src/**"])
+        for field in ("active_worker_scopes", "active_delegation_scopes"):
+            for invalid in ([("src/**",)], ("src/**",), (["src/**"],), ((1,),)):
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(TypeError):
+                    replace(status, **{field: invalid})

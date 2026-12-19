@@ -231,6 +231,17 @@ def strict_child(raw: str, root: str) -> bool:
     return contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root))
 
 
+def _glob_targets(raw: str) -> Iterator[str]:
+    # Resolve globbed aliases even when an output below them does not exist yet.
+    target = Path(raw)
+    pattern = target
+    while not has_magic(pattern.name):
+        pattern = pattern.parent
+    tail = target.relative_to(pattern)
+    for match in iglob(str(pattern)):
+        yield str(Path(match) / tail)
+
+
 def _path_variants(raw: str) -> set[str]:
     return path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
 
@@ -269,7 +280,7 @@ class BranchWriteScope:
     role: SubagentRole = "squad_lead"
     protect: tuple[str, ...] = ()
     allowed: Scope = ()
-    reserved: Scope = ()
+    reserved: tuple[Scope, ...] = ()
 
     def outside_allow(self, raw: str, root: str, *, subtree: bool = False) -> bool:
         if self.role != "deputy":
@@ -282,7 +293,7 @@ class BranchWriteScope:
 
     def blocked(self, raw: str, root: str, *, subtree: bool = False) -> bool:
         if self.reserved and any(
-            path == "." or conflicts_path(path, self.reserved)
+            path == "." or any(conflicts_path(path, scope) for scope in self.reserved)
             for path in _relative_paths(raw, root, targets_only=True)
         ):
             return True
@@ -472,6 +483,12 @@ class ProtectedPaths:
             return reason
         if patterns and has_magic(raw):
             for match in iglob(raw):
+                if self.touches_slice_worktree(match):
+                    return SLICE_WORKTREE_WRITE_DENY
+                if self.touches(match, include_ancestors=True) or root and (
+                    not contained(match, root) or touches_protected_globs(match, root, protect)
+                ):
+                    return "Directory mutation targets a protected path."
                 if reason := _directory_denial(self, match, slice_depth, root, protect):
                     return reason
         return ""
@@ -484,13 +501,7 @@ class ProtectedPaths:
             return True
         if not patterns or not has_magic(raw):
             return False
-        # Resolve globbed aliases even when an output below them does not exist yet.
-        target = Path(raw)
-        pattern = target
-        while not has_magic(pattern.name):
-            pattern = pattern.parent
-        tail = target.relative_to(pattern)
-        return any(self.touches_slice_worktree(str(Path(match) / tail)) for match in iglob(str(pattern)))
+        return any(self.touches_slice_worktree(match) for match in _glob_targets(raw))
 
     @staticmethod
     def _is_slice_path(path: str, *, patterns: bool) -> bool:
@@ -519,6 +530,10 @@ class ProtectedPaths:
         # Ancestor checks imply write access unless the caller explicitly describes a read grant.
         if write is None:
             write = include_ancestors
+        if self.host and write and patterns and has_magic(raw):
+            if any(self.touches(match, include_ancestors=include_ancestors, write=True, git_admin=git_admin)
+                   for match in _glob_targets(raw)):
+                return True
         if self.turn is not None:
             allowed = self.turn.writable_roots
             if not write:

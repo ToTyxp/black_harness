@@ -36,6 +36,17 @@ class CodexGuardTests(unittest.TestCase):
     def shell(self, source, **options):
         return self.inspect("Bash", {"command": source}, **options)
 
+    def test_glob_writes_check_matched_metadata_and_credentials(self):
+        metadata = self.repo / ".task-tmp"
+        metadata.mkdir()
+        (metadata / "scope.json").touch()
+        (self.repo / "auth.json").touch()
+        (self.repo / "ordinary").mkdir()
+        for command in ("rm -rf .task-*", "rm .task-*/scope.json", "touch .task-*/new", "rm auth.*"):
+            with self.subTest(command=command):
+                self.assertEqual(self.shell(command), "deny")
+        self.assertEqual(self.shell("rm -rf ordin*"), "abstain")
+
     def test_codex_rules_identify_confirmation_path_and_role(self):
         for command, child, rule in (
             ("git push", False, "confirm_command"),

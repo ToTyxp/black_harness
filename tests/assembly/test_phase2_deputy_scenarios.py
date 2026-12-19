@@ -279,6 +279,17 @@ class DeputyScenarios(RuntimeTestBase):
                     self.assertFalse((self.parent / path).exists())
                     self.delegate("abort", child)
 
+    def test_submit_checks_wildcard_product_per_delegation(self):
+        for name in ("a", "b"):
+            self.open_deputy(name=name, allow=",".join(f"src/{name}{i:03}.txt" for i in range(600)))
+        patterns = [f"src/c{i:03}*.txt" for i in range(50)]
+        args = {"repo": str(self.repo), "branch": TRUNK, "request_id": "free", "allow": patterns,
+                "intent": "Add files", "verify_cmd": "test -s src/api"}
+        self.tool(self.lead, "bbx_submit", args)
+        self.cli("submit", "--branch", TRUNK, "--request-id", "free", "--allow", ",".join(patterns),
+                 "--intent", args["intent"], "--verify-cmd", args["verify_cmd"])
+        self.submit(TRUNK, "src/b599.txt", error="SCOPE_CONFLICT", lock=self.lead, rule="host.branch_protect")
+
     def test_2_s2_shrink_releases_only_the_disjoint_glob_for_parent_submit(self):
         ui, api = "tests/test_ui_*.py", "tests/test_api_*.py"
         opened = self.open_deputy(allow=f"{ui},{api}")

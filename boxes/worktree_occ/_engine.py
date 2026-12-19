@@ -302,10 +302,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                                         delegation_state=lease.state if lease else "",
                                         delegation_parent_ref=snapshot.contract.base_ref if lease else "",
                                         allowed_scope=lease.write_scope if lease else (),
-                                        active_delegation_scopes=tuple(
-                                            pattern for scope in _records.active_scopes(state, target) for pattern in scope
-                                        ),
-                                        active_worker_scopes=leases.worker_patterns(state, target))
+                                        active_delegation_scopes=_records.active_scopes(state, target),
+                                        active_worker_scopes=leases.worker_scopes(state, target))
         except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):
             return None
 
