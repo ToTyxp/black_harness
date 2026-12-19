@@ -1,9 +1,8 @@
 """Run a single branch-bound AGY relay through the public CLI."""
 
 from collections import Counter
-import fcntl
+from contextlib import ExitStack
 from hashlib import sha256
-import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +12,8 @@ from time import monotonic
 from uuid import UUID
 
 from contracts.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
+from contracts.primitives.atomic_io import file_lock, write_json_atomic
+from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError
 
@@ -40,11 +41,11 @@ def _report(response: str) -> str:
     body = response.strip().removesuffix("```").rstrip()
     for start in re.finditer(r"^[ \t]*\{", body, re.MULTILINE):
         try:
-            data = json.loads(body[start.start():])
+            data = loads_strict(body[start.start():])
         except ValueError:
             continue
         if isinstance(data, dict):
-            return json.dumps(data, ensure_ascii=False)
+            return dumps_strict(data, ensure_ascii=False)
     raise BbxError("lead", "INVALID_LEAD_REPORT", "Missing final squad JSON.")
 
 
@@ -66,16 +67,16 @@ def _run(repo, request, conversation, bind):
     argv = ["agy", "--agent", RELAY_AGENT, "--output-format", "stream-json"]
     if conversation:
         argv.extend(["--conversation", conversation])
-    argv.extend(["-p", json.dumps(request, ensure_ascii=False, separators=(",", ":"))])
+    argv.extend(["-p", dumps_strict(request, ensure_ascii=False, separators=(",", ":"))])
     usage = Counter()
     result = recipient = session = None
     started = monotonic()
     with TemporaryFile() as errors, subprocess.Popen(
-        argv, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, text=True,
+        argv, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, encoding="utf-8",
     ) as proc:
         try:
             for line in proc.stdout:
-                event = json.loads(line)
+                event = loads_strict(line)
                 if event["event"] == "init":
                     session = str(UUID(event["conversation_id"]))
                     if event["init"]["agent"] != RELAY_AGENT or conversation and conversation != session:
@@ -106,6 +107,18 @@ def _run(repo, request, conversation, bind):
                      round(1000 * (monotonic() - started)))
 
 
+def _read_binding(path: Path) -> dict:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as state:
+        binding = loads_strict(state.read())
+    if not isinstance(binding, dict):
+        raise ValueError("Expected a relay binding object.")
+    return binding
+
+
 class AgyRelay(LeadPort):
     def __init__(self, config_dir: Path):
         self.directory = config_dir / "leads"
@@ -118,15 +131,13 @@ class AgyRelay(LeadPort):
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(self.directory / key, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "r+") as state:
+            path = self.directory / key
+            with ExitStack() as stack:
                 try:
-                    fcntl.flock(state, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    stack.enter_context(file_lock(self.directory / f"{key}.lock", blocking=False))
                 except BlockingIOError as exc:
                     raise BbxError("lead", "LEAD_BUSY", snapshot.target_ref) from exc
-                previous = state.read()
-                if previous:
-                    binding = json.loads(previous)
+                binding = _read_binding(path)
                 if conversation:
                     if (binding.get("conversation") != conversation or binding["tier"] != tier
                             or binding["contract_version"] != snapshot.contract_version):
@@ -138,10 +149,7 @@ class AgyRelay(LeadPort):
                 def bind(session, recipient):
                     binding.update(conversation=session, recipient=recipient, tier=tier,
                                    contract_version=snapshot.contract_version)
-                    state.seek(0)
-                    json.dump(binding, state)
-                    state.truncate()
-                    state.flush()
+                    write_json_atomic(path, binding)
 
                 return _run(repo, request, conversation, bind)
         except BbxError as exc:

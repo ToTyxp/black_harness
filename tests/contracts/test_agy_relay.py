@@ -1,15 +1,108 @@
 """Relay tools and the declarative AGY launcher use one restricted interface."""
 
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from uuid import uuid4
 
-from boxes.agy_relay import _report
+from boxes.agy_relay import AgyRelay, _report
 from boxes.security_guard import SecurityGuard
 from contracts.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
 from contracts.lead_contract import LEAD_TIERS, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
+from contracts.primitives.atomic_io import file_lock
+from contracts.worktree_contract import BranchContract, BranchInstanceSnapshot
 from vocab import BbxError
+
+
+class DispatchTests(unittest.TestCase):
+    poisons = ('"x":1,"x":2', '"x":NaN', '"x":1e999')
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.relay = AgyRelay(self.repo)
+        self.relay.directory.mkdir()
+        self.snapshot = BranchInstanceSnapshot("refs/heads/feat/a", "instance", contract_version=2,
+                                               contract=BranchContract(gate="check"), coordinator="codex")
+        key = sha256(f"{self.repo}\0{self.snapshot.instance_id}".encode()).hexdigest()
+        self.path = self.relay.directory / key
+        self.lock = self.path.with_suffix(".lock")
+
+    def dispatch(self):
+        return self.relay.dispatch(self.repo, self.snapshot, "flash", conversation=None, action=None)
+
+    def test_busy_sidecar_precedes_binding_read(self):
+        self.path.write_text('{"x":NaN}')
+        with file_lock(self.lock), self.assertRaises(BbxError) as busy:
+            self.dispatch()
+        self.assertEqual(busy.exception.code, "LEAD_BUSY")
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    def test_contact_replaces_binding_under_same_lock_before_result(self, popen):
+        old = '{"contract_version":1}'
+        self.path.write_text(old)
+        session, recipient = str(uuid4()), str(uuid4())
+        proc = popen.return_value.__enter__.return_value
+        proc.wait.return_value = 0
+
+        def events():
+            inode = self.lock.stat().st_ino
+            request = json.loads(popen.call_args.args[0][-1])
+            yield json.dumps(dict(event="init", conversation_id=session, init=dict(agent=RELAY_AGENT)))
+            lead = dict(type_name=SQUAD_AGENT, initial_prompt=request["lock"], conversation_id=recipient)
+            step = dict(state="DONE", conversation_id=session, tool_name="invoke_subagent",
+                        subagent_info=dict(subagents=[lead]))
+            yield json.dumps(dict(event="step_update", step_update=step))
+            self.assertEqual(self.lock.stat().st_ino, inode)
+            self.assertEqual(previous.read(), old)
+            self.assertEqual(json.loads(self.path.read_text()), dict(conversation=session, recipient=recipient,
+                                                                     tier="flash", contract_version=2))
+            with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(BbxError) as busy:
+                pool.submit(self.dispatch).result(timeout=5)
+            self.assertEqual(busy.exception.code, "LEAD_BUSY")
+            yield json.dumps(dict(event="result", result=dict(status="SUCCESS", conversation_id=session,
+                                                              response="{}")))
+
+        proc.stdout = events()
+        with self.path.open() as previous:
+            self.assertEqual(self.dispatch().recipient, recipient)
+        with self.assertRaises(BbxError) as bound:
+            self.dispatch()
+        self.assertEqual(bound.exception.code, "LEAD_ALREADY_BOUND")
+        popen.assert_called_once()
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    def test_invalid_binding_stops_before_launch(self, popen):
+        for fields in self.poisons:
+            raw = "{" + fields + "}"
+            self.path.write_text(raw)
+            with self.subTest(raw=raw), self.assertRaises(BbxError) as error:
+                self.dispatch()
+            self.assertEqual(error.exception.code, "AGY_PROTOCOL_ERROR")
+            self.assertEqual(self.path.read_text(), raw)
+        popen.assert_not_called()
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    def test_invalid_stream_event_aborts_process(self, popen):
+        proc = popen.return_value.__enter__.return_value
+        for fields in self.poisons:
+            proc.stdout = ['{"event":"progress",' + fields + '}']
+            with self.subTest(fields=fields), self.assertRaises(BbxError) as error:
+                self.dispatch()
+            self.assertEqual(error.exception.code, "AGY_PROTOCOL_ERROR")
+            self.assertFalse(self.path.exists())
+        self.assertEqual(proc.kill.call_count, len(self.poisons))
+
+    def test_invalid_final_report(self):
+        for fields in self.poisons:
+            with self.subTest(fields=fields), self.assertRaises(BbxError) as error:
+                _report("{" + fields + "}")
+            self.assertEqual(error.exception.code, "INVALID_LEAD_REPORT")
 
 
 class RelayTests(unittest.TestCase):
