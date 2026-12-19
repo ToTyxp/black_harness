@@ -36,6 +36,8 @@ class CleanroomFenceTests(unittest.TestCase):
         root = Path(temporary.name)
         for layer in ("vocab", "contracts", "boxes", "assembly"):
             (root / layer).mkdir()
+        for package in ("primitives", "policies", "ports", "cli"):
+            (root / "contracts" / package).mkdir()
         (root / "vocab/sample.py").write_text("import os\n", encoding="utf-8")
         return root
 
@@ -173,12 +175,13 @@ class CleanroomFenceTests(unittest.TestCase):
 
     def _handoff_root(self) -> Path:
         root = self._boundary_root()
-        (root / "contracts/ports").mkdir()
         (root / "contracts/ports/sample_contract.py").write_text(
+            "@dataclass(frozen=True)\n"
+            "class Receipt:\n    ok: bool\n"
             "class SamplePort(Protocol):\n"
-            "    def lookup(self, repo, /, key, *, limit=1): ...\n"
+            "    def lookup(self, repo, /, key, *, limit=1) -> Mapping[str, Receipt]: ...\n"
             "    def finish(self, *, identity): ...\n"
-            "    def verify(self, repo): ...\n"
+            "    def verify(self, repo) -> Receipt: ...\n"
             "class LogPort(typing.Protocol):\n"
             "    def emit(self, event): ...\n"
         )
@@ -274,6 +277,39 @@ class CleanroomFenceTests(unittest.TestCase):
         path = root / "assembly/container.py"
         path.write_text(path.read_text().replace("identity=0", "typo=0").replace("writer.emit(42)", "writer.emit()"))
         self.assertEqual([i.line for i in check_handoff_contracts.scan_repository(root)], [4, 7])
+
+    def test_handoff_fence_distinguishes_typed_receipts_from_mapping_projections(self) -> None:
+        root = self._handoff_root()
+        caller = root / "assembly/caller.py"
+        caller.write_text(
+            "from contracts.ports.sample_contract import Receipt as Result\n"
+            "def run(rt, repo):\n"
+            "    verify = rt.service.verify\n"
+            "    result = verify(repo)\n"
+            "    alias = result\n"
+            "    alias.get('ok')\n"
+            "    rt.service.verify(repo)['ok']\n"
+            "    isinstance(result, (dict, Mapping))\n"
+            "    'ok' in result\n"
+            "    result.ok\n"
+            "    payload = asdict(result)\n"
+            "    payload.get('ok')\n"
+            "    result = rt.service.lookup(repo, 'key')\n"
+            "    result['key']\n"
+            "def launch(receipt: Result):\n"
+            "    receipt.keys()\n"
+            "    receipt = dict(receipt)\n"
+            "def batch(results: list[Result]):\n"
+            "    return results[0].ok\n"
+            "class Receipt(dict): pass\n"
+            "def ordinary(value: Receipt):\n"
+            "    return value.get('ok')\n"
+        )
+        issues = check_handoff_contracts.scan_repository(root)
+        self.assertEqual([issue.line for issue in issues], [6, 7, 8, 9, 16, 17])
+        for issue in issues:
+            self.assertEqual(issue.file, "assembly/caller.py")
+            self.assertIn("typed receipt Receipt", issue.invariant)
 
     def test_handoff_fence_checks_every_implementation_and_inherited_signature(self) -> None:
         root = self._handoff_root()
@@ -511,14 +547,48 @@ class CleanroomFenceTests(unittest.TestCase):
                          [("assembly/tool.py", line) for line in (1, 2, 3, 5)]
                          + [("boxes/worktree_occ/helper.py", line) for line in (1, 2, 3, 8, 12)])
 
+    def test_box_import_graph_resolves_package_members_individually(self) -> None:
+        root = self._boundary_root()
+        box = root / "boxes/alpha"
+        box.mkdir()
+        (box / "__init__.py").write_text("from .api import run\n")
+        (box / "api.py").write_text("from . import _helper as h, _other\ndef run(): pass\n")
+        (box / "_other.py").touch()
+        helper = box / "_helper.py"
+        helper.touch()
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+        helper.write_text("async def call():\n    from . import api\n")
+        delayed, cycle = check_box_boundaries.scan_repository(root)
+        self.assertEqual((delayed.file, delayed.line), ("boxes/alpha/_helper.py", 2))
+        self.assertIn("delayed intra-box import", delayed.invariant)
+        self.assertIn("import cycle", cycle.invariant)
+        self.assertIn("boxes.alpha.api", cycle.invariant)
+        self.assertNotIn("'boxes.alpha'", cycle.invariant)
+        helper.write_text("from . import run\n")
+        cycle, = check_box_boundaries.scan_repository(root)
+        self.assertIn("'boxes.alpha'", cycle.invariant)
+
+    def test_contract_imports_follow_package_order(self) -> None:
+        root = self._boundary_root()
+        for package, source in (
+            ("primitives", "from ..policies import config"),
+            ("policies", "from contracts import ports"),
+            ("ports", "import contracts.cli.commands"),
+            ("cli", "from ..ports import sample_contract"),
+        ):
+            (root / "contracts" / package / "example.py").write_text(source)
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual([issue.file for issue in issues],
+                              [f"contracts/{name}/example.py" for name in ("primitives", "policies", "ports")])
+
     def test_box_boundaries_and_gates_catch_planted_violations(self) -> None:
         self.assertEqual(check_box_boundaries.scan_repository(ROOT), [])
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for layer in ("vocab", "contracts", "boxes/alpha", "boxes/beta", "boxes/conductor", "assembly"):
+            for layer in ("vocab", "contracts/ports", "boxes/alpha", "boxes/beta", "boxes/conductor", "assembly"):
                 (root / layer).mkdir(parents=True)
             (root / "vocab/x.py").write_text("import os\n", encoding="utf-8")
-            (root / "contracts/c.py").write_text("from boxes.alpha import impl\n", encoding="utf-8")
+            (root / "contracts/ports/c.py").write_text("from boxes.alpha import impl\n", encoding="utf-8")
             (root / "boxes/alpha/impl.py").write_text(
                 "from boxes.beta import other\nCREDENTIAL_ROOTS = ('~/.ssh',)\nif is_testing:\n    pass\n",
                 encoding="utf-8",
@@ -588,14 +658,14 @@ class CleanroomFenceTests(unittest.TestCase):
     def test_boundary_fence_parses_tracked_latin1_sources(self) -> None:
         root = self._boundary_root()
         subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
-        relative = "contracts/label.py"
+        relative = "contracts/cli/label.py"
         path = root / relative
         source = b"# -*- coding: latin-1 -*-\nLABEL = 'caf\xe9'\n"
         path.write_bytes(source)
         subprocess.run(["git", "-C", str(root), "add", "--", relative], check=True, capture_output=True)
         self.assertEqual(check_box_boundaries.scan_repository(root), [])
 
-        path.write_bytes(source + b"from . import atlas_contract\n")
+        path.write_bytes(source + b"from .. import atlas_contract\n")
         issues = check_box_boundaries.scan_repository(root)
         self.assertEqual(
             [(item.file, item.line, item.invariant) for item in issues],
@@ -631,9 +701,9 @@ class CleanroomFenceTests(unittest.TestCase):
         root = self._boundary_root()
         for source in (b"# coding: unknown-codec\n", b"# coding: utf-8\n\n# caf\xe9\n"):
             with self.subTest(source=source):
-                (root / "contracts/corrupt.py").write_bytes(source)
+                (root / "contracts/cli/corrupt.py").write_bytes(source)
                 (issue,) = check_box_boundaries.scan_repository(root)
-                self.assertEqual((issue.file, issue.line), ("contracts/corrupt.py", 1))
+                self.assertEqual((issue.file, issue.line), ("contracts/cli/corrupt.py", 1))
                 self.assertIn("cannot read source", issue.invariant)
 
     def test_boundary_fence_checks_shell_python_heredoc_imports(self) -> None:
@@ -667,14 +737,14 @@ class CleanroomFenceTests(unittest.TestCase):
         root = self._boundary_root()
         subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
         (root / ".gitignore").write_text("/build/\n", encoding="utf-8")
-        tracked = root / "contracts/build/task.py"
+        tracked = root / "contracts/cli/build/task.py"
         tracked.parent.mkdir(parents=True)
         tracked.write_text("import contracts.atlas_contract\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(root), "add", "--", "contracts/build/task.py"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "add", "--", "contracts/cli/build/task.py"], check=True, capture_output=True)
         issues = check_box_boundaries.scan_repository(root)
         self.assertEqual(
             [(item.file, item.line, item.invariant) for item in issues],
-            [("contracts/build/task.py", 1, "forbidden retired import 'contracts.atlas_contract'")],
+            [("contracts/cli/build/task.py", 1, "forbidden retired import 'contracts.atlas_contract'")],
         )
 
     def test_boundary_fence_handles_shell_line_continuations_and_non_python_heredocs(self) -> None:

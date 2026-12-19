@@ -21,6 +21,7 @@ else:
 
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__", "typing_extensions"}
 SKIPPED_SOURCE_DIRS = BASE_IGNORED_DIRS | {"build", "dist", ".worktrees"}
+CONTRACT_LEVELS = ("primitives", "policies", "ports", "cli")
 LAYER_IMPORTS = {
     "vocab": {"vocab"},
     "contracts": {"vocab", "contracts"},
@@ -197,7 +198,7 @@ def _resolve_import_module(rel_parts: tuple[str, ...], node: ast.AST) -> list[tu
     if node.module:
         base += tuple(node.module.split("."))
     module = ".".join(base)
-    if rel_parts[:2] == ("contracts", "primitives") and module == "contracts":
+    if rel_parts[0] == "contracts" and len(rel_parts) > 2 and module == "contracts":
         return [(f"contracts.{alias.name}", node.lineno) for alias in node.names]
     results = [(module, node.lineno)]
     for alias in node.names:
@@ -245,8 +246,78 @@ def _dynamic_import(call, name):
     return UNRESOLVED_IMPORT
 
 
+def _box_imports(node, local=False):
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        yield node, local
+        return
+    local = local or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+            yield from _box_imports(child, local)
+
+
+def _components(graph):
+    """Tarjan components over resolved module edges."""
+    indices, low, stack, active = {}, {}, [], set()
+
+    def visit(module):
+        indices[module] = low[module] = len(indices)
+        stack.append(module)
+        active.add(module)
+        for target in graph[module]:
+            if target not in indices:
+                yield from visit(target)
+                low[module] = min(low[module], low[target])
+            elif target in active:
+                low[module] = min(low[module], indices[target])
+        if low[module] == indices[module]:
+            component = set()
+            while module not in component:
+                member = stack.pop()
+                active.remove(member)
+                component.add(member)
+            yield component
+
+    for module in graph:
+        if module not in indices:
+            yield from visit(module)
+
+
+def _box_findings(imports):
+    files = {".".join(path.with_suffix("").parts).removesuffix(".__init__"): path for path in imports}
+    graph = {module: {} for module in files}
+    for module, path in files.items():
+        box = ".".join(path.parts[:2])
+        for node, local in imports[path]:
+            base = _resolve_import_module(path.parts, node)[0][0] if isinstance(node, ast.ImportFrom) else ""
+            for alias in node.names:
+                target = base or alias.name
+                top = target.partition(".")[0]
+                if top not in STDLIB_MODULES and top not in LAYERS:
+                    for parent in (path.parent, Path(*path.parts[:2])):
+                        candidate = ".".join((*parent.parts, target))
+                        if candidate in files:
+                            target = candidate
+                            break
+                # Prefer the actual child module over the package initializer.
+                if base and f"{target}.{alias.name}" in files:
+                    target = f"{target}.{alias.name}"
+                if target not in files or not (target == box or target.startswith(box + ".")):
+                    continue
+                graph[module][target] = node.lineno
+                if local:
+                    yield Finding(path.as_posix(), node.lineno, f"delayed intra-box import {target!r}",
+                                  "move the import to module scope")
+    for component in _components(graph):
+        first = min(component)
+        if len(component) > 1 or first in graph[first]:
+            line = min(line for target, line in graph[first].items() if target in component)
+            yield Finding(files[first].as_posix(), line, f"intra-box import cycle: {sorted(component)}",
+                          "break the module dependency cycle")
+
+
 def _python_imports(
-    source: str, rel: Path, offset: int, findings: list[Finding]
+    source: str, rel: Path, offset: int, findings: list[Finding], box_imports
 ) -> Iterator[tuple[str, int]]:
     filename = rel.as_posix()
     try:
@@ -264,7 +335,11 @@ def _python_imports(
                 module = _dynamic_import(call, _call_name(call.func, aliases))
                 if module is not None:
                     yield module, offset + call.lineno
-    for node in ast.walk(tree):
+    nodes = ast.walk(tree)
+    if box_imports is not None:
+        box_imports[rel] = list(_box_imports(tree))
+        nodes = (node for node, _ in box_imports[rel])
+    for node in nodes:
         for module, lineno in _resolve_import_module(rel.parts, node):
             yield module, offset + lineno
 
@@ -313,6 +388,13 @@ def _layer_import_finding(filename, line, module, layer, box_name, siblings):
             filename, line, f"contracts/primitives/ cannot import {module!r}",
             "restrict primitives to stdlib, vocab and contracts.primitives",
         )
+    if layer == "contracts" and top == "contracts":
+        owner = filename.split("/")[1]
+        target = rest.partition(".")[0]
+        if owner in CONTRACT_LEVELS and target in CONTRACT_LEVELS and (
+                CONTRACT_LEVELS.index(target) > CONTRACT_LEVELS.index(owner)):
+            return Finding(filename, line, f"contracts/{owner}/ cannot import {module!r}",
+                           "import only from the same or a lower contract level")
     if top in {"plugin", "guards"}:
         return Finding(
             filename, line, f"forbidden legacy import {module!r}",
@@ -330,10 +412,10 @@ def _layer_import_finding(filename, line, module, layer, box_name, siblings):
     return Finding(filename, line, f"{layer}/ cannot import {module!r}", LAYER_IMPORT_FIXES[layer])
 
 
-def _check_imports(python_sources, rel, layer, box_name, siblings, findings):
+def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box_imports):
     filename = rel.as_posix()
     for source, offset in python_sources:
-        for module, line in _python_imports(source, rel, offset, findings):
+        for module, line in _python_imports(source, rel, offset, findings, box_imports):
             if ".".join(module.split(".", 2)[:2]) in RETIRED_MODULES:
                 findings.append(Finding(
                     filename, line, f"forbidden retired import {module!r}",
@@ -343,7 +425,7 @@ def _check_imports(python_sources, rel, layer, box_name, siblings, findings):
                 findings.append(issue)
 
 
-def _scan_file(root, path, sibling_modules, findings):
+def _scan_file(root, path, sibling_modules, findings, box_imports):
     rel = path.relative_to(root)
     filename = rel.as_posix()
     parts = rel.parts
@@ -388,7 +470,8 @@ def _scan_file(root, path, sibling_modules, findings):
             if path.parent != box_root:
                 siblings |= sibling_modules(path.parent, packages=False)
         python_sources = ((source, 0),) if is_python else _python_heredocs(source)
-        _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings)
+        _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings,
+                       box_imports if check_layer_imports and box_name else None)
     return check_layer_imports
 
 
@@ -399,9 +482,11 @@ def scan_repository(root: Path) -> list[Finding]:
         for layer in LAYERS if not (root / layer).is_dir()
     ]
     sibling_modules = cache(_sibling_modules)
+    box_imports = {}
     py_count = 0
     for path in _iter_repo_files(root):
-        py_count += _scan_file(root, path, sibling_modules, findings)
+        py_count += _scan_file(root, path, sibling_modules, findings, box_imports)
+    findings.extend(_box_findings(box_imports))
     if py_count == 0:
         findings.append(
             Finding(".", 1, "zero Python modules scanned across V10 layers", "populate vocab/ and contracts/")

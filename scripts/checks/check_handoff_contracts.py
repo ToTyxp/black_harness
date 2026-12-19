@@ -94,9 +94,6 @@ def _check_signature(public, actual):
             actual.bind(*args, **{p.name: None for p in keywords})
 
 
-_PORT_BLOCK = re.compile(r"\nclass[ \t]+\w*Port\b[^\n]*(?:\n(?:[ \t#][^\n]*|(?=\n)))*")
-
-
 def _top_level_tree(source, file, pattern):
     # Patterns start with a literal newline for fast search, including line one.
     if file == _MCP and ";" in source:
@@ -117,13 +114,20 @@ def _top_level_tree(source, file, pattern):
         return _declarations(source, file)
 
 
-def _contract_ports(source, file):
-    tree = _top_level_tree(source, file, _PORT_BLOCK)
+def _contract_ports(source, file, receipts, returns):
+    tree = ast.parse(source, file)
     ports = {}
     for cls in tree.body:
-        if (isinstance(cls, ast.ClassDef) and cls.name.endswith("Port")
-                and any(_name(base) == "Protocol" for base in cls.bases)):
-            ports[cls.name] = {fn.name: _signature(fn) for fn in cls.body if isinstance(fn, _FUNCTION)}
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        if any(_name(d.func if isinstance(d, ast.Call) else d) == "dataclass" for d in cls.decorator_list):
+            receipts.add(cls.name)
+        if cls.name.endswith("Port") and any(_name(base) == "Protocol" for base in cls.bases):
+            ports[cls.name] = {}
+            for fn in cls.body:
+                if isinstance(fn, _FUNCTION):
+                    ports[cls.name][fn.name] = _signature(fn)
+                    returns[cls.name, fn.name] = fn.returns
     return ports
 
 
@@ -287,25 +291,41 @@ def _implementations(boxes, ports, types, issues):
         issues.append(Finding("boxes/", 1, f"missing implementation of {port}", _FIX))
 
 
-def _annotation(node, types):
+def _annotation(node, types, receipts):
     if isinstance(node, ast.Constant):
         return types.get(node.value)
     if isinstance(node, ast.Subscript):
-        return _annotation(node.slice, types)
+        kind = _annotation(node.slice, types, receipts)
+        # A collection of receipts is not itself a receipt.
+        return None if kind in receipts and _name(node.value) != "Optional" else kind
     if isinstance(node, ast.BinOp):
-        return _annotation(node.left, types) or _annotation(node.right, types)
+        return _annotation(node.left, types, receipts) or _annotation(node.right, types, receipts)
     return types.get(_name(node))
 
 
-def _assembly(files, ports, types, issues):
+def _assembly(files, ports, types, issues, receipts, returns):
     types.update(RuntimeContainer="RuntimeContainer", build_runtime="RuntimeContainer")
+    types.update({name: name for name in receipts})
+    results = {key: _annotation(annotation, types, receipts) for key, annotation in returns.items()}
     fields, container_methods, imports = {}, {}, {}
     for file, tree in files.items():
-        imports[file] = types | {a.asname: types[a.name] for stmt in tree.body if isinstance(stmt, ast.ImportFrom)
-                                 for a in stmt.names if a.asname and a.name in types}
+        aliases = types.copy()
+        imports[file] = aliases
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom):
+                for alias in stmt.names:
+                    name = alias.asname or alias.name
+                    if alias.name in receipts and not (stmt.module or "").startswith("contracts.ports"):
+                        aliases.pop(name, None)
+                    elif alias.name in types:
+                        aliases[name] = types[alias.name]
+                    elif name in receipts:
+                        aliases.pop(name, None)
+            elif isinstance(stmt, ast.ClassDef) and stmt.name in receipts:
+                aliases.pop(stmt.name, None)
         for cls in tree.body:
             if isinstance(cls, ast.ClassDef) and cls.name == "RuntimeContainer":
-                fields.update({_name(n.target): _annotation(n.annotation, imports[file])
+                fields.update({_name(n.target): _annotation(n.annotation, aliases, receipts)
                                for n in cls.body if isinstance(n, ast.AnnAssign)})
                 container_methods.update({fn.name: fn for fn in cls.body if isinstance(fn, _FUNCTION)})
     ports["RuntimeContainer"] = {name: _signature(fn) for name, fn in container_methods.items()}
@@ -313,7 +333,7 @@ def _assembly(files, ports, types, issues):
 
     def resolve(node, bindings):
         if isinstance(node, ast.Call):
-            return aliases.get(_name(node.func))
+            return aliases.get(_name(node.func)) or results.get(resolve(node.func, bindings))
         if isinstance(node, ast.Attribute):
             owner = resolve(node.value, bindings)
             if owner == "RuntimeContainer" and node.attr in fields:
@@ -334,21 +354,48 @@ def _assembly(files, ports, types, issues):
               ast.Import, ast.ImportFrom}
     scopes = _FUNCTION + (ast.Lambda,)
 
+    def check_mapping(node, value, bindings):
+        kind = resolve(value, bindings)
+        if kind in receipts:
+            issues.append(Finding(file, node.lineno, f"dictionary revalidation of typed receipt {kind}",
+                                  "use dataclass attributes and leave validation to the contract"))
+
     def scan(node, bindings):
         node_type = type(node)
         if node_type in scopes:
             bindings = bindings.copy()
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
-                bindings[arg.arg] = (_annotation(arg.annotation, aliases) if arg.annotation else runtime_names.get(arg.arg))
+                bindings[arg.arg] = (_annotation(arg.annotation, aliases, receipts) if arg.annotation
+                                     else runtime_names.get(arg.arg))
             if node in container_methods.values():
                 bindings["self"] = "RuntimeContainer"
         elif node_type in (ast.Assign, ast.AnnAssign):
             targets = node.targets if node_type is ast.Assign else [node.target]
-            kind = _annotation(getattr(node, "annotation", None), aliases) or resolve(node.value, bindings)
+            kind = _annotation(getattr(node, "annotation", None), aliases, receipts) or resolve(node.value, bindings)
+            if node.value is not None:
+                scan(node.value, bindings)
             for target in targets:
                 if isinstance(target, ast.Name):
                     bindings[target.id] = kind
+                else:
+                    scan(target, bindings)
+            return
+        elif node_type is ast.Subscript:
+            check_mapping(node, node.value, bindings)
+        elif node_type is ast.Compare:
+            for op, value in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    check_mapping(node, value, bindings)
         elif node_type is ast.Call:
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"get", "keys", "items", "values"}:
+                check_mapping(node, node.func.value, bindings)
+            elif isinstance(node.func, ast.Name) and node.func.id == "dict" and node.args:
+                check_mapping(node, node.args[0], bindings)
+            elif _name(node.func) == "isinstance" and len(node.args) == 2:
+                classes = node.args[1]
+                choices = classes.elts if isinstance(classes, ast.Tuple) else [classes]
+                if any(_name(choice) in {"dict", "Mapping", "MutableMapping"} for choice in choices):
+                    check_mapping(node, node.args[0], bindings)
             target = resolve(node.func, bindings)
             if isinstance(target, tuple):
                 port, method = target
@@ -500,6 +547,7 @@ def scan_repository(root: Path) -> list[Finding]:
 
 def _scan_repository(root: Path) -> list[Finding]:
     issues, ports, assembly, boxes = [], {}, {}, {}
+    receipts, returns = set(), {}
     for file, path, suffix in _layer_sources(root, issues):
         if file.startswith("contracts/") and not (
             file.startswith("contracts/ports/") and file.endswith("_contract.py")
@@ -521,8 +569,8 @@ def _scan_repository(root: Path) -> list[Finding]:
                         boxes[file] = source, declarations
                 elif file.startswith("assembly/"):
                     assembly[file] = source
-                elif file.startswith("contracts/") and "Port" in source:
-                    ports.update(_contract_ports(source, file))
+                elif file.startswith("contracts/"):
+                    ports.update(_contract_ports(source, file, receipts, returns))
         except (OSError, ValueError, SyntaxError) as exc:
             issues.append(Finding(file, getattr(exc, "lineno", 1), f"cannot scan source: {exc}", _FIX))
 
@@ -532,7 +580,7 @@ def _scan_repository(root: Path) -> list[Finding]:
             types[port.removesuffix("Port") + suffix] = port
     _implementations(boxes, ports, types, issues)
     trees = {}
-    markers = (*types, "RuntimeContainer", "build_runtime")
+    markers = (*types, *receipts, "RuntimeContainer", "build_runtime")
     for file, source in assembly.items():
         try:
             present = {name for name in markers if name in source}
@@ -544,7 +592,7 @@ def _scan_repository(root: Path) -> list[Finding]:
                 issues.extend(_mcp_findings(metadata))
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
-    _assembly(trees, ports, types, issues)
+    _assembly(trees, ports, types, issues, receipts, returns)
     return sorted(issues, key=lambda issue: (issue.file, issue.line, issue.invariant))
 
 

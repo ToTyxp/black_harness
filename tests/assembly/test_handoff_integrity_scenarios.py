@@ -630,7 +630,7 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         # Use the same live app-server schema exports and wire exchange as the contract exam.
         test_codex_protocol_schema.CodexProtocolSchemaTest("test_protocol").debug()
 
-    def test_hi_s8_handoff_fence_accepts_repository_and_identifies_four_violations(self):
+    def test_hi_s8_handoff_fence_accepts_repository_and_identifies_five_violations(self):
         # Time the first scan in a fresh interpreter, excluding interpreter startup.
         script = """
 import json
@@ -654,13 +654,19 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         root = self.tmp / "negative"
         for directory in ("contracts/ports", "assembly", "boxes/sample", "boxes/observer_ui"):
             (root / directory).mkdir(parents=True)
-        (root / "contracts/ports/sample_contract.py").write_text("class SamplePort(Protocol):\n    def read(self): ...\n")
+        (root / "contracts/ports/sample_contract.py").write_text(
+            "@dataclass(frozen=True)\nclass ReadReceipt:\n    ok: bool\n"
+            "class SamplePort(Protocol):\n    def read(self) -> ReadReceipt: ...\n"
+        )
         (root / "boxes/sample/service.py").write_text("class SampleEngine:\n    def read(self): pass\n")
         (root / "assembly/container.py").write_text(
             "class RuntimeContainer:\n    service: SampleEngine\n"
             "def run(rt: RuntimeContainer):\n    rt.service.undeclared()\n"
         )
         (root / "assembly/read.py").write_text("open('.git/bbx/runs/sample.json')\n")
+        (root / "assembly/receipt.py").write_text(
+            "def read(rt: RuntimeContainer):\n    return rt.service.read().get('ok')\n"
+        )
         (root / "boxes/observer_ui/private.py").touch()
         mcp = "assembly/bbx_mcp.py"
         (root / mcp).write_text((REPO_ROOT / mcp).read_text().replace('"verdict"', '"removed"'))
@@ -668,6 +674,7 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         expected = {
             "assembly/container.py": "SamplePort.undeclared",
             "assembly/read.py": "worktree_occ",
+            "assembly/receipt.py": "typed receipt ReadReceipt",
             "boxes/observer_ui/private.py": "zero Python",
             mcp: "verdict",
         }
