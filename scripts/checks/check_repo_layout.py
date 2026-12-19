@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import errno
 from fnmatch import fnmatchcase
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -58,6 +59,13 @@ def _unique_object(pairs):
     return result
 
 
+def _finite_float(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {raw}")
+    return value
+
+
 def _valid_entry(field, value):
     if not isinstance(value, str) or not value or any(char in value for char in "\0\r\n"):
         return False
@@ -73,7 +81,9 @@ def _read_config(path, *, optional):
         with os.fdopen(fd, encoding="utf-8") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError("configuration must be a regular file")
-            config = json.load(stream, object_pairs_hook=_unique_object)
+            config = json.load(
+                stream, object_pairs_hook=_unique_object, parse_float=_finite_float, parse_constant=_finite_float,
+            )
         if not isinstance(config, dict) or config.keys() - CONFIG_FIELDS:
             raise ValueError(f"expected a JSON object using these keys: {', '.join(sorted(CONFIG_FIELDS))}")
         for field, values in config.items():

@@ -10,6 +10,7 @@ check-fast:
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast
 	PYTHONPATH=. $(PYTHON) -B scripts/gen_cli_reference.py --check
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_box_boundaries.py
+	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_primitives_ssot.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_handoff_contracts.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_no_test_backdoors.py
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_guard_ssot.py
