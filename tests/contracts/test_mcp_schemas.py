@@ -103,7 +103,7 @@ class DelegateHandoffTests(unittest.TestCase):
         snapshot = BranchWorktreeStatus(
             self.repo, True, delegation_id="d1", delegation_generation=2, delegation_state="ACTIVE",
             delegation_parent_ref="refs/heads/feat/a", allowed_scope=("a/**",),
-            active_delegation_scopes=("b/**", "c/**"),
+            active_delegation_scopes=(("b/**",), ("c/**",)),
         )
         self.rt.occ.resolve_child_worktree.return_value = snapshot
         self.rt.guard.evaluate_host_tool.return_value = GuardVerdict("allow")

@@ -112,7 +112,7 @@ class OccBranchSnapshotExam(OccTestBase):
                 if scope == "src/a":
                     engine.shrink_delegation(self.repo, branch=child, allow=[scope])
                 self.assertEqual(engine.open_leases(self.repo, "plan"), ())
-                self.assertEqual(engine.resolve_child_worktree(self.repo, "plan").active_delegation_scopes, (scope,))
+                self.assertEqual(engine.resolve_child_worktree(self.repo, "plan").active_delegation_scopes, ((scope,),))
                 with self.assertRaises(BbxError) as conflict:
                     engine.submit(self.repo, branch="plan", request_id="parent", slices=[
                         {"slice_id": "a", "intent": "Write", "verify_cmd": contract.gate,
