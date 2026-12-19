@@ -107,10 +107,8 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
             full_mode = replace(full_mode, objective_binding=modes["trunk_final"].objective_binding)
         if any(not item.reviewed for item in children):
             # Group delegated changes for full review while retaining the branch's own objective.
-            return Route(replace(modes["trunk_final"], objective_binding=full_mode.objective_binding), children)
+            full_mode = replace(modes["trunk_final"], objective_binding=full_mode.objective_binding)
     full = Route(full_mode, children)
-    if trunk and any(item.child.review_out_path is None for item in children):
-        return full
     if (force_full or _full_review_requested(focus) or not frozen
             or (review.plan_sha256 is not None and review.plan_sha256 != digest)):
         return full
@@ -152,6 +150,9 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
     can_skip = not focus and set(extra_protect).issubset(review.contract.protect) and not blocked
     if (trunk and can_skip and reusable and last.verdict == "PASS" and last.intent_aligned
             and review.zero_overlap_sync_proven and last.main_base_sha != review.main_base_sha):
+        # Grouped coverage permits delta review, but exempt children still require a model on sync.
+        if any(item.child.review_out_path is None for item in children):
+            return full
         return Route(modes["gate_only_skip"], children, last.reviewed_sha, tuple(prior["open_items"]))
 
     if reusable and review.incremental_ancestor_valid and review.prior_reviewed_sha == last.reviewed_sha:

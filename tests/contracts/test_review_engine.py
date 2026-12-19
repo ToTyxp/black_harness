@@ -324,6 +324,30 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(objective["objective_binding"],
                                  get_review_policy().modes["subbranch"].objective_binding)
 
+    def test_grouped_review_covers_unreviewed_children_across_repair_rounds(self):
+        for base in (self.review.base_ref, "refs/heads/feat/parent"):
+            with self.subTest(base=base):
+                child = self.child("dep-b", review_passed=False, review_out_path=None,
+                                   parent_after=PRIOR, merge_parents=(), changed_files=("b.py",))
+                history = self.history(base_ref=base, review_mode="trunk_final", merged_child_count=1)
+                tree = replace(history, base_ref=base, contract=replace(self.contract, base_ref=base),
+                               merged_children=(child,), merged_children_chain_valid=True,
+                               prior_covered_landings=(PRIOR,), trunk_direct_commit_files=("a.py",))
+                full = tree.reviews[0]
+                delta = replace(full, round=2, reviewed_sha="e" * 40, review_mode="incremental",
+                                prior_reviewed_sha=PRIOR)
+                for rows in ((full,), (full, delta)):
+                    prior = rows[-1].reviewed_sha
+                    review = replace(tree, reviews=rows, prior_reviewed_sha=prior)
+                    receipt, code = self.run_review(review)
+                    self.assertEqual((code, receipt["review_mode"], receipt["prior_reviewed_sha"]),
+                                     (0, "incremental", prior))
+                    self.assertEqual(self.prompt()["scope"]["diff_range"], f"{prior}..{HEAD}")
+                broken = replace(review, reviews=(full, replace(delta, prior_reviewed_sha=BASE)))
+                self.assertEqual(self.run_review(broken)[0]["review_mode"], "trunk_final")
+                added = replace(review, merged_children=(child, self.child("a", parent_after=PRIOR)))
+                self.assertEqual(self.run_review(added)[0]["review_mode"], "trunk_final")
+
     def test_unreviewed_delegation_prevents_trunk_sync_skip(self):
         child = self.child("dep-b", review_passed=False, review_out_path=None, changed_files=("b.py",),
                            parent_after=PRIOR, merge_parents=())
@@ -606,7 +630,7 @@ class ReviewEngineExam(TestCase):
         linked = replace(tree, reviews=(full, sync, delta))
         self.assertEqual(self.run_review(linked)[0]["review_mode"], "incremental")
         exempt = replace(linked, merged_children=(replace(child, review_out_path=None),))
-        self.assertEqual(self.run_review(exempt)[0]["review_mode"], "trunk_final")
+        self.assertEqual(self.run_review(exempt)[0]["review_mode"], "incremental")
         for root in (replace(full, gate_only_refresh=True, review_mode=None),
                      replace(full, review_mode="gate_only_skip", gate_only_refresh=True),
                      replace(full, review_mode="trunk_seam"), replace(full, merged_child_count=0),

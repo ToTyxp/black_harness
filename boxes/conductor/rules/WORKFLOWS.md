@@ -132,7 +132,7 @@ Plan 子分支通过盒内确定性 `gate` 后即可交卷，无需强制模型�
 
 主控在已检出 `feat/*` 的工作树执行原生 Git 合并时，用 `git merge --no-edit <ref>` 显式禁用编辑器。通过守卫配置检查后，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解决冲突并暂存后，用 `env GIT_EDITOR=: git merge --continue` 继续合并，直接执行 `git merge --continue` 会触发确认。
 
-树干 `bbx_review` 实跑冻结总 `gate`。有未审子支或未审委派成果（含 `takeover`）时用 `trunk_final` 覆盖全案。子支全部审查通过时，纯汇总树干也须用 `trunk_seam` 对照父计划逐项查验交付，核对树干直提、跨支接缝及子支 `assumptions` 与 `open_items`。同一 SHA 新增子支的假设或待办也须先审接缝，不能直接进入 `incremental`。
+树干 `bbx_review` 实跑冻结总 `gate`。未单审的子支或委派成果（含 `takeover`）须由 `trunk_final` 覆盖。树干或接收委派成果的子支在修复轮无新增子支、目标不变且落点与历轮 SHA 连续可证时，可用 `incremental` 复核上轮问题与修复差异。子支全部审查通过时，纯汇总树干也须用 `trunk_seam` 对照父计划逐项查验交付，核对树干直提、跨支接缝及子支 `assumptions` 与 `open_items`。同一 SHA 新增子支的假设或待办也须先审接缝，不能直接进入 `incremental`。
 
 禁止把“干活审代码，汇总只跑总测试”作为树干交付依据。仅树干已有语义审查通过证据且零交集同步 `main` 时，才可用 `gate_only_skip` 刷新。历史纯汇总 `PASS` 及其派生增量若无法连续追溯至树干语义审查，均须重新送审。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
 

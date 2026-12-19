@@ -74,7 +74,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx submit <repo> --branch feat/<slug> --request-id <request_id> --verify-cmd "<verify_cmd>" --slices '[{"slice_id":"search","scope":{"allowed":["src/search.py"]},"read_pins":["src/api.py"],"intent":"实现搜索"},{"slice_id":"export","scope":{"allowed":["src/export.py"]},"read_pins":["src/api.py"],"intent":"实现导出"}]'
 ```
 
-- 允许的切片 `intent`（仅多片分工或波次边界）：`"intent": "仅负责 contracts/cli_contract.py 与对应契约单测，不改 assembly/"`
+- 允许的切片 `intent`（仅多片分工或波次边界）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
 - 禁止的 `intent`（复读计划与规则）：`"intent": "按计划改 6 个文件，注意不要触碰禁用词正则并保证单测全绿"`
 
 常规单波次派工与审查只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema。非恢复场景不预读未用 schema 或 [派工与合流手册](../rules/WORKFLOWS.md)，也不空跑 `bbx_status`。恢复时按需查手册。

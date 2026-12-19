@@ -38,7 +38,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | `vocab/` | 纯值 ID、布局常量、`BbxError` | 仅标准库，禁 I/O 与单盒枚举 | `ids.py` 统一 Git 引用与委派分隔符 `--dep-` |
 | `contracts/` | 顶层仅 `__init__.py` 与四子包 | 禁黑盒依赖与可变全局状态 | 以下自底向上，仅向下依赖 |
-| `contracts/primitives/` | 至少两个跨盒或跨层调用方共享 | 仅标准库、`vocab/` 与自身 | `json_strict`、`atomic_io`、`schema`、`path_rules` |
+| `contracts/primitives/` | 至少两个跨盒或跨层调用方共享 | 仅标准库、`vocab/` 与自身 | `json_strict`、`atomic_io`、`schema`、`path_rules`、`runtime_env` |
 | `contracts/policies/` | 根目录三策略 Schema 与加载器 | 不裁决 | `guard_policy`、`model_policy`、`review_policy` |
 | `contracts/ports/` | 六盒协议 | 控制面用冻结数据类 | `*Port` |
 | `contracts/cli/` | 命令语法与 MCP 投影 | 不执行命令 | `cli_contract` |
@@ -54,23 +54,25 @@ flowchart TB
 
 ## 3. 运行时数据流
 
-[CLI 契约](../contracts/cli/cli_contract.py) 的 17 个命令经 [MCP 桥](../assembly/bbx_mcp.py) 投影为 14 个工具。`lead`、`recast`、`gc` 仅供 CLI。成功回执须为严格 JSON 对象，超 `1 MiB` 仍验整包，保留裁决、票据身份与完整 `request_id`，失败置 `ok=False`、`evidence_incomplete=True`。
+[CLI](../contracts/cli/cli_contract.py) 17 命令中除 `lead`、`recast`、`gc` 外均投影为 [MCP 工具](../assembly/bbx_mcp.py)。CLI 输出完整严格 JSON。MCP 生产者用 `receipt_contract` 限制回执至 `1 MiB`，裁决、票据或完整 `request_id` 等证据装不下时置 `ok=False`、`evidence_incomplete=True`。桥整包拒绝超限帧。
+
+`runtime_env` 解析宿主环境并清理 Git 环境。三策略 JSON 管阈值，`vocab/protocol.py` 管协议常量与磁盘布局。
 
 主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，可选送审。树干必审。
 
-主队长在树干或 Plan 子支用 `bbx_delegate` 的 `open` 登记排他 `DelegationLease`，按 `lock_header` 唤起一层副队长。守卫核验父支、ID、代次和 `ACTIVE` 状态。副队长禁再委派、合并和送审。
+树干或 Plan 子支队长用 `bbx_delegate open` 登记排他 `DelegationLease`，按 `lock_header` 唤起一层副队长。守卫核验父支、ID、代次和 `ACTIVE` 状态。副队长禁再委派、合并和送审。
 
 终验前 `shrink` 可退租未动范围。`escalate` 和委派级 `abort` 确认工兵停止后撤权释锁。主队长仅合直属委派支，升级后可用 `takeover` 按 `frozen_draft_sha` 接收一次，须复核 `X`、保护并集、`R-pin` 和零重叠。
 
 `bbx_merge_branch` 免确认，验父子 `protect` 并集及绑定 `verified_sha` 和契约版本的子支 `gate` 绿灯。优先快进，分叉且文件无交集时用 `git merge-tree` 二父合并，重叠须同步。`parent_after` 记录父支落点。
 
-树干 `bbx_merge_main` 释放锁等待人工确认，再加锁复核快进。
+`bbx_merge_main` 锁外等确认，锁内复核快进。
 
-`bbx_branch` 冻结实例、基准、保护范围、目标、门禁与预算。变更递增契约版本，重建轮换实例。子支同时指定 `goal` 与 `plan` 时，工兵与审查器均以 `branch_goal` 为准，`plan` 仅作背景。
+`bbx_branch` 冻结实例、基准、保护范围、目标、门禁与预算。变更递增契约版本，重建轮换实例。子支兼有 `goal` 和 `plan` 时，派工与审查以 `branch_goal` 为准，计划仅作背景。
 
 `bbx_submit` 按 `request_id` 幂等登记，预扣额度、持久化票据并启动宿主。原参重试取原票，异参报 `REQUEST_CONFLICT`。票据绑定实例、批次、切片、`lease_id`、`generation`、`attempt_id` 与 `binding`。
 
-[WorktreeOccPort](../contracts/ports/worktree_contract.py) 用 `TicketBinding` 与 `LeaseTicket` 绑定票据。`SubmitResult` 要求布尔 `replayed`、批内 `lease_id` 非空唯一、`generation >= 1`。`VerifyResult` 与 `MergeReceipt` 传验测与合并结果。`ObserverWorktreeStatus` 禁露 `instance_id`，`BranchWorktreeStatus` 向守卫提供活跃写范围。仅 CLI 展示的回执直传 `dict`。
+[WorktreeOccPort](../contracts/ports/worktree_contract.py) 用 `TicketBinding` 与 `LeaseTicket` 绑定票据。`SubmitResult` 要求布尔 `replayed`、批内 `lease_id` 非空唯一、`generation >= 1`。`ObserverWorktreeStatus` 禁露 `instance_id`，`BranchWorktreeStatus` 向守卫提供活跃写范围。
 
 `contracts.primitives.path_rules` 用 `ScopeAtom` 表达 `ScopeLease` 的排他写集 `X`，按 NFD + casefold 比较，含未建路径。允许全域 `**`、精确文件、字面目录子树（`dir/**` 仅授权后代文件）和末段通配（如 `tests/test_??.py`）。代表词判包含与严格缩圈，目录对齐后用 0-1 BFS 求最短冲突路径。
 
@@ -78,7 +80,7 @@ flowchart TB
 
 切片要求 `jj >= 0.48`，否则报 `JJ_VERSION_UNSUPPORTED`。OCC 按实例在仓外建 Git 与 jj 共址仓，同步基线后按批次、切片和代次用 `jj workspace add` 建区。
 
-作业宿主独立于 MCP stdio。工兵用 `TurnResult.deliverables` 列全相对 `base_sha` 的改动。`completed` 清单非空，`blocked` 空清单不产候选。仅宿主按清单用临时索引与 `git commit-tree -p <base_sha>` 导出一次，持久化 `manifest_sha256` 与 `candidate_oid`。
+宿主独立于 MCP stdio。`bbx_run`、`bbx_submit` 单轮执行，队长据回执续跑。`TurnResult.deliverables` 列全相对 `base_sha` 的改动。`completed` 清单非空，`blocked` 空清单不产候选。宿主用临时索引按清单执行 `git commit-tree -p <base_sha>` 一次，存 `manifest_sha256` 与 `candidate_oid`。
 
 `bbx_wait` 用 `wait_any` 有界等待（默认 240 秒），冻结分支尖端与读集，复核摘要、候选和范围，以 `git merge-tree` 构造合并候选。锁外在干净检出执行 `verify_cmd`，通过后重新加锁，复核实例、代次、租约、保护范围、读集与尖端，CAS 吸纳到 `child_wt` 并释放租约。工作树脏时报 `DIRTY_WORKTREE`。
 
@@ -88,9 +90,9 @@ flowchart TB
 
 `bbx_review` 核验 `child_wt` 洁净，锁定 `HEAD/base_ref`。命中 `protect` 并集或冲突标记即阻断，行尾空白仅提示。CoW 检出中 `gate` 失败报 `REVIEW_GATE_FAILED`，按日志路径归因，不重跑、不调用模型、不归档、不扣轮次。
 
-`subbranch` 审子支三点差异。未审子支或委派成果（含 `takeover`）触发 `trunk_final` 审全案。子支均已审通过时，纯汇总树干也须用 `trunk_seam` 汇总子支 `assumptions` 和 `open_items`，核验父计划完整性、树干直提与跨支接缝。`incremental` 与 `gate_only_skip` 须连续回溯到语义审查，后者仅限已审通过后零交集同步 `main`。报告树外只读归档。仅基准漂移不扣修复轮次，每批至多 2 轮，每支至多 8 轮。
+`subbranch` 审子支三点差异。未单审子支或委派（含 `takeover`）须经 `trunk_final` 全审。子支均已审时树干用 `trunk_seam` 核验父计划、直提、接缝及子支 `assumptions` 和 `open_items`。目标不变、无新增子支且落点和 SHA 链可追溯至全审时，树干或委派接收支用 `incremental` 复核问题与增量。`gate_only_skip` 仅限已审通过后零交集同步 `main`。报告树外只读归档。仅基准漂移不扣修复轮次，每批至多 2 轮，每支至多 8 轮。
 
-`bbx_exec` 用 `readonly` 探路、`cow` 排障，按 `repo_head_sha` 核对提交。工兵与审查器加载根 `AGENTS.md`。`bbx_status` 按版本、HEAD 与基准判定审查新鲜度。面板用 `bbx status <repo> --observer` 无锁只读 `WorktreeOccPort.observer_status` 与 `FactLedgerPort.observer_snapshot` 的脱敏结果，另用 `--pool` 查热池。
+`bbx_exec` 用 `readonly` 探路、`cow` 排障，按 `repo_head_sha` 核对提交。工兵与审查器加载根 `AGENTS.md`。`bbx_status` 按版本、HEAD 与基准判审查新鲜度。面板用 `--observer` 无锁读脱敏状态，`--pool` 查热池。`observer_contract` 单源生成面板 ES 模块，生产者按 `ShortText` 限制目标与范围摘要。
 
 ## 4. 全局架构红线
 
@@ -101,7 +103,7 @@ flowchart TB
    - 宿主 `preflight` 在独立 CoW 副本跑门禁，不受审查线程沙箱约束。审查按冻结的 `scope.diff_range` 取证。
    - 工兵与受限子代理只读 brain/，主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，`untrusted` 禁写和执行。主控 `update-spec` 走 `ask`，`merge-main` 等按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`。Shell 嵌套超三层时主控须确认，工兵禁用。
 3. **锁与候选审计**。共享 Git 目录仅按 `policy_lock → run_lock → slice_lock` 嵌套，仅锁元数据变更，调用模型或 `verify_cmd` 前释放。OCC 独立核验工作区绑定、候选 OID、提交身份、软链、写入及保护范围（含重命名两端），拒绝超过 `2 MiB` 的 blob。
-4. **单指针只读快照与平滑交接**：入口经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布与回滚均须三件套、含 `agy_relay` 的六个运行盒及目标自带的三策略契约校验通过。切流前排空旧池与旧版 OCC 写操作，释放启动锁后冒烟。MCP 桥拒绝契约版本不匹配的调用。
+4. **单指针只读快照与平滑交接**：`~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布与回滚均须校验三件套、六运行盒及目标三策略契约。切流前排空旧池与旧版 OCC 写操作，释放启动锁后冒烟。MCP 桥拒绝契约版本不匹配的调用。
 5. **分支锁**。锁绑定队长仓库、分支与保护范围。派工、恢复及写 `child_wt` 取锁与快照保护并集。恢复核对实例，合流复核切片规约与当前快照保护。审查输出留在树外。
 6. **分支交付**。守卫静态校验 `verify_cmd` 与 `gate`。开审、归档与合入均要求零开放租约（`ACTIVE`、`SUBMITTED`、`UNKNOWN`）。`lead` 按 `base_ref` 分流。子支验实例、版本、零租约、工作树洁净与 `verified_sha == HEAD`。树干交卷和合入 `main` 须新鲜 `PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。同步用 `git merge --no-edit <base>`，上游触及保护项时交回主控。
 
