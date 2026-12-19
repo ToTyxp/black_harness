@@ -141,6 +141,12 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(receipt["violations"], list(paths[:2]))
 
+    def test_preflight_protects_folded_question_marks(self):
+        paths = tuple(f"tests/test_{name}.py" for name in ("é", "e\u0301", "ß"))
+        receipt, code = self.run_review(replace(self.review, changed_files=paths), protect=("tests/test_??.py",))
+        self.assertEqual(code, 1)
+        self.assertEqual(receipt["violations"], list(paths))
+
     def test_preflight_protects_folded_classes_and_metadata(self):
         review = replace(self.review, changed_files=("e.py", "É.py", "s.py", "ß.py", ".jj/repo"))
         receipt, code = self.run_review(review, protect=("[éß].py",))

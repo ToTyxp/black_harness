@@ -60,27 +60,24 @@ def compile_scope(patterns) -> Scope:
     return tuple(atoms)
 
 
-def _wildcard(text, tokens, units=None):
-    """Only the most recent star needs a cursor for extending its match."""
-    i = j = start = 0
-    star = -1
-    while i < len(text):
-        if j < len(tokens) and tokens[j] == "*":
-            star, start = j, i
-            j += 1
-        elif j < len(tokens) and tokens[j] in ("?", text[i]):
-            i += len(units[i]) if units and tokens[j] == "?" and i in units else 1
-            j += 1
-        elif (j < len(tokens) and isinstance(tokens[j], _Class)
-              and i in units and tokens[j].accepts(units[i])):
-            i += len(units[i])
-            j += 1
-        elif star >= 0:
-            start += 1
-            i, j = start, star + 1
+def _wildcard(text, tokens, units=None, *, protection=False):
+    """Track all reachable folded offsets after each token."""
+    offsets = {0}
+    for token in tokens:
+        if token == "*":
+            offsets = set(range(min(offsets), len(text) + 1))
+        elif isinstance(token, _Class):
+            offsets = {i + len(units[i]) for i in offsets if i in units and token.accepts(units[i])}
+        elif token == "?":
+            following = {i + 1 for i in offsets if i < len(text)}
+            if protection:
+                following.update(i + len(units[i]) for i in offsets if i in units)
+            offsets = following
         else:
+            offsets = {i + 1 for i in offsets if i < len(text) and text[i] == token}
+        if not offsets:
             return False
-    return all(token == "*" for token in tokens[j:])
+    return len(text) in offsets
 
 
 def _hit(parts, atom):
@@ -246,7 +243,7 @@ def _component(value, pattern, protection):
     for char in unicodedata.normalize("NFC", value):
         units[offset] = fold(char)
         offset += len(units[offset])
-    return _wildcard(text, tokens, units)
+    return _wildcard(text, tokens, units, protection=protection)
 
 
 def matches(path: str, pattern: str, *, protection: bool = False) -> bool:

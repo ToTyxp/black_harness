@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from glob import has_magic, iglob
 import os
 import re
 import stat
@@ -116,6 +117,36 @@ def _transfer_targets(source: str, destination: str, *, into_directory: bool, co
     yield destination
 
 
+def _recursive_sources(operand: str, cwd: str, paths: ProtectedPaths) -> Iterator[str]:
+    """Expand one explicit brace list and simple leaf globs, failing on uncertain sources."""
+    alternatives = [operand]
+    if "{" in operand or "}" in operand:
+        group = re.fullmatch(r"([^{}]*)\{([^{}]+)\}([^{}]*)", operand)
+        if not group or "," not in group[2] or "" in group[2].split(","):
+            raise ValueError("Cannot verify brace expansion.")
+        # Quoting is stripped by the shell parser. Reject a competing literal brace path.
+        if any(iglob(absolute(operand, cwd, paths.home))):
+            raise ValueError("Ambiguous brace expansion.")
+        alternatives = [group[1] + item + group[3] for item in group[2].split(",")]
+    for word in alternatives:
+        source = absolute(word, cwd, paths.home)
+        if not word or (word != operand and word.startswith("-")) or paths.touches(source, patterns=True):
+            raise ValueError("Cannot verify copy source.")
+        if not has_magic(word):
+            yield source
+            continue
+        if has_magic(os.path.dirname(source)) or "[" in word or "**" in word:
+            raise ValueError("Cannot verify copy pattern.")
+        found = False
+        for match in iglob(source):
+            if paths.touches(match) or (os.sep not in word and os.path.basename(match).startswith("-")):
+                raise ValueError("Cannot verify expanded copy source.")
+            found = True
+            yield match
+        if not found:
+            raise ValueError("Unmatched copy pattern.")
+
+
 def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Iterator[str]:
     operands, target_dir, recursive, direct = _transfer_operands(args)
     if not target_dir and len(operands) < 2:
@@ -125,14 +156,13 @@ def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Ite
         yield destination
         into_directory = bool(target_dir) or not direct and _is_directory(destination)
         for operand in operands:
-            source = absolute(operand, cwd, paths.home)
-            if recursive and paths.touches(source, patterns=True):
-                raise ValueError("Cannot copy a protected source.")
-            for path in _transfer_targets(source, destination, into_directory=into_directory, copy=True):
-                yield path
-                if recursive and _recursive_copy_directory(source):
-                    for child, _ in _copy_descendants(source, path):
-                        yield child
+            sources = _recursive_sources(operand, cwd, paths) if recursive else (absolute(operand, cwd, paths.home),)
+            for source in sources:
+                for path in _transfer_targets(source, destination, into_directory=into_directory, copy=True):
+                    yield path
+                    if recursive and _recursive_copy_directory(source):
+                        for child, _ in _copy_descendants(source, path):
+                            yield child
 
 
 def _directory_mutation_operands(program: str, args: tuple[str, ...]) -> list[str]:

@@ -162,6 +162,14 @@ class WorktreeOccExam(OccTestBase):
                 self.assertFalse(result["staged"])
             execute.assert_not_called()
 
+    def test_protection_covers_identical_question_mark_scope(self):
+        patterns = ["tests/test_??.py"]
+        for name in ("é", "e\u0301", "ß"):
+            path = f"tests/test_{name}.py"
+            check_path(path, {"allowed": patterns, "protected": []})
+            with self.assertRaisesRegex(ValueError, "Protected path"):
+                check_path(path, {"allowed": patterns, "protected": patterns})
+
     def test_scope_allows_root_files_with_double_star_and_preserves_protection(self):
         check_path("src/cafe\u0301.py", {"allowed": ["SRC/CAFÉ.PY"], "protected": []})
         check_path("readme.md", {"allowed": ["README.md"], "protected": []})

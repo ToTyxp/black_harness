@@ -74,6 +74,9 @@ class PathRulesTests(unittest.TestCase):
             path = f"tests/test_{name}.py"
             self.assertTrue(allows_path(path, scope))
             self.assertTrue(matches(path, "tests/test_??.py"))
+            self.assertTrue(matches_path_globs(path, ("tests/test_??.py",)))
+            self.assertTrue(matches_path_globs(f"tests/{name}{name}", ("tests/???",)))
+            self.assertFalse(matches_path_globs(path, ("tests/test_?[s\u0301].py",)))
             self.assertFalse(matches(path, "tests/test_?.py"))
             self.assertTrue(matches_path_globs(path, ("tests/test_?.py",)))
             self.assertTrue(matches_path_globs(path, ("tests/test_[éß].py",)))

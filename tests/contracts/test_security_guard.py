@@ -1023,6 +1023,13 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.status = replace(self.status, allowed_scope=("src/api/**",))
         self.assertEqual(self.host("edit_file", args={"path": "src/ui.py"}, login=self.deputy, cwd=self.dep).action, "deny")
 
+    def test_deputy_protection_covers_identical_question_mark_scope(self):
+        scope = ("tests/test_??.py",)
+        self.status = replace(self.status, allowed_scope=scope, protect=scope)
+        for name in ("é", "e\u0301", "ß"):
+            edit = self.host("edit_file", login=self.deputy, cwd=self.dep, args={"path": f"tests/test_{name}.py"})
+            self.assertEqual((edit.action, edit.rule), ("deny", "guard:deputy.protect"))
+
     def test_delegated_reserved_and_protected_globs_match_decomposed_casefolded_paths(self):
         scope = ("src/e*.py",)
         self.parent = replace(self.parent, active_delegation_scopes=(scope,))
@@ -2091,6 +2098,24 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
             with self.subTest(command=command, cwd=cwd):
                 verdict = self.host(command=command, cwd=cwd)
                 self.assertEqual((verdict.action, verdict.reason), ("deny", SLICE_WORKTREE_WRITE_DENY))
+
+    def test_coordinator_recursive_copy_expands_sources(self):
+        source = self.wt / "src"
+        (source / "tree").mkdir(parents=True)
+        (source / "tree/file").touch()
+        (source / "plain").touch()
+        target = self.wt / "out/tree"
+        target.mkdir(parents=True)
+        commands = ("cp -R src/* out/", "cp -R src/{plain,tree} out/", "cp -R src/{pl*,tr*} out/")
+        for command in commands:
+            self.assertEqual(self.host(command=command).action, "abstain", command)
+        (target / "file").symlink_to(self.slice / "file")
+        for command in commands:
+            self.assertEqual(self.host(command=command).action, "deny", command)
+        (target / "file").unlink()
+        (source / "link").symlink_to(source / "plain")
+        for operand in ("src/*", "src/{plain,link}", "src/{plain,missing*}", "src/**"):
+            self.assertEqual(self.host(command=f"cp -R {operand} out/").action, "deny", operand)
 
     def test_coordinator_recursive_copy_checks_nested_targets(self):
         source = self.wt / "template/nested"
