@@ -32,7 +32,7 @@ def raw_changes(output):
         yield next(fields).decode(errors="surrogateescape"), mode, oid
 
 
-def check_changes(changes, scope, git, *, staged=False):
+def check_changes(changes, scope, git, *, tree_oid):
     changes = tuple(changes)
     blobs = {}
     for path, mode, oid in changes:
@@ -51,7 +51,8 @@ def check_changes(changes, scope, git, *, staged=False):
 
     links = [(path, oid) for path, mode, oid in changes if mode == b"120000"]
     if links:
-        entries = _link_entries(changes, git, staged)
+        staged = tree_oid is None
+        entries = _link_entries(_index_entries(git) if staged else _tree_entries(git, tree_oid))
         for path, oid in links:
             _check_link(path, oid, entries, scope, read_target, staged)
 
@@ -67,17 +68,24 @@ def _index_entries(git):
         yield name.decode(errors="surrogateescape"), mode, oid
 
 
-def _link_entries(changes, git, staged):
-    # Host audits supply a frozen delta. Their checkout index is unrelated.
-    entries = {}
-    for path, mode, oid in (_index_entries(git) if staged else changes):
-        if mode == b"000000":
+def _tree_entries(git, tree_oid):
+    # Resolve unchanged targets against the frozen tree, independent of the checkout index.
+    for row in git("ls-tree", "-r", "--full-tree", "-z", tree_oid).split(b"\0"):
+        if not row:
             continue
+        header, name = row.split(b"\t", 1)
+        mode, _, oid = header.split()
+        yield name.decode(errors="surrogateescape"), mode, oid
+
+
+def _link_entries(files):
+    entries = {}
+    for path, mode, oid in files:
         key = fold(path)
         if key in entries:
             raise ValueError(f"Ambiguous symlink resolution: {path}")
         entries[key] = mode, oid
-        # A changed descendant proves this prefix is a directory.
+        # A descendant proves this prefix is a directory.
         parent = posixpath.dirname(key)
         while parent:
             if parent in entries:

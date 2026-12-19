@@ -153,7 +153,7 @@ class WorktreeOccExam(OccTestBase):
 
         engine = WorktreeOccEngine(worker)
         cases = {"outside": "outside allowed", "protected": "Protected path",
-                 "large": "exceeds 2 MiB", "escape": "Symlink escapes", "indirect": "Unresolved symlink"}
+                 "large": "exceeds 2 MiB", "escape": "Symlink escapes", "indirect": "outside allowed scope: private/data"}
         self.init(engine, *cases)
         with self.verifier(side_effect=self.verify_output) as execute:
             for sid, message in cases.items():

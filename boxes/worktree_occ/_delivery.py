@@ -13,13 +13,14 @@ from contracts.ports.worktree_contract import (
     BRANCH_COORDINATORS, DEFAULT_COORDINATOR, DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, MergedChildRecord, ReadPin,
 )
+from contracts.primitives.path_rules import matches_path_globs
 from vocab import BbxError, CHILD_WORKTREES_DIR, parse_branch_ref, parse_run_id
 
 from . import _budget, _delegations, _git as g, _lease_state as leases, _verify
 from ._candidate_tree import audit, changes, check_tree
 from ._spec import staged_round
 from ._state import directory, read_json, sync_directory, write_json
-from .hooks.rules import check_changes, fold, matches, repo_path, scope_patterns
+from .hooks.rules import check_changes, fold, repo_path, scope_patterns
 
 
 _REVIEW_EVIDENCE_FIELDS = (
@@ -448,7 +449,8 @@ def _replay(repo, tip, parent, commit, scope):
                        exit_code=merged.returncode)
     tree = os.fsdecode(merged.stdout).splitlines()[0]
     try:
-        check_changes(changes(repo, tip, tree), scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs))
+        check_changes(changes(repo, tip, tree), scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs),
+                      tree_oid=tree)
         check_tree(repo, tree)
     except ValueError as exc:
         raise BbxError("land", "GIT_FENCE_DENY", str(exc)) from exc
@@ -642,12 +644,11 @@ def _finish_landing(repo, state, run, prepared):
 def _check_landing_protection(repo, run, prepared, protect):
     if not protect:
         return
-    patterns = tuple(map(fold, protect))
     prior_count = len((run.get("partial_landed") or {}).get("commit_map", ()))
     for row in prepared["commit_map"][prior_count:]:
         for oid in dict.fromkeys((row["source_oid"], row["landed_oid"])):
             for path, _, _ in changes(repo, oid + "^", oid):
-                if any(matches(fold(path), pattern) for pattern in patterns):
+                if matches_path_globs(path, protect):
                     raise BbxError("land", "GIT_FENCE_DENY",
                                    f"Protected path: {path}. Redispatch slice {row['slice_id']} with current protection.")
 

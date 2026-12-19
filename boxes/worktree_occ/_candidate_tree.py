@@ -160,7 +160,7 @@ def audit(repo, run, item, attempt):
         declared = _operations(original["turn"]["deliverables"], scope)
         if not entries or {path for path, _, _ in entries} != declared.keys():
             raise ValueError("Candidate paths differ from the worker manifest")
-        check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs))
+        check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
         raw = g.output(repo, "cat-file", "commit", tip)
         body_lines(raw.partition(b"\n\n")[2].decode(), identity)
         expected = f"{g.IDENTITY_CONFIG['user.name']} <{g.IDENTITY_CONFIG['user.email']}>".encode()

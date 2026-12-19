@@ -4,13 +4,22 @@ from pathlib import Path
 import unittest
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
+from boxes.worktree_occ import _delivery, _git
 from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccDeliveryMergeExam(OccTestBase):
+    def test_landing_protection_matches_unicode_question_mark(self):
+        (self.repo / "src/é.py").touch()
+        commit_paths(self.repo, "Add protected file", "src")
+        tip = _git.head(self.repo)
+        prepared = {"commit_map": [{"source_oid": tip, "landed_oid": tip, "slice_id": "one"}]}
+        with self.assertRaises(BbxError) as denied:
+            _delivery._check_landing_protection(self.repo, {}, prepared, ("src/?.py",))
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+
     def test_landing_and_merge_recover_after_reference_publication(self):
         engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "recover")

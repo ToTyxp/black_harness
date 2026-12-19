@@ -8,6 +8,7 @@ from pathlib import Path
 from time import monotonic
 
 from contracts.ports.worktree_contract import BranchInstanceSnapshot, MergedChildRecord, MergeConfirmation
+from contracts.primitives.path_rules import matches_path_globs
 from vocab import BbxError, parse_commit_oid, parse_run_id
 
 from . import _delegations, _git as g, _lease_state as leases, _verify
@@ -17,7 +18,7 @@ from ._delivery import (
 )
 from ._review import _aligned_review, _parent_objective, _plan_sha256, review_status
 from ._state import read_json, write_json
-from .hooks.rules import check_path, fold, matches
+from .hooks.rules import check_path, fold
 
 
 @dataclass(frozen=True)
@@ -238,7 +239,7 @@ def verified_delivery(repo, state, snapshot, verified_sha):
 
 def _protect(paths, patterns):
     for path in paths:
-        if any(matches(fold(path), pattern) for pattern in patterns):
+        if matches_path_globs(path, patterns):
             raise BbxError("merge", "GIT_FENCE_DENY", f"Protected path: {path}")
 
 
@@ -305,7 +306,7 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
     if not child.contract.gate.strip():
         raise BbxError("merge", "CHILD_GATE_FAILED", "Child gate is required")
     started = monotonic()
-    patterns = tuple(map(fold, parent.contract.protect + child.contract.protect))
+    patterns = parent.contract.protect + child.contract.protect
     files, fast_forward = _child_delta(repo, request, patterns, delegation)
     # A Plan child carrying unreviewed descendants must carry that fact to its own parent.
     review = None

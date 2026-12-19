@@ -3,13 +3,44 @@
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _git, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _delivery, _git, _jj_backend
 from contracts.ports.runner_contract import DeliverableItem, TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 
 
 class OccCandidateExam(OccTestBase):
+    def test_audit_and_replay_resolve_links_in_frozen_tree(self):
+        src = self.repo / "src"
+        (src / "data.txt").write_text("data\n")
+        (src / "current").symlink_to("data.txt")
+        commit_paths(self.repo, "Seed targets", "src")
+        base = _git.head(self.repo)
+        (src / "direct").symlink_to("data.txt")
+        (src / "indirect").symlink_to("current")
+        scope = {"allowed": ["src/**"], "protected": ["src/protected.txt"]}
+        paths = ["src/direct", "src/indirect"]
+        run = {"run_id": "batch", "goal": "Add links"}
+        attempt = {"base_sha": base, "expected_head_sha": base, "spec": {"scope": scope},
+                   "round_id": "r1", "candidate_round_id": "r1", "dispatch_kind": "worker",
+                   "turn": {"deliverables": [{"path": path, "op": "add"} for path in paths]}}
+        item = {"slice_id": "links", "rounds": [attempt]}
+        tip = attempt["pinned_oid"] = _candidate_tree.export(self.repo, self.repo, run, item, attempt)
+        (src / "other").touch()
+        commit_paths(self.repo, "Independent change", "src/other")
+        parent = _git.head(self.repo)
+        replayed = _delivery._replay(self.repo, parent, base, tip, scope)
+        self.assertEqual(sorted(_git.diff_paths(self.repo, parent, replayed)), paths)
+
+        (src / "current").unlink()
+        (src / "current").symlink_to("protected.txt")
+        commit_paths(self.repo, "Redirect existing link", "src/current")
+        self.assertEqual(_candidate_tree.audit(self.repo, run, item, attempt)["touched_paths"], paths)
+        with self.assertRaises(BbxError) as denied:
+            _delivery._replay(self.repo, _git.head(self.repo), base, tip, scope)
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertIn("Protected path: src/protected.txt", denied.exception.message)
+
     def test_workspace_separators_cannot_alias_another_run_and_slice(self):
         engine = WorktreeOccEngine(self.edit_worker)
         first = self.init(engine, "c", run_id="a__b")

@@ -468,6 +468,17 @@ class OccPlanTreeExam(OccTestBase):
             ])
             self.assertTrue(all(r.plan_sha256 == digest for r in review.reviews))
 
+    def test_merge_checks_parent_unicode_question_mark_protection(self):
+        protected = replace(self.parent_contract, protect=("src/?.py",))
+        self.engine.branch_configure(self.repo, "plan", protected)
+        child = self.add_child("plan--one")
+        tip = self.change(child, "src/é.py")
+        self.review("plan--one")
+        with self.assertRaises(BbxError) as denied:
+            self.engine.merge_branch(self.repo, "plan--one", tip)
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertEqual(_git.head(self.parent), self.base)
+
     def test_merge_checks_trunk_protection_on_rename_source(self):
         protected = replace(self.parent_contract, protect=("BASE.*",))
         self.engine.branch_configure(self.repo, "plan", protected)

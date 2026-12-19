@@ -29,6 +29,6 @@ try:
     changes = list(raw_changes(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z")))
     if not changes:
         raise ValueError("No staged changes")
-    check_changes(changes, scope, git, staged=True)
+    check_changes(changes, scope, git, tree_oid=None)
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
     sys.exit(f"BBX_PRECOMMIT_REJECT: {exc}")
