@@ -20,11 +20,11 @@ from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
 from boxes.codex_runner._stops import record_start
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool, TurnConnection
-from boxes.codex_runner.home import inherited_effort, prepare_home
+from boxes.codex_runner.home import inherited_effort, models_cache_supports_preferred_tier, prepare_home
 from boxes.codex_runner.runner import _StartReport, _request, _result
 from boxes.codex_runner.transport import LineReader, check_cancelled
 from boxes.codex_runner.turn import Turn
-from boxes.codex_runner.wire import PoolProtocolError, encode, read_state
+from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ._state import State
 from contracts.guard_contract import RpcApprovalDecision, TurnSandboxRequest
@@ -39,6 +39,27 @@ from vocab import BbxError
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_poison_json_rejected_by_pool_receipt_and_models_cache(self):
+        request = TurnRequest("/", "/", "Example", output_schema=CUSTOM_SCHEMA)
+        with TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "models_cache.json"
+            cache.write_text('{"models":[{"additional_speed_tiers":["fast"]}]}', encoding="utf-8")
+            self.assertTrue(models_cache_supports_preferred_tier(cache, preferred="fast"))
+            for poison in ('{"x":1,"x":2}', "NaN", "1e999"):
+                with self.subTest(poison=poison):
+                    raw = '{"models":[{"additional_speed_tiers":["fast"],"extra":' + poison + '}]}'
+                    with self.assertRaises(PoolProtocolError):
+                        decode(raw.encode() + b"\\n")
+                    result = _result(request, {"status": 0, "final": raw})
+                    self.assertEqual((result.ok, result.exit_code, result.reason), (False, 70, "receipt_invalid"))
+                    cache.write_text(raw, encoding="utf-8")
+                    self.assertFalse(models_cache_supports_preferred_tier(cache, preferred="fast"))
+
+    def test_pool_encode_rejects_nonfinite_numbers(self):
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaises(PoolProtocolError):
+                encode({"value": value})
+
     def test_live_status_distinguishes_unreachable_from_idle(self):
         with TemporaryDirectory() as tmp:
             runner = CodexRunner(config_dir=Path(tmp))

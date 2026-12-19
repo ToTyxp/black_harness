@@ -3,7 +3,6 @@
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 import fcntl
-import json
 import math
 import os
 from pathlib import Path
@@ -15,6 +14,7 @@ import time
 
 from contracts.guard_contract import RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest, get_guard_policy
 from contracts.model_policy import resolve_role_turn_policy
+from contracts.primitives.json_strict import loads_strict
 from contracts.runner_contract import (
     ApprovalHandler, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
@@ -503,7 +503,7 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
                           can_retry_salvage=can_retry_salvage)
     deliverables = ()
     try:
-        structured = json.loads(raw)
+        structured = loads_strict(raw)
         if req.output_schema == WORKER_RECEIPT_SCHEMA:
             if isinstance(structured, dict) and structured.keys() == {"state", "summary", "assumptions"}:
                 return TurnResult(False, 70, **fields, phase="receipt", reason="DELIVERABLES_MISSING")

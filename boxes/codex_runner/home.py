@@ -4,18 +4,18 @@ from collections.abc import Callable
 from contextlib import suppress
 from hashlib import file_digest, sha256
 import ipaddress
-import json
 import math
 import os
 from pathlib import Path
 import shutil
 import socket
 import stat
-import tempfile
 import tomllib
 
 from contracts.guard_contract import get_guard_policy
 from contracts.model_policy import VALID_REASONING_EFFORTS
+from contracts.primitives.atomic_io import write_bytes_atomic
+from contracts.primitives.json_strict import dumps_bytes_strict, dumps_strict, loads_strict
 from vocab.errors import BbxError
 
 
@@ -51,14 +51,7 @@ def private_directory(path: Path) -> None:
 
 
 def write_private(path: Path, data: bytes) -> None:
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_bytes_atomic(path, data)
 
 
 def executable() -> str:
@@ -121,7 +114,7 @@ def _copy_auth(source: Path, home: Path) -> None:
 
 
 def _toml_key(key: str) -> str:
-    return key if key and all(ch.isalnum() or ch in "-_" for ch in key) else json.dumps(key, ensure_ascii=False)
+    return key if key and all(ch.isalnum() or ch in "-_" for ch in key) else dumps_strict(key, ensure_ascii=False)
 
 
 def _toml_value(value: object) -> str:
@@ -134,10 +127,10 @@ def _toml_value(value: object) -> str:
             raise ValueError("Non-finite float in TOML")
         return repr(value)
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return dumps_strict(value, ensure_ascii=False)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    return json.dumps(str(value), ensure_ascii=False)
+    return dumps_strict(str(value), ensure_ascii=False)
 
 
 def _emit_table(lines: list[str], path: tuple[str, ...], mapping: dict[str, object]) -> None:
@@ -215,7 +208,7 @@ def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("Expected a regular approval policy file")
             approval = file_digest(stream, "sha256").hexdigest()
-    payload = json.dumps([str(source), native, denied_paths, approval], sort_keys=True).encode()
+    payload = dumps_bytes_strict([str(source), native, denied_paths, approval], sort_keys=True)
     return sha256(payload).hexdigest()
 
 
@@ -229,7 +222,7 @@ def models_cache_supports_preferred_tier(
     if not target_tier or not cache_path.is_file():
         return False
     try:
-        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        raw = loads_strict(cache_path.read_bytes())
     except (OSError, ValueError):
         return False
     models = raw.get("models") if isinstance(raw, dict) else None
@@ -321,7 +314,7 @@ def prepare_home(
     lines.append("[permissions.bbx_readonly.filesystem]")
     lines.append('":root" = "read"')
     for path in sorted(denied_set):
-        lines.append(f'{json.dumps(path, ensure_ascii=False)} = "none"')
+        lines.append(f'{dumps_strict(path, ensure_ascii=False)} = "none"')
     write_private(home / "config.toml", ("\n".join(lines) + "\n").encode("utf-8"))
     _prune_degraded_models_cache(home, inherited_model(home))
     return home

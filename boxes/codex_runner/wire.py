@@ -1,12 +1,12 @@
 """Pool framing, private state, and Codex approval responses."""
 
-import json
 import os
 from pathlib import Path
 import stat
 
 from contracts.guard_contract import RPC_APPROVAL_METHODS as APPROVAL_METHODS
 from contracts.guard_contract import RPC_PERMISSIONS_APPROVAL, RpcApprovalDecision
+from contracts.primitives.json_strict import StrictJsonError, dumps_bytes_strict, loads_strict
 
 
 MESSAGE_LIMIT = 16 * 1024 * 1024
@@ -36,7 +36,10 @@ def valid_lease(lease_id: object, generation: object) -> bool:
 
 
 def encode(message: dict) -> bytes:
-    payload = json.dumps(message, ensure_ascii=False, allow_nan=False).encode() + b"\n"
+    try:
+        payload = dumps_bytes_strict(message, ensure_ascii=False) + b"\n"
+    except StrictJsonError as exc:
+        raise PoolProtocolError("Invalid pool message JSON") from exc
     if len(payload) > MESSAGE_LIMIT:
         raise PoolProtocolError("Pool message exceeds the size limit")
     return payload
@@ -45,7 +48,10 @@ def encode(message: dict) -> bytes:
 def decode(line: bytes) -> dict:
     if not line or len(line) > MESSAGE_LIMIT or not line.endswith(b"\n"):
         raise PoolProtocolError("Pool stream closed or returned an incomplete message")
-    message = json.loads(line)
+    try:
+        message = loads_strict(line)
+    except StrictJsonError as exc:
+        raise PoolProtocolError("Invalid pool message JSON") from exc
     if not isinstance(message, dict):
         raise PoolProtocolError("Expected a JSON object")
     return message
