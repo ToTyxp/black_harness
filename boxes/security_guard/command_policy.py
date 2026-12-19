@@ -10,8 +10,8 @@ from contracts.ports.guard_contract import TurnSandboxPolicy
 from vocab.ids import MAIN_REF
 
 from ._file_policy import (
-    BranchCommand, BranchLeadMode, _BRANCH_GLOB_DENY, _CHILD_WRITE_FLAGS, _CONTROL, _FIND_MUTATING_ACTIONS,
-    _IN_PLACE, _OUTSIDE_ALLOW, _RG_EXEC_OPTIONS, _SLICE_READONLY_PROGRAMS, _WRITE_COMMANDS, _branch_write_targets,
+    BranchCommand, BranchLeadMode, _CHILD_WRITE_FLAGS, _CONTROL, _FIND_MUTATING_ACTIONS,
+    _IN_PLACE, _RG_EXEC_OPTIONS, _SLICE_READONLY_PROGRAMS, _WRITE_COMMANDS, _branch_write_targets,
     _flag_present, _operand_denial, _path_denial, _redirect_denial, branch_file_denial,
 )
 from ._git_policy import (
@@ -23,7 +23,7 @@ from ._segment import ParsedSegment, parse_segment, program_name
 from ._shell_bindings import _bound_segments
 from ._turn_commands import CommandCheck, _rpc_command_denial, _rpc_git_admin_denied, _worker_denial
 from .defaults import NESTED_SHELL_MAX_DEPTH, SHELL_MAX_WORKING_DIRECTORIES
-from .policy import BranchWriteScope, ProtectedPaths, absolute
+from .policy import _BRANCH_GLOB_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute
 from .shell_guard import SHELLS, ShellCommand, path_candidates, split_commands, visible_execution
 
 
@@ -190,6 +190,7 @@ def _check_segment(
     depth: int,
     *,
     assignment_export: bool = False,
+    chained: bool = False,
     branch_scope: BranchWriteScope = BranchWriteScope(),
     branch_gate: BranchGate | None = None,
     branch_lead_mode: BranchLeadMode = "",
@@ -235,7 +236,7 @@ def _check_segment(
                 parsed, boundary, paths, branch_lead_mode, branch_scope, writes, branch_base_ref, branch_gate,
             )
         except (OSError, ValueError) as exc:
-            return CommandCheck(str(exc), rule="guard:host.branch_protect"), here
+            return _branch_denial(str(exc), branch_scope), here
         if reason:
             return _branch_denial(reason, branch_scope), here
     nested_shell = parsed.nested_shell
@@ -249,9 +250,9 @@ def _check_segment(
     if not (rpc_policy and nested_shell):
         if reason := _operand_denial(
             parsed, cwd, git_cwd, paths, boundary, worker, writes=writes, slice_write=slice_write, child_wt=child_wt,
-            branch_scope=branch_scope,
+            branch_scope=branch_scope, chained=chained,
         ):
-            if reason == _BRANCH_GLOB_DENY:
+            if child_wt and reason in (_BRANCH_GLOB_DENY, _OUTSIDE_ALLOW):
                 return _branch_denial(reason, branch_scope), here
             return CommandCheck(reason, rule=path_rule), here
     if rpc_policy and program in _CHILD_WRITE_FLAGS:
@@ -368,6 +369,14 @@ def inspect_shell(
     segment_variants = list(zip(segments, visible))
     if any(not variants for _, variants in segment_variants):
         return CommandCheck("Too many possible shell variable bindings.")
+    possible_writes = sum(
+        any(">" in op for op, _ in segment.redirects)
+        or bool(segment.words) and (
+            segment.words[0] not in _SLICE_READONLY_PROGRAMS or segment.words[0] in _WRITE_TESTS
+            or segment.words[0] == "rg" and _flag_present(segment.words[1:], _RG_EXEC_OPTIONS)
+        )
+        for segment in segments
+    )
     any_head_mutation = head_uncertain
     shell_indices: set[int] = set()
     if not worker:
@@ -390,6 +399,7 @@ def inspect_shell(
                     segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
                     branch_scope=branch_scope, branch_lead_mode=branch_lead_mode, branch_gate=branch_gate,
                     branch_base_ref=branch_base_ref, head_uncertain=segment_head_uncertain,
+                    chained=possible_writes > 1,
                 )
                 if check.denied:
                     return check

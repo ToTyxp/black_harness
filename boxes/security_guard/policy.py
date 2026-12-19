@@ -37,6 +37,8 @@ WORKER_READONLY_ROOTS = _PATHS.worker_readonly_roots
 RUNS_ROOT = _PATHS.runs_root
 _CREDENTIAL_NAMES = frozenset(fold(name) for name in _PATHS.credential_filenames)
 _WORKER_ROOTS = _PATHS.worker_denied_roots
+_BRANCH_GLOB_DENY = "Command writes to a path protected by the branch lock."
+_OUTSIDE_ALLOW = "Command writes outside the delegated scope."
 SLICE_WORKTREE_WRITE_DENY = (
     "BBX slice worktrees are read-only for the coordinator and squad leads. "
     "Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
@@ -394,8 +396,8 @@ def worker_readonly_paths(home: Path) -> frozenset[str]:
 
 
 def _directory_denial(
-    paths: ProtectedPaths, path: str, slice_depth: int, root: str, protect: tuple[str, ...],
-    *, dir_fd: int | None = None,
+    paths: ProtectedPaths, path: str, slice_depth: int, root: str, scope: BranchWriteScope,
+    destination: str, reject_links: bool, *, dir_fd: int | None = None,
 ) -> str:
     """Only managed-root discovery is depth limited. Never follow directory links."""
     if dir_fd is None:
@@ -406,6 +408,8 @@ def _directory_denial(
             return ""
         if stat.S_ISLNK(mode) and path.endswith(os.sep):
             return "Cannot verify directory mutation through a symbolic link."
+        if stat.S_ISLNK(mode) and (destination or reject_links):
+            return paths.link_denial(name, os.readlink(name), destination, root, scope, reject_links)
         if not stat.S_ISDIR(mode):
             return ""
     else:
@@ -418,16 +422,18 @@ def _directory_denial(
                 if is_metadata_path(entry.name) or fold(entry.name) in _CREDENTIAL_NAMES:
                     return "Directory contains protected metadata or credentials."
                 mode = os.stat(entry.name, dir_fd=fd, follow_symlinks=False).st_mode
-                if stat.S_ISLNK(mode) and (
-                    paths.touches(child, include_ancestors=True)
-                    or root and (not contained(child, root) or touches_protected_globs(child, root, protect))
-                ):
-                    return "Directory contains a link to a protected path."
+                mapped = os.path.join(destination, entry.name) if destination else ""
+                if stat.S_ISLNK(mode):
+                    link = os.readlink(entry.name, dir_fd=fd)
+                    if reason := paths.link_denial(child, link, mapped, root, scope, reject_links):
+                        return reason
                 if not stat.S_ISDIR(mode):
                     continue
                 if slice_depth > 0 and fold(entry.name).startswith(WORKTREE_ROOT_PREFIX):
                     return SLICE_WORKTREE_WRITE_DENY
-                if reason := _directory_denial(paths, child, slice_depth - 1, root, protect, dir_fd=fd):
+                if reason := _directory_denial(
+                    paths, child, slice_depth - 1, root, scope, mapped, reject_links, dir_fd=fd,
+                ):
                     return reason
         return ""
     finally:
@@ -475,21 +481,44 @@ class ProtectedPaths:
     def is_readonly_allowed(self, raw: str) -> bool:
         return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
 
+    def link_denial(
+        self, source: str, link: str, destination: str, root: str, scope: BranchWriteScope, reject_links: bool,
+    ) -> str:
+        # Relative links are interpreted from the new parent, including any existing aliases.
+        targets = [source]
+        if destination:
+            targets.append(os.path.join(os.path.dirname(destination), link))
+        for target in targets:
+            if self.touches_slice_worktree(target):
+                return SLICE_WORKTREE_WRITE_DENY
+            if root and scope.outside_allow(target, root):
+                return _OUTSIDE_ALLOW
+            if self.touches(target, include_ancestors=True) or root and (
+                not contained(target, root) or scope.blocked(target, root) or touches_named_slice(target)
+            ):
+                return _BRANCH_GLOB_DENY
+        if reject_links:
+            return _BRANCH_GLOB_DENY
+        return ""
+
     def directory_denial(
-        self, raw: str, *, root: str = "", protect: tuple[str, ...] = (), patterns: bool = False,
+        self, raw: str, *, root: str = "", scope: BranchWriteScope = BranchWriteScope(), patterns: bool = False,
+        destination: str = "", reject_links: bool = False,
     ) -> str:
         slice_depth = SLICE_WORKTREE_SCAN_MAX_DEPTH if self.protect_slice_worktrees else 0
-        if reason := _directory_denial(self, raw, slice_depth, root, protect):
+        if reason := _directory_denial(self, raw, slice_depth, root, scope, destination, reject_links):
             return reason
         if patterns and has_magic(raw):
             for match in iglob(raw):
                 if self.touches_slice_worktree(match):
                     return SLICE_WORKTREE_WRITE_DENY
+                if root and scope.outside_allow(match, root):
+                    return _OUTSIDE_ALLOW
                 if self.touches(match, include_ancestors=True) or root and (
-                    not contained(match, root) or touches_protected_globs(match, root, protect)
+                    not contained(match, root) or scope.blocked(match, root)
                 ):
                     return "Directory mutation targets a protected path."
-                if reason := _directory_denial(self, match, slice_depth, root, protect):
+                if reason := _directory_denial(self, match, slice_depth, root, scope, destination, reject_links):
                     return reason
         return ""
 

@@ -913,6 +913,59 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         with patch("os.scandir", side_effect=PermissionError("unreadable")):
             self.assertEqual(self.host(command=command, login=self.deputy, cwd=self.dep).action, "deny")
 
+    def test_directory_links_check_current_and_relocated_deputy_scope(self):
+        self.status = replace(self.status, allowed_scope=("src/**",), protect=("src/deep/file",),
+                              active_worker_scopes=(("src/busy",),))
+        (self.dep / "src/deep/tree").mkdir(parents=True)
+        (self.dep / "src/tree").mkdir()
+        for source, destination, link, rule in (
+            ("src/tree", "src/new", "../../outside.py", "outside_allow"),
+            ("src/tree", "src/new", "../busy", "protect"),
+            ("src/deep/tree", "src/new", "../../outside.py", "outside_allow"),
+            ("src/deep/tree", "src/new", "../../../escape", "outside_allow"),
+            ("src/deep/tree", "src/new", "../locked.py", "protect"),
+            ("src/deep/tree", "src/new", "../busy", "protect"),
+            ("src/tree", "src/deep/new", "../file", "protect"),
+            ("src/tree", "src/deep", "../file", "protect"),
+        ):
+            alias = self.dep / source / "link"
+            alias.symlink_to(link)
+            target = destination + ("/tree" if destination == "src/deep" else "")
+            for program in ("mv", "cp -R"):
+                command = f"{program} {source} {destination}"
+                for suffix in ("", f" && echo x > {target}/link"):
+                    with self.subTest(command=command + suffix, link=link):
+                        verdict = self.host(command=command + suffix, cwd=self.dep, login=self.deputy)
+                        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy." + rule))
+            alias.unlink()
+
+    def test_moved_link_cannot_leave_branch_worktree(self):
+        self.parent = replace(self.parent, active_delegation_scopes=())
+        (self.child / "src/tree").mkdir(parents=True)
+        (self.child / "src/tree/link").symlink_to("../../file")
+        self.assertEqual(self.host(command="mv src/tree src/new", login=self.lock).action, "allow")
+        self.assertEqual(self.host(command="mv src/tree new", login=self.lock).action, "deny")
+
+    def test_directory_tool_checks_relocated_link_against_active_delegation(self):
+        self.parent = replace(self.parent, active_delegation_scopes=(("src/deep/busy",),))
+        (self.child / "src/tree").mkdir(parents=True)
+        (self.child / "src/deep").mkdir()
+        (self.child / "src/tree/link").symlink_to("../busy")
+        args = {"source": "src/tree", "destination": "src/deep"}
+        verdict = self.host("move_directory", args=args, cwd=self.child, login=self.lock)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.branch_protect"))
+
+    def test_chained_write_cannot_append_unchecked_suffix_to_moved_link(self):
+        (self.dep / "src/tree").mkdir()
+        (self.dep / "src/tree/link").symlink_to("../free")
+        self.status = replace(self.status, protect=("src/free/locked",))
+        command = "mv src/tree src/new"
+        self.assertEqual(self.host(command=command, cwd=self.dep, login=self.deputy).action, "allow")
+        self.assertEqual(self.host(command=command + " && pwd", cwd=self.dep, login=self.deputy).action, "allow")
+        for suffix in (" && touch src/new/link/locked", " && echo x > src/new/link/locked"):
+            verdict = self.host(command=command + suffix, cwd=self.dep, login=self.deputy)
+            self.assertEqual(verdict.rule, "guard:deputy.protect")
+
     def test_directory_mutations_check_deep_credentials_and_metadata(self):
         self.parent = replace(self.parent, active_delegation_scopes=())
         for root, login in ((self.dep, self.deputy), (self.child, self.lock), (self.wt, "Root request")):
@@ -1959,6 +2012,17 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
 
 
 class SliceBoundaryTests(_SecurityGuardTestCase):
+    def test_find_delete_scans_all_search_roots_and_defaults_to_cwd(self):
+        (self.wt / "clean").mkdir()
+        (self.wt / "tree/deep/.jj").mkdir(parents=True)
+        (self.wt / "alias").symlink_to("tree")
+        for command in ("find -H alias -delete", "find tree -delete", "find -P clean tree -type f -delete", "find -delete",
+                        "find -name ordinary -delete", "find . -delete", "find tr* -delete"):
+            with self.subTest(command=command):
+                self.assertEqual(self.host(command=command).action, "deny")
+        for command in ("find tree -print", "find clean -type f -delete"):
+            self.assertEqual(self.host(command=command).action, "abstain")
+
     def test_glob_writes_check_matched_metadata_and_credentials(self):
         metadata = self.child / ".task-tmp"
         metadata.mkdir()

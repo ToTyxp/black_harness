@@ -48,7 +48,8 @@ class CodexGuardTests(unittest.TestCase):
                 (metadata / "scope.json").touch()
             expected = "deny" if protected else "abstain"
             for command in ("rm -rf build/{debug,release}", "mv build/{release,debug} out",
-                            "chmod -R 755 build/{release,deb*}"):
+                            "chmod -R 755 build/{release,deb*}", "find build/{release,debug} -delete",
+                            "find -type f -delete"):
                 with self.subTest(command=command, protected=protected):
                     agy = HostToolRequest("run_command", {"command": command}, cwd=str(self.repo),
                                           last_user_input="Root")

@@ -11,7 +11,8 @@ from typing import Literal
 
 from ._segment import ParsedSegment
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, BranchWriteScope, ProtectedPaths, absolute, contained, touches_named_slice,
+    SLICE_WORKTREE_WRITE_DENY, _BRANCH_GLOB_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute, contained,
+    touches_named_slice,
 )
 from .shell_guard import ShellCommand, path_candidates
 
@@ -26,6 +27,7 @@ _SLICE_READONLY_PROGRAMS = frozenset({
     "realpath", "readlink", "test", "[", "true", "false",
 })
 _RG_EXEC_OPTIONS = frozenset({"--pre", "--pre-glob", "--hostname-bin"})
+_FIND_OPTIONS = r"-[HLPXEsdx]+"
 _FIND_MUTATING_ACTIONS = frozenset({"-delete", "-fls", "-fprint", "-fprint0", "-fprintf", "-exec", "-execdir", "-ok", "-okdir"})
 _IN_PLACE = {"sed": re.compile(r"-[Ealnrsu]*i"), "perl": re.compile(r"-[0-9aclnpsuw]*i")}
 _CONTROL = frozenset({"&&", "||", "|", ";", "\n", ""})
@@ -40,8 +42,6 @@ _CHILD_WRITE_FLAGS = {
     "tee": frozenset({"-a", "-i", "--append", "--ignore-interrupts"}),
     "unlink": frozenset(),
 }
-_BRANCH_GLOB_DENY = "Command writes to a path protected by the branch lock."
-_OUTSIDE_ALLOW = "Command writes outside the delegated scope."
 
 
 @dataclass(frozen=True)
@@ -136,9 +136,23 @@ def _copy_targets(args: tuple[str, ...], cwd: str, paths: ProtectedPaths) -> Ite
 
 
 def _directory_mutation_operands(program: str, args: tuple[str, ...]) -> list[str]:
-    if program == "mv":
-        operands, target_dir, _, _ = _transfer_operands(args)
-        return operands if target_dir else operands[:-1]
+    if program == "find" and "-delete" in args:
+        roots = []
+        words = iter(args)
+        for word in words:
+            if re.fullmatch(_FIND_OPTIONS, word):
+                continue
+            if word == "--" or word.startswith(("-O", "-D")) and len(word) > 2:
+                continue
+            if word == "-D":
+                next(words, None)
+            elif word == "-f":
+                roots.append(next(words, "."))
+            elif word.startswith("-") or word in {"!", "("}:
+                break
+            else:
+                roots.append(word)
+        return roots or ["."]
     if program not in {"rm", "chmod", "chown", "chgrp"}:
         return []
     operands = []
@@ -181,22 +195,31 @@ def _branch_write_denial(
     return ""
 
 
-def _copy_descendants(source: str, target: str, *, parent_fd: int | None = None) -> Iterator[tuple[str, bool]]:
+def _copy_descendants(
+    source: str, target: str, *, parent_fd: int | None = None, context: BranchCommand | None = None,
+) -> Iterator[tuple[str, bool]]:
     """Map each source entry to its write path without following directory links."""
     if parent_fd is None and os.path.islink(target):
         raise ValueError("Cannot verify symbolic links in a recursive copy.")
-    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    name = source if parent_fd is None else os.path.basename(source)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
                 child = os.path.join(target, entry.name)
                 mode = os.stat(entry.name, dir_fd=fd, follow_symlinks=False).st_mode
+                original = os.path.join(source, entry.name)
+                if stat.S_ISLNK(mode) and context:
+                    if reason := context.paths.link_denial(
+                        original, os.readlink(entry.name, dir_fd=fd), child, context.boundary, context.scope, False,
+                    ):
+                        raise ValueError(reason)
                 if stat.S_ISLNK(mode) or os.path.islink(child):
                     raise ValueError("Cannot verify symbolic links in a recursive copy.")
                 directory = stat.S_ISDIR(mode)
                 yield child, directory
                 if directory:
-                    yield from _copy_descendants(entry.name, child, parent_fd=fd)
+                    yield from _copy_descendants(original, child, parent_fd=fd, context=context)
     finally:
         os.close(fd)
 
@@ -217,6 +240,7 @@ def _is_directory(path: str, *, missing: bool = False) -> bool:
 
 def _branch_write_targets(
     program: str, args: tuple[str, ...], cwd: str, boundary: str, paths: ProtectedPaths,
+    context: BranchCommand | None = None,
 ) -> Iterator[tuple[str, bool]]:
     operands = []
     recursive = False
@@ -253,7 +277,7 @@ def _branch_write_targets(
                 if program == "cp" and directory:
                     if not recursive:
                         raise ValueError("Directory copy requires a recursive option.")
-                    yield from _copy_descendants(source, target)
+                    yield from _copy_descendants(source, target, context=context)
     else:
         if not operands and program != "tee":
             raise ValueError("File commands require explicit targets.")
@@ -265,7 +289,7 @@ def branch_file_denial(parsed: ParsedSegment, context: BranchCommand) -> str:
     if context.mode != "child_wt":
         return "Shell program is outside the branch policy."
     program, boundary, paths = parsed.program, context.boundary, context.paths
-    targets = _branch_write_targets(program, parsed.args, parsed.command_cwd, boundary, paths)
+    targets = _branch_write_targets(program, parsed.args, parsed.command_cwd, boundary, paths, context)
     for target, subtree in targets:
         if os.path.realpath(target) == os.path.realpath(boundary):
             return "File commands must target a child of the branch checkout."
@@ -274,9 +298,29 @@ def branch_file_denial(parsed: ParsedSegment, context: BranchCommand) -> str:
     return ""
 
 
+def _directory_mutations(parsed: ParsedSegment, paths: ProtectedPaths) -> Iterator[tuple[str, str]]:
+    program, args, cwd = parsed.program, parsed.args, parsed.command_cwd
+    if program != "mv":
+        for operand in _directory_mutation_operands(program, args):
+            for path in path_candidates(operand, cwd, paths.home):
+                yield path, ""
+        return
+    operands, target_dir, _, direct = _transfer_operands(args)
+    if not operands:
+        return
+    target = target_dir or operands.pop()
+    for destination in path_candidates(target, cwd, paths.home):
+        into_directory = bool(target_dir) or not direct and _is_directory(destination)
+        for operand in operands:
+            for source in path_candidates(operand, cwd, paths.home):
+                for mapped in _transfer_targets(source, destination, into_directory=into_directory, copy=False):
+                    yield source, mapped
+
+
 def _operand_denial(
     parsed: ParsedSegment, cwd: str, git_cwd: str, paths: ProtectedPaths, boundary: str,
     worker: bool, *, writes: bool, slice_write: bool, child_wt: bool, branch_scope: BranchWriteScope,
+    chained: bool,
 ) -> str:
     program, args, command_cwd = parsed.program, parsed.args, parsed.command_cwd
     if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
@@ -301,13 +345,21 @@ def _operand_denial(
         if reason := _path_denial(path, paths, boundary, worker, write=writes and not git_dir, patterns=True):
             return reason
     if slice_write or paths.turn is not None:
-        for operand in _directory_mutation_operands(program, args):
-            for target in path_candidates(operand, command_cwd, paths.home):
-                if reason := paths.directory_denial(target, root=boundary, protect=branch_scope.protect,
-                                                    patterns=not worker):
-                    if child_wt and reason != SLICE_WORKTREE_WRITE_DENY:
-                        return _BRANCH_GLOB_DENY
-                    return reason
+        if program == "find" and "-delete" in args and "-files0-from" in args:
+            return "Cannot verify indirect find deletion roots."
+        follows_links = program == "find" and any(
+            arg == "-follow" or re.fullmatch(_FIND_OPTIONS, arg) and ("H" in arg or "L" in arg) for arg in args
+        )
+        for target, destination in _directory_mutations(parsed, paths):
+            # A later write can append an unchecked suffix to a relocated link.
+            # A find traversal that follows links can also reach unscanned descendants.
+            if reason := paths.directory_denial(
+                target, root=boundary, scope=branch_scope, patterns=not worker,
+                destination=destination, reject_links=follows_links or (bool(destination) and chained),
+            ):
+                if child_wt and reason not in (SLICE_WORKTREE_WRITE_DENY, _OUTSIDE_ALLOW):
+                    return _BRANCH_GLOB_DENY
+                return reason
     return ""
 
 

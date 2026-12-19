@@ -30,7 +30,8 @@ from ._git_scan import git_invocation, git_overrides
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, force_ask_flag, inspect_shell
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute, authenticate, contained, path_forms, touches_named_slice,
+    SLICE_WORKTREE_WRITE_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute, authenticate, contained,
+    path_forms, touches_named_slice,
 )
 from .relay import relay_verdict
 from .shell_guard import ShellCommand, split_commands
@@ -321,17 +322,13 @@ def _tool_write_targets(
 
 def _branch_tool_write_denial(
     tool: str, targets: list[tuple[str, bool]], lock: SubagentLock, status: BranchWorktreeStatus,
-    protected: ProtectedPaths,
+    protected: ProtectedPaths, scope: BranchWriteScope,
 ) -> GuardVerdict | None:
     outside = "guard:deputy.outside_allow" if lock.role == "deputy" else "guard:host.branch_protect"
     protect = "guard:deputy.protect" if lock.role == "deputy" else "guard:host.branch_protect"
     if not targets:
         return _host_denial("Branch edits require explicit target paths.", outside)
     child = str(status.child_wt)
-    try:
-        scope = _write_scope(lock, status)
-    except ValueError:
-        return _host_denial("Cannot verify branch write scope.", outside)
     if status.registered is not True or not all(contained(path, child) for path, _ in targets):
         return _host_denial("Tool edit target is outside the registered branch worktree.", outside)
     for path, subtree in targets:
@@ -391,9 +388,15 @@ def _edit_tool(ctx: _ToolContext) -> GuardVerdict:
     if any(paths.touches_slice_worktree(path) for path in ctx.targets or [ctx.cwd]):
         return _host_denial(SLICE_WORKTREE_WRITE_DENY)
     targets = list(_tool_write_targets(tool, ctx.targets, ctx.args, ctx.cwd, paths.home))
-    if ctx.identity.lock:
+    scope = BranchWriteScope()
+    if lock := ctx.identity.lock:
+        try:
+            scope = _write_scope(lock, ctx.status)
+        except ValueError:
+            rule = "guard:deputy.outside_allow" if lock.role == "deputy" else "guard:host.branch_protect"
+            return _host_denial("Cannot verify branch write scope.", rule)
         denial = _branch_tool_write_denial(
-            tool, targets, ctx.identity.lock, ctx.status, paths,
+            tool, targets, lock, ctx.status, paths, scope,
         )
         if denial:
             return denial
@@ -405,10 +408,15 @@ def _edit_tool(ctx: _ToolContext) -> GuardVerdict:
                 return _host_denial("Tool touches a protected path.")
     if tool in _DIRECTORY_MUTATIONS:
         root = str(ctx.status.child_wt) if ctx.status else ""
-        protect = _effective_protect(ctx.identity.lock, ctx.status) if ctx.identity.lock else ()
-        for path, subtree in targets:
-            if subtree and (reason := paths.directory_denial(path, root=root, protect=protect)):
-                return _host_denial(reason, "guard:host.branch_protect")
+        for index, (path, subtree) in enumerate(targets):
+            destination = targets[index + 1][0] if tool in _MOVE_TOOLS and index % 2 == 0 else ""
+            if (subtree or destination) and (reason := paths.directory_denial(
+                path, root=root, scope=scope, destination=destination,
+            )):
+                rule = "guard:host.branch_protect"
+                if scope.role == "deputy":
+                    rule = "guard:deputy.outside_allow" if reason == _OUTSIDE_ALLOW else "guard:deputy.protect"
+                return _host_denial(reason, rule)
     return GuardVerdict("allow")
 
 
