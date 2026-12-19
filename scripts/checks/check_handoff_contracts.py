@@ -77,6 +77,8 @@ def _signature(fn, bound=True):
 
 
 def _check_signature(public, actual):
+    if public.parameters == actual.parameters:
+        return
     # Bind required-only and complete calls at every positional/keyword boundary.
     params = list(public.parameters.values())
     positional = [p for p in params if p.kind <= Parameter.POSITIONAL_OR_KEYWORD]
@@ -115,7 +117,11 @@ def _top_level_tree(source, file, pattern):
 
 
 def _contract_ports(source, file, receipts, returns):
-    tree = ast.parse(source, file)
+    try:
+        tree = _declarations(source, file)
+    except SyntaxError:
+        # A column-zero comment or literal can interrupt an indented body.
+        tree = ast.parse(source, file)
     ports = {}
     for cls in tree.body:
         if not isinstance(cls, ast.ClassDef):
@@ -332,6 +338,8 @@ def _assembly(files, ports, types, issues, receipts, returns):
     runtime_names = dict.fromkeys(("rt", "runtime", "container"), "RuntimeContainer")
 
     def resolve(node, bindings):
+        if type(node) is ast.Name:
+            return bindings.get(node.id)
         if isinstance(node, ast.Call):
             return aliases.get(_name(node.func)) or results.get(resolve(node.func, bindings))
         if isinstance(node, ast.Attribute):
@@ -342,8 +350,6 @@ def _assembly(files, ports, types, issues, receipts, returns):
                 return owner
             if owner in ports:
                 return (owner, node.attr)
-        if isinstance(node, ast.Name):
-            return bindings.get(node.id)
         if isinstance(node, ast.IfExp):
             return resolve(node.body, bindings) or resolve(node.orelse, bindings)
         if isinstance(node, ast.BoolOp):
@@ -355,13 +361,20 @@ def _assembly(files, ports, types, issues, receipts, returns):
     scopes = _FUNCTION + (ast.Lambda,)
 
     def check_mapping(node, value, bindings):
+        if type(value) in leaves and type(value) is not ast.Name:
+            return
         kind = resolve(value, bindings)
         if kind in receipts:
             issues.append(Finding(file, node.lineno, f"dictionary revalidation of typed receipt {kind}",
                                   "use dataclass attributes and leave validation to the contract"))
 
     def scan(node, bindings):
+        # Attribute chains have no checks of their own, but their base may call a Port.
+        while type(node) is ast.Attribute:
+            node = node.value
         node_type = type(node)
+        if node_type in leaves:
+            return
         if node_type in scopes:
             bindings = bindings.copy()
             for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
@@ -369,9 +382,21 @@ def _assembly(files, ports, types, issues, receipts, returns):
                                      else runtime_names.get(arg.arg))
             if node in container_methods.values():
                 bindings["self"] = "RuntimeContainer"
+            # Annotations supply bindings. Only walk executable expressions here.
+            for default in node.args.kw_defaults + node.args.defaults:
+                scan(default, bindings)
+            if node_type is ast.Lambda:
+                scan(node.body, bindings)
+            else:
+                for stmt in node.body:
+                    scan(stmt, bindings)
+                for decorator in node.decorator_list:
+                    scan(decorator, bindings)
+            return
         elif node_type in (ast.Assign, ast.AnnAssign):
             targets = node.targets if node_type is ast.Assign else [node.target]
-            kind = _annotation(getattr(node, "annotation", None), aliases, receipts) or resolve(node.value, bindings)
+            kind = _annotation(node.annotation, aliases, receipts) if node_type is ast.AnnAssign else None
+            kind = kind or resolve(node.value, bindings)
             if node.value is not None:
                 scan(node.value, bindings)
             for target in targets:
@@ -482,8 +507,11 @@ def _observer_launches(file, source):
 
 def _boundaries(file, source):
     lines = None
+    has_bbx = "bbx" in source
     for owner, markers, pattern in _STORAGE:
         if owner == "fact_ledger" and "events" not in source:
+            continue
+        if owner == "worktree_occ" and not has_bbx:
             continue
         if file.startswith(f"boxes/{owner}/") or (markers and not any(marker in source for marker in markers)):
             continue
