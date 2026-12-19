@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from contracts.ports.runner_contract import PoolBinding, StopConfirmation
 from contracts.ports.worktree_contract import (
-    DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket,
+    DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, TicketBinding,
 )
 from vocab import BbxError, parse_run_id
 
@@ -63,7 +63,7 @@ def _ticket(row):
     return asdict(LeaseTicket(**{key: row[key] for key in (
         "lease_id", "request_id", "branch", "instance_id", "run_id", "slice_id", "generation", "state",
         "attempt_id",
-    )}, binding=_binding(row)))
+    )}, binding=TicketBinding(**_binding(row))))
 
 
 def _locate(state, lease_id, target=None):

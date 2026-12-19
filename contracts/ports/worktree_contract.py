@@ -5,9 +5,10 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple, get_args
 
-from vocab import BranchRef, CommitOid
+from vocab import BbxError, BranchRef, CommitOid
 from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
@@ -111,6 +112,28 @@ class ScopeLease:
 
 
 @dataclass(frozen=True)
+class TicketBinding:
+    request_id: str
+    lease_id: str
+    generation: int
+    instance_id: str
+    run_id: str
+    slice_id: str
+    attempt_id: str
+    pool_instance_id: Optional[str] = None
+    thread_id: Optional[str] = None
+    turn_id: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        ids = (self.request_id, self.lease_id, self.instance_id, self.run_id, self.slice_id, self.attempt_id)
+        optional = (self.pool_instance_id, self.thread_id, self.turn_id)
+        if (type(self.generation) is not int or self.generation < 1
+                or any(not isinstance(key, str) or not key.strip() for key in ids)
+                or any(key is not None and not isinstance(key, str) for key in optional)):
+            raise BbxError("submit", "INVALID_JOB_RECEIPT")
+
+
+@dataclass(frozen=True)
 class LeaseTicket:
     lease_id: str
     request_id: str
@@ -121,7 +144,128 @@ class LeaseTicket:
     generation: int
     state: LeaseState
     attempt_id: str
-    binding: Mapping[str, Any]
+    binding: TicketBinding
+
+    def __post_init__(self) -> None:
+        identity = ("request_id", "lease_id", "generation", "instance_id", "run_id", "slice_id", "attempt_id")
+        if (not isinstance(self.binding, TicketBinding) or type(self.generation) is not int
+                or not isinstance(self.branch, str) or not self.branch.strip()
+                or self.state not in get_args(LeaseState)
+                or any(getattr(self, key) != getattr(self.binding, key) for key in identity)):
+            raise BbxError("submit", "INVALID_JOB_RECEIPT")
+
+
+@dataclass(frozen=True)
+class SubmitResult:
+    request_id: str
+    run_id: str
+    tickets: Tuple[LeaseTicket, ...]
+    replayed: bool
+    lease_index_warning: Optional[str] = None
+    ok: Literal[True] = True
+
+    def __post_init__(self) -> None:
+        if (self.ok is not True or type(self.replayed) is not bool
+                or (self.lease_index_warning is not None and not isinstance(self.lease_index_warning, str))
+                or not isinstance(self.tickets, tuple) or not self.tickets):
+            raise BbxError("submit", "INVALID_JOB_RECEIPT")
+        seen = set()
+        for ticket in self.tickets:
+            if (not isinstance(ticket, LeaseTicket) or ticket.request_id != self.request_id
+                    or ticket.run_id != self.run_id or ticket.lease_id in seen):
+                raise BbxError("submit", "INVALID_JOB_RECEIPT")
+            seen.add(ticket.lease_id)
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    ok: bool
+    exit_code: int
+    command: str
+    output_tail: str
+    reason: str
+    vacuous: bool
+    matched_repo_paths: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if (type(self.ok) is not bool or type(self.vacuous) is not bool or type(self.exit_code) is not int
+                or not isinstance(self.matched_repo_paths, tuple)
+                or not all(isinstance(path, str) for path in self.matched_repo_paths)):
+            raise ValueError("Invalid verification result")
+
+
+@dataclass(frozen=True)
+class ObserverRun:
+    run_id: str
+    goal: str
+    staged_slices: int
+    total_slices: int
+    last_event: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ObserverMerge:
+    merged_at: str
+    verified_sha: Optional[CommitOid] = None
+    target_ref: Optional[BranchRef] = None
+    main_after: Optional[CommitOid] = None
+    run_ids: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ObserverLease:
+    lease_id: str
+    state: Literal["ACTIVE", "SUBMITTED", "UNKNOWN"]
+    branch: str
+    run_id: str
+    slice_id: str
+    generation: int
+
+
+@dataclass(frozen=True)
+class ObserverDelegation:
+    delegation_id: str
+    generation: int
+    parent_branch: str
+    child_branch: str
+    state: DelegationState
+    write_scope: Tuple[str, ...]
+    frozen_draft_sha: Optional[CommitOid]
+    merged_oid: Optional[CommitOid]
+    takeover_oid: Optional[CommitOid]
+    open_child_leases: int
+    unknown_child_leases: int
+
+
+@dataclass(frozen=True)
+class ObserverWorktreeStatus:
+    runs: Tuple[ObserverRun, ...] = ()
+    merges: Tuple[ObserverMerge, ...] = ()
+    leases: Tuple[ObserverLease, ...] = ()
+    delegations: Tuple[ObserverDelegation, ...] = ()
+    corrupt_runs: int = 0
+    corrupt_merges: int = 0
+    corrupt_delegations: int = 0
+    repo_error: str = ""
+
+    def __post_init__(self) -> None:
+        # Exact row types exclude private records and subclasses carrying additional fields.
+        for rows, kind in ((self.runs, ObserverRun), (self.merges, ObserverMerge),
+                           (self.leases, ObserverLease), (self.delegations, ObserverDelegation)):
+            if type(rows) is not tuple or any(type(row) is not kind for row in rows):
+                raise TypeError(f"Expected a tuple of {kind.__name__}")
+            for row in rows:
+                for field in fields(kind):
+                    value = getattr(row, field.name)
+                    if value is None or type(value) in (str, int):
+                        continue
+                    if type(value) is not tuple or any(type(item) is not str for item in value):
+                        raise TypeError(f"Invalid observer field {kind.__name__}.{field.name}")
+        if type(self.repo_error) is not str or any(type(count) is not int or count < 0 for count in (
+            self.corrupt_runs, self.corrupt_merges, self.corrupt_delegations,
+        )):
+            raise ValueError("Invalid observer diagnostics")
 
 
 class WorkerBudgetPort(Protocol):
@@ -226,6 +370,39 @@ class MergedChildRecord:
     changed_files: Tuple[str, ...] = ()
     review_out_path: Optional[str] = None
     merge_parents: Tuple[CommitOid, ...] = ()
+
+
+@dataclass(frozen=True)
+class MergeTiming:
+    child_gate_ms: int
+    merge_construct_ms: int
+    cas_checkout_ms: int
+
+
+@dataclass(frozen=True)
+class MergeReceipt:
+    target_ref: BranchRef
+    instance_id: str
+    main_before: CommitOid
+    main_after: CommitOid
+    verified_sha: CommitOid
+    run_ids: Tuple[str, ...]
+    slice_dispositions: Mapping[str, Mapping[str, Literal["engine_landed", "coordinator_resolved"]]]
+    dest_ref: BranchRef
+    merge_record: str
+    parent_instance_id: Optional[str] = None
+    merged_child: Optional[MergedChildRecord] = None
+    timing: Optional[MergeTiming] = None
+    delegation_id: Optional[str] = None
+    delegation_generation: Optional[int] = None
+    takeover: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.run_ids, tuple) or not all(isinstance(run, str) for run in self.run_ids):
+            raise TypeError("run_ids must be a tuple of run identifiers")
+        object.__setattr__(self, "slice_dispositions", MappingProxyType({
+            run: MappingProxyType(dict(slices)) for run, slices in self.slice_dispositions.items()
+        }))
 
 
 @dataclass(frozen=True)

@@ -174,6 +174,14 @@ class BranchWorktreeStatus:
     delegation_parent_ref: str = ""
     allowed_scope: Tuple[str, ...] = ()
     active_delegation_scopes: Tuple[str, ...] = ()
+    # Includes submitted and unknown workers until their write reservations close.
+    active_worker_scopes: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.active_worker_scopes, tuple) or not all(
+            isinstance(scope, str) for scope in self.active_worker_scopes
+        ):
+            raise TypeError("active_worker_scopes must be a tuple of path patterns")
 
 
 class BranchBindingLookup(Protocol):
