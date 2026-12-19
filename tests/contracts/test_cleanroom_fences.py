@@ -568,6 +568,22 @@ class CleanroomFenceTests(unittest.TestCase):
         cycle, = check_box_boundaries.scan_repository(root)
         self.assertIn("'boxes.alpha'", cycle.invariant)
 
+    def test_contract_top_level_allows_only_initializer_and_standard_packages(self) -> None:
+        root = self._boundary_root()
+        (root / "contracts/__init__.py").touch()
+        for package in ("primitives", "policies", "ports", "cli"):
+            (root / "contracts" / package / "example.py").touch()
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        invalid = ("contracts/legacy.py", "contracts/notes.txt", "contracts/extra/__init__.py",
+                   "contracts/unknown/nested/module.py")
+        for relative in invalid:
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual([issue.file for issue in issues], invalid)
+
     def test_contract_imports_follow_package_order(self) -> None:
         root = self._boundary_root()
         for package, source in (

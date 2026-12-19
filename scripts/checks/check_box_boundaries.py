@@ -434,6 +434,12 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
     vendored = layer == "boxes" and "vendor" in parts[2:-1]
     check_layer_imports = layer in LAYERS and suffix == ".py" and not vendored
 
+    if layer == "contracts" and filename != "contracts/__init__.py" and (
+            len(parts) == 2 or parts[1] not in CONTRACT_LEVELS):
+        findings.append(Finding(
+            filename, 1, "contracts/ allows only __init__.py and the standard contract packages",
+            f"move the file under contracts/ into one of: {', '.join(CONTRACT_LEVELS)}",
+        ))
     if suffix == ".py" and parts[:2] == ("boxes", "conductor"):
         findings.append(Finding(
             filename, 1, "boxes/conductor must be a 0-line-Python declarative plugin",
