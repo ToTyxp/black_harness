@@ -398,6 +398,6 @@ def _reserved_branch(subcommand: str, args: Mapping, *, deputy: bool = False) ->
     if is_ordinary_branch(branch):
         return False
     if subcommand in ("delegate", "merge-branch") or deputy and subcommand in _LEASE_COMMANDS:
-        parent, _, child = branch.partition(DELEGATION_BRANCH_SEP)
-        return not parent or not child or not is_ordinary_branch(child)
+        parent, _, child = branch.rpartition(DELEGATION_BRANCH_SEP)
+        return not parent or not child or not is_ordinary_branch(parent) or not is_ordinary_branch(child)
     return True

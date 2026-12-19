@@ -36,6 +36,25 @@ class CodexGuardTests(unittest.TestCase):
     def shell(self, source, **options):
         return self.inspect("Bash", {"command": source}, **options)
 
+    def test_recursive_brace_operands_on_both_hosts(self):
+        build = self.repo / "build"
+        (build / "debug").mkdir(parents=True)
+        (build / "release").mkdir()
+        (self.repo / "out").mkdir()
+        for protected in (False, True):
+            if protected:
+                metadata = build / "debug/.task-tmp"
+                metadata.mkdir()
+                (metadata / "scope.json").touch()
+            expected = "deny" if protected else "abstain"
+            for command in ("rm -rf build/{debug,release}", "mv build/{release,debug} out",
+                            "chmod -R 755 build/{release,deb*}"):
+                with self.subTest(command=command, protected=protected):
+                    agy = HostToolRequest("run_command", {"command": command}, cwd=str(self.repo),
+                                          last_user_input="Root")
+                    self.assertEqual(self.guard.evaluate_host_tool(agy, branch_binding=self.binding).action, expected)
+                    self.assertEqual(self.shell(command), expected)
+
     def test_glob_writes_check_matched_metadata_and_credentials(self):
         metadata = self.repo / ".task-tmp"
         metadata.mkdir()
@@ -121,7 +140,11 @@ class CodexGuardTests(unittest.TestCase):
                     self.assertEqual(self.inspect(tool, {**args, "repo": str(self.repo.parent)}), "deny")
 
     def test_delegate_requires_enabled_project_and_codex_parent_for_cli_and_mcp(self):
-        parent = self.branch + "--sub"
+        for parent in (self.branch + "--sub", "feat/api--dep"):
+            with self.subTest(parent=parent):
+                self._check_delegate_parent(parent)
+
+    def _check_delegate_parent(self, parent):
         child = parent + "--dep-docs"
         ref = BranchRef("refs/heads/" + parent)
         tool = "mcp__bbx__bbx_delegate"

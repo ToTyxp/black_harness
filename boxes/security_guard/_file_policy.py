@@ -302,12 +302,12 @@ def _operand_denial(
             return reason
     if slice_write or paths.turn is not None:
         for operand in _directory_mutation_operands(program, args):
-            target = absolute(operand, command_cwd, paths.home)
-            if reason := paths.directory_denial(target, root=boundary, protect=branch_scope.protect,
-                                                patterns=not worker):
-                if child_wt and reason != SLICE_WORKTREE_WRITE_DENY:
-                    return _BRANCH_GLOB_DENY
-                return reason
+            for target in path_candidates(operand, command_cwd, paths.home):
+                if reason := paths.directory_denial(target, root=boundary, protect=branch_scope.protect,
+                                                    patterns=not worker):
+                    if child_wt and reason != SLICE_WORKTREE_WRITE_DENY:
+                        return _BRANCH_GLOB_DENY
+                    return reason
     return ""
 
 

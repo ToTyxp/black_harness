@@ -63,7 +63,7 @@ def _delegation_parent(repo: Path, args: dict, binding: BranchBindingLookup) -> 
     branch = args["branch"]
     if args["action"] != "open":
         status = _branch_status(binding, str(repo), branch)
-        branch = branch.partition(DELEGATION_BRANCH_SEP)[0]
+        branch = branch.rpartition(DELEGATION_BRANCH_SEP)[0]
         if (status.registered is not True or not status.delegation_id
                 or status.delegation_parent_ref != parse_branch_ref(branch)):
             return "Cannot verify the delegation parent."
