@@ -1,0 +1,102 @@
+"""Exercise primitive ownership fences against isolated source trees."""
+
+import contextlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts.checks import check_box_boundaries, check_primitives_ssot as gate, check_repo_layout
+
+
+class PrimitiveGateTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        for layer in ("assembly", "boxes", "contracts", "vocab"):
+            (self.root / layer).mkdir()
+
+    def write(self, name, source):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def test_primitives_only_depend_on_stdlib_vocab_and_self(self):
+        path = "contracts/primitives/example.py"
+        self.write(path, "import math, vocab.ids\nfrom . import schema\nfrom contracts import primitives\n"
+                   "from contracts.primitives.json_strict import loads_strict\n")
+        self.assertEqual(check_box_boundaries.scan_repository(self.root), [])
+        for source in (
+            "import contracts", "from contracts import guard_contract as policy",
+            "from .. import runner_contract", "from ..model_policy import X",
+            "from ...os import path", "import contracts.primitives_extra",
+            "def f():\n    import boxes.security_guard", "import assembly", "import typing_extensions",
+            "from importlib import import_module as load\nload('contracts.guard_contract')",
+        ):
+            with self.subTest(source=source):
+                self.write(path, source)
+                self.assertEqual([i.file for i in check_box_boundaries.scan_repository(self.root)], [path])
+
+    def test_direct_aliased_and_dynamic_json(self):
+        for source in (
+            "import os, json as j", "from json.decoder import JSONDecoder as D",
+            "__import__('json')", "import importlib as lib\nlib.import_module('json.tool')",
+            "from importlib import import_module as load\nload(name='json')",
+            "load = __import__\nload('json')", "getattr(importlib, 'import_module')('json')",
+            "importlib.import_module('js' + 'on')",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(len(list(gate.findings(gate.ATOMIC_OWNER, source))), 1)
+                self.assertFalse(list(gate.findings(gate.JSON_OWNER, source)))
+        self.assertFalse(list(gate.findings("assembly/a.py", "import jsonschema\n__import__('math')\n'import json'")))
+
+    def test_atomic_owner_and_safe_temporary_files(self):
+        for source in (
+            "import tempfile as t\nt.mkstemp()", "from tempfile import mkstemp as make\nmake()",
+            "from tempfile import NamedTemporaryFile as tmp\ntmp(delete=False)",
+            "tempfile.NamedTemporaryFile(**{'delete': False})",
+            "NamedTemporaryFile('w', -1, None, None, None, None, None, None, False)",
+            "stream.truncate()", "stream.truncate(0)", "clear = stream.truncate\nclear()",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(len(list(gate.findings(gate.JSON_OWNER, source))), 1)
+                self.assertFalse(list(gate.findings(gate.ATOMIC_OWNER, source)))
+        self.assertFalse(list(gate.findings("boxes/a.py", "NamedTemporaryFile()\nNamedTemporaryFile(delete=True)")))
+        scratch = "f = stack.enter_context(TemporaryFile())\nf.truncate(size)\nf.truncate()"
+        self.assertEqual([i.line for i in gate.findings(gate.JSON_OWNER, scratch)], [3])
+
+    def test_default_scope_hooks_heredocs_and_paths(self):
+        self.write("vocab/a.py", "import math")
+        self.write("contracts/primitives/json_strict.py", "import json")
+        self.write("tests/example.py", "import json")
+        self.write("scripts/checks/example.py", "import json")
+        self.write("boxes/test/hooks/pre-commit", "#!/usr/bin/env python3\nimport json")
+        self.write("assembly/a.py", "from json import loads")
+        self.write("scripts/codex-mode.py", "tempfile.mkstemp()")
+        self.write("scripts/publish-release.sh",
+                   "cat <<EOF\nimport json\nEOF\nexec python3 -B - \"$@\" <<'PY'\nimport json\nPY\n")
+        self.assertEqual([(i.file, i.line) for i in gate.scan_repository(self.root)], [
+            ("assembly/a.py", 1), ("boxes/test/hooks/pre-commit", 2),
+            ("scripts/codex-mode.py", 1), ("scripts/publish-release.sh", 5),
+        ])
+        args = ["--root", str(self.root), "--paths"]
+        self.assertEqual(gate.main(args + ["vocab", "contracts"]), 0)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(gate.main(args + ["assembly/a.py"]), 1)
+        self.assertIn("assembly/a.py:1:", output.getvalue())
+        self.assertNotIn("pre-commit", output.getvalue())
+
+    def test_unparseable_python_fails_closed(self):
+        self.write("scripts/publish-release.sh", "python3 <<PY\nimport (\nPY\n")
+        issue, = gate.scan_repository(self.root)
+        self.assertEqual(issue.line, 2)
+        self.assertIn("syntax error", issue.invariant)
+
+    def test_layout_rejects_nonfinite_numbers_before_schema_validation(self):
+        for value in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                path = self.write("repo-layout.json", '{"extra_top_dirs": [' + value + ']}')
+                with self.assertRaisesRegex(ValueError, "non-finite"):
+                    check_repo_layout._read_config(path, optional=False)

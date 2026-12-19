@@ -308,8 +308,7 @@ def _capture(
                             elif len(buffer) <= _OUTPUT_LIMIT:
                                 limit = _OUTPUT_LIMIT + 1 - len(buffer)
                                 buffer.extend(chunk[:limit])
-                                if (buffer is stdout and len(buffer) > _OUTPUT_LIMIT
-                                        and buffer.lstrip().startswith((b"{", b"["))):
+                                if buffer is stdout and len(buffer) > _OUTPUT_LIMIT:
                                     json_output = capture_files.enter_context(TemporaryFile())
                                     json_output.write(buffer)
                                     json_output.write(chunk[limit:])
@@ -323,6 +322,9 @@ def _capture(
             json_output.flush()
             with mmap(json_output.fileno(), 0, access=ACCESS_READ) as data:
                 bounded_stdout, incomplete = _bounded_json(data, code, argv[0], request_id)
+                # Preserve bounded plain-text diagnostics from failed commands.
+                if code and incomplete and not stdout.lstrip().startswith((b"{", b"[")):
+                    bounded_stdout = None
         else:
             bounded_stdout, incomplete = None, False
 
@@ -332,7 +334,12 @@ def _capture(
             result += f"\n[BBX {stream} truncated at {_OUTPUT_LIMIT} bytes]"
         return result
 
-    output = bounded_stdout if bounded_stdout is not None else decode(stdout, "stdout")
+    if bounded_stdout is not None:
+        output = bounded_stdout
+    elif code == 0:
+        output = stdout.decode("utf-8")
+    else:
+        output = decode(stdout, "stdout")
     return code, output, decode(stderr, "stderr"), incomplete
 
 
@@ -341,19 +348,23 @@ def _tool_result(text: str, *, failed: bool = False) -> dict[str, Any]:
 
 
 def _output_result(code: int, stdout: str, incomplete: bool) -> dict[str, Any]:
-    if code == 0:
-        return _tool_result(stdout, failed=incomplete)
     try:
         decoded = loads_strict(stdout)
     except (ValueError, RecursionError):
         decoded = None
-    if isinstance(decoded, dict):
+    if code == 0:
+        if isinstance(decoded, dict):
+            return _tool_result(stdout, failed=incomplete)
+        payload = {"ok": False, "exit_code": code, "evidence_incomplete": True}
+    elif isinstance(decoded, dict):
         if decoded.get("exit_code") == code:
             return _tool_result(stdout, failed=True)
         decoded["exit_code"] = code
         payload = decoded
     else:
         payload = {"ok": False, "exit_code": code, "output": stdout}
+        if incomplete:
+            payload["evidence_incomplete"] = True
     return _tool_result(dumps_strict(payload, ensure_ascii=False), failed=True)
 
 

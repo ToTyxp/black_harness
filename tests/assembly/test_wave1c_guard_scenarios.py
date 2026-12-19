@@ -485,7 +485,7 @@ class GuardRelease(AssemblyTestBase):
             self.assertIn("[guard:host.protected_path]", reason)
             self.assertIn(reason, row["local_only"]["raw_diag"])
 
-    def test_s4_only_historical_contracts_can_omit_the_packaged_policy_on_rollback(self):
+    def test_s4_historical_contracts_cannot_omit_the_packaged_policy_on_rollback(self):
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
         policy = runtime / "guard-policy.json"
@@ -508,7 +508,8 @@ class GuardRelease(AssemblyTestBase):
         contract.chmod(0o644)
         contract.write_text("class SecurityGuardPort: pass\n")
         contract.chmod(0o444)
-        validate_release_snapshot(self.snap_a, rollback=True)
+        with self.assertRaisesRegex(ValueError, "guard-policy.json"):
+            validate_release_snapshot(self.snap_a, rollback=True)
         with self.assertRaisesRegex(ValueError, "guard-policy.json"):
             validate_release_snapshot(self.snap_a)
 
@@ -520,7 +521,8 @@ class GuardRelease(AssemblyTestBase):
                 entry.chmod(0o755)
             entry.rename(self.tmp / entry.name)
             entry.parent.chmod(0o555)
-        validate_release_snapshot(self.snap_a, rollback=True)
+        with self.assertRaisesRegex(ValueError, "guard-policy.json"):
+            validate_release_snapshot(self.snap_a, rollback=True)
 
     def test_s4_guard_fence_accepts_tree_and_detects_policy_and_sandbox_drift(self):
         self.assertEqual(scan_repository(REPO_ROOT), [])

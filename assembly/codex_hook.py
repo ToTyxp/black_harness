@@ -4,13 +4,14 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 import sys
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from contracts.primitives.json_strict import dumps_strict, load_strict
 
 _ENTRY = Path(__file__).resolve()
 _CURRENT = _ENTRY.parents[3] / "current"
@@ -103,12 +104,12 @@ def main() -> int:
     parser.add_argument("--event", required=True, choices=("SessionStart", "PreToolUse"))
     args = parser.parse_args()
     try:
-        result = _handle(args.event, args.repo, json.load(sys.stdin))
+        result = _handle(args.event, args.repo, load_strict(sys.stdin.buffer))
     except Exception:
         # A failing hook process may let Codex execute the tool. Return an explicit refusal.
         reason = "BBX could not verify the project hook. Check the active release and project registration."
         result = _deny(reason) if args.event == "PreToolUse" else {"systemMessage": reason}
-    print(json.dumps(result))
+    print(dumps_strict(result))
     return 0
 
 

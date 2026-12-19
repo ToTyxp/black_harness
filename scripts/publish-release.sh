@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import fcntl
-import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +26,7 @@ from assembly.build_release import build_release_snapshot, validate_release_snap
 from assembly.container import OCC_WRITERS_LOCK
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import LAUNCH_LOCK
+from contracts.primitives.json_strict import dumps_strict, loads_strict
 from vocab import BbxError, COMMIT_OID_RE, parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
@@ -83,15 +83,15 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
     proc = subprocess.run(
         [
             sys.executable, "-B", "-c",
-            "import json, sys\n"
+            "import os, sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "from assembly.container import resolve_config_dir\n"
-            "print(json.dumps(str(resolve_config_dir())))\n",
+            "sys.stdout.buffer.write(os.fsencode(resolve_config_dir()))\n",
             str(runtime_dir),
         ],
-        text=True, stdout=subprocess.PIPE, check=True, timeout=15,
+        stdout=subprocess.PIPE, check=True, timeout=15,
     )
-    snapshot_cfg_dir = Path(json.loads(proc.stdout))
+    snapshot_cfg_dir = Path(os.fsdecode(proc.stdout))
     if snapshot_cfg_dir != cfg_dir:
         raise RuntimeError(
             f"{label} snapshot resolves its Codex pool directory to {str(snapshot_cfg_dir)!r}, "
@@ -195,13 +195,14 @@ def _run_smoke_checks(plugins_dir: Path) -> None:
         expected_proc = subprocess.run(
             [
                 sys.executable, "-B", "-c",
-                "import json; from contracts.cli_contract import MCP_EXPOSED_SUBCOMMANDS, mcp_tool_name; "
-                "print(json.dumps([mcp_tool_name(c) for c in MCP_EXPOSED_SUBCOMMANDS]))",
+                "from contracts.primitives.json_strict import dumps_strict; "
+                "from contracts.cli_contract import MCP_EXPOSED_SUBCOMMANDS, mcp_tool_name; "
+                "print(dumps_strict([mcp_tool_name(c) for c in MCP_EXPOSED_SUBCOMMANDS]))",
             ],
             cwd=plugins_dir / "bbx-runtime",
             text=True, env=env, check=True, capture_output=True, timeout=15,
         )
-        expected_tools = json.loads(expected_proc.stdout)
+        expected_tools = loads_strict(expected_proc.stdout)
         requests = (
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -209,10 +210,10 @@ def _run_smoke_checks(plugins_dir: Path) -> None:
         )
         proc = subprocess.run(
             [sys.executable, "-B", "-u", str(mcp_bin)],
-            input="".join(json.dumps(request) + "\n" for request in requests),
+            input="".join(dumps_strict(request) + "\n" for request in requests),
             text=True, env=env, check=True, capture_output=True, timeout=15,
         )
-        initialized, listed = map(json.loads, proc.stdout.splitlines())
+        initialized, listed = map(loads_strict, proc.stdout.splitlines())
         actual_tools = [tool.get("name") for tool in listed.get("result", {}).get("tools", ())]
         if (initialized.get("id") != 1 or initialized["result"]["serverInfo"]["name"] != "bbx"
                 or listed.get("id") != 2 or not expected_tools or actual_tools != expected_tools):
@@ -299,7 +300,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     print(
-        json.dumps(
+        dumps_strict(
             {
                 "ok": True,
                 "mode": mode,

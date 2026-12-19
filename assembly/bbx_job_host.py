@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +15,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from assembly.container import RuntimeContainer, build_runtime, occ_writer
+from contracts.primitives.json_strict import dumps_strict
 from vocab import BbxError
 
 
@@ -75,7 +75,7 @@ def _diagnose(lease_id: str, code: str) -> None:
         code = "INTERNAL_ERROR"
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", lease_id):
         lease_id = "REDACTED"
-    print(json.dumps({"code": code, "lease_id": lease_id}), file=sys.stderr, flush=True)
+    print(dumps_strict({"code": code, "lease_id": lease_id}), file=sys.stderr, flush=True)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

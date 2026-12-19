@@ -1,6 +1,6 @@
 # ARCHITECTURE — BBX V10 四层多黑盒协同总图
 
-## 1. 全局拓扑、三层 协同模型与切流数据流
+## 1. 拓扑与协同
 
 ```mermaid
 flowchart LR
@@ -15,8 +15,8 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  L1["Layer 1 · main 主仓 ↔ 主控 AGY / Codex<br/>规划 · 1 轮原地小改/显式直改 · 并发派队长 · 验收与 merge-main 人工确认"]
-  L2["Layer 2 · child_wt (每个 feat/&lt;slug&gt;) ↔ 分支队长 bbx-squad-lead<br/>探路 · 多波派工与恢复 · 整合 · 同步基准 · 分支交卷"]
+  L1["Layer 1 · main 主仓 ↔ 主控 AGY / Codex<br/>规划 · 直改 · 派工 · 确认 merge-main"]
+  L2["Layer 2 · child_wt (每个 feat/&lt;slug&gt;) ↔ 分支队长 bbx-squad-lead<br/>派工与恢复 · 整合交卷"]
   L3["Layer 3 · jj 工作区 wt-&lt;slice_id&gt; ↔ Codex 工兵<br/>编辑文件与聚焦检查"]
   L1 -->|"bbx branch → 分支锁"| L2
   L2 -->|"bbx_delegate open"| Deputy["bbx-deputy-lead · 单层委派支"]
@@ -27,30 +27,31 @@ flowchart TB
   L3 -.->|"deliverables"| Host
   Host -.->|"候选 OID → bbx_wait 复核、验测与吸纳"| L2
   L2 -->|"bbx_abort 中止或解封"| OCC["租约管理"]
-  L2 -->|"bbx review（树干必审，子支可选）"| Review["独立 CoW 审查副本<br/>先实跑门禁 · 按需做意图与代码审查"]
+  L2 -->|"bbx review（树干必审，子支可选）"| Review["CoW 门禁与审查"]
   Review -.->|"审查回执 repo_head_sha"| L2
-  L2 -.->|"交卷 verified_sha（树干须等于 reviewed_sha）"| L1
+  L2 -.->|"交卷 verified_sha"| L1
 ```
 
-## 2. 黑盒与总装职责边界表
+## 2. 职责边界
 
 | 模块路径 | 一句话只管什么 | 明确不管什么 | 上游 -> 下游 |
 | :--- | :--- | :--- | :--- |
 | `vocab/` | 强类型 ID、工作树布局常量与 `BbxError` | 仅用标准库，禁 I/O 和单盒私有枚举 | 契约与总装共享纯值 |
 | `contracts/` | 定义能力、账本与回调协议 | 禁导入黑盒或持有可变全局状态 | 总装与各盒共享契约 |
+| `contracts/primitives/` | 单向底座，至少两个跨盒或跨层调用方共用 | 仅依赖标准库、`vocab/` 与自身 | `json_strict` 独占 JSON，`atomic_io` 独占原子写，`schema` 校验通用字段 |
 | `boxes/security_guard/` | 按守卫契约签发 `TurnSandboxPolicy`，独占三态认证、槽 2 与 RPC 裁决、Git 围栏 | 不管账本与代理选路 | `SecurityGuardPort` |
 | `boxes/worktree_occ/` | 工作树与锁、jj 切片、候选审计、验测合流、CoW 检出、Git 事实与报告归档 | 不裁决审查模式、不写全局遥测 | `WorktreeOccPort -> BranchReviewSnapshot` |
-| `boxes/review_engine/` | 审查 2.0 唯一审查真源，按 [review-policy.json](../review-policy.json) 硬检、选模式、构造信封并裁决报告 | 不直接操作 Git | [ReviewPort](../contracts/review_contract.py) |
+| `boxes/review_engine/` | 按 [review-policy.json](../review-policy.json) 硬检、选模式、构造信封并裁决报告 | 不直接操作 Git | [ReviewPort](../contracts/review_contract.py) |
 | `boxes/agy_relay/` | 经 AGY CLI 绑定分支与通信会话，校验唤起或续接事件，记录回传用量 | 不代队长派工或裁决验收 | `LeadPort -> LeadReply` |
 | `boxes/codex_runner/` | 回环代理预检、隔离 `CODEX_HOME`、热池、线程权限核验、临时目录回收与审批转发 | 不定策略与提示词 | `TurnRequest → TurnResult` |
 | `boxes/fact_ledger/` | 追加私有事件、恢复残行、按 `preflight_event_id` 去重、维护会话指针与脱敏统计 | 不持 OCC 锁 | `FactLedgerPort.observer_snapshot` |
 | `boxes/conductor/` | 主控规则、队长规程、计划核验、审查模板 | 纯声明包，禁止 Python 和自动代答 | 宿主调用 MCP 或 CLI |
 | `boxes/observer_ui/` | 展示脱敏批次、合流、事件与热池 | 禁写接口、Python 与私读存储 | `bbx status --observer` 或 `--pool` |
-| `assembly/` · `scripts/checks/` | 依赖注入、只读快照、原子切流、静态围栏 | 禁业务逻辑与测试特判 | 四层主干 → 只读三件套 |
+| `assembly/` · `scripts/checks/` | 装配、快照、切流与门禁 | 禁业务逻辑与测试特判 | 只读三件套 |
 
-## 3. 运行时入口、异步派工与只读观测
+## 3. 运行时数据流
 
-[CLI 契约](../contracts/cli_contract.py) 定义唯一对外命令口。[MCP 桥](../assembly/bbx_mcp.py) 从 17 个命令派生 14 个工具，超限保留裁决与票据身份，证据不足标 `evidence_incomplete`。`lead`、`recast`、`gc` 仅供 CLI。
+[CLI 契约](../contracts/cli_contract.py) 定义唯一对外命令口。[MCP 桥](../assembly/bbx_mcp.py) 从 17 个命令派生 14 个工具，成功回执须为严格 JSON 对象。超过 `1 MiB` 仍验整包，保留裁决、票据身份与完整 `request_id`，校验失败置 `ok=False`、`evidence_incomplete=True`。`lead`、`recast`、`gc` 仅供 CLI。
 
 主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，可选送审。树干必审。
 
@@ -93,11 +94,11 @@ flowchart TB
    - 宿主 `preflight` 在独立 CoW 副本跑门禁，不受审查线程沙箱约束。审查按冻结的 `scope.diff_range` 取证。
    - 工兵与受限子代理只读 brain/，主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，`untrusted` 禁写和执行。主控 `update-spec` 走 `ask`，`merge-main` 等按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`。Shell 嵌套超三层时主控须确认，工兵禁用。
 3. **三级并发锁与候选审计**。共享 Git 目录下仅按 `policy_lock → run_lock → slice_lock` 单向嵌套，物理锁仅保护元数据变更，执行模型或 `verify_cmd` 前全部释放。OCC 独立校验工作区绑定与候选 OID，审计提交身份、符号链接、写入范围和保护路径（含重命名两端），拒绝超过 `2 MiB` 的 blob。
-4. **单指针只读快照与平滑交接**：所有运行态入口统一经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布切流须先排空旧池和旧版 OCC 写操作，释放启动锁后执行快照冒烟。MCP 桥拒绝契约版本不匹配的调用。
+4. **单指针只读快照与平滑交接**：入口经 `~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布与回滚均须三件套、含 `agy_relay` 的六个运行盒及目标自带的三策略契约校验通过。切流前排空旧池与旧版 OCC 写操作，释放启动锁后冒烟。MCP 桥拒绝契约版本不匹配的调用。
 5. **绑定分支实例与保护并集**。分支锁绑定队长的仓库、分支和保护范围，守卫对派工、恢复及 `child_wt` 写入执行锁内保护与当前快照保护的并集。恢复须匹配分支实例，合流复核切片规约与当前快照保护。分支审查输出位于工作树外。
 6. **分支交付**。守卫静态校验 `verify_cmd` 与 `gate`。开审、归档与合入均要求零开放租约（`ACTIVE`、`SUBMITTED`、`UNKNOWN`）。`lead` 按 `base_ref` 分流。子支验实例、版本、零租约、工作树洁净与 `verified_sha == HEAD`。树干交卷和合入 `main` 须新鲜 `PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。同步用 `git merge --no-edit <base>`，上游触及保护项时交回主控。
 
-## 5. 顶层策略变动与归因对应表
+## 5. 策略归因
 
 | PAP 策略 | PIP 事实 | PDP 裁决 | PEP 执行与归因 | 防漂移检查 |
 | :--- | :--- | :--- | :--- | :--- |

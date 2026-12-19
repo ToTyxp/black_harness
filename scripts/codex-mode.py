@@ -3,17 +3,16 @@
 
 import argparse
 import fcntl
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from assembly._defaults import RUNS_HOME_SUBDIR
 from assembly.codex_project import ENTRY, HOOKS, PROMPT, installed, parse_config, project_hooks
-
+from contracts.primitives.atomic_io import write_bytes_atomic
+from contracts.primitives.json_strict import dumps_strict
 
 EXCLUDE = f"# BBX Codex mode (local)\n/{HOOKS}\n".encode()
 
@@ -42,15 +41,8 @@ def _replace(path, old, new):
         path.unlink()
         return
     path.parent.mkdir(exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
-        try:
-            if old is not None:
-                os.fchmod(temp.fileno(), path.stat().st_mode & 0o777)
-            temp.write(new)
-            temp.close()
-            os.replace(temp.name, path)
-        finally:
-            Path(temp.name).unlink(missing_ok=True)
+    mode = path.stat().st_mode & 0o777 if old is not None else 0o600
+    write_bytes_atomic(path, new, mode=mode)
 
 
 def _is_tracked(repo):
@@ -86,7 +78,7 @@ def _manage(repo, git_dir, action):
                 hooks[event].remove(group)
                 if not hooks[event]:
                     del hooks[event]
-        new = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+        new = (dumps_strict(config, ensure_ascii=False, indent=2) + "\n").encode()
         updated = ignored
         if raw is None:
             updated = old + b"\n" + EXCLUDE if ignored is not None else EXCLUDE
@@ -132,9 +124,9 @@ def main():
         finally:
             os.close(fd)
     except (OSError, ValueError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        print(dumps_strict({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
-    print(json.dumps(result, ensure_ascii=False))
+    print(dumps_strict(result, ensure_ascii=False))
     return 0
 
 

@@ -15,7 +15,7 @@ from tests.assembly.fixtures import ledger_rows, mcp_session
 
 
 class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
-    def test_snapshot_requires_host_except_for_v10_rollback(self):
+    def test_snapshot_requires_host_even_for_v10_rollback(self):
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
         host = runtime / "assembly/bbx_job_host.py"
@@ -29,7 +29,8 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
         contract.chmod(0o644)
         contract.write_text('CLI_CONTRACT_VERSION = "10.6"\n')
         contract.chmod(0o444)
-        validate_release_snapshot(self.snap_a, rollback=True)
+        with self.assertRaisesRegex(ValueError, "bbx_job_host"):
+            validate_release_snapshot(self.snap_a, rollback=True)
         with self.assertRaisesRegex(ValueError, "bbx_job_host"):
             validate_release_snapshot(self.snap_a)
 

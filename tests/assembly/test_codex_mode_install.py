@@ -46,6 +46,15 @@ class CodexModeInstallTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return json.loads(proc.stdout)
 
+    def test_invalid_json_is_never_rewritten(self):
+        self.hooks.parent.mkdir()
+        for raw, error in ((b'{"hooks":{},"hooks":{}}', "Duplicate JSON key"),
+                           (b'{"extra":1e999}', "Non-finite")):
+            with self.subTest(raw=raw):
+                self.hooks.write_bytes(raw)
+                self.run_mode("enable", error=error)
+                self.assertEqual(self.hooks.read_bytes(), raw)
+
     def test_clean_checkout_uses_current_and_unwinds_without_touching_trust(self):
         self.exclude.parent.mkdir(exist_ok=True)
         original = b"# original comment without a newline"

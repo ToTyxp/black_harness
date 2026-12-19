@@ -191,18 +191,58 @@ def _resolve_import_module(rel_parts: tuple[str, ...], node: ast.AST) -> list[tu
     base: tuple[str, ...] = ()
     if node.level:
         package_depth = len(rel_parts) - node.level
-        if package_depth < 0:
+        if package_depth < 0 or (package_depth == 0 and rel_parts[:2] == ("contracts", "primitives")):
             return [("<invalid-relative-import>", node.lineno)]
         base = rel_parts[:package_depth]
     if node.module:
         base += tuple(node.module.split("."))
     module = ".".join(base)
+    if rel_parts[:2] == ("contracts", "primitives") and module == "contracts":
+        return [(f"contracts.{alias.name}", node.lineno) for alias in node.names]
     results = [(module, node.lineno)]
     for alias in node.names:
         candidate = f"{module}.{alias.name}"
         if alias.name != "*" and (module == "boxes" or candidate in RETIRED_MODULES):
             results.append((candidate, node.lineno))
     return results
+
+
+UNRESOLVED_IMPORT = "<unresolved dynamic import>"
+
+
+def _call_name(expr, aliases):
+    if isinstance(expr, ast.Name):
+        return aliases.get(expr.id, expr.id)
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "getattr"
+            and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
+            and isinstance(expr.args[1].value, str)):
+        return expr.args[1].value
+    return None
+
+
+def _call_aliases(tree, extra_names=()):
+    names = {"__import__", "import_module", *extra_names}
+    aliases = {
+        name.asname: name.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        for name in node.names if name.asname and name.name in names
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and (name := _call_name(node.value, aliases)) in names:
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    aliases[target.id] = name
+    return aliases
+
+
+def _dynamic_import(call, name):
+    if name not in ("__import__", "import_module"):
+        return None
+    arg = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "name"), None)
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        return arg.value
+    return UNRESOLVED_IMPORT
 
 
 def _python_imports(
@@ -217,6 +257,13 @@ def _python_imports(
         )
         return
 
+    if rel.parts[:2] == ("contracts", "primitives"):
+        aliases = _call_aliases(tree)
+        for call in ast.walk(tree):
+            if isinstance(call, ast.Call):
+                module = _dynamic_import(call, _call_name(call.func, aliases))
+                if module is not None:
+                    yield module, offset + call.lineno
     for node in ast.walk(tree):
         for module, lineno in _resolve_import_module(rel.parts, node):
             yield module, offset + lineno
@@ -259,6 +306,13 @@ def _layer_import_finding(filename, line, module, layer, box_name, siblings):
     if module == "<invalid-relative-import>":
         return Finding(filename, line, "relative import escapes package root", "use explicit contract imports")
     top, _, rest = module.partition(".")
+    if filename.startswith("contracts/primitives/"):
+        if top in sys.stdlib_module_names or top == "vocab" or module.split(".")[:2] == ["contracts", "primitives"]:
+            return None
+        return Finding(
+            filename, line, f"contracts/primitives/ cannot import {module!r}",
+            "restrict primitives to stdlib, vocab and contracts.primitives",
+        )
     if top in {"plugin", "guards"}:
         return Finding(
             filename, line, f"forbidden legacy import {module!r}",

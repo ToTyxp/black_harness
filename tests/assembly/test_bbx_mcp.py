@@ -498,6 +498,25 @@ sys.exit(7 if "--stats" in argv else 0)
             session.call("bbx_status", 5)
             self.assertTrue(session.receive()["result"]["isError"])
 
+    def test_invalid_success_receipts_fail_closed(self):
+        with mcp_session(BRIDGE, self.runtime_env) as session:
+            for size in (0, 1_300_000):
+                prefix = '{"ok":true,"details":"' + "x" * size + '"'
+                for suffix in (',"ok":true}', ',"ignored":[NaN]}', ',"ignored":1e999}',
+                               ',"ignored":{"x":1,"x":2}}', '}garbage', ',}'):
+                    with self.subTest(size=size, suffix=suffix):
+                        (self.root / "receipt.json").write_text(prefix + suffix)
+                        session.call("bbx_status", repo=str(self.root))
+                        result = session.receive()["result"]
+                        self.assertTrue(result["isError"])
+                        data = json.loads(result["content"][0]["text"])
+                        self.assertFalse(data["ok"])
+                        self.assertTrue(data["evidence_incomplete"])
+            for raw in (b"[]", b"null", b'{"bad":"\xff"}', b""):
+                (self.root / "receipt.json").write_bytes(raw)
+                session.call("bbx_status", repo=str(self.root))
+                self.assertTrue(session.receive()["result"]["isError"])
+
     def test_oversized_receipts_preserve_command_evidence(self):
         branch = {"branch": "feat/batch"}
         sha = "a" * 40
@@ -599,6 +618,7 @@ sys.exit(7 if "--stats" in argv else 0)
             failure = json.loads(result["content"][0]["text"])
             captured, notice = failure["output"].splitlines()
             self.assertEqual(failure["exit_code"], 19)
+            self.assertTrue(failure["evidence_incomplete"])
             self.assertEqual(len(captured), 1_048_576)
             self.assertIn("stdout truncated", notice)
         captured, notice = "".join(session.diagnostics).splitlines()

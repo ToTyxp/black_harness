@@ -510,7 +510,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
             validate_release_snapshot(partial, rollback=True)
         historical = shutil.copytree(partial, self.tmp / "historical",
                                      ignore=shutil.ignore_patterns("review_contract.py", "review_engine"))
-        validate_release_snapshot(historical, rollback=True)
+        with self.assertRaisesRegex(ValueError, "review_contract.py"):
+            validate_release_snapshot(historical, rollback=True)
         with self.assertRaisesRegex(ValueError, "review_contract.py"):
             validate_release_snapshot(historical)
 
