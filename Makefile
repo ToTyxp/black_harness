@@ -3,6 +3,7 @@ PYTHON ?= python3
 AFFECTED_BASE := $(if $(filter-out undefined,$(origin BASE_SHA)),--base-sha "$(BASE_SHA)")
 BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null)
 
+.DEFAULT_GOAL := check-fast
 .PHONY: gen check-fast check-affected check-core check
 
 gen:

@@ -40,6 +40,34 @@ class ReceiptTests(unittest.TestCase):
             self.assertEqual(result[key], payload[key])
         self.assertEqual(loads_strict(encode_cli_receipt(payload)), payload)
 
+    def test_exec_without_file_fails_if_only_output_exceeds_budget(self):
+        body = "三\x00" * (MCP_OUTPUT_LIMIT_BYTES // 4)
+        for raw_text, summary in ((body, "short"), ("", body)):
+            with self.subTest(source="raw_text" if raw_text else "summary"):
+                payload = {"ok": True, "out": None, "raw_text": raw_text, "summary": summary}
+                receipt = self.mcp(payload)
+                self.assertFalse(receipt["ok"])
+                self.assertTrue(receipt["truncated"])
+                self.assertTrue(receipt["evidence_incomplete"])
+                self.assertIn("--out", receipt["hint"])
+                self.assertEqual(receipt["raw_preview"], body[:MCP_PREVIEW_BYTES // 2])
+                self.assertEqual(loads_strict(encode_cli_receipt(payload)), payload)
+
+    def test_exec_without_file_reserves_body_before_summary_preview(self):
+        payload = {"ok": True, "out": "", "raw_text": "complete", "summary": "x" * MCP_OUTPUT_LIMIT_BYTES}
+        receipt = self.mcp(payload)
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["raw_text"], payload["raw_text"])
+        self.assertEqual(receipt["summary"], "x" * MCP_PREVIEW_BYTES)
+
+    def test_exec_with_written_file_can_omit_body(self):
+        payload = {"ok": True, "out": "result.txt", "raw_text": "x" * MCP_OUTPUT_LIMIT_BYTES}
+        receipt = self.mcp(payload)
+        self.assertTrue(receipt["ok"])
+        self.assertTrue(receipt["truncated"])
+        self.assertEqual(receipt["out"], payload["out"])
+        self.assertNotIn("raw_text", receipt)
+
     def test_diagnostic_escapes_cannot_displace_control_evidence(self):
         identity = "x" * (MCP_OUTPUT_LIMIT_BYTES - 256)
         receipt = self.mcp({"ok": True, "request_id": identity, "reason": "\x00" * 10000})

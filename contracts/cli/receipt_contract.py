@@ -73,11 +73,22 @@ def _frame(data: dict[str, Any]) -> bytes:
     return dumps_bytes_strict(data, ensure_ascii=False, separators=(",", ":")) + b"\n"
 
 
-def _failure(data: dict[str, Any]) -> bytes:
+def _preview_bytes(value: str) -> bytes:
+    return value[:MCP_PREVIEW_BYTES].encode("utf-8")[:MCP_PREVIEW_BYTES]
+
+
+def _failure(data: dict[str, Any], *, body: str = "") -> bytes:
     failure = {"ok": False, "truncated": True, "evidence_incomplete": True}
     for key in ("request_id", "run_id", "verdict", "out_path", "out", "exit_code"):
         if key in data and len(_frame({**failure, key: data[key]})) <= MCP_OUTPUT_LIMIT_BYTES:
             failure[key] = data[key]
+    if body:
+        failure["hint"] = "Use --out to save the complete exec output."
+        failure["raw_preview"] = _preview_bytes(body).decode("utf-8", "ignore")
+        if len(_frame(failure)) > MCP_OUTPUT_LIMIT_BYTES:
+            del failure["raw_preview"]
+        if len(_frame(failure)) > MCP_OUTPUT_LIMIT_BYTES:
+            del failure["hint"]
     return _frame(failure)
 
 
@@ -103,16 +114,25 @@ def encode_cli_receipt(payload: Mapping[str, Any] | SubmitResult, profile: Outpu
         return _failure(data)
     reduced = {key: value for key, value in data.items() if key not in _ATTACHMENTS}
     reduced["truncated"] = True
-    previews = {key: value for key, value in reduced.items() if key in _DIAGNOSTICS and isinstance(value, str)}
+    # Without a written file, exec's only complete output is raw_text or its summary.
+    out = data.get("out", data.get("out_path"))
+    body_key = None
+    if "raw_text" in data and not (isinstance(out, str) and out.strip()):
+        body_key = "raw_text" if data["raw_text"] else "summary"
+        if body_key in data:
+            reduced[body_key] = data[body_key]
+    previews = {key: value for key, value in reduced.items()
+                if key in _DIAGNOSTICS and key != body_key and isinstance(value, str)}
     reduced.update(dict.fromkeys(previews, ""))
     frame = _frame(reduced)
     if len(frame) > MCP_OUTPUT_LIMIT_BYTES:
-        return _failure(data)
+        body = reduced.get(body_key)
+        return _failure(data, body=body if isinstance(body, str) else "")
 
     # Reserve all control evidence first. A JSON escape costs at most six bytes per input byte.
     remaining = MCP_OUTPUT_LIMIT_BYTES - len(frame)
     for key, value in previews.items():
-        raw = value[:MCP_PREVIEW_BYTES].encode("utf-8")[:MCP_PREVIEW_BYTES]
+        raw = _preview_bytes(value)
         preview = raw.decode("utf-8", "ignore")
         cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
         if cost > remaining:

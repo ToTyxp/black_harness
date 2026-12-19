@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from vocab import BbxError
+from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
 RUNS_HOME_SUBDIR = ".gemini-codex-runs"
 DEFAULT_CONFIG_DIR = "~/.config/bbx-runtime"
@@ -72,7 +72,7 @@ def resolve_loopback_proxy(env: Mapping[str, str] | None = None) -> tuple[str, i
         if not 1 <= port <= 65535:
             raise ValueError("BBX_PROXY_PORT must be between 1 and 65535")
     except ValueError as exc:
-        raise BbxError("preflight", "invalid_proxy_config", str(exc), exit_code=75) from exc
+        raise BbxError("preflight", "invalid_proxy_config", str(exc), exit_code=TEMP_FAILURE_EXIT_CODE) from exc
     return str(address), port
 
 

@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from contracts.primitives import runtime_env as runtime
-from vocab import BbxError
+from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
 
 class RuntimeEnvTests(unittest.TestCase):
@@ -42,11 +42,13 @@ class RuntimeEnvTests(unittest.TestCase):
         self.assertEqual(runtime.resolve_loopback_proxy({"BBX_PROXY_HOST": "[::1]", "BBX_PROXY_PORT": "65535"}),
                          ("::1", 65535))
         for host in ("localhost", "192.0.2.1", "::1%lo0", "[127.0.0.1]"):
-            with self.subTest(host=host), self.assertRaises(BbxError):
+            with self.subTest(host=host), self.assertRaises(BbxError) as caught:
                 runtime.resolve_loopback_proxy({"BBX_PROXY_HOST": host})
+            self.assertEqual(caught.exception.exit_code, TEMP_FAILURE_EXIT_CODE)
         for port in ("0", "65536", "bad"):
-            with self.subTest(port=port), self.assertRaises(BbxError):
+            with self.subTest(port=port), self.assertRaises(BbxError) as caught:
                 runtime.resolve_loopback_proxy({"BBX_PROXY_PORT": port})
+            self.assertEqual(caught.exception.exit_code, TEMP_FAILURE_EXIT_CODE)
 
     def test_git_environment_is_a_filtered_copy(self):
         base = {"GIT_DIR": "a", "GIT_CONFIG_COUNT": "1", "PATH": "b", "OTHER_GIT_DIR": "c"}
