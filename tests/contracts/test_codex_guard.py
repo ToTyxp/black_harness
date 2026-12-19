@@ -148,8 +148,6 @@ class CodexGuardTests(unittest.TestCase):
             ("review", {}), ("merge-main", dict(verified_sha=self.sha)),
             ("wait", dict(lease_ids=["one"])), ("abort", dict(lease_id="one")),
             ("submit", dict(request_id="req", allow=["src/**"])),
-            ("delegate", dict(action="open", deputy_id="docs", goal="Docs", gate="true", allow=["docs/**"])),
-            ("delegate", dict(action="abort", branch=branch + "--dep-docs")),
         ):
             args = {"repo": str(self.repo), "branch": branch, **options}
             argv, _ = mcp_args_to_cli_argv(command, args)
@@ -163,6 +161,29 @@ class CodexGuardTests(unittest.TestCase):
                     for verdict in (self.guard.evaluate_host_tool(agy, branch_binding=self.binding),
                                     self.guard.inspect_codex_tool(codex, subagent=False, branch_binding=self.binding)):
                         self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.branch_protect"))
+        for argv, args in (
+            (
+                ["delegate", "--action=open", f"--branch={branch}", "--deputy-id=docs",
+                 "--allow=docs/**", "--goal=Docs", "--gate=true", "--", str(self.repo)],
+                {"repo": str(self.repo), "branch": branch, "action": "open",
+                 "deputy_id": "docs", "goal": "Docs", "gate": "true", "allow": ["docs/**"]},
+            ),
+            (
+                ["delegate", "--action=abort", f"--branch={branch}--dep-docs", "--", str(self.repo)],
+                {"repo": str(self.repo), "branch": branch + "--dep-docs", "action": "abort"},
+            ),
+        ):
+            for tool, payload in (
+                ("run_command", {"command": shlex.join([*self.cli, *argv])}), ("bbx_delegate", args),
+            ):
+                with self.subTest(argv=argv, tool=tool):
+                    agy = HostToolRequest(tool, payload, cwd=str(self.repo), last_user_input="Root")
+                    codex = HostToolRequest("Bash" if tool == "run_command" else tool, payload,
+                                            cwd=str(self.repo), workspace=str(self.repo))
+                    for verdict in (self.guard.evaluate_host_tool(agy, branch_binding=self.binding),
+                                    self.guard.inspect_codex_tool(codex, subagent=False, branch_binding=self.binding)):
+                        self.assertEqual(verdict.action, "deny")
+                        self.assertIn(verdict.rule, ("guard:host.invalid_request", "guard:host.branch_protect"))
         self.binding.resolve_child_worktree.assert_not_called()
         self.binding.active_branch.assert_not_called()
 
