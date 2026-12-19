@@ -48,8 +48,8 @@ class OfflineRunnerTests(unittest.TestCase):
             for poison in ('{"x":1,"x":2}', "NaN", "1e999"):
                 with self.subTest(poison=poison):
                     raw = '{"models":[{"additional_speed_tiers":["fast"],"extra":' + poison + '}]}'
-                    with self.assertRaises(PoolProtocolError):
-                        decode(raw.encode() + b"\\n")
+                    with self.assertRaisesRegex(PoolProtocolError, "^Invalid pool message JSON$"):
+                        decode(raw.encode() + b"\n")
                     result = _result(request, {"status": 0, "final": raw})
                     self.assertEqual((result.ok, result.exit_code, result.reason), (False, 70, "receipt_invalid"))
                     cache.write_text(raw, encoding="utf-8")

@@ -67,9 +67,35 @@ class PrimitiveGateTests(unittest.TestCase):
         scratch = "f = stack.enter_context(TemporaryFile())\nf.truncate(size)\nf.truncate()"
         self.assertEqual([i.line for i in gate.findings(gate.JSON_OWNER, scratch)], [3])
 
+    def test_single_box_imports_and_tests_do_not_establish_reuse(self):
+        path = "contracts/primitives/example.py"
+        self.write(path, "def check(): pass")
+        self.write("contracts/primitives/__init__.py", "from .example import check\ncheck()")
+        use = "from contracts.primitives.example import check as verify\nverify()"
+        self.write("boxes/a/first.py", use)
+        self.write("boxes/a/second.py", use)
+        self.write("tests/example.py", use)
+        self.write("boxes/b/__init__.py", "from contracts.primitives.example import check\n__all__ = ['check']")
+        issue, = gate.scan_repository(self.root)
+        self.assertEqual(issue.file, path)
+        self.assertIn("two independent production callers", issue.invariant)
+        self.write("boxes/b/consumer.py", "import contracts.primitives.example as helper\nhelper.check()")
+        self.assertEqual(gate.scan_repository(self.root), [])
+        self.assertEqual(gate.scan_repository(self.root, [path]), [])
+
+    def test_cross_layer_calls_and_unused_primitive(self):
+        self.write("contracts/primitives/example.py", "def check(): pass")
+        unused = "contracts/primitives/unused.py"
+        self.write(unused, "def check(): pass")
+        self.write("contracts/a_contract.py", "from .primitives import example as helper\nhelper.check()")
+        self.write("assembly/a.py", "import contracts.primitives.example\ncontracts.primitives.example.check()")
+        self.assertEqual([i.file for i in gate.scan_repository(self.root)], [unused])
+
     def test_default_scope_hooks_heredocs_and_paths(self):
         self.write("vocab/a.py", "import math")
-        self.write("contracts/primitives/json_strict.py", "import json")
+        self.write("contracts/primitives/json_strict.py", "import json\ndef loads(raw): return json.loads(raw)")
+        for name in ("guard_contract", "review_contract"):
+            self.write(f"contracts/{name}.py", "from .primitives.json_strict import loads\nloads('{}')")
         self.write("tests/example.py", "import json")
         self.write("scripts/checks/example.py", "import json")
         self.write("boxes/test/hooks/pre-commit", "#!/usr/bin/env python3\nimport json")
