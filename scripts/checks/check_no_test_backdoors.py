@@ -48,5 +48,9 @@ def findings(file, source):
         yield Finding(file, line, f"production code uses {marker}", _PRESCRIPTION)
 
 
+def main(argv=None):
+    return run_gate("no-test-backdoors", findings, argv)
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_gate("no-test-backdoors", findings))
+    raise SystemExit(main())

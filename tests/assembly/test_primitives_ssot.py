@@ -90,6 +90,30 @@ class PrimitiveGateTests(unittest.TestCase):
         scratch = "f = stack.enter_context(TemporaryFile())\nf.truncate(size)\nf.truncate()"
         self.assertEqual([i.line for i in gate.findings(gate.JSON_OWNER, scratch)], [2, 3])
 
+    def test_only_runtime_env_reads_host_overrides_and_filters_git_keys(self):
+        for source in (
+            "os.getenv('BBX_CONFIG_DIR')", "os.environ['CODEX_HOME']",
+            "from os import getenv as read\nread(key='CODEX_BIN')",
+            "from os import environ as source\nsource.pop('BBX_OUTPUT_PROFILE')",
+            "read = os.environ.get\nread('BBX_' + 'LOG_DIR')",
+            "source = os.environ.copy()\nsource['BBX_PRIVATE']",
+            "os.environb.get(b'CODEX_HOME')",
+            "key = 'CODEX_HOME'\nos.environ.get(key)", "'BBX_UNKNOWN' in os.environ",
+            "{k: v for k, v in os.environ.items() if not k.startswith('GIT_')}",
+            "for k in list(env):\n    if k.startswith('GIT_'): del env[k]",
+            "env.pop('GIT_DIR', None)",
+        ):
+            with self.subTest(source=source):
+                issue, = gate.findings("assembly/example.py", source)
+                self.assertIn(gate.ENV_OWNER, issue.prescription)
+                self.assertFalse(list(gate.findings(gate.ENV_OWNER, source)))
+        clean = ("from contracts.primitives.runtime_env import clean_git_env\n"
+                 "env = {**clean_git_env(), 'BBX_OUTPUT_PROFILE': 'mcp'}\n"
+                 "env['CODEX_HOME'] = home\nos.getenv('PATH')\n"
+                 "messages.get('CODEX_ERROR')\n'BBX_EXIT' in codes\n"
+                 "any(word.startswith('GIT_') for word in argv)")
+        self.assertFalse(list(gate.findings("boxes/example/worker.py", clean)))
+
     def test_single_box_imports_and_tests_do_not_establish_reuse(self):
         path = "contracts/primitives/example.py"
         self.write(path, "def check(): pass")

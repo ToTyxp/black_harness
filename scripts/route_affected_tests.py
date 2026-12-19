@@ -32,6 +32,10 @@ RELEASE_INPUTS = {
     "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
     "review-policy.json",
     "contracts/ports/review_contract.py", "contracts/policies/review_policy.py",
+    "vocab/protocol.py", "contracts/primitives/runtime_env.py",
+    "contracts/cli/receipt_contract.py", "contracts/ports/observer_contract.py",
+    "scripts/gen_observer_projection.py",
+    "boxes/observer_ui/sidecars/bbx_observer/observer_projection.generated.mjs",
     "assembly/build_release.py",
     "assembly/bbx_mcp.py",
     "assembly/runtime_hook.py",
@@ -81,20 +85,23 @@ BOX_TESTS = {
             "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_plan_tree", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
             "test_occ_verifier", "test_codex_runner", "test_job_host", "test_cleanroom_fences", "test_port_conformance",
+            "test_vocab_protocol", "test_runtime_env", "test_receipt_contract", "test_observer_projection",
         ),
         CORE_ASSEMBLY,
     ),
     "codex_runner": (
         ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns",
-         "test_job_host", "test_codex_protocol_schema", "test_port_conformance", "test_cleanroom_fences"),
+         "test_job_host", "test_codex_protocol_schema", "test_port_conformance", "test_cleanroom_fences",
+         "test_runtime_env", "test_vocab_protocol", "test_observer_projection"),
         CORE_ASSEMBLY,
     ),
     "security_guard": (
-        ("test_security_guard", "test_codex_guard", "test_agy_relay", "test_cleanroom_fences", "test_occ_rebase_recast", "test_occ_rebase_target"),
+        ("test_security_guard", "test_codex_guard", "test_agy_relay", "test_cleanroom_fences",
+         "test_occ_rebase_recast", "test_occ_rebase_target", "test_runtime_env", "test_vocab_protocol"),
         CORE_ASSEMBLY,
     ),
     "fact_ledger": (
-        ("test_fact_ledger", "test_agy_meter", "test_cleanroom_fences"),
+        ("test_fact_ledger", "test_agy_meter", "test_cleanroom_fences", "test_runtime_env", "test_observer_projection"),
         (
             *HANDOFF_ASSEMBLY,
             "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_handoff",
@@ -107,7 +114,7 @@ BOX_TESTS = {
          "test_wave_a_plan_tree_review2", *HANDOFF_ASSEMBLY),
     ),
     "observer_ui": (
-        ("test_conductor_and_observer", "test_cleanroom_fences"),
+        ("test_conductor_and_observer", "test_cleanroom_fences", "test_observer_projection"),
         ("test_assembly_hooks_and_observer", "test_assembly_observer_ledger", *HANDOFF_ASSEMBLY),
     ),
 }

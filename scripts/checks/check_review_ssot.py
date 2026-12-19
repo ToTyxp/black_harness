@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Keep review routing, templates and envelope construction in review_engine."""
 
-import argparse
 import ast
 from pathlib import Path
 import re
@@ -13,7 +12,7 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 
 from contracts.primitives.json_strict import load_json_strict
-from scripts.checks._common import Finding
+from scripts.checks._common import Finding, run_repository_gate
 from scripts.checks.plugin_sources import sources
 from vocab import BbxError
 
@@ -26,6 +25,39 @@ _TEMPLATES = {Path(_PROMPT).name, Path(_SCHEMA).name}
 _BUILDERS = {"ReviewEnvelope", "build_envelope", "build_review_envelope"}
 _OWNER_FIX = "delegate branch review to boxes/review_engine via ReviewPort"
 _POLICY_FIX = "align the review contract, engine and conductor with review-policy.json"
+_BUDGET_GUIDES = {
+    "rules/GEMINI.md": (("每次派发至多", "每次至多"), ("单分支累计硬上限", "用尽"), "自主续批至多"),
+    "rules/WORKFLOWS.md": (("每次获派最多补派",), ("累计至多",), "最多再批"),
+    "agents/bbx-squad-lead.md": (("单次", "不扣", "每次获派最多补派", "第", "下一个至多"), ("同一分支至多",), None),
+    "prompts/CODEX.md": (("每次至多",), ("累计",), "最多再批"),
+}
+
+
+def _budget_findings(root, budget):
+    # The first window is included in the branch cap. Only subsequent windows need renewal.
+    renewals = (budget.branch_max_rounds - 1) // budget.window_rounds
+    digits = str.maketrans("一二两三四五六七八九", "1223456789")
+    for guide, (windows, totals, renewal) in _BUDGET_GUIDES.items():
+        file = "boxes/conductor/" + guide
+        try:
+            text = (root / file).read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            yield Finding(file, 1, str(exc), _POLICY_FIX)
+            continue
+        for prefixes, unit, field, expected in (
+            (windows, "轮", "window_rounds", budget.window_rounds),
+            (totals, "轮", "branch_max_rounds", budget.branch_max_rounds),
+            ((renewal,) if renewal else (), "(?:次|个窗口)", "renewals", renewals),
+        ):
+            for prefix in prefixes:
+                pattern = rf"{prefix}\s*(\d+|[一二两三四五六七八九])\s*{unit}"
+                matches = list(re.finditer(pattern, text))
+                if not matches:
+                    yield Finding(file, 1, f"missing repair_budget.{field} declaration ({prefix})", _POLICY_FIX)
+                for match in matches:
+                    if match[1].translate(digits) != str(expected):
+                        yield Finding(file, text.count("\n", 0, match.start()) + 1,
+                                      f"repair_budget.{field} requires {expected}, found {match[0]}", _POLICY_FIX)
 
 
 def _name(node):
@@ -275,6 +307,7 @@ def scan_repository(root: Path) -> list[Finding]:
         return [Finding("review-policy.json", 1, str(exc), _POLICY_FIX)]
 
     issues = list(_contract_findings(root))
+    issues.extend(_budget_findings(root, policy.repair_budget))
     if not (root / _ENGINE / "envelope.py").is_file():
         issues.append(Finding(_ENGINE + "envelope.py", 1, "missing ReviewEnvelope builder", _POLICY_FIX))
     modes = set(policy.modes)
@@ -313,12 +346,7 @@ def scan_repository(root: Path) -> list[Finding]:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=ROOT)
-    issues = scan_repository(parser.parse_args(argv).root)
-    for item in issues:
-        print(item.format("review-ssot"))
-    return int(bool(issues))
+    return run_repository_gate("review-ssot", __doc__, scan_repository, argv)
 
 
 if __name__ == "__main__":

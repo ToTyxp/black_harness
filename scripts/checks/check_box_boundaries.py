@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 import ast
 from collections.abc import Iterator
 from functools import cache
@@ -14,9 +13,9 @@ import sys
 import tokenize
 
 if __package__:
-    from ._common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git
+    from ._common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git, run_repository_gate
 else:
-    from _common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git
+    from _common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git, run_repository_gate
 
 
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__", "typing_extensions"}
@@ -501,13 +500,7 @@ def scan_repository(root: Path) -> list[Finding]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
-    args = parser.parse_args(argv)
-    issues = scan_repository(args.root)
-    for item in issues:
-        print(item.format("box-boundary"))
-    return 1 if issues else 0
+    return run_repository_gate("box-boundary", __doc__, scan_repository, argv)
 
 
 if __name__ == "__main__":

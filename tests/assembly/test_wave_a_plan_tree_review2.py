@@ -333,7 +333,10 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertIsNone(reviewed["prior_reviewed_sha"])
         self.assertEqual(prompt["scope"]["unreviewed_children"], [f"refs/heads/{LEFT}"])
         self.assertEqual(prompt["scope"]["changed_files"], ["feature.txt"])
-        self.semantic_review(TRUNK, "trunk_final")
+        followup, delta = self.semantic_review(TRUNK, "incremental")
+        self.assertEqual(followup["prior_reviewed_sha"], tip)
+        self.assertEqual(delta["scope"]["diff_range"], f"{tip}..{tip}")
+        self.assertEqual(delta["scope"]["changed_files"], [])
 
     def test_mcp_multi_agent_choice_reaches_review_turn_at_auto_threshold(self):
         trunk = self.branch()
@@ -475,6 +478,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
         root = self.tmp / "sources"
         for name in ("review-policy.json", "contracts/ports/review_contract.py",
                      "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
+                     "boxes/conductor/rules/GEMINI.md", "boxes/conductor/rules/WORKFLOWS.md",
+                     "boxes/conductor/agents/bbx-squad-lead.md", "boxes/conductor/prompts/CODEX.md",
                      "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                      "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
             (root / name).parent.mkdir(parents=True, exist_ok=True)

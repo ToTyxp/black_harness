@@ -7,6 +7,8 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git
 from boxes.worktree_occ._state import file_lock
+from boxes.worktree_occ.hooks.rules import BLOB_LIMIT
+from contracts.policies.guard_policy import get_guard_policy
 from tests.contracts._occ_test_base import OccTestBase, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -97,7 +99,8 @@ class OccHandoffExam(OccTestBase):
 
     def test_merge_tree_merges_disjoint_hunks_and_rechecks_merged_blob(self):
         base_lines = self.add_shared_base()
-        for name, size in (("disjoint", 8), ("oversized", 1024 * 1024 + 32)):
+        limit = get_guard_policy().limits.max_blob_bytes
+        for name, size in (("disjoint", 8), ("oversized", limit // 2 + 1)):
             with self.subTest(run=name):
                 def worker(request):
                     first = parsed_prompt(request)["slice_id"] == "left"
@@ -119,7 +122,7 @@ class OccHandoffExam(OccTestBase):
                     with self.assertRaises(BbxError) as err:
                         engine.land_batch(self.repo, name)
                     self.assertEqual(err.exception.code, "GIT_FENCE_DENY")
-                    self.assertIn("exceeds 2 MiB", str(err.exception))
+                    self.assertIn(f"exceeds {BLOB_LIMIT}", str(err.exception))
                     self.assertEqual(_git.head(child), run["base_sha"])
                 else:
                     receipt = engine.land_batch(self.repo, name)

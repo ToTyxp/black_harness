@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
-from boxes.worktree_occ.hooks.rules import check_path
+from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
+from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
 from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, ObserverWorktreeStatus, WorktreeOccPort
@@ -157,12 +158,14 @@ class WorktreeOccExam(OccTestBase):
             if sid in ("escape", "indirect"):
                 (Path(request.cwd) / name).symlink_to("../../outside" if sid == "escape" else "current/data")
             else:
-                self.write_content(request, name, b"x" * (2 * 1024 * 1024 + 1 if sid == "large" else 42))
+                size = get_guard_policy().limits.max_blob_bytes + 1 if sid == "large" else 42
+                self.write_content(request, name, b"x" * size)
             return complete(request, name)
 
         engine = WorktreeOccEngine(worker)
         cases = {"outside": "outside allowed", "protected": "Protected path",
-                 "large": "exceeds 2 MiB", "escape": "Symlink escapes", "indirect": "outside allowed scope: private/data"}
+                 "large": f"exceeds {BLOB_LIMIT}", "escape": "Symlink escapes",
+                 "indirect": "outside allowed scope: private/data"}
         self.init(engine, *cases)
         with self.verifier(side_effect=self.verify_output) as execute:
             for sid, message in cases.items():

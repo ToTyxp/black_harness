@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Check guard policy, production sandbox settings and conductor confirmation lists."""
 
-import argparse
 import ast
 from pathlib import Path
 import re
@@ -11,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from scripts.checks._common import Finding
-from scripts.checks.plugin_sources import sources
+from scripts.checks._common import Finding, run_repository_gate
+from scripts.checks.plugin_sources import scan_sources
 
 
 _POLICY_FIX = "align conductor confirmation rules with guard-policy.json host_confirmation"
@@ -175,26 +174,12 @@ def scan_repository(root: Path) -> list[Finding]:
         except (OSError, ValueError) as exc:
             issues.append(Finding(file, 1, str(exc), _POLICY_FIX))
 
-    discovered = list(sources(root))
-    if not discovered:
-        issues.append(Finding(".", 1, "zero production source files discovered", "restore production sources"))
-    for path in discovered:
-        file = path.relative_to(root).as_posix()
-        try:
-            issues.extend(findings(file, path.read_text(encoding="utf-8")))
-        except (OSError, SyntaxError, ValueError) as exc:
-            issues.append(Finding(file, getattr(exc, "lineno", None) or 1, f"cannot scan source: {exc}",
-                                  "repair the source and rerun"))
+    issues.extend(scan_sources(root, findings))
     return sorted(issues, key=lambda item: (item.file, item.line, item.invariant))
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=ROOT)
-    issues = scan_repository(parser.parse_args(argv).root)
-    for item in issues:
-        print(item.format("guard-ssot"))
-    return int(bool(issues))
+    return run_repository_gate("guard-ssot", __doc__, scan_repository, argv)
 
 
 if __name__ == "__main__":

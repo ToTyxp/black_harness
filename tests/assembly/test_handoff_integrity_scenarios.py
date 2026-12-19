@@ -228,10 +228,13 @@ class ChildReviewScenarios(_HandoffBase):
         tip = change(self.branch(unreviewed), "docs.md")
         merged = self.cli("merge-branch", unreviewed, tip)
         self.assertIsNone(merged["merged_child"]["review_out_path"])
-        for _ in range(2):
-            scope = self.review(TRUNK, "trunk_final")["scope"]
-            self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + unreviewed])
-            self.assertEqual(scope["reviewed_children_assumptions"], notes)
+        scope = self.review(TRUNK, "trunk_final")["scope"]
+        self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + unreviewed])
+        self.assertEqual(scope["reviewed_children_assumptions"], notes)
+        delta = self.review(TRUNK, "incremental")["scope"]
+        self.assertEqual(delta["prior_reviewed_sha"], tip)
+        self.assertEqual(delta["diff_range"], f"{tip}..{tip}")
+        self.assertEqual(delta["changed_files"], [])
 
 
 class WorkerAndTransportScenarios(_HandoffBase):

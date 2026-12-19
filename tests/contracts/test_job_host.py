@@ -10,9 +10,10 @@ import sys
 from unittest.mock import Mock, create_autospec, patch
 
 from assembly import bbx_job_host
+from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
 from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation
 from contracts.ports.worktree_contract import (
-    DEFAULT_WAIT_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
+    DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
 )
 from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import ledger_rows
@@ -178,7 +179,7 @@ class JobHostTests(RuntimeTestBase):
         )
         self._local_bbx(self.rt, "wait", *self.common, "--lease-ids=l1,l2", "--timeout-sec=0")
         self.occ.wait_any.assert_called_with(self.tmp, branch="feat/jobs", lease_ids=("l1", "l2"), timeout_sec=0)
-        for bad in ("-1", "NaN", "inf", "930", "no"):
+        for bad in ("-1", "NaN", "inf", str(MCP_CALL_TIMEOUT_SEC - VERIFY_TIMEOUT_SEC), "no"):
             self._local_bbx(self.rt, "wait", *self.common, "--timeout-sec=" + bad, expected_code=2)
         self.assertEqual(self.occ.wait_any.call_count, 2)
         self.occ.abort_lease.return_value = {"ok": False, "state": "UNKNOWN"}

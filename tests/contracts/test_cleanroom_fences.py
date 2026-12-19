@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from contracts.cli.cli_contract import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import (
-    check_box_boundaries, check_guard_ssot, check_handoff_contracts, check_no_test_backdoors,
+    check_box_boundaries, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot, check_no_test_backdoors,
     check_review_ssot, plugin_sources,
 )
 from vocab import (
@@ -86,6 +87,48 @@ class CleanroomFenceTests(unittest.TestCase):
             with self.subTest(gate=gate), redirect_stdout(StringIO()) as output:
                 self.assertEqual(plugin_sources.run_gate(gate, scan, ["--root", str(root)]), 1)
                 self.assertTrue(output.getvalue().startswith(f"assembly/tool.py:{line}: [{gate}] "))
+
+    def test_hardcoding_fence_folds_literals_and_reserves_layout_without_claiming_wire_keys(self):
+        file = "boxes/sample/tool.py"
+        for source in (
+            "MAX_BLOB_BYTES = 2 * 1024 * 1024", "MIB = 1 << 20\nlimit = 2 * MIB", "if size > 2 ** 21: pass",
+            "version = (0, 6 * 8)", "sys.exit(120 + 4)", "exit_code = 75",
+            "TURN_TIMEOUT_EXIT_CODE = 125", "MIN_JJ_VERSION = (0, 49)",
+            "policy = root / ('approval_' + 'policy.json')", "lock = '.policy.lock'",
+            "root / 'runs'", "root.joinpath('leases')", "state.subdir('slices')",
+            "open('.git/bbx/requests/one')", "JOBS_SUBDIR = 'jobs'",
+        ):
+            with self.subTest(source=source):
+                issue, = check_hardcoding_ssot.findings(file, source)
+                self.assertEqual(issue.line, len(source.splitlines()))
+        clean = ("from vocab import JOBS_SUBDIR, TURN_TIMEOUT_EXIT_CODE\n"
+                 "root / JOBS_SUBDIR\npayload = {'runs': result['slices'], 'jobs': data.get('jobs')}\n"
+                 "sys.exit(TURN_TIMEOUT_EXIT_CODE)\nmask = 1 << 1000000000")
+        self.assertFalse(list(check_hardcoding_ssot.findings(file, clean)))
+        owner = check_hardcoding_ssot.PROTOCOL_OWNER
+        self.assertFalse(list(check_hardcoding_ssot.findings(owner, (ROOT / owner).read_bytes())))
+
+    def test_hardcoding_fence_requires_validated_policy_fields(self):
+        root = self._boundary_root()
+        path = root / "assembly/tool.py"
+        path.write_text("metrics.get('elapsed', 0)\npolicy.timeouts['turn_sec']\n"
+                        "limits.get('max_blob_bytes', 4096)\ntimeouts.get('turn_sec', 600)\n"
+                        "getattr(budget, 'window_rounds', 1)\npolicy.get('branch_max_rounds') or 5\n"
+                        "NESTED_SHELL_MAX_DEPTH = 3\n")
+        self.assertEqual([i.line for i in check_hardcoding_ssot.scan_repository(root)], [3, 4, 5, 6, 7])
+        path.write_text("invalid (")
+        issue, = check_hardcoding_ssot.scan_repository(root)
+        self.assertIn("cannot scan source", issue.invariant)
+
+    def test_hardcoding_fence_rejects_silent_catches_and_raw_diagnostics(self):
+        for file in ("boxes/observer_ui/core.mjs", "boxes/observer_ui/app.js"):
+            with self.subTest(file=file):
+                source = ("// catch {} and err.message\nconst text = 'stderr';\n"
+                          "try {} catch (err) { /* ignore */ }\ntry {} catch {\n}\n"
+                          "return {error: err.message};\nreturn error?.stderr;\n"
+                          "query().catch(() => {});\nreturn err['message'];\n"
+                          "if (error.message === 'POOL_UNREACHABLE') return {error: 'POOL_UNREACHABLE'};")
+                self.assertCountEqual([i.line for i in check_hardcoding_ssot.findings(file, source)], [3, 4, 6, 7, 8, 9])
 
     def _guard_root(self) -> Path:
         root = self._boundary_root()
@@ -364,6 +407,8 @@ class CleanroomFenceTests(unittest.TestCase):
     def _review_root(self) -> Path:
         root = self._boundary_root()
         for relative in ("review-policy.json", "contracts/ports/review_contract.py",
+                         "boxes/conductor/rules/GEMINI.md", "boxes/conductor/rules/WORKFLOWS.md",
+                         "boxes/conductor/agents/bbx-squad-lead.md", "boxes/conductor/prompts/CODEX.md",
                          "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                          "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
             path = root / relative
@@ -389,6 +434,27 @@ class CleanroomFenceTests(unittest.TestCase):
             '    return ReviewEnvelope(scope=scope, objective=objective, multi_agent=multi_agent)\n'
         )
         return root
+
+    def test_review_fence_checks_each_repair_budget_declaration(self) -> None:
+        root = self._review_root()
+        for guide, clause in (("rules/GEMINI.md", "用尽"), ("rules/WORKFLOWS.md", "最多再批"),
+                              ("agents/bbx-squad-lead.md", "每次获派最多补派"), ("prompts/CODEX.md", "累计")):
+            with self.subTest(guide=guide):
+                file = "boxes/conductor/" + guide
+                path = root / file
+                original = path.read_text()
+                path.write_text(re.sub(clause + r"\s*[^轮个\s]+", clause + " 99", original, count=1))
+                issue, = check_review_ssot.scan_repository(root)
+                self.assertEqual(issue.file, file)
+                self.assertIn("repair_budget", issue.invariant)
+                self.assertGreater(issue.line, 1)
+                path.write_text(original)
+        path = root / "review-policy.json"
+        policy = json.loads(path.read_bytes())
+        policy["repair_budget"]["branch_max_rounds"] += 1
+        path.write_text(json.dumps(policy))
+        issues = check_review_ssot.scan_repository(root)
+        self.assertEqual(len({i.file for i in issues if "branch_max_rounds" in i.invariant}), 4)
 
     def test_review_fence_checks_policy_routes_and_prompt_entries(self) -> None:
         root = self._review_root()

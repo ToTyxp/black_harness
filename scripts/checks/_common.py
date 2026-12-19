@@ -1,7 +1,9 @@
 """Shared values and Git helpers for repository checks."""
 
+import argparse
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import re
 import subprocess
 
@@ -23,6 +25,15 @@ class Finding:
 
     def format(self, gate_name):
         return f"{self.file}:{self.line}: [{gate_name}] {self.invariant} -> Fix: {self.prescription}"
+
+
+def run_repository_gate(name, description, scan, argv=None):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    issues = scan(parser.parse_args(argv).root)
+    for issue in issues:
+        print(issue.format(name))
+    return int(bool(issues))
 
 
 def run_git(root, *args, options=(), env=None, data=None, allowed=(0,)):

@@ -98,9 +98,9 @@ class ReviewEngineExam(TestCase):
         return replace(self.review, merged_children=children, merged_children_chain_valid=True, **overrides)
 
     def test_repair_budget(self):
-        self.assertEqual(get_review_policy().repair_budget, RepairBudget(2, 8))
         path = self.root / "policy.json"
         policy = json.loads(REVIEW_POLICY_PATH.read_bytes())
+        self.assertEqual(get_review_policy().repair_budget, RepairBudget(**policy["repair_budget"]))
         for window, maximum in ((True, 8), (0, 8), (2, 1), (2, 8.0), (2, "8")):
             with self.subTest(window=window, maximum=maximum):
                 policy["repair_budget"] = {"window_rounds": window, "branch_max_rounds": maximum}

@@ -176,6 +176,8 @@ class RoutingTests(unittest.TestCase):
             ("scripts/checks/check_model_policy.py",),
             ("scripts/checks/check_handoff_contracts.py",),
             ("scripts/checks/check_review_ssot.py",),
+            ("scripts/checks/check_hardcoding_ssot.py",),
+            ("scripts/checks/check_fast.py",),
             ("scripts/checks/baselines/example.baseline.json",),
             ("doc-budgets.json",),
             ("tests/contracts/test_new.py",),
@@ -199,6 +201,10 @@ class RoutingTests(unittest.TestCase):
             "model-policy.json", "contracts/policies/model_policy.py",
             "guard-policy.json", "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
             "review-policy.json", "contracts/ports/review_contract.py", "contracts/policies/review_policy.py",
+            "vocab/protocol.py", "contracts/primitives/runtime_env.py",
+            "contracts/cli/receipt_contract.py", "contracts/ports/observer_contract.py",
+            "scripts/gen_observer_projection.py",
+            "boxes/observer_ui/sidecars/bbx_observer/observer_projection.generated.mjs",
             "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
             "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
             "boxes/security_guard/defaults.py", "scripts/publish-release.sh", "repo-layout.json",
@@ -384,6 +390,14 @@ class RouteExecutionTests(unittest.TestCase):
                     required.append("tests/contracts/test_port_conformance.py")
                 if box == "codex_runner":
                     required.append("tests/contracts/test_codex_protocol_schema.py")
+                if box in ("observer_ui", "fact_ledger", "codex_runner", "worktree_occ"):
+                    required.append("tests/contracts/test_observer_projection.py")
+                if box in ("fact_ledger", "security_guard", "codex_runner", "worktree_occ"):
+                    required.append("tests/contracts/test_runtime_env.py")
+                if box in ("security_guard", "codex_runner", "worktree_occ"):
+                    required.append("tests/contracts/test_vocab_protocol.py")
+                if box == "worktree_occ":
+                    required.append("tests/contracts/test_receipt_contract.py")
                 for path in required:
                     self.assertTrue((router.ROOT / path).is_file(), path)
                 route = router._select_route(router.ROOT, "", (f"boxes/{box}/source.py",), set())

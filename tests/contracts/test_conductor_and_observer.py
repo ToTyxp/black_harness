@@ -23,6 +23,7 @@ from contracts.cli.cli_contract import (
 )
 from contracts.policies.guard_policy import load_guard_policy
 from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.policies.review_policy import get_review_policy
 from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR
 from scripts.checks.check_model_policy import check_plan_audit_models
 from tests.assembly.fixtures import git, init_repo
@@ -234,8 +235,9 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(anchor, gemini)
         self.assertRegex(gemini, r"主控的 `update-spec`[^。\n]*`ask`")
         self.assertRegex(gemini, r"`merge-main`[^。\n]*`git push`[^。\n]*`gc --apply`[^。\n]*`force_ask`")
-        self.assertRegex(gemini, r"每次至多 2 轮[^。\n]*单分支累计硬上限 8 轮")
-        self.assertRegex(gemini, r"原地打转[^。\n]*用尽 8 轮[^。\n]*用户裁决")
+        budget = get_review_policy().repair_budget
+        self.assertRegex(gemini, rf"每次至多 {budget.window_rounds} 轮[^。\n]*单分支累计硬上限 {budget.branch_max_rounds} 轮")
+        self.assertRegex(gemini, rf"原地打转[^。\n]*用尽 {budget.branch_max_rounds} 轮[^。\n]*用户裁决")
 
         codex = self._read("prompts/CODEX.md")
         for guide, prefix in ((gemini, "bbx_"), (workflows, "bbx_"), (squad, "bbx_"), (codex, "bbx ")):
@@ -254,7 +256,7 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("薄接线最多 1 轮返工", squad)
         self.assertIn(REVIEW_SCHEMA, squad)
         self.assertRegex(squad, r"仅基准漂移[^。\n]*禁止补派 `bbx_submit`[^。\n]*修复轮次维持原值")
-        self.assertRegex(squad, r"最多补派 2 轮 `bbx_submit`[^。\n]*`bbx_wait`[^。\n]*复审")
+        self.assertRegex(squad, rf"最多补派 {budget.window_rounds} 轮 `bbx_submit`[^。\n]*`bbx_wait`[^。\n]*复审")
         self.assertRegex(squad, r"正常交卷要求 `PASS`[^。\n]*`reviewed_sha == verified_sha == HEAD`")
 
         self.assertIn("trigger: model_decision", workflows)

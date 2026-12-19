@@ -11,18 +11,7 @@ gen:
 	PYTHONPATH=. $(PYTHON) -B scripts/gen_observer_projection.py --write
 
 check-fast:
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_repo_layout.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode fast
-	PYTHONPATH=. $(PYTHON) -B scripts/gen_cli_reference.py --check
-	PYTHONPATH=. $(PYTHON) -B scripts/gen_observer_projection.py --check
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_box_boundaries.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_primitives_ssot.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_handoff_contracts.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_no_test_backdoors.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_guard_ssot.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_mcp_schemas.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_model_policy.py
-	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_review_ssot.py
+	PYTHONPATH=. $(PYTHON) -B -m scripts.checks.check_fast
 
 check: check-fast
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)"

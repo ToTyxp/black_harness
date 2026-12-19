@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Reject private protocol values, policy defaults and unsafe observer diagnostics."""
+
+import ast
+import operator
+from pathlib import Path
+import re
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from contracts.policies.guard_policy import get_guard_policy
+from scripts.checks._common import Finding, run_repository_gate
+from scripts.checks.plugin_sources import scan_sources
+from vocab import protocol
+
+
+PROTOCOL_OWNER = "vocab/protocol.py"
+_PROTOCOL_NAMES = {name for name in vars(protocol) if name.isupper()}
+_DIRECTORIES = {value for name, value in vars(protocol).items() if name.endswith(("_SUBDIR", "_DIR"))}
+_FILES = {protocol.APPROVAL_POLICY_FILENAME, protocol.POLICY_LOCK_FILE}
+_EXITS = {protocol.TURN_TIMEOUT_EXIT_CODE, protocol.TEMP_FAILURE_EXIT_CODE}
+_MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
+_BUDGETS = {
+    "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
+    "window_rounds", "branch_max_rounds", "auto_multi_agent_min_files", "auto_multi_agent_min_children",
+    "timeout_sec", "default_turn_timeout_sec", "model_catalog_timeout_sec",
+}
+_POLICY_FIELDS = _BUDGETS | {
+    "timeouts", "repair_budget", "limits", "worker_max_effort", "service_tier_preference",
+    "reasoning_efforts", "service_tiers", "full_suite_gate_commands", "forbid_redundant_tests_when_full_suite",
+    "blocking_severities", "required_fields",
+}
+_OPERATORS = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
+    ast.LShift: operator.lshift, ast.RShift: operator.rshift, ast.BitOr: operator.or_, ast.BitAnd: operator.and_,
+}
+
+
+def _fold(node, constants):
+    """Fold bounded literal arithmetic only. Never execute source expressions."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return constants.get(node.id)
+    if isinstance(node, ast.Tuple) and len(node.elts) == 2:
+        pair = tuple(_fold(item, constants) for item in node.elts)
+        return pair if all(type(n) is int for n in pair) else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        value = _fold(node.operand, constants)
+        if type(value) in (int, float):
+            return -value if isinstance(node.op, ast.USub) else value
+    if isinstance(node, ast.BinOp) and (op := _OPERATORS.get(type(node.op))):
+        a, b = _fold(node.left, constants), _fold(node.right, constants)
+        if isinstance(a, str) and isinstance(b, str) and op is operator.add and len(a) + len(b) <= 256:
+            return a + b
+        if type(a) not in (int, float) or type(b) not in (int, float):
+            return None
+        if isinstance(node.op, (ast.Pow, ast.LShift, ast.RShift)) and not 0 <= b <= 63:
+            return None
+        try:
+            result = op(a, b)
+            if abs(result) <= 2**64:
+                return result
+        except (ArithmeticError, ValueError, TypeError):
+            pass
+    return None
+
+
+def _name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return ""
+
+
+def _targets(node):
+    if isinstance(node, ast.Assign):
+        return node.targets
+    if isinstance(node, ast.AnnAssign):
+        return [node.target]
+    return ()
+
+
+def _layout(value, parent):
+    parts = value.split("/")
+    if parts[-1] in _FILES:
+        return True
+    # Receipt fields such as data["slices"] share their spelling with directory names.
+    if not _DIRECTORIES.intersection(parts):
+        return False
+    return ("bbx" in parts or isinstance(parent, ast.BinOp) and isinstance(parent.op, (ast.Div, ast.Add))
+            or isinstance(parent, ast.Call) and _name(parent.func) in
+            {"Path", "PurePath", "PurePosixPath", "open", "join", "joinpath", "subdir", "glob", "rglob"}
+            or any(_name(t).isupper() or _name(t).endswith(("_dir", "_path", "_subdir"))
+                   for t in _targets(parent)))
+
+
+def _policy_default(node, constants):
+    if isinstance(node, ast.Call):
+        name = _name(node.func)
+        args = node.args[1:] if name == "getattr" else node.args
+        if name in {"get", "setdefault", "getattr"} and args and (
+            len(args) >= 2 or any(kw.arg == "default" for kw in node.keywords)
+        ):
+            key = _fold(args[0], constants)
+            if key in _POLICY_FIELDS:
+                return key
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        for item in node.values[:-1]:
+            key = _name(item)
+            if isinstance(item, ast.Subscript):
+                key = _fold(item.slice, constants)
+            if isinstance(item, ast.Call) and _name(item.func) == "get" and item.args:
+                key = _fold(item.args[0], constants)
+            if key in _POLICY_FIELDS:
+                return key
+
+
+def _python_findings(file, source):
+    tree = ast.parse(source, filename=file)
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    constants = {}
+    for stmt in tree.body:
+        for target in _targets(stmt):
+            if isinstance(target, ast.Name):
+                constants[target.id] = _fold(stmt.value, constants)
+    for node, parent in parents.items():
+        if key := _policy_default(node, constants):
+            yield Finding(file, node.lineno, f"hardcoded policy default for {key}", "use the validated policy field")
+        if not isinstance(node, (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp)):
+            continue
+        value = _fold(node, constants)
+        if value is None:
+            continue
+        targets = {_name(target).lstrip("_") for target in _targets(parent)}
+        fields = {key.lower() for key in targets} & _BUDGETS
+        if value == _MAX_BLOB_BYTES or fields and type(value) in (int, float):
+            field = "max_blob_bytes" if value == _MAX_BLOB_BYTES else min(fields)
+            yield Finding(file, node.lineno, f"hardcoded {field}", "use the validated policy field")
+        elif file != PROTOCOL_OWNER and (
+            targets & _PROTOCOL_NAMES or value == protocol.MIN_JJ_VERSION or value in _EXITS
+            or isinstance(value, str) and _layout(value, parents[parent] if isinstance(parent, ast.JoinedStr) else parent)
+        ):
+            yield Finding(file, node.lineno, f"hardcoded protocol value {value!r}", f"use {PROTOCOL_OWNER}")
+
+
+_JS_TOKENS = re.compile(r"""
+    //[^\n]* | /\*.*?\*/ | \[\s*['"](?P<field>message|stderr)['"]\s*\]
+    | '(?:\\.|[^'\\])*' | "(?:\\.|[^"\\])*"
+""", re.S | re.X)
+_EMPTY_CATCH = re.compile(r"\bcatch\s*(?:\([^)]*\)\s*|\(\s*(?:\([^)]*\)|\w+)\s*=>\s*)?\{[\s;]*\}")
+_RAW_DIAGNOSTIC = re.compile(r"\b(?:\w+\s*\??\.\s*message|stderr)\b(?!\s*(?:===?|!==?))")
+
+
+def _js_token(match):
+    # Normalize bracket access, mask strings and comments, and preserve source line numbers.
+    if match["field"]:
+        token = "." + match["field"]
+    else:
+        token = " " if match[0].startswith("/") else "''"
+    return token + "\n" * match[0].count("\n")
+
+
+def findings(file, source):
+    if file.endswith(".py") or ("/hooks/" in file and source.startswith("#!") and "python" in source.splitlines()[0]):
+        yield from _python_findings(file, source)
+    elif file.startswith("boxes/observer_ui/") and file.endswith((".js", ".mjs", ".cjs")):
+        code = _JS_TOKENS.sub(_js_token, source)
+        for pattern, message in ((_EMPTY_CATCH, "empty observer catch"), (_RAW_DIAGNOSTIC, "raw observer diagnostic")):
+            for match in pattern.finditer(code):
+                yield Finding(file, code.count("\n", 0, match.start()) + 1, message, "return a stable public error code")
+
+
+def scan_repository(root):
+    return scan_sources(root, findings)
+
+
+def main(argv=None):
+    return run_repository_gate("hardcoding-ssot", __doc__, scan_repository, argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -32,9 +32,9 @@ from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_re
 
 class GuardLimitsTests(unittest.TestCase):
     def test_limits_require_exact_positive_integers(self):
-        self.assertEqual(get_guard_policy().limits, GuardLimits(2097152, 3))
         path = Path(self.enterContext(TemporaryDirectory())) / "policy.json"
         policy = json.loads(GUARD_POLICY_PATH.read_bytes())
+        self.assertEqual(get_guard_policy().limits, GuardLimits(**policy["limits"]))
         for field in ("max_blob_bytes", "nested_shell_max_depth"):
             for value in (True, 0, -1, 1.5, "1"):
                 with self.subTest(field=field, value=value):

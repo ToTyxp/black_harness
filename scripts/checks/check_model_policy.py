@@ -29,8 +29,12 @@ def check_plan_audit_models(conductor: Path) -> list[str]:
     return errors
 
 
-if __name__ == "__main__":
+def main():
     findings = check_plan_audit_models(ROOT / "boxes/conductor")
     for finding in findings:
         print(finding, file=sys.stderr)
-    raise SystemExit(int(bool(findings)))
+    return int(bool(findings))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

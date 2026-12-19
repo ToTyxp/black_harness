@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Audit Port bindings, private storage and typed receipts without importing runtime modules."""
 
-import argparse
 import ast
 import gc
 from inspect import Parameter, Signature
@@ -10,10 +9,10 @@ from pathlib import Path
 import re
 
 if __package__:
-    from ._common import Finding
+    from ._common import Finding, run_repository_gate
     from .plugin_sources import _IGNORED_DIRS, _SOURCE_SUFFIXES
 else:
-    from _common import Finding
+    from _common import Finding, run_repository_gate
     from plugin_sources import _IGNORED_DIRS, _SOURCE_SUFFIXES
 
 
@@ -582,12 +581,7 @@ def _scan_repository(root: Path) -> list[Finding]:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=ROOT)
-    issues = scan_repository(parser.parse_args(argv).root)
-    for issue in issues:
-        print(issue.format("handoff-contracts"))
-    return int(bool(issues))
+    return run_repository_gate("handoff-contracts", __doc__, scan_repository, argv)
 
 
 if __name__ == "__main__":

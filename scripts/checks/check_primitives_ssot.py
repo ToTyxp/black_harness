@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce single ownership of strict JSON, atomic replacement and path algebra."""
+"""Enforce single ownership of strict JSON, atomic replacement, paths and runtime environment."""
 
 import argparse
 import ast
@@ -17,6 +17,7 @@ else:
 JSON_OWNER = "contracts/primitives/json_strict.py"
 ATOMIC_OWNER = "contracts/primitives/atomic_io.py"
 PATH_OWNER = "contracts/primitives/path_rules.py"
+ENV_OWNER = "contracts/primitives/runtime_env.py"
 _PATH_ALGORITHMS = {
     "compile_scope", "allows_path", "scope_contains", "strict_shrink", "write_scopes_overlap",
     "conflicts_path", "matches_path_globs", "matches_protected_globs", "wildcard", "common_leaf",
@@ -92,6 +93,66 @@ def _caller(rel):
     return rel.parts[0]
 
 
+def _env_key(node, keys):
+    if isinstance(node, ast.Name):
+        return keys.get(node.id, "")
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+        return node.value.decode("ascii", "replace")
+    if isinstance(node, ast.JoinedStr) and node.values:
+        return _env_key(node.values[0], keys)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _env_key(node.left, keys) + _env_key(node.right, keys)
+    return ""
+
+
+def _environment(node, aliases):
+    name = boundaries._call_name(node, aliases)
+    if name in ("environ", "environb", "env") or name and name.endswith("_env"):
+        return True
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "copy":
+            return _environment(node.func.value, aliases)
+        if isinstance(node.func, ast.Name) and node.func.id == "dict" and node.args:
+            return _environment(node.args[0], aliases)
+    return False
+
+
+def _environment_violation(node, aliases, keys):
+    key = ""
+    if isinstance(node, ast.Call):
+        name = boundaries._call_name(node.func, aliases)
+        if name in ("getenv", "getenvb") or (
+            name in ("get", "pop", "setdefault", "__getitem__") and isinstance(node.func, ast.Attribute)
+            and _environment(node.func.value, aliases)
+        ):
+            arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "key"), None)
+            key = _env_key(arg, keys)
+            if name == "pop" and key.startswith("GIT_"):
+                return "private Git environment cleanup"
+    elif isinstance(node, ast.Subscript) and _environment(node.value, aliases):
+        if isinstance(node.ctx, ast.Load):
+            key = _env_key(node.slice, keys)
+        if isinstance(node.ctx, ast.Del) and _env_key(node.slice, keys).startswith("GIT_"):
+            return "private Git environment cleanup"
+    elif isinstance(node, ast.Compare):
+        if isinstance(node.ops[0], (ast.In, ast.NotIn)) and _environment(node.comparators[0], aliases):
+            key = _env_key(node.left, keys)
+    elif isinstance(node, (ast.comprehension, ast.For)):
+        # Command guards inspect GIT_ arguments too. Only flag iteration that filters keys.
+        filters = node.ifs if isinstance(node, ast.comprehension) else [
+            stmt.test for stmt in node.body if isinstance(stmt, ast.If)
+        ]
+        for test in filters:
+            for part in ast.walk(test):
+                if (isinstance(part, ast.Call) and boundaries._call_name(part.func, aliases) == "startswith"
+                        and part.args and any(_env_key(arg, keys) == "GIT_" for arg in ast.walk(part.args[0]))):
+                    return "private Git environment cleanup"
+    if key.startswith(("BBX_", "CODEX_")):
+        return f"direct environment read {key}"
+
+
 def findings(file, source, offset=0, *, callers=None, report=True):
     try:
         tree = ast.parse(source, filename=file)
@@ -105,8 +166,31 @@ def findings(file, source, offset=0, *, callers=None, report=True):
             callers[module].add(_caller(rel))
     if not report:
         return
-    aliases = boundaries._call_aliases(tree, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize"))
+    aliases = boundaries._call_aliases(tree, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize",
+                                              "getenv", "getenvb", "environ", "environb"))
+    # Release tooling has its own host inputs. Runtime ownership covers the four production layers.
+    check_env = file != ENV_OWNER and file.partition("/")[0] in LAYERS
+    keys = {}
+    if check_env:
+        for stmt in ast.walk(tree):
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                continue
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                value = stmt.value
+                if _environment(value, aliases):
+                    aliases[target.id] = "environ"
+                elif (isinstance(value, ast.Attribute) and value.attr in ("get", "pop", "setdefault", "__getitem__")
+                      and _environment(value.value, aliases)):
+                    aliases[target.id] = "getenv"
+                elif (key := _env_key(value, keys)).startswith(("BBX_", "CODEX_", "GIT_")):
+                    keys[target.id] = key
     for node in ast.walk(tree):
+        if check_env and (violation := _environment_violation(node, aliases, keys)):
+            line = node.target.lineno if isinstance(node, ast.comprehension) else node.lineno
+            yield Finding(file, offset + line, violation, f"use {ENV_OWNER}")
         modules = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]

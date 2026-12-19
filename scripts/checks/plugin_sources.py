@@ -1,13 +1,12 @@
 """Source discovery shared by V10 four-layer production guard gates."""
 
 from pathlib import Path
-import argparse
 import os
 
 if __package__:
-    from ._common import Finding, LAYERS
+    from ._common import Finding, LAYERS, run_repository_gate
 else:
-    from _common import Finding, LAYERS
+    from _common import Finding, LAYERS, run_repository_gate
 
 
 _SOURCE_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".sh", ".bash", ".zsh"}
@@ -29,30 +28,22 @@ def sources(root):
                     yield path
 
 
-def run_gate(gate_name, scan, argv=None):
-    parser = argparse.ArgumentParser(description=f"Check V10 production sources for {gate_name} violations.")
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
-    args = parser.parse_args(argv)
-    discovered = list(sources(args.root))
+def scan_sources(root, scan):
+    discovered = list(sources(root))
     if not discovered:
-        print(
-            Finding(
-                ".",
-                1,
-                "zero production source files discovered under vocab/, contracts/, boxes/, assembly/",
-                "restore the V10 four-layer directories before running gates",
-            ).format(gate_name)
-        )
-        return 1
+        return [Finding(".", 1, "zero production source files discovered under vocab/, contracts/, boxes/, assembly/",
+                        "restore the V10 four-layer directories before running gates")]
     findings = []
     for path in discovered:
-        file = path.relative_to(args.root).as_posix()
+        file = path.relative_to(root).as_posix()
         try:
             findings.extend(scan(file, path.read_text(encoding="utf-8")))
         except (OSError, SyntaxError, ValueError) as exc:
             line = getattr(exc, "lineno", None) or 1
-            print(Finding(file, line, f"cannot scan source ({exc})", "repair the source and rerun").format(gate_name))
-            return 1
-    for finding in sorted(findings, key=lambda item: (item.file, item.line, item.invariant)):
-        print(finding.format(gate_name))
-    return int(bool(findings))
+            findings.append(Finding(file, line, f"cannot scan source ({exc})", "repair the source and rerun"))
+    return sorted(findings, key=lambda item: (item.file, item.line, item.invariant))
+
+
+def run_gate(gate_name, scan, argv=None):
+    return run_repository_gate(gate_name, f"Check V10 production sources for {gate_name} violations.",
+                               lambda root: scan_sources(root, scan), argv)
