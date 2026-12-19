@@ -123,16 +123,18 @@ class ObserverLedgerSnapshot:
     corrupt_events: Count = 0
 
     def __post_init__(self) -> None:
-        # Sparse journal dictionaries retain absent keys through dataclasses.asdict.
-        for rows, kind in ((self.events, ObserverEvent), (self.usage, ObserverUsage)):
+        # Materialize dictionary inputs once so the snapshot retains only frozen public rows.
+        for name, kind in (("events", ObserverEvent), ("usage", ObserverUsage)):
+            rows = getattr(self, name)
             if type(rows) is not tuple:
                 raise TypeError(f"Expected a tuple of {kind.__name__}")
-            for row in rows:
-                record = kind(**row) if type(row) is dict else row
+            records = tuple(kind(**row) if type(row) is dict else row for row in rows)
+            for record in records:
                 if type(record) is not kind or any(
                     type(value) not in (str, bool, int, type(None)) for value in vars(record).values()
                 ):
                     raise TypeError(f"Invalid observer row for {kind.__name__}")
+            object.__setattr__(self, name, records)
         if type(self.corrupt_events) is not int or self.corrupt_events < 0:
             raise ValueError("Invalid observer event count")
 

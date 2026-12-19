@@ -56,7 +56,7 @@ const scalar = valid => value => valid(value) ? value : undefined;
 const boolean = scalar(value => typeof value === 'boolean');
 const identifier = scalar(value => typeof value === 'string' && /^IDENTIFIER_PATTERN$/.test(value));
 const emptyOrIdentifier = value => value === '' ? value : identifier(value);
-const branch = scalar(value => typeof value === 'string' && value.length <= 255
+const branch = scalar(value => typeof value === 'string'
   && !value.includes('..') && !value.endsWith('.')
   && value.split('/').every(part => /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(part) && !part.endsWith('.lock')));
 const isCount = value => Number.isSafeInteger(value) && value >= 0;

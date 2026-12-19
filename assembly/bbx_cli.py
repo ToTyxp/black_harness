@@ -678,6 +678,10 @@ def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     if args.observer:
         payload.update(asdict(rt.occ.observer_status(args.repo)))
         payload.update(asdict(rt.ledger.observer_snapshot(str(args.repo or ""))))
+        payload["events"] = [
+            {key: value for key, value in event.items() if value is not None}
+            for event in payload["events"]
+        ]
         return payload, 0
     if args.probe or args.stats:
         snap = rt.runner.probe()

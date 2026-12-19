@@ -223,7 +223,9 @@ class FactLedger:
                 if len(recent) == limit:
                     break
         events = tuple(
-            {key: row[key] for key, kinds in _EVENT_FIELDS.items() if type(row.get(key)) in kinds}
+            ObserverEvent(**{
+                key: row[key] for key, kinds in _EVENT_FIELDS.items() if type(row.get(key)) in kinds
+            })
             for row in recent
         )
         return ObserverLedgerSnapshot(events, tuple(_usage(recent)), corrupt)

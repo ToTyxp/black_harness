@@ -12,6 +12,7 @@ import unittest
 
 from contracts.ports import ledger_contract, observer_contract as public, runner_contract, worktree_contract
 from scripts import gen_observer_projection as generator
+from vocab import parse_branch_ref, short_branch_name
 
 
 class ProjectionTests(unittest.TestCase):
@@ -45,10 +46,15 @@ class ProjectionTests(unittest.TestCase):
                 self.assertEqual(generator.main(["--check", *args]), 1)
             self.assertEqual(path.read_bytes(), b"stale")
 
-    def test_ledger_sparse_fields_and_private_rejection(self):
-        snapshot = public.ObserverLedgerSnapshot(events=({"action": "probe"},))
-        self.assertEqual(asdict(snapshot)["events"], ({"action": "probe"},))
-        for row in ({"raw_diag": "secret"}, {"local_only": {}}, {"action": {"private": 1}}):
+    def test_ledger_freezes_input_rows_and_rejects_private_fields(self):
+        event = {"action": "probe"}
+        usage = {"provider": "codex", "count": 1}
+        snapshot = public.ObserverLedgerSnapshot(events=(event,), usage=(usage,))
+        event.clear()
+        usage.clear()
+        self.assertEqual(snapshot.events, (public.ObserverEvent(action="probe"),))
+        self.assertEqual(snapshot.usage, (public.ObserverUsage("codex", 1),))
+        for row in ({"raw_diag": "secret"}, {"local_only": {}}, public.ObserverEvent(action={"private": 1})):
             with self.assertRaises(TypeError):
                 public.ObserverLedgerSnapshot(events=(row,))
 
@@ -68,12 +74,16 @@ class ProjectionTests(unittest.TestCase):
     def test_static_module_round_trip_and_injection(self):
         ts = "2026-01-02T03:04:05.123456+00:00"
         sha = "a" * 40
+        branch = "feat/" + ("a" * 80 + "/") * 3 + "observer"
+        target = parse_branch_ref(branch)
+        child = short_branch_name(parse_branch_ref(branch + "--dep-b"))
         worktree = public.ObserverWorktreeStatus(
             runs=(public.ObserverRun("r", "交付", 0, 1, "run_active", ts),),
-            merges=(public.ObserverMerge(ts, sha, "refs/heads/main", None, ("r",)),),
-            leases=(public.ObserverLease("l", "ACTIVE", "feat/a", "r", "s", 1),),
+            merges=(public.ObserverMerge(ts, sha, "refs/heads/main", None, ("r",)),
+                    public.ObserverMerge(ts, sha, target, None, ("r",))),
+            leases=(public.ObserverLease("l", "ACTIVE", branch, "r", "s", 1),),
             delegations=(public.ObserverDelegation(
-                "dep", 1, "feat/a", "feat/a--dep-b", "ABSORBED", ("src/**",), None, sha, sha, 0, 0,
+                "dep", 1, branch, child, "ABSORBED", ("src/**",), None, sha, sha, 0, 0,
             ),),
         )
         ledger = public.ObserverLedgerSnapshot(
@@ -114,7 +124,8 @@ assert.deepEqual(projectPoolLive({running: true, cache_hit_rate: 1.1, recent_tok
                {turn_id: 'ok', subagent_spawns: 2 ** 53, elapsed_sec: NaN, tok_per_sec: null}]}),
   {running: true, live_turns: [{turn_id: 'ok', tok_per_sec: null}]});
 const projected = projectObserverStatus({runs: [], merges: [], events: [{action: 'probe', exit_code: true}],
-  delegations: [{generation: 0, child_branch: '../secret', write_scope: [{}], open_child_leases: 0}]});
+  delegations: [{generation: 0, child_branch: '../secret', parent_branch: 'feat/' + 'a'.repeat(81),
+                 write_scope: [{}], open_child_leases: 0}]});
 assert.deepEqual(projected.events, [{action: 'probe'}]);
 assert.deepEqual(projected.delegations, [{open_child_leases: 0}]);
 """

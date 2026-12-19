@@ -23,6 +23,20 @@ from tests.assembly.fixtures import ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
 
 
+class ObserverEventProjectionTests(_assembly_test_base.RuntimeTestBase):
+    def test_observer_projects_sparse_events_without_dropping_zero_or_false(self) -> None:
+        events = self.log_dir / "events"
+        events.mkdir()
+        (events / "2026-01-01.jsonl").write_bytes(
+            b'{"repo_hash":"r","local_only":{"raw_diag":"private"}}\n'
+            b'{"repo_hash":"r","action":"agy_response","provider":"agy"}\n'
+            b'{"repo_hash":"r","exit_code":0,"is_anomaly":false,"action":null,"raw_diag":"private"}\n'
+        )
+        out = self._local_bbx(self.runtime, "status", "--observer")
+        self.assertEqual(out["events"], [{"exit_code": 0, "is_anomaly": False}, {"action": "agy_response"}, {}])
+        self.assertIsNone(out["usage"][0]["input_tokens"])
+
+
 class AssemblyObserverLedgerTests(_assembly_test_base.AssemblyTestBase):
     def setUp(self) -> None:
         super().setUp()
