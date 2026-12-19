@@ -2,11 +2,12 @@
 
 from contracts.ports.guard_contract import SecurityGuardPort
 
+from ._bbx_policy import validate_bbx_paths, validate_verify_command
 from .bbx_command import classify_bbx_command
 from .codex_guard import inspect_codex_tool
 from .defaults import RELEASE_RULE_FILES
 from .git_fence import check_git_fence
-from .host_guard import evaluate_host_tool, validate_bbx_paths, validate_verify_command
+from .host_guard import evaluate_host_tool
 from .policy import CREDENTIAL_ROOTS, CODEX_SENSITIVE_PATHS, authenticate, worker_seatbelt_denied_paths
 from .rpc_approval import evaluate_rpc_approval
 from .sandbox import resolve_turn_sandbox

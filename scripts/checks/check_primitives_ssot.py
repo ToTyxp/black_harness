@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce primitive reuse and single ownership of strict JSON and atomic file replacement."""
+"""Enforce single ownership of strict JSON, atomic replacement and path algebra."""
 
 import argparse
 import ast
@@ -16,7 +16,32 @@ else:
 
 JSON_OWNER = "contracts/primitives/json_strict.py"
 ATOMIC_OWNER = "contracts/primitives/atomic_io.py"
+PATH_OWNER = "contracts/primitives/path_rules.py"
+_PATH_ALGORITHMS = {
+    "compile_scope", "allows_path", "scope_contains", "strict_shrink", "write_scopes_overlap",
+    "conflicts_path", "matches_path_globs", "matches_protected_globs", "wildcard", "common_leaf",
+    "may_overlap", "within_scope", "is_subscope", "scope_patterns", "is_metadata_path",
+}
 SCRIPTS = {"scripts/codex-mode.py", "scripts/publish-release.sh"}
+
+
+def _path_engine(node):
+    name = node.name.lstrip("_")
+    if name in _PATH_ALGORITHMS or (
+        any(word in name for word in ("glob", "wildcard", "pattern", "scope"))
+        and any(word in name for word in ("overlap", "intersect"))
+    ):
+        return True
+    # Recognize renamed component scans and wildcard product searches.
+    literals = {part.value for part in ast.walk(node)
+                if isinstance(part, ast.Constant) and isinstance(part.value, str)}
+    if not literals.intersection({"*", "**", "*?", "*?["}):
+        return False
+    calls = {boundaries._call_name(part.func, {}) for part in ast.walk(node) if isinstance(part, ast.Call)}
+    return (
+        {"split", "zip"} <= calls and "/" in literals and "**" in literals
+        or {"popleft", "appendleft"} <= calls and "*" in literals
+    )
 
 
 def _persistent_temp(call):
@@ -97,7 +122,7 @@ def findings(file, source, offset=0, *, callers=None, report=True):
             callers[module].add(_caller(rel))
     if not report:
         return
-    aliases = boundaries._call_aliases(tree, ("mkstemp", "NamedTemporaryFile", "truncate"))
+    aliases = boundaries._call_aliases(tree, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize"))
     allocations = set(_index_allocations(tree)) if file == JSON_OWNER else set()
     for node in ast.walk(tree):
         modules = []
@@ -105,8 +130,17 @@ def findings(file, source, offset=0, *, callers=None, report=True):
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             modules = [node.module]
+            if node.module in {"glob", "pathlib"} and any(alias.name == "fnmatch" for alias in node.names):
+                modules.append("fnmatch")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and file != PATH_OWNER:
+            if _path_engine(node):
+                yield Finding(file, offset + node.lineno, f"duplicate path algorithm {node.name}", f"use {PATH_OWNER}")
         elif isinstance(node, ast.Call):
             name = boundaries._call_name(node.func, aliases)
+            if file != PATH_OWNER and name == "normalize":
+                form = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "form"), None)
+                if isinstance(form, ast.Constant) and form.value == "NFD":
+                    yield Finding(file, offset + node.lineno, "private NFD normalization", f"use {PATH_OWNER}")
             module = boundaries._dynamic_import(node, name)
             if module is not None:
                 modules = [module]
@@ -115,10 +149,12 @@ def findings(file, source, offset=0, *, callers=None, report=True):
                 or (name == "truncate" and node not in allocations)
             ):
                 yield Finding(file, offset + node.lineno, f"forbidden {name} call", f"use {ATOMIC_OWNER}")
-        if file != JSON_OWNER:
-            for module in modules:
-                if module.partition(".")[0] == "json" or module == boundaries.UNRESOLVED_IMPORT:
-                    yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {JSON_OWNER}")
+        for module in modules:
+            root = module.partition(".")[0]
+            if root == "fnmatch" and file != PATH_OWNER:
+                yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {PATH_OWNER}")
+            if file != JSON_OWNER and (root == "json" or module == boundaries.UNRESOLVED_IMPORT):
+                yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {JSON_OWNER}")
 
 
 def scan_repository(root: Path, paths=None) -> list[Finding]:

@@ -5,22 +5,26 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from errno import ELOOP
-from fnmatch import fnmatchcase
 from glob import has_magic, iglob
 import os
 from pathlib import Path
 import re
 import stat
-import unicodedata
 
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import (
     HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy,
 )
-from contracts.primitives.json_strict import StrictJsonError, loads_strict
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
+from contracts.primitives.json_strict import StrictJsonError, loads_strict
+from contracts.primitives.path_rules import (
+    Scope, allows_path, conflicts_path, fold, is_metadata_path, matches, matches_path_globs, scope_patterns,
+)
 from vocab.errors import BbxError
-from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
+from vocab.ids import (
+    CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, WORKTREE_ROOT_PREFIX, is_ordinary_branch, parse_branch_ref,
+    parse_ordinary_branch_ref, short_branch_name,
+)
 
 from .defaults import (
     APPROVAL_POLICY_MAX_BYTES, SLICE_WORKTREE_SCAN_MAX_DEPTH, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES,
@@ -31,7 +35,7 @@ CREDENTIAL_ROOTS = _PATHS.credential_roots
 CODEX_SENSITIVE_PATHS = _PATHS.codex_sensitive_paths
 WORKER_READONLY_ROOTS = _PATHS.worker_readonly_roots
 RUNS_ROOT = _PATHS.runs_root
-_CREDENTIAL_NAMES = frozenset(name.casefold() for name in _PATHS.credential_filenames)
+_CREDENTIAL_NAMES = frozenset(fold(name) for name in _PATHS.credential_filenames)
 _WORKER_ROOTS = _PATHS.worker_denied_roots
 SLICE_WORKTREE_WRITE_DENY = (
     "BBX slice worktrees are read-only for the coordinator and squad leads. "
@@ -61,52 +65,13 @@ def _lock_path(value: str) -> str:
     return value[1:-1] if value.startswith(("'", '"')) else value
 
 
-def _fold_path(path: str) -> str:
-    return unicodedata.normalize("NFD", path).casefold()
-
-
 def normalize_protected_globs(patterns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
-    normalized = {}
-    for pattern in patterns:
-        pattern = pattern.strip()
-        stripped = pattern.rstrip("/")
-        if (
-            not stripped or "\x00" in pattern or "\\" in pattern or pattern.startswith("~")
-            or any(part in ("", ".", "..") for part in stripped.split("/"))
-        ):
-            raise ValueError("Invalid protected glob")
-        normalized.setdefault(_fold_path(stripped + ("/**" if pattern.endswith("/") else "")), None)
-    return tuple(normalized)
-
-
-def matches_protected_globs(rel_path: str, patterns: tuple[str, ...]) -> bool:
-    parts = _fold_path(rel_path).split("/")
-    for pattern in patterns:
-        offsets = {0}
-        for component in _fold_path(pattern).split("/"):
-            if component == "**":
-                offsets = set(range(min(offsets), len(parts) + 1))
-            else:
-                offsets = {
-                    offset + 1 for offset in offsets if offset < len(parts)
-                    and (parts[offset] == component or fnmatchcase(parts[offset], component))
-                }
-            if not offsets:
-                break
-        if len(parts) in offsets:
-            return True
-    return False
-
-
-def allows_path(rel_path: str, allowed: tuple[str, ...]) -> bool:
-    """Root files require an explicit entry or ** in the normalized write scope."""
-    if "/" not in rel_path:
-        return "**" in allowed or _fold_path(rel_path) in allowed
-    return matches_protected_globs(rel_path, allowed)
+    # Preserve character classes for tokenization, including expanding members such as ß.
+    return tuple(dict.fromkeys(p if "[" in p else fold(p) for p in scope_patterns(patterns)))
 
 
 def _parse_lock(match: re.Match[str]) -> SubagentLock:
-    branch = parse_branch_ref(_lock_path(match["branch"])).removeprefix("refs/heads/")
+    branch = short_branch_name(parse_branch_ref(_lock_path(match["branch"])))
     repo = _lock_path(match["repo"])
     if (
         not branch.startswith("feat/") or not os.path.isabs(repo)
@@ -115,15 +80,15 @@ def _parse_lock(match: re.Match[str]) -> SubagentLock:
         raise ValueError("Invalid branch lock")
     protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
     if match["role"] == "squad_lead":
-        if match["parent"]:
+        if match["parent"] or not is_ordinary_branch(branch):
             raise ValueError("Squad leads cannot hold delegation locks")
         return SubagentLock("squad_lead", repo=repo, branch=branch, protect=protect)
     if not match["parent"] or "\x00" in match["delegation"]:
         raise ValueError("Missing delegation binding")
-    parent = parse_branch_ref(_lock_path(match["parent"])).removeprefix("refs/heads/")
-    prefix = parent + "--dep-"
+    parent = short_branch_name(parse_ordinary_branch_ref(_lock_path(match["parent"])))
+    prefix = parent + DELEGATION_BRANCH_SEP
     deputy = branch.removeprefix(prefix)
-    if not branch.startswith(prefix) or "--dep-" in deputy or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
+    if not branch.startswith(prefix) or not is_ordinary_branch(deputy) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
         raise ValueError("Invalid delegation branch")
     return SubagentLock(
         "deputy", repo=repo, branch=branch, protect=protect, parent_branch=parent,
@@ -189,25 +154,13 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
     return coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
 
 
-def parse_session(req: HostToolRequest) -> SessionIdentity:
+def authenticate(req: HostToolRequest) -> SessionIdentity:
     """Read the initial identity before the host verifies instance-dependent locks."""
     transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
     if transcript is not None and transcript.kind != "coordinator":
         return transcript
     direct = _identity_from_input(req.last_user_input, user_input=True)
     return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
-
-
-def needs_squad_binding(lock: SubagentLock | None) -> bool:
-    """The delegation separator can also occur in an ordinary registered branch name."""
-    return lock is not None and lock.role == "squad_lead" and "--dep-" in lock.branch
-
-
-def authenticate(req: HostToolRequest) -> SessionIdentity:
-    identity = parse_session(req)
-    if needs_squad_binding(identity.lock):
-        return SessionIdentity("untrusted", reason="Squad lock requires a registered ordinary branch.")
-    return identity
 
 
 def expand_path(path: str, home: Path) -> str:
@@ -240,13 +193,27 @@ def _parent_hops(raw: str) -> set[str]:
     }
 
 
-def _link_hops(raw: str, *, within_root: str = "") -> set[str]:
+def _link_hops(raw: str, *, within_root: str = "", targets_only: bool = False) -> set[str]:
+    """Follow substitutions in order, retaining intermediate names and unconsumed suffixes."""
     hops = set()
-    for prefix in (Path(raw), *Path(raw).parents):
-        if (not within_root or within(os.path.abspath(prefix), within_root)) and prefix.is_symlink():
-            hops.add(os.path.realpath(prefix))
-            hops.add(os.path.abspath(prefix.parent / os.readlink(prefix)))
-    return hops
+    path = Path(raw)
+    roots = path_forms(within_root) if within_root else ()
+    for _ in range(40):
+        for prefix in (*reversed(path.parents), path):
+            if roots and not any(within(str(prefix), root) for root in roots):
+                continue
+            if not prefix.is_symlink():
+                continue
+            target = prefix.parent / os.readlink(prefix)
+            path = target / path.relative_to(prefix)
+            hops.add(os.path.abspath(path))
+            if not targets_only:
+                hops.add(os.path.abspath(target))
+                hops.update(_parent_hops(str(target)))
+            break
+        else:
+            return hops
+    raise ValueError("Symbolic link chain is cyclic or exceeds the hop limit.")
 
 
 def contained(raw: str, root: str) -> bool:
@@ -264,53 +231,70 @@ def strict_child(raw: str, root: str) -> bool:
     return contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root))
 
 
-def _path_variants(raw: str, *, within_root: str = "") -> set[str]:
-    return path_forms(raw) | _parent_hops(raw) | _link_hops(raw, within_root=within_root)
+def _path_variants(raw: str) -> set[str]:
+    return path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+
+
+def _relative_paths(raw: str, root: str, *, targets_only: bool = False) -> Iterator[str]:
+    bases = path_forms(root)
+    variants = path_forms(raw) | _link_hops(raw, within_root=os.path.abspath(root), targets_only=targets_only)
+    if not targets_only:
+        variants.update(_parent_hops(raw))
+    for path in variants:
+        for base in bases:
+            if within(path, base):
+                yield os.path.relpath(path, base)
 
 
 def touches_protected_globs(raw: str, root: str, patterns: tuple[str, ...]) -> bool:
-    if not patterns:
-        return False
-    nominal, real = os.path.abspath(root), os.path.realpath(root)
-    return any(
-        matches_protected_globs(os.path.relpath(path, base), patterns)
-        for path in _path_variants(raw, within_root=nominal)
-        for base in (nominal, real) if within(path, base)
-    )
+    return any(matches(path, pattern, protection=True)
+               for path in _relative_paths(raw, root) for pattern in patterns)
+
+
+def _protected_subtree(path: str, patterns: tuple[str, ...]) -> bool:
+    # A mutation can remove an as-yet absent descendant. Match the directory
+    # prefix up to its depth, or through the first recursive component.
+    depth = path.count("/") + 1
+    for pattern in patterns:
+        parts = pattern.split("/")[:depth]
+        if "**" in parts:
+            parts = parts[:parts.index("**") + 1]
+        if matches(path, "/".join(parts), protection=True):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
 class BranchWriteScope:
     role: SubagentRole = "squad_lead"
     protect: tuple[str, ...] = ()
-    allowed: tuple[str, ...] = ()
+    allowed: Scope = ()
+    reserved: Scope = ()
 
     def outside_allow(self, raw: str, root: str) -> bool:
         if self.role != "deputy":
             return False
-        # Both the requested name and its resolved destination must be leased.
         return not strict_child(raw, root) or any(
-            not allows_path(os.path.relpath(resolve(raw), resolve(root)), self.allowed)
-            for resolve in (os.path.abspath, os.path.realpath)
+            not allows_path(path, self.allowed) for path in _relative_paths(raw, root, targets_only=True)
         )
 
-
-def mutation_descendants(raw: str) -> Iterator[str]:
-    """Yield existing descendant paths without following directory links below the target."""
-    try:
-        entries = os.scandir(raw)
-    except (FileNotFoundError, NotADirectoryError):
-        return
-    with entries:
-        for entry in entries:
-            yield entry.path
-            if entry.is_dir(follow_symlinks=False):
-                yield from mutation_descendants(entry.path)
+    def blocked(self, raw: str, root: str, *, subtree: bool = False) -> bool:
+        if self.reserved and any(
+            path == "." or conflicts_path(path, self.reserved)
+            for path in _relative_paths(raw, root, targets_only=True)
+        ):
+            return True
+        if self.protect and any(
+            matches_path_globs(path, self.protect) or subtree and _protected_subtree(path, self.protect)
+            for path in _relative_paths(raw, root) if path != "."
+        ):
+            return True
+        return False
 
 
 def touches_named_slice(raw: str) -> bool:
     return any(
-        part.casefold().startswith("wt-")
+        fold(part).startswith("wt-")
         for path in _path_variants(raw)
         for part in Path(path).parts
     )
@@ -318,7 +302,7 @@ def touches_named_slice(raw: str) -> bool:
 
 def touches_worktree_root(raw: str) -> bool:
     return any(
-        part.casefold().startswith(WORKTREE_ROOT_PREFIX)
+        fold(part).startswith(WORKTREE_ROOT_PREFIX)
         for path in _path_variants(raw)
         for part in Path(path).parts
     )
@@ -326,7 +310,7 @@ def touches_worktree_root(raw: str) -> bool:
 
 def touches_review_archive(raw: str) -> bool:
     return any(
-        part.casefold() == REVIEW_ARCHIVE_DIR
+        fold(part) == REVIEW_ARCHIVE_DIR
         for path in _path_variants(raw)
         for part in Path(path).parts
     )
@@ -380,11 +364,11 @@ def worker_seatbelt_denied_paths(
         # Resolve parent aliases without losing a final symlink inside config_dir.
         parent, name = os.path.split(executable)
         entry = os.path.join(os.path.realpath(parent), name)
-        if any(within(_fold_path(path), _fold_path(root)) for root in config_roots for path in (*binaries, entry)):
+        if any(within(fold(path), fold(root)) for root in config_roots for path in (*binaries, entry)):
             raise ValueError("codex_bin and its target must be outside config_dir")
         exemptions = {root for root in denied if any(within(binary, root) for binary in binaries)}
         if checkout and exemptions and any(
-            within(_fold_path(admin), _fold_path(root))
+            within(fold(admin), fold(root))
             for admin in path_forms(os.path.join(checkout, ".git")) for root in exemptions
         ):
             raise ValueError("codex_bin cannot override a denied Git directory")
@@ -396,24 +380,36 @@ def worker_readonly_paths(home: Path) -> frozenset[str]:
     return frozenset(form for path in WORKER_READONLY_ROOTS for form in path_forms(expand_path(path, home)))
 
 
-def _has_worktree_root(path: str, depth: int, *, dir_fd: int | None = None) -> bool:
+def _directory_denial(
+    path: str, depth: int, root: str, protect: tuple[str, ...], *, dir_fd: int | None = None,
+) -> str:
+    """Discover managed roots and sensitive aliases after the lexical scope checks."""
     try:
-        fd = os.open(path.rstrip(os.sep) or os.sep, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        name = (path.rstrip(os.sep) or os.sep) if dir_fd is None else os.path.basename(path)
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     except (FileNotFoundError, NotADirectoryError):
-        return False
+        return ""
     except OSError as exc:
         if exc.errno == ELOOP:
-            return False
+            return ""
         raise
     try:
         with os.scandir(fd) as entries:
             for entry in entries:
-                if entry.is_dir(follow_symlinks=False) and (
-                    entry.name.casefold().startswith(WORKTREE_ROOT_PREFIX)
-                    or depth > 1 and _has_worktree_root(entry.name, depth - 1, dir_fd=fd)
+                child = os.path.join(path, entry.name)
+                if root and (is_metadata_path(entry.name) or fold(entry.name) in _CREDENTIAL_NAMES):
+                    return "Directory contains protected metadata or credentials."
+                if root and entry.is_symlink() and (
+                    not contained(child, root) or touches_protected_globs(child, root, protect)
                 ):
-                    return True
-        return False
+                    return "Directory contains a link to a protected path."
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if fold(entry.name).startswith(WORKTREE_ROOT_PREFIX):
+                    return SLICE_WORKTREE_WRITE_DENY
+                if depth > 1 and (reason := _directory_denial(child, depth - 1, root, protect, dir_fd=fd)):
+                    return reason
+        return ""
     finally:
         os.close(fd)
 
@@ -427,6 +423,7 @@ class ProtectedPaths:
     checkout: str = ""
     readonly_roots: frozenset[str] = frozenset()
     protect_slice_worktrees: bool = False
+    host: bool = False
     require_direct_bbx: bool = False
     turn: TurnSandboxPolicy | None = None
 
@@ -451,21 +448,25 @@ class ProtectedPaths:
                 form for path in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS)
                 for form in path_forms(expand_path(path, home))
             )
-            return cls(home, roots, protect_slice_worktrees=protect_slices)
+            return cls(home, roots, protect_slice_worktrees=protect_slices, host=True)
         roots = worker_seatbelt_denied_paths(home=home)
-        return cls(home, roots, readonly_roots=worker_readonly_paths(home), protect_slice_worktrees=protect_slices)
+        return cls(home, roots, readonly_roots=worker_readonly_paths(home), protect_slice_worktrees=protect_slices, host=True)
 
     def is_readonly_allowed(self, raw: str) -> bool:
         return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
 
-    def contains_slice_worktrees(self, raw: str, *, patterns: bool = False) -> bool:
+    def directory_denial(
+        self, raw: str, *, root: str = "", protect: tuple[str, ...] = (), patterns: bool = False,
+    ) -> str:
         if not self.protect_slice_worktrees:
-            return False
-        if _has_worktree_root(raw, SLICE_WORKTREE_SCAN_MAX_DEPTH):
-            return True
-        return patterns and has_magic(raw) and any(
-            _has_worktree_root(match, SLICE_WORKTREE_SCAN_MAX_DEPTH) for match in iglob(raw)
-        )
+            return ""
+        if reason := _directory_denial(raw, SLICE_WORKTREE_SCAN_MAX_DEPTH, root, protect):
+            return reason
+        if patterns and has_magic(raw):
+            for match in iglob(raw):
+                if reason := _directory_denial(match, SLICE_WORKTREE_SCAN_MAX_DEPTH, root, protect):
+                    return reason
+        return ""
 
     def touches_slice_worktree(self, raw: str, *, patterns: bool = False) -> bool:
         if not self.protect_slice_worktrees:
@@ -485,12 +486,12 @@ class ProtectedPaths:
 
     @staticmethod
     def _is_slice_path(path: str, *, patterns: bool) -> bool:
-        parts = path.casefold().split(os.sep)
+        parts = path.split(os.sep)
         for index, part in enumerate(parts):
-            if part.startswith(WORKTREE_ROOT_PREFIX) or (
-                patterns and part.startswith(".") and fnmatchcase(WORKTREE_ROOT_PREFIX, part)
+            if fold(part).startswith(WORKTREE_ROOT_PREFIX) or (
+                patterns and part.startswith(".") and matches(WORKTREE_ROOT_PREFIX, part, protection=True)
             ):
-                rel = parts[index + 1:]
+                rel = [fold(item) for item in parts[index + 1:]]
                 if len(rel) < 2 or rel[0] != CHILD_WORKTREES_DIR or has_magic(rel[1]):
                     return True
                 if rel[1] == DELEGATION_WORKTREES_DIR and (len(rel) < 3 or has_magic(rel[2])):
@@ -518,11 +519,13 @@ class ProtectedPaths:
                 return True
             git_admin = self.turn.git_dir_access != "write"
         denied_roots = self.roots | self.readonly_roots if write else self.roots
-        roots = tuple(root.casefold() for root in denied_roots)
+        roots = tuple(fold(root) for root in denied_roots)
         for path in direct | _parent_hops(raw) | _link_hops(raw):
-            folded = path.casefold()
+            folded = fold(path)
             parts = folded.split(os.sep)
             if _CREDENTIAL_NAMES.intersection(parts) or (git_admin and ".git" in parts):
+                return True
+            if self.host and write and is_metadata_path(path):
                 return True
             if self.turn is not None and ".jj" in parts and write:
                 return True
@@ -531,10 +534,10 @@ class ProtectedPaths:
             if self.checkout and self._other_checkout(path):
                 return True
             if patterns and any(char in folded for char in "*?["):
-                parents = (folded, *(str(parent) for parent in Path(folded).parents))
-                if any(fnmatchcase(root, pattern) for pattern in parents for root in roots):
+                parents = (path, *(str(parent) for parent in Path(path).parents))
+                if any(matches(root, pattern, protection=True) for pattern in parents for root in roots):
                     return True
-        return include_ancestors and any(within(root, path.casefold()) for path in direct for root in roots)
+        return include_ancestors and any(within(root, fold(path)) for path in direct for root in roots)
 
     def _other_checkout(self, path: str) -> bool:
         if contained(path, self.checkout):

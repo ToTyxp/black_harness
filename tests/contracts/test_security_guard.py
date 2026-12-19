@@ -14,14 +14,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.security_guard import CODEX_SENSITIVE_PATHS, CREDENTIAL_ROOTS, RELEASE_RULE_FILES, SecurityGuard
-from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY, matches_protected_globs
-from contracts.cli.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
+from boxes.security_guard.policy import SLICE_WORKTREE_WRITE_DENY
+from contracts.cli.cli_contract import BBX_SUBCOMMANDS, MCP_EXPOSED_SUBCOMMANDS, mcp_args_to_cli_argv, mcp_tool_name
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, HostToolRequest, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL,
     RPC_PERMISSIONS_APPROVAL, RpcApprovalRequest, SecurityGuardPort, SubagentLock, TurnSandboxPolicy,
     TurnSandboxRequest,
 )
+from contracts.primitives.path_rules import matches_path_globs
 from contracts.ports.lead_contract import RELAY_RESUME, SQUAD_AGENT
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
 from tests.assembly.fixtures import git, init_repo
@@ -103,7 +104,7 @@ class _SecurityGuardTestCase(unittest.TestCase):
 
 class HostAuthenticationTests(_SecurityGuardTestCase):
     def test_relay_start_and_resume_require_registered_ordinary_branch_with_matching_protect(self):
-        branch = "feat/plan--dep-update"
+        branch = "feat/plan-update"
         lock = self.lock.replace("feat/topic", branch)[:-1] + " protect=docs/**]"
         status = BranchWorktreeStatus(self.child, True, ("docs/**",))
         for action in ("start", "sync", "repair"):
@@ -289,9 +290,9 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
         malformed = f'[SUBAGENT_LOCK role=squad_lead task=security wt="{self.wt}" repo="{self.repo}"]'
         self.assertEqual(self.host(command="pwd", login=malformed).identity.kind, "untrusted")
         for path in ("Docs/guide/a.md", "docs/a.md", "CAFE\u0301x.MD"):
-            self.assertTrue(matches_protected_globs(path, ("docs/**/*.md", "café?.md")))
+            self.assertTrue(matches_path_globs(path, ("docs/**/*.md", "café?.md")))
         for path in ("doc/a.md", "docs/sub/a.txt", "sub/café1.md", "café22.md"):
-            self.assertFalse(matches_protected_globs(path, ("docs/**/*.md", "café?.md")))
+            self.assertFalse(matches_path_globs(path, ("docs/**/*.md", "café?.md")))
 
     def test_release_entry_is_trusted_at_its_published_path(self):
         release = self.home / ".gemini-codex-runs/releases/verified-release/bbx-runtime"
@@ -383,7 +384,10 @@ class BranchBbxTests(_SecurityGuardTestCase):
         complete = {"scope": {"allowed": ["**"], "protected": full}}
         incomplete = {"scope": {"allowed": ["**"], "protected": partial}}
         def batch(second):
-            return [{"slice_id": "one", **complete}, {"slice_id": "two", **second}]
+            return [
+                {"slice_id": "one", "scope": {**complete["scope"], "allowed": ["one/**"]}},
+                {"slice_id": "two", **second, "scope": {**second["scope"], "allowed": ["two/**"]}},
+            ]
 
         for payload, action in (
             (intent, "deny"),
@@ -566,6 +570,120 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.submit = {**self.base, "request_id": "req", "intent": "Wire UI", "verify_cmd": "true"}
         self.launch = {"TypeName": "bbx-deputy-lead", "Prompt": self.deputy + "\nWire UI"}
 
+    def test_all_commands_across_host_identities_and_codex_permissions(self):
+        repo = str(self.repo)
+        parent = "feat/topic"
+        child = self.branch
+        self.binding.active_branch.side_effect = lambda root, branch: BranchInstanceSnapshot(
+            parse_branch_ref(branch), "instance", coordinator="codex",
+        )
+        ok = ("allow", "")
+        role = ("deny", "guard:host.bbx_role_denied")
+        deputy_role = ("deny", "guard:deputy.bbx_role_denied")
+        untrusted = ("deny", "guard:host.untrusted")
+        ask = ("ask", "guard:host.confirm_command")
+        force = ("force_ask", "guard:host.confirm_command")
+        abstain = ("abstain", "")
+        run = {"run_id": "job", "slice_id": "one"}
+        # Each row specifies AGY coordinator, squad lead, deputy and Codex root decisions.
+        cases = {
+            "branch": (dict(branch=parent, goal="Test", gate="true", coordinator="codex"), ok, role, deputy_role, abstain),
+            "delegate": (dict(branch=child, action="abort"), ok, ok, deputy_role, abstain),
+            "lead": (["--branch", parent, "--tier", "flash"], ok, role, deputy_role, abstain),
+            "submit": (dict(branch=parent, request_id="req", allow=["api/**"], verify_cmd="true"), ok, ok, ok, abstain),
+            "wait": (dict(branch=parent, lease_ids=["s"]), ok, ok, ok, abstain),
+            "abort": (dict(branch=parent, lease_id="s"), ok, ok, ok, abstain),
+            "review": (dict(branch=parent), ok, ok, deputy_role, abstain),
+            "exec": (dict(prompt_text="inspect"), ok, ok, ok, abstain),
+            "merge-main": (dict(branch=parent, verified_sha="a" * 40), force, role, deputy_role, abstain),
+            "merge-branch": (dict(branch=child, verified_sha="a" * 40), ok, ok, deputy_role, abstain),
+            "status": ({}, ok, ok, ok, abstain),
+            "run": (run, ok, ok, deputy_role, abstain),
+            "reverify": (run, ok, ok, deputy_role, abstain),
+            "update-spec": ({**run, "patch": {"intent": "fix"}}, ask, ok, deputy_role, ask),
+            "recast": (["job", "one"], ok, ok, deputy_role, abstain),
+            "land-batch": (dict(run_id="job"), ok, ok, deputy_role, abstain),
+            "gc": (["--apply"], force, role, deputy_role, force),
+        }
+        self.assertEqual(set(cases), set(BBX_SUBCOMMANDS))
+        cli = (sys.executable, "-B", str(Path(__file__).resolve().parents[2] / "assembly/bbx_cli.py"))
+        for command, (options, coordinator, lead, deputy, codex) in cases.items():
+            for login, expected in (("Root", coordinator), (self.lock, lead), (self.deputy, deputy), ("", untrusted)):
+                codex_root = codex
+                if command in MCP_EXPOSED_SUBCOMMANDS:
+                    args = {"repo": repo, **options}
+                    if login == self.deputy and command in {"submit", "wait", "abort"}:
+                        args["branch"] = child
+                        if command == "submit":
+                            args["allow"] = ["src/**"]
+                        codex_root = ("deny", "guard:host.branch_protect")
+                    argv, _ = mcp_args_to_cli_argv(command, args)
+                    calls = [(mcp_tool_name(command), args)]
+                else:
+                    argv = [command, repo, *options]
+                    calls = []
+                calls.append(("run_command", {"command": shlex.join([*cli, *argv])}))
+                for tool, payload in calls:
+                    with self.subTest(command=command, login=login, tool=tool):
+                        actual = self.host(tool, login=login, args=payload, cwd=self.repo)
+                        self.assertEqual((actual.action, actual.rule), expected, actual)
+                        name = "Bash" if tool == "run_command" else "mcp__bbx__" + tool
+                        request = HostToolRequest(name, payload, cwd=repo, workspace=repo, last_user_input=login)
+                        for subagent, result in ((False, codex_root), (True, abstain if command == "status" else role)):
+                            actual = self.guard.inspect_codex_tool(request, subagent=subagent, branch_binding=self.binding)
+                            self.assertEqual((actual.action, actual.rule), result, actual)
+                            self.assertIsNone(actual.identity)
+
+    def test_reservations_cover_absent_parents_and_worker_writes(self):
+        self.parent = replace(self.parent, active_delegation_scopes=("src/sub/ui.py",),
+                              active_worker_scopes=("tests/test_*_a.py", "api/private/**"))
+        for target in ("src", "src/sub", "src/sub/ui.py", "tests", "tests/test_x_a.py", "api", "api/private"):
+            with self.subTest(target=target):
+                for tool in ("write_file", "delete_directory"):
+                    result = self.host(tool, args={"path": target}, login=self.lock)
+                    self.assertEqual((result.action, result.rule), ("deny", "guard:host.branch_protect"))
+                for command in ("rm -rf", "mv other", "echo x >", "touch", "git add"):
+                    result = self.host(command=f"{command} {target}", login=self.lock)
+                    self.assertEqual((result.action, result.rule), ("deny", "guard:host.branch_protect"))
+        (self.child / "src").mkdir()
+        with patch("os.scandir", side_effect=AssertionError("Reservations must precede disk discovery")):
+            for command in ("rm -rf src", "mv src backup", "mv other src/sub"):
+                self.assertEqual(self.host(command=command, login=self.lock).rule, "guard:host.branch_protect")
+            self.assertEqual(self.host("delete_directory", args={"path": "src"}, login=self.lock).rule,
+                             "guard:host.branch_protect")
+        for path in ("src/sub/api.py", "tests/test_x_b.py", "api/free"):
+            self.assertEqual(self.host(command="touch " + path, login=self.lock).action, "allow")
+        self.assert_bbx("deny", "exec", dict(repo=str(self.repo), prompt_text="test", out=str(self.child / "api")),
+                        login=self.lock, rule="guard:host.branch_protect")
+        self.status = replace(self.status, active_worker_scopes=("src/busy",))
+        self.assertEqual(self.host(command="touch src/busy", cwd=self.dep, login=self.deputy).rule,
+                         "guard:deputy.protect")
+
+    def test_batch_conflicts_include_ancestors_even_when_protected(self):
+        self.parent = replace(self.parent, active_delegation_scopes=())
+        for login, branch in (("Root", "feat/topic"), (self.lock, "feat/topic"), (self.deputy, self.branch)):
+            for left, right, action in (
+                ("src/a", "src/a/file", "deny"), ("src/é", "src/E\u0301", "deny"),
+                ("src/*_a.py", "src/test_*.py", "deny"), ("src/*_a.py", "src/*_b.py", "allow"),
+            ):
+                slices = [{"slice_id": "a", "scope": {"allowed": [left], "protected": [right]}},
+                          {"slice_id": "b", "scope": {"allowed": [right]}}]
+                args = {**self.submit, "branch": branch, "slices": slices}
+                rule = "guard:deputy.protect" if login == self.deputy else "guard:host.branch_protect"
+                self.assert_bbx(action, "submit", args, login=login, rule=rule if action == "deny" else "")
+
+    def test_multihop_links_and_class_members_preserve_intermediate_protection(self):
+        self.parent = replace(self.parent, protect=("src/[ß].md", "src/[é].md", "hidden/**"),
+                              active_delegation_scopes=())
+        for name, action in (("ß", "deny"), ("é", "deny"), ("e", "allow"), ("s", "allow")):
+            self.assertEqual(self.host(command=f"touch src/{name}.md", login=self.lock).action, action)
+        (self.child / "hidden").mkdir()
+        for link, dest in (("start", "next"), ("next", "hidden/hop"), ("hidden/hop", "../safe"),
+                           ("loop", "loop"), ("safe", "final")):
+            (self.child / link).symlink_to(dest)
+        for path, action in (("start/file", "deny"), ("loop", "deny"), ("safe/file", "allow")):
+            self.assertEqual(self.host("write_file", args={"path": path}, login=self.lock).action, action)
+
     def test_delegation_directory_requires_a_specific_checkout_and_matching_binding(self):
         root = self.dep.parent
         for target in (root, root / "*", root / "dep*" / "src"):
@@ -582,36 +700,23 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             edit = self.host("write_file", login=self.lock, cwd=path, args={"path": str(self.dep / "file")})
             self.assertEqual(edit.action, "deny")
 
-    def test_squad_lock_with_delegation_separator_requires_registered_ordinary_instance(self):
-        branch = "feat/plan--dep-update"
-        login = self.lock.replace("feat/topic", branch)
-        self.binding.resolve_child_worktree.side_effect = None
-        for status, action in (
-            (BranchWorktreeStatus(self.child, True), "allow"),
-            (BranchWorktreeStatus(self.child, False), "deny"),
-            (replace(self.status, child_wt=self.child), "deny"),
-            (None, "deny"),
-        ):
-            with self.subTest(status=status):
-                self.binding.resolve_child_worktree.return_value = status
-                edit = self.host("edit_file", args={"path": "ui.py"}, login=login)
-                self.assertEqual(edit.action, action)
-                self.binding.resolve_child_worktree.assert_called_with(self.repo, branch)
-                self.assert_bbx(action, "submit", {**self.submit, "branch": branch, "allow": ["ui.py"]}, login=login)
-                self.assert_bbx(action, "wait", {**self.base, "branch": branch, "lease_ids": ["one"]}, login=login)
-                self.assertEqual(self.host("manage_subagents", args={"Action": "list"}, login=login).action, action)
-
-    def test_registered_ordinary_parent_with_separator_can_launch_its_bound_deputy(self):
-        parent = "feat/plan--dep-update"
-        self.branch = parent + "--dep-ui"
-        self.status = replace(self.status, delegation_parent_ref=parse_branch_ref(parent))
-        self.binding.resolve_child_worktree.side_effect = lambda repo, branch: {
-            parent: self.parent, self.branch: self.status,
-        }.get(branch)
-        login = self.lock.replace("feat/topic", parent)
-        launch = {**self.launch, "Prompt": self.deputy.replace("feat/topic", parent)}
-        self.assertEqual(self.host("invoke_subagent", login=login, args=launch).action, "allow")
-        self.assertEqual(self.host("invoke_subagent", login=login, args=self.launch).action, "deny")
+    def test_reserved_squad_lock_and_parent_are_untrusted_before_lookup(self):
+        for parent in ("feat/plan--dep-update", "feat/plan--DEP-update"):
+            login = self.lock.replace("feat/topic", parent)
+            deputy = self.deputy.replace("feat/topic", parent)
+            self.assertEqual(self.guard.authenticate(HostToolRequest("read_file", last_user_input=deputy)).kind,
+                             "untrusted")
+            for tool, args in (
+                ("edit_file", {"path": "ui.py"}), ("manage_subagents", {"Action": "list"}),
+                ("invoke_subagent", {**self.launch, "Prompt": deputy}),
+            ):
+                verdict = self.host(tool, args=args, login=login)
+                self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.untrusted"))
+            self.assert_bbx("deny", "submit", {**self.submit, "branch": parent, "allow": ["ui.py"]},
+                            login=login, rule="guard:host.untrusted")
+            self.assert_bbx("deny", "wait", {**self.base, "branch": parent, "lease_ids": ["one"]},
+                            login=login, rule="guard:host.untrusted")
+        self.binding.resolve_child_worktree.assert_not_called()
 
     def test_deputy_lock_and_transcript_keep_the_restricted_identity(self):
         request = HostToolRequest("read_file", last_user_input=self.deputy)
@@ -712,7 +817,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             (["src/ui.py", "src2/a"], "outside_allow"), (["**"], "outside_allow"),
             (["test_*.py"], "outside_allow"), ([], "outside_allow"),
             (["src/FROZEN.py"], "protect"), (["src/locked.py"], "protect"),
-            (["src/*.py"], "protect"), (["src/ui/**"], None),
+            (["src/ui/**"], None),
         ):
             batch = [
                 {"slice_id": "one", "scope": {"allowed": ["src/ui.py"]}},
@@ -721,6 +826,8 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             for options in ({"allow": allowed}, {"slices": batch}):
                 self.assert_bbx("deny" if rule else "allow", "submit", {**self.submit, **options},
                                 login=self.deputy, rule="guard:deputy." + rule if rule else None)
+        for pattern in ("src/*.py", "src/**"):
+            self.assert_bbx("allow", "submit", {**self.submit, "allow": [pattern]}, login=self.deputy)
         for option in ("--slices=-", "--slices-file=batch.json"):
             command = self.bbx("submit", str(self.repo), "--branch", self.branch, "--request-id", "req", option)
             self.assertEqual(self.host(command=command, login=self.deputy).action, "deny")
@@ -746,6 +853,16 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                     self.assertEqual(verdict.action, action)
                     if rule:
                         self.assertEqual(verdict.rule, rule)
+
+    def test_deputy_cannot_expand_or_cross_scope_through_intermediate_links(self):
+        for pattern in ("src/**", "other/**"):
+            self.status = replace(self.status, allowed_scope=("src/**",))
+            self.assert_bbx("deny", "delegate", {**self.base, "action": "shrink", "allow": [pattern]},
+                            login=self.deputy)
+        (self.dep / "src/link").symlink_to("../outside")
+        (self.dep / "outside").symlink_to("src/free")
+        result = self.host(command="touch src/link", login=self.deputy, cwd=self.dep)
+        self.assertEqual((result.action, result.rule), ("deny", "guard:deputy.outside_allow"))
 
     def test_deputy_writes_require_both_names_in_current_scope(self):
         self.status = replace(self.status, protect=("src/frozen.py",))
@@ -1280,7 +1397,8 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
     def test_coordinator_cli_supports_the_consolidated_commands(self):
         repo = str(self.repo)
         for args in (
-            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic", "--slices", "[]", "--max-attempts", "2"),
+            ("submit", repo, "--request-id", "req-1", "--branch", "feat/topic",
+             "--slices", '[{"scope":{"allowed":["src/**"]}}]', "--max-attempts", "2"),
             ("status", "--pool", "--probe"),
             ("gc", repo),
             ("reverify", repo, "run-1", "security", "--auto-stage"),
@@ -1727,6 +1845,14 @@ class CoordinatorGitTests(_SecurityGuardTestCase):
 
 
 class SliceBoundaryTests(_SecurityGuardTestCase):
+    def test_host_metadata_writes_are_denied(self):
+        for path in (".task-tmp/scope.json", "nested/.JJ/repo", ".Git/config"):
+            for login in ("root", self.lock):
+                self.assertEqual(self.host("edit_file", args={"path": path}, login=login).action, "deny")
+                for command in ("touch " + path, "echo x > " + path, "rm -rf " + path):
+                    self.assertEqual(self.host(command=command, login=login).action, "deny")
+        self.assertEqual(self.host(command="rm -rf .task-tmp", cwd=self.child).rule, "guard:host.protected_path")
+
     def test_coordinator_shell_keeps_slice_worktrees_readonly(self):
         slice_path = shlex.quote(str(self.slice))
         worktree_glob = str(self.slice.parent / "wt-*")
@@ -1792,7 +1918,6 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
             (f"cat report > {self.wt}/report", self.slice),
             (f"cat < {self.slice}/report > ./report", self.wt),
             (f"sh -c 'cat {self.slice}/report > report'", self.wt),
-            ("rm -rf .task-tmp", self.child),
             ("pnpm install", self.child),
             ("git commit -m ready", self.child),
             (f"cp {self.slice}/report {self.child}/report", self.wt),

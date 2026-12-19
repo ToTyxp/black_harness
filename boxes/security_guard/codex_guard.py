@@ -12,12 +12,13 @@ from contracts.cli.cli_contract import (
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest
 from vocab import BbxError
-from vocab.ids import parse_branch_ref
+from vocab.ids import DELEGATION_BRANCH_SEP, parse_branch_ref
 
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, force_ask_flag, inspect_shell
-from .host_guard import (
+from ._bbx_policy import (
     _LEASE_COMMANDS, _bbx_payload_denial, _branch_status, _confirmation_message, _host_denial, _inline_cli_args,
+    _reserved_branch, _submit_denial,
 )
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute
 from .shell_guard import split_commands
@@ -46,6 +47,40 @@ def _inspect_patch(command: str, cwd: str, paths: ProtectedPaths) -> GuardVerdic
     return GuardVerdict("abstain") if seen else _host_denial("Missing patch targets.", "guard:host.invalid_request")
 
 
+def _register_branch(repo: Path, args: dict, binding: BranchBindingLookup) -> str:
+    if args.get("coordinator") != "codex":
+        return "Use --coordinator codex when registering the branch."
+    return ""
+
+
+def _active_instance(repo: Path, args: dict, binding: BranchBindingLookup) -> str:
+    if binding.active_branch(repo, args["branch"]).coordinator != "codex":
+        return "This operation requires a Codex branch instance."
+    return ""
+
+
+def _delegation_parent(repo: Path, args: dict, binding: BranchBindingLookup) -> str:
+    branch = args["branch"]
+    if args["action"] != "open":
+        status = _branch_status(binding, str(repo), branch)
+        branch = branch.partition(DELEGATION_BRANCH_SEP)[0]
+        if (status.registered is not True or not status.delegation_id
+                or status.delegation_parent_ref != parse_branch_ref(branch)):
+            return "Cannot verify the delegation parent."
+    snapshot = binding.active_branch(repo, branch)
+    if (snapshot.coordinator != "codex" or snapshot.target_ref != parse_branch_ref(branch)
+            or snapshot.contract.delegation_depth != 0 or snapshot.contract.delegation_id):
+        return "This operation requires a Codex branch instance."
+    return ""
+
+
+_PROJECT_CHECKS = {
+    **dict.fromkeys(_LEASE_COMMANDS | {"lead", "merge-main", "merge-branch"}, _active_instance),
+    "branch": _register_branch,
+    "delegate": _delegation_parent,
+}
+
+
 def _inspect_bbx(
     command: str, args: dict, cwd: str, paths: ProtectedPaths, workspace: Path,
     subagent: bool, binding: BranchBindingLookup,
@@ -54,30 +89,16 @@ def _inspect_bbx(
         return _host_denial("BBX dispatch and delivery require the Codex root session.", "guard:host.bbx_role_denied")
     if reason := _bbx_payload_denial(command, args, cwd, paths, lead=False):
         return _host_denial(reason)
-    if command in _LEASE_COMMANDS or command in {"branch", "delegate", "lead", "merge-main", "merge-branch"}:
+    if _reserved_branch(command, args):
+        return _host_denial("Reserved delegation branch.", "guard:host.branch_protect")
+    if check := _PROJECT_CHECKS.get(command):
         repo = Path(absolute(args["repo"], cwd, paths.home)).resolve(strict=True)
         if repo != workspace:
             return _host_denial("BBX target differs from the enabled Codex project.", "guard:host.branch_protect")
-        if command == "branch":
-            if args.get("coordinator") != "codex":
-                return _host_denial("Use --coordinator codex when registering the branch.", "guard:host.branch_protect")
-        else:
-            branch = args["branch"]
-            if command == "delegate" and args["action"] != "open":
-                # Takeover targets an escalated child. The active instance to authorize is its parent.
-                status = _branch_status(binding, str(repo), branch)
-                branch = branch.rpartition("--dep-")[0]
-                if (status.registered is not True or not status.delegation_id
-                        or status.delegation_parent_ref != parse_branch_ref(branch)):
-                    return _host_denial("Cannot verify the delegation parent.", "guard:host.branch_protect")
-            snapshot = binding.active_branch(repo, branch)
-            if snapshot.coordinator != "codex" or (
-                command == "delegate" and (
-                    snapshot.target_ref != parse_branch_ref(branch)
-                    or snapshot.contract.delegation_depth != 0 or snapshot.contract.delegation_id
-                )
-            ):
-                return _host_denial("This operation requires a Codex branch instance.", "guard:host.branch_protect")
+        if reason := check(repo, args, binding):
+            return _host_denial(reason, "guard:host.branch_protect")
+    if command == "submit" and (denial := _submit_denial(args)):
+        return denial
     # merge-main asks only at the OCC boundary, which revalidates after the user responds.
     flag = force_ask_flag(command, args)
     if flag or command in FORCE_ASK_BBX and command != "merge-main":
@@ -85,6 +106,53 @@ def _inspect_bbx(
     if command in ASK_BBX:
         return GuardVerdict("ask", f"bbx {command}", rule="guard:host.confirm_command")
     return GuardVerdict("abstain")
+
+
+def _inspect_bash(source: str, cwd: str, paths: ProtectedPaths) -> GuardVerdict | tuple[str, dict]:
+    segments = split_commands(source, paths.home)
+    direct = parse_invocation(segments, cwd, paths.home)
+    if direct is None:
+        check = inspect_shell(segments, cwd, paths, source=source)
+        if check.denied:
+            return _host_denial(check.denied, check.rule or "guard:host.protected_path")
+        if check.confirm or check.ask:
+            reasons = check.confirm_reasons or check.ask_reasons
+            return GuardVerdict(
+                "force_ask" if check.confirm else "ask", _confirmation_message("Confirm command", reasons),
+                rule="guard:host.confirm_command",
+            )
+        return GuardVerdict("abstain")
+    parsed = direct.parsed
+    if (not direct.trusted or direct.prefixed or parsed is None
+            or any(paths.touches(path) for path in direct.entry_paths)
+            or Path(direct.entry_paths[-1]).resolve() not in {
+                _RUNTIME / "bin/bbx", _RUNTIME / "assembly/bbx_cli.py",
+            }):
+        return _host_denial("Use the current installed BBX runtime directly.", "guard:host.invalid_request")
+    command = parsed.subcommand
+    arguments = _inline_cli_args(parsed, direct.repo_operand)
+    return command, arguments
+
+
+def _inspect_mcp(tool: str, args) -> GuardVerdict | tuple[str, dict]:
+    if tool.startswith("mcp__"):
+        server, _, name = tool[5:].partition("__")
+        if server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_bbx"):
+            if not name.startswith(MCP_TOOL_PREFIX):
+                return _host_denial("Malformed BBX MCP invocation.", "guard:host.invalid_request")
+        tool = name
+    normalized = normalize_host_mcp_tool(tool, args)
+    if normalized is None:
+        if tool.startswith(MCP_TOOL_PREFIX):
+            return _host_denial("Unknown BBX MCP tool.", "guard:host.invalid_request")
+        return GuardVerdict("abstain")
+    command, values = normalized
+    arguments = dict(values)
+    mcp_args_to_cli_argv(command, arguments)
+    return command, arguments
+
+
+_TOOL_HANDLERS = {"Bash": _inspect_bash, "apply_patch": _inspect_patch}
 
 
 def inspect_codex_tool(
@@ -97,52 +165,18 @@ def inspect_codex_tool(
         cwd = req.cwd
         workspace = Path(req.workspace)
         tool, args = req.tool_name, req.args
-        if tool in {"Bash", "apply_patch"}:
+        if handler := _TOOL_HANDLERS.get(tool):
             cwd = absolute(args.get("cwd") or args.get("workdir") or ".", cwd, home)
             source = args.get("command")
             if not isinstance(source, str) or not source.strip() or "\x00" in source:
                 return _host_denial("Invalid Codex command.", "guard:host.invalid_request")
             if paths.touches(cwd):
                 return _host_denial("Protected Codex working directory.")
-            if tool == "apply_patch":
-                return _inspect_patch(source, cwd, paths)
-            segments = split_commands(source, home)
-            direct = parse_invocation(segments, cwd, home)
-            if direct is None:
-                check = inspect_shell(segments, cwd, paths, source=source)
-                if check.denied:
-                    return _host_denial(check.denied, check.rule or "guard:host.protected_path")
-                if check.confirm or check.ask:
-                    reasons = check.confirm_reasons or check.ask_reasons
-                    return GuardVerdict(
-                        "force_ask" if check.confirm else "ask", _confirmation_message("Confirm command", reasons),
-                        rule="guard:host.confirm_command",
-                    )
-                return GuardVerdict("abstain")
-            parsed = direct.parsed
-            if (not direct.trusted or direct.prefixed or parsed is None
-                    or any(paths.touches(path) for path in direct.entry_paths)
-                    or Path(direct.entry_paths[-1]).resolve() not in {
-                        _RUNTIME / "bin/bbx", _RUNTIME / "assembly/bbx_cli.py",
-                    }):
-                return _host_denial("Use the current installed BBX runtime directly.", "guard:host.invalid_request")
-            command = parsed.subcommand
-            arguments = _inline_cli_args(parsed, direct.repo_operand)
+            result = handler(source, cwd, paths)
         else:
-            if tool.startswith("mcp__"):
-                server, _, name = tool[5:].partition("__")
-                if server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_bbx"):
-                    if not name.startswith(MCP_TOOL_PREFIX):
-                        return _host_denial("Malformed BBX MCP invocation.", "guard:host.invalid_request")
-                tool = name
-            normalized = normalize_host_mcp_tool(tool, args)
-            if normalized is None:
-                if tool.startswith(MCP_TOOL_PREFIX):
-                    return _host_denial("Unknown BBX MCP tool.", "guard:host.invalid_request")
-                return GuardVerdict("abstain")
-            command, values = normalized
-            arguments = dict(values)
-            mcp_args_to_cli_argv(command, arguments)
-        return _inspect_bbx(command, arguments, cwd, paths, workspace, subagent, branch_binding)
+            result = _inspect_mcp(tool, args)
+        if isinstance(result, GuardVerdict):
+            return result
+        return _inspect_bbx(*result, cwd, paths, workspace, subagent, branch_binding)
     except (AttributeError, BbxError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         return _host_denial("Cannot verify Codex tool arguments or active BBX branch.", "guard:host.invalid_request")

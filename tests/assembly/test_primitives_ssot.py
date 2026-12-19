@@ -52,6 +52,29 @@ class PrimitiveGateTests(unittest.TestCase):
                 self.assertFalse(list(gate.findings(gate.JSON_OWNER, source)))
         self.assertFalse(list(gate.findings("assembly/a.py", "import jsonschema\n__import__('math')\n'import json'")))
 
+    def test_path_algebra_has_one_owner(self):
+        for source in (
+            "import fnmatch as glob", "from fnmatch import fnmatchcase as match", "from glob import fnmatch as fn",
+            "from importlib import import_module as load\nload('fnmatch')",
+            "import unicodedata as u\nu.normalize('NFD', path).casefold()",
+            "from unicodedata import normalize as n\nn('NFD', path)",
+            "norm = unicodedata.normalize\nnorm(form='NFD', unistr=path)",
+            "def patterns_overlap(left, right): return True",
+            "def _may_overlap(left, right): return False",
+            "def _glob_intersection(a, b): pass",
+            "def _wildcard(text, tokens): pass",
+            "def scope_contains(outer, inner): pass",
+            "def collide(a, b): return any('**' in pair for pair in zip(a.split('/'), b.split('/')))",
+            "def search(q):\n    while q:\n        if q.popleft() == '*': q.appendleft(1)",
+        ):
+            with self.subTest(source=source):
+                issue, = gate.findings("boxes/example/rules.py", source)
+                self.assertIn(gate.PATH_OWNER, issue.prescription)
+                self.assertFalse(list(gate.findings(gate.PATH_OWNER, source)))
+        clean = ("import unicodedata as u\nfrom contracts.primitives.path_rules import write_scopes_overlap\n"
+                 "u.normalize('NFC', value)\nwrite_scopes_overlap(a, b)")
+        self.assertFalse(list(gate.findings("assembly/example.py", clean)))
+
     def test_atomic_owner_and_safe_temporary_files(self):
         for source in (
             "import tempfile as t\nt.mkstemp()", "from tempfile import mkstemp as make\nmake()",

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from contracts.policies.guard_policy import SandboxAccess, get_guard_policy
+from contracts.primitives.path_rules import fold
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 
 from .policy import RUNS_ROOT, expand_path, path_forms, within, worker_readonly_paths, worker_seatbelt_denied_paths
@@ -22,7 +23,7 @@ def _directory(raw: str | None, name: str) -> str:
 
 def _overlap(left: str, right: str) -> bool:
     return any(
-        within(a.casefold(), b.casefold()) or within(b.casefold(), a.casefold())
+        within(fold(a), fold(b)) or within(fold(b), fold(a))
         for a in path_forms(left) for b in path_forms(right)
     )
 
@@ -59,7 +60,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
     if template.cwd_access == "write":
         if _overlap(cwd, repo):
             raise ValueError("Writable checkout overlaps the host repository")
-        if any(within(cwd.casefold(), root.casefold()) for root in denied | readonly):
+        if any(within(fold(cwd), fold(root)) for root in denied | readonly):
             raise ValueError("Writable checkout is under a protected root")
         writable.append(cwd)
         filesystem[git_dir] = role.git_dir_access
@@ -90,7 +91,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         if path != ":root" and any(within(path, root) for root in denied):
             del filesystem[path]
     filesystem.update(dict.fromkeys(sorted(denied), "none"))
-    if any(within(path.casefold(), root.casefold()) for path in path_forms(git_dir) for root in denied):
+    if any(within(fold(path), fold(root)) for path in path_forms(git_dir) for root in denied):
         filesystem[git_dir] = "none"
     git_access = filesystem.get(git_dir, role.git_dir_access)
     return TurnSandboxPolicy(
