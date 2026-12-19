@@ -8,7 +8,7 @@ Status: implemented
 
 `work` 通过 `handoff` 先将通过验测且兼容的切片部分合入 `child_wt`，回执列出工兵失败与合流冲突。以原 `run_id` 重试时先恢复 `pending_landing`，再派未落票切片。同文件改动经 `git merge-tree` 重放，宿主在干净检出中对最终候选树执行共享路径涉及的去重验测命令。共享验测失败时，`handoff` 逐片重放并隔离触发失败的切片，其余兼容切片仍可落票。全量合流模式遇到共享验测失败即停止推进目标引用。[派工实现](../../../../boxes/worktree_occ/_engine.py) · [合流实现](../../../../boxes/worktree_occ/_delivery.py)
 
-竞跑接口 `--race` 退出 `work` 和 `run` 的 CLI 和 MCP 契约，OCC 移除相应状态和回合分支。五仓共 239 次运行的采样中，竞跑触发数为零。并发资源用于独立切片，同批兼容的成果由部分合流保留。[CLI 与 MCP 契约](../../../../contracts/cli_contract.py)
+竞跑接口 `--race` 退出 `work` 和 `run` 的 CLI 和 MCP 契约，OCC 移除相应状态和回合分支。五仓共 239 次运行的采样中，竞跑触发数为零。并发资源用于独立切片，同批兼容的成果由部分合流保留。[CLI 与 MCP 契约](../../../../contracts/cli/cli_contract.py)
 
 ## Alternatives considered
 

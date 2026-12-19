@@ -4,7 +4,7 @@ Status: rejected
 
 ## Context and constraints
 
-在演进跨智能体编排底座期间，曾先后评估三条看似能省成本、留扩展或减确认的路径：① 将异常处理队长 `boxes/conductor/agents/bbx-squad-lead.md` 切换为轻量 Hydrogen 模型或叠一层常驻子编排器；② 在仅有单一 Codex 执行器时向 `contracts/cli_contract.py` 与 `contracts/runner_contract.py` 铺设异构工兵后端参数；③ 在宿主钩子中用正则匹配自然语言放行句、按字节偏移回扫会话流水维护分支意图链，并拦截 `ask_question` 自动代答推荐项。
+在演进跨智能体编排底座期间，曾先后评估三条看似能省成本、留扩展或减确认的路径：① 将异常处理队长 `boxes/conductor/agents/bbx-squad-lead.md` 切换为轻量 Hydrogen 模型或叠一层常驻子编排器；② 在仅有单一 Codex 执行器时向 `contracts/cli/cli_contract.py` 与 `contracts/ports/runner_contract.py` 铺设异构工兵后端参数；③ 在宿主钩子中用正则匹配自然语言放行句、按字节偏移回扫会话流水维护分支意图链，并拦截 `ask_question` 自动代答推荐项。
 
 ## Rejection rationale
 
