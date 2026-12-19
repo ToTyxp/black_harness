@@ -15,6 +15,7 @@ import sys
 import time
 
 from contracts.ports.runner_contract import MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, PoolBinding, StopConfirmation
+from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC
 from ._stops import record_start, record_stop
@@ -211,8 +212,10 @@ class Pool(PoolCatalog):
 
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
         if self.stopping or request.get("identity") != self.identity:
-            await connection.send({"frame_type": "result", "status": 75, "reason": "pool_draining", "start_unknown": False,
-                                   "pool_instance_id": self.pool_instance_id})
+            await connection.send({
+                "frame_type": "result", "status": TEMP_FAILURE_EXIT_CODE, "reason": "pool_draining",
+                "start_unknown": False, "pool_instance_id": self.pool_instance_id,
+            })
             return
         turn_request = request["turn"]
         lease, generation = turn_request.get("lease_id"), turn_request.get("generation")
@@ -240,7 +243,7 @@ class Pool(PoolCatalog):
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         await self._ensure_model_catalog(effective_model=effective_model)
         if self.stopping:
-            return {"status": 75, "reason": "pool_draining", "start_unknown": False,
+            return {"status": TEMP_FAILURE_EXIT_CODE, "reason": "pool_draining", "start_unknown": False,
                     "pool_instance_id": self.pool_instance_id}
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         tier_candidates = resolve_service_tier_candidates(
@@ -275,7 +278,7 @@ class Pool(PoolCatalog):
                 temporary.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 temporary.mkdir(mode=0o700, exist_ok=False)
             except OSError as exc:
-                return turn.result(75, "turn_tmp_unavailable", str(exc))
+                return turn.result(TEMP_FAILURE_EXIT_CODE, "turn_tmp_unavailable", str(exc))
         task = asyncio.create_task(turn.run())
         self.turns[turn] = task
         if key is not None:
@@ -287,7 +290,7 @@ class Pool(PoolCatalog):
             await asyncio.wait((task, replies, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
             if self.app.reader.done():
                 self._stop_app()
-                result = turn.result(75, "app_server_error", "Codex app-server closed its stream")
+                result = turn.result(TEMP_FAILURE_EXIT_CODE, "app_server_error", "Codex app-server closed its stream")
             elif task.cancelled():
                 result = turn.result(130, "turn_interrupted")
             elif task.done():
@@ -330,11 +333,11 @@ class Pool(PoolCatalog):
             if turn.pool_exited:
                 result["start_unknown"] = True
                 if result["status"] == 0:
-                    result.update(status=75, reason="app_server_error")
+                    result.update(status=TEMP_FAILURE_EXIT_CODE, reason="app_server_error")
             elif turn.attempt_id in turn.started_attempt_ids:
                 result["start_unknown"] = False
             # Timeout salvage can inspect the worktree as soon as the client receives the result.
-            if result["status"] in (75, 124):
+            if result["status"] in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE):
                 result["can_retry_salvage"] = stopped and not (turn.pool_exited and key is not None)
         return result
 

@@ -10,6 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from contracts.policies.guard_policy import get_guard_policy
+from contracts.primitives.runtime_env import clean_git_env
 from vocab.ids import COMMIT_OID_RE, HEADS_PREFIX, short_branch_name
 
 from ._file_policy import BranchCommand, _OUTSIDE_ALLOW, _branch_write_denial, _path_denial
@@ -390,7 +391,7 @@ def _git_paths(
     git = shutil.which("git", path=os.defpath)
     if not git:
         raise ValueError("Git is required to verify branch write paths.")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env = clean_git_env()
     env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
     if object_directory is not None:
         env["GIT_OBJECT_DIRECTORY"] = str(object_directory)

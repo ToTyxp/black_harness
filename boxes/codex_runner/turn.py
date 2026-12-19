@@ -11,6 +11,7 @@ from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEF
 from contracts.ports.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, PoolBinding,
 )
+from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._defaults import DETACH_TIMEOUT_SEC
 from ._turn_usage import TurnUsage
@@ -288,11 +289,11 @@ class Turn:
         except SandboxMismatch as exc:
             return self.result(64, "sandbox_mismatch", str(exc))
         except TimeoutError:
-            return self.result(124, "turn_timeout")
+            return self.result(TURN_TIMEOUT_EXIT_CODE, "turn_timeout")
         except OSError as exc:
-            return self.result(75, "app_server_error", str(exc))
+            return self.result(TEMP_FAILURE_EXIT_CODE, "app_server_error", str(exc))
         except (KeyError, TypeError, ValueError) as exc:
-            return self.result(75, "app_server_protocol_error", str(exc))
+            return self.result(TEMP_FAILURE_EXIT_CODE, "app_server_protocol_error", str(exc))
 
     async def _run_with_tiers(self, deadline: float) -> dict:
         candidates = self.tier_candidates

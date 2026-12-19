@@ -14,11 +14,12 @@ from uuid import uuid4
 from contracts.ports.ledger_contract import (
     FactEventInput,
     LedgerStatsSummary,
-    ObserverLedgerSnapshot,
     VALID_ACTIONS,
     VALID_COMPONENTS,
     VALID_PROVIDERS,
 )
+from contracts.ports.observer_contract import ObserverEvent, ObserverLedgerSnapshot, ObserverUsage
+from contracts.primitives.runtime_env import clean_git_env
 from vocab import BbxError, EventId
 
 from ._index import find_key, refresh_keys
@@ -51,7 +52,7 @@ def _observer_hashes(repo: str) -> set[str]:
     hashes = {_repo_hash(str(workspace))}
     metadata = workspace / ".git"
     if metadata.is_file() and not metadata.is_symlink():
-        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env = clean_git_env()
         env["GIT_OPTIONAL_LOCKS"] = "0"
         result = subprocess.run(
             ["git", "-C", str(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -69,7 +70,7 @@ def _total(samples: list[dict], field: str) -> int | None:
     return sum(values) if all(type(v) is int and v >= 0 for v in values) else None
 
 
-def _usage(events: list[dict]) -> Iterator[dict]:
+def _usage(events: list[dict]) -> Iterator[ObserverUsage]:
     for provider, actions in (("codex", ("turn_complete", "turn_failed")), ("agy", ("agy_response",))):
         samples = [event for event in events if event.get("provider") == provider
                    and event.get("action") in actions]
@@ -83,7 +84,7 @@ def _usage(events: list[dict]) -> Iterator[dict]:
             row["duration_ms"] = _total(metrics, "response_duration_ms")
         else:
             row["duration_ms"] = _total(samples, "duration_ms")
-        yield row
+        yield ObserverUsage(**row)
 
 
 def _records(dir_fd: int) -> Iterator[tuple[str, dict]]:
@@ -219,7 +220,9 @@ class FactLedger:
                 if len(recent) == limit:
                     break
         events = tuple(
-            {key: row[key] for key, kind in _EVENT_FIELDS.items() if type(row.get(key)) is kind}
+            ObserverEvent(**{
+                key: row[key] for key, kind in _EVENT_FIELDS.items() if type(row.get(key)) is kind
+            })
             for row in recent
         )
         return ObserverLedgerSnapshot(events, tuple(_usage(recent)), corrupt)

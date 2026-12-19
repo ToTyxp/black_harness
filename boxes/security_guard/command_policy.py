@@ -22,11 +22,12 @@ from ._git_scan import git_invocation
 from ._segment import ParsedSegment, parse_segment, program_name
 from ._shell_bindings import _bound_segments
 from ._turn_commands import CommandCheck, _rpc_command_denial, _rpc_git_admin_denied, _worker_denial
-from .defaults import NESTED_SHELL_MAX_DEPTH, SHELL_MAX_WORKING_DIRECTORIES
+from .defaults import SHELL_MAX_WORKING_DIRECTORIES
 from .policy import _BRANCH_GLOB_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute
 from .shell_guard import SHELLS, ShellCommand, path_candidates, split_commands, visible_execution
 
 
+NESTED_SHELL_MAX_DEPTH = get_guard_policy().limits.nested_shell_max_depth
 _CONFIRM = get_guard_policy().host_confirmation
 ASK_BBX = _CONFIRM.ask_bbx
 FORCE_ASK_BBX = _CONFIRM.force_ask_bbx

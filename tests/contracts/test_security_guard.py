@@ -1725,7 +1725,7 @@ class CoordinatorBbxTests(_SecurityGuardTestCase):
             "Operation requires host confirmation (publish-release.sh).",
         )
         nested = "true"
-        for _ in range(4):
+        for _ in range(get_guard_policy().limits.nested_shell_max_depth + 1):
             nested = shlex.join(["sh", "-c", nested])
         self.assertEqual(
             self.host(command=nested).reason,
@@ -2401,6 +2401,17 @@ class TurnSandboxTests(_SecurityGuardTestCase):
         policy = self.guard.resolve_turn_sandbox(req)
         self.assertEqual(set(policy.denied_roots), shared | {str(self.wt / "local")})
 
+    def test_explicit_codex_home_protects_alias_and_target(self):
+        source = self.root / "source"
+        source.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(source)
+        req = replace(self.request("exec", "cow"), codex_home=str(alias))
+        policy = self.guard.resolve_turn_sandbox(req)
+        for name in get_guard_policy().paths.codex_home_sensitive_entries:
+            self.assertIn(str(alias / name), policy.denied_roots)
+            self.assertIn(str(source / name), policy.denied_roots)
+
     def test_local_and_custom_home_denials_are_frozen_for_both_layers(self):
         config = self.root / "runtime"
         config.mkdir()
@@ -2608,6 +2619,7 @@ class RpcApprovalTests(_SecurityGuardTestCase):
             self.assertFalse(self.rpc(command="git push", readonly=readonly).accept)
 
     def test_nested_shell_depth_and_verdict_precedence(self):
+        max_depth = get_guard_policy().limits.nested_shell_max_depth
         merge = self.bbx("merge-main", ".", "feat/topic", "a" * 40)
         update = self.bbx("update-spec", ".", "run-1", "security", "--patch", "{}")
         reset = merge + " && git reset --hard"
@@ -2615,13 +2627,13 @@ class RpcApprovalTests(_SecurityGuardTestCase):
             ("true", "abstain"), (merge, "force_ask"), (update, "ask"),
             (reset, "force_ask"), (reset + " && cat ~/.netrc", "deny"),
         ):
-            for depth in range(1, 4):
+            for depth in range(1, max_depth + 1):
                 source = shlex.join(["sh", "-c", source])
                 with self.subTest(depth=depth, action=action):
                     self.assertEqual(self.host(command=source).action, action)
 
         source = "true"
-        for _ in range(3):
+        for _ in range(max_depth):
             source = shlex.join(["sh", "-c", source])
         for readonly in (False, True):
             self.assertTrue(self.rpc(command=source, readonly=readonly).accept)

@@ -20,7 +20,9 @@ from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
 from boxes.codex_runner._stops import record_start
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool, TurnConnection
-from boxes.codex_runner.home import inherited_effort, models_cache_supports_preferred_tier, prepare_home
+from boxes.codex_runner.home import (
+    child_environment, inherited_effort, models_cache_supports_preferred_tier, prepare_home, proxy_preflight,
+)
 from boxes.codex_runner.runner import _StartReport, _request, _result
 from boxes.codex_runner.transport import LineReader, check_cancelled
 from boxes.codex_runner.turn import Turn
@@ -249,6 +251,19 @@ class OfflineRunnerTests(unittest.TestCase):
                     result = runner.run_turn(TurnRequest(str(path), str(path), "Example"))
                     self.assertEqual((result.ok, result.phase, result.reason), (False, "preflight", "invalid_proxy_config"))
             self.assertFalse(config.exists())
+
+    def test_child_environment_isolates_host_git_and_proxy_settings(self) -> None:
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {
+            "BBX_CONFIG_DIR": f" {temporary} ", "BBX_LOG_DIR": temporary, "GIT_DIR": temporary,
+            "BBX_PROXY_HOST": "[::1]", "BBX_PROXY_PORT": "8080", "HTTP_PROXY": "private",
+        }):
+            home = Path(temporary) / "codex-home"
+            self.assertEqual(CodexRunner().config_dir, Path(temporary))
+            env = child_environment(home, proxy_preflight(Mock()))
+            self.assertFalse({"GIT_DIR", "BBX_CONFIG_DIR", "BBX_LOG_DIR"} & env.keys())
+            self.assertEqual(env["CODEX_HOME"], str(home))
+            self.assertEqual(env["HTTP_PROXY"], "http://[::1]:8080")
+            self.assertEqual(os.environ["GIT_DIR"], temporary)
 
     def test_proxy_callback_runs_only_after_validation_and_fails_closed(self) -> None:
         checks = []

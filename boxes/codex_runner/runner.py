@@ -21,7 +21,9 @@ from contracts.ports.runner_contract import (
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
+from contracts.primitives.runtime_env import resolve_codex_home, runtime_dirs
 from vocab.errors import BbxError
+from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._defaults import (
     CANCEL_POLL_SEC, CONTROL_TIMEOUT, DETACH_TIMEOUT_SEC, DRAIN_CONTROL_TIMEOUT_FLOOR_SEC,
@@ -30,7 +32,7 @@ from ._defaults import (
 from ._stops import read_stop
 from .home import (
     ProxyCheck, checked_bin_paths, executable, native_config_digest, pool_denied_paths,
-    private_directory, proxy_digest, proxy_preflight, source_home,
+    private_directory, proxy_digest, proxy_preflight,
 )
 from .transport import (
     LAUNCH_LOCK, LOCK, PACKAGE_ROOT, LineReader, PoolTransport, TurnCancelled,
@@ -96,8 +98,7 @@ class CodexRunner:
         seatbelt_denied_paths: SeatbeltDenyLookup | None = None,
         sandbox_resolver: TurnSandboxResolver | None = None, turn_tmp_root: Path | None = None,
     ) -> None:
-        default = os.environ.get("BBX_CONFIG_DIR", "").strip() or Path.home() / ".config" / "bbx-runtime"
-        self.config_dir = Path(config_dir if config_dir is not None else default).expanduser().absolute()
+        self.config_dir = Path(config_dir if config_dir is not None else runtime_dirs()[0]).expanduser().absolute()
         self.snapshot_root = str(PACKAGE_ROOT if snapshot_root is None else snapshot_root)
         self.approval_handler = approval_handler
         self.proxy_check = proxy_check
@@ -259,7 +260,7 @@ class CodexRunner:
         except TurnCancelled:
             return starts.interrupted(req, 130, "turn_cancelled")
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            return starts.interrupted(req, 75, "pool_unavailable", str(exc))
+            return starts.interrupted(req, TEMP_FAILURE_EXIT_CODE, "pool_unavailable", str(exc))
 
     def _lock_pool(self, *, create: bool) -> int | None:
         return self._try_lock(LOCK, create=create)
@@ -296,7 +297,7 @@ class CodexRunner:
         request = TurnSandboxRequest(
             role=turn["role"], sandbox=turn["sandbox"], cwd=turn["cwd"], repo=turn["repo"],
             config_dir=str(self.config_dir), graph_dir=turn["graph_dir"], turn_tmp=temporary,
-            codex_home=str(source_home()), codex_bin=codex, profile_name=f"bbx_turn_{token}",
+            codex_home=str(resolve_codex_home()), codex_bin=codex, profile_name=f"bbx_turn_{token}",
         )
         policy = self.sandbox_resolver(request)
         if not isinstance(policy, TurnSandboxPolicy) or any(
@@ -499,7 +500,10 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
         "raw_text": raw, "metrics": response.get("metrics", {}),
     }
     if code or req.output_schema is None:
-        can_retry_salvage = code in (75, 124) and response.get("can_retry_salvage", code == 75) is True
+        can_retry_salvage = (
+            code in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE)
+            and response.get("can_retry_salvage", code == TEMP_FAILURE_EXIT_CODE) is True
+        )
         return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
                           can_retry_salvage=can_retry_salvage)
     deliverables = ()

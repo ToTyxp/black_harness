@@ -20,7 +20,8 @@ from contracts.primitives.path_rules import (
     Scope, ScopeAtom, allows_path, conflicts_path, fold, is_metadata_path, matches, matches_path_globs,
     scope_contains, scope_patterns,
 )
-from vocab.errors import BbxError
+from contracts.primitives.runtime_env import resolve_codex_home
+from vocab import APPROVAL_POLICY_FILENAME, BbxError
 from vocab.ids import (
     CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, WORKTREE_ROOT_PREFIX, is_ordinary_branch, parse_branch_ref,
     parse_ordinary_branch_ref, short_branch_name,
@@ -333,7 +334,7 @@ def touches_review_archive(raw: str) -> bool:
 
 def _local_denied_paths(config: Path, checkout: str, home: Path) -> set[str]:
     try:
-        fd = os.open(config / "approval_policy.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(config / APPROVAL_POLICY_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return set()
     with os.fdopen(fd, "rb") as stream:
@@ -364,9 +365,11 @@ def worker_seatbelt_denied_paths(
 ) -> frozenset[str]:
     """Freeze lexical and resolved paths for the pool profile and turn approvals."""
     home = Path.home() if home is None else home
-    source = expand_path(codex_home or os.environ.get("CODEX_HOME") or "~/.codex", home)
+    sources = {str(resolve_codex_home(codex_home, home=home))}
+    if codex_home:
+        sources.add(expand_path(codex_home, home))
     paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS,
-             *(os.path.join(source, name) for name in _PATHS.codex_home_sensitive_entries))
+             *(os.path.join(source, name) for source in sources for name in _PATHS.codex_home_sensitive_entries))
     denied = {form for path in paths for form in path_forms(expand_path(path, home))}
     config_roots = path_forms(str(config_dir)) if config_dir is not None else set()
     if config_dir is not None:

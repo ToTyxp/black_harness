@@ -3,7 +3,6 @@
 from collections.abc import Callable
 from contextlib import suppress
 from hashlib import file_digest, sha256
-import ipaddress
 import math
 import os
 from pathlib import Path
@@ -16,8 +15,8 @@ from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import VALID_REASONING_EFFORTS
 from contracts.primitives.atomic_io import write_bytes_atomic
 from contracts.primitives.json_strict import dumps_bytes_strict, dumps_strict, loads_strict
-from vocab.errors import BbxError
-
+from contracts.primitives.runtime_env import clean_git_env, resolve_codex_bin, resolve_codex_home, resolve_loopback_proxy
+from vocab import APPROVAL_POLICY_FILENAME, BbxError, TEMP_FAILURE_EXIT_CODE
 
 from ._defaults import PROXY_CONNECT_TIMEOUT_SEC
 from .model_tiers import PREFERRED_TIER, model_tiers, supports_tier
@@ -55,7 +54,7 @@ def write_private(path: Path, data: bytes) -> None:
 
 
 def executable() -> str:
-    name = os.path.expanduser(os.environ.get("CODEX_BIN") or "codex")
+    name = resolve_codex_bin()
     path = shutil.which(name)
     if path is None:
         raise BbxError("preflight", "codex_cli_unavailable", f"Codex executable not found: {name}", exit_code=77)
@@ -68,27 +67,14 @@ def _check_proxy(host: str, port: int, timeout: int) -> None:
 
 
 def proxy_preflight(check: ProxyCheck | None = None) -> dict[str, str]:
-    raw = os.environ.get("BBX_PROXY_HOST", "127.0.0.1").strip()
-    if raw.startswith("[") and raw.endswith("]") and ":" in raw:
-        raw = raw[1:-1]
-    try:
-        address = ipaddress.ip_address(raw)
-        if not address.is_loopback or "%" in raw:
-            raise ValueError("BBX_PROXY_HOST must be a literal loopback IP address without a scope ID")
-        port = int(os.environ.get("BBX_PROXY_PORT", "18795"))
-        if not 1 <= port <= 65535:
-            raise ValueError("BBX_PROXY_PORT must be between 1 and 65535")
-    except ValueError as exc:
-        raise BbxError("preflight", "invalid_proxy_config", str(exc), exit_code=75) from exc
-
-    host = str(address)
+    host, port = resolve_loopback_proxy()
     try:
         checker = _check_proxy if check is None else check
         checker(host, port, PROXY_CONNECT_TIMEOUT_SEC)
     except OSError as exc:
-        raise BbxError("preflight", "proxy_port_unreachable", str(exc), exit_code=75) from exc
+        raise BbxError("preflight", "proxy_port_unreachable", str(exc), exit_code=TEMP_FAILURE_EXIT_CODE) from exc
 
-    endpoint = f"[{host}]:{port}" if address.version == 6 else f"{host}:{port}"
+    endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     values = {
         "http_proxy": f"http://{endpoint}", "https_proxy": f"http://{endpoint}",
         "all_proxy": f"socks5h://{endpoint}", "no_proxy": "localhost,127.0.0.1,::1",
@@ -181,17 +167,13 @@ def inherited_model(home: Path) -> str | None:
     return model.strip() if isinstance(model, str) and model.strip() else None
 
 
-def source_home() -> Path:
-    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
-
-
 def _path_forms(path: Path) -> tuple[str, str]:
     return os.path.abspath(path), os.path.realpath(path)
 
 
 def pool_denied_paths(config: Path, host_paths: frozenset[str]) -> tuple[str, ...]:
     """Bind the shared profile to the host and both homes, independent of the turn checkout."""
-    source = source_home()
+    source = resolve_codex_home()
     paths = [config, *(source / name for name in get_guard_policy().paths.codex_home_sensitive_entries)]
     denied = set(host_paths)
     denied.update(form for path in paths for form in _path_forms(path))
@@ -199,11 +181,11 @@ def pool_denied_paths(config: Path, host_paths: frozenset[str]) -> tuple[str, ..
 
 
 def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
-    source = source_home()
+    source = resolve_codex_home()
     native = _load_native_defaults(source) if source != config / "codex-home" else {}
     approval = None
     with suppress(FileNotFoundError):
-        fd = os.open(config / "approval_policy.json", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        fd = os.open(config / APPROVAL_POLICY_FILENAME, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as stream:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("Expected a regular approval policy file")
@@ -273,7 +255,7 @@ def prepare_home(
     protected_bins = checked_bin_paths(config, codex_bin)
     home = config / "codex-home"
     private_directory(home)
-    source = source_home()
+    source = resolve_codex_home()
     native = _load_native_defaults(source) if source != home else {}
     if source != home:
         _copy_auth(source, home)
@@ -322,7 +304,7 @@ def prepare_home(
 
 def child_environment(home: Path, proxy: dict[str, str]) -> dict[str, str]:
     env = {
-        key: value for key, value in os.environ.items()
+        key: value for key, value in clean_git_env().items()
         if not key.lower().endswith("_proxy") and key not in {"BBX_CONFIG_DIR", "BBX_LOG_DIR"}
     }
     return {**env, **proxy, "CODEX_HOME": str(home)}

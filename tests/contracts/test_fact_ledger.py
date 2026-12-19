@@ -17,7 +17,8 @@ import unittest
 from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
-from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
+from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
+from contracts.ports.observer_contract import ObserverEvent, ObserverLedgerSnapshot, ObserverUsage
 from tests.assembly.fixtures import git, init_repo
 from vocab import BbxError
 
@@ -48,7 +49,7 @@ class FactLedgerTests(unittest.TestCase):
         snapshot = self.ledger.observer_snapshot(workspace)
         self.assertEqual(state(), before)
         self.assertEqual(snapshot.corrupt_events, 3)
-        self.assertEqual(snapshot.events, ({"action": "probe"}, {"action": "probe"}))
+        self.assertEqual(snapshot.events, (ObserverEvent(action="probe"), ObserverEvent(action="probe")))
 
     def test_poisoned_records_are_counted_once_and_skipped_by_queries(self):
         self.events.mkdir(parents=True)
@@ -62,7 +63,7 @@ class FactLedgerTests(unittest.TestCase):
         )
         snapshot = self.ledger.observer_snapshot()
         self.assertEqual(snapshot.corrupt_events, 3)
-        self.assertEqual(snapshot.events, ({"action": "last"}, {"action": "first"}))
+        self.assertEqual(snapshot.events, (ObserverEvent(action="last"), ObserverEvent(action="first")))
         self.assertEqual(self.ledger.summarize_recent().total_events, 2)
 
     def test_observer_linked_worktree_includes_common_repo_and_limits_usage(self):
@@ -78,13 +79,14 @@ class FactLedgerTests(unittest.TestCase):
         agy_id = self.ledger.append_event(replace(event, repo=str(linked), provider="agy", action="agy_response",
                                                   metrics={"response_duration_ms": 7}))
         self.ledger.append_event(replace(event, repo=str(self.root.parent)))
-        snapshot = self.ledger.observer_snapshot(str(linked), limit=3)
-        self.assertEqual([row["event_id"] for row in snapshot.events], [agy_id, linked_id, main_id])
+        with patch.dict(os.environ, GIT_DIR=str(self.root / "missing")):
+            snapshot = self.ledger.observer_snapshot(str(linked), limit=3)
+        self.assertEqual([row.event_id for row in snapshot.events], [agy_id, linked_id, main_id])
         self.assertNotIn("secret", repr(snapshot))
-        codex, agy = snapshot.usage
-        self.assertEqual((codex["provider"], codex["count"], codex["duration_ms"]), ("codex", 2, 24))
-        self.assertIsNone(codex["input_tokens"])
-        self.assertEqual((agy["provider"], agy["duration_ms"]), ("agy", 7))
+        self.assertEqual(snapshot.usage, (
+            ObserverUsage("codex", 2, duration_ms=24),
+            ObserverUsage("agy", 1, duration_ms=7),
+        ))
 
     def test_private_append_recovers_incomplete_tail(self):
         event = FactEventInput("runtime_hook", "probe", 0)
@@ -152,7 +154,7 @@ class FactLedgerTests(unittest.TestCase):
         rows = [json.loads(line) for daily in sorted(self.events.glob("*.jsonl"))
                 for line in daily.read_bytes().splitlines()]
         snapshot = self.ledger.observer_snapshot(secret)
-        self.assertEqual([row["action"] for row in snapshot.events], list(reversed(actions)))
+        self.assertEqual([row.action for row in snapshot.events], list(reversed(actions)))
         self.assertEqual(snapshot.usage, ())
         self.assertNotIn(secret, repr(snapshot))
         for action, event_id, row in zip(actions, ids, rows, strict=True):
