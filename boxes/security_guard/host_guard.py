@@ -18,7 +18,7 @@ from contracts.ports.guard_contract import (
 )
 from contracts.primitives.json_strict import load_json_strict
 from vocab.errors import BbxError
-from vocab.ids import parse_branch_ref
+from vocab.ids import MAIN_REF, parse_branch_ref
 
 from ._bbx_policy import (
     _bbx_payload_denial, _branch_status, _check_branch_bbx, _confirmation_message, _deputy_status,
@@ -277,6 +277,11 @@ def _bbx_verdict(
         if reason := _check_branch_bbx(subcommand, args, cwd, protected, lock, binding, req, status):
             rule = "guard:deputy.binding_mismatch" if lock.role == "deputy" else "guard:host.branch_protect"
             return _host_denial(reason, rule)
+        if lock.role == "squad_lead" and subcommand == "review":
+            if status.registered is not True:
+                return _host_denial("Missing registered branch binding.", "guard:host.branch_protect")
+            if status.base_ref != MAIN_REF:
+                return _host_denial("Formal review requires a main-based branch.", "guard:host.bbx_role_denied")
         if lock.role == "squad_lead" and subcommand in ("delegate", "merge-branch"):
             if not _lead_delegation_allowed(subcommand, args, lock, status, binding):
                 return _host_denial("Operation requires an owned delegation.", "guard:host.bbx_role_denied")

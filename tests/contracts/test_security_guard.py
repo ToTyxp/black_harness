@@ -838,6 +838,15 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             self.assert_bbx("allow", command, {**self.base, **args}, login=self.deputy)
             self.assert_bbx("deny", command, {**self.base, **args, "branch": "feat/x--dep-ui"}, login=self.deputy)
 
+    def test_subbranch_squad_lead_cannot_invoke_formal_review(self):
+        review = {"repo": str(self.repo), "branch": "feat/topic"}
+        self.assert_bbx("allow", "review", review, login=self.lock)
+        self.parent = replace(self.parent, base_ref="refs/heads/feat/trunk")
+        self.assert_bbx("deny", "review", review, login=self.lock, rule="guard:host.bbx_role_denied")
+        self.assert_bbx("allow", "review", review, login="Root")
+        self.parent = replace(self.parent, registered=False, base_ref="refs/heads/main")
+        self.assert_bbx("deny", "review", review, login=self.lock, rule="guard:host.branch_protect")
+
     def test_deputy_submit_inspects_all_inline_scopes_and_protection(self):
         for allowed, rule in (
             (["src/ui.py", "src2/a"], "outside_allow"), (["**"], "outside_allow"),
