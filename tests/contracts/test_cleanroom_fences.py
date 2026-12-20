@@ -123,6 +123,21 @@ class CleanroomFenceTests(unittest.TestCase):
         issue, = check_hardcoding_ssot.scan_repository(root)
         self.assertIn("cannot scan source", issue.invariant)
 
+    def test_pool_and_denied_subpath_policy_fields(self):
+        file = "boxes/example/tool.py"
+        budgets = ("max_threads", "max_depth", "max_active_turns", "max_active_write_turns")
+        for key in budgets:
+            with self.subTest(budget=key):
+                issue, = check_hardcoding_ssot.findings(file, f"{key.upper()} = 2 * 6")
+                self.assertIn(key, issue.invariant)
+        for key in (*budgets, "pool", "non_coordinator_denied_subpaths"):
+            with self.subTest(field=key):
+                issue, = check_hardcoding_ssot.findings(file, f"policy.get('{key}', None)")
+                self.assertIn(key, issue.invariant)
+        self.assertTrue(list(check_hardcoding_ssot.findings(file, "value = policy.pool or defaults")))
+        self.assertTrue(list(check_hardcoding_ssot.findings(file, "if policy.get('max_depth') or 1: pass")))
+        self.assertFalse(list(check_hardcoding_ssot.findings(file, "if args.pool or args.repo is None: pass")))
+
     def test_hardcoding_fence_rejects_silent_catches_and_raw_diagnostics(self):
         for file in ("boxes/observer_ui/core.mjs", "boxes/observer_ui/app.js"):
             with self.subTest(file=file):

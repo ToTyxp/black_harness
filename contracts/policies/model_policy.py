@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping, cast
@@ -24,10 +24,19 @@ class RoleTurnPolicy:
 
 
 @dataclass(frozen=True)
+class PoolConcurrencyPolicy:
+    max_threads: int
+    max_depth: int
+    max_active_turns: int
+    max_active_write_turns: int
+
+
+@dataclass(frozen=True)
 class ModelPolicy:
     reasoning_efforts: tuple[str, ...]
     service_tiers: tuple[str, ...]
     timeouts: Mapping[str, float]
+    pool: PoolConcurrencyPolicy
     roles: Mapping[str, RoleTurnPolicy]
 
 
@@ -38,7 +47,7 @@ def _model(value: str | None) -> str | None:
 def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     data = loads_strict(path.read_bytes())
     check_keys(data, {"schema_version", "reasoning_efforts", "worker_max_effort",
-                      "timeouts", "service_tiers", "service_tier_preference", "roles"}, "model policy root")
+                      "timeouts", "pool", "service_tiers", "service_tier_preference", "roles"}, "model policy root")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("Unsupported model policy schema_version")
     # The wire vocabulary and escalation order are fixed by the protocol.
@@ -56,6 +65,14 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
             raise ValueError(f"Invalid timeouts.{key}: {value!r}")
         timeouts[key] = float(value)
+
+    raw_pool = check_keys(data["pool"], {f.name for f in fields(PoolConcurrencyPolicy)}, "model policy pool")
+    for key, value in raw_pool.items():
+        if type(value) is not int or value < 1:
+            raise ValueError(f"Invalid pool.{key}: expected positive integer")
+    pool = PoolConcurrencyPolicy(**raw_pool)
+    if pool.max_active_write_turns > pool.max_active_turns:
+        raise ValueError("pool.max_active_write_turns exceeds pool.max_active_turns")
 
     if data["service_tiers"] != ["ultrafast", "fast", "default", "flex"]:
         raise ValueError("Invalid service_tiers")
@@ -76,7 +93,7 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         if role == "plan_audit" and model is None:
             raise ValueError(f"Missing {role} model")
         roles[role] = RoleTurnPolicy(model, effort, allowed, preference)
-    return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), MappingProxyType(roles))
+    return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), pool, MappingProxyType(roles))
 
 
 _POLICY = load_model_policy()
@@ -84,6 +101,10 @@ VALID_REASONING_EFFORTS = _POLICY.reasoning_efforts
 VALID_SERVICE_TIERS = _POLICY.service_tiers
 DEFAULT_TURN_TIMEOUT_SEC = _POLICY.timeouts["turn_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]
+
+
+def get_pool_policy() -> PoolConcurrencyPolicy:
+    return _POLICY.pool
 
 
 def get_role_policy(role: str) -> RoleTurnPolicy:

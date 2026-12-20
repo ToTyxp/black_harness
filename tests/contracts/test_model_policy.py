@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from contracts.policies.model_policy import (
     MODEL_POLICY_PATH, escalate_role_effort, get_role_policy, load_model_policy, resolve_role_turn_policy,
-    validate_role_effort,
+    PoolConcurrencyPolicy, get_pool_policy, validate_role_effort,
     DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS,
     VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS,
 )
@@ -15,6 +15,34 @@ from contracts.ports.runner_contract import escalate_effort, resolve_worker_effo
 
 
 class ModelPolicyTests(unittest.TestCase):
+    def test_pool_defaults_and_equal_limits(self):
+        self.assertEqual(get_pool_policy(), PoolConcurrencyPolicy(
+            max_threads=12, max_depth=1, max_active_turns=16, max_active_write_turns=12,
+        ))
+        data = json.loads(MODEL_POLICY_PATH.read_bytes())
+        data["pool"]["max_active_turns"] = data["pool"]["max_active_write_turns"]
+        path = Path(self.enterContext(TemporaryDirectory())) / "model-policy.json"
+        path.write_text(json.dumps(data))
+        self.assertEqual(load_model_policy(path).pool, PoolConcurrencyPolicy(**data["pool"]))
+
+    def test_pool_requires_all_positive_integer_limits(self):
+        data = json.loads(MODEL_POLICY_PATH.read_bytes())
+        pool = data.pop("pool")
+        path = Path(self.enterContext(TemporaryDirectory())) / "model-policy.json"
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "pool"):
+            load_model_policy(path)
+        invalid = [None, {**pool, "extra": 1}, {**pool, "max_active_turns": 1}]
+        for key in pool:
+            missing = pool.copy()
+            del missing[key]
+            invalid.append(missing)
+            invalid.extend({**pool, key: bad} for bad in (True, 0, -1, 1.0, "1", None))
+        for value in invalid:
+            with self.subTest(pool=value), self.assertRaisesRegex(ValueError, "pool"):
+                path.write_text(json.dumps({**data, "pool": value}))
+                load_model_policy(path)
+
     def test_role_defaults_and_explicit_overrides(self):
         for role, model, effort in (
             ("worker", None, "medium"),

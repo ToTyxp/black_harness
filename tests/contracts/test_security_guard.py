@@ -30,6 +30,27 @@ from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 
 
+class GuardPathsTests(unittest.TestCase):
+    def test_non_coordinator_denied_subpaths(self):
+        self.assertEqual(get_guard_policy().paths.non_coordinator_denied_subpaths, ((".system_generated", "logs"),))
+        path = Path(self.enterContext(TemporaryDirectory())) / "policy.json"
+        policy = json.loads(GUARD_POLICY_PATH.read_bytes())
+        field = "non_coordinator_denied_subpaths"
+        del policy["paths"][field]
+        path.write_text(json.dumps(policy))
+        with self.assertRaisesRegex(ValueError, field):
+            load_guard_policy(path)
+        for value in (None, [], "logs", ["logs"], [[]], [[1]], [[""]], [["."]], [[".."]],
+                      [["a/b"]], [["a\\b"]], [["logs"], ["a\x00b"]]):
+            policy["paths"][field] = value
+            path.write_text(json.dumps(policy))
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, field):
+                load_guard_policy(path)
+        policy["paths"][field] = [["Logs"], ["a", "a"]]
+        path.write_text(json.dumps(policy))
+        self.assertEqual(load_guard_policy(path).paths.non_coordinator_denied_subpaths, (("logs",), ("a", "a")))
+
+
 class GuardLimitsTests(unittest.TestCase):
     def test_limits_require_exact_positive_integers(self):
         path = Path(self.enterContext(TemporaryDirectory())) / "policy.json"

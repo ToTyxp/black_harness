@@ -20,6 +20,7 @@
     ],
     "runs_root": "~/.gemini-codex-runs",
     "worker_readonly_roots": ["~/.gemini/antigravity/brain"],
+    "non_coordinator_denied_subpaths": [[".system_generated", "logs"]],
     "worker_denied_roots": [
       "~/.codex/auth.json",
       "~/.gemini/antigravity/daemon",

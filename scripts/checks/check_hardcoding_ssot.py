@@ -24,11 +24,13 @@ _EXITS = {protocol.TURN_TIMEOUT_EXIT_CODE, protocol.TEMP_FAILURE_EXIT_CODE}
 _MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
 _HOTSPOT_BUDGETS = {"max_file_lines", "max_function_cc", "max_items"}
 _BUDGETS = _HOTSPOT_BUDGETS | {
+    "max_threads", "max_depth", "max_active_turns", "max_active_write_turns",
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
     "window_rounds", "branch_max_rounds", "auto_multi_agent_min_files", "auto_multi_agent_min_children",
     "timeout_sec", "default_turn_timeout_sec", "model_catalog_timeout_sec",
 }
 _POLICY_FIELDS = _BUDGETS | {
+    "pool", "non_coordinator_denied_subpaths",
     "timeouts", "repair_budget", "limits", "worker_max_effort", "service_tier_preference",
     "reasoning_efforts", "service_tiers", "full_suite_gate_commands", "forbid_redundant_tests_when_full_suite",
     "blocking_severities", "required_fields", "hotspot_advisory",
@@ -101,7 +103,7 @@ def _layout(value, parent):
                    for t in _targets(parent)))
 
 
-def _policy_default(node, constants):
+def _policy_default(node, constants, parent):
     if isinstance(node, ast.Call):
         name = _name(node.func)
         args = node.args[1:] if name == "getattr" else node.args
@@ -112,6 +114,10 @@ def _policy_default(node, constants):
             if key in _POLICY_FIELDS:
                 return key
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        # A condition such as "if args.pool or args.repo is None" selects no default value.
+        if (isinstance(parent, (ast.If, ast.While, ast.IfExp)) and parent.test is node
+                and len(node.values) == 2 and isinstance(node.values[1], ast.Compare)):
+            return
         for item in node.values[:-1]:
             key = _name(item)
             if isinstance(item, ast.Subscript):
@@ -131,7 +137,7 @@ def _python_findings(file, source):
             if isinstance(target, ast.Name):
                 constants[target.id] = _fold(stmt.value, constants)
     for node, parent in parents.items():
-        if key := _policy_default(node, constants):
+        if key := _policy_default(node, constants, parent):
             yield Finding(file, node.lineno, f"hardcoded policy default for {key}", "use the validated policy field")
         if not isinstance(node, (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp)):
             continue

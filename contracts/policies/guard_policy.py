@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, Literal, Mapping, Optional, Tuple
 
 from contracts.primitives.json_strict import loads_strict
+from contracts.primitives.path_rules import fold
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 
 SandboxMode = Literal["readonly", "cow", "worktree"]
@@ -33,6 +34,7 @@ class GuardPathsPolicy:
     runs_root: str
     worker_readonly_roots: Tuple[str, ...]
     worker_denied_roots: Tuple[str, ...]
+    non_coordinator_denied_subpaths: Tuple[Tuple[str, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,21 @@ def _access_value(value: Any, field_name: str) -> SandboxAccess:
     return value  # type: ignore[return-value]
 
 
+def _denied_subpaths(value: Any) -> Tuple[Tuple[str, ...], ...]:
+    field = "guard policy paths.non_coordinator_denied_subpaths"
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"Invalid {field}: expected non-empty list")
+    paths = []
+    for parts in value:
+        if not isinstance(parts, list) or not parts:
+            raise ValueError(f"Invalid {field}: expected non-empty path")
+        path = tuple(fold(non_empty_str(part, field)) for part in parts)
+        if any(part in (".", "..") or "/" in part or "\\" in part for part in path):
+            raise ValueError(f"Invalid {field}: expected path segments")
+        paths.append(path)
+    return tuple(paths)
+
+
 def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
     try:
         data = loads_strict(path.read_bytes())
@@ -141,6 +158,7 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
             "runs_root",
             "worker_readonly_roots",
             "worker_denied_roots",
+            "non_coordinator_denied_subpaths",
         },
         "guard policy paths",
     )
@@ -154,6 +172,7 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
         runs_root=non_empty_str(raw_paths["runs_root"], "guard policy paths.runs_root"),
         worker_readonly_roots=str_tuple(raw_paths["worker_readonly_roots"], "guard policy paths.worker_readonly_roots"),
         worker_denied_roots=str_tuple(raw_paths["worker_denied_roots"], "guard policy paths.worker_denied_roots"),
+        non_coordinator_denied_subpaths=_denied_subpaths(raw_paths["non_coordinator_denied_subpaths"]),
     )
 
     raw_confirm = check_keys(
