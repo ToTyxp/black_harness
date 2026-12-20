@@ -319,6 +319,7 @@ class MergeReceipt:
     delegation_id: Optional[str] = None
     delegation_generation: Optional[int] = None
     takeover: Optional[bool] = None
+    hotspot_advisories: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.run_ids, tuple) or not all(isinstance(run, str) for run in self.run_ids):
@@ -352,6 +353,7 @@ class MergeConfirmation:
     verified_sha: CommitOid
     diff_stat: str
     cleanup: bool
+    hotspot_advisories: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

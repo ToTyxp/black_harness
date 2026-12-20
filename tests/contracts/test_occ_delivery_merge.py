@@ -37,6 +37,22 @@ class OccDeliveryMergeExam(OccTestBase):
             _delivery._check_landing_protection(self.repo, {}, prepared, ("src/?.py",))
         self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
 
+    def test_main_advisories_only_cover_changed_sources_and_stay_in_memory(self):
+        (self.repo / "boxes").mkdir()
+        (self.repo / "boxes/unchanged.py").write_text("# line\n" * 600)
+        commit_paths(self.repo, "Existing source", "boxes")
+        engine = WorktreeOccEngine(self.edit_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (child / "boxes/changed.py").write_text("# line\n" * 501)
+        commit_paths(child, "Change source", "boxes")
+        self.approve_delivery(engine)
+        verified = _git.head(child)
+        receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        self.assertEqual(receipt.hotspot_advisories, ("boxes/changed.py (501 lines)",))
+        self.assertEqual(_git.head(self.repo), verified)
+        self.assertNotIn("hotspot_advisories", Path(receipt.merge_record).read_text())
+
     def test_landing_and_merge_recover_after_reference_publication(self):
         engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "recover")

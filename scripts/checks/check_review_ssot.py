@@ -240,6 +240,9 @@ def _builder_findings(tree):
 
 
 def _prompt_findings(prompt):
+    if re.search(r"\b(?:max_file_lines|max_function_cc|hotspot_advisory\.max_items)\b"
+                 r"|(?:行数|\bCC|圈复杂度)\s*(?:>=?|≥|超过)\s*\d+|(?:>=?|≥|超过)\s*\d+\s*行", prompt):
+        yield Finding(_PROMPT, 1, "duplicate hotspot_advisory threshold", _POLICY_FIX)
     for field, clause in (
         ("multi_agent", r"multi_agent\s*==\s*true[^\n]*Map-Reduce"),
         ("diff_range", r"git diff <scope\.diff_range> --"),

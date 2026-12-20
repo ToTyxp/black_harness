@@ -8,13 +8,92 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
 from contracts.primitives.atomic_io import file_lock, write_bytes_atomic, write_json_atomic
 from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
     loads_strict,
 )
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
+from contracts.primitives.source_metrics import collect_hotspot_advisories
 from vocab import BbxError
+
+
+class HotspotTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def write(self, name, source):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        return name
+
+    def test_policy_requires_exact_keys_and_positive_integers(self):
+        policy = loads_strict(REVIEW_POLICY_PATH.read_bytes())
+        preflight = policy["preflight"]
+        valid = preflight.pop("hotspot_advisory")
+        path = self.root / "policy.json"
+        path.write_bytes(dumps_bytes_strict(policy))
+        with self.assertRaises(ValueError):
+            load_review_policy(path)
+        for key in valid:
+            missing = valid.copy()
+            del missing[key]
+            for invalid in (missing, dict(valid, extra=1), *({**valid, key: v} for v in (True, 0, -1, 1.5, "2"))):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    preflight["hotspot_advisory"] = invalid
+                    path.write_bytes(dumps_bytes_strict(policy))
+                    load_review_policy(path)
+        preflight["hotspot_advisory"] = dict.fromkeys(valid, 7)
+        path.write_bytes(dumps_bytes_strict(policy))
+        self.assertEqual(vars(load_review_policy(path).preflight.hotspot_advisory), preflight["hotspot_advisory"])
+
+    def test_function_scopes_and_strict_thresholds(self):
+        name = self.write("boxes/example.py", """def outer():
+    if ready: return
+    async def inner():
+        async for item in items:
+            for x in item:
+                while x:
+                    try:
+                        if a and b and c: return x if y else z
+                    except Error: break
+""")
+        for limit, expected in ((9, ()), (8, ("boxes/example.py (9 lines, max CC=9 in inner)",))):
+            self.assertEqual(collect_hotspot_advisories(
+                self.root, [name], max_file_lines=9, max_function_cc=limit, max_items=1,
+            ), expected)
+
+    def test_rank_limit_dedup_and_parse_failure(self):
+        changed = [
+            self.write("scripts/a.sh", "x\n" * 6),
+            self.write("contracts/b.js", "x\n" * 6),
+            self.write("assembly/c.mjs", "x\n" * 5),
+            self.write("vocab/broken.py", "def (\n" * 7),
+            self.write("boxes/f.py", "def f(): return a or b or c or d\n"),
+        ]
+        for names in (changed, list(reversed(changed)) + changed):
+            self.assertEqual(collect_hotspot_advisories(
+                self.root, names, max_file_lines=4, max_function_cc=2, max_items=4,
+            ), ("boxes/f.py (1 line, max CC=4 in f)", "vocab/broken.py (7 lines)",
+                "contracts/b.js (6 lines)", "scripts/a.sh (6 lines)"))
+
+    def test_only_changed_regular_production_sources(self):
+        ignored = [self.write(name, "x\nx") for name in (
+            "tests/a.py", "boxes/tests/a.js", "scripts/a.generated.mjs", "assembly/a.txt", "other/a.py",
+        )]
+        unchanged = self.write("boxes/unchanged.py", "x\nx")
+        (self.root / "boxes/link.py").symlink_to(self.root / unchanged)
+        (self.root / "boxes/alias").symlink_to(self.root / "other")
+        (self.root / "boxes/unreadable.py").write_bytes(b"\xff\n\xff")
+        ignored.extend(["boxes/link.py", "boxes/alias/a.py", "boxes/../other/a.py", "boxes/unreadable.py",
+                        "boxes/deleted.py", str(self.root / unchanged)])
+        self.assertEqual(collect_hotspot_advisories(
+            self.root, ignored, max_file_lines=1, max_function_cc=1, max_items=3,
+        ), ())
 
 
 class StrictJsonTests(unittest.TestCase):

@@ -444,6 +444,7 @@ def _assembly(files, ports, types, issues, receipts, returns):
 
 _LITERALS = re.compile(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*(["'][^"'\n]+["'])\s*;""")
 _LAUNCH = re.compile(r"\b(exec(?:File)?|spawn|fork|queryJSON)(?:Sync|Async)?\s*\(\s*([^,\n]+)")
+_STATUS_ARGS = re.compile(r"""\s*,\s*\[\s*(?:'status'|"status")\s*(?=,|\])""")
 _BBX_PATH = re.compile(r"""["'`](?:[^"'`]*/)?bbx["'`]""")
 _BBX_NAME = re.compile(r"(?:bin|(?:resolve)?(?:bbx|runtime)(?:Bin|Path)?(?:\(\))?|process\.env\.BBX_RUNTIME_BIN)", re.I)
 
@@ -456,6 +457,10 @@ def _observer_launches(file, source):
             continue
         command = literals.get(command, command)
         if _BBX_PATH.fullmatch(command) or _BBX_NAME.fullmatch(command):
+            if not _STATUS_ARGS.match(source, match.end()):
+                yield Finding(file, source.count("\n", 0, match.start()) + 1,
+                              "observer must invoke 'bbx status' read-only subcommand only",
+                              "pass ['status', ...args] to bbx")
             continue
         yield Finding(file, source.count("\n", 0, match.start()) + 1,
                       f"observer launches {command}", "invoke bbx status only")

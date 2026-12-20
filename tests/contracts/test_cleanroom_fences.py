@@ -407,6 +407,24 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertIn("core.mjs:2:", output.getvalue())
         self.assertIn("core.mjs:4:", output.getvalue())
 
+    def test_observer_requires_literal_status_as_first_bbx_argument(self) -> None:
+        root = self._handoff_root()
+        core = root / "boxes/observer_ui/sidecars/core.mjs"
+        core.parent.mkdir(parents=True)
+        core.write_text(
+            "const cli = '/bin/bbx';\n"
+            'spawn(cli, [\n  "status", ...args]);\n'
+            "execFile('bbx', ['merge-main', 'status']);\n"
+            "execFileAsync(runtimeBin(), args);\n"
+            "spawn(cli, []);\n"
+            "spawnSync(bin, [command]);\n"
+            "execFile(bin, ['status' + suffix]);\n"
+        )
+        issues = check_handoff_contracts.scan_repository(root)
+        self.assertEqual([issue.line for issue in issues], [4, 5, 6, 7, 8])
+        for issue in issues:
+            self.assertIn("observer must invoke 'bbx status'", issue.invariant)
+
     def _review_root(self) -> Path:
         root = self._boundary_root()
         for relative in ("review-policy.json", "contracts/ports/review_contract.py",
@@ -621,6 +639,67 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertCountEqual([issue.file for issue in issues],
                               [f"contracts/{name}/example.py" for name in ("primitives", "policies", "ports")])
 
+    def test_dynamic_imports_follow_layer_and_box_boundaries(self) -> None:
+        root = self._boundary_root()
+        (root / "boxes/sample").mkdir()
+        cases = {
+            "vocab/sample.py": ("json", "contracts.primitives"),
+            "contracts/primitives/sample.py": ("vocab", "contracts.policies"),
+            "contracts/policies/sample.py": ("contracts.primitives", "contracts.cli"),
+            "contracts/ports/sample.py": ("contracts.policies", "contracts.cli"),
+            "contracts/cli/sample.py": ("contracts.ports", "boxes.sample"),
+            "boxes/sample/core.py": ("boxes.sample.helper", "boxes.other"),
+            "assembly/sample.py": ("boxes.sample", "external_package"),
+        }
+        for file, (allowed, forbidden) in cases.items():
+            (root / file).write_text(
+                "import importlib\n"
+                "from importlib import import_module as load\n"
+                f"load({allowed!r})\n"
+                f"importlib.import_module({forbidden!r})\n"
+                f"__import__(name={forbidden!r})\n"
+                "load(target)\n"
+            )
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual([(issue.file, issue.line) for issue in issues],
+                              [(file, line) for file in cases for line in (4, 5, 6)])
+
+    def test_extensionless_python_hooks_follow_box_boundaries(self) -> None:
+        root = self._boundary_root()
+        hooks = root / "boxes/worktree_occ/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "rules.py").write_text("def check(): pass\n")
+        header = "#!/usr/bin/env python3\nfrom rules import check\nimport importlib\n"
+        (hooks / "pre-commit").write_text(header + "importlib.import_module('rules')\n")
+        (hooks / "commit-msg").write_text(header + "__import__('boxes.worktree_occ.hooks.rules')\n")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        (hooks / "pre-commit").write_text(header + "importlib.import_module('boxes.other')\n")
+        (hooks / "commit-msg").write_text(header + "__import__('boxes.other')\n")
+        self.assertCountEqual(
+            [(issue.file, issue.line, issue.invariant) for issue in check_box_boundaries.scan_repository(root)],
+            [(f"boxes/worktree_occ/hooks/{hook}", 4, "box 'worktree_occ' cannot import 'boxes.other'")
+             for hook in ("pre-commit", "commit-msg")],
+        )
+
+    def test_dynamic_fromlist_checks_contract_levels_and_unresolved_members(self) -> None:
+        root = self._boundary_root()
+        (root / "contracts/policies/sample.py").write_text(
+            "__import__('contracts', fromlist=['primitives', 'policies'])\n"
+            "__import__('contracts', None, None, ())\n"
+            "__import__('contracts', fromlist=['primitives', 'cli'])\n"
+            "__import__('contracts', None, None, ('ports',))\n"
+            "__import__('contracts', fromlist=members)\n"
+            "__import__('contracts', None, None, ['primitives', member])\n"
+        )
+        self.assertCountEqual(
+            [(issue.line, issue.invariant) for issue in check_box_boundaries.scan_repository(root)],
+            [(3, "contracts/policies/ cannot import 'contracts.cli'"),
+             (4, "contracts/policies/ cannot import 'contracts.ports'"),
+             (5, "contracts/ cannot import '<unresolved dynamic import>'"),
+             (6, "contracts/ cannot import '<unresolved dynamic import>'")],
+        )
+
     def test_box_boundaries_and_gates_catch_planted_violations(self) -> None:
         self.assertEqual(check_box_boundaries.scan_repository(ROOT), [])
         with TemporaryDirectory() as tmp:
@@ -759,6 +838,42 @@ class CleanroomFenceTests(unittest.TestCase):
             [(item.file, item.line, item.invariant) for item in issues],
             [("publish.sh", 5, "forbidden retired import 'contracts.atlas_contract'")],
         )
+
+    def test_shell_python_heredocs_follow_layer_boundaries(self) -> None:
+        root = self._boundary_root()
+        hooks = root / "boxes/sample/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "helper.py").touch()
+        cases = {
+            "vocab/run.sh": ("json", "contracts.ports"),
+            "contracts/policies/run.sh": ("contracts.primitives", "contracts.cli"),
+            "boxes/sample/hooks/run": ("helper", "boxes.other"),
+            "assembly/run.sh": ("boxes.sample", "external_package"),
+        }
+        for file, (allowed, forbidden) in cases.items():
+            (root / file).write_text(
+                "#!/bin/sh\npython3 - <<'PY'\nimport importlib\n"
+                f"__import__({allowed!r})\n"
+                f"importlib.import_module({forbidden!r})\n"
+                "__import__(target)\nPY\n"
+            )
+        self.assertCountEqual(
+            [(issue.file, issue.line) for issue in check_box_boundaries.scan_repository(root)],
+            [(file, line) for file in cases for line in (5, 6)],
+        )
+
+    def test_shell_python_heredocs_do_not_count_as_modules(self) -> None:
+        root = self._boundary_root()
+        (root / "vocab/sample.py").unlink()
+        (root / "vocab/run.sh").write_text("python3 - <<'PY'\nimport json\nPY\n")
+        issue, = check_box_boundaries.scan_repository(root)
+        self.assertEqual(issue.invariant, "zero Python modules scanned across V10 layers")
+
+        box = root / "boxes/sample"
+        box.mkdir()
+        (box / "helper.py").touch()
+        (box / "run.sh").write_text("python3 - <<'PY'\ndef run():\n    import helper\nPY\n")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
 
     def test_boundary_fence_checks_tab_stripped_heredocs_in_extensionless_shell(self) -> None:
         root = self._boundary_root()

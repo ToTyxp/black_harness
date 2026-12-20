@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 from time import monotonic
 
+from contracts.policies.review_policy import get_review_policy
 from contracts.ports.worktree_contract import BranchInstanceSnapshot, MergedChildRecord, MergeConfirmation
 from contracts.primitives.path_rules import fold, is_metadata_path, matches_path_globs
+from contracts.primitives.source_metrics import collect_hotspot_advisories
 from vocab import MERGES_SUBDIR, HEADS_PREFIX, BbxError, parse_commit_oid, parse_run_id, short_branch_name
 
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
@@ -69,7 +71,7 @@ def _require_parent_clear(state, dest, delegation):
 def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbranch, confirm=None, takeover=False):
     target = child_ref(branch)
     verified = parse_commit_oid(verified_sha, phase="merge")
-    approved = gated = None
+    approved = confirmation = gated = None
     gate_ms = 0
     while True:
         with state.policy_lock(), ExitStack() as locks:
@@ -117,7 +119,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
             if approved is not None and approved != snapshot:
                 raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)
             result = _merge_into(repo, state, target, dest, verified, runs, paths=paths, cleanup=cleanup,
-                                 snapshot=snapshot, confirmed=approved is not None, gated=gated, gate_ms=gate_ms,
+                                 snapshot=snapshot, confirmation=confirmation, gated=gated, gate_ms=gate_ms,
                                  delegation=delegation, takeover=takeover)
             if not isinstance(result, (MergeConfirmation, _ChildGate)):
                 if takeover:
@@ -135,7 +137,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
             continue
         if confirm is None or confirm(result) is not True:
             raise BbxError("merge", "MERGE_CONFIRMATION_REQUIRED", target)
-        approved = snapshot
+        approved, confirmation = snapshot, result
 
 
 def _merge_records(records, target, identity, verified, tip):
@@ -376,7 +378,7 @@ def _dispositions(repo, state, runs, identity, verified):
     return dispositions
 
 
-def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup, snapshot, confirmed, gated, gate_ms,
+def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup, snapshot, confirmation, gated, gate_ms,
                 delegation, takeover):
     path, pending_path, previous, pending = paths
     cleanup = cleanup or bool(pending and pending.get("cleanup"))
@@ -408,6 +410,7 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         raise BbxError("merge", "CHILD_WORKTREE_REQUIRED", target)
     identity = snapshot.instance_id
     after = verified
+    advisories = ()
     if subbranch:
         parent = _registered_parent(repo, state, snapshot, dest_ref)
         request = _ChildGate(snapshot, parent, child_wt, verified, current)
@@ -420,11 +423,19 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         if not g.ancestor(repo, current, verified):
             raise BbxError("merge", "NON_FAST_FORWARD", verified)
         accepted = _require_delivery_review(repo, snapshot, verified, current)
-        if snapshot.coordinator == "codex" and not confirmed:
+        if confirmation is None:
+            policy = get_review_policy().preflight.hotspot_advisory
+            advisories = collect_hotspot_advisories(
+                child_wt, g.diff_paths(repo, current, verified), max_file_lines=policy.max_file_lines,
+                max_function_cc=policy.max_function_cc, max_items=policy.max_items,
+            )
+        else:
+            advisories = confirmation.hotspot_advisories
+        if snapshot.coordinator == "codex" and confirmation is None:
             checkout = g.checkout_for_update(repo, dest_ref, required=True)
             g.needs_checkout_update(checkout, dest_ref, current, verified, recovering=bool(pending))
             return MergeConfirmation(repo, short_branch_name(target), identity, snapshot.contract_version,
-                                     current, verified, accepted.diff_stat, cleanup)
+                                     current, verified, accepted.diff_stat, cleanup, hotspot_advisories=advisories)
 
     dispositions = _dispositions(repo, state, runs, identity, verified)
     record = {"target_ref": target, "instance_id": identity, "main_before": current,
@@ -444,4 +455,5 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
               record=lambda: write_json(pending_path, {**record, "cleanup": cleanup}))
     if subbranch:
         timing["cas_checkout_ms"] = _elapsed_ms(started)
-    return _finish_merge(repo, state, path, pending_path, record, cleanup=cleanup)
+    receipt = _finish_merge(repo, state, path, pending_path, record, cleanup=cleanup)
+    return replace(receipt, hotspot_advisories=advisories) if advisories else receipt

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce single ownership of strict JSON, atomic replacement, paths and runtime environment."""
+"""Enforce single ownership of strict JSON, atomic replacement, paths, runtime environment and source metrics."""
 
 import argparse
 import ast
@@ -18,6 +18,7 @@ JSON_OWNER = "contracts/primitives/json_strict.py"
 ATOMIC_OWNER = "contracts/primitives/atomic_io.py"
 PATH_OWNER = "contracts/primitives/path_rules.py"
 ENV_OWNER = "contracts/primitives/runtime_env.py"
+METRICS_OWNER = "contracts/primitives/source_metrics.py"
 _PATH_ALGORITHMS = {
     "compile_scope", "allows_path", "scope_contains", "strict_shrink", "write_scopes_overlap",
     "conflicts_path", "matches_path_globs", "matches_protected_globs", "wildcard", "common_leaf",
@@ -198,8 +199,10 @@ def findings(file, source, offset=0, *, callers=None, report=True):
             modules = [node.module]
             if node.module in {"glob", "pathlib"} and any(alias.name == "fnmatch" for alias in node.names):
                 modules.append("fnmatch")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and file != PATH_OWNER:
-            if _path_engine(node):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if file != METRICS_OWNER and node.name.lstrip("_") in {"collect_hotspot_advisories", "peak_function_cc"}:
+                yield Finding(file, offset + node.lineno, f"duplicate source metric {node.name}", f"use {METRICS_OWNER}")
+            if file != PATH_OWNER and _path_engine(node):
                 yield Finding(file, offset + node.lineno, f"duplicate path algorithm {node.name}", f"use {PATH_OWNER}")
         elif isinstance(node, ast.Call):
             name = boundaries._call_name(node.func, aliases)

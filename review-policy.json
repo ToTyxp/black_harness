@@ -8,6 +8,11 @@
     "protect_violation": "block",
     "conflict_markers": "block",
     "whitespace_issues": "warn",
+    "hotspot_advisory": {
+      "max_file_lines": 500,
+      "max_function_cc": 30,
+      "max_items": 5
+    },
     "full_suite_gate_commands": ["make check"],
     "forbid_redundant_tests_when_full_suite": true
   },

@@ -22,7 +22,8 @@ _DIRECTORIES = {value for name, value in vars(protocol).items() if name.endswith
 _FILES = {protocol.APPROVAL_POLICY_FILENAME, protocol.POLICY_LOCK_FILE}
 _EXITS = {protocol.TURN_TIMEOUT_EXIT_CODE, protocol.TEMP_FAILURE_EXIT_CODE}
 _MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
-_BUDGETS = {
+_HOTSPOT_BUDGETS = {"max_file_lines", "max_function_cc", "max_items"}
+_BUDGETS = _HOTSPOT_BUDGETS | {
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
     "window_rounds", "branch_max_rounds", "auto_multi_agent_min_files", "auto_multi_agent_min_children",
     "timeout_sec", "default_turn_timeout_sec", "model_catalog_timeout_sec",
@@ -30,7 +31,7 @@ _BUDGETS = {
 _POLICY_FIELDS = _BUDGETS | {
     "timeouts", "repair_budget", "limits", "worker_max_effort", "service_tier_preference",
     "reasoning_efforts", "service_tiers", "full_suite_gate_commands", "forbid_redundant_tests_when_full_suite",
-    "blocking_severities", "required_fields",
+    "blocking_severities", "required_fields", "hotspot_advisory",
 }
 _OPERATORS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -142,6 +143,8 @@ def _python_findings(file, source):
             parent = parents[parent]
         if isinstance(parent, ast.keyword) and parent.arg == "name":
             parent = parents[parent]
+        if isinstance(parent, ast.keyword) and parent.arg in _HOTSPOT_BUDGETS:
+            targets.add(parent.arg)
         fields = {key.lower() for key in targets} & _BUDGETS
         if value == _MAX_BLOB_BYTES or fields and type(value) in (int, float):
             field = "max_blob_bytes" if value == _MAX_BLOB_BYTES else min(fields)
