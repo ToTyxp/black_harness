@@ -14,6 +14,7 @@ import signal
 import sys
 import time
 
+from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, PoolBinding, StopConfirmation
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
@@ -111,6 +112,9 @@ class Pool(PoolCatalog):
         self.default_model = None
         self.pool_instance_id = secrets.token_hex(16)
         self.turns: dict[Turn, asyncio.Task] = {}
+        self._limits = get_pool_policy()
+        self._waiting: dict[asyncio.Future, bool] = {}
+        self._slots: dict[asyncio.Future, bool] = {}
         # Reserve before the catalog await. Retain only immutable stop evidence after detach.
         self.bindings: dict[tuple[str, int], Turn | StoppedTurn | None] = {}
         self.recent = {}
@@ -123,6 +127,23 @@ class Pool(PoolCatalog):
     def stop(self) -> None:
         self.stopping = True
         self.changed.set()
+        for ready in self._waiting:
+            if not ready.done():
+                ready.set_result(None)
+
+    def _admit_waiters(self) -> None:
+        # Reserve before waking so concurrent releases cannot grant the same slot twice.
+        if self.stopping or self.app.reader.done() or len(self._slots) >= self._limits.max_active_turns:
+            return
+        writes = sum(self._slots.values())
+        for ready, is_write in tuple(self._waiting.items()):
+            if len(self._slots) >= self._limits.max_active_turns:
+                break
+            if is_write and writes >= self._limits.max_active_write_turns:
+                continue
+            self._slots[ready] = self._waiting.pop(ready)
+            writes += is_write
+            ready.set_result(None)
 
     def _stop_app(self) -> None:
         self.stop()
@@ -272,6 +293,30 @@ class Pool(PoolCatalog):
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )
+        replies = asyncio.create_task(connection.receive())
+        ready = asyncio.get_running_loop().create_future()
+        self._waiting[ready] = turn_request.get("sandbox") == "worktree"
+        try:
+            self._admit_waiters()
+            await asyncio.wait((ready, replies, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
+            if replies.done():
+                return turn.result(130, "turn_cancelled")
+            if self.app.reader.done():
+                return turn.result(TEMP_FAILURE_EXIT_CODE, "app_server_error", "Codex app-server closed its stream")
+            if self.stopping:
+                return turn.result(TEMP_FAILURE_EXIT_CODE, "pool_draining")
+            return await self._execute_turn(turn, replies, key)
+        finally:
+            self._waiting.pop(ready, None)
+            self._slots.pop(ready, None)
+            self._admit_waiters()
+            if not replies.done():
+                replies.cancel()
+                await asyncio.gather(replies, return_exceptions=True)
+
+    async def _execute_turn(
+        self, turn: Turn, replies: asyncio.Task, key: tuple[str, int] | None,
+    ) -> dict | None:
         temporary = Path(turn.policy.turn_tmp) if turn.policy.turn_tmp else None
         if temporary is not None:
             try:
@@ -283,7 +328,6 @@ class Pool(PoolCatalog):
         self.turns[turn] = task
         if key is not None:
             self.bindings[key] = turn
-        replies = asyncio.create_task(connection.receive())
         result = None
         stopped = False
         try:

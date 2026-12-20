@@ -12,7 +12,7 @@ import stat
 import tomllib
 
 from contracts.policies.guard_policy import get_guard_policy
-from contracts.policies.model_policy import VALID_REASONING_EFFORTS
+from contracts.policies.model_policy import VALID_REASONING_EFFORTS, get_pool_policy
 from contracts.primitives.atomic_io import write_bytes_atomic
 from contracts.primitives.json_strict import dumps_bytes_strict, dumps_strict, loads_strict
 from contracts.primitives.runtime_env import clean_git_env, resolve_codex_bin, resolve_codex_home, resolve_loopback_proxy
@@ -190,7 +190,10 @@ def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ValueError("Expected a regular approval policy file")
             approval = file_digest(stream, "sha256").hexdigest()
-    payload = dumps_bytes_strict([str(source), native, denied_paths, approval], sort_keys=True)
+    pool = get_pool_policy()
+    payload = dumps_bytes_strict(
+        [str(source), native, denied_paths, approval, (pool.max_threads, pool.max_depth)], sort_keys=True,
+    )
     return sha256(payload).hexdigest()
 
 
@@ -278,10 +281,11 @@ def prepare_home(
         table = native.get(key)
         if isinstance(table, dict) and table:
             _emit_table(lines, (key,), table)
+    pool = get_pool_policy()
     lines.extend([
         "[agents]",
-        "max_threads = 4",
-        "max_depth = 1",
+        f"max_threads = {pool.max_threads}",
+        f"max_depth = {pool.max_depth}",
         "[analytics]",
         "enabled = false",
         "[skills.bundled]",

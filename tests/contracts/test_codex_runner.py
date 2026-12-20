@@ -21,7 +21,8 @@ from boxes.codex_runner._stops import record_start
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool, TurnConnection
 from boxes.codex_runner.home import (
-    child_environment, inherited_effort, models_cache_supports_preferred_tier, prepare_home, proxy_preflight,
+    child_environment, inherited_effort, models_cache_supports_preferred_tier, native_config_digest, prepare_home,
+    proxy_preflight,
 )
 from boxes.codex_runner.runner import _StartReport, _request, _result
 from boxes.codex_runner.transport import LineReader, check_cancelled
@@ -30,7 +31,7 @@ from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_stat
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ._state import State
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
-from contracts.policies.model_policy import VALID_REASONING_EFFORTS, resolve_role_turn_policy
+from contracts.policies.model_policy import VALID_REASONING_EFFORTS, get_pool_policy, resolve_role_turn_policy
 from contracts.ports.runner_contract import PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import (
@@ -344,7 +345,7 @@ class OfflineRunnerTests(unittest.TestCase):
             settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(settings["default_permissions"], "bbx_readonly")
             self.assertEqual(settings["shell_environment_policy"]["set"]["GIT_OPTIONAL_LOCKS"], "0")
-            self.assertEqual(settings["agents"], {"max_threads": 4, "max_depth": 1})
+            self.assertEqual(settings["agents"], {"max_threads": 12, "max_depth": 1})
             self.assertIsNone(inherited_effort(home))
             (source / "config.toml").write_text('model_reasoning_effort = "unsupported"\n', encoding="utf-8")
             with patch.dict(os.environ, {"CODEX_HOME": str(source)}):
@@ -356,6 +357,164 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(fs_map.get(str(root / ".ssh")), "none")
             for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups"):
                 self.assertEqual(fs_map.get(str(source / name)), "none")
+
+    def test_agent_limits_rotate_native_config(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_HOME": tmp}):
+            config = Path(tmp) / "runtime"
+            digest = native_config_digest(config, ())
+            for field in ("max_threads", "max_depth"):
+                policy = get_pool_policy()
+                changed = replace(policy, **{field: getattr(policy, field) + 1})
+                with patch("boxes.codex_runner.home.get_pool_policy", return_value=changed):
+                    self.assertNotEqual(native_config_digest(config, ()), digest)
+
+
+class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        limits = replace(get_pool_policy(), max_active_turns=2, max_active_write_turns=1)
+        with patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits):
+            self.pool = Pool(self.root, {}, {})
+        self.pool.app.reader = asyncio.get_running_loop().create_future()
+        self.addCleanup(self.pool.app.reader.cancel)
+        self.pool._ensure_model_catalog = AsyncMock()
+        self.started = asyncio.Queue()
+        self.release = {}
+
+        async def execute(turn, deadline):
+            name = turn.request["prompt"]
+            self.started.put_nowait(name)
+            await self.release[name].wait()
+            return turn.result(0)
+
+        self.enterContext(patch.object(Turn, "_run_with_tiers", execute))
+
+    async def submit(self, name, *, write=True, timeout=5):
+        cwd = str(self.root)
+        role, sandbox = ("worker", "worktree") if write else ("exec", "readonly")
+        request = TurnRequest(cwd, cwd, name, sandbox=sandbox, role=role, timeout_sec=timeout)
+        policy = sandbox_policy(TurnSandboxRequest(
+            role, sandbox, cwd, cwd, profile_name="bbx_turn_test",
+            turn_tmp=str(self.root / name) if write else None,
+        ))
+        self.release[name] = asyncio.Event()
+        reader = asyncio.StreamReader()
+        connection = TurnConnection(reader, Mock(drain=AsyncMock()))
+        connection.send = AsyncMock()
+        listening = asyncio.Event()
+
+        async def receive():
+            listening.set()
+            return await TurnConnection.receive(connection)
+
+        connection.receive = receive
+
+        async def run():
+            await self.pool.run_turn({"identity": {}, "turn": {**_request(request), "sandbox_policy": policy.to_dict()}},
+                                     connection)
+            connection.send.assert_awaited_once()
+            return connection.send.await_args.args[0]
+
+        task = asyncio.create_task(run())
+        await asyncio.wait_for(listening.wait(), 1)
+        return task, reader
+
+    async def assert_started(self, name):
+        self.assertEqual(await asyncio.wait_for(self.started.get(), 1), name)
+
+    async def test_write_limit_allows_reads_and_total_limit_preserves_fifo(self):
+        first, _ = await self.submit("first")
+        await self.assert_started("first")
+        second, _ = await self.submit("second")
+        third, _ = await self.submit("third")
+        read, _ = await self.submit("read", write=False)
+        await self.assert_started("read")
+        extra, _ = await self.submit("extra", write=False)
+        self.release["first"].set()
+        await self.assert_started("second")
+        self.release["read"].set()
+        await self.assert_started("extra")
+        self.release["second"].set()
+        await self.assert_started("third")
+        self.release["third"].set()
+        self.release["extra"].set()
+        await asyncio.gather(first, second, third, read, extra)
+
+    async def test_write_slot_held_until_detach_finishes(self):
+        detaching = asyncio.Event()
+        finish = asyncio.Event()
+        detach = self.pool._detach_turn
+
+        async def hold_detach(turn):
+            detaching.set()
+            await finish.wait()
+            return await detach(turn)
+
+        with patch.object(self.pool, "_detach_turn", hold_detach):
+            active, _ = await self.submit("active")
+            await self.assert_started("active")
+            self.release["active"].set()
+            await asyncio.wait_for(detaching.wait(), 1)
+            queued, _ = await self.submit("queued")
+            read, _ = await self.submit("read", write=False)
+            await self.assert_started("read")
+            finish.set()
+            await self.assert_started("queued")
+            self.release["queued"].set()
+            self.release["read"].set()
+            await asyncio.gather(active, queued, read)
+
+    async def test_cancel_and_disconnect_leave_no_start_or_temporary_directory(self):
+        active, _ = await self.submit("active")
+        await self.assert_started("active")
+        for name in ("cancel", "disconnect"):
+            task, reader = await self.submit(name)
+            self.assertFalse((self.root / name).exists())
+            if name == "cancel":
+                reader.feed_data(encode({"action": "cancel"}))
+            else:
+                reader.feed_eof()
+            result = await asyncio.wait_for(task, 1)
+            self.assertEqual((result["status"], result["reason"]), (130, "turn_cancelled"))
+            self.assertFalse(result["start_unknown"])
+            self.assertEqual(result["started_attempt_ids"], [])
+            self.assertTrue(self.started.empty())
+        self.release["active"].set()
+        await active
+
+    async def check_queue_shutdown(self, close_stream):
+        active, _ = await self.submit("active")
+        await self.assert_started("active")
+        queued, _ = await self.submit("queued")
+        if close_stream:
+            self.pool.app.reader.set_result(None)
+        else:
+            self.pool.stop()
+        result = await asyncio.wait_for(queued, 1)
+        self.assertEqual(result["reason"], "app_server_error" if close_stream else "pool_draining")
+        self.assertFalse(result["start_unknown"])
+        self.assertEqual(result["started_attempt_ids"], [])
+        self.assertTrue(self.started.empty())
+        self.release["active"].set()
+        await active
+
+    async def test_queue_wakes_on_drain(self):
+        await self.check_queue_shutdown(False)
+
+    async def test_queue_wakes_on_stream_close(self):
+        await self.check_queue_shutdown(True)
+
+    async def test_queue_time_excluded_from_execution_deadline(self):
+        active, _ = await self.submit("active")
+        await self.assert_started("active")
+        queued, _ = await self.submit("queued", timeout=0.05)
+        await asyncio.sleep(0.1)
+        self.assertFalse(queued.done())
+        self.release["queued"].set()
+        self.release["active"].set()
+        await self.assert_started("queued")
+        self.assertEqual((await queued)["status"], 0)
+        await active
 
 
 class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
@@ -813,7 +972,7 @@ class RunnerPoolTests(LiveRunnerTestBase):
         settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(settings["default_permissions"], "bbx_readonly")
         self.assertEqual(settings["cli_auth_credentials_store"], "file")
-        self.assertEqual(settings["agents"], {"max_threads": 4, "max_depth": 1})
+        self.assertEqual(settings["agents"], {"max_threads": 12, "max_depth": 1})
         self.assertIn("bbx_readonly", settings["permissions"])
         self.assertNotIn("bbx_workspace", settings["permissions"])
         ro_fs = settings["permissions"]["bbx_readonly"]["filesystem"]
