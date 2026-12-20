@@ -53,7 +53,7 @@ _PATH_KEYS = frozenset({
     "source", "destination",
 })
 _ROLES = get_guard_policy().host_roles
-_SPAWN_TOOLS = frozenset({"invoke_subagent", "define_subagent", "manage_subagents"})
+_SPAWN_TOOLS = frozenset({"invoke_subagent", "define_subagent", "manage_subagents", "run_workflow"})
 _DEPUTY_TOOLS = _FILE_READS | {"edit_file", "write_file", "run_command", "manage_task", "send_message"}
 
 

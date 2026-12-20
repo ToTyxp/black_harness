@@ -455,6 +455,7 @@ class ProtectedPaths:
     host: bool = False
     require_direct_bbx: bool = False
     turn: TurnSandboxPolicy | None = None
+    denied_subpaths: tuple[tuple[str, ...], ...] = ()
 
     @classmethod
     def for_turn(cls, home: Path, policy: TurnSandboxPolicy) -> ProtectedPaths:
@@ -465,7 +466,10 @@ class ProtectedPaths:
             path for path, access in policy.filesystem.items()
             if access == "read" and within(path, policy.cwd)
         }
-        return cls(home, denied, policy.cwd, readonly_roots=readonly, turn=policy)
+        return cls(
+            home, denied, policy.cwd, readonly_roots=readonly, turn=policy,
+            denied_subpaths=_PATHS.non_coordinator_denied_subpaths,
+        )
 
     @classmethod
     def for_host(
@@ -479,7 +483,10 @@ class ProtectedPaths:
             )
             return cls(home, roots, protect_slice_worktrees=protect_slices, host=True)
         roots = worker_seatbelt_denied_paths(home=home)
-        return cls(home, roots, readonly_roots=worker_readonly_paths(home), protect_slice_worktrees=protect_slices, host=True)
+        return cls(
+            home, roots, readonly_roots=worker_readonly_paths(home), protect_slice_worktrees=protect_slices,
+            host=True, denied_subpaths=_PATHS.non_coordinator_denied_subpaths,
+        )
 
     def is_readonly_allowed(self, raw: str) -> bool:
         return any(contained(expand_path(raw, self.home), root) for root in self.readonly_roots)
@@ -549,6 +556,19 @@ class ProtectedPaths:
                     return True
         return False
 
+    def _denied_subpath(self, parts: list[str], *, include_ancestors: bool, patterns: bool) -> bool:
+        for subpath in self.denied_subpaths:
+            # An ancestor can end partway through a configured sequence.
+            stop = len(parts) if include_ancestors else len(parts) - len(subpath) + 1
+            for start in range(stop):
+                window = parts[start:start + len(subpath)]
+                if all(
+                    part == name or patterns and has_magic(part) and matches(name, part, protection=True)
+                    for part, name in zip(window, subpath)
+                ):
+                    return True
+        return False
+
     def touches(
         self,
         raw: str,
@@ -578,6 +598,8 @@ class ProtectedPaths:
         for path in direct | _parent_hops(raw) | _link_hops(raw):
             folded = fold(path)
             parts = folded.split(os.sep)
+            if self._denied_subpath(parts, include_ancestors=include_ancestors, patterns=patterns):
+                return True
             if _CREDENTIAL_NAMES.intersection(parts) or (git_admin and ".git" in parts):
                 return True
             if self.host and write and is_metadata_path(path):

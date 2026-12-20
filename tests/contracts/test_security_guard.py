@@ -138,6 +138,18 @@ class _SecurityGuardTestCase(unittest.TestCase):
 
 
 class HostAuthenticationTests(_SecurityGuardTestCase):
+    def test_coordinator_session_files_and_workflow(self):
+        plan = {"Path": str(self.brain / "implementation_plan.md")}
+        self.assertEqual(self.host("read_file", args=plan).action, "allow")
+        self.assertEqual(self.host("write_file", args=plan).action, "allow")
+        log = self.brain / ".system_generated/logs/transcript.jsonl"
+        self.assertEqual(self.host("read_file", args={"Path": str(log)}).action, "allow")
+        self.assertEqual(self.host("run_workflow", args={}).action, "abstain")
+
+    def test_untrusted_workflow(self):
+        verdict = self.host("run_workflow", login="", args={})
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.untrusted"))
+
     def test_relay_start_and_resume_require_registered_ordinary_branch_with_matching_protect(self):
         branch = "feat/plan-update"
         lock = self.lock.replace("feat/topic", branch)[:-1] + " protect=docs/**]"
@@ -826,6 +838,26 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         transcript.write_text(json.dumps({"type": "USER_INPUT", "content": self.deputy}))
         relay = HostToolRequest("send_message", transcript_path=str(transcript), last_user_input='{"bbx_relay":"sync"}')
         self.assertEqual(self.guard.evaluate_host_tool(relay, branch_binding=self.binding).rule, "guard:deputy.revoked")
+
+    def assert_locked_session_reads(self, login, cwd):
+        for name in ("implementation_plan.md", "scratch/r1.json", ".system_generated/steps/1/output.txt"):
+            path = str(self.brain / name)
+            self.assertEqual(self.host("read_file", args={"Path": path}, login=login, cwd=cwd).action, "allow")
+            self.assertEqual(self.host(command=shlex.join(["cat", path]), login=login, cwd=cwd).action, "allow")
+        for session in (self.brain, self.brain.parent / "other"):
+            path = str(session / ".system_generated/logs/transcript.jsonl")
+            self.assertEqual(self.host("read_file", args={"Path": path}, login=login, cwd=cwd).action, "deny")
+            self.assertEqual(self.host(command=shlex.join(["cat", path]), login=login, cwd=cwd).action, "deny")
+
+    def test_squad_lead_session_files_and_workflow(self):
+        self.assert_locked_session_reads(self.lock, self.child)
+        verdict = self.host("run_workflow", login=self.lock, args={})
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.subagent_role_denied"))
+
+    def test_deputy_session_files_and_workflow(self):
+        self.assert_locked_session_reads(self.deputy, self.dep)
+        verdict = self.host("run_workflow", login=self.deputy, args={})
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.spawn_denied"))
 
     def test_deputy_tools_and_bbx_are_closed_by_default(self):
         for tool in ("invoke_subagent", "manage_subagents", "define_subagent", "unknown", "call_mcp_tool"):
@@ -2358,6 +2390,24 @@ class SliceBoundaryTests(_SecurityGuardTestCase):
 
 
 class TurnSandboxTests(_SecurityGuardTestCase):
+    def assert_rpc_session_reads(self, role, mode):
+        policy = self.guard.resolve_turn_sandbox(self.request(role, mode))
+        plan = str(self.brain / "plan.md")
+        self.assertTrue(self.rpc(policy=policy, command=["cat", plan]).accept)
+        log = str(self.brain / ".system_generated/logs/transcript.jsonl")
+        result = self.rpc(policy=policy, command=["cat", log])
+        self.assertEqual((result.accept, result.rule), (False, "guard:rpc.outside_turn_sandbox"))
+
+    def test_worker_session_reads(self):
+        self.assert_rpc_session_reads("worker", "worktree")
+
+    def test_review_session_reads(self):
+        self.assert_rpc_session_reads("review", "cow")
+
+    def test_exec_session_reads(self):
+        self.assert_rpc_session_reads("exec", "readonly")
+        self.assert_rpc_session_reads("exec", "cow")
+
     def request(self, role, mode):
         return TurnSandboxRequest(
             role, mode, str(self.wt), str(self.repo), profile_name="bbx_turn_test",
@@ -2816,6 +2866,23 @@ class RpcApprovalTests(_SecurityGuardTestCase):
         self.assertFalse(self.rpc(command=["jq", ".", str(denied_file)], config_dir=config).accept)
         permissions = {"fileSystem": {"read": [str(self.brain)]}}
         self.assertFalse(self.rpc("item/permissions/requestApproval", permissions=permissions, config_dir=config).accept)
+
+    def test_session_log_patterns_and_ancestor_grants(self):
+        generated = self.brain / ".system_generated"
+        for pattern in (".SYSTEM_GENERATED/LOGS", ".system_*/lo?s", ".system_generated/[l]ogs"):
+            result = self.rpc(command=["cat", f"{self.brain}/{pattern}/transcript.jsonl"])
+            self.assertEqual((result.accept, result.rule), (False, "guard:rpc.outside_turn_sandbox"), pattern)
+        for path in (generated / "logs-old", generated / "steps/logs"):
+            self.assertTrue(self.rpc(command=["cat", str(path / "output.txt")]).accept)
+        permissions = {"fileSystem": {"read": [str(generated)]}}
+        result = self.rpc(RPC_PERMISSIONS_APPROVAL, permissions=permissions)
+        self.assertEqual((result.accept, result.rule), (False, "guard:rpc.outside_turn_sandbox"))
+
+    def test_new_session_logs_leave_seatbelt_roots_unchanged(self):
+        config = self.home / "worker-config"
+        before = self.guard.worker_seatbelt_denied_paths(config, home=self.home)
+        (self.brain.parent / "new_cid/.system_generated/logs").mkdir(parents=True)
+        self.assertEqual(self.guard.worker_seatbelt_denied_paths(config, home=self.home), before)
 
     def test_worker_seatbelt_roots_and_release_rules(self):
         config = self.home / "worker-config"
