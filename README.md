@@ -31,7 +31,7 @@ BBX V10 按 `assembly/ → boxes/ → contracts/ → vocab/` 单向依赖，经 
 
 `bbx_run`、`bbx_land_batch` 与 `bbx_update_spec` 共用租约约束，变更写入范围须重查互斥。开审、归档和合入均要求无未处置租约。
 
-子支通过冻结的 `gate` 即可交卷。树干首次审查时，有未审子支或未审委派成果就用 `trunk_final` 审全案。所有子支都通过审查时，即使树干只做合流，也用 `trunk_seam` 对照父计划逐项核验交付，检查子支假设、待办与跨支接缝。合入 `main` 须审查状态为 `FRESH`、裁决为 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。
+子支仅配 `make check-fast` 与聚焦单测作为冻结的 `gate`，通过即可交卷，守卫硬拒子支队长自发调用 `bbx_review`；全量 `make check` 与正式语义审查集中于 `main` 树干出口。树干首次审查时，有未审子支或未审委派成果就用 `trunk_final` 审全案。所有子支都已由主控显式单审通过时，即使树干只做合流，也用 `trunk_seam` 对照父计划逐项核验交付，检查子支假设、待办与跨支接缝。合入 `main` 须审查状态为 `FRESH`、裁决为 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。
 
 ## 在 Codex 项目中启用 BBX
 

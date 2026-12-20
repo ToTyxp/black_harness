@@ -4,7 +4,7 @@
 
 ## 运行时证据与审查范围
 
-读取 JSON 信封，按运行时依据 `review-policy.json` 指定的 `review_mode`、`objective` 与 `scope` 执行，不自行切换模式。信任 `preflight_checks` 已核验的 `<base_ref> == base_sha`、`HEAD == head_sha`（主干基准为 `refs/heads/main`，基准 OID 见 `base_sha` 或 `main_base_sha`）、生效 `protect` 并集、冲突标记检查与 `gate` 结果，不重复检查。`preflight_checks.whitespace_warnings` 与信封提供的 `preflight_checks.hotspot_advisories` 仅提示行尾空白和文件体量，均不阻断。
+读取 JSON 信封，按运行时依据 `review-policy.json` 指定的 `review_mode`、`objective` 与 `scope` 执行，不自行切换模式。信任 `preflight_checks` 已核验的 `<base_ref> == base_sha`、`HEAD == head_sha`（主干基准为 `refs/heads/main`，基准 OID 见 `base_sha` 或 `main_base_sha`）、生效 `protect` 并集、冲突标记检查与 `gate` 结果，不重复检查。`preflight_checks.diff_check.whitespace_warnings` 与信封提供的 `preflight_checks.hotspot_advisories` 仅提示行尾空白和文件体量，均不阻断。
 
 根审查者与盒内子代理查看差异时，执行 `git diff <scope.diff_range> --`，将占位符替换为信封冻结的 OID 范围。整支差异使用 `base_sha...head_sha`，接缝审查按同一范围限定到指定文件。禁止用副本的分支名或 `HEAD` 重新解析端点。
 
@@ -28,12 +28,12 @@
 - 模块用函数内延迟导入掩盖互引，或跨盒复制已有的确定性原语。
 - 无依据地在新旧两种数据形状间静默回退，或盲目重试。新增硬编码绕开宿主环境、可调策略、固定协议三类真源，业务默认值掩盖策略缺失，或独立写死应按公式联动的超时。
 
-严禁新编对抗性探针、用计划外的外部完整规范做模糊测试，或为普通本地工具假设高对抗并发攻击模型。以下四类一律不判阻断：门禁脚本或静态检查已覆盖的格式与词法规则、非本次差异引入的基线历史遗留问题、无受支持触发路径的假想推测、重构偏好与远期演进建议（确有价值放入 `open_items`）。
+严禁新编对抗性探针、用计划外的外部完整规范做模糊测试，或为普通本地工具假设高对抗并发攻击模型。以下五类一律不判阻断：门禁脚本或静态检查已覆盖的格式与词法规则、非本次差异引入的基线历史遗留问题、无受支持触发路径的假想推测、重构偏好与远期演进建议（确有价值放入 `open_items`）、以及计划或笔记中未显式定为硬 SLA 阻断门禁的耗时、体积或函数规模等非功能性量级估算差异（毫秒级或常数级差异不得判 `P0/P1` 阻断，严禁诱导为凑估算数字牺牲标准库简洁度与可读性，仅在出现误扫全仓等复杂度阶数退化或秒级卡顿时提示）。
 ## 判决与输出
 
-`verdict` 仅在发现应拦合入的 `P0/P1` 硬伤时判 `ISSUES_FOUND`：既有门禁失败、对比基准或 `HEAD` 不一致、受保护路径越界、锁定目标漏项或意图偏差、以及本次差异新引入且有确凿触发证据的正确性缺陷、数据损坏、安全越界、合流回归、测试作弊和上述防退化语义违规。无阻断项则判 `PASS` 且 `issues` 为空数组。边角观察、可选打磨及 `P2` 建议放入 `open_items`，`P2` 和 `open_items` 不阻断 `PASS`。
+`verdict` 仅在发现应拦合入的 `P0/P1` 硬伤时判 `ISSUES_FOUND`：既有门禁失败、对比基准或 `HEAD` 不一致、受保护路径越界、锁定目标漏项或功能/安全契约及已锁定取舍的实质意图偏差、以及本次差异新引入且有确凿触发证据的正确性缺陷、数据损坏、安全越界、合流回归、测试作弊和上述防退化语义违规。无阻断项则判 `PASS` 且 `issues` 为空数组。边角观察、可选打磨及 `P2` 建议放入 `open_items`，`P2` 和 `open_items` 不阻断 `PASS`。
 
-`intent_aligned` 独立判定，反映是否证实实现符合一手原件锁定的目标与边界。局部代码缺陷仅在影响意图达成时才影响该字段。
+`intent_aligned` 独立判定，反映是否证实实现符合一手原件锁定的功能目标、安全边界与设计取舍；非硬 SLA 的非功能性量级估算差异不影响该字段，局部代码缺陷仅在影响意图达成时才影响该字段。
 
 分支收口审查由 `bbx_review` 自动绑定 [CODE_REVIEW_SCHEMA.json](CODE_REVIEW_SCHEMA.json)。`problem_summary` 概括门禁实跑结果、基准核对、实证问题和证据缺口，注明运行时提供的基准、HEAD、门禁命令与退出码，区分自行补验结果，基准不一致时写明预期与实际值。`issues` 仅记录 `P0/P1` 阻断项的等级、标题、相对路径及行号和最小修复方式，`assumptions` 记录影响结论的实际前提，`open_items` 记录非阻断待办。每条自然语言内容写清主语，用通俗语言描述现象、实际限制或行动。没有缺陷、假设或待办时，对应数组用空数组。
 

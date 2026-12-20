@@ -1,19 +1,19 @@
 {
   "AGENTS.md": {
-    "max_lines": 45,
-    "max_words": 850
+    "max_lines": 55,
+    "max_words": 1000
   },
   "README.md": {
-    "max_lines": 100,
-    "max_words": 2400
+    "max_lines": 115,
+    "max_words": 2750
   },
   "docs/architecture.md": {
-    "max_lines": 120,
-    "max_words": 2800
+    "max_lines": 140,
+    "max_words": 3200
   },
   "docs/philosophy.md": {
-    "max_lines": 80,
-    "max_words": 1700
+    "max_lines": 95,
+    "max_words": 1950
   },
   ".agents/notes/README.md": {
     "max_lines": 40,

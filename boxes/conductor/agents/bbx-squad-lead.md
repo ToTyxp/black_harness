@@ -84,7 +84,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 恢复操作共用同一租约内核，禁止无租约启动或发布。
 
 - 用 `bbx_status` 按批次和切片只读查询失败原因，怀疑底座异常时用 `status --probe`。用 `bbx_run` 续跑绑定会话或传入实测 findings，启用 `auto_stage`。
-- 用 `bbx_update_spec`（CLI 为 `update-spec`）补最小规约缺项，保留锁内全部保护项，改范围须重核 `X` 互斥。涉及已锁定目标、边界或取舍的缺项交回主控。用 `bbx_reverify`（CLI 为 `reverify --auto-stage`）复用未变的候选提交，适用于只修正验测配方或清理脏树，也可完成 `pending_stage`。越界历史或工作树元数据损坏时用 CLI 的 `recast` 重铸后续跑。
+- 用 `bbx_update_spec`（CLI 为 `update-spec`）补最小规约缺项，保留锁内全部保护项，改范围须重核 `X` 互斥。涉及已锁定目标、边界或取舍的缺项交回主控；受管文档删去真实冗余后若合理演进仍超 `doc-budgets.json` 上限，同样交回主控向用户申请上调预算，严禁为凑字数抠删关键语义或压成电报文。用 `bbx_reverify`（CLI 为 `reverify --auto-stage`）复用未变的候选提交，适用于只修正验测配方或清理脏树，也可完成 `pending_stage`。越界历史或工作树元数据损坏时用 CLI 的 `recast` 重铸后续跑。
 - 用 `bbx_land_batch` 的 `handoff=true` 接收合流现场。需要一次性隔离快验或排障时可用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`。
 
 ### 动态委派 AGY 副队长与终验前工作窃取
@@ -103,8 +103,8 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 开审、归档与合入前均须复核零未处置租约。清完全部开放批次后，用只读 Git 确认 `child_wt` 干净，严禁逐行通读源码自审。按冻结的 `base_ref` 分流。
 
-- 子分支（`base_ref != refs/heads/main`）通过盒内确定性 `gate` 后以 `verified_sha == HEAD` 交卷，由主控调用 `bbx_merge_branch`。可主动调用 `bbx_review`，交卷无需模型审查或审查报告。
-- 树干（`base_ref == refs/heads/main`）在全案合流后统一执行一次强制 `bbx_review`（CLI 为 `bbx review`）。仅负责汇总的树干由主控调用。
+- 子分支（`base_ref != refs/heads/main`）仅配 `make check-fast` 与聚焦子系统单测作为确定性 `gate`，通过后直接以 `verified_sha == HEAD` 交卷并由主控调用 `bbx_merge_branch`；守卫硬拒子分支队长调用 `bbx_review`，中途语义探查按需使用只读 `bbx_exec`。
+- 树干（`base_ref == refs/heads/main`）在全案合流后统一执行唯一一次强制 `bbx_review`（CLI 为 `bbx review`，预检自动运行总门禁，避免在开审前手工重复跑同一总门禁）。仅负责汇总的树干由主控调用。
 
 开审采用下方 2 键。运行时原子定格基准与 HEAD，在隔离 CoW Git 检出中执行快照的 `gate`。进入模型审查时，运行时注入目标、审查范围、前置硬检证据与上一轮 `prior_review`，并绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)。结构化审查报告只读归档在工作树外并记入快照。
 

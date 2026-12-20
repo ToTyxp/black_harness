@@ -58,7 +58,7 @@ flowchart TB
 
 `runtime_env` 解析宿主环境并清理 Git 环境。三策略 JSON 管阈值，`vocab/protocol.py` 管协议常量与磁盘布局。
 
-主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，可选送审。树干必审。
+主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，凭聚焦确定性 `gate` 交卷，守卫硬拒子支队长调用 `bbx_review`；正式审查集中于 `main` 树干。
 
 树干或 Plan 子支队长用 `bbx_delegate open` 登记排他 `DelegationLease`，按 `lock_header` 唤起一层副队长。守卫核验父支、ID、代次和 `ACTIVE` 状态。副队长禁再委派、合并和送审。
 

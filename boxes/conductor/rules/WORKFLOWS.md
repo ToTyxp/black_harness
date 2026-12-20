@@ -105,7 +105,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 无详案广域摸底用 `bbx_exec(sandbox="readonly", multi_agent=true, prompt_text=...)`；`handoff` 薄接线或解冲突后需要一次性隔离快验排障时可在 `child_wt` 调用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`；主控单发计划核验用 `bbx_exec(sandbox="readonly")` 配合 `PLAN_AUDIT_PROMPT.md`。
 
-开审、归档与合入前均须复核零未处置租约。Plan 子分支可主动送审。全案合流后由树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传这两键，仅有现场增量时补充 `focus`。审查引擎决定并行方式，提示词仅在信封 `multi_agent == true` 时执行 Map-Reduce。运行时校验 `child_wt` 干净，冻结 `HEAD` 与 `base_ref` 两个 OID，只读归档报告并经 CAS 追加至 `reviews[]`。按 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`。
+开审、归档与合入前均须复核零未处置租约。守卫仅允许 `base_ref == refs/heads/main` 的树干队长或主控调用 `bbx_review`，子支队长与副队长禁调正式审查。全案合流后由树干队长统一调用唯一一次 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传这两键，仅有现场增量时补充 `focus`。审查引擎决定并行方式，提示词仅在信封 `multi_agent == true` 时执行 Map-Reduce。运行时校验 `child_wt` 干净，冻结 `HEAD` 与 `base_ref` 两个 OID，只读归档报告并经 CAS 追加至 `reviews[]`。按 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`。
 
 以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
 
@@ -126,7 +126,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
-Plan 子分支通过盒内确定性 `gate` 后即可交卷，无需强制模型审查。队长用只读 Git 确认 `child_wt` 干净且 `verified_sha == HEAD`。主控用 `bbx_merge_branch` 顺次合回冻结父分支，无需人工确认。运行时核验租约、工作树、父子 `protect` 并集与子分支门禁，仅复用同一 SHA 和 `contract_version` 的绿灯证据。
+Plan 子分支 `gate` 默认仅配 `make check-fast` 与聚焦子系统单测，通过确定性 `gate` 后即可交卷，子支队长不调用 `bbx_review`。队长用只读 Git 确认 `child_wt` 干净且 `verified_sha == HEAD`。主控用 `bbx_merge_branch` 顺次合回冻结父分支，无需人工确认。运行时核验租约、工作树、父子 `protect` 并集与子分支门禁，仅复用同一 SHA 和 `contract_version` 的绿灯证据。
 
 可快进时直接快进。分叉后改动文件零交集时，运行时用内存 `git merge-tree` 生成二父合并提交。文件重叠报 `MERGE_OVERLAP_REQUIRES_SYNC`，由原队长在 `child_wt` 同步冻结的 `base_ref` 并重验子分支门禁。文本冲突报 `MERGE_CONFLICT`，上游触及 `protect` 时交主控处理。
 
