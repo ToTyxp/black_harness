@@ -68,7 +68,7 @@ const ratio = scalar(value => Number.isFinite(value) && value >= 0 && value <= 1
 const timestamp = scalar(value => typeof value === 'string'
   && /^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?)?$/.test(value)
   && Number.isFinite(Date.parse(value)));
-const shortText = scalar(value => typeof value === 'string' && value.length <= 4096 && !value.includes('\0'));
+const shortText = scalar(value => typeof value === 'string' && value.length <= SHORT_TEXT_MAX_CHARS && !value.includes('\0'));
 const oneOf = options => scalar(value => options.includes(value));
 const nullable = project => value => value === null ? null : project(value);
 const sequence = project => values => {
@@ -111,7 +111,8 @@ export function projectPoolLive(input) {
 
 
 def render():
-    blocks = [HEADER.replace("IDENTIFIER_PATTERN", public.IDENTIFIER_PATTERN)]
+    header = HEADER.replace("IDENTIFIER_PATTERN", public.IDENTIFIER_PATTERN)
+    blocks = [header.replace("SHORT_TEXT_MAX_CHARS", str(public.SHORT_TEXT_MAX_CHARS))]
     for model in MODELS:
         hints = get_type_hints(model, include_extras=True)
         lines = [f"const {model.__name__} = record({{"]

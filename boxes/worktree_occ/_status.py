@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 from contracts.ports.observer_contract import (
-    ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
+    SHORT_TEXT_MAX_CHARS, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
 )
 from contracts.ports.worktree_contract import (
     OPEN_LEASE_STATES, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
@@ -37,7 +37,7 @@ def _run_state(run, current_instance):
 
 def _short_text(value):
     # JavaScript counts UTF-16 code units. Drop a split trailing surrogate.
-    limit = 4096
+    limit = SHORT_TEXT_MAX_CHARS
     preview = value[:limit].replace("\0", "\ufffd")
     return preview.encode("utf-16-le", errors="replace")[:2 * limit].decode("utf-16-le", errors="ignore")
 

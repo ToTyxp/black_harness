@@ -10,7 +10,6 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -27,7 +26,7 @@ from assembly.container import OCC_WRITERS_LOCK
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import LAUNCH_LOCK
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from vocab import BbxError, COMMIT_OID_RE, parse_commit_oid
+from vocab import BbxError, parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
 UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
@@ -100,43 +99,8 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
         )
 
 
-def _legacy_entries(current: Path, plugins: Path) -> tuple[Path, ...]:
-    # BBX_RUNTIME_BIN can pin a historical snapshot even when current uses the writer lock.
-    roots = {
-        root for root in current.parent.iterdir()
-        if COMMIT_OID_RE.fullmatch(root.name) and (root / "bbx-runtime").is_dir()
-        and not (root / "bbx-runtime/assembly/bbx_job_host.py").is_file()
-    }
-    if current.is_symlink() and not (current / "bbx-runtime/assembly/bbx_job_host.py").is_file():
-        roots.update((current.resolve(), current, plugins))
-    return tuple(
-        root / "bbx-runtime" / script
-        for root in roots
-        for script in ("bin/bbx", "runtime/bbx.py", "assembly/bbx_cli.py")
-    )
-
-
-def _legacy_writers(entries: tuple[Path, ...]) -> list[str]:
-    # Historical V10 processes do not participate in the writer lock. Inspect only
-    # the current user's runtime entries and never expose command arguments in errors.
-    processes = subprocess.run(
-        ["ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,command="],
-        capture_output=True, check=True, timeout=5,
-    )
-    entry = re.compile(
-        rb"(?:^|\s)(?:" + b"|".join(re.escape(os.fsencode(path)) for path in entries) + rb")\s+"
-        rb"(?:branch|work|review|run|reverify|recast|update-spec|land-batch|merge-main|merge-branch|gc)(?:\s|$)"
-    )
-    writers = []
-    for line in processes.stdout.splitlines():
-        fields = line.split(None, 1)
-        if len(fields) == 2 and entry.search(fields[1]):
-            writers.append(fields[0].decode("ascii"))
-    return writers
-
-
 @contextmanager
-def _drain_occ(cfg_dir: Path, current: Path, plugins: Path):
+def _drain_occ(cfg_dir: Path):
     # Writers can launch a pool, so always drain them before taking LAUNCH_LOCK.
     cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(cfg_dir / OCC_WRITERS_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -150,13 +114,7 @@ def _drain_occ(cfg_dir: Path, current: Path, plugins: Path):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("OCC writers failed to drain before cutover")
                 time.sleep(0.1)
-        entries = _legacy_entries(current, plugins)
-        if entries:
-            while writers := _legacy_writers(entries):
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"V10 OCC writers still active: {writers}")
-                time.sleep(0.1)
-        yield entries
+        yield
     finally:
         os.close(fd)
 
@@ -284,13 +242,10 @@ def main(argv: list[str]) -> int:
                 stale_link.unlink()
 
     try:
-        with _drain_occ(cfg_dir, current_link, plugins_dir) as legacy:
+        with _drain_occ(cfg_dir):
             prev_state = _capture_host_state(releases_dir, plugins_dir)
             try:
                 _drain_under_launch_lock(cfg_dir, _swap_pointers)
-                # Catch V10 writers entering between the last scan and pointer replacement.
-                if legacy and (writers := _legacy_writers(legacy)):
-                    raise RuntimeError(f"V10 OCC writers entered during cutover: {writers}")
                 _run_smoke_checks(plugins_dir)
             except Exception:
                 _restore_host_state(prev_state, releases_dir, plugins_dir)

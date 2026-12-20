@@ -182,48 +182,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertIn("Release preparation failed: Retired post-hoc release entry: bbx-steward", rollback.stderr)
         self.assertEqual(os.readlink(self.releases_dir / "current"), str(self.snap_a))
 
-    def test_cutover_drains_pinned_v10_writer_and_rolls_back_on_reentry(self) -> None:
-        self._use_local_snapshot()
-        target = self._copy_shared_snapshot("b" * 40)
-        historical = self._copy_shared_snapshot("c" * 40)
-        runtime = historical / "bbx-runtime"
-        host = runtime / "assembly/bbx_job_host.py"
-        host.parent.chmod(0o755)
-        host.unlink()
-        host.parent.chmod(0o555)
-        contract = runtime / "contracts/cli/cli_contract.py"
-        contract.chmod(0o644)
-        contract.write_text('CLI_CONTRACT_VERSION = "10.6"\n')
-        contract.chmod(0o444)
-        with self.assertRaisesRegex(ValueError, "bbx_job_host"):
-            validate_release_snapshot(historical, rollback=True)
-
-        # The pinned work process exits on the second scan. A run enters during the pointer swap.
-        current = self.releases_dir / "current"
-        scans = self.tmp / "scans"
-        ps = self.tmp / "ps"
-        ps.write_text(
-            '#!/bin/sh\n'
-            f'current=$(readlink "{current}")\n'
-            f'if [ "$current" = "{target}" ]; then\n'
-            '  echo "103 python3 -B $BBX_RUNTIME_BIN run private-args"\n'
-            f'elif [ ! -s "{scans}" ]; then\n'
-            '  echo "101 python3 -B $BBX_RUNTIME_BIN work private-args"\n'
-            'else\n'
-            '  echo "102 python3 -B $BBX_RUNTIME_BIN status"\n'
-            'fi\n'
-            f'echo "$current" >> "{scans}"\n'
-        )
-        ps.chmod(0o755)
-        with patch.dict(os.environ, {"PATH": f"{self.tmp}:{os.environ['PATH']}",
-                                     "BBX_RUNTIME_BIN": str(runtime / "bin/bbx")}):
-            result = self._run_publisher("--rollback", target.name)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("V10 OCC writers entered during cutover: ['103']", result.stderr)
-        self.assertNotIn("private-args", result.stderr)
-        self.assertEqual(scans.read_text().splitlines(), [str(self.snap_a), str(self.snap_a), str(target)])
-        self.assertEqual(os.readlink(current), str(self.snap_a))
-
     def test_publish_rejects_rollback_to_snapshot_before_mcp(self) -> None:
         self._use_local_snapshot()
         early = self._copy_shared_snapshot("b" * 40)

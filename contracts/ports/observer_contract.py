@@ -15,6 +15,7 @@ Rate = Annotated[float, "rate"]
 Ratio = Annotated[float, "ratio"]
 SignedInt = Annotated[int, "signed_int"]
 IsoTimestamp = Annotated[str, "iso_timestamp"]
+SHORT_TEXT_MAX_CHARS = 4096  # UTF-16 code units, matching JavaScript string length.
 ShortText = Annotated[str, "short_text"]
 
 DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
