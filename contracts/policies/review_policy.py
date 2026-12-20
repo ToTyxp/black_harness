@@ -20,10 +20,18 @@ _REQUIRED_MODES = frozenset(REVIEW_MODES)
 
 
 @dataclass(frozen=True)
+class HotspotAdvisoryPolicy:
+    max_file_lines: int
+    max_function_cc: int
+    max_items: int
+
+
+@dataclass(frozen=True)
 class ReviewPreflightPolicy:
     protect_violation: PreflightAction
     conflict_markers: PreflightAction
     whitespace_issues: PreflightAction
+    hotspot_advisory: HotspotAdvisoryPolicy
     full_suite_gate_commands: Tuple[str, ...]
     forbid_redundant_tests_when_full_suite: bool
 
@@ -93,6 +101,7 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
             "protect_violation",
             "conflict_markers",
             "whitespace_issues",
+            "hotspot_advisory",
             "full_suite_gate_commands",
             "forbid_redundant_tests_when_full_suite",
         },
@@ -103,7 +112,15 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
             raise ValueError(f"Invalid review policy preflight.{key}: {raw_pre[key]!r}")
     if not isinstance(raw_pre["forbid_redundant_tests_when_full_suite"], bool):
         raise ValueError("Invalid review policy preflight.forbid_redundant_tests_when_full_suite")
+    raw_hotspot = check_keys(
+        raw_pre["hotspot_advisory"], {"max_file_lines", "max_function_cc", "max_items"},
+        "review policy preflight.hotspot_advisory",
+    )
     preflight = ReviewPreflightPolicy(
+        hotspot_advisory=HotspotAdvisoryPolicy(**{
+            key: _positive_int(value, f"preflight.hotspot_advisory.{key}")
+            for key, value in raw_hotspot.items()
+        }),
         protect_violation=raw_pre["protect_violation"],
         conflict_markers=raw_pre["conflict_markers"],
         whitespace_issues=raw_pre["whitespace_issues"],
