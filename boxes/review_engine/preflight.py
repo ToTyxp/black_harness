@@ -7,6 +7,7 @@ from contracts.policies.review_policy import MAX_PREFLIGHT_WHITESPACE_WARNINGS, 
 from contracts.ports.review_contract import ReviewPreflightResult
 from contracts.ports.worktree_contract import BranchReviewSnapshot, WorktreeOccPort
 from contracts.primitives.path_rules import is_metadata_path, matches_path_globs, scope_patterns
+from contracts.primitives.source_metrics import collect_hotspot_advisories
 from vocab import BbxError
 
 
@@ -60,8 +61,14 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         return ReviewPreflightResult(False, {"gate_result": asdict(result), "child_attribution": attribution},
                                      exit_code=result.exit_code or 1, reason="REVIEW_GATE_FAILED")
     full = is_full_suite_gate(gate, policy)
+    limits = rules.hotspot_advisory
+    advisories = collect_hotspot_advisories(
+        review.sandbox_cwd, review.changed_files, max_file_lines=limits.max_file_lines,
+        max_function_cc=limits.max_function_cc, max_items=limits.max_items,
+    )
     return ReviewPreflightResult(True, {
         "head_verified": True, "base_verified": True,
+        "hotspot_advisories": list(advisories),
         "protect_check": {"ok": not violations, "protect": protect, "violations": violations},
         "diff_check": {"ok": not diff.conflict_markers, "conflict_markers": list(diff.conflict_markers),
                        **whitespace},

@@ -183,6 +183,38 @@ class ReviewEngineExam(TestCase):
         self.event.assert_not_called()
         self.occ.commit_branch_review.assert_not_called()
 
+    def test_hotspot_advisories_reach_prompt_and_receipt_without_blocking(self):
+        limits = get_review_policy().preflight.hotspot_advisory
+        source = self.review.sandbox_cwd / "boxes"
+        source.mkdir(parents=True)
+        lines = limits.max_file_lines + 1
+        branches = limits.max_function_cc
+        (source / "large.py").write_text("# comment\n" * lines)
+        (source / "complex.py").write_text("def check(x):\n" + "    if x: return\n" * branches)
+        for name, detail in (("large.py", f"{lines} lines"),
+                             ("complex.py", f"{branches + 1} lines, max CC={branches + 1} in check")):
+            with self.subTest(name=name):
+                path = f"boxes/{name}"
+                receipt, code = self.run_review(replace(self.review, changed_files=(path,)))
+                self.assertEqual(code, 0)
+                checks = receipt["preflight_checks"]
+                self.assertTrue(checks["ok"])
+                self.assertEqual(checks["hotspot_advisories"], [f"{path} ({detail})"])
+                self.assertEqual(checks, self.prompt()["preflight_checks"])
+
+    def test_preflight_uses_supplied_hotspot_limits(self):
+        policy = get_review_policy()
+        limits = replace(policy.preflight.hotspot_advisory, max_file_lines=4, max_function_cc=1, max_items=1)
+        policy = replace(policy, preflight=replace(policy.preflight, hotspot_advisory=limits))
+        review = replace(self.review, changed_files=("boxes/a.py", "boxes/b.py"))
+        source = review.sandbox_cwd / "boxes"
+        source.mkdir(parents=True)
+        (source / "a.py").write_text("# comment\n" * 5)
+        (source / "b.py").write_text("def check(x):\n    if x: return\n")
+        result = preflight(self.occ, review, self.contract.gate, (), policy)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.details["hotspot_advisories"], ("boxes/b.py (2 lines, max CC=2 in check)",))
+
     def test_warning_and_exact_gate_coverage_in_envelope(self):
         for command, full in (("make check", True), (" make   check ", True), ("make check-core", False),
                               ("make check && true", False)):
@@ -195,6 +227,7 @@ class ReviewEngineExam(TestCase):
                 checks = self.prompt()["preflight_checks"]
                 self.assertEqual(checks, receipt["preflight_checks"])
                 self.assertTrue(checks["head_verified"] and checks["base_verified"])
+                self.assertEqual(checks["hotspot_advisories"], [])
                 self.assertEqual(checks["protect_check"]["protect"], ["locked/**", "src/*.py"])
                 self.assertEqual(checks["diff_check"]["whitespace_warnings"], ["a.py:1"])
                 self.assertIs(checks["gate_verified"]["full_suite_verified"], full)
