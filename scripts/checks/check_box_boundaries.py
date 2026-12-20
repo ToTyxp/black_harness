@@ -196,15 +196,20 @@ def _resolve_import_module(rel_parts: tuple[str, ...], node: ast.AST) -> list[tu
         base = rel_parts[:package_depth]
     if node.module:
         base += tuple(node.module.split("."))
-    module = ".".join(base)
-    if rel_parts[0] == "contracts" and len(rel_parts) > 2 and module == "contracts":
-        return [(f"contracts.{alias.name}", node.lineno) for alias in node.names]
-    results = [(module, node.lineno)]
-    for alias in node.names:
-        candidate = f"{module}.{alias.name}"
-        if alias.name != "*" and (module == "boxes" or candidate in RETIRED_MODULES):
-            results.append((candidate, node.lineno))
-    return results
+    names = [alias.name for alias in node.names]
+    return [(target, node.lineno) for target in _from_modules(rel_parts, ".".join(base), names)]
+
+
+def _from_modules(rel_parts, module, names):
+    if names and rel_parts[0] == "contracts" and len(rel_parts) > 2 and module == "contracts":
+        for name in names:
+            yield f"contracts.{name}"
+        return
+    yield module
+    for name in names:
+        candidate = f"{module}.{name}"
+        if name != "*" and (module == "boxes" or candidate in RETIRED_MODULES):
+            yield candidate
 
 
 UNRESOLVED_IMPORT = "<unresolved dynamic import>"
@@ -243,6 +248,34 @@ def _dynamic_import(call, name):
     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
         return arg.value
     return UNRESOLVED_IMPORT
+
+
+def _dynamic_modules(rel_parts, call, name):
+    module = _dynamic_import(call, name)
+    if module is None:
+        return
+    if name != "__import__" or module == UNRESOLVED_IMPORT:
+        yield module
+        return
+    if any(isinstance(arg, ast.Starred) for arg in call.args[:4]) or any(k.arg is None for k in call.keywords):
+        yield UNRESOLVED_IMPORT
+        return
+    fromlist = call.args[3] if len(call.args) > 3 else next(
+        (k.value for k in call.keywords if k.arg == "fromlist"), None
+    )
+    if fromlist is None or (isinstance(fromlist, ast.Constant) and fromlist.value is None):
+        yield module
+        return
+    if not isinstance(fromlist, (ast.List, ast.Tuple)):
+        yield UNRESOLVED_IMPORT
+        return
+    names = []
+    for item in fromlist.elts:
+        if isinstance(item, ast.Constant) and isinstance(item.value, str) and item.value != "*":
+            names.append(item.value)
+        else:
+            yield UNRESOLVED_IMPORT
+    yield from _from_modules(rel_parts, module, names)
 
 
 def _box_imports(node, local=False):
@@ -331,8 +364,7 @@ def _python_imports(
         aliases = _call_aliases(tree)
         for call in ast.walk(tree):
             if isinstance(call, ast.Call):
-                module = _dynamic_import(call, _call_name(call.func, aliases))
-                if module is not None:
+                for module in _dynamic_modules(rel.parts, call, _call_name(call.func, aliases)):
                     yield module, offset + call.lineno
     nodes = ast.walk(tree)
     if box_imports is not None:
@@ -431,7 +463,6 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
     layer = parts[0] if len(parts) > 1 else ""
     suffix = path.suffix
     vendored = layer == "boxes" and "vendor" in parts[2:-1]
-    check_layer_imports = layer in LAYERS and suffix == ".py" and not vendored
 
     if layer == "contracts" and filename != "contracts/__init__.py" and (
             len(parts) == 2 or parts[1] not in CONTRACT_LEVELS):
@@ -459,11 +490,12 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
         findings.append(Finding(
             filename, 1, f"cannot read source: {exc}", "make the file readable with a valid source encoding",
         ))
-        return check_layer_imports
+        return False
     if contents is None:
-        return check_layer_imports
+        return False
 
     source, is_python, is_shell = contents
+    check_layer_imports = layer in LAYERS and is_python and not vendored
     if check_text:
         findings.extend(_text_findings(filename, source))
     if is_python or is_shell:

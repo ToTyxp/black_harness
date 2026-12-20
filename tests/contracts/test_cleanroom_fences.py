@@ -664,6 +664,42 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertCountEqual([(issue.file, issue.line) for issue in issues],
                               [(file, line) for file in cases for line in (4, 5, 6)])
 
+    def test_extensionless_python_hooks_follow_box_boundaries(self) -> None:
+        root = self._boundary_root()
+        hooks = root / "boxes/worktree_occ/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "rules.py").write_text("def check(): pass\n")
+        header = "#!/usr/bin/env python3\nfrom rules import check\nimport importlib\n"
+        (hooks / "pre-commit").write_text(header + "importlib.import_module('rules')\n")
+        (hooks / "commit-msg").write_text(header + "__import__('boxes.worktree_occ.hooks.rules')\n")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
+        (hooks / "pre-commit").write_text(header + "importlib.import_module('boxes.other')\n")
+        (hooks / "commit-msg").write_text(header + "__import__('boxes.other')\n")
+        self.assertCountEqual(
+            [(issue.file, issue.line, issue.invariant) for issue in check_box_boundaries.scan_repository(root)],
+            [(f"boxes/worktree_occ/hooks/{hook}", 4, "box 'worktree_occ' cannot import 'boxes.other'")
+             for hook in ("pre-commit", "commit-msg")],
+        )
+
+    def test_dynamic_fromlist_checks_contract_levels_and_unresolved_members(self) -> None:
+        root = self._boundary_root()
+        (root / "contracts/policies/sample.py").write_text(
+            "__import__('contracts', fromlist=['primitives', 'policies'])\n"
+            "__import__('contracts', None, None, ())\n"
+            "__import__('contracts', fromlist=['primitives', 'cli'])\n"
+            "__import__('contracts', None, None, ('ports',))\n"
+            "__import__('contracts', fromlist=members)\n"
+            "__import__('contracts', None, None, ['primitives', member])\n"
+        )
+        self.assertCountEqual(
+            [(issue.line, issue.invariant) for issue in check_box_boundaries.scan_repository(root)],
+            [(3, "contracts/policies/ cannot import 'contracts.cli'"),
+             (4, "contracts/policies/ cannot import 'contracts.ports'"),
+             (5, "contracts/ cannot import '<unresolved dynamic import>'"),
+             (6, "contracts/ cannot import '<unresolved dynamic import>'")],
+        )
+
     def test_box_boundaries_and_gates_catch_planted_violations(self) -> None:
         self.assertEqual(check_box_boundaries.scan_repository(ROOT), [])
         with TemporaryDirectory() as tmp:
