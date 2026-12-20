@@ -1,6 +1,6 @@
 # BBX V10（无头沙箱工兵底座 × 多黑盒协同拓扑）
 
-BBX V10 采用 **「顶层总装 `assembly/` + 契约接缝 `contracts/` + 隔离黑盒群 `boxes/` + 极薄纯值语汇 `vocab/` + 门外双级验收」** 四层单向拓扑，经单一指针 `~/.gemini-codex-runs/releases/current` 导出正交插件包。
+BBX V10 按 `assembly/ → boxes/ → contracts/ → vocab/` 单向依赖，经 `~/.gemini-codex-runs/releases/current` 导出三个插件。
 
 ## 核心能力与三件套正交导出
 
@@ -47,15 +47,21 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 
 详见 [Codex 主控规程](boxes/conductor/prompts/CODEX.md) 和 [派工手册](boxes/conductor/rules/WORKFLOWS.md)。`bbx branch --coordinator codex` 绑定实例，`bbx lead` 启动或续接队长。验收以运行时的新审查和 Git 实证为准，树干合入 main 需要在本机弹窗确认。
 
-## 目录速查
+## 目录与文件归属规范
 
-- [AGENTS.md](AGENTS.md)：常驻四层工程军规、跨盒导入红线与门禁命令
-- [docs/philosophy.md](docs/philosophy.md) · [docs/architecture.md](docs/architecture.md)：立项克制设计哲学、全局数据流、黑盒职责边界表与安全红线
+- [AGENTS.md](AGENTS.md)：工程军规与门禁
+- [docs/philosophy.md](docs/philosophy.md) · [docs/architecture.md](docs/architecture.md)：设计哲学、数据流、黑盒职责与安全红线
 - [.agents/notes/](.agents/notes/) · [docs/postmortem/](docs/postmortem/)：演进决策账本与逃逸事故复盘
-- `vocab/` · `contracts/`：跨盒强类型 ID、布局纯值常量、领域异常 `BbxError`、能力与账本契约
-- `boxes/`：物理隔离黑盒实现群（`boxes/security_guard`、`boxes/worktree_occ`、`boxes/agy_relay`、`boxes/codex_runner`、`boxes/fact_ledger`、`boxes/conductor`、`boxes/observer_ui`）
+- 根目录 `guard-policy.json`、`model-policy.json`、`review-policy.json` 分别是安全、模型、审查策略的唯一真源。`repo-layout.json` 管布局，`doc-budgets.json` 管文档预算。
+- `vocab/` 仅依赖标准库。`ids.py` 管纯值 ID 与引用解析，`protocol.py` 管退出码、`jj` 最低版本与 `.git/bbx/` 目录常量，`errors.py` 定义 `BbxError`。
+- `contracts/` 顶层仅留 `__init__.py` 与四子包，跨包仅向下导入（`cli → ports → policies → primitives`）。
+  - `contracts/primitives/` 提供确定性原语 `json_strict`、`atomic_io`、`path_rules`、`runtime_env` 与 `schema`。
+  - `contracts/policies/` 定义三策略 Schema 与加载规则。
+  - `contracts/ports/` 管能力与不可变交接，[observer_contract.py](contracts/ports/observer_contract.py) 定义跨语言投影。
+  - `contracts/cli/` 的 `cli_contract.py` 管命令与 MCP 投影，[receipt_contract.py](contracts/cli/receipt_contract.py) 管生产端限幅与无损票据投影。
+- `boxes/` 盒内依赖无环，盒间禁止互引，由 `assembly/` 统一装配。
 - `assembly/` · `scripts/`：主流程总装根 [bbx_cli.py](assembly/bbx_cli.py)、MCP 桥 [bbx_mcp.py](assembly/bbx_mcp.py)、分槽钩子 [runtime_hook.py](assembly/runtime_hook.py)、快照构建器 [build_release.py](assembly/build_release.py)、原子切流脚本 [publish-release.sh](scripts/publish-release.sh) 与静态围栏 `scripts/checks/`
-- `tests/`：第 1 级单盒契约考卷 `tests/contracts/` 与第 2 级只读快照总装冒烟测试 `tests/assembly/`
+- `tests/`：单盒契约 `tests/contracts/` 与只读快照总装冒烟 `tests/assembly/`
 
 ## `bbx` 子命令参数速查（自动生成）
 
@@ -83,7 +89,10 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 
 ## 常用门禁与发布命令
 
+`make gen` 从 CLI 与观测契约分别生成子命令表与 [跨语言校验器](boxes/observer_ui/sidecars/bbx_observer/observer_projection.generated.mjs)，禁止手改。`make check-fast` 用 `--check` 核对两处产物。
+
 ```bash
+make gen
 make check-fast
 make check
 ./scripts/publish-release.sh

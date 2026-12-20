@@ -4,7 +4,7 @@
 
 ## 运行时证据与审查范围
 
-读取 JSON 信封，按运行时依据 `review-policy.json` 指定的 `review_mode`、`objective` 与 `scope` 执行，不自行切换模式。信任 `preflight_checks` 已核验的 `<base_ref> == base_sha`、`HEAD == head_sha`（主干基准为 `refs/heads/main`，基准 OID 见 `base_sha` 或 `main_base_sha`）、生效 `protect` 并集、冲突标记检查与 `gate` 结果，不重复检查。行尾空白仅提示。
+读取 JSON 信封，按运行时依据 `review-policy.json` 指定的 `review_mode`、`objective` 与 `scope` 执行，不自行切换模式。信任 `preflight_checks` 已核验的 `<base_ref> == base_sha`、`HEAD == head_sha`（主干基准为 `refs/heads/main`，基准 OID 见 `base_sha` 或 `main_base_sha`）、生效 `protect` 并集、冲突标记检查与 `gate` 结果，不重复检查。`preflight_checks.whitespace_warnings` 与信封提供的 `preflight_checks.hotspot_advisories` 仅提示行尾空白和文件体量，均不阻断。
 
 根审查者与盒内子代理查看差异时，执行 `git diff <scope.diff_range> --`，将占位符替换为信封冻结的 OID 范围。整支差异使用 `base_sha...head_sha`，接缝审查按同一范围限定到指定文件。禁止用副本的分支名或 `HEAD` 重新解析端点。
 
@@ -22,10 +22,16 @@
 
 检查本次差异引入的逻辑缺陷、合流回归、删弱断言等测试作弊，以及关键路径和边界条件的覆盖。
 
+在根 `AGENTS.md` 防退化编码铁律适用时，仅将本次差异新引入且有确凿触发证据的下列语义违规判为 `P1` 阻断。指出具体调用路径及违反的契约。
+
+- 消费端手挑字段另建投影白名单，形成双源。传输层在序列化后裁剪字节或字符串，或用空 `catch` 吞掉交接错误。
+- 模块用函数内延迟导入掩盖互引，或跨盒复制已有的确定性原语。
+- 无依据地在新旧两种数据形状间静默回退，或盲目重试。新增硬编码绕开宿主环境、可调策略、固定协议三类真源，业务默认值掩盖策略缺失，或独立写死应按公式联动的超时。
+
 严禁新编对抗性探针、用计划外的外部完整规范做模糊测试，或为普通本地工具假设高对抗并发攻击模型。以下四类一律不判阻断：门禁脚本或静态检查已覆盖的格式与词法规则、非本次差异引入的基线历史遗留问题、无受支持触发路径的假想推测、重构偏好与远期演进建议（确有价值放入 `open_items`）。
 ## 判决与输出
 
-`verdict` 仅在发现应拦合入的 `P0/P1` 硬伤时判 `ISSUES_FOUND`：既有门禁失败、对比基准或 `HEAD` 不一致、受保护路径越界、锁定目标漏项或意图偏差、以及本次差异新引入且有确凿触发证据的正确性缺陷、数据损坏、安全越界、合流回归和测试作弊。无阻断项则判 `PASS` 且 `issues` 为空数组。边角观察、可选打磨及 `P2` 建议放入 `open_items`，`P2` 和 `open_items` 不阻断 `PASS`。
+`verdict` 仅在发现应拦合入的 `P0/P1` 硬伤时判 `ISSUES_FOUND`：既有门禁失败、对比基准或 `HEAD` 不一致、受保护路径越界、锁定目标漏项或意图偏差、以及本次差异新引入且有确凿触发证据的正确性缺陷、数据损坏、安全越界、合流回归、测试作弊和上述防退化语义违规。无阻断项则判 `PASS` 且 `issues` 为空数组。边角观察、可选打磨及 `P2` 建议放入 `open_items`，`P2` 和 `open_items` 不阻断 `PASS`。
 
 `intent_aligned` 独立判定，反映是否证实实现符合一手原件锁定的目标与边界。局部代码缺陷仅在影响意图达成时才影响该字段。
 
