@@ -20,6 +20,7 @@ class ConfirmationTests(RuntimeTestBase):
                 self.assertIs(confirm_merge(request), ok)
             argv = run.call_args.args[0]
             self.assertIn(str(request.repo), argv[-2])
+            self.assertNotIn("体量提示", argv[-2])
             self.assertNotIn(str(request.repo), argv[2])
             for error in (OSError(), subprocess.TimeoutExpired(argv, 1)):
                 run.side_effect = error
@@ -33,8 +34,11 @@ class ConfirmationTests(RuntimeTestBase):
         snapshot = self._local_bbx(self.runtime, *argv)
         self.assertEqual(snapshot["coordinator"], "codex")
         child = Path(snapshot["child_wt"])
-        (child / "a").touch()
-        git(child, "add", "a")
+        (child / "assembly").mkdir()
+        (child / "assembly/large.py").write_text("# line\n" * 501)
+        (child / "assembly/complex.py").write_text("def check(x):\n" + "    if x: return\n" * 30)
+        expected = ["assembly/complex.py (31 lines, max CC=31 in check)", "assembly/large.py (501 lines)"]
+        git(child, "add", "assembly")
         git(child, "commit", "-m", "Add a file")
         with self.runtime.occ.open_branch_review(repo, "feat/a") as review:
             report = {"verdict": "PASS", "intent_aligned": True}
@@ -45,7 +49,11 @@ class ConfirmationTests(RuntimeTestBase):
             failed = self._local_bbx(self.runtime, *argv, expected_code=1)
             self.assertEqual(failed["code"], "MERGE_CONFIRMATION_REQUIRED")
             self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), base)
-            self._local_bbx(self.runtime, "merge-main", str(repo), "feat/a", review.head_sha)
+            receipt = self._local_bbx(self.runtime, "merge-main", str(repo), "feat/a", review.head_sha)
+            self.assertTrue(receipt["ok"])
+            self.assertEqual(receipt["hotspot_advisories"], expected)
+            for call in ask.call_args_list:
+                self.assertTrue(call.args[0].endswith("\n\n体量提示（非阻断）：\n• " + "\n• ".join(expected)))
             self.assertEqual(ask.call_count, 2)
             self.assertIn(review.head_sha, ask.call_args.args[0])
             self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), review.head_sha)

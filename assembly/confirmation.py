@@ -28,8 +28,11 @@ def confirm_operation(message: str) -> bool:
 
 def confirm_merge(request: MergeConfirmation) -> bool:
     cleanup = "合入后清理分支工作树" if request.cleanup else "保留分支工作树"
-    return confirm_operation(
+    message = (
         f"确认将 {request.branch} 合入 main？\n\n"
         f"仓库　{request.repo}\n基准　{request.base_sha}\n"
         f"受审提交　{request.verified_sha}\n改动　{request.diff_stat}\n{cleanup}"
     )
+    if request.hotspot_advisories:
+        message += "\n\n体量提示（非阻断）：\n• " + "\n• ".join(request.hotspot_advisories)
+    return confirm_operation(message)
