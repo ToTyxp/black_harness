@@ -495,7 +495,8 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
         return False
 
     source, is_python, is_shell = contents
-    check_layer_imports = layer in LAYERS and is_python and not vendored
+    check_layer_imports = layer in LAYERS and not vendored
+    is_layer_module = check_layer_imports and is_python
     if check_text:
         findings.extend(_text_findings(filename, source))
     if is_python or is_shell:
@@ -508,8 +509,8 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
                 siblings |= sibling_modules(path.parent, packages=False)
         python_sources = ((source, 0),) if is_python else _python_heredocs(source)
         _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings,
-                       box_imports if check_layer_imports and box_name else None)
-    return check_layer_imports
+                       box_imports if is_layer_module and box_name else None)
+    return is_layer_module
 
 
 def scan_repository(root: Path) -> list[Finding]:

@@ -839,6 +839,42 @@ class CleanroomFenceTests(unittest.TestCase):
             [("publish.sh", 5, "forbidden retired import 'contracts.atlas_contract'")],
         )
 
+    def test_shell_python_heredocs_follow_layer_boundaries(self) -> None:
+        root = self._boundary_root()
+        hooks = root / "boxes/sample/hooks"
+        hooks.mkdir(parents=True)
+        (hooks / "helper.py").touch()
+        cases = {
+            "vocab/run.sh": ("json", "contracts.ports"),
+            "contracts/policies/run.sh": ("contracts.primitives", "contracts.cli"),
+            "boxes/sample/hooks/run": ("helper", "boxes.other"),
+            "assembly/run.sh": ("boxes.sample", "external_package"),
+        }
+        for file, (allowed, forbidden) in cases.items():
+            (root / file).write_text(
+                "#!/bin/sh\npython3 - <<'PY'\nimport importlib\n"
+                f"__import__({allowed!r})\n"
+                f"importlib.import_module({forbidden!r})\n"
+                "__import__(target)\nPY\n"
+            )
+        self.assertCountEqual(
+            [(issue.file, issue.line) for issue in check_box_boundaries.scan_repository(root)],
+            [(file, line) for file in cases for line in (5, 6)],
+        )
+
+    def test_shell_python_heredocs_do_not_count_as_modules(self) -> None:
+        root = self._boundary_root()
+        (root / "vocab/sample.py").unlink()
+        (root / "vocab/run.sh").write_text("python3 - <<'PY'\nimport json\nPY\n")
+        issue, = check_box_boundaries.scan_repository(root)
+        self.assertEqual(issue.invariant, "zero Python modules scanned across V10 layers")
+
+        box = root / "boxes/sample"
+        box.mkdir()
+        (box / "helper.py").touch()
+        (box / "run.sh").write_text("python3 - <<'PY'\ndef run():\n    import helper\nPY\n")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+
     def test_boundary_fence_checks_tab_stripped_heredocs_in_extensionless_shell(self) -> None:
         root = self._boundary_root()
         (root / "publish").write_text(
