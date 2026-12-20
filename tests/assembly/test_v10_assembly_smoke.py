@@ -60,8 +60,11 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
         )
         self.assertEqual(code, 0, executed)
         guidance, previous = executed["raw_text"].splitlines()
-        for part in (str(session), "scratch/", "primary-source plan artifacts", "never modify"):
-            self.assertIn(part, guidance)
+        self.assertEqual(
+            guidance,
+            f"Primary-source plan artifacts and scratch/ reports explicitly referenced under {session} "
+            "are strictly read-only; never modify them or read .system_generated/logs/.",
+        )
         self.assertEqual(previous, instructions.read_text(encoding="utf-8"))
 
         alias = session.with_name("linked")
