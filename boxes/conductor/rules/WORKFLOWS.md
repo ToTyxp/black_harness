@@ -28,7 +28,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 主控唤起 [bbx-squad-lead](../agents/bbx-squad-lead.md) 前，先调用 `bbx_branch` 一次性创建 `child_wt` 并在 `.git/bbx/instances/` 单文件快照中原子冻结 `base_ref`、`protect`、一手 `plan` 路径（位于 `brain/<cid>/` 时自动推导 `agy_session_dir`；跳过 `/plan` 的常规任务传 `goal`）和分支总门禁 `gate`。用户中途批准调整保护边界或门禁时，主控重调 `bbx_branch` 原地递增 `contract_version` 更新快照（外部手工重建同名分支需清空历史时可加 `--reset`）；队长无权调用 `bbx_branch`。
 
-树干命名 `feat/<plan>`，默认从 `main` 创建。单线 Plan 直接用树干分波开发。并行方向使用扁平分支名 `feat/<plan>--<sub>` 并指定树干为基准。更新快照时省略 `--base` 保留原基准，变更基准需要重建实例。
+树干命名 `feat/<plan>`，默认从 `main` 创建。同波独立快叶优先在单树干内走 `jj` 共址多切片扇出，快慢双速与可退租子块走 `bbx_delegate`，需独立门禁或不同返工周期的子系统使用扁平分支名 `feat/<plan>--<sub>` 并指定树干为基准。更新快照时省略 `--base` 保留原基准，变更基准需要重建实例。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx branch <repo> --branch feat/<slug> --plan <plan_file> --gate "<gate_cmd>" --protect '["AGENTS.md","docs/architecture.md","tests/contracts/**"]'
@@ -43,10 +43,10 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 ### 单层委派与工作窃取
 
-主队长在树干或 Plan 子支调用 `bbx_delegate`。仅 `open` 传父支，可加 `read_pins` 与额外 `protect`。用返回的 `lock_header` 唤起 [bbx-deputy-lead](../agents/bbx-deputy-lead.md)，常规选 `flash`，重型选 `inherit`。其余动作传返回的 `child_branch`。以下示例按角色和状态选用。
+主队长在树干或 Plan 子支对快慢双速或可退租子块调用 `bbx_delegate`。仅 `open` 传父支，冻结含 `make check-fast` 与聚焦子系统单测的 `gate`，可加 `read_pins` 与额外 `protect`。用返回的 `lock_header` 唤起 [bbx-deputy-lead](../agents/bbx-deputy-lead.md)，常规选 `flash`，重型选 `inherit`。其余动作传返回的 `child_branch`。以下示例按角色和状态选用。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action open --branch feat/example --deputy-id search --allow src/search.py,src/index.py --goal "完善搜索与索引" --gate "python3 -B -m unittest tests.test_search"
+~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action open --branch feat/example --deputy-id search --allow src/search.py,src/index.py --goal "完善搜索与索引" --gate "make check-fast && python3 -B -m unittest tests.test_search"
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action shrink --branch feat/example--dep-search --allow src/search.py
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action escalate --branch feat/example--dep-search --reason "依赖越界"
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action takeover --branch feat/example--dep-search --draft-sha <frozen_draft_sha>
@@ -126,7 +126,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
-Plan 子分支 `gate` 默认仅配 `make check-fast` 与聚焦子系统单测，通过确定性 `gate` 后即可交卷，子支队长不调用 `bbx_review`。队长用只读 Git 确认 `child_wt` 干净且 `verified_sha == HEAD`。主控用 `bbx_merge_branch` 顺次合回冻结父分支，无需人工确认。运行时核验租约、工作树、父子 `protect` 并集与子分支门禁，仅复用同一 SHA 和 `contract_version` 的绿灯证据。
+委派与 Plan 子分支 `gate` 均须冻结 `make check-fast` 与聚焦子系统单测，通过确定性 `gate` 后即可交卷，子支队长与副队长不调用 `bbx_review`。队长用只读 Git 确认 `child_wt` 干净且 `verified_sha == HEAD`。主控用 `bbx_merge_branch` 顺次合回冻结父分支，无需人工确认。运行时核验租约、工作树、父子 `protect` 并集与子分支门禁，仅复用同一 SHA 和 `contract_version` 的绿灯证据。
 
 可快进时直接快进。分叉后改动文件零交集时，运行时用内存 `git merge-tree` 生成二父合并提交。文件重叠报 `MERGE_OVERLAP_REQUIRES_SYNC`，由原队长在 `child_wt` 同步冻结的 `base_ref` 并重验子分支门禁。文本冲突报 `MERGE_CONFLICT`，上游触及 `protect` 时交主控处理。
 

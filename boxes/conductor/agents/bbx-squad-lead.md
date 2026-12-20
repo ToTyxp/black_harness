@@ -89,7 +89,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ### 动态委派 AGY 副队长与终验前工作窃取
 
-树干或 Plan 子分支有可独立验收的子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥的 `allow`、`goal` 和 `gate`。父支不得写入已租出的 `X`。仅用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"`，Prompt 首行原样传回执的 `lock_header`。每次按子块重量选模，常规清晰选 `Model="flash"`，重型或高耦合选 `Model="inherit"`。副队长不得再委派。
+树干或 Plan 子分支有快慢双速或可退租独立子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥的 `allow`、`goal` 和冻结含 `make check-fast` 加聚焦子系统单测的 `gate`。父支不得写入已租出的 `X`。仅用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"`，Prompt 首行原样传回执的 `lock_header`。每次按子块重量选模，常规清晰选 `Model="flash"`，重型或高耦合选 `Model="inherit"`。副队长不得再委派。
 
 双方都忙时各自推进。自有切片全部吸纳完毕、进入分支终验 `gate` / `make check` 之前，立即用 `send_message` 询问仍在途的副队长能否用 `shrink` 退租未开工的独立子块。仅在收窄成功后接盘退租部分并行派工，不提前空跑总门禁。
 
@@ -103,7 +103,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 开审、归档与合入前均须复核零未处置租约。清完全部开放批次后，用只读 Git 确认 `child_wt` 干净，严禁逐行通读源码自审。按冻结的 `base_ref` 分流。
 
-- 子分支（`base_ref != refs/heads/main`）仅配 `make check-fast` 与聚焦子系统单测作为确定性 `gate`，通过后直接以 `verified_sha == HEAD` 交卷并由主控调用 `bbx_merge_branch`；守卫硬拒子分支队长调用 `bbx_review`，中途语义探查按需使用只读 `bbx_exec`。
+- 委派与子分支（`base_ref != refs/heads/main`）均须冻结 `make check-fast` 加聚焦子系统单测作为确定性 `gate`，通过后直接以 `verified_sha == HEAD` 交卷并由父支队长或主控调用 `bbx_merge_branch`；守卫硬拒子分支队长与副队长调用 `bbx_review`，中途语义探查按需使用只读 `bbx_exec`。
 - 树干（`base_ref == refs/heads/main`）在全案合流后统一执行唯一一次强制 `bbx_review`（CLI 为 `bbx review`，预检自动运行总门禁，避免在开审前手工重复跑同一总门禁）。仅负责汇总的树干由主控调用。
 
 开审采用下方 2 键。运行时原子定格基准与 HEAD，在隔离 CoW Git 检出中执行快照的 `gate`。进入模型审查时，运行时注入目标、审查范围、前置硬检证据与上一轮 `prior_review`，并绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)。结构化审查报告只读归档在工作树外并记入快照。
