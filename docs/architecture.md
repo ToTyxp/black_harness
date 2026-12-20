@@ -38,7 +38,7 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | `vocab/` | 纯值 ID、布局常量、`BbxError` | 仅标准库，禁 I/O 与单盒枚举 | `ids.py` 统一 Git 引用与委派分隔符 `--dep-` |
 | `contracts/` | 顶层仅 `__init__.py` 与四子包 | 禁黑盒依赖与可变全局状态 | 以下自底向上，仅向下依赖 |
-| `contracts/primitives/` | 至少两个跨盒或跨层调用方共享 | 仅标准库、`vocab/` 与自身 | `json_strict`、`atomic_io`、`schema`、`path_rules`、`runtime_env` |
+| `contracts/primitives/` | 至少两个跨盒或跨层调用方共享 | 仅标准库、`vocab/` 与自身 | `json_strict`、`atomic_io`、`schema`、`path_rules`、`runtime_env`、`source_metrics` |
 | `contracts/policies/` | 根目录三策略 Schema 与加载器 | 不裁决 | `guard_policy`、`model_policy`、`review_policy` |
 | `contracts/ports/` | 六盒协议 | 控制面用冻结数据类 | `*Port` |
 | `contracts/cli/` | 命令语法与 MCP 投影 | 不执行命令 | `cli_contract` |

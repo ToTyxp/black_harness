@@ -55,7 +55,7 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 - 根目录 `guard-policy.json`、`model-policy.json`、`review-policy.json` 分别是安全、模型、审查策略的唯一真源。`repo-layout.json` 管布局，`doc-budgets.json` 管文档预算。
 - `vocab/` 仅依赖标准库。`ids.py` 管纯值 ID 与引用解析，`protocol.py` 管退出码、`jj` 最低版本与 `.git/bbx/` 目录常量，`errors.py` 定义 `BbxError`。
 - `contracts/` 顶层仅留 `__init__.py` 与四子包，跨包仅向下导入（`cli → ports → policies → primitives`）。
-  - `contracts/primitives/` 提供确定性原语 `json_strict`、`atomic_io`、`path_rules`、`runtime_env` 与 `schema`。
+  - `contracts/primitives/` 提供确定性原语 `json_strict`、`atomic_io`、`path_rules`、`runtime_env`、`schema` 与 `source_metrics`。
   - `contracts/policies/` 定义三策略 Schema 与加载规则。
   - `contracts/ports/` 管能力与不可变交接，[observer_contract.py](contracts/ports/observer_contract.py) 定义跨语言投影。
   - `contracts/cli/` 的 `cli_contract.py` 管命令与 MCP 投影，[receipt_contract.py](contracts/cli/receipt_contract.py) 管生产端限幅与无损票据投影。
