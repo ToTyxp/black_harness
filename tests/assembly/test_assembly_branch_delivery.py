@@ -408,6 +408,27 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
 
 
 class AssemblyExecTests(_assembly_test_base.RuntimeTestBase):
+    def test_exec_limits_session_guidance_to_explicit_references(self) -> None:
+        repo = self.tmp / "audit"
+        self.init_repo(repo)
+        session = self.home / ".gemini/antigravity/brain/audit"
+        session.mkdir(parents=True)
+        instructions = self.tmp / "instructions.txt"
+        instructions.write_text("Check the plan.", encoding="utf-8")
+        rt = self.runtime
+        with patch.dict(os.environ, {"HOME": str(self.home)}), patch.object(
+            rt.runner, "run_turn", return_value=TurnResult(True, 0, raw_text="Reviewed"),
+        ) as model:
+            self._local_bbx(
+                rt, "exec", str(repo), "--prompt-text", "Review", "--agy-session", session.name,
+                "--instructions", str(instructions),
+            )
+        guidance, original = model.call_args.args[0].instructions.split("\n", 1)
+        self.assertIn(f"plan artifacts and scratch/ reports explicitly referenced under {session.resolve()}", guidance)
+        self.assertIn("strictly read-only; never modify them or read .system_generated/logs/", guidance)
+        self.assertNotIn("AGY session context is in", guidance)
+        self.assertEqual(original, "Check the plan.")
+
     def test_exec_receipt_anchors_the_checkout_and_writes_output_safely(self) -> None:
         repo = self.tmp / "audit"
         main_sha = self.init_repo(repo)

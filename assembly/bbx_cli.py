@@ -183,8 +183,8 @@ def _prepend_agy_session_guidance(instructions_text: str | None, agy_session_dir
     if agy_session_dir is None:
         return instructions_text
     guidance = (
-        f"AGY session context is in {agy_session_dir} (primary-source plan artifacts, scratch/ reports, "
-        "and ~/.gemini/antigravity/brain/ files are strictly read-only; never modify them)."
+        f"Primary-source plan artifacts and scratch/ reports explicitly referenced under {agy_session_dir} "
+        "are strictly read-only; never modify them or read .system_generated/logs/."
     )
     return f"{guidance}\n{instructions_text}" if instructions_text else guidance
 

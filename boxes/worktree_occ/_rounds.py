@@ -89,8 +89,8 @@ def _can_continue_work(previous):
 
 
 _PRIMARY_SOURCE_INSTRUCTIONS = (
-    "First consult any primary-source files referenced by plan, prior_review, or agy_session_dir "
-    "as strictly read-only references; never modify them. "
+    "First consult any primary-source files explicitly referenced by plan or prior_review "
+    "as strictly read-only references; never modify them or scan unreferenced session logs. "
     "When prior_review is present, resolve all P0/P1 blocking issues in it within scope.allowed. "
     "Use repository-relative context_refs to study the source, design the minimal in-scope implementation "
     "without speculative refactoring, and run focused verification."
