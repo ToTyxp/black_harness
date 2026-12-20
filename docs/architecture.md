@@ -58,6 +58,8 @@ flowchart TB
 
 `runtime_env` 解析宿主环境并清理 Git 环境。三策略 JSON 管阈值，`vocab/protocol.py` 管协议常量与磁盘布局。
 
+`model-policy.json` 的 `pool` 控制单热池准入。所有分支与委派共享 16 个回合槽位（`max_active_turns`），其中写工兵最多占 12 个（`max_active_write_turns`）。写槽满时审查和探路仍可使用空余槽位。排队取消不扣工兵次数，获准后才起算 `turn_sec`。单回合的子代理线程上限为 12（`max_threads`），深度为 1（`max_depth`）。
+
 主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，凭聚焦确定性 `gate` 交卷，守卫硬拒子支队长调用 `bbx_review`；正式审查集中于 `main` 树干。
 
 树干或 Plan 子支队长用 `bbx_delegate open` 登记排他 `DelegationLease`，按 `lock_header` 唤起一层副队长。守卫核验父支、ID、代次和 `ACTIVE` 状态。副队长禁再委派、合并和送审。
@@ -101,7 +103,8 @@ flowchart TB
    - 启动和恢复均核验权限档案与 `approvalsReviewer="user"`。Seatbelt 和 RPC 共用凭证，禁联网、读凭据、扩权。RPC 禁 `jj` 与推送。
    - `exec:readonly` 全只读。可写回合限 `cwd` 与独立 `turn_tmp`（`TMPDIR`），确认停止才回收。`worker:worktree`（含 `branch_jj`）与 `review:cow` 的 `.git` 只读、`.jj` 禁访，RPC 禁写 Git。仅 `exec:cow` 可在副本内写 Git。
    - 宿主 `preflight` 在独立 CoW 副本跑门禁，不受审查线程沙箱约束。审查按冻结的 `scope.diff_range` 取证。
-   - 工兵与受限子代理只读 brain/，主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，`untrusted` 禁写和执行。主控 `update-spec` 走 `ask`，`merge-main` 等按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`。Shell 嵌套超三层时主控须确认，工兵禁用。
+   - 工兵与受限子代理只读 `brain/<cid>` 中明确引用的工件。PDP 按 `guard-policy.json` 的 `paths.non_coordinator_denied_subpaths` 拒绝非主控访问含连续路径段 `.system_generated/logs` 的路径。主控可读会话日志，队长与副队长可读自身 `.system_generated/steps` 截断回执。池级 Seatbelt 不枚举会话目录。
+   - 主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，`untrusted` 禁写和执行。主控 `update-spec` 走 `ask`，`merge-main` 等按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`。Shell 嵌套超三层时主控须确认，工兵禁用。
 3. **锁与候选审计**。共享 Git 目录仅按 `policy_lock → run_lock → slice_lock` 嵌套，仅锁元数据变更，调用模型或 `verify_cmd` 前释放。OCC 独立核验工作区绑定、候选 OID、提交身份、软链、写入及保护范围（含重命名两端），拒绝超过 `2 MiB` 的 blob。
 4. **单指针只读快照与平滑交接**：`~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布与回滚均须校验三件套、六运行盒及目标三策略契约。切流前排空旧池与旧版 OCC 写操作，释放启动锁后冒烟。MCP 桥拒绝契约版本不匹配的调用。
 5. **分支锁**。锁绑定队长仓库、分支与保护范围。派工、恢复及写 `child_wt` 取锁与快照保护并集。恢复核对实例，合流复核切片规约与当前快照保护。审查输出留在树外。

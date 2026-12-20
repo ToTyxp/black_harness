@@ -22,7 +22,7 @@ from contracts.cli.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.policies.guard_policy import load_guard_policy
-from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.policies.model_policy import get_pool_policy, resolve_role_turn_policy
 from contracts.policies.review_policy import get_review_policy
 from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, RUN_LOCKS_SUBDIR
 from scripts.checks.check_model_policy import check_plan_audit_models
@@ -286,11 +286,19 @@ class ConductorTests(unittest.TestCase):
         planning = gemini.split("## 规划与用户决策\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in planning.splitlines() if "Map-Reduce" in line]
         self.assertEqual(len(entries), 1)
-        self.assertRegex(entries[0], r"^- .*Amdahl.*70%.*3 个文件.*N=1.*Min-Cut.*2–4.*签到表型.*唯一键")
+        self.assertRegex(entries[0], r"^- .*Amdahl.*N=1.*P4_hybrid.*Min-Cut")
 
         dispatch = squad.split("## 3. 多波次派工与自治恢复\n", 1)[1].split("\n## ", 1)[0]
         self.assertEqual(re.findall(r"^\d\. \*\*([\w-]+) ", dispatch, re.M),
                          ["Amdahl", "Min-Cut", "LPT", "Reduce"])
+        for role, guidance in (("主控", entries[0]), ("队长", dispatch)):
+            with self.subTest(role=role):
+                self.assertNotRegex(guidance, r"70%|3 个文件|2–4")
+                self.assertRegex(guidance, r"Amdahl.*全部.*同一紧耦合模块或函数环.*或.*单模块微改.*N=1")
+                self.assertRegex(guidance, r"P4_hybrid.*Wave 0.*单片冻结.*共享公开契约")
+                self.assertRegex(guidance, r"未冻结的直接相对导入边.*或.*未冻结的运行时字典键.*Wire 键.*注册表键.*合片或分波")
+                self.assertRegex(guidance, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*jj.*共址.*slices\[\]")
+                self.assertRegex(guidance, r"intent.*冻结接缝清单.*禁贴对话流水")
         self.assertRegex(dispatch, r"LPT[^\n]*`slices\[0\]`")
         self.assertRegex(dispatch, r"Reduce 整合[^\n]*`conflicted_slices`[^\n]*`flash`[^\n]*`inherit`[^\n]*`protect`")
         self.assertRegex(squad, r"`prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复")
@@ -298,6 +306,16 @@ class ConductorTests(unittest.TestCase):
         self.assertNotRegex(workflows, r"\bAmdahl\b|\bMin-Cut\b|分支选 `(?:inherit|flash)`")
         self.assertIn("(GEMINI.md#动码与交付)", workflows)
         self.assertRegex(dispatch, rf"(?m)^```text\n{re.escape(RUNTIME)} submit [^\n]+ --slices '\[.*\]'\n```$")
+
+    def test_dispatch_guides_share_pool_limits_and_one_waiter_per_branch(self):
+        pool = get_pool_policy()
+        for path in ("rules/GEMINI.md", "agents/bbx-squad-lead.md", "rules/WORKFLOWS.md", "prompts/CODEX.md"):
+            with self.subTest(path=path):
+                guide = self._read(path)
+                self.assertIn("单批至多 12 片", guide)
+                self.assertIn(f"所有并行分支与委派共用单热池，在途写工兵软上限为 {pool.max_active_write_turns}，"
+                              f"总回合槽位为 {pool.max_active_turns}。", guide)
+                self.assertRegex(guide, r"每条目标分支只设一名 (?:`bbx_wait`|bbx wait) 吸纳者")
 
     def test_branch_review_schema_is_strict(self):
         schema = json.loads(self._read(f"prompts/{REVIEW_SCHEMA}"), object_pairs_hook=self._json_object)

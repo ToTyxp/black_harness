@@ -63,10 +63,12 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 按四步拆片与收口，一波合流后从同一分支的新 HEAD 派下一波。
 
-1. **Amdahl 止损**。至少 70% 的改动集中在同一强耦合模块群或涉及不超过 3 个文件时直接用 `N=1`，其余进入 Map-Reduce。
-2. **Min-Cut 拆片**。沿最细的接口接缝粗切 2–4 片，紧耦合核心归同一片。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。
-3. **LPT 配平**。将零散小活打包并按估计耗时配平，把最重切片放在 `slices[0]`。
+1. **Amdahl 止损**。改动全部落在同一紧耦合模块或函数环内，或仅做单模块微改时，保持 `N=1`。
+2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块交付先在 `Wave 0` 用单片冻结最小共享公开契约。两模块间存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。其余同波同门禁的独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片，在单分支内用 `jj` 共址的 `slices[]` 并行派发。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。
+3. **LPT 配平**。按估计耗时配平各批，把最重切片放在 `slices[0]`。
 4. **Reduce 整合**。`bbx_wait` 复核候选与读集，经 `git merge-tree` 合并、锁外验测与 CAS 吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。常规 `flash` 队长在已登记的 `child_wt` 修导入、注册等薄接线，薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正（CLI 用 `--rebase-target --auto-stage`），或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 按需深度整合，始终遵守 `protect` 与 §4 的单次 2 轮审查修复上限。
+
+单批至多 12 片。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 `bbx_wait` 吸纳者。
 
 多片 MCP 派工传结构化的扁平 `slices` 数组。队长使用 CLI 时用单条命令内联 `--slices` JSON，供宿主检查载荷。
 
@@ -74,7 +76,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx submit <repo> --branch feat/<slug> --request-id <request_id> --verify-cmd "<verify_cmd>" --slices '[{"slice_id":"search","scope":{"allowed":["src/search.py"]},"read_pins":["src/api.py"],"intent":"实现搜索"},{"slice_id":"export","scope":{"allowed":["src/export.py"]},"read_pins":["src/api.py"],"intent":"实现导出"}]'
 ```
 
-- 允许的切片 `intent`（仅多片分工或波次边界）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
+- 允许的切片 `intent`（说明多片分工或波次边界，跨片对齐时可附最小冻结接缝清单，禁贴对话流水）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
 - 禁止的 `intent`（复读计划与规则）：`"intent": "按计划改 6 个文件，注意不要触碰禁用词正则并保证单测全绿"`
 
 常规单波次派工与审查只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema。非恢复场景不预读未用 schema 或 [派工与合流手册](../rules/WORKFLOWS.md)，也不空跑 `bbx_status`。恢复时按需查手册。

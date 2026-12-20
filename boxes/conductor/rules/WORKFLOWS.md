@@ -72,7 +72,9 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_submit` 登记与隔离派工
 
-`bbx_submit` 从分支快照继承 `plan`、`goal`、`agy_session_dir` 与审查打回后的最新 `prior_review`，只读共享 `brain/` 一手原件。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。子支同时登记计划与目标时，工兵与审查器都以 `branch_goal` 为主，`plan_role="background_only"` 表示 `plan` 仅供参考。切片 `intent` 只补充片内任务。
+`bbx_submit` 从分支快照继承 `plan`、`goal`、`agy_session_dir` 与审查打回后的最新 `prior_review`，只读明确引用的计划工件与 `scratch/` 报告，禁止扫描会话日志。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。子支同时登记计划与目标时，工兵与审查器都以 `branch_goal` 为主，`plan_role="background_only"` 表示 `plan` 仅供参考。切片 `intent` 只补充片内任务与必要的冻结接缝清单。
+
+单批至多 12 片。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 `bbx_wait` 吸纳者。
 
 每次派工传 `repo`、`branch`、唯一的 `request_id` 和聚焦离线 `verify_cmd`。同号原参重放返回原票，同号异参报 `REQUEST_CONFLICT`。CLI 调用方须保存每片的完整票据。MCP 调用方须保存整份 `bbx_submit` 回执。还原每片的 `binding` 需要顶层 `request_id`、`run_id`、`ticket_defaults` 和对应的 `tickets[i]`（含 `slice_id`、`lease_id`、`generation` 与 `attempt_id`）。票据只证明登记成功。`lease_index_warning` 表示派生索引写入失败，保留原票，禁止换号重派。MCP 标记 `evidence_incomplete=true` 时须核对完整回执或归档报告，禁止推定通过。
 
