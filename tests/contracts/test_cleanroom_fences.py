@@ -407,6 +407,24 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertIn("core.mjs:2:", output.getvalue())
         self.assertIn("core.mjs:4:", output.getvalue())
 
+    def test_observer_requires_literal_status_as_first_bbx_argument(self) -> None:
+        root = self._handoff_root()
+        core = root / "boxes/observer_ui/sidecars/core.mjs"
+        core.parent.mkdir(parents=True)
+        core.write_text(
+            "const cli = '/bin/bbx';\n"
+            'spawn(cli, [\n  "status", ...args]);\n'
+            "execFile('bbx', ['merge-main', 'status']);\n"
+            "execFileAsync(runtimeBin(), args);\n"
+            "spawn(cli, []);\n"
+            "spawnSync(bin, [command]);\n"
+            "execFile(bin, ['status' + suffix]);\n"
+        )
+        issues = check_handoff_contracts.scan_repository(root)
+        self.assertEqual([issue.line for issue in issues], [4, 5, 6, 7, 8])
+        for issue in issues:
+            self.assertIn("observer must invoke 'bbx status'", issue.invariant)
+
     def _review_root(self) -> Path:
         root = self._boundary_root()
         for relative in ("review-policy.json", "contracts/ports/review_contract.py",
@@ -620,6 +638,31 @@ class CleanroomFenceTests(unittest.TestCase):
         issues = check_box_boundaries.scan_repository(root)
         self.assertCountEqual([issue.file for issue in issues],
                               [f"contracts/{name}/example.py" for name in ("primitives", "policies", "ports")])
+
+    def test_dynamic_imports_follow_layer_and_box_boundaries(self) -> None:
+        root = self._boundary_root()
+        (root / "boxes/sample").mkdir()
+        cases = {
+            "vocab/sample.py": ("json", "contracts.primitives"),
+            "contracts/primitives/sample.py": ("vocab", "contracts.policies"),
+            "contracts/policies/sample.py": ("contracts.primitives", "contracts.cli"),
+            "contracts/ports/sample.py": ("contracts.policies", "contracts.cli"),
+            "contracts/cli/sample.py": ("contracts.ports", "boxes.sample"),
+            "boxes/sample/core.py": ("boxes.sample.helper", "boxes.other"),
+            "assembly/sample.py": ("boxes.sample", "external_package"),
+        }
+        for file, (allowed, forbidden) in cases.items():
+            (root / file).write_text(
+                "import importlib\n"
+                "from importlib import import_module as load\n"
+                f"load({allowed!r})\n"
+                f"importlib.import_module({forbidden!r})\n"
+                f"__import__(name={forbidden!r})\n"
+                "load(target)\n"
+            )
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual([(issue.file, issue.line) for issue in issues],
+                              [(file, line) for file in cases for line in (4, 5, 6)])
 
     def test_box_boundaries_and_gates_catch_planted_violations(self) -> None:
         self.assertEqual(check_box_boundaries.scan_repository(ROOT), [])

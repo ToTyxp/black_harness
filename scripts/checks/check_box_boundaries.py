@@ -327,7 +327,7 @@ def _python_imports(
         )
         return
 
-    if rel.parts[:2] == ("contracts", "primitives"):
+    if rel.parts[0] in LAYERS:
         aliases = _call_aliases(tree)
         for call in ast.walk(tree):
             if isinstance(call, ast.Call):
