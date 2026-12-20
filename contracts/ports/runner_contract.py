@@ -203,12 +203,32 @@ class PoolBinding:
 
 
 @dataclass(frozen=True)
+class AttemptIdentity:
+    request_id: str
+    attempt_id: str
+    lease_id: str
+    generation: int
+
+    def __post_init__(self) -> None:
+        if (type(self.generation) is not int or self.generation < 1
+                or not all(isinstance(key, str) and key.strip()
+                           for key in (self.request_id, self.attempt_id, self.lease_id))):
+            raise ValueError("Invalid leased attempt identity")
+
+
+@dataclass(frozen=True)
 class StopConfirmation:
     confirmed: bool
     reason: str = ""
     pool_instance_id: Optional[str] = None
     thread_id: Optional[str] = None
     turn_id: Optional[str] = None
+    unstarted: Optional[AttemptIdentity] = None
+
+    def proves_unstarted(self, identity: AttemptIdentity) -> bool:
+        return (self.confirmed is True and self.reason == "not_started"
+                and isinstance(self.pool_instance_id, str) and bool(self.pool_instance_id.strip())
+                and self.thread_id is None and self.turn_id is None and self.unstarted == identity)
 
 
 @dataclass(frozen=True)
@@ -247,6 +267,7 @@ class PoolLiveSnapshot:
     cache_hit_rate: Optional[float] = None
     reachable: bool = True
     error: str = ""
+    pool_instance_id: Optional[str] = None
 
     def to_public(self) -> PoolLivePublic:
         turns = tuple(turn for row in self.live_turns if isinstance(row, Mapping)

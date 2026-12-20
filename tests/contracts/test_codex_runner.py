@@ -16,6 +16,7 @@ import tomllib
 import unittest
 from unittest.mock import AsyncMock, Mock, create_autospec, patch
 
+from assembly.container import build_runtime
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
 from boxes.codex_runner._stops import record_start
 from boxes.codex_runner.app_server import AppServer, TurnRoute
@@ -28,11 +29,15 @@ from boxes.codex_runner.runner import _StartReport, _request, _result
 from boxes.codex_runner.transport import LineReader, check_cancelled
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
-from boxes.worktree_occ import WorktreeOccEngine
+from boxes.worktree_occ import WorktreeOccEngine, _jj_backend
 from boxes.worktree_occ._state import State
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from contracts.policies.model_policy import VALID_REASONING_EFFORTS, get_pool_policy, resolve_role_turn_policy
-from contracts.ports.runner_contract import PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, WORKER_RECEIPT_SCHEMA
+from contracts.ports.runner_contract import (
+    AttemptIdentity, BudgetEnvelope, PoolBinding, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
+    WORKER_RECEIPT_SCHEMA,
+)
+from contracts.ports.worktree_contract import BranchContract
 from tests.assembly.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase, sandbox_policy, thread_response,
@@ -71,9 +76,10 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(runner.read_pool_live_status(), idle)
             with os.fdopen(runner._lock_pool(create=True), "rb"):
                 self.assertEqual(runner.read_pool_live_status(), unreachable)
-                status = dict(running=True, stopping=False, pid=123, snapshot_root=tmp,
+                status = dict(running=True, stopping=False, pid=123, snapshot_root=tmp, pool_instance_id="pool",
                               active_turns=0, live_turns=[], recent_tok_per_sec=None, cache_hit_rate=None)
-                for invalid in ({"running": True}, dict(status, pid=True), dict(status, live_turns={}),
+                for invalid in ({"running": True}, dict(status, pid=True), dict(status, pool_instance_id=""),
+                                dict(status, live_turns={}),
                                 dict(status, active_turns=1), dict(status, cache_hit_rate=2),
                                 dict(status, recent_tok_per_sec=float("nan"))):
                     with self.subTest(invalid=invalid), patch("boxes.codex_runner.runner.control", return_value=invalid):
@@ -389,10 +395,13 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(Turn, "_run_with_tiers", execute))
 
-    async def submit(self, name, *, write=True, timeout=5):
+    async def submit(self, name, *, write=True, timeout=5, identity=None):
         cwd = str(self.root)
         role, sandbox = ("worker", "worktree") if write else ("exec", "readonly")
         request = TurnRequest(cwd, cwd, name, sandbox=sandbox, role=role, timeout_sec=timeout)
+        if identity:
+            request = replace(request, lease_id=identity.lease_id, generation=identity.generation,
+                              budget=BudgetEnvelope(attempt_id=identity.attempt_id))
         policy = sandbox_policy(TurnSandboxRequest(
             role, sandbox, cwd, cwd, profile_name="bbx_turn_test",
             turn_tmp=str(self.root / name) if write else None,
@@ -410,8 +419,10 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         connection.receive = receive
 
         async def run():
-            await self.pool.run_turn({"identity": {}, "turn": {**_request(request), "sandbox_policy": policy.to_dict()}},
-                                     connection)
+            turn = {**_request(request), "sandbox_policy": policy.to_dict()}
+            if identity:
+                turn["request_id"] = identity.request_id
+            await self.pool.run_turn({"identity": {}, "turn": turn}, connection)
             connection.send.assert_awaited_once()
             return connection.send.await_args.args[0]
 
@@ -479,6 +490,32 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["start_unknown"])
             self.assertEqual(result["started_attempt_ids"], [])
             self.assertTrue(self.started.empty())
+        self.release["active"].set()
+        await active
+
+    async def test_interrupt_can_revoke_a_grant_before_execution_only_for_the_exact_attempt(self):
+        active, _ = await self.submit("active")
+        await self.assert_started("active")
+        identity = AttemptIdentity("request", "attempt", "lease", 1)
+        queued, _ = await self.submit("queued", identity=identity)
+        control = dict(action="interrupt", pool_instance_id=self.pool.pool_instance_id, lease_id="lease",
+                       generation=1, request_id="request", attempt_id="attempt")
+        for key, wrong in (("action", "confirm_stopped"), ("pool_instance_id", "old"), ("lease_id", "other"),
+                           ("generation", 2), ("generation", True), ("request_id", "wrong"),
+                           ("attempt_id", "wrong"), ("thread_id", "thread"), ("turn_id", "turn")):
+            self.assertFalse((await self.pool._turn_control({**control, key: wrong})).confirmed, key)
+        # Make the grant ready and interrupt in the same event-loop tick.
+        self.pool._limits = replace(self.pool._limits, max_active_write_turns=2)
+        self.pool._admit_waiters()
+        self.assertEqual(len(self.pool._slots), 2)
+        proof = await self.pool._turn_control(control)
+        self.assertTrue(proof.proves_unstarted(identity))
+        self.assertEqual(len(self.pool._slots), 1)
+        result = await asyncio.wait_for(queued, 1)
+        self.assertEqual((result["status"], result["reason"]), (130, "turn_cancelled"))
+        self.assertFalse(result["start_unknown"] or result["started_attempt_ids"])
+        self.assertFalse((self.root / "queued").exists())
+        self.assertTrue(self.started.empty())
         self.release["active"].set()
         await active
 
@@ -690,6 +727,156 @@ class SalvageFakeCodex(FakeCodex):
                         turn={"id": params["turnId"], "status": "interrupted"})
         elif self.interrupt_behavior == "reject":
             self.send(id=request_id, error={"code": -32603, "message": "Interrupt rejected"})
+
+
+class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
+    def setUp(self):
+        super().setUp()
+        OccTestBase.setUp(self)
+        with patch("assembly.container.CodexRunner", return_value=self.runner):
+            self.runtime = build_runtime(config_dir=self.config, log_dir=self.root / "logs")
+        self.occ = self.runtime.occ
+        self.occ.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
+        # The runner receives an isolated fixture directory. No candidate should ever be exported.
+        self.enterContext(patch.object(_jj_backend, "require_version"))
+        self.enterContext(patch.object(_jj_backend, "_create_workspace", return_value={}))
+        self.enterContext(patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.cwd, self.root)))
+        self.ticket, = self.occ.submit(
+            self.repo, branch="delivery", request_id="queued",
+            slices=[dict(slice_id="worker", scope={"allowed": ["src/**"]}, intent="Edit", verify_cmd="true")],
+        ).tickets
+        limits = replace(get_pool_policy(), max_active_write_turns=1)
+        self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
+        self.queued = Event()
+        admit = Pool._admit_waiters
+
+        def observe(pool):
+            admit(pool)
+            if pool._waiting:
+                self.queued.set()
+
+        self.enterContext(patch.object(Pool, "_admit_waiters", observe))
+        self.executor = self.enterContext(ThreadPoolExecutor(2))
+        blocker = replace(self.request, prompt="Idle turn", role="worker", sandbox="worktree",
+                          lease_id="blocker", generation=1, timeout_sec=10)
+        self.active = self.executor.submit(self.runner.run_turn, blocker)
+        self.blocker = self.wait_binding("blocker")
+        self.addCleanup(self.release_slot)
+
+    def release_slot(self):
+        if not self.active.done():
+            self.assertTrue(self.runner.interrupt_turn(**self.blocker).confirmed)
+            self.active.result(5)
+
+    def dispatch(self):
+        job = self.executor.submit(self.occ.run_job, self.repo, lease_id=self.ticket.lease_id,
+                                   generation=self.ticket.generation)
+        self.assertTrue(self.queued.wait(5))
+        self.assertEqual(self.item()["attempts_used"], 1)
+        self.assertEqual(self.runner.read_pool_live_status().active_turns, 1)
+        return job
+
+    def item(self):
+        return self.repo_state.run(self.ticket.run_id)["slices"]["worker"]
+
+    def abort(self):
+        return self.occ.abort_lease(self.repo, branch="delivery", lease_id=self.ticket.lease_id,
+                                    confirm_stopped=self.runtime.confirm_stopped)
+
+    def assert_refunded(self):
+        self.assertEqual(self.abort()["state"], "ABORTED")
+        self.assertFalse(self.occ.open_leases(self.repo, "delivery"))
+        item = self.item()
+        self.assertEqual(item["attempts_used"], 0)
+        self.assertEqual(item["rounds"][-1]["attempt_states"], {self.ticket.attempt_id: "unused"})
+        self.assertEqual(len(self.log("thread/start")), 1)
+        self.assertEqual(len(self.log("turn/start")), 1)
+
+    def test_abort_queued_lease_prevents_start_when_slot_reopens(self):
+        job = self.dispatch()
+        self.assertEqual(self.abort()["state"], "ABORTED")
+        self.release_slot()
+        with self.assertRaises(BbxError) as caught:
+            job.result(5)
+        self.assertIn(caught.exception.code, ("LEASE_MISMATCH", "ROUND_CONFLICT"))
+        self.assert_refunded()
+
+    def test_failed_withdrawal_receipt_never_reopens_the_slot_to_the_cancelled_worker(self):
+        job = self.dispatch()
+        with patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")):
+            self.assertEqual(self.abort()["state"], "UNKNOWN")
+        self.release_slot()
+        with self.assertRaises(BbxError):
+            job.result(5)
+        self.assertEqual(self.abort()["state"], "UNKNOWN")
+        self.assertEqual(self.item()["attempts_used"], 1)
+        self.assertEqual(len(self.log("thread/start")), 1)
+
+    def disconnect(self, error, *, resume=False):
+        read = LineReader.read
+
+        def lose_host(stream, timeout=None, cancel_check=None):
+            if timeout is None:
+                self.assertTrue(self.queued.wait(5))
+                raise error
+            return read(stream, timeout, cancel_check)
+
+        with patch.object(LineReader, "read", lose_host):
+            if resume:
+                return self.occ.run_slice(self.repo, self.ticket.run_id, "worker", continue_turn=True, expect_round=1)
+            return self.dispatch().result(5)
+
+    def test_interrupted_queued_host_recovers_only_with_durable_evidence(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.disconnect(KeyboardInterrupt)
+        self.assertEqual(self.item()["lease"]["state"], "UNKNOWN")
+        self.release_slot()
+        self.assertTrue(self.runner.drain_pool(5))
+        receipt, = (self.config / "turn-stops").glob("*.json")
+        saved = receipt.read_bytes()
+        for field, bad in (("request_id", "wrong"), ("attempt_id", "wrong"), ("lease_id", "wrong"),
+                           ("generation", True), ("not_started", 1), ("turn_id", "started")):
+            receipt.write_bytes(encode({**json.loads(saved), field: bad}))
+            self.assertEqual(self.abort()["state"], "UNKNOWN", field)
+            self.assertEqual(self.item()["attempts_used"], 1)
+        receipt.write_bytes(saved)
+        self.assert_refunded()
+        replay = replace(self.request, role="worker", sandbox="worktree", lease_id=self.ticket.lease_id,
+                         generation=self.ticket.generation, budget=BudgetEnvelope(attempt_id=self.ticket.attempt_id))
+        self.assertEqual(self.runner.run_turn(replay, request_id=self.ticket.request_id).reason, "lease_busy")
+        self.assertEqual(len(self.log("thread/start")), 1)
+
+    def test_transport_loss_refunds_unknown_reservation_only_for_matching_proof(self):
+        result = self.disconnect(ConnectionError)
+        self.assertEqual(result["attempt_states"], {self.ticket.attempt_id: "unknown"})
+        self.release_slot()
+        self.assertTrue(self.runner.drain_pool(5))
+        proof = self.runtime.confirm_stopped(self.item()["lease"])
+        self.assertTrue(proof.confirmed)
+        for wrong in (replace(proof, unstarted=None), replace(proof, thread_id="thread"),
+                      replace(proof, unstarted=replace(proof.unstarted, attempt_id="different"))):
+            parked = self.occ.abort_lease(self.repo, branch="delivery", lease_id=self.ticket.lease_id,
+                                          confirm_stopped=lambda _: wrong)
+            self.assertEqual(parked["state"], "UNKNOWN")
+            self.assertEqual(self.item()["attempts_used"], 1)
+        self.assert_refunded()
+
+    def test_lost_queued_resume_refunds_only_the_new_reservation(self):
+        previous = TurnResult(False, 1, session_id="prior", started_attempt_ids=(self.ticket.attempt_id,))
+        with patch.object(self.runner, "run_turn", return_value=previous):
+            self.occ.run_job(self.repo, lease_id=self.ticket.lease_id, generation=self.ticket.generation)
+        result = self.disconnect(ConnectionError, resume=True)
+        self.assertEqual(result["session_id"], "prior")
+        self.assertEqual(self.item()["attempts_used"], 2)
+        self.release_slot()
+        self.assertTrue(self.runner.drain_pool(5))
+        lease = self.item()["lease"]
+        self.assertIsNone(lease["thread_id"])
+        aborted = self.occ.abort_lease(self.repo, branch="delivery", lease_id=lease["lease_id"],
+                                       confirm_stopped=self.runtime.confirm_stopped)
+        self.assertEqual(aborted["state"], "ABORTED")
+        self.assertEqual(self.item()["attempts_used"], 1)
+        self.assertFalse(self.log("thread/resume"))
 
 
 class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):

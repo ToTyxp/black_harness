@@ -17,7 +17,7 @@ from contracts.ports.guard_contract import RpcApprovalRequest, TurnSandboxPolicy
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.primitives.json_strict import loads_strict
 from contracts.ports.runner_contract import (
-    ApprovalHandler, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
+    ApprovalHandler, AttemptIdentity, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
@@ -72,6 +72,7 @@ def _valid_live_status(status: dict) -> bool:
         return False
     live = status.get("live_turns")
     if (type(status.get("stopping")) is not bool
+            or not isinstance(status.get("pool_instance_id"), str) or not status["pool_instance_id"].strip()
             or type(status.get("pid")) is not int or status["pid"] <= 0
             or not isinstance(status.get("snapshot_root"), str) or not status["snapshot_root"].strip()
             or not isinstance(live, list) or not all(isinstance(item, dict) for item in live)
@@ -115,6 +116,7 @@ class CodexRunner:
                     running=True, stopping=status["stopping"], pid=status["pid"], snapshot_root=status["snapshot_root"],
                     active_turns=status["active_turns"], live_turns=tuple(status["live_turns"]),
                     recent_tok_per_sec=status["recent_tok_per_sec"], cache_hit_rate=status["cache_hit_rate"],
+                    pool_instance_id=status["pool_instance_id"],
                 )
         except (OSError, ValueError, OverflowError, RecursionError):
             pass
@@ -173,7 +175,17 @@ class CodexRunner:
         try:
             request = {"action": action, **asdict(binding), **identity}
             with exchange(self.transport, self.config_dir, request) as (_, stream):
-                result = StopConfirmation(**stream.read(CONTROL_TIMEOUT))
+                data = stream.read(CONTROL_TIMEOUT)
+            if data.get("unstarted") is not None:
+                data["unstarted"] = AttemptIdentity(**data["unstarted"])
+            result = StopConfirmation(**data)
+            if result.reason == "not_started" or result.unstarted is not None:
+                if (action != "interrupt" or not identity or binding.thread_id is not None
+                        or binding.turn_id is not None or result.pool_instance_id != binding.pool_instance_id
+                        or not result.proves_unstarted(AttemptIdentity(**identity, lease_id=binding.lease_id,
+                                                                      generation=binding.generation))):
+                    return StopConfirmation(False, "binding_mismatch")
+                return result
         except (OSError, ValueError, KeyError, TypeError):
             return StopConfirmation(False, "pool_unavailable")
         if type(result.confirmed) is not bool or (result.confirmed and (

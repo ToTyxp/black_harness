@@ -123,16 +123,20 @@ class RuntimeContainer:
         if proof.confirmed:
             return proof
         if pool is None:
-            # The host may still be waiting for its first TurnResult.
-            matches = [row for row in self.runner.read_pool_live_status().live_turns
+            snapshot = self.runner.read_pool_live_status()
+            matches = [row for row in snapshot.live_turns
                        if row.get("lease_id") == lease and row.get("generation") == generation]
-            if len(matches) != 1:
+            if not matches and thread is None and turn is None:
+                # Queued attempts have no thread. The pool checks the full reservation identity.
+                pool = snapshot.pool_instance_id
+            elif len(matches) == 1:
+                live = matches[0]
+                pool = live.get("pool_instance_id")
+                if thread not in (None, live.get("session_id")) or turn not in (None, live.get("turn_id")):
+                    return StopConfirmation(False, "binding_mismatch")
+                thread, turn = live.get("session_id"), live.get("turn_id")
+            else:
                 return StopConfirmation(False, "binding_unknown")
-            live = matches[0]
-            pool = live.get("pool_instance_id")
-            if thread not in (None, live.get("session_id")) or turn not in (None, live.get("turn_id")):
-                return StopConfirmation(False, "binding_mismatch")
-            thread, turn = live.get("session_id"), live.get("turn_id")
         if not isinstance(pool, str) or not pool.strip():
             return StopConfirmation(False, "binding_unknown")
         # interrupt_turn waits for pool-side detach and returns a validated StopConfirmation.

@@ -7,7 +7,7 @@ import os
 from time import monotonic, sleep
 from uuid import uuid4
 
-from contracts.ports.runner_contract import PoolBinding, StopConfirmation
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
@@ -57,6 +57,21 @@ def _host_exited(pid):
         except (OSError, OverflowError):
             pass
     return False
+
+
+def _refund_unstarted(item, row, proof):
+    # Only the first reservation enters the queue. Tier retries run inside an active slot.
+    attempt = latest(item)
+    key = row["attempt_id"]
+    identity = AttemptIdentity(row["request_id"], key, row["lease_id"], row["generation"])
+    if (not proof.proves_unstarted(identity) or not attempt or attempt["dispatch_kind"] != "worker"
+            or attempt.get("lease_id") != row["lease_id"] or attempt.get("generation") != row["generation"]
+            or attempt["budget"]["attempt_id"] != key or len(attempt["attempt_states"]) != 1
+            or attempt["attempt_states"].get(key) not in ("authorized", "unknown")):
+        return False
+    attempt["attempt_states"][key] = "unused"
+    _budget.update_usage(item, attempt)
+    return True
 
 
 def _ticket(row):
@@ -306,6 +321,9 @@ class LeaseKernel:
             run, item, current = _load(state, run_id, sid, lease_id)
             if current != row:
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
+            if proof.reason == "not_started" or proof.unstarted is not None:
+                if not _refund_unstarted(item, current, proof):
+                    return {"ok": False, **current}
             leases.bind(current, proof.pool_instance_id, proof.thread_id, proof.turn_id)
             leases.transition(current, "ABORTED", reason)
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
