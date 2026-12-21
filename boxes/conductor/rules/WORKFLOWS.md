@@ -133,7 +133,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 ## `bbx_status`、高频恢复与清理
 
 - `bbx_status` 严格只读，不建锁、不改权限、不吸纳或释锁。`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要。传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
-- 观测面板仅用 CLI 的 `bbx status <repo> --observer` 无锁读取脱敏快照，禁止与 `--probe`、`--stats`、`--pool` 或切片参数混用。坏记录计数非零时保留告警。另查 `bbx status --pool` 时，`reachable=false` 表示失联，不能据此判定空闲。
+- 本机用户在 BBX 源码仓库根目录运行 `./bbx-observer/bin/bbx-observer` 或 `make observe` 启动顶层只读面板。队长与副队长禁止借面板读取会话日志。坏记录计数非零时保留告警。`bbx status --pool` 返回 `reachable=false` 表示失联，不能据此判定空闲。
 - 恢复时禁止无租约启动或发布。
 
 - **`bbx_run`**：`continue=true` 恢复绑定会话，可传 `findings` 并设 `auto_stage=true`；切片语义冲突用 `rebase_target=true` 交回原热会话修正。

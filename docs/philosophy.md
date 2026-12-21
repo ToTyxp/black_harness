@@ -23,7 +23,7 @@ flowchart TB
         BoxA["执行与并发黑盒（worktree_occ · codex_runner）"]
         BoxP["横切单调守卫黑盒（security_guard）"]
         BoxL["追加事实账本黑盒（fact_ledger）"]
-        BoxO["编排与只读观测（conductor · observer_ui）"]
+        BoxO["编排规则（conductor）"]
     end
 
     subgraph Verify["门外双级验收与静态围栏"]
@@ -38,7 +38,8 @@ flowchart TB
     BoxA --> IR_Cap
     BoxP --> IR_Cap
     BoxL --> Bus
-    BoxO -.->|"bbx status --observer"| Root
+    BoxL --> Facts["本地事件文件"]
+    Observer["顶层 bbx-observer/"] -->|"只读"| Facts
     IR_Cap -.-> Vocab
     Bus -.-> Vocab
     V1 -.-> IRPlane
@@ -79,4 +80,6 @@ flowchart TB
 
 ## 5. 前端铁律与立项把关：永远只读，静默内审、踩线直谏
 
-一切面板与侧车（`boxes/observer_ui/`）永久定性为零副作用纯只读观测器，严禁引入任何写接口、开关按钮或双向状态同步，状态变更唯一归口无头 CLI 与宿主原生控制。主控加载本文件后执行**静默内审、踩线直谏**，合规需求直接推进，严禁输出自检八股；凡触碰“前端写交互、跨盒耦合、预埋空气字段、事后检验侵入主流程、违背三向单调性边界律（信息逆读、短命态污染长命底座、局部挂载全局校验或权限/产物逆向穿透）”红线者当场拦下并改提单向正交替代方案。
+运行时与编排规则共用两件套快照。仓库顶层 `bbx-observer/` 由本机用户独立启动，直接读取事实，前端改动无需排空热池。`make check` 验证 Node.js 能否正确读取 Python 写出的事实。
+
+面板永久只读，严禁引入任何写接口、开关按钮或双向状态同步，状态变更唯一归口无头 CLI 与宿主原生控制。主控加载本文件后执行**静默内审、踩线直谏**，合规需求直接推进，严禁输出自检八股；凡触碰“前端写交互、跨盒耦合、预埋空气字段、事后检验侵入主流程、违背三向单调性边界律（信息逆读、短命态污染长命底座、局部挂载全局校验或权限/产物逆向穿透）”红线者当场拦下并改提单向正交替代方案。

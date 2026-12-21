@@ -2,7 +2,7 @@
 
 ## 1. 分层拓扑
 
-实线表示依赖，虚线表示发布。只有 `assembly/` 认识所有具体黑盒，负责装配回调并从同一只读快照导出三个插件。
+实线表示依赖，虚线表示发布。只有 `assembly/` 认识所有具体黑盒，负责装配回调并导出运行时与编排规则的两件套只读快照。
 
 ```mermaid
 flowchart LR
@@ -12,7 +12,8 @@ flowchart LR
   A -.-> S["releases/current"]
   S -.-> R["bbx-runtime 无头运行时"]
   S -.-> D["bbx-conductor 编排规则"]
-  S -.-> O["bbx-observer 只读面板"]
+  R -->|记录| F["磁盘事实"]
+  O["顶层 bbx-observer/"] -->|只读| F
 ```
 
 - `contracts/` 顶层仅留 `__init__.py` 与四子包，依赖方向为 `cli → ports → policies → primitives`。命令契约定义语法与投影，Port 定义能力与交接值，策略层只定义 Schema 和加载规则。契约层禁可变全局状态。
@@ -26,7 +27,7 @@ flowchart LR
 | [执行与并发控制](architecture/execution-occ.md) | OCC、队长通信、工兵运行器与作业宿主 | 分支快照 → 租约与票据 → 候选验测与吸纳 | 调整委派、热池、写范围、合流或异常恢复 |
 | [安全守卫](architecture/security-guard.md) | 守卫、编排规则、宿主钩子与确认 | 身份与分支锁 → 权限凭证 → Seatbelt 与 RPC | 改动授权、路径保护、命令审批或人工确认 |
 | [审查与交付](architecture/review-delivery.md) | 审查引擎、审查策略与契约 | 冻结快照 → 前置门禁 → 审查信封与归档回执 | 判断审查范围、失败归因、证据新鲜度或合入资格 |
-| [运行时接口与发布](architecture/runtime-surface.md) | CLI、MCP、账本、面板与快照构建 | 命令与回执投影、脱敏观测、原子切流 | 改动外部接口、事件、面板或发布流程 |
+| [运行时接口与发布](architecture/runtime-surface.md) | CLI、MCP、账本、面板与快照构建 | 命令与回执投影、本机只读观测、原子切流 | 改动外部接口、事件、面板或发布流程 |
 
 ## 3. 代码真源清单（自动生成）
 
@@ -36,13 +37,12 @@ flowchart LR
 | `vocab/` | `errors.py`、`ids.py`、`protocol.py` |
 | `contracts/primitives/` | `atomic_io.py`、`json_strict.py`、`path_rules.py`、`runtime_env.py`、`schema.py`、`source_metrics.py` |
 | `contracts/policies/` | `guard_policy.py`、`model_policy.py`、`review_policy.py` |
-| `contracts/ports/` | `guard_contract.py` → `SecurityGuardPort`、`lead_contract.py` → `LeadPort`、`ledger_contract.py` → `FactLedgerPort`、`observer_contract.py`、`review_contract.py` → `ReviewPort`、`runner_contract.py` → `CodexRunnerPort`、`worktree_contract.py` → `WorkerBudgetPort`, `WorktreeOccPort` |
+| `contracts/ports/` | `guard_contract.py` → `SecurityGuardPort`、`lead_contract.py` → `LeadPort`、`ledger_contract.py` → `FactLedgerPort`、`review_contract.py` → `ReviewPort`、`runner_contract.py` → `CodexRunnerPort`、`worktree_contract.py` → `WorkerBudgetPort`, `WorktreeOccPort` |
 | `contracts/cli/` | `_cli_grammar.py`、`_cli_mcp.py`、`_cli_options.py`、`cli_contract.py`、`receipt_contract.py` |
 | `boxes/agy_relay/` | Python 运行盒 |
 | `boxes/codex_runner/` | Python 运行盒 |
 | `boxes/conductor/` | 非 Python 插件包 |
 | `boxes/fact_ledger/` | Python 运行盒 |
-| `boxes/observer_ui/` | 非 Python 插件包 |
 | `boxes/review_engine/` | Python 运行盒 |
 | `boxes/security_guard/` | Python 运行盒 |
 | `boxes/worktree_occ/` | Python 运行盒 |
@@ -77,4 +77,4 @@ flowchart LR
 3. **锁与写所有权分离**。共享 Git 目录只按 `policy_lock → run_lock → slice_lock` 嵌套，物理锁仅保护元数据变更，调用模型或 `verify_cmd` 前全部释放。租约持续占位，`protect` 只拒写。吸纳前 OCC 独立复核候选和当前边界。
 4. **交付须有实证**。开审、归档与合入前须零开放租约（`ACTIVE`、`SUBMITTED`、`UNKNOWN`）。子支凭冻结门禁交卷，只有树干可送审。合入 `main` 须 `FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`，每次均须人工确认。
 5. **单指针切流**。发布与回滚均先核验只读快照，排空旧池与旧版 OCC 写操作，再原子替换 `releases/current`。禁止混用不同快照的插件或契约。
-6. **观测永久只读**。面板只消费脱敏投影，禁写接口和双向同步。仓外治理只读追加事实与 Git 元数据，不回写仓库或阻塞交付。
+6. **观测永久只读**。顶层 `bbx-observer/` 独立读取磁盘事实和热池状态，禁写接口和双向同步。`bin/bbx` 不提供跨仓发现或会话轨迹读取能力。仓外治理只读追加事实与 Git 元数据，不回写仓库或阻塞交付。

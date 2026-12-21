@@ -10,7 +10,7 @@ BBX（BlackBox Execution）是一个**面向多 Agent 协同交互的专用 Harn
 
 - **`bbx-runtime`** 提供无头 CLI、Stdio MCP 桥、宿主钩子和追加事实账本。队长可异步派工、等待或中止作业，在隔离检出中验测与审查。`bbx exec` 支持只读探路与副本排障，`bbx status --probe` 检查运行时。
 - **`bbx-conductor`** 是零 Python 的编排规则包，提供主控规程、分支队长 `bbx-squad-lead`、副队长 `bbx-deputy-lead`、`/bbx-plan-max` 只读核验技能与审查模板。AGY 用原生 `Proceed` 确认计划，合入 `main` 时逐次请求人工确认。
-- **`bbx-observer`** 是只读观测侧车。`bbx status <repo> --observer` 展示脱敏批次、租约、合流与账本事件，`bbx status --pool` 查看热池。
+- **`bbx-observer/`** 是仓库顶层独立的只读 Node.js 前端。它直接读取本机事件、分支记录和热池状态，在同一时间轴展示多仓任务，按需查看会话轨迹。只查热池可用 `bbx status --pool`。
 
 [CLI 契约](contracts/cli/cli_contract.py) 定义 17 个子命令，其中 14 个投影为 MCP 工具，包括 10 个核心工具与 4 个恢复工具。`lead`、`recast` 和 `gc` 仅支持 CLI。
 
@@ -49,7 +49,7 @@ Agent 先读 [AGENTS.md](AGENTS.md) 和[架构总览](docs/architecture.md)，�
 | `exec` | `<repo>` | `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>`, `--session <value>`, `--agy-session <value>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `merge-branch` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
-| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats`, `--observer` |
+| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats` |
 | `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <low\|medium\|high>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>`, `--max-attempts <value>`, `--fresh-session`, `--rebase-target` |
 | `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
 | `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |
@@ -60,7 +60,9 @@ Agent 先读 [AGENTS.md](AGENTS.md) 和[架构总览](docs/architecture.md)，�
 
 ## 常用门禁与发布命令
 
-`make gen` 更新本页子命令表、[架构代码真源清单](docs/architecture.md)与[观测投影校验器](boxes/observer_ui/sidecars/bbx_observer/observer_projection.generated.mjs)。`make check-fast` 只读核对三处产物并执行静态围栏。`make check` 另验历史约束、单盒契约与只读快照总装冒烟。
+在源码仓库根目录运行 `./bbx-observer/bin/bbx-observer` 或 `make observe`，用浏览器打开终端打印的 `127.0.0.1` 地址。面板只需 Node.js，无需安装第三方包。发布脚本只导出 `bbx-runtime` 与 `bbx-conductor` 两件套快照。修改前端不触发快照切流或热池排空。
+
+`make gen` 更新本页子命令表和[架构代码真源清单](docs/architecture.md)。`make check-fast` 只读核对两处生成区并执行静态围栏。`make check` 另验历史约束、单盒契约、只读快照总装冒烟与 Python 落盘到 Node.js 读取的跨语言契约。
 
 ```bash
 make gen

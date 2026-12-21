@@ -7,7 +7,7 @@
 - **四层布局**。`assembly/`（唯一总装）→ `boxes/`（互不可见）→ `contracts/` → `vocab/`（仅标准库）。
 - **契约阶梯**。`contracts/` 顶层仅留 `__init__.py` 与四子包，仅向下导入（`cli → ports → policies → primitives`）。原语仅依赖标准库、`vocab/` 与自身，AST 锁定唯一归属。严格 JSON 归 `json_strict`，原子写归 `atomic_io`。
 - **范围正交**。`contracts.primitives.path_rules` 用 `ScopeAtom` 判写所有权。`protect` 只拒写，不释放并发占位。保护模式先分词，再对字面量做 NFD + casefold。
-- **事前与事后解耦**。本仓仅维护 `bbx-runtime`、`bbx-conductor`（零 Python）与 `bbx-observer`（零写接口）。禁跨盒导入，禁引用退役的 `boxes.posthoc_steward`、`boxes.arch_atlas`、`contracts.atlas_contract`、`assembly.steward_cli`、`--backend`、意图侧车与 `codex-blackbox`。
+- **事前与事后解耦**。发布快照仅导出 `bbx-runtime` 与 `bbx-conductor`（零 Python）两件套。顶层 `bbx-observer/` 是四层之外的独立只读 Node.js 前端，零写接口，禁调用 `bin/bbx`。禁跨盒导入，禁引用退役的 `boxes.posthoc_steward`、`boxes.arch_atlas`、`contracts.atlas_contract`、`assembly.steward_cli`、`--backend`、意图侧车与 `codex-blackbox`。
 - **安全真源**。`guard-policy.json` 与 `contracts/policies/guard_policy.py` 定义策略。`boxes/security_guard/` 独占凭据红线、三态认证、槽 2 裁决、`git_fence`、回合沙箱签发与 RPC 审批。
 - **审查真源**。`review-policy.json` 与 `contracts/policies/review_policy.py` 定义规则。`boxes/review_engine/` 独占前置硬检、模式选择、信封构造与报告裁决。
 - **公开契约**。跨盒按 `contracts/ports/` 传不可变数据类、不透明 ID 与回调。模型按 Codex 官方协议与任务信封保留意图、假设与裁决。禁私读邻盒存储、跨盒锁与测试后门。
@@ -27,7 +27,7 @@
 ## 文档铁律与生成区
 
 - **HEAD 独立可解**：现状文档与注释仅用现在时描述契约与不变量，禁留阶段代号或会话视角；受管 Markdown 正文保持一段一物理行，删去真实冗余后仍超 `doc-budgets.json` 上限时向用户申请调高预算，禁为凑字数损伤可读性。
-- **生成区零手抄**。`make gen` 生成 [README.md](README.md) 子命令表与 `observer_projection.generated.mjs`。
+- **生成区零手抄**。`make gen` 生成 [README.md](README.md) 子命令表与 [架构代码真源清单](docs/architecture.md)。
 
 ## 事前静态围栏与门外双级验收命令
 
