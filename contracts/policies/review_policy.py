@@ -12,8 +12,8 @@ from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 
 REVIEW_POLICY_PATH = Path(__file__).resolve().parents[2] / "review-policy.json"
 MAX_PREFLIGHT_WHITESPACE_WARNINGS = 50
-ReviewMode = Literal["gate_only_skip", "subbranch", "incremental", "trunk_seam", "trunk_final"]
-REVIEW_MODES: Tuple[str, ...] = ("gate_only_skip", "subbranch", "incremental", "trunk_seam", "trunk_final")
+ReviewMode = Literal["gate_only_skip", "incremental", "trunk_final"]
+REVIEW_MODES: Tuple[str, ...] = ("gate_only_skip", "incremental", "trunk_final")
 PreflightAction = Literal["block", "warn"]
 _PREFLIGHT_ACTIONS = frozenset({"block", "warn"})
 _REQUIRED_MODES = frozenset(REVIEW_MODES)

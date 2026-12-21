@@ -6,6 +6,7 @@ from io import StringIO
 from inspect import signature
 import json
 from pathlib import Path
+from typing import get_args
 import unittest
 from unittest.mock import patch
 
@@ -38,6 +39,7 @@ from contracts.policies.model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, DEFAULT_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT, VALID_REASONING_EFFORTS,
     WORKER_REASONING_EFFORTS,
 )
+from contracts.policies.review_policy import REVIEW_MODES, ReviewMode, load_review_policy
 from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
@@ -288,6 +290,12 @@ class CliContractTests(unittest.TestCase):
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
+    def test_review_modes_match_policy(self):
+        modes = ("gate_only_skip", "incremental", "trunk_final")
+        self.assertEqual(get_args(ReviewMode), modes)
+        self.assertEqual(REVIEW_MODES, modes)
+        self.assertEqual(tuple(load_review_policy().modes), modes)
+
     def test_plan_tree_snapshot_defaults(self):
         child = BranchRef("refs/heads/feat/tree--child")
         parent = BranchRef("refs/heads/feat/tree")
@@ -310,7 +318,14 @@ class CliContractTests(unittest.TestCase):
         self.assertIsNone(review.prior_reviewed_sha)
         self.assertIsNone(record.review_mode)
         self.assertEqual(instance.merged_children, ())
-        self.assertFalse(MergedChildRecord(child, "instance", after, before, after).review_passed)
+        merged = MergedChildRecord(child, "instance", after, before, after)
+        self.assertEqual(vars(merged), {
+            "child_ref": child, "instance_id": "instance", "verified_sha": after,
+            "parent_before": before, "parent_after": after, "changed_files": (), "merge_parents": (),
+        })
+        self.assertNotIn("parent_objective", vars(review))
+        retired = {"parent_instance_id", "parent_contract_version", "parent_plan_sha256"}
+        self.assertTrue(retired.isdisjoint(vars(record)))
         merge = signature(WorktreeOccPort.merge_branch)
         self.assertFalse(merge.parameters["cleanup"].default)
         merge.bind(None, repo, child, after, cleanup=True)

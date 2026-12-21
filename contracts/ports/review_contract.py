@@ -31,9 +31,8 @@ class ReviewRequest:
 def has_frozen_objective_evidence(
     contract: BranchContract, record: BranchReviewRecord, history: Tuple[BranchReviewRecord, ...],
 ) -> bool:
-    trunk = contract.base_ref == MAIN_REF
-    if not trunk and (not contract.plan or not contract.goal.strip()):
-        return record.frozen_objective_reviewed is True
+    if contract.base_ref != MAIN_REF or record.base_ref != MAIN_REF:
+        return False
 
     # Delta and sync rounds inherit only the same prefix of the child merge log.
     while record.review_mode in ("incremental", "gate_only_skip"):
@@ -41,7 +40,7 @@ def has_frozen_objective_evidence(
             return False
         prior = history[record.round - 2]
         if (prior.round != record.round - 1 or prior.reviewed_sha != record.prior_reviewed_sha
-                or prior.contract_version != record.contract_version or prior.base_ref != record.base_ref
+                or prior.contract_version != record.contract_version or prior.base_ref != MAIN_REF
                 or prior.plan_sha256 != record.plan_sha256
                 or prior.merged_child_count != record.merged_child_count):
             return False
@@ -50,14 +49,10 @@ def has_frozen_objective_evidence(
         ):
             return False
         record = prior
-    if record.frozen_objective_reviewed is not True or record.gate_only_refresh:
-        return False
-    if trunk:
-        return record.review_mode in ("trunk_final", "trunk_seam")
-    # A mode-less report attests only to the plan. Grouped reviews bind the
-    # branch goal when they cover delegated changes on the receiving branch.
-    return record.review_mode == "subbranch" or (
-        record.review_mode == "trunk_final" and record.merged_child_count > 0
+    return (
+        record.frozen_objective_reviewed is True
+        and not record.gate_only_refresh
+        and record.review_mode == "trunk_final"
     )
 
 

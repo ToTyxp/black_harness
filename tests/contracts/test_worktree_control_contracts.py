@@ -5,11 +5,55 @@ from pathlib import Path
 from unittest import TestCase
 
 from contracts.ports.guard_contract import BranchWorktreeStatus
+from contracts.ports.review_contract import has_frozen_objective_evidence
 from contracts.ports.worktree_contract import (
+    BranchContract, BranchReviewRecord,
     LeaseTicket, MergeReceipt, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun,
     ObserverWorktreeStatus, SubmitResult, TicketBinding, VerifyResult,
 )
 from vocab import BbxError
+
+
+class ReviewEvidenceTests(TestCase):
+    def setUp(self):
+        self.contract = BranchContract()
+        self.root = BranchReviewRecord(
+            1, 2, "a" * 40, "b" * 40, "", "/review.json", "PASS", True,
+            frozen_objective_reviewed=True, review_mode="trunk_final", merged_child_count=2,
+        )
+        self.delta = replace(self.root, round=2, review_mode="incremental", reviewed_sha="c" * 40,
+                             prior_reviewed_sha=self.root.reviewed_sha)
+        self.sync = replace(self.delta, round=3, review_mode="gate_only_skip", reviewed_sha="d" * 40,
+                            prior_reviewed_sha=self.delta.reviewed_sha)
+
+    def test_only_main_trunk_final_can_anchor_evidence(self):
+        other = "refs/heads/feat/tree"
+        self.assertFalse(has_frozen_objective_evidence(replace(self.contract, base_ref=other), self.root, ()))
+        for change in ({"review_mode": "trunk_seam"}, {"review_mode": "subbranch"}, {"review_mode": None},
+                       {"base_ref": other}, {"gate_only_refresh": True}, {"frozen_objective_reviewed": False}):
+            with self.subTest(change=change):
+                root = replace(self.root, **change)
+                self.assertFalse(has_frozen_objective_evidence(self.contract, root, (root,)))
+                self.assertFalse(has_frozen_objective_evidence(self.contract, self.sync, (root, self.delta, self.sync)))
+
+    def test_inherited_evidence_requires_continuous_history(self):
+        history = (self.root, self.delta, self.sync)
+        self.assertTrue(has_frozen_objective_evidence(self.contract, self.sync, history))
+        self.assertFalse(has_frozen_objective_evidence(self.contract, self.sync, history[:2]))
+        for change in ({"round": 1}, {"prior_reviewed_sha": None}, {"contract_version": 3},
+                       {"base_ref": "refs/heads/feat/tree"}, {"plan_sha256": "e" * 64},
+                       {"merged_child_count": 3}, {"frozen_objective_reviewed": False}):
+            with self.subTest(change=change):
+                history = (self.root, replace(self.delta, **change), self.sync)
+                self.assertFalse(has_frozen_objective_evidence(self.contract, self.sync, history))
+
+    def test_only_gate_reuse_requires_an_aligned_pass(self):
+        refresh = replace(self.delta, gate_only_refresh=True)
+        skip = replace(self.delta, review_mode="gate_only_skip")
+        for prior in (replace(self.root, verdict="ISSUES_FOUND"), replace(self.root, intent_aligned=False)):
+            self.assertTrue(has_frozen_objective_evidence(self.contract, self.delta, (prior, self.delta)))
+            for record in (refresh, skip):
+                self.assertFalse(has_frozen_objective_evidence(self.contract, record, (prior, record)))
 
 
 class WorktreeControlTests(TestCase):

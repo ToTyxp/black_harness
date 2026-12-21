@@ -271,9 +271,6 @@ class BranchReviewRecord:
     frozen_objective_reviewed: bool = False
     plan_sha256: Optional[str] = None
     base_ref: BranchRef = MAIN_REF
-    parent_instance_id: Optional[str] = None
-    parent_contract_version: Optional[int] = None
-    parent_plan_sha256: Optional[str] = None
     prior_reviewed_sha: Optional[CommitOid] = None
     review_mode: Optional[str] = None
     merged_child_count: int = 0
@@ -286,12 +283,7 @@ class MergedChildRecord:
     verified_sha: CommitOid
     parent_before: CommitOid
     parent_after: CommitOid
-    review_passed: bool = False
-    parent_contract_version: Optional[int] = None
-    parent_plan_sha256: Optional[str] = None
-    parent_instance_id: Optional[str] = None
     changed_files: Tuple[str, ...] = ()
-    review_out_path: Optional[str] = None
     merge_parents: Tuple[CommitOid, ...] = ()
 
 
@@ -391,7 +383,6 @@ class BranchReviewSnapshot:
     merged_children_chain_valid: bool = False
     trunk_direct_commit_files: Tuple[str, ...] = ()
     plan_sha256: Optional[str] = None
-    parent_objective: Optional[Tuple[str, int, Optional[str]]] = None
     merge_base_sha: Optional[CommitOid] = None
     prior_merge_base_sha: Optional[CommitOid] = None
     prior_covered_landings: Tuple[CommitOid, ...] = ()

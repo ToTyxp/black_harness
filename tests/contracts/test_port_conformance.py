@@ -16,7 +16,7 @@ from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.lead_contract import LeadPort
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
 from contracts.policies.model_policy import resolve_role_turn_policy
-from contracts.ports.review_contract import ReviewOutcome, ReviewPort, ReviewRequest
+from contracts.ports.review_contract import ReviewOutcome, ReviewPort, ReviewRequest, has_frozen_objective_evidence
 from contracts.ports.runner_contract import (
     BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
 )
@@ -223,10 +223,12 @@ class PortHandoffTests(RuntimeTestBase):
         self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(report))
         self.ledger.append_event.return_value = "event"
         archive = self.tmp / "archive.json"
-        self.occ.commit_branch_review.return_value = BranchReviewRecord(
+        record = BranchReviewRecord(
             1, 2, snapshot.head_sha, snapshot.main_base_sha, snapshot.diff_stat, str(archive), "PASS", True,
             frozen_objective_reviewed=True, plan_sha256=digest, review_mode="trunk_final",
         )
+        self.assertTrue(has_frozen_objective_evidence(contract, record, (record,)))
+        self.occ.commit_branch_review.return_value = record
         outcome = self.rt.review.run_review(ReviewRequest(self.tmp, snapshot.branch, multi_agent=True))
         self.assertIsInstance(outcome, ReviewOutcome)
         self.occ.open_branch_review.assert_called_once_with(self.tmp, snapshot.branch)
