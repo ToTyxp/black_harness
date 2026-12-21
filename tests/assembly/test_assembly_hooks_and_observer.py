@@ -13,7 +13,7 @@ from unittest.mock import patch
 from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
-from contracts.ports.runner_contract import TurnRequest, TurnResult
+from contracts.ports.runner_contract import PoolLiveSnapshot, ProbeSnapshot, TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
@@ -21,6 +21,26 @@ from tests.contracts._occ_test_base import complete
 
 
 class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
+    def test_status_keeps_other_repository_and_session_private(self) -> None:
+        turn = {"repo": "/private/other-repo", "repo_name": "other-repo",
+                "session_id": "other-session", "step_count": 3}
+        pool = PoolLiveSnapshot(running=True, active_turns=1, live_turns=(turn,))
+        runner = self.runtime.runner
+        with patch.object(runner, "read_pool_live_status", return_value=pool), \
+                patch.object(runner, "probe", return_value=ProbeSnapshot(True, True, pool=pool)):
+            for mode in ("--pool", "--probe", "--stats"):
+                with self.subTest(mode=mode):
+                    receipt = self._local_bbx(self.runtime, "status", mode)
+                    self.assertEqual(receipt["pool"]["live_turns"][0]["step_count"], 3)
+                    for private in (turn["repo"], turn["repo_name"], turn["session_id"]):
+                        self.assertNotIn(private, json.dumps(receipt))
+        with patch.object(runner, "probe", return_value=ProbeSnapshot(False, False, detail="offline")):
+            failed = self._local_bbx(self.runtime, "status", "--stats", expected_code=1)
+            self.assertIsNone(failed["pool"])
+            self.assertEqual(failed["detail"], "offline")
+            self.assertIn("ledger_stats", failed)
+        self.assertEqual(turn["session_id"], "other-session")
+
     def test_turn_labels_and_session_are_local_to_each_invocation(self) -> None:
         repo = self.tmp / "turn-events"
         self.init_repo(repo)

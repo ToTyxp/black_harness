@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
 from contextlib import nullcontext
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 import math
 import os
 from pathlib import Path
@@ -36,7 +36,7 @@ from contracts.primitives.runtime_env import OutputProfile, clean_git_env, consu
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewRequest
-from contracts.ports.runner_contract import TurnRequest
+from contracts.ports.runner_contract import PoolLiveSnapshot, TurnRequest
 from contracts.ports.worktree_contract import (
     BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, MergeReceipt,
 )
@@ -684,19 +684,28 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     return {"ok": True, **details, "verified_sha": review.reviewed_sha, "review": asdict(review)}, 0
 
 
+def _public_pool(pool: PoolLiveSnapshot) -> dict[str, Any]:
+    # Global status cannot establish ownership of repository sessions.
+    turns = tuple({**row, "session_id": None} if isinstance(row, Mapping) and "repo" in row else row
+                  for row in pool.live_turns)
+    public = replace(pool, live_turns=turns).to_public()
+    return {**asdict(public), "reachable": pool.reachable}
+
+
 def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
     if args.probe or args.stats:
         snap = rt.runner.probe()
-        payload.update(asdict(snap))
+        payload.update(asdict(replace(snap, pool=None)))
+        if snap.pool is not None:
+            payload["pool"] = _public_pool(snap.pool)
         if args.stats:
             payload["ledger_stats"] = asdict(rt.ledger.summarize_recent())
         return payload, (0 if snap.ok else 1)
     if args.repo is not None:
         payload.update(rt.occ.status(args.repo, args.run_id, args.slice_id))
     if args.pool or args.repo is None:
-        pool = rt.runner.read_pool_live_status()
-        payload["pool"] = {**asdict(pool.to_public()), "reachable": pool.reachable}
+        payload["pool"] = _public_pool(rt.runner.read_pool_live_status())
     return payload, 0
 
 
