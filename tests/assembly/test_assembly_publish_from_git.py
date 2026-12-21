@@ -200,7 +200,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertNotIn("deputy_bbx", data["host_roles"])
         with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
             validate_release_snapshot(snapshot, rollback=True)
-        with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
+        with self.assertRaisesRegex(ValueError, "Unexpected release entry: bbx-observer"):
             validate_release_snapshot(snapshot)
 
         del data["host_roles"]["squad_lead_bbx"]
@@ -215,7 +215,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse((snapshot / "bbx-runtime/guard-policy.json").exists())
         with self.assertRaisesRegex(ValueError, "guard-policy.json"):
             validate_release_snapshot(snapshot, rollback=True)
-        with self.assertRaisesRegex(ValueError, "guard-policy.json"):
+        with self.assertRaisesRegex(ValueError, "Unexpected release entry: bbx-observer"):
             validate_release_snapshot(snapshot)
         return snapshot
 
