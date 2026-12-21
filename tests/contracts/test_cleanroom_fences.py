@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 from contracts.cli.cli_contract import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import (
-    check_box_boundaries, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot, check_no_test_backdoors,
-    check_review_ssot, plugin_sources,
+    check_box_boundaries, check_docs_and_notes, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot,
+    check_no_test_backdoors, check_review_ssot, plugin_sources,
 )
 from vocab import (
     CHILD_WORKTREES_DIR,
@@ -41,6 +41,40 @@ class CleanroomFenceTests(unittest.TestCase):
             (root / "contracts" / package).mkdir()
         (root / "vocab/sample.py").write_text("import os\n", encoding="utf-8")
         return root
+
+    def test_conductor_links_must_resolve_inside_plugin_even_without_budget(self) -> None:
+        root = self._boundary_root().resolve()
+        (root / "doc-budgets.json").write_text("{}")
+        rules = root / "boxes/conductor/rules"
+        rules.mkdir(parents=True)
+        (rules.parent / "guide.md").touch()
+        (root / "docs").mkdir()
+        (root / "docs/design.md").touch()
+        (rules / "alias.md").symlink_to("../../../docs/design.md")
+        (rules / "entry.md").write_text(
+            "- [Guide](../guide.md#usage) `src/search.py` `scratch/`\n"
+            "- [Design](../../../docs/design.md)\n"
+            "- [Alias](alias.md)\n"
+            "- [Missing](missing.md)\n"
+        )
+        self.assertEqual(
+            [(gate, item.file, item.line) for gate, item in check_docs_and_notes._fast_findings(root)],
+            [("local-link", "boxes/conductor/rules/entry.md", line) for line in (2, 3, 4)],
+        )
+
+    def test_conductor_examples_only_skip_inline_path_checks(self) -> None:
+        root = self._boundary_root().resolve()
+        guide = "boxes/conductor/guide.md"
+        (root / guide).parent.mkdir()
+        (root / "doc-budgets.json").write_text(json.dumps({guide: {"max_lines": 1}}))
+        example = "`src/search.py` and `scratch/`"
+        (root / guide).write_text(f"Example paths include {example}\nand provenance.\n")
+        (root / "README.md").write_text(example)
+        self.assertCountEqual(
+            [(gate, item.file) for gate, item in check_docs_and_notes._fast_findings(root)],
+            [("doc-budget", guide), ("md-wrap", guide), ("concrete-terms", guide),
+             ("inline-path", "README.md"), ("inline-path", "README.md")],
+        )
 
     def test_vocab_validators_and_errors(self) -> None:
         self.assertEqual(parse_run_id("run_01"), "run_01")

@@ -18,6 +18,7 @@ else:
 
 
 BUDGETS = "doc-budgets.json"
+_CONDUCTOR = "boxes/conductor"
 _STATES = {"proposed", "implemented", "rejected", "archived"}
 _CATEGORIES = {"feature", "bug-fix", "simplification", "architecture", "process", "testing"}
 _STATUS = re.compile(r"^\s*(?:[-*+]\s+)?Status\s*:\s*(\S.*?)\s*$", re.I)
@@ -177,11 +178,17 @@ def _postmortem_findings(root, file, document, sections):
 
 def _references(root, file, document, named_files):
     directory = (root / file).parent
+    conductor = file.startswith(_CONDUCTOR + "/")
+    link_root = root / _CONDUCTOR if conductor else root
+    boundary = _CONDUCTOR if conductor else "the repository"
     for row in document:
         for target in markdown.link_targets(row.text):
-            if not _local_path(root, directory / target):
-                yield _issue("local-link", file, row.number, f"local link is missing or leaves the repository: {target}",
-                             "link to an existing repository path relative to this document")
+            if not _local_path(link_root, directory / target):
+                yield _issue("local-link", file, row.number, f"local link is missing or leaves {boundary}: {target}",
+                             f"link to an existing path in {boundary} relative to this document")
+        if conductor:
+            # Inline examples describe paths in the project that installs the plugin.
+            continue
         for target in markdown.inline_paths(row.text, root, directory):
             if "/" not in target and target in named_files:
                 continue
@@ -205,7 +212,7 @@ def _fast_findings(root):
 
     names = {p.name for p in _walk(root) if p.is_file() and not p.is_symlink()}
     paths = {p.relative_to(root).as_posix() for p in
-             [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES_DIR)]
+             [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES_DIR), *_walk(root / _CONDUCTOR)]
              if p.suffix.lower() == ".md" and p.name not in LOCAL_NOTES}
     for file in sorted(paths | budgets.keys()):
         if file == "CLAUDE.md" and os.path.lexists(claude):
