@@ -7,13 +7,32 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
-from contracts.ports.runner_contract import TurnResult
+from boxes.worktree_occ import _git, _jj_backend
+from contracts.ports.runner_contract import StopConfirmation, TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccRecoveryExam(OccTestBase):
+    def test_lost_round_ends_only_after_stop_confirmation(self):
+        engine = WorktreeOccEngine(lambda request: TurnResult(False, 75, start_unknown=True))
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={}),
+              patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.repo, self.root))):
+            self.init(engine, "lost")
+            engine.run_slice(self.repo, "batch", "lost")
+        lease, = engine.open_leases(self.repo, "delivery")
+        self.assertEqual(lease.state, "UNKNOWN")
+        for confirmed in (False, True):
+            attempt, = self.repo_state.run("batch")["slices"]["lost"]["rounds"]
+            self.assertNotIn("owner_pid", attempt)
+            self.assertNotIn("ended_at", attempt)
+            result = engine.abort_lease(self.repo, branch="delivery", lease_id=lease.lease_id,
+                                        confirm_stopped=lambda _: StopConfirmation(confirmed))
+            self.assertEqual(result["state"], "ABORTED" if confirmed else "UNKNOWN")
+        stopped, = self.repo_state.run("batch")["slices"]["lost"]["rounds"]
+        self.assertGreaterEqual(stopped["ended_at"], attempt["started_at"])
+
     def test_committed_ignores_allow_build_products_through_audit_stage_and_cleanup(self):
         def worker(request):
             wt = Path(request.cwd)

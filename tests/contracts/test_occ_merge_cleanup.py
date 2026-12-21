@@ -10,12 +10,20 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _jj_backend
 from boxes.worktree_occ._state import write_json
-from contracts.ports.worktree_contract import BranchContract
+from contracts.ports.worktree_contract import BranchContract, DelegationLease, MergeReceipt
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 
 
 class OccMergeCleanupExam(OccTestBase):
+    def merge_history(self, receipt):
+        path = Path(receipt.merge_record)
+        record = json.loads(path.read_bytes())
+        MergeReceipt(**{**record, "merge_record": str(path), "run_ids": tuple(record["run_ids"])})
+        history = json.loads(path.with_suffix(".history").read_bytes())
+        self.assertEqual(_delivery._merge_owner(history), _delivery._merge_owner(record))
+        return history
+
     def assert_utc_order(self, *timestamps):
         times = [datetime.fromisoformat(value) for value in timestamps]
         self.assertTrue(all(t.tzinfo == timezone.utc for t in times))
@@ -45,7 +53,7 @@ class OccMergeCleanupExam(OccTestBase):
             created = opened["gate_evidence"]["created_at"]
             reviews = [self.approve_delivery(engine) for _ in range(index + 1)]
             receipt = engine.merge_main(self.repo, "delivery", self.base)
-            stored = json.loads(Path(receipt.merge_record).read_bytes())
+            stored = self.merge_history(receipt)
             sealed, = state.records("instances")
             self.assertEqual(stored["created_at"], created)
             self.assertEqual(stored["merged_at"], sealed["gate_evidence"]["ended_at"])
@@ -53,9 +61,12 @@ class OccMergeCleanupExam(OccTestBase):
             for row in stored["reviews"]:
                 self.assertEqual(row["reviewed_sha"], self.base)
                 self.assert_utc_order(created, row["started_at"], row["ended_at"], stored["merged_at"])
-            receipts[snapshot.instance_id] = stored
+            receipts[snapshot.instance_id] = (receipt, stored)
         self.assertEqual(len(receipts), 3)
-        self.assertEqual({row["instance_id"]: row for row in state.records("merges")}, receipts)
+        self.assertEqual({row["instance_id"] for row in state.records("merges")}, set(receipts))
+        self.assertEqual(engine.merge_main(self.repo, "delivery", self.base, cleanup=True), receipt)
+        for receipt, stored in receipts.values():
+            self.assertEqual(self.merge_history(receipt), stored)
 
     def test_child_cleanup_keeps_instance_and_delegation_metadata(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -68,7 +79,7 @@ class OccMergeCleanupExam(OccTestBase):
                                                 gate=gate, goal="Deliver")
                 branch, key = opened["child_branch"], opened["delegation_id"]
                 active, = state.records("delegations")
-                self.assertIsNone(active["ended_at"])
+                self.assertEqual(DelegationLease(**active).state, "ACTIVE")
             else:
                 branch, key = "leaf", None
                 engine.branch_configure(self.repo, branch, BranchContract(goal="Deliver", gate=gate,
@@ -80,14 +91,17 @@ class OccMergeCleanupExam(OccTestBase):
             receipt = engine.merge_branch(self.repo, branch, self.base, cleanup=True)
             self.assertFalse(path.exists())
             self.assertFalse(child.exists())
-            stored = json.loads(Path(receipt.merge_record).read_bytes())
+            stored = self.merge_history(receipt)
             self.assertEqual((stored["child_wt"], stored["created_at"], stored["base_ref"], stored["delegation_id"]),
                              (str(child), created, parent.target_ref, key))
             self.assert_utc_order(created, stored["merged_at"])
             if delegated:
                 closed, = state.records("delegations")
-                self.assertEqual(closed["created_at"], active["created_at"])
-                self.assert_utc_order(closed["created_at"], created, stored["merged_at"], closed["ended_at"])
+                self.assertEqual(DelegationLease(**closed).state, "ABSORBED")
+                self.assertEqual(closed["created_ts"], active["created_ts"])
+                self.assert_utc_order(datetime.fromtimestamp(closed["created_ts"], timezone.utc).isoformat(),
+                                      created, stored["merged_at"],
+                                      datetime.fromtimestamp(closed["updated_ts"], timezone.utc).isoformat())
 
     def test_merge_cleanup_rejects_dirty_child_before_advancing_main(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -160,6 +174,7 @@ class OccMergeCleanupExam(OccTestBase):
             pending, = records.glob(".*.pending")
             old_record = json.loads(pending.read_bytes())
             del old_record["cleanup"]
+            MergeReceipt(**{**old_record, "merge_record": str(pending), "run_ids": tuple(old_record["run_ids"])})
             write_json(pending, old_record)
             self.assertEqual(engine.branch_configure(self.repo, "delivery", contract).instance_id, first.instance_id)
             sealed = _delivery.load_branch_snapshot(state, first.target_ref)
@@ -172,6 +187,9 @@ class OccMergeCleanupExam(OccTestBase):
                                             review_mode="trunk_final")
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         first_receipt = engine.merge_main(self.repo, "delivery", verified)
+        history = self.merge_history(first_receipt)
+        self.assertEqual(history["instance_id"], first.instance_id)
+        self.assertEqual([row["reviewed_sha"] for row in history["reviews"]], [verified])
         second = engine.branch_configure(self.repo, "delivery", contract, reset=True)
         self.assertNotEqual(second.instance_id, first.instance_id)
         self.assertEqual(_git.head(child), verified)

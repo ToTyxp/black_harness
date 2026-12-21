@@ -321,6 +321,7 @@ class SliceRounds:
         if (not previous or previous["round_id"] != attempt["round_id"] or previous["state"] != "started"
                 or previous.get("owner_pid") != attempt.get("owner_pid")):
             raise BbxError("round", "ROUND_CONFLICT", sid)
+        row = None
         if attempt.get("lease_id") and attempt.get("owner_pid"):
             # The reporting turn is already parked with its peers. Only its loss evidence may settle.
             lost = finished and attempt["turn"]["pool_exited"] and attempt["turn"]["pool_instance_id"]
@@ -333,7 +334,10 @@ class SliceRounds:
         _budget.update_usage(item, attempt)
         item["rounds"][-1] = attempt
         if finished:
-            _stop_attempt(attempt)
+            if row is not None and row["state"] == "UNKNOWN":
+                attempt.pop("owner_pid")
+            else:
+                _stop_attempt(attempt)
             item["head_sha"] = attempt["head_sha"]
             item["session_id"] = resumable_turn_session_id(attempt)
         leases.save_run(state, run)

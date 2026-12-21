@@ -422,9 +422,12 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
               "main_after": after, "verified_sha": verified, "run_ids": sorted(dispositions),
               "slice_dispositions": dispositions, "dest_ref": dest_ref}
     times = _instance_times(state, snapshot)
-    record.update(child_wt=str(child_path(state, target)), created_at=times.get("created_at"),
-                  base_ref=snapshot.contract.base_ref, delegation_id=snapshot.contract.delegation_id,
-                  merged_at=_records.utc_now())
+    history = {
+        "target_ref": target, "instance_id": identity, "verified_sha": verified,
+        "child_wt": str(child_path(state, target)), "created_at": times.get("created_at"),
+        "base_ref": snapshot.contract.base_ref, "delegation_id": snapshot.contract.delegation_id,
+        "merged_at": _records.utc_now(),
+    }
     if subbranch:
         evidence = asdict(row)
         for field in ("changed_files", "merge_parents"):
@@ -432,19 +435,27 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         record.update(parent_instance_id=parent.instance_id, merged_child=evidence, timing=timing)
     else:
         review_times = times.get("review_times", {})
-        record["reviews"] = []
+        history["reviews"] = []
         for review in snapshot.reviews:
             row = asdict(review)
             if review.out_path in review_times:
                 interval = review_times[review.out_path]
                 row.update(started_at=interval["started_at"], ended_at=interval["ended_at"])
-            record["reviews"].append(row)
+            history["reviews"].append(row)
     if delegation:
-        record.update(delegation_generation=delegation.generation, takeover=takeover)
+        record.update(delegation_id=delegation.delegation_id, delegation_generation=delegation.generation,
+                      takeover=takeover)
+
+    def prepare_merge():
+        # Rollback readers unpack both journal and receipt directly into MergeReceipt.
+        # History is visible only with a published receipt for the same owner.
+        write_json(path.with_suffix(".history"), history)
+        write_json(pending_path, {**record, "cleanup": cleanup})
+
     started = monotonic()
     g.advance(repo, dest_ref, current, after, verify=((source, verified),),
               recovering=bool(pending), require_checkout=True,
-              record=lambda: write_json(pending_path, {**record, "cleanup": cleanup}))
+              record=prepare_merge)
     if subbranch:
         timing["cas_checkout_ms"] = _elapsed_ms(started)
     receipt = _finish_merge(repo, state, path, pending_path, record, cleanup=cleanup)

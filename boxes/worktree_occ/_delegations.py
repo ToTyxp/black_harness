@@ -6,7 +6,9 @@ import re
 from time import time
 from uuid import uuid4
 
-from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
+from contracts.ports.worktree_contract import (
+    BranchContract, BranchInstanceSnapshot, DelegationLease,
+)
 from contracts.primitives.path_rules import compile_scope, scope_patterns, strict_shrink
 from vocab import MERGES_SUBDIR, BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_branch_name
 
@@ -14,7 +16,7 @@ from . import _budget, _delivery, _git as g, _lease_state as leases, _state
 from ._candidate_tree import check_changed_links
 from ._records import (
     _CHILD_INSTANCE_PREFIX, _delegation_id, covers_delegation_scope, decode, delegation_path, for_parent,
-    lookup, require_active_branch, StoredDelegation,
+    lookup, require_active_branch,
 )
 from ._spec import validate_contract
 from .hooks.rules import check_path
@@ -148,9 +150,9 @@ class Delegations:
                 header += " protect=" + _lock_value(",".join(contract.protect))
             snapshot = BranchInstanceSnapshot(child, identity, contract=contract, coordinator=parent.coordinator)
             now = time()
-            lease = StoredDelegation(key, branch, parent.instance_id, parent.contract_version, short,
-                                     snapshot.instance_id, tip, 1, "ACTIVE", scope, pins, contract.protect,
-                                     gate, goal, now, now)
+            lease = DelegationLease(key, branch, parent.instance_id, parent.contract_version, short,
+                                    snapshot.instance_id, tip, 1, "ACTIVE", scope, pins, contract.protect,
+                                    gate, goal, now, now)
             # Readers require both records. Publish the instance last, after its lease is durable.
             _state.write_json(pending, asdict(lease))
             try:

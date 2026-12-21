@@ -793,13 +793,12 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
             _delete_branch_snapshot(state, target)
             snapshot = None
         if snapshot and snapshot.merged_verified_sha != verified:
-            save_branch_snapshot(state, replace(snapshot, merged_verified_sha=verified),
-                                 ended_at=receipt.get("merged_at"))
+            history = read_json(path.with_suffix(".history"))
+            ended_at = history["merged_at"] if history and _merge_owner(history) == _merge_owner(record) else None
+            save_branch_snapshot(state, replace(snapshot, merged_verified_sha=verified), ended_at=ended_at)
     if pending_path.exists():
         pending_path.unlink()
         sync_directory(path.parent)
-    for key in ("child_wt", "created_at", "base_ref", "merged_at", "reviews"):
-        receipt.pop(key, None)
     return MergeReceipt(**{
         **receipt, "merge_record": str(path), "run_ids": tuple(receipt["run_ids"]),
         "merged_child": child_merge,
