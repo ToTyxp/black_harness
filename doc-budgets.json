@@ -4,12 +4,28 @@
     "max_words": 1000
   },
   "README.md": {
-    "max_lines": 115,
-    "max_words": 2750
+    "max_lines": 100,
+    "max_words": 2300
   },
   "docs/architecture.md": {
-    "max_lines": 140,
-    "max_words": 3200
+    "max_lines": 105,
+    "max_words": 1900
+  },
+  "docs/architecture/execution-occ.md": {
+    "max_lines": 75,
+    "max_words": 1500
+  },
+  "docs/architecture/security-guard.md": {
+    "max_lines": 75,
+    "max_words": 1500
+  },
+  "docs/architecture/review-delivery.md": {
+    "max_lines": 65,
+    "max_words": 1300
+  },
+  "docs/architecture/runtime-surface.md": {
+    "max_lines": 65,
+    "max_words": 1300
   },
   "docs/philosophy.md": {
     "max_lines": 95,

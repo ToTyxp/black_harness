@@ -9,6 +9,7 @@ BASE_SHA ?= $(shell git merge-base HEAD refs/heads/main 2>/dev/null)
 gen:
 	PYTHONPATH=. $(PYTHON) -B scripts/gen_cli_reference.py --write
 	PYTHONPATH=. $(PYTHON) -B scripts/gen_observer_projection.py --write
+	PYTHONPATH=. $(PYTHON) -B scripts/gen_architecture_index.py --write
 
 check-fast:
 	PYTHONPATH=. $(PYTHON) -B -m scripts.checks.check_fast

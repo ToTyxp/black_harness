@@ -13,7 +13,7 @@ description: 用户要求整理仓库、降熵体检、初始化仓管、归档�
 | --- | --- | --- |
 | `AGENTS.md` | Git，智能体入口 | 薄根 `AGENTS.md` 只放全仓长期红线、门禁入口和权威文档链接。 |
 | `README.md` | Git，对外门面 | ≤100 行，说明用途、快速开始与公开入口。 |
-| `docs/architecture.md` | Git，唯一现状架构宿主 | ≤120 行，含高层简图、四列黑盒职责表（模块 ID、一句话只管什么、明确不管什么、上游 -> 下游）和 3~5 条全局红线。链接实现入口，省略行号级实现细节。 |
+| `docs/architecture.md` 与 `docs/architecture/*.md` | Git，现状架构总览与按域子文档 | 总览给出分层拓扑、按域路由与全局红线，域文档说明职责、接缝、不变式与门禁归因。`make gen` 自动生成代码真源清单，`make check-fast` 校验章节 Schema、路由与模块唯一认领。篇幅按 `doc-budgets.json` 管理。 |
 | `.agents/notes/{proposed,implemented,rejected,archived}/{class}/` | Git，提案与决策史 | 保留提案、采纳或拒绝的理由、约束、证据及后续归档。 |
 | `docs/postmortem/` | Git，事故复盘 | 记录影响、触发条件、根因和修复，每份必填 `Guardrails` 小节，指向防复发的门禁和回归证据。 |
 | `TODO.md` | 本地 | 短任务队列，任务完成即删。 |
@@ -26,7 +26,7 @@ description: 用户要求整理仓库、降熵体检、初始化仓管、归档�
 
 - 状态轴随决策推进。提案先入 `proposed`，落地后移入 `implemented`，明确放弃后移入 `rejected`。已实施但被替代或退役的记录移入 `archived`，写明继任方案或归档原因。
 - 类别轴用仓库约定的 `{class}` 表示决策类型。同一条目迁移时保留类别，移动原文并更新引用，当前状态由路径表达。
-- `rejected` 是废案博物馆。保留当时的约束、拒绝理由和重启所需的新条件。再次考虑时用新证据提出新提案并链接原记录。已实施的条目保留取舍，现行架构更新至 `docs/architecture.md`。
+- `rejected` 是废案博物馆。保留当时的约束、拒绝理由和重启所需的新条件。再次考虑时用新证据提出新提案并链接原记录。已实施的条目保留取舍，现行架构按 `docs/architecture.md` 路由更新总览或对应域文档。
 
 ### 本地暂存
 

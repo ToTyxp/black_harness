@@ -233,7 +233,6 @@ raise RuntimeError("must not import")
         self.assertIn("extra.md occurs 0 times", output)
 
 
-@unittest.skipUnless((index.ROOT / "docs/architecture").is_dir(), "domain documents are not installed")
 class RepositoryArchitectureTests(unittest.TestCase):
     def test_repository(self):
         self.assertEqual(index.main(["--check"]), 0)
