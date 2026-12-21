@@ -42,6 +42,8 @@ test('granted read slots include reviews and precede live turn registration', as
   assert.match(html, /总占 <strong>4</);
   assert.match(header({ active_turns: 3, active_write_turns: 1, active_read_turns: 0 }), /读工兵 <strong>0</);
   assert.match(header({ active_turns: 3, active_write_turns: 1 }), /读工兵 <strong>2</);
+  stream.pool({ data: JSON.stringify({ pool: { running: false, stopping: false, live_turns: [] }, at: Date.now() }) });
+  assert.match(elements.get('pool').innerHTML, /热池待机（按需启动）/);
 });
 
 test('merge paths and selection stay separate for same-named rows', async t => {
@@ -73,6 +75,9 @@ test('each fully idle repo occupies one clickable row and unfolds independently 
   const status = { branches, merges: [], events: [], runs: [] };
   const repos = ['one', 'two'].map(repo_name => ({ ref: { repo: '/' + repo_name, repo_name, updated_at: ts }, status }));
   stream.repos({ data: JSON.stringify({ repos }) });
+  assert.match(elements.get('mode').innerHTML, /回看最近活动/);
+  elements.get('now').onclick();
+  assert.match(elements.get('mode').innerHTML, /实时跟随/);
   const timeline = elements.get('timeline');
   const toggle = () => listeners.click({ target: { closest: () => ({ dataset: { toggle: '/one' } }) } });
   assert.equal(timeline.innerHTML.match(/class="row"/g).length, 2);
@@ -92,6 +97,10 @@ test('each fully idle repo occupies one clickable row and unfolds independently 
   toggle();
   assert.equal(timeline.innerHTML.match(/data-select/g).length, 2);
   assert.match(timeline.innerHTML, /2 名队长此时段空闲 ▾/);
+  const idleSelect = timeline.innerHTML.match(/data-select="([^"]+)">\s*<title>树干 a/)[1].replaceAll('&quot;', '"');
+  listeners.click({ target: { closest: () => ({ dataset: { select: idleSelect } }) } });
+  assert.match(elements.get('mode').innerHTML, /回看中/);
+  elements.get('now').onclick();
   toggle();
   elements.get('back').onclick();
   assert.doesNotMatch(timeline.innerHTML, /此时段空闲/);

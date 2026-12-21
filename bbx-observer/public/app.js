@@ -1,5 +1,5 @@
 import { INACTIVE_HIDE_HOURS, WINDOW_MIN } from '../config.mjs';
-import { HISTORY, MIN, WINDOW, jump, pan, position, repositoryRows, sessions, viewport } from './timeline.mjs';
+import { HISTORY, MIN, WINDOW, jump, layout, pan, position, repositoryRows, sessions, viewport } from './timeline.mjs';
 import { diagnose } from './diagnose.mjs';
 
 const byId = id => document.getElementById(id);
@@ -14,7 +14,7 @@ const stat = (name, value) => `<div><small>${name}</small>${escape(value)}</div>
 const expanded = new Set();
 const nodes = new Map();
 let poolFrame = {}, repoFrame = { repos: [] };
-let viewEnd = null, selected = null, pending = null;
+let viewEnd = null, selected = null, pending = null, pinnedNow = false, autoAnchored = false;
 let model, alerts, active, closed, view, width, left;
 let drag = null;
 
@@ -39,19 +39,23 @@ function header() {
   }).join('');
   const items = [];
   if (pool) {
-    const reviews = pool.live_turns.filter(t => t.role === 'review').length;
-    const threads = pool.live_turns.filter(t => t.role === 'exec').reduce((n, t) => n + (t.subagent_spawns ?? 0), 0);
-    const readSlots = pool.active_read_turns ?? (pool.active_turns != null && pool.active_write_turns != null
-      ? pool.active_turns - pool.active_write_turns : null);
-    const reads = readSlots == null ? null : Math.max(0, readSlots - reviews);
-    const occupied = pool.active_read_turns != null && pool.active_write_turns != null
-      ? pool.active_read_turns + pool.active_write_turns : pool.active_turns;
     const running = pool.running && !pool.stopping;
-    items.push(dot(running ? 'running' : 'sub') + '热池' + (pool.stopping ? '停止中' : running ? '运行中' : '未运行'),
-      `写工兵 <strong>${pool.active_write_turns ?? '—'}</strong> / ${pool.max_active_write_turns ?? '—'}`,
-      `读工兵 <strong>${reads ?? '—'}</strong> · ${threads} 子线程`, `审查 <strong>${reviews}</strong>`,
-      `总占 <strong>${occupied ?? '—'}</strong> / ${pool.max_active_turns ?? '—'}`,
-      `排队 · 写 ${pool.queued_write_turns ?? '—'} / 读 ${pool.queued_read_turns ?? '—'}`);
+    if (!running && !pool.stopping) {
+      items.push(dot('sub') + '热池待机（按需启动）');
+    } else {
+      const reviews = pool.live_turns.filter(t => t.role === 'review').length;
+      const threads = pool.live_turns.filter(t => t.role === 'exec').reduce((n, t) => n + (t.subagent_spawns ?? 0), 0);
+      const readSlots = pool.active_read_turns ?? (pool.active_turns != null && pool.active_write_turns != null
+        ? pool.active_turns - pool.active_write_turns : null);
+      const reads = readSlots == null ? null : Math.max(0, readSlots - reviews);
+      const occupied = pool.active_read_turns != null && pool.active_write_turns != null
+        ? pool.active_read_turns + pool.active_write_turns : pool.active_turns;
+      items.push(dot(running ? 'running' : 'sub') + '热池' + (pool.stopping ? '停止中' : '运行中'),
+        `写工兵 <strong>${pool.active_write_turns ?? '—'}</strong> / ${pool.max_active_write_turns ?? '—'}`,
+        `读工兵 <strong>${reads ?? '—'}</strong> · ${threads} 子线程`, `审查 <strong>${reviews}</strong>`,
+        `总占 <strong>${occupied ?? '—'}</strong> / ${pool.max_active_turns ?? '—'}`,
+        `排队 · 写 ${pool.queued_write_turns ?? '—'} / 读 ${pool.queued_read_turns ?? '—'}`);
+    }
   } else items.push(poolFrame.error ? '热池不可用' : '正在读取热池…');
   byId('pool').innerHTML = items.map(pill).join('') +
     (model.hidden ? `<span class="sub">已退出 ${model.hidden} 个会话</span>` : '');
@@ -85,10 +89,48 @@ function hit(key, title, content, action = 'select') {
     <title>${escape(title)}</title>${content}</g>`;
 }
 
+function hasWindowActivity(repos, win) {
+  return repos.some(repo => repo.leads.some(l => l.live || l.open) || repositoryRows(repo.leads, win, expanded).active.length > 0);
+}
+
+function leadBrief(lead, { includeState = true, includeGoal = true } = {}) {
+  const parts = [];
+  if (lead.runs.length) parts.push(lead.runs.length + ' 波');
+  const counts = Object.keys(kinds).map(k => {
+    const n = lead.workers.filter(w => w.kind === k).length;
+    return n ? n + ' ' + kinds[k][0] : '';
+  }).filter(Boolean).join(' · ');
+  if (counts) parts.push(counts);
+  else if (!includeState && !lead.runs.length) parts.push('0 工兵');
+  const review = lead.branch?.reviews?.at(-1);
+  if (review) {
+    const verdict = review.verdict === 'PASS' && review.intent_aligned ? 'PASS' : !review.intent_aligned ? '意图未对齐' : 'ISSUES_FOUND';
+    parts.push(`r${review.round} ${verdict}`);
+  }
+  const timed = [...lead.phases.filter(p => p.kind !== 'merge'), ...lead.workers];
+  const starts = timed.map(item => item.start).filter(t => t != null);
+  const ends = timed.map(item => item.end).filter(t => t != null);
+  if (starts.length && ends.length) {
+    const duration = Math.max(...ends) - Math.min(...starts);
+    if (duration > 0) parts.push('耗时 ' + (duration < MIN ? Math.max(1, Math.round(duration / 1000)) + 's' : Math.round(duration / MIN) + 'm'));
+  }
+  if (includeState) {
+    if (lead.live) parts.push('运行中');
+    else if (lead.merged) parts.push('最近活动 ' + fmt(lead.last || lead.merged) + ' · 已合入');
+    else if (lead.last) parts.push('最近活动 ' + fmt(lead.last));
+  }
+  if (includeGoal) {
+    const goal = [...lead.runs].reverse().find(r => r.goal?.trim())?.goal.trim();
+    if (goal) parts.push(goal.length > 38 ? goal.slice(0, 38) + '…' : goal);
+  }
+  return parts.join(' · ');
+}
+
 function drawTimeline(now) {
   view = viewport(now, viewEnd ?? now);
   byId('range').textContent = fmt(view.from) + ' – ' + fmt(view.to);
-  byId('mode').innerHTML = view.follow ? dot('danger') + '实时跟随' : '回看中 · 距现在 ' + Math.round((now - view.to) / MIN) + ' 分钟';
+  byId('mode').innerHTML = view.follow ? dot('danger') + '实时跟随'
+    : (autoAnchored ? '回看最近活动' : '回看中') + ' · 距现在 ' + Math.round((now - view.to) / MIN) + ' 分钟';
   byId('now').disabled = byId('forward').disabled = view.follow;
   byId('back').disabled = view.from === now - HISTORY;
   mini(now);
@@ -98,7 +140,7 @@ function drawTimeline(now) {
     return;
   }
   const total = el.clientWidth;
-  left = Math.min(222, Math.floor(total * .42));
+  left = Math.min(310, Math.floor(total * .38));
   width = Math.max(1, total - left - 20);
   const x = t => position(t, view, left, width);
   const parts = [], lines = [];
@@ -120,16 +162,17 @@ function drawTimeline(now) {
       const title = role + lead.title;
       const bad = active.has(lead) || lead.workers.some(w => active.has(w));
       const textWidth = left - indent - 60;
-      const counts = Object.keys(kinds).map(k => kinds[k][0] + ' ' + lead.workers.filter(w => w.kind === k).length).join(' · ');
+      const counts = leadBrief(lead, { includeState: false, includeGoal: false });
+      const idleText = idle ? leadBrief(lead) : '合流' + (lead.merged ? ' · 已合入' : '');
       parts.push(`<g class="${cls}" transform="translate(0 ${y})">`);
       parts.push(hit(lead.id, title, `
         <rect x="1" y="1" width="${total - 2}" height="${row.height - 2}" rx="10" class="row ${selected === lead.id ? 'selected' : ''}"/>
         <circle cx="${12 + indent}" cy="15" r="4.5" class="${bad ? 'bad' : 'accent'}"/>
         <svg x="${23 + indent}" width="${textWidth}" height="${row.height}">
           <text y="19" font-weight="600">${escape(title)}</text>
-          ${row.idle ? '' : `<text y="40" class="sub">${counts}</text>`}
+          ${row.idle ? '' : `<text y="40" class="sub">${escape(counts)}</text>`}
         </svg>
-        ${row.idle ? `<text x="${left + 4}" y="18" class="sub">${idle ? '最近活动 ' + fmt(lead.last || null) : '合流'}${lead.merged ? ' · 已合入' : ''}</text>` : ''}`));
+        ${row.idle ? `<svg x="${left + 6}" width="${Math.max(1, width - 8)}" height="${row.height}"><text y="18" class="sub">${escape(idleText)}</text></svg>` : ''}`));
       if (row.workers.length) parts.push(hit(lead.id, open ? '收起工兵' : '展开工兵', `
         <rect x="${left - 31}" y="5" width="24" height="22" rx="6" class="toggle"/>
         <text x="${left - 19}" y="20" text-anchor="middle">${open ? '▾' : '▸'}</text>`, 'toggle'));
@@ -158,10 +201,14 @@ function drawTimeline(now) {
       const open = expanded.has(repo.ref.repo);
       const mixed = group.active.length > 0;
       const label = `${mixed ? '另有 ' : ''}${group.idle.length} 名队长此时段空闲 ${open ? '▾' : '▸'}`;
+      const latestIdle = [...group.idle].sort((a, b) => (b.lead.last || 0) - (a.lead.last || 0))[0]?.lead;
+      const preview = !open && width > 260 && latestIdle
+        ? `最近：${latestIdle.title} · ${leadBrief(latestIdle, { includeGoal: false })}` : '';
       parts.push(hit(repo.ref.repo, open ? '收起空闲队长' : '展开空闲队长', `
         <rect x="1" y="${y}" width="${total - 2}" height="25" rx="8" class="row"/>
         ${mixed ? '' : heading}
-        <text x="${mixed ? 8 : left}" y="${y + 16}" class="sub">${label}</text>`, 'toggle'));
+        <text x="${mixed ? 8 : left + 6}" y="${y + 16}" class="sub">${escape(label)}</text>
+        ${preview ? `<svg x="${mixed ? left + 6 : left + 165}" width="${Math.max(1, mixed ? width - 8 : width - 170)}" y="${y}" height="25"><text y="16" class="sub">${escape(preview)}</text></svg>` : ''}`, 'toggle'));
       y += 30;
       if (open) for (const entry of group.idle) drawRow(entry, true);
     }
@@ -344,6 +391,20 @@ function refresh() {
   alerts = diagnose(model.repos);
   active = new Set(alerts.active.map(a => a.worker ?? a.lead));
   closed = new Set(alerts.closed.map(a => a.worker));
+  const liveWindowActive = hasWindowActivity(model.repos, viewport(now, now));
+  if (liveWindowActive && autoAnchored) {
+    autoAnchored = false;
+    viewEnd = null;
+  } else if (!liveWindowActive && viewEnd == null && !pinnedNow) {
+    const latest = Math.max(0, ...model.repos.flatMap(r => r.leads.flatMap(l => [
+      ...l.phases.map(p => p.end ?? p.start),
+      ...l.workers.map(w => w.end ?? w.start),
+    ].filter(t => t != null))));
+    if (latest > 0 && now - latest <= HISTORY) {
+      viewEnd = Math.min(now, latest + 2 * MIN);
+      autoAnchored = true;
+    }
+  }
   header();
   renderAlerts();
   if (!nodes.has(selected)) select(null);
@@ -361,9 +422,13 @@ function move(end) {
 const step = WINDOW_MIN / 2;
 byId('back').textContent = '◀ ' + step + ' 分钟';
 byId('forward').textContent = step + ' 分钟 ▶';
-byId('back').onclick = () => move(view.to - WINDOW / 2);
-byId('forward').onclick = () => move(view.to + WINDOW / 2 >= Date.now() - MIN / 4 ? Infinity : view.to + WINDOW / 2);
-byId('now').onclick = () => move(Infinity);
+byId('back').onclick = () => { autoAnchored = false; pinnedNow = false; move(view.to - WINDOW / 2); };
+byId('forward').onclick = () => {
+  autoAnchored = false;
+  pinnedNow = false;
+  move(view.to + WINDOW / 2 >= Date.now() - MIN / 4 ? Infinity : view.to + WINDOW / 2);
+};
+byId('now').onclick = () => { pinnedNow = true; autoAnchored = false; move(Infinity); };
 
 function activate(target) {
   if (!target) return;
@@ -373,7 +438,16 @@ function activate(target) {
     else expanded.add(toggle);
   } else if (id) {
     select(id);
-    if (at) move(Number(at) + WINDOW / 2);
+    const node = nodes.get(id);
+    if (at) {
+      autoAnchored = false;
+      pinnedNow = false;
+      move(Number(at) + WINDOW / 2);
+    } else if (node?.lead && !node.worker && layout(node.lead, view, expanded.has(node.lead.id)).idle && node.lead.last > 0) {
+      autoAnchored = false;
+      pinnedNow = false;
+      move(Math.min(Date.now(), node.lead.last + 2 * MIN));
+    }
   }
   drawTimeline(Date.now());
 }
@@ -392,6 +466,8 @@ timeline.addEventListener('wheel', e => {
   const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
   if (!delta || !width) return;
   e.preventDefault();
+  autoAnchored = false;
+  pinnedNow = false;
   move(pan(view.to, delta * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? width : 1), width));
 }, { passive: false });
 
@@ -405,12 +481,18 @@ for (const el of [timeline, byId('mini')]) {
   el.onpointermove = event => {
     if (drag?.id !== event.pointerId) return;
     if (el !== timeline) {
+      autoAnchored = false;
+      pinnedNow = false;
       const rect = el.getBoundingClientRect();
       move(jump(Date.now(), (event.clientX - rect.left) / rect.width));
     } else {
       const dx = drag.x - event.clientX;
       if (Math.hypot(dx, event.clientY - drag.y) > 4) drag.moved = true;
-      if (drag.moved && width) move(pan(drag.end, dx, width));
+      if (drag.moved && width) {
+        autoAnchored = false;
+        pinnedNow = false;
+        move(pan(drag.end, dx, width));
+      }
     }
   };
   el.onpointerup = event => {

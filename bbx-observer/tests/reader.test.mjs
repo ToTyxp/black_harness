@@ -283,3 +283,33 @@ test('deputy header binds by repo, branch, parent and delegation without exposin
   assert.equal(branches.find(b => b.instance_ref === 'deputy').agy_lead_session_id, 'dep');
   assert.doesNotMatch(JSON.stringify(await readDetail(repo, 'agy:dep')), /SUBAGENT_LOCK|secret/);
 });
+
+test('backfills round intervals from matched ledger events, ignores legacy merge review IDs, and hides deleted refs', async t => {
+  const { root, repo, branch, ts, save, event, journal } = fixture(t);
+  const endMs = Date.parse(ts);
+  const startIso = new Date(endMs - 120000).toISOString();
+  save(journal, [
+    { ...event, event_id: 'evt_ok', duration_ms: 120000, metrics: { policy_id: 'guard:rpc_roles.worker.worktree' } },
+    { ...event, event_id: 'evt_unk', duration_ms: 60000, metrics: { policy_id: 'guard:rpc_roles.worker.worktree' } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  save(join(root, 'runs/r1.json'), {
+    run_id: 'r1', target_ref: branch.target_ref, instance_id: branch.instance_id, planned_slices: ['s1', 's2'],
+    slices: {
+      s1: { lease: null, rounds: [{ turn: { preflight_event_id: 'evt_ok', exit_code: 0 } }] },
+      s2: { lease: { state: 'UNKNOWN', lease_id: 'l2', generation: 1, branch: 'feat/ui', run_id: 'r1', slice_id: 's2' },
+        rounds: [{ turn: { preflight_event_id: 'evt_unk', exit_code: 1 } }] },
+    },
+  });
+  save(join(root, 'merges/legacy.json'), { instance_id: 'legacy', target_ref: 'refs/heads/feat/legacy',
+    reviews: ['rev_old_id'], run_ids: [] });
+  save(join(root, 'instances/deleted.json'), { ...branch, target_ref: 'refs/heads/feat/deleted', instance_id: 'gone' });
+  save(join(repo, '.git/HEAD'), 'ref: refs/heads/main\n');
+  save(join(repo, '.git/refs/heads/feat/ui'), '0'.repeat(40));
+  const status = await readStatus(repo);
+  assert.equal(status.corrupt_merges, 0);
+  assert.deepEqual(status.branches.map(b => b.instance_ref), ['current', 'legacy']);
+  const [s1, s2] = status.runs[0].slices;
+  assert.equal(s1.started_at, startIso);
+  assert.equal(s1.ended_at, ts);
+  assert.equal(s2.ended_at, null);
+});

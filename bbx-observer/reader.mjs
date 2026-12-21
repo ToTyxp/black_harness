@@ -176,8 +176,14 @@ function summarizeRun(run, updated, turns) {
       const event = turns.byId.get(turn?.preflight_event_id) ?? turns.byAttempt.get(attempt);
       const audits = turns.audits.get(row.lease_id) ?? [];
       const audit = audits.at(-1);
+      const eventEnd = Number.isFinite(Date.parse(event?.ts)) ? Date.parse(event.ts) : null;
+      const eventStart = eventEnd != null && Number.isSafeInteger(event?.duration_ms) && event.duration_ms >= 0
+        ? iso(eventEnd - event.duration_ms) : null;
+      const unknown = lease?.state === 'UNKNOWN';
+      const started_at = row.started_at ?? eventStart;
+      const ended_at = row.ended_at ?? (unknown ? null : event?.ts ?? null);
       const result = {
-        slice_id, round: index + 1, session_id, started_at: row.started_at ?? null, ended_at: row.ended_at ?? null,
+        slice_id, round: index + 1, session_id, started_at, ended_at,
         exit_code: turn?.exit_code ?? null, fence_ok: row.fence_ok ?? null,
         event_id: event?.event_id ?? turn?.preflight_event_id ?? null, audit_event_ids: audits.map(e => e.event_id),
         approval_red: metrics.approval_red ?? event?.approval_red ?? 0,
@@ -223,8 +229,39 @@ function phases(branch, runs, children) {
   return rows;
 }
 
+async function gitRefs(repo) {
+  try {
+    await inspect(join(repo, '.git/HEAD'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const packed = new Set();
+  try {
+    const text = (await read(join(repo, '.git/packed-refs'))).bytes.toString('utf8');
+    for (const line of text.split('\n')) {
+      if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+      const [, ref] = line.split(' ');
+      if (ref) packed.add(ref);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return async targetRef => {
+    if (typeof targetRef !== 'string' || !targetRef.startsWith('refs/') || targetRef.includes('..')) return false;
+    if (packed.has(targetRef)) return true;
+    try {
+      return (await inspect(join(repo, '.git', targetRef))).isFile();
+    } catch (error) {
+      if (error.code === 'ENOENT') return false;
+      throw error;
+    }
+  };
+}
+
 async function collect(repo, now, journal, detail) {
   const root = await repository(repo);
+  const refExists = await gitRefs(repo);
   const status = { branches: [], merges: [], runs: [], leases: [], delegations: [], events: [], read_turns: [],
     corrupt_branches: 0, corrupt_merges: 0, corrupt_runs: 0, corrupt_delegations: 0, corrupt_events: journal.corrupt };
   const instances = new Map(), receipts = new Map(), versions = new Map();
@@ -252,7 +289,7 @@ async function collect(repo, now, journal, detail) {
     });
   }
   await scan('merges', 'merges', async (record, updated, name) => {
-    const row = { ...record, merged_at: updated.toISOString() };
+    const row = { ...record, reviews: [], merged_at: updated.toISOString() };
     // Only a published receipt with the same OCC owner authenticates its history.
     try {
       const path = join(root, 'merges', name.replace(/\.json$/, '.history'));
@@ -270,6 +307,26 @@ async function collect(repo, now, journal, detail) {
     status.merges.push(merge);
     if (!instances.has(row.instance_id)) instances.set(row.instance_id, row);
   });
+  const livePaths = new Set([repo, ...[...instances.values()].map(row => childPath(repo, row.target_ref))]);
+  const events = journal.events.filter(e => livePaths.has(e.repo) && Date.parse(e.ts) >= now - HISTORY);
+  const turns = indexTurns(events);
+  const scannedRuns = [];
+  const openInstances = new Set();
+  await scan('runs', 'runs', (run, updated, name) => {
+    if (name !== run.run_id + '.json') throw new QueryError('INVALID_RUN');
+    const { summary, leases } = summarizeRun(run, updated, turns);
+    if (leases.length && typeof run.instance_id === 'string') openInstances.add(run.instance_id);
+    scannedRuns.push({ run, summary, leases });
+  });
+  const deleted = new Set();
+  if (refExists) {
+    for (const [id, row] of instances) {
+      if (!receipts.has(id) && !openInstances.has(id) && !(await refExists(row.target_ref))) {
+        deleted.add(id);
+        instances.delete(id);
+      }
+    }
+  }
   for (const [id, row] of instances) {
     const receipt = receipts.get(id);
     const branch = ObserverBranch({
@@ -290,8 +347,8 @@ async function collect(repo, now, journal, detail) {
   // A persisted display path cannot grant access to another repository's journal.
   const paths = new Set([repo, ...status.branches.map(b => childPath(repo, 'refs/heads/' + b.branch))]);
   if (detail?.key.startsWith('codex:')) detail.paths = paths;
-  const events = journal.events.filter(e => paths.has(e.repo) && Date.parse(e.ts) >= now - HISTORY);
   for (const event of events) {
+    if (!paths.has(event.repo) || (event.instance_ref && deleted.has(event.instance_ref))) continue;
     if (event.action === 'review_gate_failed' && !event.instance_ref && event.branch) {
       const matches = status.branches.filter(b => b.branch === short(event.branch) &&
         (!b.created_at || Date.parse(b.created_at) <= Date.parse(event.ts)) &&
@@ -303,18 +360,17 @@ async function collect(repo, now, journal, detail) {
     }
     if (readPolicies.has(event.policy_id) && ['turn_complete', 'turn_failed'].includes(event.action)) status.read_turns.push(event);
   }
-  const turns = indexTurns(events);
-  await scan('runs', 'runs', (run, updated, name) => {
-    if (name !== run.run_id + '.json') throw new QueryError('INVALID_RUN');
-    const { summary, leases } = summarizeRun(run, updated, turns);
+  for (const { run, summary, leases } of scannedRuns) {
+    if (deleted.has(summary.instance_ref)) continue;
     status.runs.push(summary);
     status.leases.push(...leases);
     if (detail?.key.startsWith('slice:' + run.run_id + '/')) {
       const slice_id = detail.key.split('/')[1];
       if (Object.hasOwn(run.slices, slice_id)) detail.slice = run.slices[slice_id];
     }
-  });
+  }
   await scan('delegations', 'delegations', (row, updated) => {
+    if (row.state !== 'ACTIVE' && (deleted.has(row.child_instance_id) || deleted.has(row.parent_instance_id))) return;
     const leases = status.leases.filter(l => l.instance_id === row.child_instance_id);
     const updated_at = row.updated_ts ? iso(row.updated_ts * 1000) : updated.toISOString();
     const d = ObserverDelegation({ ...row, child_instance_ref: row.child_instance_id, parent_instance_ref: row.parent_instance_id,
