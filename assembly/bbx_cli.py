@@ -415,7 +415,15 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     )
     with review_branch(args.branch):
         outcome = rt.review.run_review(request)
-    return outcome.to_dict(), outcome.exit_code
+    receipt = outcome.to_dict()
+    if receipt.get("reason") == "REVIEW_GATE_FAILED":
+        safe_append_event(rt.ledger, FactEventInput(
+            component="bbx_cli", action="verify_failed", exit_code=outcome.exit_code,
+            is_anomaly=True, anomaly_type="VERIFY_CMD_FAILED",
+            repo=str(request.repo), workspace=str(request.repo), raw_diag=receipt["reason"],
+            metrics={"instance_id": receipt["instance_id"], "gate_reason": receipt["gate_result"]["reason"]},
+        ))
+    return receipt, outcome.exit_code
 
 
 def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:

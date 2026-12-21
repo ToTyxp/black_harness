@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import commit, git
+from tests.assembly.fixtures import commit, git, ledger_rows
 from tests.contracts._occ_test_base import complete
 
 
@@ -295,6 +295,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             with self.subTest(gate=gate):
                 branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver", "--gate", gate)
                 exit_code = gate_code or 1
+                before = len(ledger_rows(self.log_dir))
                 with patch.object(rt.runner, "run_turn") as run:
                     receipt = self._local_bbx(rt, "review", *args, "--out", str(export), expected_code=exit_code)
                 run.assert_not_called()
@@ -302,6 +303,13 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual((receipt["reason"], receipt["exit_code"]), ("REVIEW_GATE_FAILED", exit_code))
                 self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
                 self.assertEqual(receipt["instance_id"], branch["instance_id"])
+                [event] = ledger_rows(self.log_dir)[before:]
+                self.assertEqual((event["action"], event["anomaly_type"], event["exit_code"]),
+                                 ("verify_failed", "VERIFY_CMD_FAILED", exit_code))
+                self.assertEqual(event["local_only"]["repo"], str(repo))
+                self.assertEqual(event["local_only"]["raw_diag"], "REVIEW_GATE_FAILED")
+                self.assertEqual(event["metrics"]["instance_id"], branch["instance_id"])
+                self.assertEqual(event["metrics"]["gate_reason"], gate_reason)
                 gate_result = receipt["gate_result"]
                 self.assertFalse(gate_result["ok"])
                 self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
@@ -311,6 +319,12 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 [status] = self._local_bbx(rt, "status", str(repo))["branches"]
                 self.assertEqual(status["review_status"], "UNREVIEWED")
                 self.assertIsNone(status["latest_review"])
+
+        with patch.object(rt.ledger, "append_event", side_effect=OSError("full")) as append:
+            failed = self._local_bbx(rt, "review", *args, expected_code=1)
+        append.assert_called_once()
+        self.assertEqual(failed["reason"], "REVIEW_GATE_FAILED")
+        self.assertEqual(failed["instance_id"], branch["instance_id"])
 
     def test_clean_sync_merge_skips_model_unless_review_inputs_change(self) -> None:
         repo = self.tmp / "sync-review"
