@@ -38,5 +38,33 @@
   "docs/postmortem/README.md": {
     "max_lines": 30,
     "max_words": 450
+  },
+  "boxes/conductor/rules/GEMINI.md": {
+    "max_lines": 32,
+    "max_words": 1450
+  },
+  "boxes/conductor/rules/WORKFLOWS.md": {
+    "max_lines": 160,
+    "max_words": 3300
+  },
+  "boxes/conductor/agents/bbx-squad-lead.md": {
+    "max_lines": 110,
+    "max_words": 2600
+  },
+  "boxes/conductor/agents/bbx-deputy-lead.md": {
+    "max_lines": 38,
+    "max_words": 700
+  },
+  "boxes/conductor/prompts/CODEX.md": {
+    "max_lines": 26,
+    "max_words": 1150
+  },
+  "boxes/conductor/skills/bbx-plan-max/SKILL.md": {
+    "max_lines": 55,
+    "max_words": 1300
+  },
+  "boxes/conductor/rules/REPO_HYGIENE.md": {
+    "max_lines": 75,
+    "max_words": 2000
   }
 }

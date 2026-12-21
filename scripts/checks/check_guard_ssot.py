@@ -166,13 +166,12 @@ def scan_repository(root: Path) -> list[Finding]:
         return [Finding("guard-policy.json", 1, str(exc), "repair guard-policy.json against the guard contract")]
 
     issues = []
-    for name in ("GEMINI.md", "WORKFLOWS.md"):
-        file = f"boxes/conductor/rules/{name}"
-        try:
-            text = (root / file).read_text(encoding="utf-8")
-            issues.extend(_confirmation_findings(file, text, policy.host_confirmation))
-        except (OSError, ValueError) as exc:
-            issues.append(Finding(file, 1, str(exc), _POLICY_FIX))
+    file = "boxes/conductor/rules/WORKFLOWS.md"
+    try:
+        text = (root / file).read_text(encoding="utf-8")
+        issues.extend(_confirmation_findings(file, text, policy.host_confirmation))
+    except (OSError, ValueError) as exc:
+        issues.append(Finding(file, 1, str(exc), _POLICY_FIX))
 
     issues.extend(scan_sources(root, findings))
     return sorted(issues, key=lambda item: (item.file, item.line, item.invariant))

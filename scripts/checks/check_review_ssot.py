@@ -27,8 +27,7 @@ _OWNER_FIX = "delegate branch review to boxes/review_engine via ReviewPort"
 _POLICY_FIX = "align the review contract, engine and conductor with review-policy.json"
 _BUDGET_GUIDES = {
     "rules/GEMINI.md": (("每次派发至多", "每次至多"), ("单分支累计硬上限", "用尽"), "自主续批至多"),
-    "rules/WORKFLOWS.md": (("每次获派最多补派",), ("累计至多",), "最多再批"),
-    "agents/bbx-squad-lead.md": (("单次", "不扣", "每次获派最多补派", "第", "下一个至多"), ("同一分支至多",), None),
+    "agents/bbx-squad-lead.md": (("每次获派最多补派",), ("同一分支至多",), None),
     "prompts/CODEX.md": (("每次至多",), ("累计",), "最多再批"),
 }
 

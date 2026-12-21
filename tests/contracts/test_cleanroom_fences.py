@@ -187,13 +187,10 @@ class CleanroomFenceTests(unittest.TestCase):
         (root / "guard-policy.json").write_bytes((ROOT / "guard-policy.json").read_bytes())
         rules = root / "boxes/conductor/rules"
         rules.mkdir(parents=True)
-        (rules / "GEMINI.md").write_text(
-            "主控的 `update-spec` 返回宿主 `ask`。`merge-main`、`git reset`、`git push`、`gc --apply` 触发 `force_ask`。\n",
-            encoding="utf-8",
-        )
         (rules / "WORKFLOWS.md").write_text(
             "- **`bbx_update_spec`**：更新规约；主控调用走 `ask`。\n"
             "`bbx_merge_main` 提交 `verified_sha` 触发 `force_ask`。\n"
+            "`git reset`、`git push` 触发 `force_ask`。\n"
             "`gc` 查看快照，仅主控可用 `gc --apply`（`force_ask`）。\n",
             encoding="utf-8",
         )
@@ -213,18 +210,18 @@ class CleanroomFenceTests(unittest.TestCase):
                 self.assertEqual(issue.file, "guard-policy.json")
                 self.assertIn(reason, issue.invariant)
 
-    def test_guard_fence_checks_each_confirmation_list_against_policy(self) -> None:
+    def test_guard_fence_checks_workflow_confirmation_list_against_policy(self) -> None:
         root = self._guard_root()
-        for name, old, new in (
-            ("GEMINI.md", "`ask`", "`force_ask`"),
-            ("GEMINI.md", "`merge-main`", "`merge-main`、`status`"),
-            ("GEMINI.md", "git reset", "git status"),
-            ("WORKFLOWS.md", "bbx_merge_main", "bbx_merge_branch"),
-            ("WORKFLOWS.md", "gc --apply", "gc --dry-run"),
+        path = root / "boxes/conductor/rules/WORKFLOWS.md"
+        original = path.read_text(encoding="utf-8")
+        for old, new in (
+            ("`ask`", "`force_ask`"),
+            ("`bbx_merge_main`", "`bbx_merge_main`、`status`"),
+            ("git reset", "git status"),
+            ("bbx_merge_main", "bbx_merge_branch"),
+            ("gc --apply", "gc --dry-run"),
         ):
-            with self.subTest(name=name, old=old):
-                path = root / "boxes/conductor/rules" / name
-                original = path.read_text(encoding="utf-8")
+            with self.subTest(old=old):
                 path.write_text(original.replace(old, new), encoding="utf-8")
                 issues = check_guard_ssot.scan_repository(root)
                 self.assertEqual({item.file for item in issues}, {path.relative_to(root).as_posix()})
@@ -235,7 +232,7 @@ class CleanroomFenceTests(unittest.TestCase):
         policy["host_confirmation"]["ask_bbx"].append("status")
         path.write_text(json.dumps(policy))
         self.assertEqual([item.file for item in check_guard_ssot.scan_repository(root)],
-                         ["boxes/conductor/rules/GEMINI.md", "boxes/conductor/rules/WORKFLOWS.md"])
+                         ["boxes/conductor/rules/WORKFLOWS.md"])
 
     def test_guard_fence_reserves_constants_and_rejects_unsafe_sandboxes(self) -> None:
         root = self._guard_root()
@@ -477,7 +474,7 @@ class CleanroomFenceTests(unittest.TestCase):
     def _review_root(self) -> Path:
         root = self._boundary_root()
         for relative in ("review-policy.json", "contracts/ports/review_contract.py",
-                         "boxes/conductor/rules/GEMINI.md", "boxes/conductor/rules/WORKFLOWS.md",
+                         "boxes/conductor/rules/GEMINI.md",
                          "boxes/conductor/agents/bbx-squad-lead.md", "boxes/conductor/prompts/CODEX.md",
                          "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                          "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
@@ -506,13 +503,13 @@ class CleanroomFenceTests(unittest.TestCase):
 
     def test_review_fence_checks_each_repair_budget_declaration(self) -> None:
         root = self._review_root()
-        for guide, clause in (("rules/GEMINI.md", "用尽"), ("rules/WORKFLOWS.md", "最多再批"),
+        for guide, clause in (("rules/GEMINI.md", "用尽"), ("rules/GEMINI.md", "自主续批至多"),
                               ("agents/bbx-squad-lead.md", "每次获派最多补派"), ("prompts/CODEX.md", "累计")):
             with self.subTest(guide=guide):
                 file = "boxes/conductor/" + guide
                 path = root / file
                 original = path.read_text()
-                path.write_text(re.sub(clause + r"\s*[^轮个\s]+", clause + " 99", original, count=1))
+                path.write_text(re.sub(clause + r"\s*(?:\d+|[一二两三四五六七八九])", clause + " 99", original, count=1))
                 issue, = check_review_ssot.scan_repository(root)
                 self.assertEqual(issue.file, file)
                 self.assertIn("repair_budget", issue.invariant)
@@ -523,7 +520,10 @@ class CleanroomFenceTests(unittest.TestCase):
         policy["repair_budget"]["branch_max_rounds"] += 1
         path.write_text(json.dumps(policy))
         issues = check_review_ssot.scan_repository(root)
-        self.assertEqual(len({i.file for i in issues if "branch_max_rounds" in i.invariant}), 4)
+        self.assertEqual({i.file for i in issues if "branch_max_rounds" in i.invariant}, {
+            "boxes/conductor/rules/GEMINI.md", "boxes/conductor/agents/bbx-squad-lead.md",
+            "boxes/conductor/prompts/CODEX.md",
+        })
 
     def test_review_fence_checks_policy_routes_and_prompt_entries(self) -> None:
         root = self._review_root()

@@ -71,14 +71,17 @@ class ConductorTests(unittest.TestCase):
             self.assertEqual(check_plan_audit_models(root), [])
             model = resolve_role_turn_policy("plan_audit").model
             self.assertIsNotNone(model)
-            for path in (skill, rules):
-                original = path.read_text(encoding="utf-8")
-                self.assertIn(model, original)
-                for match in re.finditer(re.escape(model), original):
-                    with self.subTest(path=path, offset=match.start()):
-                        path.write_text(original[:match.start()] + "other" + original[match.end():], encoding="utf-8")
-                        self.assertTrue(check_plan_audit_models(root))
-                path.write_text(original, encoding="utf-8")
+            original = skill.read_text(encoding="utf-8")
+            self.assertIn(model, original)
+            for match in re.finditer(re.escape(model), original):
+                with self.subTest(offset=match.start()):
+                    skill.write_text(original[:match.start()] + "other" + original[match.end():], encoding="utf-8")
+                    self.assertTrue(check_plan_audit_models(root))
+            skill.write_text(original, encoding="utf-8")
+            example, = (line for line in original.splitlines() if line.startswith(RUNTIME + " exec "))
+            rules.write_text(rules.read_text(encoding="utf-8") + example + "\n", encoding="utf-8")
+            error, = check_plan_audit_models(root)
+            self.assertIn("WORKFLOWS.md", error)
 
     def test_declarative_plugin_has_current_assets_only(self):
         manifest = json.loads(self._read("plugin.json"))
@@ -162,17 +165,21 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(len(rows), 14)
 
         squad = self._read("agents/bbx-squad-lead.md")
-        blocks = re.findall(r"```json\n(.*?)\n```", squad, re.S)
-        self.assertEqual(len(blocks), 4)
-        submit, wait, abort, review = [json.loads(block, object_pairs_hook=self._json_object) for block in blocks]
-        self.assertEqual(review.keys(), {"repo", "branch"})
-        self.assertEqual(submit.keys(), {"repo", "branch", "request_id", "allow", "read_pins", "verify_cmd"})
-        for arguments in (submit, abort):
-            self.assertEqual({key: arguments[key] for key in review}, review)
-        self.assertTrue(submit["allow"])
-        self.assertTrue(submit["read_pins"])
-        self.assertEqual(wait, {**review, "lease_ids": [abort["lease_id"]], "timeout_sec": DEFAULT_WAIT_TIMEOUT_SEC})
-        self.assertEqual(abort.keys(), {"repo", "branch", "lease_id", "reason"})
+        self.assertNotIn("```json", squad)
+        for field in ("request_id", "allow", "read_pins", "verify_cmd", "lease_ids", "lease_id", "reason"):
+            self.assertIn(f"`{field}`", squad)
+        self.assertIn(f"`timeout_sec` 默认 {DEFAULT_WAIT_TIMEOUT_SEC:g} 秒", squad)
+        self.assertIn("开审默认仅传 `repo`、`branch`", squad)
+        self.assertRegex(squad, r"`UNKNOWN`[^。]*禁止[^。]*重派")
+        for field in ("intent", "focus"):
+            self.assertRegex(squad, rf'允许的.*`{field}`.*"{field}":')
+            self.assertRegex(squad, rf'禁止的.*`{field}`.*"{field}":')
+
+        review = {"repo": "/path/to/repo", "branch": "feat/example"}
+        submit = {**review, "request_id": "example-search-1", "allow": ["src/search.py"],
+                  "read_pins": ["src/api.py"], "verify_cmd": "python3 -B -m unittest tests.test_search"}
+        abort = {**review, "lease_id": "<lease_id>", "reason": "撤销本片任务"}
+        wait = {**review, "lease_ids": [abort["lease_id"]], "timeout_sec": DEFAULT_WAIT_TIMEOUT_SEC}
         repo = review["repo"]
         target = {"repo": repo, "run_id": "example", "slice_id": "s1"}
         examples = {
@@ -212,16 +219,16 @@ class ConductorTests(unittest.TestCase):
             *(f"git {cmd}" for cmd in policy.git_force_ask_subcommands),
             "git push",
         ]
-        for name in ("GEMINI.md", "WORKFLOWS.md"):
-            with self.subTest(guide=name):
-                guide = self._read(f"rules/{name}")
-                for decision, commands in (("ask", policy.ask_bbx), ("force_ask", forced)):
-                    sentences = [s for s in re.split(r"[。\n]", guide) if f"`{decision}`" in s]
-                    for command in commands:
-                        self.assertTrue(any(f"`{command}`" in s for s in sentences), (command, decision))
-                for anchor in ("guard-policy.json", "host_confirmation", "PAP", "PIP", "PDP", "PEP",
-                               "`policy_id`", "`rule`"):
-                    self.assertIn(anchor, guide)
+        gemini = self._read("rules/GEMINI.md")
+        self.assertIn("(WORKFLOWS.md#主控确认与守卫排障)", gemini)
+        self.assertNotRegex(gemini, r"`(?:ask|force_ask)`")
+        guide = self._read("rules/WORKFLOWS.md").split("## 主控确认与守卫排障\n", 1)[1].split("\n## ", 1)[0]
+        for decision, commands in (("ask", policy.ask_bbx), ("force_ask", forced)):
+            sentences = [s for s in re.split(r"[。\n]", guide) if f"`{decision}`" in s]
+            for command in commands:
+                self.assertTrue(any(f"`{command}`" in s for s in sentences), (command, decision))
+        for anchor in ("guard-policy.json", "host_confirmation", "PAP", "PIP", "PDP", "PEP", "`policy_id`", "`rule`"):
+            self.assertIn(anchor, guide)
 
     def test_orchestration_guides_keep_distinct_roles(self):
         gemini = self._read("rules/GEMINI.md")
@@ -233,8 +240,7 @@ class ConductorTests(unittest.TestCase):
                        "无详案、多波次依赖演进或高耦合且需要大量跨片整合的分支选 `inherit`",
                        "常规或并行边界清晰的分支选 `flash`", "(WORKFLOWS.md#pr-审阅摘要)"):
             self.assertIn(anchor, gemini)
-        self.assertRegex(gemini, r"主控的 `update-spec`[^。\n]*`ask`")
-        self.assertRegex(gemini, r"`merge-main`[^。\n]*`git push`[^。\n]*`gc --apply`[^。\n]*`force_ask`")
+        self.assertRegex(gemini, r"严禁.*`invoke_subagent`.*`self`")
         budget = get_review_policy().repair_budget
         self.assertRegex(gemini, rf"每次至多 {budget.window_rounds} 轮[^。\n]*单分支累计硬上限 {budget.branch_max_rounds} 轮")
         self.assertRegex(gemini, rf"原地打转[^。\n]*用尽 {budget.branch_max_rounds} 轮[^。\n]*用户裁决")
@@ -245,9 +251,8 @@ class ConductorTests(unittest.TestCase):
                 self.assertIn(anchor, guide)
             for verb in ("submit", "wait", "abort"):
                 self.assertIn(prefix + verb, guide)
-        for anchor in ("policy_lock → run_lock → slice_lock", "ScopeLease", "R-pin", "独立作业宿主",
-                       "释放全部物理锁", "唯一导出者", "wait_any", "REQUEST_CONFLICT",
-                       "池端停止确认", "不建锁、不改权限"):
+        for anchor in ("ScopeLease", "R-pin", "wait_any", "REQUEST_CONFLICT", "池端停止确认",
+                       "不建锁、不改权限", "lease_index_warning", "evidence_incomplete=true"):
             self.assertIn(anchor, workflows)
 
         self.assertIn(BRANCH_LOCK, squad)
@@ -255,6 +260,8 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema", squad)
         self.assertIn("薄接线最多 1 轮返工", squad)
         self.assertIn(REVIEW_SCHEMA, squad)
+        self.assertRegex(squad, r"base_ref != refs/heads/main.*verified_sha == HEAD.*禁止调用 `bbx_review`")
+        self.assertRegex(squad, r"base_ref == refs/heads/main.*合流后调用 `bbx_review`")
         self.assertRegex(squad, r"仅基准漂移[^。\n]*禁止补派 `bbx_submit`[^。\n]*修复轮次维持原值")
         self.assertRegex(squad, rf"最多补派 {budget.window_rounds} 轮 `bbx_submit`[^。\n]*`bbx_wait`[^。\n]*复审")
         self.assertRegex(squad, r"正常交卷要求 `PASS`[^。\n]*`reviewed_sha == verified_sha == HEAD`")
@@ -264,7 +271,9 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("中途禁止 `merge-main`", workflows)
         self.assertRegex(workflows, r"`--out`[^。\n]*禁止写入 `child_wt`")
         self.assertIn("已用轮次继续计入", workflows)
-        self.assertIn("干活审代码，汇总只跑总测试", workflows)
+        self.assertIn("覆盖未审子支", workflows)
+        self.assertNotRegex(workflows + squad, r"trunk_final|incremental|gate_only_skip|git merge-tree")
+        self.assertNotRegex(workflows, r"\d+\s*(?:轮|个窗口)")
         self.assertIn("`git merge --no-edit <base>`", squad)
         self.assertIn("`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态", workflows)
 
@@ -286,19 +295,18 @@ class ConductorTests(unittest.TestCase):
         planning = gemini.split("## 规划与用户决策\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in planning.splitlines() if "Map-Reduce" in line]
         self.assertEqual(len(entries), 1)
-        self.assertRegex(entries[0], r"^- .*Amdahl.*N=1.*P4_hybrid.*Min-Cut")
+        self.assertRegex(entries[0], r"^- .*Amdahl.*N=1.*Wave 0.*单片冻结最小共享公开契约.*跨盒 E2E.*树干合流后")
+        self.assertNotRegex(gemini, r"Min-Cut|P4_hybrid|未冻结的直接相对导入边|注册表键")
 
         dispatch = squad.split("## 3. 多波次派工与自治恢复\n", 1)[1].split("\n## ", 1)[0]
         self.assertEqual(re.findall(r"^\d\. \*\*([\w-]+) ", dispatch, re.M),
                          ["Amdahl", "Min-Cut", "LPT", "Reduce"])
-        for role, guidance in (("主控", entries[0]), ("队长", dispatch)):
-            with self.subTest(role=role):
-                self.assertNotRegex(guidance, r"70%|3 个文件|2–4")
-                self.assertRegex(guidance, r"Amdahl.*全部.*同一紧耦合模块或函数环.*或.*单模块微改.*N=1")
-                self.assertRegex(guidance, r"P4_hybrid.*Wave 0.*单片冻结.*共享公开契约")
-                self.assertRegex(guidance, r"未冻结的直接相对导入边.*或.*未冻结的运行时字典键.*Wire 键.*注册表键.*合片或分波")
-                self.assertRegex(guidance, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*jj.*共址.*slices\[\]")
-                self.assertRegex(guidance, r"intent.*冻结接缝清单.*禁贴对话流水")
+        self.assertNotRegex(entries[0] + dispatch, r"70%|3 个文件|2–4")
+        self.assertRegex(dispatch, r"Amdahl.*全部.*同一紧耦合模块或函数环.*或.*单模块微改.*N=1")
+        self.assertRegex(dispatch, r"P4_hybrid.*Wave 0.*单片冻结.*共享公开契约")
+        self.assertRegex(dispatch, r"未冻结的直接相对导入边.*或.*未冻结的运行时字典键.*Wire 键.*注册表键.*合片或分波")
+        self.assertRegex(dispatch, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*jj.*共址.*slices\[\]")
+        self.assertRegex(dispatch, r"intent.*冻结接缝清单.*禁贴对话流水")
         self.assertRegex(dispatch, r"并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波")
         self.assertRegex(dispatch, r"LPT[^\n]*`slices\[0\]`")
         self.assertRegex(dispatch, r"Reduce 整合[^\n]*`conflicted_slices`[^\n]*`flash`[^\n]*`inherit`[^\n]*`protect`")
@@ -308,14 +316,17 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("(GEMINI.md#动码与交付)", workflows)
         self.assertRegex(dispatch, rf"(?m)^```text\n{re.escape(RUNTIME)} submit [^\n]+ --slices '\[.*\]'\n```$")
 
-    def test_dispatch_guides_share_pool_limits_and_one_waiter_per_branch(self):
+    def test_dispatch_guides_share_batch_and_waiter_limits_only(self):
         pool = get_pool_policy()
         for path in ("rules/GEMINI.md", "agents/bbx-squad-lead.md", "rules/WORKFLOWS.md", "prompts/CODEX.md"):
             with self.subTest(path=path):
                 guide = self._read(path)
                 self.assertIn("单批至多 12 片", guide)
-                self.assertIn(f"所有并行分支与委派共用单热池，在途写工兵软上限为 {pool.max_active_write_turns}，"
-                              f"总回合槽位为 {pool.max_active_turns}。", guide)
+                if path == "rules/WORKFLOWS.md":
+                    self.assertIn(f"所有并行分支与委派共用单热池，在途写工兵软上限为 {pool.max_active_write_turns}，"
+                                  f"总回合槽位为 {pool.max_active_turns}。", guide)
+                else:
+                    self.assertNotRegex(guide, r"在途写工兵软上限|总回合槽位")
                 self.assertRegex(guide, r"每条目标分支只设一名 (?:`bbx_wait`|bbx wait) 吸纳者")
 
     def test_branch_review_schema_is_strict(self):

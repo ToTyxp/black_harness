@@ -10,7 +10,7 @@
 
 ## 交付
 
-单批至多 12 片。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 bbx wait 吸纳者。
+单批至多 12 片。每条目标分支只设一名 bbx wait 吸纳者。
 
 1. 用 bbx branch <repo> --branch feat/<plan> --coordinator codex --plan <file> --gate <cmd> 登记树干，按任务加 --protect。同波独立快叶优先在单树干内走 jj 共址切片扇出，支内快慢双速与可退租子块由队长用 bbx delegate 委派副队长，需独立门禁或不同返工周期的子系统才用 --base feat/<plan> 登记 feat/<plan>--<sub>（显式传 --coordinator codex，分配自身目标、含 make check-fast 加聚焦单测的 gate 和边界）。
 2. 一支一名 AGY 队长，独立分支并行执行 bbx lead <repo> --branch <branch> --tier flash。无详案、依赖多波次演进或需要大量跨片整合时选 inherit。队长用 bbx submit 异步取票、bbx wait 复核吸纳，必要时用 bbx abort 显式中止或核验解封。Codex 工兵负责实现。禁止主控绕过队长派工，禁止用 Codex 子代理接替队长。等命令交卷，AGY 阻断时保留会话、报告证据，勿重复启动。

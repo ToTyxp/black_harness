@@ -10,6 +10,13 @@
 - `conductor` 发布主控规则、队长规程、计划核验技能与审查模板，禁止 Python、自动代答和自行授予权限。审查范围由引擎通过信封确定。
 - `runtime_hook.py` 与 `codex_hook.py` 翻译宿主事件和裁决。`codex_project.py` 定义项目钩子与注册校验，`confirmation.py` 对接 macOS 人工确认，均不另立策略。
 
+### 编排规则的加载与归属
+
+- AGY 每回合加载 `GEMINI.md`，Codex 根会话加载 `CODEX.md`。两者负责规划、派工、续批与合入裁决。分支队长独立加载 `bbx-squad-lead.md`，独占四步拆片与委派回收流程。仅这三个决策入口声明各自的修复轮次限制。
+- 副队长按 `bbx-deputy-lead.md` 在授权内交卷。按需查阅的 `WORKFLOWS.md` 统一维护确认清单、守卫排障、MCP 与 CLI 对照、热池容量、异常恢复、队长派遣命令和 PR 审阅摘要模板。
+- 仅显式核验计划时加载 `bbx-plan-max` 的 `SKILL.md`，由它维护 `plan_audit` 模型示例。仓库整理按需加载 `REPO_HYGIENE.md`。
+- 七份规程受 [doc-budgets.json](../../doc-budgets.json) 约束。插件独立发布，所有相对链接必须解析到 `boxes/conductor/` 内的现有目标。命令中的项目路径按安装仓库解释。
+
 ## 2. 核心流与接缝
 
 ### 宿主事件

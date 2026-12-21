@@ -505,7 +505,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         root = self.tmp / "sources"
         for name in ("review-policy.json", "contracts/ports/review_contract.py",
                      "boxes/review_engine/modes.py", "boxes/review_engine/envelope.py",
-                     "boxes/conductor/rules/GEMINI.md", "boxes/conductor/rules/WORKFLOWS.md",
+                     "boxes/conductor/rules/GEMINI.md",
                      "boxes/conductor/agents/bbx-squad-lead.md", "boxes/conductor/prompts/CODEX.md",
                      "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md",
                      "boxes/conductor/prompts/CODE_REVIEW_SCHEMA.json"):
