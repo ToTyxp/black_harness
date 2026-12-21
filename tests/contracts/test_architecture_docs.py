@@ -214,6 +214,15 @@ raise RuntimeError("must not import")
                 field = "- Contracts: " if path.startswith("contracts/") else "- Owns: "
                 self.reject(EXECUTION, field, field + f"`{path}`, ", "duplicate claim for " + path)
 
+    def test_other_columns_cannot_replace_a_domain_row(self):
+        link = "[execution-occ](architecture/execution-occ.md)"
+        row = f"| {link} | scope | seam | when |\n"
+        other = "| [security-guard](architecture/security-guard.md) | scope | seam | when |"
+        for column in ("scope", "seam", "when"):
+            with self.subTest(column=column):
+                self.reject(OVERVIEW, row + other, other.replace(column, link),
+                            "execution-occ.md occurs 0 times in the first column")
+
     def test_routing_table_is_one_to_one(self):
         target = "architecture/execution-occ.md"
         self.reject(OVERVIEW, "域文档 |", "文档 |", "routing table")

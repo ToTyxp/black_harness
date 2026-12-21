@@ -64,21 +64,26 @@ def _routes(document, start, end, domains):
         yield Finding(file, start, "missing four-column domain routing table", "use " + " | ".join(_ROUTE_COLUMNS))
         return
     definitions = dict(entry for row in document if (entry := markdown.definition(row.text)))
-    links = Counter()
+    routes = Counter()
+    other_links = Counter()
     for row in rows[2:]:
         cells = _cells(row.text)
         targets = [*markdown.link_targets(cells[0]), *markdown.named_links(cells[0], definitions)]
         if len(cells) != 4 or len(targets) != 1 or cells[0].startswith("!["):
             yield Finding(file, row.number, "invalid domain route", "link one domain in the first of four cells")
             continue
-        links[Path(targets[0]).as_posix()] += 1
+        routes[Path(targets[0]).as_posix()] += 1
         for cell in cells[1:]:
             for target in (*markdown.link_targets(cell), *markdown.named_links(cell, definitions)):
                 if Path(target).parent == Path("architecture") and target.endswith(".md"):
-                    links[Path(target).as_posix()] += 1
+                    other_links[Path(target).as_posix()] += 1
     expected = Counter(path.relative_to("docs").as_posix() for path in domains)
+    links = routes + other_links
     for target in sorted(links.keys() | expected.keys()):
-        if links[target] != expected[target]:
+        if routes[target] != expected[target]:
+            yield Finding(file, start, f"domain route {target} occurs {routes[target]} times in the first column",
+                          "give each docs/architecture/*.md its own routing row and remove obsolete routes")
+        elif links[target] != expected[target]:
             yield Finding(file, start, f"domain route {target} occurs {links[target]} times",
                           "link each docs/architecture/*.md exactly once and remove obsolete routes")
 
