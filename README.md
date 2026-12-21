@@ -15,7 +15,7 @@ BBX V10 按 `assembly/ → boxes/ → contracts/ → vocab/` 单向依赖，经 
 
 ## 异步派工与交卷
 
-主队长可用 `bbx_delegate` 将独立子块委派给一层副队长，终验前接手已退租的未动范围。主队长用 `bbx_merge_branch` 合回直属委派支，树干全案审查覆盖未审委派成果。
+主队长可用 `bbx_delegate` 将独立子块委派给一层副队长，终验前接手已退租的未动范围。主队长用 `bbx_merge_branch` 合回直属委派支，树干全案审查覆盖全部委派成果。
 
 1. 用 `bbx_submit`（`bbx submit`）提交单片或批量请求。必填 `request_id`，用 `allow` 或各切片的 `scope.allowed` 声明排他写范围（`X`），可用 `read_pins` 指定依赖文件的仓库相对路径（`R-pin`）。运行时登记 `ScopeLease` 并启动独立作业宿主，立即返回每片的票据。原参重试取回原票，同号异参报 `REQUEST_CONFLICT`。
 2. 用 `bbx_status` 只读查看进度。用 `bbx_wait`（`bbx wait`）等待分支上任一未处置租约，也可用 `lease_ids` 限定范围。默认等待 240 秒，超时可再次等待，作业继续运行。MCP 断连后可在新连接中凭租约 ID 继续等待。
@@ -31,11 +31,13 @@ BBX V10 按 `assembly/ → boxes/ → contracts/ → vocab/` 单向依赖，经 
 
 `bbx_run`、`bbx_land_batch` 与 `bbx_update_spec` 共用租约约束，变更写入范围须重查互斥。开审、归档和合入均要求无未处置租约。
 
-子支仅配 `make check-fast` 与聚焦单测作为冻结的 `gate`，通过即可交卷，守卫硬拒子支队长自发调用 `bbx_review`；全量 `make check` 与正式语义审查集中于 `main` 树干出口。树干首次审查时，有未审子支或未审委派成果就用 `trunk_final` 审全案。所有子支都已由主控显式单审通过时，即使树干只做合流，也用 `trunk_seam` 对照父计划逐项核验交付，检查子支假设、待办与跨支接缝。合入 `main` 须审查状态为 `FRESH`、裁决为 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。
+Plan 子支和委派支通过冻结的 `make check-fast` 与聚焦单测后交卷。中途用无状态 `bbx_exec` 探查风险，结果不授予合入资格。仅以 `refs/heads/main` 为基准的树干调用 `bbx_review`，在隔离检出中跑全量 `make check`。
+
+运行时按证据选择三种模式。`trunk_final` 对照父计划审查整树交付与跨支接缝，`incremental` 沿连续审查链复核问题与修复差异。整树审查通过且意图对齐后，仅可证的零交集同步 `main` 允许 `gate_only_skip` 省去模型审查。合入 `main` 须审查状态为 `FRESH`、裁决为 `PASS`、意图对齐且 `reviewed_sha == verified_sha == HEAD`。
 
 ## 在 Codex 项目中启用 BBX
 
-AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支由一个 AGY 通信会话联系原生队长，队长继续用 Codex 工兵和独立审查。先确保 AGY 已登录并启用同一快照的两个插件，Codex 工兵环境可用。
+AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支由一个 AGY 通信会话联系原生队长，队长向 Codex 工兵派工，树干统一送审。先确保 AGY 已登录并启用同一快照的两个插件，Codex 工兵环境可用。
 
 ```bash
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx-codex-mode enable /path/to/repo
@@ -45,7 +47,7 @@ AGY 保留原来的用法。macOS 本地 Codex 项目可选择让 Codex 负责�
 
 启用命令只合并指定主工作树的本地钩子配置（由启用命令在项目的 .codex 目录生成 hooks.json）。在该项目用 Codex 的 `/hooks` 检查并信任 SessionStart 和 PreToolUse，再打开新会话。`status` 只报告本地注册和快照文件，信任状态由宿主掌握。停用或回退至不含主控钩子的快照前先运行 `disable`。源码入口为 `python3 -B scripts/codex-mode.py`，参数相同。
 
-详见 [Codex 主控规程](boxes/conductor/prompts/CODEX.md) 和 [派工手册](boxes/conductor/rules/WORKFLOWS.md)。`bbx branch --coordinator codex` 绑定实例，`bbx lead` 启动或续接队长。验收以运行时的新审查和 Git 实证为准，树干合入 main 需要在本机弹窗确认。
+详见 [Codex 主控规程](boxes/conductor/prompts/CODEX.md) 和 [派工手册](boxes/conductor/rules/WORKFLOWS.md)。`bbx branch --coordinator codex` 绑定实例，`bbx lead` 启动或续接队长。子支验收核对 Git 实证，树干还须有本次通过的审查回执，树干合入 main 需要在本机弹窗确认。
 
 ## 目录与文件归属规范
 

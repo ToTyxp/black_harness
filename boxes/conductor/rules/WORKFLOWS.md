@@ -14,7 +14,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 | 核心 · 登记异步作业并取票 | `bbx_submit` | `bbx submit` |
 | 核心 · 有界等待与吸纳 | `bbx_wait` | `bbx wait` |
 | 核心 · 显式中止或核验解封 | `bbx_abort` | `bbx abort` |
-| 核心 · 分支收口审查 | `bbx_review` | `bbx review` |
+| 核心 · 树干出口审查 | `bbx_review` | `bbx review` |
 | 核心 · 探路核验与沙箱快验 | `bbx_exec` | `bbx exec` |
 | 核心 · 合回主干 | `bbx_merge_main` | `bbx merge-main` |
 | 核心 · 合回冻结父分支（主控合 Plan 子支，主队长合直属委派支） | `bbx_merge_branch` | `bbx merge-branch` |
@@ -72,7 +72,7 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 ## `bbx_submit` 登记与隔离派工
 
-`bbx_submit` 从分支快照继承 `plan`、`goal`、`agy_session_dir` 与审查打回后的最新 `prior_review`，只读明确引用的计划工件与 `scratch/` 报告，禁止扫描会话日志。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。子支同时登记计划与目标时，工兵与审查器都以 `branch_goal` 为主，`plan_role="background_only"` 表示 `plan` 仅供参考。切片 `intent` 只补充片内任务与必要的冻结接缝清单。
+`bbx_submit` 从分支快照继承 `plan`、`goal`、`agy_session_dir` 与审查打回后的最新 `prior_review`，只读明确引用的计划工件与 `scratch/` 报告，禁止扫描会话日志。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。子支同时登记计划与目标时，工兵以 `branch_goal` 为主，`plan_role="background_only"` 表示 `plan` 仅供参考。切片 `intent` 只补充片内任务与必要的冻结接缝清单。
 
 单批至多 12 片。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 `bbx_wait` 吸纳者。
 
@@ -103,11 +103,11 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx abort <repo> --branch feat/<slug> --lease-id <lease_id> --reason "<reason>"
 ```
 
-## `bbx_review` 分支收口审查与 `bbx_exec` 探路排障
+## `bbx_review` 树干出口审查与 `bbx_exec` 探路排障
 
 无详案广域摸底用 `bbx_exec(sandbox="readonly", multi_agent=true, prompt_text=...)`；`handoff` 薄接线或解冲突后需要一次性隔离快验排障时可在 `child_wt` 调用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`；主控单发计划核验用 `bbx_exec(sandbox="readonly")` 配合 `PLAN_AUDIT_PROMPT.md`。
 
-开审、归档与合入前均须复核零未处置租约。守卫仅允许 `base_ref == refs/heads/main` 的树干队长或主控调用 `bbx_review`，子支队长与副队长禁调正式审查。全案合流后由树干队长统一调用唯一一次 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传这两键，仅有现场增量时补充 `focus`。审查引擎决定并行方式，提示词仅在信封 `multi_agent == true` 时执行 Map-Reduce。运行时校验 `child_wt` 干净，冻结 `HEAD` 与 `base_ref` 两个 OID，只读归档报告并经 CAS 追加至 `reviews[]`。按 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`。
+开审、归档与合入前均须复核零未处置租约。中途用无状态 `bbx_exec` 探查风险，结果不授予合入资格。`bbx_review` 仅接受冻结 `base_ref == refs/heads/main` 的树干，主控也不能送审子支。全案合流后由树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。默认只传这两键，仅有现场增量时补充 `focus`。审查引擎决定并行方式，提示词仅在信封 `multi_agent == true` 时执行 Map-Reduce。运行时校验 `child_wt` 干净，冻结 `HEAD` 与 `base_ref` 两个 OID，只读归档报告并经 CAS 追加至 `reviews[]`。按 Git OID 与契约版本识别 `UNREVIEWED` / `FRESH` / `HEAD_ADVANCED` / `MAIN_DRIFTED` / `CONTRACT_CHANGED`。
 
 以 `bbx_review` 回执的 `repo_head_sha` 为 `reviewed_sha` 唯一依据。仅基准漂移时重新取证并复验，修复轮次维持原值。对 `ISSUES_FOUND`，队长每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后复审，分支快照挂载最新 `prior_review`。到窗口上限、原地打转、越界或取不到有效证据时立即交回实证。主控仅在根因明确、修复收敛且遵守锁定 Plan 与 `protect` 时自主续批，最多再批 3 个窗口，累计至多 8 轮。同一分支的同步复验中，已用轮次继续计入。
 
@@ -134,9 +134,11 @@ AGY 回传会话只联系指定队长。`relay_usage` 统计本次回传会话�
 
 主控在已检出 `feat/*` 的工作树执行原生 Git 合并时，用 `git merge --no-edit <ref>` 显式禁用编辑器。通过守卫配置检查后，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解决冲突并暂存后，用 `env GIT_EDITOR=: git merge --continue` 继续合并，直接执行 `git merge --continue` 会触发确认。
 
-树干 `bbx_review` 实跑冻结总 `gate`。未单审的子支或委派成果（含 `takeover`）须由 `trunk_final` 覆盖。树干或接收委派成果的子支在修复轮无新增子支、目标不变且落点与历轮 SHA 连续可证时，可用 `incremental` 复核上轮问题与修复差异。子支全部审查通过时，纯汇总树干也须用 `trunk_seam` 对照父计划逐项查验交付，核对树干直提、跨支接缝及子支 `assumptions` 与 `open_items`。同一 SHA 新增子支的假设或待办也须先审接缝，不能直接进入 `incremental`。
+树干 `bbx_review` 在隔离 CoW 检出中执行冻结的总门禁 `make check`。即使树干只做合流，`trunk_final` 也对照一手 `plan`（无计划时以冻结的 `branch_goal` 为准）逐项核验交付。结合 `merged_children` 与 `trunk_direct_commit_files` 检查委派成果（含 `takeover`）、跨支接口与无人认领的任务。
 
-禁止把“干活审代码，汇总只跑总测试”作为树干交付依据。仅树干已有语义审查通过证据且零交集同步 `main` 时，才可用 `gate_only_skip` 刷新。历史纯汇总 `PASS` 及其派生增量若无法连续追溯至树干语义审查，均须重新送审。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
+修复轮仅在同一实例的目标与契约不变、历轮 SHA 和合流落点连续可追溯至覆盖整树的 `trunk_final` 时，才用 `incremental` 复核上轮问题与修复差异。证据断链或新增合流（即使 SHA 相同）均重进 `trunk_final`。
+
+禁止把“干活审代码，汇总只跑总测试”作为树干交付依据。整树审查链覆盖全部合流、上轮 `PASS` 且 `intent_aligned == true` 时，运行时若证明本次仅零交集同步 `main`，可用 `gate_only_skip` 免调模型，仍须通过最新总门禁。两种合入都支持封存或用 `--cleanup` 清理，重建同名分支轮换 `instance_id`。
 
 需要将树干合回主干时，先确认工作树干净、审查为 `FRESH`、`PASS` 且 `intent_aligned == true`、`reviewed_sha == verified_sha == HEAD`，在同回合正文按下方模板呈报五项 PR 审阅摘要，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发 `force_ask` 确认。子分支只能走 `bbx_merge_branch`。
 

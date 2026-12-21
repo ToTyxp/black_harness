@@ -99,14 +99,16 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 副队长 `escalate` 后核对 `ESCALATED` 回执，禁止直接合并旧支。可弃用草稿另开委派，或用 `bbx_delegate --action takeover --draft-sha <frozen_draft_sha>` 一次性接收已提交成果并补完余项。
 - 唤起失败或卡死时用 `manage_subagents(list)` 核对实例，对卡死者执行 `manage_subagents(kill)`，再对仍活跃的委派支执行 `bbx_delegate --action abort`。有 `UNKNOWN` 时禁止复用范围，确认停止后重试。
 
-全部委派合流或解除且余项完成后，按 §4 统一终验一次。树干由 `bbx_review` 执行总门禁，未审委派成果须纳入全案审查。
+全部委派合流或解除且余项完成后，按 §4 统一终验一次。树干由 `bbx_review` 执行总门禁，全部委派成果须纳入全案审查。
 
 ## 4. 子分支门禁与树干集中审查
 
 开审、归档与合入前均须复核零未处置租约。清完全部开放批次后，用只读 Git 确认 `child_wt` 干净，严禁逐行通读源码自审。按冻结的 `base_ref` 分流。
 
-- 委派与子分支（`base_ref != refs/heads/main`）均须冻结 `make check-fast` 加聚焦子系统单测作为确定性 `gate`，通过后直接以 `verified_sha == HEAD` 交卷并由父支队长或主控调用 `bbx_merge_branch`；守卫硬拒子分支队长与副队长调用 `bbx_review`，中途语义探查按需使用只读 `bbx_exec`。
-- 树干（`base_ref == refs/heads/main`）在全案合流后统一执行唯一一次强制 `bbx_review`（CLI 为 `bbx review`，预检自动运行总门禁，避免在开审前手工重复跑同一总门禁）。仅负责汇总的树干由主控调用。
+- 委派与子分支（`base_ref != refs/heads/main`）均须冻结 `make check-fast` 加聚焦子系统单测作为确定性 `gate`，通过后直接以 `verified_sha == HEAD` 交卷并由父支队长或主控调用 `bbx_merge_branch`；守卫硬拒子分支队长与副队长调用 `bbx_review`，中途语义探查按需使用只读 `bbx_exec`，结果不授予合入资格。
+- 树干（`base_ref == refs/heads/main`）在全案合流后统一调用 `bbx_review`（CLI 为 `bbx review`，预检自动运行总门禁 `make check`，避免在开审前手工重复跑同一总门禁）。仅负责汇总的树干由主控调用。
+
+运行时用 `trunk_final` 逐项核验全案交付与跨支接缝。目标不变、审查链连续且覆盖全部合流时，修复轮可用 `incremental`。同一 SHA 新增合流也须全审。整树审查通过且意图对齐后，仅零交集同步 `main` 可用 `gate_only_skip` 省去模型，总门禁照常执行。
 
 开审采用下方 2 键。运行时原子定格基准与 HEAD，在隔离 CoW Git 检出中执行快照的 `gate`。进入模型审查时，运行时注入目标、审查范围、前置硬检证据与上一轮 `prior_review`，并绑定已安装可信提示词与 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)。结构化审查报告只读归档在工作树外并记入快照。
 
@@ -130,6 +132,6 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 5. 顺次收口同步与交卷
 
-用 `send_message` 向主控交回 `{branch, verified_sha, base_ref, base_sha, diff_stat, core_changes, test_evidence, assumptions, open_items}`。树干另附 `{reviewed_sha, review_verdict, intent_aligned, problem_summary}`，子分支仅在实际审查后附上审查证据。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。
+用 `send_message` 向主控交回 `{branch, verified_sha, base_ref, base_sha, diff_stat, core_changes, test_evidence, assumptions, open_items}`。仅树干另附 `{reviewed_sha, review_verdict, intent_aligned, problem_summary}`。按 [PR 审阅摘要](../rules/WORKFLOWS.md#pr-审阅摘要) 准备核心变化、风险与后续，每条写清主语，用通俗语言。
 
 子分支可快进或分叉后改动文件零交集时由主控直接合回。收到 `MERGE_OVERLAP_REQUIRES_SYNC` 或树干需同步主干时，按主控要求在 `child_wt` 执行 `git merge --no-edit <base>`（`<base>` 为冻结 `base_ref` 的短分支名）。上游触及 `protect` 时交回主控。同步后子分支重验盒内门禁，树干重调 `bbx_review`，仅运行时可判定 `skipped_llm: true`。同步复验沿用当前窗口和分支累计额度。

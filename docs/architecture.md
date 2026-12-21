@@ -27,7 +27,7 @@ flowchart TB
   L3 -.->|"deliverables"| Host
   Host -.->|"candidate_oid · bbx_wait"| L2
   L2 -->|"bbx_abort 中止或解封"| OCC["租约管理"]
-  L2 -->|"bbx review"| Review["CoW 门禁与审查"]
+  L2 -->|"仅树干 bbx review"| Review["CoW 门禁与审查"]
   Review -.->|"审查回执 repo_head_sha"| L2
   L2 -.->|"交卷 verified_sha"| L1
 ```
@@ -60,7 +60,7 @@ flowchart TB
 
 `model-policy.json` 的 `pool` 控制单热池准入。所有分支与委派共享 16 个回合槽位（`max_active_turns`），其中写工兵最多占 12 个（`max_active_write_turns`）。写槽满时审查和探路仍可使用空余槽位。排队取消不扣工兵次数，获准后才起算 `turn_sec`。单回合的子代理线程上限为 12（`max_threads`），深度为 1（`max_depth`）。
 
-主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，凭聚焦确定性 `gate` 交卷，守卫硬拒子支队长调用 `bbx_review`；正式审查集中于 `main` 树干。
+主控按[规程](../boxes/conductor/prompts/CODEX.md)用 `lead` 唤起队长。子支用 `--base` 绑定树干，凭聚焦确定性 `gate` 交卷，合流只记录 Git 事实。
 
 树干或 Plan 子支队长用 `bbx_delegate open` 登记排他 `DelegationLease`，按 `lock_header` 唤起一层副队长。守卫核验父支、ID、代次和 `ACTIVE` 状态。副队长禁再委派、合并和送审。
 
@@ -70,7 +70,7 @@ flowchart TB
 
 `bbx_merge_main` 锁外等确认，锁内复核快进。
 
-`bbx_branch` 冻结实例、基准、保护范围、目标、门禁与预算。变更递增契约版本，重建轮换实例。子支兼有 `goal` 和 `plan` 时，派工与审查以 `branch_goal` 为准，计划仅作背景。
+`bbx_branch` 冻结实例、基准、保护范围、目标、门禁与预算。变更递增契约版本，重建轮换实例。子支兼有 `goal` 和 `plan` 时，派工以 `branch_goal` 为准，计划仅作背景。
 
 `bbx_submit` 按 `request_id` 幂等登记，预扣额度、持久化票据并启动宿主。原参重试取原票，异参报 `REQUEST_CONFLICT`。票据绑定实例、批次、切片、`lease_id`、`generation`、`attempt_id` 与 `binding`。
 
@@ -90,9 +90,13 @@ flowchart TB
 
 `bbx_run`、`bbx_land_batch` 禁止无租约启动或发布，`bbx_update_spec` 改范围重查 `X` 互斥。`bbx_reverify` 复验已有候选。
 
+OCC 开审、审查引擎接收快照与 OCC 归档均要求 `base_ref == refs/heads/main`。Plan 子支开审报 `SUBBRANCH_REVIEW_DISALLOWED`，不建 CoW 检出、不跑门禁、不调用模型、不归档。
+
 `bbx_review` 核验 `child_wt` 洁净，锁定 `HEAD/base_ref`。命中 `protect` 并集或冲突标记即阻断，行尾空白仅提示。CoW 检出中 `gate` 失败报 `REVIEW_GATE_FAILED`，按日志路径归因，不重跑、不调用模型、不归档、不扣轮次。
 
-`subbranch` 审子支三点差异。未单审子支或委派（含 `takeover`）须经 `trunk_final` 全审。子支均已审时树干用 `trunk_seam` 核验父计划、直提、接缝及子支 `assumptions` 和 `open_items`。目标不变、无新增子支且落点和 SHA 链可追溯至全审时，树干或委派接收支用 `incremental` 复核问题与增量。`gate_only_skip` 仅限已审通过后零交集同步 `main`。报告树外只读归档。仅基准漂移不扣修复轮次，每批至多 2 轮，每支至多 8 轮。
+审查引擎按 `review-policy.json` 选模。`trunk_final` 对照一手计划（无计划时用冻结的 `branch_goal`）逐项核验树干直提、子支与委派成果、跨支接缝和无人认领项。目标不变、SHA 与合流链连续可证且全审覆盖全部落点时，`incremental` 复核问题与增量。同一 SHA 新增合流也须全审。
+
+整树审查通过且意图对齐后，运行时若证明本次仅零交集同步 `main`，可用 `gate_only_skip` 省去模型，仍须通过 CoW `make check`。报告树外只读归档。仅基准漂移不扣修复轮次，每批至多 2 轮，每支至多 8 轮。
 
 `bbx_exec` 用 `readonly` 探路、`cow` 排障，按 `repo_head_sha` 核对提交。工兵与审查器加载根 `AGENTS.md`。`bbx_status` 按版本、HEAD 与基准判审查新鲜度。面板用 `--observer` 无锁读脱敏状态，`--pool` 查热池。`observer_contract` 单源生成面板 ES 模块，生产者按 `ShortText` 限制目标与范围摘要。
 
