@@ -24,7 +24,8 @@ const timestamp = scalar(value => typeof value === 'string'
   && /^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:[.][0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?$/.test(value)
   && !value.startsWith('0000-') && Number.isFinite(Date.parse(value))
   && new Date(value.slice(0, 10)).toISOString().startsWith(value.slice(0, 10)));
-const shortText = scalar(value => typeof value === 'string' && value.length <= 4096 && !value.includes('\0'));
+const textLimit = 4096;
+const shortText = scalar(value => typeof value === 'string' && value.length <= textLimit && !value.includes('\0'));
 const repoName = scalar(value => shortText(value) && !['.', '..'].includes(value) && !/[/\\]/.test(value));
 const localPath = scalar(value => shortText(value) && value.startsWith('/') && !value.split('/').includes('..'));
 const oneOf = options => scalar(value => options.includes(value));
@@ -145,6 +146,17 @@ const ObserverMerge = record({
   delegation_id: nullable(identifier),
 }, ["merged_at"]);
 
+export function goalSummary(value) {
+  if (typeof value !== 'string' || value.includes('\0')) return undefined;
+  if (value.length <= textLimit) return value;
+  let summary = '';
+  for (const character of value) {
+    if (summary.length + character.length >= textLimit) break;
+    summary += character;
+  }
+  return summary + '…';
+}
+
 const ObserverRun = record({
   run_id: identifier,
   goal: shortText,
@@ -168,6 +180,8 @@ const ObserverLease = record({
 });
 
 const ObserverDelegation = record({
+  created_at: nullable(timestamp),
+  ended_at: nullable(timestamp),
   delegation_id: identifier,
   generation: positiveCount,
   parent_branch: branch,

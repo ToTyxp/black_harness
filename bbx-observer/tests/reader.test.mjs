@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, symlinkSync, utimesSync } from 'node:fs';
 import { Duplex } from 'node:stream';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
 import { requestStatus } from '../source.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -32,6 +35,53 @@ test('private socket receives only status, rejects malformed and oversized respo
   for (reply of ['{"running":true,"running":false}', '{"running":true,"n":1e400}', '{}', 'x'.repeat(1024 * 1024)]) {
     await assert.rejects(query());
   }
+});
+
+test('live detail checks the current pool session and exact repo or derived child path', async t => {
+  const { dir, repo, root, save, branch } = fixture(t);
+  const other = join(dir, 'other/repo');
+  mkdirSync(join(other, '.git/bbx'), { recursive: true });
+  const child = (await readStatus(repo)).branches[0].child_wt;
+  save(join(root, 'instances/ui.json'), { ...branch, gate_evidence: { ...branch.gate_evidence, child_wt: other } });
+  const endpoint = join(dir, 'pool.sock');
+  save(endpoint, '');
+  save(join(dir, 'pool-state.json'), { socket_path: endpoint, token: 'private' });
+  const pool = { running: true, max_active_turns: 16, max_active_write_turns: 12, active_write_turns: 0,
+    active_read_turns: 3, queued_write_turns: 0, queued_read_turns: 0, live_turns: [
+      { role: 'exec', repo, repo_name: 'repo', session_id: 'first' },
+      { role: 'review', repo: child, session_id: 'reviewing' },
+      { role: 'exec', repo: other, repo_name: 'repo', session_id: 'foreign' },
+    ] };
+  for (const { session_id } of pool.live_turns) {
+    save(join(dir, 'codex-home/sessions/2026/12/21/rollout-2026-12-21T12-00-00-' + session_id + '.jsonl'),
+      { type: 'event_msg', payload: { type: 'agent_message', message: session_id } });
+  }
+  const lstat = fs.lstat;
+  t.mock.method(fs, 'lstat', async path => {
+    const stat = await lstat(path);
+    if (path === endpoint) stat.isSocket = () => true;
+    return stat;
+  });
+  t.mock.method(net, 'createConnection', () => new Duplex({
+    read() {},
+    write(data, encoding, done) {
+      this.push(JSON.stringify(pool) + '\n');
+      this.push(null);
+      done();
+    },
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  for (const id of ['first', 'reviewing']) {
+    assert.equal((await readDetail(repo, 'codex:' + id)).steps[0].summary, id);
+    await assert.rejects(readDetail(other, 'codex:' + id), /INVALID_DETAIL/);
+  }
+  await assert.rejects(readDetail(repo, 'codex:foreign'), /INVALID_DETAIL/);
+  pool.live_turns = [];
+  await assert.rejects(readDetail(repo, 'codex:first'), /INVALID_DETAIL/);
 });
 
 test('private state checks mode, owner, symlinks and socket placement before connecting', async t => {
@@ -99,8 +149,10 @@ test('receipt restores cleaned history and restricts reports and traces to the o
   const report = { verdict: 'ISSUES_FOUND', intent_aligned: true };
   const out_path = join(dir, 'bbx-reviews/old/r1.json');
   save(out_path, report);
-  save(join(root, 'merges/old.json'), { target_ref: branch.target_ref, instance_id: 'old', merged_at: ts,
-    child_wt: '/wt/old', created_at: branch.created_at, base_ref: 'refs/heads/main', run_ids: ['r'],
+  const owner = { target_ref: branch.target_ref, instance_id: 'old', verified_sha: 'abc' };
+  save(join(root, 'merges/old.json'), { ...owner, run_ids: ['r'] });
+  save(join(root, 'merges/old.history'), { ...owner, merged_at: ts,
+    child_wt: '/wt/old', created_at: branch.gate_evidence.created_at, base_ref: 'refs/heads/main',
     reviews: [{ ...report, out_path, round: 1, reviewed_sha: 'abc', started_at: ts, ended_at: ts }] });
   save(join(dir, 'codex-home/sessions/2026/12/21/rollout-2026-12-21T12-00-00-thread.jsonl'),
     { timestamp: ts, type: 'event_msg', payload: { type: 'agent_message', message: 'hello' } });
@@ -110,6 +162,10 @@ test('receipt restores cleaned history and restricts reports and traces to the o
   assert.equal(old.reviews[0].detail_id, 'old');
   assert.deepEqual(JSON.parse((await readDetail(repo, 'review:old/1')).report), report);
   assert.equal((await readDetail(repo, 'codex:thread')).steps[0].summary, 'hello');
+  save(join(root, 'merges/old.history'), { ...owner, verified_sha: 'other',
+    reviews: [{ ...report, out_path, round: 1, reviewed_sha: 'abc' }] });
+  assert.equal((await readStatus(repo)).corrupt_merges, 1);
+  await assert.rejects(readDetail(repo, 'review:old/1'), /INVALID_DETAIL/);
   for (const key of ['review:old/1', 'codex:thread', 'slice:r/s', 'agy:lead']) {
     await assert.rejects(readDetail(other, key), /INVALID_DETAIL/);
   }
@@ -139,10 +195,11 @@ test('bound review evidence retires the gate alert and preserves the latest sema
   const { root, repo, branch, event, journal, save, ts } = fixture(t);
   const binding = { reviewed_sha: 'abc', main_base_sha: 'def', contract_version: 1 };
   save(join(root, 'instances/ui.json'), { ...branch,
-    reviews: [{ ...binding, round: 1, verdict: 'ISSUES_FOUND', intent_aligned: true }],
-    review_evidence: { 1: { ...binding, review_mode: 'incremental', started_at: ts, ended_at: ts } },
+    reviews: [{ ...binding, out_path: '/report', round: 1, verdict: 'ISSUES_FOUND', intent_aligned: true }],
+    review_evidence: { 1: { ...binding, review_mode: 'incremental' } },
+    gate_evidence: { ...branch.gate_evidence, review_times: { '/report': { started_at: ts, ended_at: ts } } },
   });
-  save(journal, { ...event, action: 'verify_failed', ts: branch.created_at, is_anomaly: true,
+  save(journal, { ...event, action: 'verify_failed', ts: branch.gate_evidence.created_at, is_anomaly: true,
     metrics: { instance_id: branch.instance_id }, local_only: { repo, raw_diag: 'REVIEW_GATE_FAILED' } });
   const status = await readStatus(repo);
   assert.equal(status.events[0].action, 'review_gate_failed');
@@ -150,6 +207,37 @@ test('bound review evidence retires the gate alert and preserves the latest sema
   const now = Date.now();
   const { repos } = sessions([{ ref: (await readRepos())[0], status }], null, now, now);
   assert.deepEqual(diagnose(repos).active.map(a => a.code), ['UNRESOLVED_BLOCK']);
+});
+
+test('foreign instance evidence cannot date a branch or its reviews', async t => {
+  const { root, repo, branch, save, ts } = fixture(t);
+  save(join(root, 'instances/ui.json'), { ...branch,
+    reviews: [{ out_path: '/report', round: 1, verdict: 'PASS', intent_aligned: true, reviewed_sha: 'abc' }],
+    gate_evidence: { instance_id: 'other', child_wt: '/foreign', created_at: ts,
+      review_times: { '/report': { started_at: ts, ended_at: ts } } } });
+  const [row] = (await readStatus(repo)).branches;
+  assert.equal(row.created_at, null);
+  assert.notEqual(row.child_wt, '/foreign');
+  assert.equal(row.reviews[0].ended_at, null);
+});
+
+test('only claimed active leases probe a positive host PID without sending a signal', async t => {
+  const { root, repo, branch, save } = fixture(t);
+  const probe = t.mock.method(process, 'kill', pid => {
+    if (pid === 10) throw Object.assign(new Error(), { code: 'ESRCH' });
+    if (pid === 11) throw Object.assign(new Error(), { code: 'EPERM' });
+  });
+  const slices = {};
+  for (const [id, job_pid, state, claimed] of [['pending', 10, 'ACTIVE', false], ['lost', 10, 'ACTIVE', true],
+    ['alive', 12, 'ACTIVE', true], ['denied', 11, 'ACTIVE', true], ['missing', null, 'ACTIVE', true],
+    ['submitted', 10, 'SUBMITTED', true]]) {
+    slices[id] = { reservation: {}, claimed, rounds: [], lease: { state, job_pid, slice_id: id } };
+  }
+  save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: branch.instance_id,
+    planned_slices: Object.keys(slices), slices });
+  const { leases } = await readStatus(repo);
+  assert.deepEqual(leases.map(l => l.state), ['ACTIVE', 'UNKNOWN', 'ACTIVE', 'ACTIVE', 'UNKNOWN', 'SUBMITTED']);
+  assert.deepEqual(probe.mock.calls.map(c => c.arguments), [[10, 0], [12, 0], [11, 0]]);
 });
 
 test('a receipt cannot claim a foreign journal through its display path', async t => {

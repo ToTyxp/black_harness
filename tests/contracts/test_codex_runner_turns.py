@@ -275,6 +275,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
             try:
                 self.assertTrue(ready.wait(5))
                 snapshot, = runner.read_pool_live_status().live_turns
+                self.assertEqual(snapshot["repo"], request.repo)
                 self.assertEqual(snapshot["session_id"], "resume")
                 self.assertEqual(snapshot["step_count"], 3)
                 self.assertEqual(snapshot["last_tool_kind"], "webSearch")

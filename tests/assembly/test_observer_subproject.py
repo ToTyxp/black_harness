@@ -6,17 +6,18 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import time
+import sys
 from unittest.mock import patch
 
-from assembly.container import record_codex_turn_event
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.home import write_private
 from boxes.codex_runner.transport import new_socket_path, remove_socket
 from boxes.codex_runner.wire import STATE, decode, encode
-from contracts.ports.runner_contract import TurnResult
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.runner_contract import StopConfirmation, TurnResult
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
 from tests.assembly.test_assembly_branch_review import review_for_merge
+from tests.assembly.test_wave_a_plan_tree_review2 import change
 from tests.contracts._occ_test_base import complete
 
 
@@ -35,14 +36,42 @@ class ObserverSubprojectTests(RuntimeTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def snapshot(self, repo):
+        return self.node("""
+            import { readRepos, readStatus } from './bbx-observer/reader.mjs';
+            import { sessions } from './bbx-observer/public/timeline.mjs';
+            import { diagnose } from './bbx-observer/public/diagnose.mjs';
+            const [ref] = await readRepos();
+            const status = await readStatus(process.argv[1]);
+            const now = Date.now();
+            const { repos } = sessions([{ ref, status }], null, now, now);
+            const workers = repos.flatMap(r => r.leads.flatMap(l => l.workers.map(w =>
+                [l.name, w.kind, w.title, w.end])));
+            console.log(JSON.stringify([status, workers, diagnose(repos).active.map(a => [a.code, a.reason])]));
+        """, str(repo))
+
+    def rollout(self, config, session):
+        folder = config / "codex-home/sessions/2026/12/21"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"rollout-2026-12-21T12-00-00-{session}.jsonl"
+        path.write_text(json.dumps({"type": "event_msg", "payload": {
+            "type": "agent_message", "message": session,
+        }}) + "\n")
+        self.addCleanup(path.unlink, missing_ok=True)
+
     def test_runtime_facts_and_lazy_detail(self):
         repo = self.tmp / "repo"
         self.init_repo(repo)
         branch = "feat/plan"
         common = (str(repo), "--branch", branch)
-        self._local_bbx(self.runtime, "branch", *common, "--goal", "Plan", "--gate", "true")
+        opened = self._local_bbx(self.runtime, "branch", *common, "--goal", "Plan",
+                                 "--gate", "test -s ready.txt", "--max-attempts", "2")
+        self._local_bbx(self.runtime, "review", *common, expected_code=1)
+        self.assertEqual(self.snapshot(repo)[2], [["HARD_EXEC_FAIL", "REVIEW_GATE_FAILED"]])
 
         def worker(request, *, request_id):
+            request.confirm_start(request.budget.attempt_id)
+            request.confirm_start(request.reserve_attempt(request.budget.attempt_id))
             (Path(request.cwd) / "ready.txt").write_text("ready")
             return complete(request, "ready.txt", session_id="worker-session", summary="private-summary",
                             assumptions=("private-assumption",))
@@ -51,18 +80,25 @@ class ObserverSubprojectTests(RuntimeTestBase):
                 "verify_cmd": "test -s ready.txt"}
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             batch = self._submit_wait(*common, "--request-id", "batch", "--run-id", "batch",
-                                      "--slices", json.dumps([spec]))
+                                      "--max-attempts", "2", "--slices", json.dumps([spec]))
         tip = batch["landed_oid"]
         review_for_merge(self, repo, branch, tip)
+        status, workers, alerts = self.snapshot(repo)
+        self.assertEqual(alerts, [])
+        current, = status["branches"]
+        self.assertEqual(current["child_wt"], opened["child_wt"])
+        self.assertTrue(current["created_at"])
+        self.assertIsNone(current["merged_at"])
+        review, = current["reviews"]
+        self.assertTrue(review["started_at"] and review["ended_at"])
+        self.assertTrue(any(name == branch and kind == "review" and end for name, kind, _, end in workers))
+        self.assertEqual(status["runs"][0]["slices"][0]["tier_retries"], 1)
+        self.assertEqual(sum(e["action"] == "tier_retry" for e in status["events"]), 1)
         self._local_bbx(self.runtime, "merge-main", str(repo), branch, tip, "--cleanup")
         active = (str(repo), "--branch", "feat/active")
         self._local_bbx(self.runtime, "branch", *active, "--goal", "Active", "--gate", "true")
         receipt = self._local_bbx(self.runtime, "delegate", *active, "--action", "open", "--deputy-id", "one",
                                   "--goal", "private-goal", "--gate", "true", "--allow", "private-scope/**")
-        metrics = {"policy_id": "guard:rpc_roles.exec.readonly", "subagent_spawns": 2,
-                   "approval_red": 1, "denial_rules": ["guard:rpc.escalation_denied"]}
-        turn = TurnResult(True, 0, session_id="read-session", metrics=metrics, detail="private-diag")
-        event_id = record_codex_turn_event(self.runtime.ledger, repo, turn, time.monotonic(), branch=branch)
 
         repos, status, detail = self.node("""
             import { readRepos, readStatus, readDetail } from './bbx-observer/reader.mjs';
@@ -87,6 +123,8 @@ class ObserverSubprojectTests(RuntimeTestBase):
         self.assertEqual(delegation["parent_instance_ref"], branches["feat/active"]["instance_ref"])
         self.assertEqual(delegation["child_instance_ref"], branches["feat/active--dep-one"]["instance_ref"])
         self.assertEqual(delegation["state"], "ACTIVE")
+        self.assertTrue(delegation["created_at"])
+        self.assertIsNone(delegation["ended_at"])
         run, = status["runs"]
         self.assertEqual(run["instance_ref"], merged["instance_ref"])
         self.assertEqual(run["run_id"], "batch")
@@ -96,10 +134,105 @@ class ObserverSubprojectTests(RuntimeTestBase):
         self.assertEqual(summary["exit_code"], 0)
         self.assertEqual(detail, dict(run_id="batch", slice_id="ready", intent=spec["intent"],
                                       summary="private-summary", assumptions=["private-assumption"]))
-        read, = status["read_turns"]
-        for key, value in dict(metrics, branch=branch, session_id=turn.session_id, event_id=event_id,
-                               workspace=str(repo), exit_code=0).items():
-            self.assertEqual(read[key], value, key)
+        deputy = Path(receipt["child_wt"])
+        (deputy / "private-scope").mkdir()
+        draft = change(deputy, "private-scope/result")
+        self._local_bbx(self.runtime, "merge-branch", str(repo), receipt["child_branch"], draft, "--cleanup")
+        status, _, alerts = self.snapshot(repo)
+        self.assertEqual(alerts, [])
+        self.assertEqual(status["corrupt_merges"], 0)
+        closed, = status["delegations"]
+        self.assertEqual(closed["state"], "ABSORBED")
+        self.assertEqual(closed["ended_at"], closed["updated_at"])
+        child, = (m for m in status["merges"] if m["instance_ref"] == closed["child_instance_ref"])
+        self.assertEqual(child["child_wt"], str(deputy))
+        self.assertEqual(child["parent_instance_ref"], closed["parent_instance_ref"])
+        self.assertEqual(child["base_ref"], "refs/heads/feat/active")
+        self.assertTrue(child["created_at"] and child["merged_at"])
+
+    def test_exec_modes_bind_child_history_and_traces(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        opened = self._local_bbx(self.runtime, "branch", str(repo), "--branch", "feat/read",
+                                 "--goal", "Read", "--gate", "true")
+        child = opened["child_wt"]
+        expected = []
+        for mode, code in (("readonly", 0), ("cow", 1)):
+            metrics = {"policy_id": get_guard_policy().rpc_roles["exec"][mode].policy_id, "subagent_spawns": 2,
+                       "approval_red": 1, "denial_rules": ["guard:rpc.escalation_denied"]}
+            turn = TurnResult(not code, code, session_id=mode, metrics=metrics, detail="private-diag")
+            with patch.object(self.runtime.runner, "run_turn", return_value=turn):
+                receipt = self._local_bbx(self.runtime, "exec", child, "--prompt-text", "Inspect",
+                                          "--sandbox", mode, expected_code=code)
+            expected.append(dict(metrics, branch=None, session_id=mode, event_id=receipt["preflight_event_id"],
+                                 workspace=child, exit_code=code))
+            self.rollout(self.cfg_dir, mode)
+            detail = self.node("""
+                import { readDetail } from './bbx-observer/reader.mjs';
+                console.log(JSON.stringify(await readDetail(process.argv[1], 'codex:' + process.argv[2])));
+            """, str(repo), mode)
+            self.assertEqual(detail["steps"][0]["summary"], mode)
+        status, workers, alerts = self.snapshot(repo)
+        self.assertEqual(status["corrupt_events"], 0)
+        self.assertEqual(alerts, [["HARD_EXEC_FAIL", "TURN_EXEC_ERROR"]])
+        self.assertEqual([w[:3] for w in workers], [["feat/read", "read", "exec:" + m] for m in ("readonly", "cow")])
+        for read, fields in zip(status["read_turns"], expected, strict=True):
+            self.assertEqual({k: read[k] for k in fields}, fields)
+
+    def test_lost_host_before_wait_retains_long_goal_run(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/lost")
+        goal = "目标" + "🚀" * 5000
+        self._local_bbx(self.runtime, "branch", *common, "--goal", goal, "--gate", "true")
+        with patch("assembly.bbx_cli.launch_jobs"):
+            ticket, = self._local_bbx(self.runtime, "submit", *common, "--request-id", "lost", "--run-id", "lost",
+                                      "--allow", "result.txt", "--intent", "test", "--verify-cmd", "true")["tickets"]
+        host = subprocess.run([sys.executable, "-B", "-c", """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from assembly.container import build_runtime
+runtime = build_runtime()
+with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._exit(17)):
+    runtime.occ.run_job(Path(sys.argv[1]), lease_id=sys.argv[2], generation=int(sys.argv[3]))
+""", str(repo), ticket["lease_id"], str(ticket["generation"])], cwd=REPO_ROOT, timeout=15)
+        self.assertEqual(host.returncode, 17)
+        path = repo / ".git/bbx/runs/lost.json"
+        before = path.read_bytes()
+        status, workers, alerts = self.snapshot(repo)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(status["corrupt_runs"], 0)
+        run, = status["runs"]
+        self.assertTrue(run["goal"].endswith("…") and goal.startswith(run["goal"][:-1]))
+        self.assertLessEqual(len(run["goal"].encode("utf-16-le")), 4096 * 2)
+        self.assertEqual(run["total_slices"], 1)
+        lease, = status["leases"]
+        self.assertEqual((lease["lease_id"], lease["state"]), (ticket["lease_id"], "UNKNOWN"))
+        self.assertEqual([a[0] for a in alerts], ["LEASE_UNKNOWN"])
+        self.assertIsNone(workers[0][-1])
+
+    def test_unknown_reply_ends_only_after_confirmed_abort(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/unknown")
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Stop", "--gate", "true")
+        with patch("assembly.bbx_cli.launch_jobs"):
+            ticket, = self._local_bbx(self.runtime, "submit", *common, "--request-id", "unknown",
+                                      "--allow", "result.txt", "--intent", "test", "--verify-cmd", "true")["tickets"]
+        lost = TurnResult(False, 1, start_unknown=True, pool_instance_id="pool", session_id="thread", turn_id="turn")
+        with patch.object(self.runtime.runner, "run_turn", return_value=lost):
+            self._run_ticket(repo, ticket)
+        status, workers, alerts = self.snapshot(repo)
+        self.assertEqual(status["leases"][0]["state"], "UNKNOWN")
+        self.assertEqual([a[0] for a in alerts], ["LEASE_UNKNOWN"])
+        self.assertIsNone(workers[0][-1])
+        proof = StopConfirmation(True, pool_instance_id="pool", thread_id="thread", turn_id="turn")
+        with patch.object(self.runtime.runner, "recorded_stop", return_value=proof):
+            self._local_bbx(self.runtime, "abort", *common, "--lease-id", ticket["lease_id"])
+        status, workers, _ = self.snapshot(repo)
+        self.assertEqual(status["leases"], [])
+        self.assertTrue(workers[0][-1])
 
     def test_pool_status_frame(self):
         pool = Pool(self.cfg_dir, {}, {}, pid=os.getpid())

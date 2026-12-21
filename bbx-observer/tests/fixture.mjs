@@ -28,7 +28,8 @@ export function fixture(t) {
       subagent_spawns: 2, approval_red: 1, denial_rules: ['guard:rpc.escalation_denied'] } };
   save(journal, event);
   const branch = { target_ref: 'refs/heads/feat/ui', instance_id: 'current', contract_version: 1,
-    created_at: new Date(Date.now() - 60000).toISOString(), contract: { base_ref: 'refs/heads/main' } };
+    gate_evidence: { instance_id: 'current', created_at: new Date(Date.now() - 60000).toISOString() },
+    contract: { base_ref: 'refs/heads/main' } };
   save(join(root, 'instances/ui.json'), branch);
   return { dir, root, repo, ts, journal, save, event, branch };
 }

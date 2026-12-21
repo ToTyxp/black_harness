@@ -279,7 +279,8 @@ class Turn:
 
     def snapshot(self) -> dict:
         return {
-            "role": self.policy.role, "is_write": self.is_write, "repo_name": Path(self.policy.repo).name,
+            "role": self.policy.role, "is_write": self.is_write,
+            "repo": self.policy.repo, "repo_name": Path(self.policy.repo).name,
             "branch": self.branch, "slice_id": self.slice_id,
             "pool_instance_id": self.pool_instance_id, "session_id": self.sid, "turn_id": self.turn_id,
             "lease_id": self.request.get("lease_id"), "generation": self.request.get("generation"),
