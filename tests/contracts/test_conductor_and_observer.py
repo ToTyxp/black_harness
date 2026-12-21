@@ -299,6 +299,7 @@ class ConductorTests(unittest.TestCase):
                 self.assertRegex(guidance, r"未冻结的直接相对导入边.*或.*未冻结的运行时字典键.*Wire 键.*注册表键.*合片或分波")
                 self.assertRegex(guidance, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*jj.*共址.*slices\[\]")
                 self.assertRegex(guidance, r"intent.*冻结接缝清单.*禁贴对话流水")
+        self.assertRegex(dispatch, r"并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波")
         self.assertRegex(dispatch, r"LPT[^\n]*`slices\[0\]`")
         self.assertRegex(dispatch, r"Reduce 整合[^\n]*`conflicted_slices`[^\n]*`flash`[^\n]*`inherit`[^\n]*`protect`")
         self.assertRegex(squad, r"`prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复")
