@@ -118,7 +118,8 @@ class ReviewEngineExam(TestCase):
     def test_review_values_are_frozen_through_nested_receipt_and_envelope_fields(self):
         policy = get_review_policy()
         checks = preflight(self.occ, self.review, self.contract.gate, (), policy)
-        route = choose_route(self.review, policy, digest=None, frozen=True, prior=None, focus="", extra_protect=())
+        route = choose_route(self.review, policy, digest=None, frozen=True, prior=None, focus="",
+                             extra_protect=(), full_suite_verified=checks.details["gate_verified"]["full_suite_verified"])
         envelope = build_envelope(self.review, route, checks, plan=None, prior=None, focus="", multi_agent=False)
         self.occ.open_branch_review.return_value = nullcontext(self.review)
         outcome = self.engine.run_review(self.request)
@@ -371,6 +372,22 @@ class ReviewEngineExam(TestCase):
                        {"zero_overlap_sync_proven": False}):
             with self.subTest(change=change):
                 self.assertEqual(self.run_review(replace(tree, **change))[0]["review_mode"], "trunk_final")
+
+    def test_tree_sync_after_incremental_requires_passing_root_and_full_gate(self):
+        history = self.history(PASS, review_mode="trunk_final", merged_child_count=1)
+        full, = history.reviews
+        delta = replace(full, round=2, review_mode="incremental", prior_reviewed_sha=PRIOR)
+        tree = replace(history, merged_children=(self.child(parent_after=PRIOR),), merged_children_chain_valid=True,
+                       prior_covered_landings=(PRIOR,), main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        for root, gate, expected in (
+            (full, "make check", "gate_only_skip"),
+            (full, "make check-core", "incremental"),
+            (replace(full, verdict="ISSUES_FOUND"), "make check", "incremental"),
+            (replace(full, intent_aligned=False), "make check", "incremental"),
+        ):
+            with self.subTest(root=root, gate=gate):
+                review = replace(tree, reviews=(root, delta), contract=replace(self.contract, gate=gate))
+                self.assertEqual(self.run_review(review)[0]["review_mode"], expected)
 
     def test_grouped_review_covers_children_across_repair_rounds(self):
         child = self.child("dep-b", parent_after=PRIOR, merge_parents=(), changed_files=("b.py",))

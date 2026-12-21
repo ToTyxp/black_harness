@@ -55,6 +55,16 @@ class ReviewEvidenceTests(TestCase):
             for record in (refresh, skip):
                 self.assertFalse(has_frozen_objective_evidence(self.contract, record, (prior, record)))
 
+    def test_sync_and_its_descendants_require_a_passing_full_review(self):
+        for root in (replace(self.root, verdict="ISSUES_FOUND"), replace(self.root, intent_aligned=False)):
+            for sync in (self.sync, replace(self.sync, review_mode="incremental", gate_only_refresh=True)):
+                with self.subTest(root=root, sync=sync):
+                    history = (root, self.delta, sync)
+                    self.assertTrue(has_frozen_objective_evidence(self.contract, self.delta, history))
+                    self.assertFalse(has_frozen_objective_evidence(self.contract, sync, history))
+                    later = replace(self.delta, round=4, prior_reviewed_sha=sync.reviewed_sha)
+                    self.assertFalse(has_frozen_objective_evidence(self.contract, later, (*history, later)))
+
 
 class WorktreeControlTests(TestCase):
     def setUp(self):

@@ -89,9 +89,9 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
             third = self._local_bbx(rt, "review", *args)
             self.assertEqual((third["verdict"], third["round"], third["main_base_sha"]), ("PASS", 3, main))
             self.assertEqual(third["repo_head_sha"], git(child, "rev-parse", "HEAD").stdout.strip())
-            self.assertTrue(third["skipped_llm"])
-            self.assertTrue(third["gate_only_refresh"])
-            self.assertEqual(len(payloads), 4)
+            self.assertEqual(third["review_mode"], "incremental")
+            self.assertFalse(third["gate_only_refresh"])
+            self.assertEqual(len(payloads), 5)
 
         merged = self._local_bbx(rt, "merge-main", str(repo), "feat/delivery", third["repo_head_sha"], "--cleanup")
         self.assertTrue(merged["ok"])
@@ -294,13 +294,13 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         final_head = git(trunk_wt, "rev-parse", "HEAD").stdout.strip()
         occ = self.runtime.occ
         with (patch.object(occ, "verify_checkout", wraps=occ.verify_checkout) as verify,
-              patch.object(self.runtime.runner, "run_turn") as model):
+              patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model):
             refreshed = self.cli("review", *trunk_args)
             verify.assert_called_once()
-            model.assert_not_called()
-        self.assertEqual(refreshed["review_mode"], "gate_only_skip")
-        self.assertTrue(refreshed["gate_only_refresh"])
-        self.assertTrue(refreshed["skipped_llm"])
+            model.assert_called_once()
+        self.assertFalse(refreshed["preflight_checks"]["gate_verified"]["full_suite_verified"])
+        self.assertEqual(refreshed["review_mode"], "incremental")
+        self.assertFalse(refreshed["gate_only_refresh"])
         self.assertEqual(refreshed["merged_child_count"], 2)
         self.assertEqual(refreshed["prior_reviewed_sha"], revised["reviewed_sha"])
         self.assertEqual((refreshed["main_base_sha"], refreshed["reviewed_sha"]), (advanced, final_head))

@@ -166,8 +166,9 @@ class ReviewEngine(ReviewPort):
                     receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=report["problem_summary"])
                 return ReviewOutcome({**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0)
 
+            full_suite_verified = checks.details["gate_verified"]["full_suite_verified"]
             route = choose_route(review, policy, digest=digest, frozen=frozen, prior=previous,
-                                 focus=focus, extra_protect=request.protect)
+                                 focus=focus, extra_protect=request.protect, full_suite_verified=full_suite_verified)
             if not route.mode.llm_required:
                 report = _refresh_report(review, route, gate)
                 try:
@@ -178,7 +179,8 @@ class ReviewEngine(ReviewPort):
                 # The checkout and its gate are still pinned. Widen the semantic review.
                 digest = _digest(plan, require_content=not goal)
                 route = choose_route(review, policy, digest=digest, frozen=frozen, prior=previous,
-                                     focus=focus, extra_protect=request.protect, force_full=True)
+                                     focus=focus, extra_protect=request.protect,
+                                     full_suite_verified=full_suite_verified, force_full=True)
 
             instructions, schema = self._templates(session)
             envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus,

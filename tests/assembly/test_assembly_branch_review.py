@@ -461,7 +461,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
 
     def test_tree_review_falls_back_when_merged_plan_bytes_change(self) -> None:
         repo = self.tmp / "plan-tree"
-        self.init_repo(repo)
+        self.init_repo(repo, {"Makefile": "check:\n\t@test -s feature.txt\n"})
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         plan = self.tmp / "tree.md"
         original = b"Integrate feature.txt.\n"
@@ -470,7 +470,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         rt = self.runtime
         trunk_args = (str(repo), "--branch", "feat/tree")
         child_args = (str(repo), "--branch", "feat/tree--child")
-        registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
+        registration = ("--plan", str(plan), "--gate", "make check")
         trunk = self._local_bbx(rt, "branch", *trunk_args, *registration)
         goal = "Deliver feature.txt"
         child = Path(self._local_bbx(rt, "branch", *child_args, *registration, "--base", "feat/tree",

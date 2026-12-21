@@ -30,6 +30,7 @@ class ReviewRequest:
 
 def has_frozen_objective_evidence(
     contract: BranchContract, record: BranchReviewRecord, history: Tuple[BranchReviewRecord, ...],
+    *, require_passing_root: bool = False,
 ) -> bool:
     if contract.base_ref != MAIN_REF or record.base_ref != MAIN_REF:
         return False
@@ -44,15 +45,16 @@ def has_frozen_objective_evidence(
                 or prior.plan_sha256 != record.plan_sha256
                 or prior.merged_child_count != record.merged_child_count):
             return False
-        if (record.review_mode == "gate_only_skip" or record.gate_only_refresh) and (
-            prior.verdict != "PASS" or prior.intent_aligned is not True
-        ):
-            return False
+        if record.review_mode == "gate_only_skip" or record.gate_only_refresh:
+            require_passing_root = True
+            if prior.verdict != "PASS" or prior.intent_aligned is not True:
+                return False
         record = prior
     return (
         record.frozen_objective_reviewed is True
         and not record.gate_only_refresh
         and record.review_mode == "trunk_final"
+        and (not require_passing_root or (record.verdict == "PASS" and record.intent_aligned is True))
     )
 
 

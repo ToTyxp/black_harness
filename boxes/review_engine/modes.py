@@ -82,7 +82,7 @@ def _full_review_requested(focus: str) -> bool:
 
 def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: str | None,
                  frozen: bool, prior: dict[str, Any] | None, focus: str,
-                 extra_protect: tuple[str, ...], force_full: bool = False) -> Route:
+                 extra_protect: tuple[str, ...], full_suite_verified: bool, force_full: bool = False) -> Route:
     require_trunk(review)
     modes = policy.modes
     children = review.merged_children
@@ -120,7 +120,9 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
 
     can_skip = not focus and set(extra_protect).issubset(review.contract.protect) and not blocked
     if (can_skip and reusable and last.verdict == "PASS" and last.intent_aligned
-            and review.zero_overlap_sync_proven and last.main_base_sha != review.main_base_sha):
+            and review.zero_overlap_sync_proven and last.main_base_sha != review.main_base_sha
+            and (not children or full_suite_verified)
+            and has_frozen_objective_evidence(review.contract, last, review.reviews, require_passing_root=True)):
         return Route(modes["gate_only_skip"], children, last.reviewed_sha, tuple(prior["open_items"]))
 
     if reusable and review.incremental_ancestor_valid and review.prior_reviewed_sha == last.reviewed_sha:

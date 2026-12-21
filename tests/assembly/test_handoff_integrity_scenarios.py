@@ -50,11 +50,11 @@ class _HandoffBase(RuntimeTestBase):
     def cli(self, command, *args, expected_code=0):
         return self._local_bbx(self.runtime, command, str(self.repo), *args, expected_code=expected_code)
 
-    def branch(self, name=TRUNK, *, plan=None):
+    def branch(self, name=TRUNK, *, plan=None, gate="true"):
         options = [] if name == TRUNK else ["--base", TRUNK]
         if plan:
             options.extend(["--plan", str(plan)])
-        receipt = self.cli("branch", "--branch", name, "--goal", f"Deliver {name}", "--gate", "true", *options)
+        receipt = self.cli("branch", "--branch", name, "--goal", f"Deliver {name}", "--gate", gate, *options)
         return Path(receipt["child_wt"])
 
     def review(self, mode, *, report=PASS):
@@ -76,7 +76,8 @@ class _HandoffBase(RuntimeTestBase):
 class TrunkReviewScenarios(_HandoffBase):
     def test_hi_s1_unclaimed_parent_plan_output_blocks_delivery_after_two_child_merges(self):
         self.plan.write_text("Deliver feature.txt, tests.txt and docs.md.\n")
-        trunk = self.branch(plan=self.plan)
+        change(self.repo, "Makefile", "check:\n\t@test -s feature.txt && test -s tests.txt\n")
+        trunk = self.branch(plan=self.plan, gate="make check")
         left = change(self.branch(LEFT), "feature.txt")
         right = change(self.branch(RIGHT), "tests.txt")
         self.cli("merge-branch", LEFT, left)
@@ -102,12 +103,9 @@ class TrunkReviewScenarios(_HandoffBase):
         self.assertEqual(fixed["scope"]["changed_files"], ["docs.md"])
         upstream = change(self.repo, "upstream.txt")
         git(trunk, "merge", "--no-edit", "main")
-        with patch.object(self.runtime.runner, "run_turn") as run:
-            refresh = self.cli("review", "--branch", TRUNK)
-        run.assert_not_called()
-        self.assertEqual(refresh["review_mode"], "gate_only_skip")
-        self.assertTrue(refresh["skipped_llm"])
-        self.assertEqual((refresh["prior_reviewed_sha"], refresh["main_base_sha"]), (tip, upstream))
+        refresh = self.review("incremental")
+        self.assertTrue(refresh["preflight_checks"]["gate_verified"]["full_suite_verified"])
+        self.assertEqual((refresh["scope"]["prior_reviewed_sha"], refresh["main_base_sha"]), (tip, upstream))
         self.assertEqual(self.trunk_status(), "FRESH")
 
     def test_hi_s1_historical_seam_and_derived_delta_require_trunk_final(self):
