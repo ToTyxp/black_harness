@@ -207,7 +207,7 @@ class OccScenarios(RuntimeTestBase):
         head = self.add_file(checkout, "result")
         self.assertEqual(self.cli("merge-branch", child, missing, expected_code=1)["code"], "CHILD_SHA_MISMATCH")
         merged = self.cli("merge-branch", child, head)
-        self.assertFalse(merged["merged_child"]["review_passed"])
+        self.assertEqual(merged["merged_child"]["changed_files"], ["extra", "result"])
 
         branch = "feat/direct"
         checkout = self.branch(branch, "test -s result")
@@ -259,13 +259,13 @@ class OccScenarios(RuntimeTestBase):
             self.runtime.occ, "verify_checkout", wraps=self.runtime.occ.verify_checkout,
         ) as verify:
             merged = self.cli("merge-branch", left, heads[left])
-            self.assertFalse(merged["merged_child"]["review_passed"])
+            self.assertEqual(merged["merged_child"]["changed_files"], ["left"])
             self.assertEqual(git(parent, "rev-parse", "HEAD").stdout.strip(), heads[left])
             merged = self.cli("merge-branch", right, heads[right])
             tip = merged["main_after"]
             self.assertEqual(merged["verified_sha"], heads[right])
             self.assertEqual(merged["merged_child"]["merge_parents"], [heads[left], heads[right]])
-            self.assertFalse(merged["merged_child"]["review_passed"])
+            self.assertEqual(merged["merged_child"]["changed_files"], ["right"])
             self.assertEqual(git(parent, "rev-parse", "HEAD").stdout.strip(), tip)
             self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), base)
             model.assert_not_called()
@@ -274,7 +274,12 @@ class OccScenarios(RuntimeTestBase):
             request = model.call_args.args[0]
             self.assertTrue(request.multi_agent)
             prompt = json.loads(request.prompt)
-            self.assertEqual(prompt["scope"]["unreviewed_children"], ["refs/heads/" + name for name in heads])
+            self.assertEqual(prompt["scope"]["merged_children"], [
+                {"child_ref": "refs/heads/" + left, "verified_sha": heads[left], "parent_before": base,
+                 "parent_after": heads[left], "changed_files": ["left"]},
+                {"child_ref": "refs/heads/" + right, "verified_sha": heads[right], "parent_before": heads[left],
+                 "parent_after": tip, "changed_files": ["right"]},
+            ])
             self.assertEqual(prompt["scope"]["changed_files"], ["left", "right"])
             self.assertEqual(aggregate["review_mode"], "trunk_final")
             self.assertEqual((aggregate["verdict"], aggregate["reviewed_sha"]), ("PASS", tip))

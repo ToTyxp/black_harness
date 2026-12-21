@@ -41,8 +41,8 @@ class DeputyScenarios(RuntimeTestBase):
             self.assertEqual(result["code"], error, result)
         return result
 
-    def branch(self, name, *options):
-        receipt = self.cli("branch", "--branch", name, "--goal", f"Deliver {name}", "--gate", "test -s src/api",
+    def branch(self, name, *options, gate="test -s src/api"):
+        receipt = self.cli("branch", "--branch", name, "--goal", f"Deliver {name}", "--gate", gate,
                            *options)
         return Path(receipt["child_wt"])
 
@@ -113,12 +113,12 @@ class DeputyScenarios(RuntimeTestBase):
         self.assertEqual((result["state"], result["verify"]["ok"]), ("ABSORBED", True))
         return result["landed_oid"]
 
-    def review(self, branch, tip, mode="trunk_final"):
+    def review(self, branch, tip):
         with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
             receipt = self.cli("review", "--branch", branch)
         model.assert_called_once()
         prompt = json.loads(model.call_args.args[0].prompt)
-        self.assertEqual((receipt["review_mode"], prompt["review_mode"]), (mode, mode))
+        self.assertEqual((receipt["review_mode"], prompt["review_mode"]), ("trunk_final", "trunk_final"))
         self.assertEqual((receipt["verdict"], receipt["reviewed_sha"], prompt["head_sha"]), ("PASS", tip, tip))
         self.assertEqual(self.status(branch)["review_status"], "FRESH")
         return prompt["scope"]
@@ -383,9 +383,10 @@ class DeputyScenarios(RuntimeTestBase):
         self.assertEqual(git(self.parent, "diff", "--name-only", self.base, "HEAD").stdout.splitlines(), files)
         self.cli("merge-main", TRUNK, tip, error="DELIVERY_REVIEW_REQUIRED")
         scope = self.review(TRUNK, tip)
-        self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + child])
+        fact, = scope["merged_children"]
+        self.assertEqual((fact["child_ref"], fact["verified_sha"]), ("refs/heads/" + child, tip))
         self.assertEqual(scope["changed_files"], files)
-        self.assertEqual(scope["merged_children"][0]["changed_files"], files)
+        self.assertEqual(fact["changed_files"], files)
 
     def test_2_s2_escalation_during_wait_fences_verified_candidate_before_publication(self):
         opened = self.open_deputy()
@@ -449,8 +450,8 @@ class DeputyScenarios(RuntimeTestBase):
         self.assertEqual(leases[first["child_branch"]]["state"], "ABSORBED")
         self.assertEqual(git(self.parent, "rev-list", "-1", "--parents", "HEAD").stdout.split(), [after, *tips])
         scope = self.review(TRUNK, after)
-        self.assertCountEqual(scope["unreviewed_children"], ["refs/heads/" + dep["child_branch"]
-                                                            for dep in (first, second)])
+        self.assertEqual([(row["child_ref"], row["verified_sha"]) for row in scope["merged_children"]],
+                         [("refs/heads/" + dep["child_branch"], sha) for dep, sha in zip((first, second), tips)])
         self.assertEqual(scope["changed_files"], ["src/docs", "src/ui"])
 
     def test_2_s3_parallel_commits_require_green_composite_before_release(self):
@@ -533,57 +534,76 @@ class DeputyScenarios(RuntimeTestBase):
         self.tool(opened["lock_header"], "read_file", {"path": "src/ui"}, "deputy.revoked")
         self.submit(TRUNK, "src/ui")
 
-    def test_dual_objective_subbranch_repairs_follow_grouped_deputy_review(self):
-        sub = "feat/plan--sub"
+    def test_plan_trunk_reviews_shrunk_deputy_and_released_work_then_repairs_incrementally(self):
+        trunk, sub = "feat/ui", "feat/ui--sub"
         plan = self.tmp / "plan.md"
-        plan.write_text("Integrate the UI.\n")
-        wt = self.branch(sub, "--base", TRUNK, "--plan", str(plan))
-        deputy = self.open_deputy(sub)
-        tip = change(Path(deputy["child_wt"]), "src/ui")
-        self.cli("merge-branch", deputy["child_branch"], tip)
+        plan.write_text("Integrate the UI and its configuration.\n")
+        parent = self.branch(trunk, "--plan", str(plan))
+        wt = self.branch(sub, "--base", trunk, gate="test -s src/ui && test -s src/config")
+        deputy = self.open_deputy(sub, allow="src/ui,src/config")
+        child = deputy["child_branch"]
+        shrunk = self.delegate("shrink", child, "--allow", "src/ui")
+        self.assertEqual(shrunk["write_scope"], ["src/ui"])
+        draft = change(Path(deputy["child_wt"]), "src/ui")
         with patch.object(self.runtime.runner, "run_turn", side_effect=(ISSUES, ISSUES, PASS)) as model:
-            prior = self.cli("review", "--branch", sub)
+            self.cli("merge-branch", child, draft)
+            denied = self._local_bbx(self.runtime, "review", str(self.repo), "--branch", sub, expected_code=2)
+            self.assertEqual(denied["code"], "SUBBRANCH_REVIEW_DISALLOWED")
+            self.assertEqual(self.status(sub)["review_status"], "UNREVIEWED")
+            self.cli("merge-branch", sub, draft, error="CHILD_GATE_FAILED")
+            self.assertEqual(self.status(trunk)["head_sha"], self.base)
+            tip = change(wt, "src/config")
+            merged = self.cli("merge-branch", sub, tip)
+            files = ["src/config", "src/ui"]
+            self.assertEqual(merged["merged_child"]["changed_files"], files)
+            model.assert_not_called()
+
+            prior = self.cli("review", "--branch", trunk)
             prompt = json.loads(model.call_args.args[0].prompt)
-            self.assertEqual(prior["review_mode"], "trunk_final")
-            self.assertEqual(prompt["scope"]["unreviewed_children"], ["refs/heads/" + deputy["child_branch"]])
+            self.assertEqual((prior["review_mode"], prior["reviewed_sha"]), ("trunk_final", tip))
+            self.assertEqual(prompt["scope"]["changed_files"], files)
+            self.assertEqual(prompt["scope"]["merged_children"], [{
+                "child_ref": "refs/heads/" + sub, "verified_sha": tip, "parent_before": self.base,
+                "parent_after": tip, "changed_files": files,
+            }])
+            self.assertEqual(prompt["scope"]["trunk_direct_commit_files"], [])
             for fix in ("first fix", "second fix"):
-                tip = change(wt, "src/ui", fix + "\n")
-                receipt = self.cli("review", "--branch", sub)
+                tip = change(parent, "src/ui", fix + "\n")
+                receipt = self.cli("review", "--branch", trunk)
                 prompt = json.loads(model.call_args.args[0].prompt)
                 self.assertEqual(receipt["review_mode"], "incremental")
                 self.assertEqual(receipt["prior_reviewed_sha"], prior["reviewed_sha"])
                 self.assertEqual(prompt["scope"]["diff_range"], f"{prior['reviewed_sha']}..{tip}")
                 self.assertEqual(prompt["scope"]["prior_review"], prior["out_path"])
-                self.assertEqual(prompt["objective"]["branch_goal"], f"Deliver {sub}")
-                self.assertEqual(prompt["objective"]["plan_role"], "background_only")
+                self.assertEqual(prompt["scope"]["changed_files"], ["src/ui"])
+                self.assertEqual(prompt["objective"]["branch_goal"], f"Deliver {trunk}")
+                self.assertEqual(prompt["objective"]["plan_role"], "primary")
                 prior = receipt
         self.assertEqual(prior["verdict"], "PASS")
-        self.assertFalse(self.cli("merge-branch", sub, tip)["merged_child"]["review_passed"])
+        self.assertEqual(self.cli("merge-main", trunk, tip)["verified_sha"], tip)
 
-    def test_2_s3_plan_subbranch_invalidates_same_tip_review_and_propagates_deputy_changes(self):
+    def test_plan_subbranch_propagates_deputy_takeover_to_trunk(self):
         sub = "feat/plan--sub"
-        wt = self.branch(sub, "--base", TRUNK)
+        wt = self.branch(sub, "--base", TRUNK, gate="test -s config && test -s src/ui")
         before = change(wt, "config")
-        self.review(sub, before, "subbranch")
-        # Isolate merged_child_count from ordinary HEAD invalidation.
         empty = self.open_deputy(sub, name="check", gate="test -s config")
         self.cli("merge-branch", empty["child_branch"], before)
         status = self.status(sub)
         self.assertEqual((status["head_sha"], status["review_status"]), (before, "UNREVIEWED"))
 
         opened = self.open_deputy(sub)
+        child = opened["child_branch"]
         tip = change(Path(opened["child_wt"]), "src/ui")
-        self.cli("merge-branch", opened["child_branch"], tip)
+        frozen = self.delegate("escalate", child)
+        self.assertEqual(frozen["frozen_draft_sha"], tip)
+        taken = self.delegate("takeover", child, "--draft-sha", tip)
+        self.assertEqual(taken["takeover_oid"], tip)
         files = ["config", "src/ui"]
-        scope = self.review(sub, tip)
-        self.assertEqual(scope["changed_files"], files)
-        self.assertCountEqual(scope["unreviewed_children"], ["refs/heads/" + dep["child_branch"]
-                                                            for dep in (empty, opened)])
         merged = self.cli("merge-branch", sub, tip)
-        self.assertFalse(merged["merged_child"]["review_passed"])
-        self.assertIsNone(merged["merged_child"]["review_out_path"])
+        self.assertEqual(merged["merged_child"]["changed_files"], files)
         self.cli("merge-main", TRUNK, tip, error="DELIVERY_REVIEW_REQUIRED")
         final = self.review(TRUNK, tip)
-        self.assertEqual(final["unreviewed_children"], ["refs/heads/" + sub])
         self.assertEqual(final["changed_files"], files)
-        self.assertEqual(final["merged_children"][0]["changed_files"], files)
+        fact, = final["merged_children"]
+        self.assertEqual((fact["child_ref"], fact["verified_sha"], fact["changed_files"]),
+                         ("refs/heads/" + sub, tip, files))
