@@ -4,7 +4,7 @@ Status: implemented
 
 ## Decision
 
-正式分支审查 `bbx_review` 仅服务 `base_ref` 为 `refs/heads/main` 的交付树干出口，在 [审查策略](../../../../review-policy.json) 与 `contracts/policies/review_policy.py` 中收敛为 `trunk_final`、`incremental`、`gate_only_skip` 三态。Plan 子分支与委派分支禁止调用 `bbx_review`，在 OCC 开审入口、审查引擎预检前与归档提交处三道硬锁统一返回 `SUBBRANCH_REVIEW_DISALLOWED`，不创建隔离 CoW 检出、不调用模型也不归档报告。子支与委派统一凭确定性 `gate`、排他写范围与纯 Git 合流事实交卷，中途语义探查走无状态的 `bbx_exec`。[运行时拓扑](../../../../docs/architecture.md)
+正式分支审查 `bbx_review` 仅服务 `base_ref` 为 `refs/heads/main` 的交付树干出口，在 [审查策略](../../../../review-policy.json) 与 `contracts/policies/review_policy.py` 中收敛为 `trunk_final`、`incremental`、`gate_only_skip` 三态。Plan 子分支与委派分支禁止调用 `bbx_review`：OCC 开审入口优先对委派分支返回 `DELEGATION_REVIEW_DENIED`，其余非 `refs/heads/main` 分支在 OCC 开审入口、审查引擎预检前与归档提交处三道硬锁统一返回 `SUBBRANCH_REVIEW_DISALLOWED`，不创建隔离 CoW 检出、不调用模型也不归档报告。子支与委派统一凭确定性 `gate`、排他写范围与纯 Git 合流事实交卷，中途语义探查走无状态的 `bbx_exec`。[运行时拓扑](../../../../docs/architecture.md)
 
 `trunk_final` 承担全树交付完整性审查义务。审查引擎在隔离 CoW 检出中实跑冻结总门禁 `make check`，注入一手 `plan`（无计划时按冻结的 `branch_goal`）、`trunk_direct_commit_files` 与纯事实 `merged_children`（`child_ref`、`verified_sha`、`parent_before`、`parent_after`、`changed_files`），逐项核对计划交付物、跨支接口接缝以及无人认领或假设由他支完成的遗漏任务。`incremental` 仅在同一实例目标与契约未变、历轮 SHA 与合流落点连续可追溯至覆盖当前全部子支的 `trunk_final` 时启用；证据断链或同 SHA 新增合流落点一律回退 `trunk_final`。树干获得连续可追溯的 `trunk_final` `PASS`（`intent_aligned == true`）且覆盖全部合流节点后，若运行时证明仅发生零交集同步 `main` 并通过最新隔离 CoW 总门禁，统一允许进入 `gate_only_skip`。[派工与合流手册](../../../../boxes/conductor/rules/WORKFLOWS.md)
 
