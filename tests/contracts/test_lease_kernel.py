@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from assembly import bbx_job_host
 from boxes.worktree_occ import (
     WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _lease_state, _state,
 )
 from boxes.worktree_occ._state import State, file_lock
+from contracts.ports.ledger_contract import FactLedgerPort
 from contracts.ports.runner_contract import PoolBinding, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete
@@ -671,8 +672,10 @@ class LeaseRecoveryExam(_LeaseKernelBase):
             self.assertEqual((lease.state, lease.write_scope), ("UNKNOWN", ("src/**",)))
             self.check_error("SCOPE_CONFLICT", self.submit, "other", spec("other"))
         self.runtime.occ = self.engine
+        self.runtime.ledger = Mock(spec=FactLedgerPort)
         with patch.object(bbx_job_host, "build_runtime", return_value=self.runtime):
             self.assertEqual(bbx_job_host.main([str(self.repo), key, str(ticket.generation)]), 0)
+        self.runtime.ledger.append_event.assert_not_called()
         self.check_error("LEASE_MISMATCH", self.job, key)
         self.assertEqual(self.wait(key)["state"], "ABSORBED")
 

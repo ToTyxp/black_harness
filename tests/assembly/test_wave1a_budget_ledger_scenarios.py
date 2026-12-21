@@ -51,7 +51,7 @@ class BudgetLedgerTests(RuntimeTestBase):
             self.assertTrue(response["isError"])
             runner.assert_not_called()
         self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)],
-                         ["budget_rejected", "budget_rejected", "cli_rejected", "cli_rejected"])
+                         ["other_tool", "budget_rejected", "budget_rejected", "cli_rejected", "cli_rejected"])
 
     def test_batch_init_rejections(self):
         submit_args = ("submit", str(self.repo), "--request-id", "invalid",
@@ -103,6 +103,7 @@ class BudgetLedgerTests(RuntimeTestBase):
             launch.assert_not_called()
         rows = ledger_rows(self.log_dir)
         self.assertEqual([(r["action"], r["exit_code"], r["local_only"]["raw_diag"]) for r in rows], [
+            ("other_tool", 0, ""),
             ("budget_rejected", 2, "BUDGET_REJECTED"),
             ("cli_rejected", 1, "SPEC_INCOMPLETE"),
         ])
@@ -117,7 +118,7 @@ class BudgetLedgerTests(RuntimeTestBase):
         denied = self._local_bbx(self.runtime, "submit", *args, "--request-id", "both",
                                  "--slices", json.dumps(slices), expected_code=1)
         self.assertEqual(denied["code"], "BUDGET_PARALLEL_EXCEEDED")
-        self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)], ["budget_rejected"])
+        self.assertEqual([r["action"] for r in ledger_rows(self.log_dir)], ["other_tool", "budget_rejected"])
         for item in slices:
             sid = item["slice_id"]
             waited = self._submit_wait(*args, "--request-id", sid, "--slices", json.dumps([item]))

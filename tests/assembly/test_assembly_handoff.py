@@ -38,7 +38,9 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         args = (str(repo), "--branch", branch)
         code, denied = self._run_bbx("submit", *args, "--request-id", "both", "--slices", json.dumps(slices))
         self.assertEqual((code, denied["code"]), (1, "SCOPE_CONFLICT"))
-        self.assertFalse(ledger_rows(self.log_dir))
+        registration, = ledger_rows(self.log_dir)
+        self.assertEqual((registration["component"], registration["action"], registration["local_only"]["repo"]),
+                         ("bbx_cli", "other_tool", str(repo)))
 
         # The right edit needs the left change before it can pass verification.
         slices[1]["verify_cmd"] = f"grep -Fxq 'left+right' {SHARED_FILE}"
