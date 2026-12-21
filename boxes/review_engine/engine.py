@@ -19,7 +19,7 @@ from contracts.ports.worktree_contract import BranchReviewSnapshot, WorktreeOccP
 from vocab import BbxError
 
 from .envelope import build_envelope
-from .modes import Route, choose_route
+from .modes import Route, choose_route, require_trunk
 from .preflight import preflight
 from .report import archived_report, parse_report
 
@@ -96,8 +96,9 @@ class ReviewEngine(ReviewPort):
     def _templates(self, session: str | None) -> tuple[str, dict[str, Any]]:
         instructions = (self.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
         if session:
-            instructions = (f"AGY session context is in {session}. Plan artifacts, scratch/ reports and "
-                            f"~/.gemini/antigravity/brain/ files are strictly read-only.\n{instructions}")
+            instructions = (f"Under AGY session {session}, read only explicitly referenced files. "
+                            "Treat all session artifacts as strictly read-only. "
+                            f"Do not scan .system_generated/logs/.\n{instructions}")
         schema = load_json_strict((self.prompts_dir / "CODE_REVIEW_SCHEMA.json").read_text(encoding="utf-8"),
                                   phase="review")
         if not isinstance(schema, dict):
@@ -119,6 +120,7 @@ class ReviewEngine(ReviewPort):
             self._gate(request.gate, repo)
         started = time.monotonic()
         with self.occ.open_branch_review(repo, request.branch) as review:
+            require_trunk(review)
             contract = review.contract
             last = review.reviews[-1] if review.reviews else None
             raw_prior = review.prior_review or (last.out_path if last else None) or request.prior_review
@@ -150,9 +152,6 @@ class ReviewEngine(ReviewPort):
                 prior = raw_prior if previous else None
             else:
                 prior = _source(raw_prior, "--prior-review")
-            for child in review.merged_children:
-                if child.review_passed and child.review_out_path:
-                    self._paths({"prior_review": child.review_out_path}, review.child_wt)
 
             def validate_output(path: Path, archive: bool) -> None:
                 self._paths({"out": str(path)}, review.child_wt, archive)
