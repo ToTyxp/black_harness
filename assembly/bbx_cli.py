@@ -26,7 +26,7 @@ from assembly.container import (
     occ_writer, record_codex_turn_event, record_rejection, safe_append_event,
 )
 from contracts.cli.cli_contract import (
-    CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, MCP_OUTPUT_LIMIT_BYTES, build_bbx_parser, decode_bbx_namespace,
+    CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
     extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
 from contracts.cli.receipt_contract import encode_cli_receipt
@@ -144,11 +144,8 @@ def _write_exec_output(path: Path, content: str) -> None:
         raise BbxError("exec", "OUTPUT_WRITE_FAILED", f"{path}: {exc}") from exc
 
 
-def _emit(payload: Mapping[str, Any], profile: OutputProfile, *, observer: bool = False) -> None:
+def _emit(payload: Mapping[str, Any], profile: OutputProfile) -> None:
     frame = encode_cli_receipt(payload, profile)
-    # The sidecar also bounds direct CLI reads. Never present a partial snapshot as complete.
-    if observer and len(frame) > MCP_OUTPUT_LIMIT_BYTES:
-        raise BbxError("observer", "OBSERVER_OUTPUT_LIMIT_EXCEEDED", details={"evidence_incomplete": True})
     sys.stdout.write(frame.decode("utf-8"))
     sys.stdout.flush()
 
@@ -675,14 +672,6 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
 
 def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
-    if args.observer:
-        payload.update(asdict(rt.occ.observer_status(args.repo)))
-        payload.update(asdict(rt.ledger.observer_snapshot(str(args.repo or ""))))
-        payload["events"] = [
-            {key: value for key, value in event.items() if value is not None}
-            for event in payload["events"]
-        ]
-        return payload, 0
     if args.probe or args.stats:
         snap = rt.runner.probe()
         payload.update(asdict(snap))
@@ -745,7 +734,7 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         rt = container if container is not None else build_runtime()
         with nullcontext() if args.command in ("status", "exec") else occ_writer(rt.config_dir):
             payload, code = args.handler(rt, args)
-        _emit(payload, profile, observer=args.command == "status" and args.observer)
+        _emit(payload, profile)
         return code
     except BbxError as exc:
         invalid_input = exc.code in {

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Protocol, Tuple
 
 from vocab import EventId
-from .observer_contract import ObserverEvent, ObserverLedgerSnapshot, ObserverUsage
 
 VALID_PROVIDERS = frozenset({"codex", "agy"})
 
@@ -106,5 +105,3 @@ class FactLedgerPort(Protocol):
     def has_preflight_event(self, preflight_event_id: str) -> bool: ...
 
     def summarize_recent(self, *, workspace: str = "", limit: int = 50) -> LedgerStatsSummary: ...
-
-    def observer_snapshot(self, repo: str = "", *, limit: int = 20) -> ObserverLedgerSnapshot: ...

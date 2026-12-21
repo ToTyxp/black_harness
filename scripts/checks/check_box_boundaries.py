@@ -35,6 +35,8 @@ LAYER_IMPORT_FIXES = {
 RETIRED_MODULES = frozenset({
     "assembly.steward_cli",
     "boxes.arch_atlas",
+    "boxes.observer_ui",
+    "contracts.ports.observer_contract",
     "boxes.posthoc_steward",
     "contracts.atlas_contract",
 })
@@ -63,7 +65,7 @@ CONTAMINATION_PATTERNS = (
     (
         re.compile(r"plugins/codex-blackbox\b"),
         "legacy plugins/codex-blackbox path is forbidden inside vocab/, contracts/, and boxes/",
-        "target ~/.gemini/config/plugins/bbx-runtime (or bbx-conductor / bbx-observer)",
+        "target ~/.gemini/config/plugins/bbx-runtime (or bbx-conductor)",
     ),
 )
 
@@ -447,10 +449,10 @@ def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box
     filename = rel.as_posix()
     for source, offset in python_sources:
         for module, line in _python_imports(source, rel, offset, findings, box_imports):
-            if ".".join(module.split(".", 2)[:2]) in RETIRED_MODULES:
+            if any(module == name or module.startswith(name + ".") for name in RETIRED_MODULES):
                 findings.append(Finding(
                     filename, line, f"forbidden retired import {module!r}",
-                    "remove the import of the retired post-hoc module",
+                    "remove the import of the retired module",
                 ))
             elif layer and (issue := _layer_import_finding(filename, line, module, layer, box_name, siblings)):
                 findings.append(issue)

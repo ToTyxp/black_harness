@@ -16,7 +16,7 @@ from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, ObserverWorktreeStatus, WorktreeOccPort
+from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -119,17 +119,6 @@ class WorktreeOccExam(OccTestBase):
                 result = subprocess.run([hook], cwd=self.repo, env=_git.git_env(), capture_output=True, text=True)
                 self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                 self.assertIn(error, result.stderr)
-
-    def test_observer_distinguishes_missing_symlinked_and_corrupt_git_metadata(self):
-        engine = WorktreeOccEngine(self.unexpected_worker)
-        for repo in (None, self.home):
-            self.assertEqual(engine.observer_status(repo), ObserverWorktreeStatus())
-
-        (self.home / ".git").symlink_to(self.root / "missing")
-        self.assertEqual(engine.observer_status(self.home), ObserverWorktreeStatus(repo_error="GIT_METADATA_SYMLINK"))
-
-        (self.repo / ".git/config").write_text("[broken\n")
-        self.assertEqual(engine.observer_status(self.repo), ObserverWorktreeStatus(repo_error="GIT_FAILED"))
 
     def test_batch_init_creates_workspaces_concurrently(self):
         create = _jj_backend.create_worker

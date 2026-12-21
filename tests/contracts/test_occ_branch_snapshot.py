@@ -101,8 +101,6 @@ class OccBranchSnapshotExam(OccTestBase):
         status = engine.status(self.repo)
         self.assertEqual((status["total_runs"], status["runs"]), (0, []))
         self.assertEqual(_delivery._branch_runs(self.repo_state, parent.target_ref), {})
-        observer = engine.observer_status(self.repo)
-        self.assertEqual((observer.runs, observer.leases, observer.corrupt_runs), ((), (), 0))
         rows = {row["branch"]: row for row in status["branches"]}
         self.assertEqual(rows[child]["delegation_state"], "ACTIVE")
         self.assertNotIn("delegation_id", rows["feat/plan"])

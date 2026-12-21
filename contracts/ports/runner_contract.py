@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, cast
+from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, cast, get_type_hints
 
 from contracts.policies.guard_policy import SandboxMode, TurnRole
 from contracts.policies.model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, escalate_role_effort, resolve_role_turn_policy, validate_role_effort,
 )
-from .observer_contract import LiveTurnPublic, PoolLivePublic
 from .guard_contract import RpcApprovalDecision, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest
 
 ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
@@ -253,6 +254,62 @@ class TurnResult:
     pool_instance_id: Optional[str] = None
     turn_id: Optional[str] = None
     pool_exited: bool = False
+
+
+Identifier = Annotated[str, "identifier"]
+Count = Annotated[int, "count"]
+Rate = Annotated[float, "rate"]
+Ratio = Annotated[float, "ratio"]
+
+IDENTIFIER_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}"
+
+
+def _live_scalar(kind, value: object) -> bool:
+    if kind == Optional[Identifier]:
+        return type(value) is str and re.fullmatch(IDENTIFIER_PATTERN, value) is not None
+    if kind == Optional[Count]:
+        return type(value) is int and 0 <= value < 2**53
+    if kind in (Optional[Rate], Optional[Ratio]):
+        return (type(value) in (int, float) and 0 <= value <= sys.float_info.max
+                and (kind != Optional[Ratio] or value <= 1))
+    raise TypeError(f"Unsupported live scalar {kind}")
+
+
+@dataclass(frozen=True)
+class LiveTurnPublic:
+    session_id: Optional[Identifier] = None
+    turn_id: Optional[Identifier] = None
+    step_count: Optional[Count] = None
+    elapsed_sec: Optional[Rate] = None
+    last_tool_kind: Optional[Identifier] = None
+    effort: Optional[Identifier] = None
+    subagent_spawns: Optional[Count] = None
+    tok_per_sec: Optional[Rate] = None
+
+    @classmethod
+    def from_mapping(cls, row: Mapping[str, object]) -> Optional[LiveTurnPublic]:
+        values = {name: value for name, kind in get_type_hints(cls, include_extras=True).items()
+                  if _live_scalar(kind, value := row.get(name))}
+        return cls(**values) if values else None
+
+
+@dataclass(frozen=True)
+class PoolLivePublic:
+    running: bool
+    stopping: bool = False
+    active_turns: Count = 0
+    live_turns: Tuple[LiveTurnPublic, ...] = ()
+    recent_tok_per_sec: Optional[Rate] = None
+    cache_hit_rate: Optional[Ratio] = None
+
+    def __post_init__(self) -> None:
+        if (type(self.running) is not bool or type(self.stopping) is not bool
+                or not _live_scalar(Optional[Count], self.active_turns)
+                or type(self.live_turns) is not tuple
+                or any(type(turn) is not LiveTurnPublic for turn in self.live_turns)
+                or (self.recent_tok_per_sec is not None and not _live_scalar(Optional[Rate], self.recent_tok_per_sec))
+                or (self.cache_hit_rate is not None and not _live_scalar(Optional[Ratio], self.cache_hit_rate))):
+            raise ValueError("Invalid public pool status")
 
 
 @dataclass(frozen=True)

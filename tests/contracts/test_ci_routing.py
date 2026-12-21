@@ -134,10 +134,22 @@ class RoutingTests(unittest.TestCase):
                     [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY],
                 )
 
-    def test_handoff_routes_for_conductor_observer_and_ledger(self):
+    def test_observer_routes_to_node_and_assembly_contract(self):
+        self.write("bbx-observer/reader.mjs")
+        self.write("bbx-observer/tests/reader.test.mjs")
+        route = router.route_changes(self.root, self.base)
+        self.assertEqual(route.tier, "box-local")
+        self.assertEqual(route.modules, ("tests.assembly.test_observer_subproject",))
+        with patch.object(router.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(router.run_route(self.root, route), 0)
+        node, assembly = run.call_args_list
+        self.assertEqual(node.args[0], ["node", "--test", str(self.root / "bbx-observer/tests/reader.test.mjs")])
+        self.assertIn(route.modules[0], assembly.args[0])
+
+    def test_handoff_routes_for_conductor_and_ledger(self):
         for box, filename in (
             ("conductor", "prompts/CODE_REVIEW_PROMPT.md"),
-            ("observer_ui", "sidecars/bbx_observer/core.mjs"),
             ("fact_ledger", "ledger.py"),
         ):
             with self.subTest(box=box):
@@ -202,9 +214,7 @@ class RoutingTests(unittest.TestCase):
             "guard-policy.json", "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
             "review-policy.json", "contracts/ports/review_contract.py", "contracts/policies/review_policy.py",
             "vocab/protocol.py", "contracts/primitives/runtime_env.py",
-            "contracts/cli/receipt_contract.py", "contracts/ports/observer_contract.py",
-            "scripts/gen_observer_projection.py",
-            "boxes/observer_ui/sidecars/bbx_observer/observer_projection.generated.mjs",
+            "contracts/cli/receipt_contract.py",
             "assembly/build_release.py", "assembly/bbx_mcp.py", "assembly/runtime_hook.py",
             "assembly/bbx_cli.py", "boxes/conductor/plugin.json", "boxes/conductor/rules/WORKFLOWS.md",
             "boxes/security_guard/defaults.py", "scripts/publish-release.sh", "repo-layout.json",
@@ -380,7 +390,9 @@ class RouteExecutionTests(unittest.TestCase):
         }
         configured = [f"tests.assembly.{name}" for name in router.CORE_ASSEMBLY]
         self.assertIn("tests.assembly.test_handoff_integrity_scenarios", modules)
-        self.assertCountEqual(configured, modules.difference(router.CORE_EXCLUDE_MODULES))
+        self.assertCountEqual(configured, modules.difference(
+            router.CORE_EXCLUDE_MODULES, {"tests.assembly.test_observer_subproject"},
+        ))
 
     def test_repository_routes_require_handoff_consumers(self):
         for box in router.BOX_TESTS:
@@ -390,8 +402,6 @@ class RouteExecutionTests(unittest.TestCase):
                     required.append("tests/contracts/test_port_conformance.py")
                 if box == "codex_runner":
                     required.append("tests/contracts/test_codex_protocol_schema.py")
-                if box in ("observer_ui", "fact_ledger", "codex_runner", "worktree_occ"):
-                    required.append("tests/contracts/test_observer_projection.py")
                 if box in ("fact_ledger", "security_guard", "codex_runner", "worktree_occ"):
                     required.append("tests/contracts/test_runtime_env.py")
                 if box in ("security_guard", "codex_runner", "worktree_occ"):

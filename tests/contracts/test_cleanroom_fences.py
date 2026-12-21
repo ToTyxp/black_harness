@@ -173,7 +173,7 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertFalse(list(check_hardcoding_ssot.findings(file, "if args.pool or args.repo is None: pass")))
 
     def test_hardcoding_fence_rejects_silent_catches_and_raw_diagnostics(self):
-        for file in ("boxes/observer_ui/core.mjs", "boxes/observer_ui/app.js"):
+        for file in ("bbx-observer/core.mjs", "bbx-observer/app.js"):
             with self.subTest(file=file):
                 source = ("// catch {} and err.message\nconst text = 'stderr';\n"
                           "try {} catch (err) { /* ignore */ }\ntry {} catch {\n}\n"
@@ -437,39 +437,22 @@ class CleanroomFenceTests(unittest.TestCase):
 
     def test_handoff_fence_forbids_observer_scripts_and_private_launches(self) -> None:
         root = self._handoff_root()
-        ui = root / "boxes/observer_ui/sidecars"
-        ui.mkdir(parents=True)
-        core = ui / "core.mjs"
-        core.write_text("execFile('bbx', ['status', '--observer']);\nrender('events', result.events);\n"
-                        "execFileAsync(runtimeBin(), ['status', '--pool']);")
+        ui = root / "bbx-observer"
+        (ui / "bin").mkdir(parents=True)
+        core = ui / "reader.mjs"
+        core.write_text("readFile('pool-state.json');\nreadFile('.git/bbx');")
         self.assertEqual(check_handoff_contracts.scan_repository(root), [])
         (ui / "private.py").touch()
-        core.write_text("spawn('node', ['private.js']);\nexecFileAsync('python3', ['private.py']);\n"
-                        "const bin = 'python';\nqueryJSON(bin, ['private.py']);")
-        with redirect_stdout(StringIO()) as output:
-            self.assertEqual(check_handoff_contracts.main(["--root", str(root)]), 1)
-        self.assertIn("private.py:1: [handoff-contracts]", output.getvalue())
-        self.assertIn("core.mjs:1:", output.getvalue())
-        self.assertIn("core.mjs:2:", output.getvalue())
-        self.assertIn("core.mjs:4:", output.getvalue())
-
-    def test_observer_requires_literal_status_as_first_bbx_argument(self) -> None:
-        root = self._handoff_root()
-        core = root / "boxes/observer_ui/sidecars/core.mjs"
-        core.parent.mkdir(parents=True)
-        core.write_text(
-            "const cli = '/bin/bbx';\n"
-            'spawn(cli, [\n  "status", ...args]);\n'
-            "execFile('bbx', ['merge-main', 'status']);\n"
-            "execFileAsync(runtimeBin(), args);\n"
-            "spawn(cli, []);\n"
-            "spawnSync(bin, [command]);\n"
-            "execFile(bin, ['status' + suffix]);\n"
-        )
+        core.write_text("spawn('node', ['private.js']);\nexecFile('bbx', ['status']);\nfork(script);")
+        (ui / "bin/bbx-observer").write_text("import { spawn as run } from 'node:child_process';")
         issues = check_handoff_contracts.scan_repository(root)
-        self.assertEqual([issue.line for issue in issues], [4, 5, 6, 7, 8])
-        for issue in issues:
-            self.assertIn("observer must invoke 'bbx status'", issue.invariant)
+        self.assertCountEqual([(issue.file, issue.line) for issue in issues], [
+            ("bbx-observer/private.py", 1), ("bbx-observer/bin/bbx-observer", 1),
+            *(("bbx-observer/reader.mjs", line) for line in (1, 2, 3)),
+        ])
+        core.write_text("try {} catch {}\nreturn err.message;")
+        issues = check_hardcoding_ssot.scan_repository(root)
+        self.assertEqual([i.line for i in issues if i.file == "bbx-observer/reader.mjs"], [1, 2])
 
     def _review_root(self) -> Path:
         root = self._boundary_root()
@@ -783,6 +766,8 @@ class CleanroomFenceTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             cases = (
+                ("assembly/ui.py", "from boxes import observer_ui", "boxes.observer_ui"),
+                ("assembly/status.py", "from contracts.ports import observer_contract", "contracts.ports.observer_contract"),
                 ("assembly/build_release.py", "from boxes import posthoc_steward", "boxes.posthoc_steward"),
                 ("assembly/steward_cli.py", "import boxes.arch_atlas.engine", "boxes.arch_atlas.engine"),
                 ("assembly/main.py", "from . import steward_cli", "assembly.steward_cli"),

@@ -15,7 +15,7 @@ from boxes.worktree_occ import (
 )
 from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import PoolBinding, StopConfirmation, TurnResult
-from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, ObserverLease, WorkerEvents
+from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete
 from vocab import BbxError
 
@@ -585,11 +585,10 @@ class DelegatedLeaseExam(_LeaseKernelBase):
         self.check_error("OPEN_LEASES", self.engine.merge_branch, self.repo, self.branch, self.base)
         with patch.object(State, "policy_lock", side_effect=AssertionError("status took a lock")):
             rows = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
-            summary, = self.engine.observer_status(self.repo, limit=1).delegations
-            self.assertEqual(rows["feat/delivery"]["delegations"], [asdict(summary)])
-            self.assertEqual((summary.state, summary.open_child_leases, summary.unknown_child_leases),
+            summary, = rows["feat/delivery"]["delegations"]
+            self.assertEqual((summary["state"], summary["open_child_leases"], summary["unknown_child_leases"]),
                              ("ACTIVE", 1, 1))
-            self.assertNotIn("goal", asdict(summary))
+            self.assertNotIn("goal", summary)
 
         def confirm(binding):
             self.assertEqual(binding["lease_id"], ticket.lease_id)
@@ -935,26 +934,28 @@ class LeaseRecoveryExam(_LeaseKernelBase):
                 self.assertEqual(self.abort(lease.lease_id, lambda _: proof)["state"], "ABORTED")
                 self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
-    def test_observer_projects_real_wal_until_terminal_exit(self):
+    def test_open_leases_follow_real_wal_until_terminal_exit(self):
         ticket, = self.submit("observe", spec("one")).tickets
-        expected = ObserverLease(ticket.lease_id, ticket.state, ticket.branch, ticket.run_id, ticket.slice_id, 1)
-        self.assertEqual(self.engine.observer_status(self.repo).leases, (expected,))
+        expected, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual((expected.lease_id, expected.state), (ticket.lease_id, ticket.state))
         with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual(self.engine.observer_status(self.child).leases, (replace(expected, state="UNKNOWN"),))
+            lost, = self.engine.open_leases(self.child, "delivery")
+            self.assertEqual((lost.lease_id, lost.state), (ticket.lease_id, "UNKNOWN"))
         projection, = self.repo_state.subdir("leases").glob("*.json")
         projection.write_text("invalid")
         self.check_error("SCOPE_CONFLICT", self.submit, "blocked", spec("one"))
         self.assertIs(self.submit("observe", spec("one")).replayed, True)
-        self.assertEqual(self.engine.observer_status(self.repo).leases, (expected,))
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery"), (expected,))
         key = ticket.lease_id
         self.job(key)
-        self.assertEqual(self.engine.observer_status(self.repo).leases, (replace(expected, state="SUBMITTED"),))
+        submitted, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual((submitted.lease_id, submitted.state), (key, "SUBMITTED"))
         self.assertEqual(self.wait(key)["state"], "ABSORBED")
-        self.assertEqual(self.engine.observer_status(self.repo).leases, ())
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery"), ())
         ticket, = self.submit("stop", spec("two")).tickets
         self.assertEqual(self.abort(ticket.lease_id)["state"], "ABORTED")
         self.check_error("LEASE_MISMATCH", self.job, ticket.lease_id)
-        self.assertEqual(self.engine.observer_status(self.repo).leases, ())
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery"), ())
 
     def test_abort_reconciles_unpublished_checkout_after_contract_change(self):
         ticket, = self.submit("pending", spec("one")).tickets

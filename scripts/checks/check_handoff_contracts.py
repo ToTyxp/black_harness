@@ -17,7 +17,7 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[2]
-_OBSERVER = "boxes/observer_ui/"
+_OBSERVER = "bbx-observer/"
 _FIX = "align assembly and the box implementation with the public Port"
 _FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
 # Separate literal prefixes so the regex engine can skip unrelated text.
@@ -442,28 +442,15 @@ def _assembly(files, ports, types, issues, receipts, returns):
         scan(tree, runtime_names.copy())
 
 
-_LITERALS = re.compile(r"""\b(?:const|let|var)\s+(\w+)\s*=\s*(["'][^"'\n]+["'])\s*;""")
-_LAUNCH = re.compile(r"\b(exec(?:File)?|spawn|fork|queryJSON)(?:Sync|Async)?\s*\(\s*([^,\n]+)")
-_STATUS_ARGS = re.compile(r"""\s*,\s*\[\s*(?:'status'|"status")\s*(?=,|\])""")
-_BBX_PATH = re.compile(r"""["'`](?:[^"'`]*/)?bbx["'`]""")
-_BBX_NAME = re.compile(r"(?:bin|(?:resolve)?(?:bbx|runtime)(?:Bin|Path)?(?:\(\))?|process\.env\.BBX_RUNTIME_BIN)", re.I)
+_LAUNCH = re.compile(
+    r"""\b(?:execFile|spawn|fork|(?<!\.)exec)(?:Sync|Async)?\s*\(|["'\x60](?:node:)?child_process["'\x60]"""
+)
 
 
 def _observer_launches(file, source):
-    literals = dict(_LITERALS.findall(source))
     for match in _LAUNCH.finditer(source):
-        command = match[2].strip()
-        if match[1] == "queryJSON" and (command.startswith("[") or source[:match.start()].endswith("function ")):
-            continue
-        command = literals.get(command, command)
-        if _BBX_PATH.fullmatch(command) or _BBX_NAME.fullmatch(command):
-            if not _STATUS_ARGS.match(source, match.end()):
-                yield Finding(file, source.count("\n", 0, match.start()) + 1,
-                              "observer must invoke 'bbx status' read-only subcommand only",
-                              "pass ['status', ...args] to bbx")
-            continue
         yield Finding(file, source.count("\n", 0, match.start()) + 1,
-                      f"observer launches {command}", "invoke bbx status only")
+                      "observer must not launch subprocesses", "read local facts directly")
 
 
 def _boundaries(file, source):
@@ -487,8 +474,6 @@ def _boundaries(file, source):
                     and text.strip() == 'denied.discard(os.path.abspath(config_dir / "codex-home"))'):
                 continue
             yield Finding(file, line, f"private storage owned by boxes/{owner}", "use its public Port")
-    if file.startswith(_OBSERVER):
-        yield from _observer_launches(file, source)
 
 
 def _sources(directory, prefix, issues, production=True):
@@ -500,15 +485,15 @@ def _sources(directory, prefix, issues, production=True):
             name = entry.name
             file = prefix + name
             if observer and name.endswith(".py"):
-                issues.append(Finding(file, 1, "observer_ui must contain zero Python files",
-                                      "use bbx status --observer"))
+                issues.append(Finding(file, 1, "bbx-observer must contain zero Python files",
+                                      "use read-only Node.js"))
             if entry.is_dir(follow_symlinks=False):
                 include = production and name not in _IGNORED_DIRS and not name.startswith(".")
                 if include or observer:
                     children.append((entry.path, file + "/", include))
-            elif production and entry.is_file(follow_symlinks=False):
+            elif (production or observer) and entry.is_file(follow_symlinks=False):
                 suffix = os.path.splitext(name)[1]
-                if suffix in _SOURCE_SUFFIXES or (not suffix and prefix.endswith("/hooks/")):
+                if suffix in _SOURCE_SUFFIXES or (not suffix and (observer or prefix.endswith("/hooks/"))):
                     yield file, entry.path, suffix
     for path, child, include in children:
         yield from _sources(path, child, issues, include)
@@ -521,7 +506,7 @@ def _layer_sources(root, issues):
         for file, path, suffix in _sources(ports, "contracts/ports/", issues):
             if file.endswith("_contract.py"):
                 yield file, path, suffix
-    for name in ("boxes", "assembly"):
+    for name in ("boxes", "assembly", _OBSERVER.rstrip("/")):
         layer = root / name
         if not layer.is_symlink() and layer.is_dir():
             yield from _sources(layer, name + "/", issues)
@@ -548,6 +533,9 @@ def _scan_repository(root: Path) -> list[Finding]:
                 source = stream.read().decode("utf-8")
             if "\r" in source:
                 source = source.replace("\r\n", "\n").replace("\r", "\n")
+            if file.startswith(_OBSERVER):
+                issues.extend(_observer_launches(file, source))
+                continue
             if file.startswith(("assembly/", "boxes/")):
                 issues.extend(_boundaries(file, source))
             if suffix == ".py":

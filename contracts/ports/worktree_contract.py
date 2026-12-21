@@ -12,9 +12,6 @@ from vocab import (
     DELEGATION_WORKTREES_DIR, JOBS_SUBDIR, LEASES_SUBDIR, MAIN_REF, POLICY_LOCK_FILE,
     REQUESTS_SUBDIR, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError, BranchRef, CommitOid,
 )
-from .observer_contract import (
-    DelegationState, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
-)
 from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
@@ -22,6 +19,7 @@ from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 # 1. POLICY_LOCK_FILE -> 2. RUN_LOCKS_SUBDIR/<run_id>.lock -> 3. SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock
 # All physical flocks are held only for millisecond metadata transitions and released before LLM/verify_cmd execution.
 DEFAULT_WAIT_TIMEOUT_SEC = 240.0
+DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
 LeaseState = Literal[
     "ACTIVE",
     "SUBMITTED",
@@ -610,12 +608,3 @@ class WorktreeOccPort(Protocol):
     def run_job(self, repo: Path, *, lease_id: str, generation: int) -> Mapping[str, Any]: ...
 
     def worker_request_id(self, request: TurnRequest) -> str: ...
-
-    def observer_status(
-        self,
-        repo: Optional[Path],
-        *,
-        limit: int = STATUS_RUNS_LIMIT,
-    ) -> ObserverWorktreeStatus:
-        """Return a lock-free, redacted run/merge/lease summary with per-file corrupt counts."""
-        ...

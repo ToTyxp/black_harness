@@ -8,8 +8,7 @@ from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.ports.review_contract import has_frozen_objective_evidence
 from contracts.ports.worktree_contract import (
     BranchContract, BranchReviewRecord,
-    LeaseTicket, MergeReceipt, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun,
-    ObserverWorktreeStatus, SubmitResult, TicketBinding, VerifyResult,
+    LeaseTicket, MergeReceipt, SubmitResult, TicketBinding, VerifyResult,
 )
 from vocab import BbxError
 
@@ -116,26 +115,6 @@ class WorktreeControlTests(TestCase):
         self.assertEqual(merged.slice_dispositions["run"]["slice"], "engine_landed")
         with self.assertRaises(TypeError):
             merged.slice_dispositions["run"]["slice"] = "coordinator_resolved"
-
-    def test_observer_excludes_internal_identity_at_every_level(self):
-        lease = ObserverLease("lease", "UNKNOWN", "branch", "run", "slice", 1)
-        status = ObserverWorktreeStatus(
-            runs=(ObserverRun("run", "goal", 0, 1, "run_active", "now"),),
-            merges=(ObserverMerge("now", run_ids=("run",)),),
-            leases=(lease,),
-            delegations=(ObserverDelegation("dep", 1, "parent", "branch", "ACTIVE", ("src/**",),
-                                            None, None, None, 1, 1),),
-        )
-        self.assertEqual(status.corrupt_delegations, 0)
-        self.assertNotIn("instance_id", repr(asdict(status)))
-        private = {"instance_id": "secret"}
-        for field in ("runs", "merges", "leases", "delegations"):
-            with self.subTest(field=field), self.assertRaises(TypeError):
-                replace(status, **{field: (private,)})
-        with self.assertRaises(TypeError):
-            replace(status, leases=(replace(lease, branch=private),))
-        with self.assertRaises(TypeError):
-            replace(status, merges=(ObserverMerge("now", run_ids=(private,)),))
 
     def test_worker_scopes_are_distinct_from_delegations(self):
         status = BranchWorktreeStatus(Path("/child"), True, active_delegation_scopes=(("docs/**",),))

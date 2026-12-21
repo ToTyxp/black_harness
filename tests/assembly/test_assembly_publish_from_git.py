@@ -120,12 +120,13 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         # Use two distinct V10 commits so --from-git extracts exact Git trees.
         sha_1, sha_2 = self.first_release, self.second_release
 
+        (self.publish_plugins / "bbx-observer").symlink_to(rel_dir / "current/bbx-observer")
         for sha in (sha_1, sha_2):
             res = self._run_publisher(rel_dir, "--target-sha", sha)
             self.assertTrue(json.loads(res.stdout.strip().splitlines()[-1])["ok"])
             self.assertEqual(
                 {bundle.name for bundle in (rel_dir / sha).iterdir()},
-                {"bbx-runtime", "bbx-conductor", "bbx-observer"},
+                {"bbx-runtime", "bbx-conductor"},
             )
             self.assertFalse((rel_dir / sha / "bbx-runtime/runtime/bbx.py").exists())
 
@@ -138,8 +139,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
         for b in ("bbx-runtime", "bbx-conductor"):
             self.assertEqual(os.readlink(self.publish_plugins / b), str(rel_dir / "current" / b))
-        self.assertFalse((self.publish_plugins / "bbx-observer").exists())
-        self.assertTrue((rel_dir / "current" / "bbx-observer").is_dir())
+        self.assertFalse(os.path.lexists(self.publish_plugins / "bbx-observer"))
 
         # Verify .pool-launch.lock was released before/after smoke check!
         lock_fd = os.open(self.publish_cfg / ".pool-launch.lock", os.O_RDWR)
@@ -325,7 +325,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         bad_pub = self._run_publisher(self.tmp / "r2", "--target-sha", "f" * 40, check=False)
         self.assertNotEqual(bad_pub.returncode, 0)
 
-        # Relative --releases-dir publishes the three-bundle snapshot.
+        # Relative --releases-dir publishes the two-bundle snapshot.
         self._run_publisher("./releases-rel", "--target-sha", head_sha)
         rel_dir = self.publish_root / "releases-rel"
         self.assertTrue((self.publish_plugins / "bbx-runtime/bin/bbx").is_file())

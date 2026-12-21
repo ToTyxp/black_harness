@@ -9,8 +9,8 @@ from uuid import uuid4
 
 from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.ports.worktree_contract import (
-    STATUS_RUNS_LIMIT, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
-    MergeReceipt, ObserverWorktreeStatus, VerifyResult, WorkerEvents, WorkerTurnCallable,
+    BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
+    MergeReceipt, VerifyResult, WorkerEvents, WorkerTurnCallable,
 )
 from vocab import MERGES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id
 
@@ -24,7 +24,7 @@ from ._spec import (
     protection_keys, require_open, slice_base, spec_fields, staged_round,
 )
 from ._state import read_json
-from ._status import _observer_status, _repository_status
+from ._status import _repository_status
 
 
 def _ids(run_id, slice_id):
@@ -270,9 +270,6 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def merge_branch(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False) -> MergeReceipt:
         repo, state = g.repository(repo)
         return _merge.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
-
-    def observer_status(self, repo: Optional[Path], *, limit: int = STATUS_RUNS_LIMIT) -> ObserverWorktreeStatus:
-        return _observer_status(repo, limit)
 
     def status(self, repo: Path, run_id=None, slice_id=None):
         repo, state = g.repository(repo)

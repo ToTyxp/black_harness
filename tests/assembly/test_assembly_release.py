@@ -70,7 +70,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertIn("contracts/atlas_contract.py", raised.exception.message)
         self.assertFalse((releases / sha).exists())
 
-    def test_release_validation_rejects_retired_contract_in_three_bundle_snapshot(self) -> None:
+    def test_release_validation_rejects_retired_contract_in_snapshot(self) -> None:
         self._use_local_snapshot()
         relative = "bbx-runtime/contracts/atlas_contract.py"
         retired = self.snap_a / relative
@@ -92,7 +92,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             "contracts/primitives/__init__.py", "contracts/primitives/atomic_io.py",
             "contracts/primitives/json_strict.py", "contracts/primitives/schema.py",
             "vocab/protocol.py", "contracts/primitives/runtime_env.py",
-            "contracts/ports/observer_contract.py", "contracts/cli/receipt_contract.py",
+            "contracts/cli/receipt_contract.py",
         ):
             entry = runtime / relative
             entry.parent.chmod(0o755)
@@ -107,27 +107,37 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             saved.rename(entry)
             entry.parent.chmod(0o555)
 
-    def test_release_requires_generated_observer_projection(self):
+    def test_only_rollback_accepts_complete_legacy_observer_bundle(self):
         self._use_local_snapshot()
-        projection = self.snap_a / "bbx-observer/sidecars/bbx_observer/observer_projection.generated.mjs"
-        projection.parent.chmod(0o755)
-        projection.unlink()
-        projection.parent.chmod(0o555)
-        for rollback in (False, True):
-            with self.assertRaisesRegex(ValueError, "observer_projection.generated.mjs"):
-                validate_release_snapshot(self.snap_a, rollback=rollback)
-
-    def test_rollback_rejects_python_in_observer(self) -> None:
-        self._use_local_snapshot()
+        self.assertEqual({p.name for p in self.snap_a.iterdir()}, {"bbx-runtime", "bbx-conductor"})
+        validate_release_snapshot(self.snap_a, rollback=True)
         observer = self.snap_a / "bbx-observer"
-        self.assertEqual(list(observer.rglob("*.py")), [])
-        script = observer / "sidecars/bbx_observer/ro_query.py"
-        script.parent.chmod(0o755)
-        script.touch(mode=0o444)
-        script.parent.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "bbx-observer snapshot must contain zero Python files"):
-            validate_release_snapshot(self.snap_a, rollback=False)
+        sidecar = observer / "sidecars/bbx_observer"
+        contract = self.snap_a / "bbx-runtime/contracts/ports/observer_contract.py"
+        self.assertFalse(contract.exists())
+        self.snap_a.chmod(0o755)
+        sidecar.mkdir(parents=True)
+        contract.parent.chmod(0o755)
+        for path in (contract, observer / "plugin.json", sidecar / "sidecar.json",
+                     sidecar / "core.mjs", sidecar / "main.mjs", sidecar / "index.html",
+                     sidecar / "app.js", sidecar / "styles.css", sidecar / "observer_projection.generated.mjs"):
+            path.touch(mode=0o444)
+        for directory in (contract.parent, sidecar, sidecar.parent, observer, self.snap_a):
+            directory.chmod(0o555)
         with self.assertRaisesRegex(ValueError, "bbx-observer"):
+            validate_release_snapshot(self.snap_a)
+        validate_release_snapshot(self.snap_a, rollback=True)
+        sidecar.chmod(0o755)
+        script = sidecar / "unexpected.py"
+        script.touch(mode=0o444)
+        sidecar.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "bbx-observer snapshot must contain zero Python files"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+        sidecar.chmod(0o755)
+        script.unlink()
+        (sidecar / "observer_projection.generated.mjs").unlink()
+        sidecar.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "observer_projection.generated.mjs"):
             validate_release_snapshot(self.snap_a, rollback=True)
 
     def test_release_and_rollback_reject_python_in_conductor(self) -> None:
@@ -170,7 +180,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(os.path.samestat(before, current.lstat()))
         self.assertEqual(os.readlink(current), str(self.snap_a))
 
-    def test_publish_rejects_rollback_to_four_bundle_snapshot(self) -> None:
+    def test_publish_rejects_rollback_to_steward_snapshot(self) -> None:
         self._use_local_snapshot()
         target = self._copy_shared_snapshot("b" * 40)
         target.chmod(0o755)

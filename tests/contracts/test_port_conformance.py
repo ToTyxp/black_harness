@@ -1,7 +1,7 @@
 """Exercise runtime handoffs with doubles restricted to the public Port signatures."""
 
 from contextlib import nullcontext, redirect_stderr
-from dataclasses import asdict, replace
+from dataclasses import replace
 from hashlib import sha256
 from inspect import Parameter, getmembers, iscoroutinefunction, isfunction, signature
 from io import StringIO
@@ -14,14 +14,14 @@ from boxes.review_engine import ReviewEngine
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.lead_contract import LeadPort
-from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort, ObserverLedgerSnapshot
+from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewOutcome, ReviewPort, ReviewRequest, has_frozen_objective_evidence
 from contracts.ports.runner_contract import (
     BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
 )
 from contracts.ports.worktree_contract import (
-    BranchContract, BranchReviewRecord, BranchReviewSnapshot, ObserverRun, ObserverWorktreeStatus, VerifyResult,
+    BranchContract, BranchReviewRecord, BranchReviewSnapshot, VerifyResult,
     WorkerEvents, WorktreeOccPort,
 )
 from tests.assembly._assembly_test_base import RuntimeTestBase
@@ -62,18 +62,9 @@ class RuntimePortTests(RuntimeTestBase):
                     for extra in by_name.values():
                         self.assertIsNot(extra.default, Parameter.empty, detail)
 
-    def test_occ_observation_and_invalid_claim_do_not_dispatch(self):
+    def test_occ_invalid_claim_do_not_dispatch(self):
         runner, guard = _port(CodexRunnerPort), _port(SecurityGuardPort)
         occ = WorktreeOccEngine(worker_turn=runner.run_turn, git_fence=guard.check_git_fence)
-        empty = ObserverWorktreeStatus()
-        self.assertEqual(occ.observer_status(None), empty)
-        self.assertEqual(occ.observer_status(self.tmp, limit=1), empty)
-        repo = self.tmp / "broken"
-        self.init_repo(repo)
-        (repo / ".git/config").write_text("[broken\n")
-        self.assertEqual(occ.observer_status(repo), replace(empty, repo_error="GIT_FAILED"))
-        with self.assertRaises(ValueError):
-            occ.observer_status(self.tmp, limit=0)
         with self.assertRaises(BbxError) as error:
             occ.run_job(self.tmp, lease_id="lease", generation=0)
         self.assertEqual(error.exception.code, "LEASE_MISMATCH")
@@ -168,19 +159,6 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertEqual(self.occ.method_calls, [call.run_job(self.tmp, lease_id="lease", generation=n)
                                                 for n in (3, 2)])
         self.assertEqual(json.loads(stderr.getvalue()), {"code": "LEASE_MISMATCH", "lease_id": "lease"})
-
-    def test_observer_combines_only_read_projections(self):
-        run = ObserverRun("run", "", 0, 1, "run_active", "2026-01-01")
-        self.occ.observer_status.return_value = ObserverWorktreeStatus(runs=(run,), corrupt_runs=1)
-        self.ledger.observer_snapshot.return_value = ObserverLedgerSnapshot(
-            events=({"event_id": "event"},), corrupt_events=2,
-        )
-        receipt = self._local_bbx(self.rt, "status", str(self.tmp), "--observer")
-        self.assertEqual(self.occ.method_calls, [call.observer_status(self.tmp)])
-        self.assertEqual(self.ledger.method_calls, [call.observer_snapshot(str(self.tmp))])
-        self.assertEqual(self.runner.method_calls, [])
-        self.assertEqual((receipt["runs"], receipt["events"]), ([asdict(run)], [{"event_id": "event"}]))
-        self.assertEqual((receipt["corrupt_runs"], receipt["corrupt_events"]), (1, 2))
 
     def review_snapshot(self):
         self.assertIsInstance(self.rt.review, ReviewEngine)

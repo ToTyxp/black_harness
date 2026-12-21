@@ -1,21 +1,14 @@
 """Read-only run, merge and branch summaries."""
 
-from dataclasses import asdict
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass
 from heapq import nlargest
-import os
-from pathlib import Path
 
-from contracts.ports.observer_contract import (
-    SHORT_TEXT_MAX_CHARS, ObserverDelegation, ObserverLease, ObserverMerge, ObserverRun, ObserverWorktreeStatus,
-)
 from contracts.ports.worktree_contract import (
-    OPEN_LEASE_STATES, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
+    DelegationState, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
 )
-from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, short_branch_name
+from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_branch_name
 
 from . import _delivery as delivery, _git as g, _lease_state, _records, _review
-from ._state import read_json_with_mtime
 
 
 def _is_live_run(run, current_instance):
@@ -35,17 +28,25 @@ def _run_state(run, current_instance):
     return "active"
 
 
-def _short_text(value):
-    # JavaScript counts UTF-16 code units. Drop a split trailing surrogate.
-    limit = SHORT_TEXT_MAX_CHARS
-    preview = value[:limit].replace("\0", "\ufffd")
-    return preview.encode("utf-16-le", errors="replace")[:2 * limit].decode("utf-16-le", errors="ignore")
+@dataclass(frozen=True)
+class _DelegationSummary:
+    delegation_id: str
+    generation: int
+    parent_branch: str
+    child_branch: str
+    state: DelegationState
+    write_scope: tuple[str, ...]
+    frozen_draft_sha: str | None
+    merged_oid: str | None
+    takeover_oid: str | None
+    open_child_leases: int
+    unknown_child_leases: int
 
 
-def _delegation_summary(lease, states, *, write_scope):
-    return ObserverDelegation(
+def _delegation_summary(lease, states):
+    return _DelegationSummary(
         lease.delegation_id, lease.generation, lease.parent_branch, lease.child_branch,
-        lease.state, write_scope,
+        lease.state, lease.write_scope,
         lease.frozen_draft_sha, lease.merged_oid, lease.takeover_oid,
         len(states), states.count("UNKNOWN"),
     )
@@ -100,7 +101,6 @@ def _repository_status(repo, state):
         children = leases.get(delivery.child_ref(lease.child_branch), ())
         delegations.setdefault(lease.parent_instance_id, []).append(asdict(_delegation_summary(
             lease, [row["state"] for row in children if row["instance_id"] == lease.child_instance_id],
-            write_scope=lease.write_scope,
         )))
     main = g.ref_oid(repo, g.MAIN_REF)
     for snapshot in delivery.branch_snapshots(state):
@@ -129,143 +129,3 @@ def _repository_status(repo, state):
         })
     return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges,
             "branches": branches}
-
-
-def _observer_time(value, mtime_ns):
-    if value:
-        if not isinstance(value, str):
-            raise ValueError("Invalid timestamp")
-        return value
-    seconds, nanos = divmod(mtime_ns, 1_000_000_000)
-    return datetime.fromtimestamp(seconds, timezone.utc).replace(microsecond=nanos // 1000).isoformat()
-
-
-def _observer_lease(lease):
-    if lease is None:
-        return None
-    if not isinstance(lease, dict) or not isinstance(lease.get("state"), str):
-        raise ValueError("Invalid lease state")
-    if lease["state"] not in OPEN_LEASE_STATES:
-        return None
-    if not isinstance(lease.get("lease_id"), str) or not lease["lease_id"]:
-        raise ValueError("Missing lease identity")
-    if (not all(isinstance(lease.get(key), str) for key in ("branch", "instance_id", "run_id", "slice_id"))
-            or type(lease.get("generation")) is not int):
-        raise ValueError("Invalid lease binding")
-    state = lease["state"]
-    if state == "ACTIVE":
-        pid = lease.get("job_pid")
-        try:
-            if type(pid) is not int or pid <= 0:
-                raise ProcessLookupError
-            os.kill(pid, 0)
-        except (ProcessLookupError, OverflowError):
-            state = "UNKNOWN"
-        except PermissionError:
-            pass
-    return lease["instance_id"], ObserverLease(
-        lease["lease_id"], state, lease["branch"], lease["run_id"], lease["slice_id"], lease["generation"],
-    )
-
-
-def _observer_run(run, mtime_ns):
-    slices = run.get("slices", {})
-    planned = run.get("planned_slices", [])
-    publications = run.get("publication_leases", [])
-    goal = run.get("goal", "")
-    if (not isinstance(slices, dict) or not isinstance(planned, list)
-            or not isinstance(publications, list) or not isinstance(goal, str)):
-        raise ValueError("Invalid run summary")
-    landed, partial = run.get("landed"), run.get("partial_landed")
-    landing = landed or partial or {}
-    if not isinstance(landing, dict) or not all(isinstance(item, dict) for item in slices.values()):
-        raise ValueError("Invalid run details")
-    timestamp = landing.get("ts") or run.get("updated_at") or run.get("ts")
-    row = {
-        "run_id": run["run_id"], "goal": _short_text(goal),
-        "staged_slices": sum(bool(item.get("staged_oid")) for item in slices.values()),
-        "total_slices": len(planned or slices),
-        "last_event": "batch_landed" if landed else "batch_partial_landed" if partial else "run_active",
-        "updated_at": _observer_time(timestamp, mtime_ns),
-    }
-    # Only the run snapshot binds leases to job hosts. The index can outlive either.
-    leases = [item.get("lease") for item in slices.values()]
-    leases.extend(publications)
-    return ObserverRun(**row), [entry for lease in leases if (entry := _observer_lease(lease))]
-
-
-def _observer_merge(record, mtime_ns):
-    row = {key: record[key] for key in ("verified_sha", "target_ref", "main_after") if key in record}
-    if not all(isinstance(value, str) for value in row.values()):
-        raise ValueError("Invalid merge summary")
-    if "run_ids" in record:
-        ids = record["run_ids"]
-        if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
-            raise ValueError("Invalid merge run IDs")
-        row["run_ids"] = tuple(ids)
-    if not row:
-        raise ValueError("Missing merge identity")
-    row["merged_at"] = _observer_time(record.get("merged_at"), mtime_ns)
-    return ObserverMerge(**row)
-
-
-def _observer_status(repo, limit):
-    if type(limit) is not int or not 1 <= limit <= 100:
-        raise ValueError("limit must be between 1 and 100")
-    if repo is None:
-        return ObserverWorktreeStatus()
-    metadata = Path(repo) / ".git"
-    if metadata.is_symlink():
-        return ObserverWorktreeStatus(repo_error="GIT_METADATA_SYMLINK")
-    if not metadata.exists():
-        return ObserverWorktreeStatus()
-    try:
-        _, state = g.repository(repo)
-    except BbxError as exc:
-        return ObserverWorktreeStatus(repo_error=exc.code)
-
-    corrupt = {RUN_LOCKS_SUBDIR: 0, MERGES_SUBDIR: 0, DELEGATIONS_SUBDIR: 0}
-    open_leases = []
-    child_states = {}
-
-    def summaries(name):
-        for path in sorted(state.subdir(name).glob("*.json")):
-            try:
-                if path.is_symlink() or (snapshot := read_json_with_mtime(path)) is None:
-                    continue
-                mtime_ns, record = snapshot
-                if name == RUN_LOCKS_SUBDIR:
-                    if record.get("run_id") != path.stem:
-                        raise ValueError("Mismatched run identity")
-                    row, leases = _observer_run(record, mtime_ns)
-                    for identity, entry in leases:
-                        open_leases.append(entry)
-                        child_states.setdefault((entry.branch, identity), []).append(entry.state)
-                    yield (row.updated_at, mtime_ns), row
-                elif name == DELEGATIONS_SUBDIR:
-                    lease = _records.decode(record)
-                    if lease.delegation_id != path.stem:
-                        raise ValueError("Mismatched delegation identity")
-                    states = child_states.get((lease.child_branch, lease.child_instance_id), ())
-                    yield (lease.state == "ACTIVE", mtime_ns), _delegation_summary(
-                        lease, states, write_scope=tuple(map(_short_text, lease.write_scope)),
-                    )
-                else:
-                    row = _observer_merge(record, mtime_ns)
-                    yield (row.merged_at, mtime_ns), row
-            except (BbxError, OSError, KeyError, ValueError, OverflowError, RecursionError):
-                corrupt[name] += 1
-
-    def top(name):
-        return tuple(row for _, row in nlargest(limit, summaries(name), key=lambda item: item[0]))
-
-    # Scan all runs before limiting leases or counting children for each delegation.
-    runs = top(RUN_LOCKS_SUBDIR)
-    merges = top(MERGES_SUBDIR)
-    delegations = top(DELEGATIONS_SUBDIR)
-    open_leases.sort(key=lambda row: row.state != "UNKNOWN")
-    return ObserverWorktreeStatus(
-        runs=runs, merges=merges, leases=tuple(open_leases[:limit]), delegations=delegations,
-        corrupt_runs=corrupt[RUN_LOCKS_SUBDIR], corrupt_merges=corrupt[MERGES_SUBDIR],
-        corrupt_delegations=corrupt[DELEGATIONS_SUBDIR],
-    )

@@ -15,12 +15,11 @@ from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _delivery, _git
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, MCP_OUTPUT_LIMIT_BYTES, encode_cli_receipt
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
-from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.runner_contract import CodexRunnerPort, PoolLiveSnapshot, StopConfirmation
 from contracts.ports.worktree_contract import (
-    LeaseTicket, ObserverDelegation, ObserverMerge, ObserverRun, ObserverWorktreeStatus, TicketBinding, WorktreeOccPort,
+    LeaseTicket, TicketBinding, WorktreeOccPort,
 )
 from scripts.checks import check_handoff_contracts
 from tests.assembly import test_bbx_mcp
@@ -446,111 +445,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
             self.assertNotIn("future_control", data)
 
 
-class ObserverAndReleaseScenarios(_HandoffBase):
-    def sidecar(self, snapshot, workspace):
-        core = snapshot / "bbx-observer/sidecars/bbx_observer/core.mjs"
-        binary = snapshot / "bbx-runtime/bin/bbx"
-        script = """
-import { channel } from 'node:diagnostics_channel';
-const children = [];
-channel('child_process').subscribe(({ process }) => children.push(process));
-const { handleStatus, handlePoolLive } = await import(process.argv[1]);
-const status = await handleStatus({ workspaceUri: process.argv[2] });
-const live = await handlePoolLive();
-console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)]));
-"""
-        status, live, calls = json.loads(subprocess.check_output(
-            ["node", "--input-type=module", "-e", script, core.as_uri(), workspace.as_uri()],
-            env={**os.environ, "BBX_RUNTIME_BIN": str(binary)}, cwd=self.tmp, text=True, timeout=15,
-        ))
-        self.assertEqual(calls, [[str(binary), "status", str(workspace), "--observer"],
-                                 [str(binary), "status", "--pool"]])
-        expected = self._local_bbx(self.runtime, "status", str(workspace), "--observer")
-        self.assertIs(expected.pop("ok"), True)
-        self.assertEqual(expected.pop("contract_version"), CLI_CONTRACT_VERSION)
-        self.assertEqual(status, {"ok": True, "status": expected})
-        return status["status"], live
-
-    def event(self, workspace):
-        return self.runtime.ledger.append_event(FactEventInput(
-            "bbx_cli", "probe", 0, repo=str(workspace), workspace=str(workspace), raw_diag=str(self.plan),
-        ))
-
-    def test_hi_s6_observer_preserves_events_and_reports_only_git_error_code(self):
-        event = self.event(self.repo)
-        (self.repo / ".git/config").write_text("[private-config\n")
-        status = self.cli("status", "--observer")
-        self.assertEqual(status["repo_error"], "GIT_FAILED")
-        self.assertEqual((status["runs"], status["merges"], status["leases"]), ([], [], []))
-        self.assertEqual([row["event_id"] for row in status["events"]], [event])
-        self.assertNotIn("private-config", json.dumps(status))
-
-        linked = self.tmp / "symlink"
-        linked.mkdir()
-        (linked / ".git").symlink_to(self.repo / ".git")
-        status = self._local_bbx(self.runtime, "status", str(linked), "--observer")
-        self.assertEqual(status["repo_error"], "GIT_METADATA_SYMLINK")
-
-    def test_hi_s6_observer_serializes_nested_readonly_projections(self):
-        run = ObserverRun("run", "Deliver", 0, 1, "run_active", "2026-01-01")
-        with patch.object(self.runtime.occ, "observer_status", return_value=ObserverWorktreeStatus(runs=(run,))):
-            status = self.cli("status", "--observer")
-        self.assertEqual(status["runs"], [asdict(run)])
-
-    def test_observer_rejects_oversized_rows_without_emitting_partial_data(self):
-        goal = "界" * (MCP_OUTPUT_LIMIT_BYTES // 3 + 1)
-        scope = ("src/" + "a" * 100,) * 10000
-        delegation = ObserverDelegation("d", 1, "feat/a", "feat/b", "ACTIVE", scope, None, None, None, 0, 0)
-        for snapshot in (
-            ObserverWorktreeStatus(runs=(ObserverRun("r", goal, 0, 1, "run_active", "2026-01-01"),)),
-            ObserverWorktreeStatus(merges=(ObserverMerge("2026-01-01", run_ids=("r" * 100,) * 11000),)),
-            ObserverWorktreeStatus(delegations=(delegation,)),
-        ):
-            with patch.object(self.runtime.occ, "observer_status", return_value=snapshot):
-                failure = self.cli("status", "--observer", expected_code=1)
-            self.assertIs(failure["ok"], False)
-            self.assertIs(failure["evidence_incomplete"], True)
-            self.assertEqual(failure["code"], "OBSERVER_OUTPUT_LIMIT_EXCEEDED")
-            self.assertTrue({"runs", "merges", "delegations"}.isdisjoint(failure))
-            self.assertLessEqual(len(encode_cli_receipt(failure)), MCP_OUTPUT_LIMIT_BYTES)
-
-    def test_hi_s6_observer_matches_both_worktrees_and_isolates_bad_records(self):
-        plain = self.tmp / "plain"
-        plain.mkdir()
-        linked = self.tmp / "linked"
-        git(self.repo, "worktree", "add", "--detach", str(linked))
-        unrelated = self.event(plain)
-        events = [self.event(self.repo), self.event(linked)]
-        observer = self._local_bbx(self.runtime, "status", str(plain), "--observer")
-        self.assertEqual(observer["repo_error"], "")
-        self.assertEqual((observer["runs"], observer["merges"], observer["leases"]), ([], [], []))
-        self.assertEqual([row["event_id"] for row in observer["events"]], [unrelated])
-
-        state = self.repo / ".git/bbx"
-        runs, merges = state / "runs", state / "merges"
-        for directory in (runs, merges):
-            directory.mkdir(parents=True)
-            (directory / "bad.json").write_text("{")
-        secret = {"plan": str(self.plan), "protect": ["private/**"]}
-        for name in ("one", "two"):
-            (runs / f"{name}.json").write_text(json.dumps({
-                "run_id": name, "branch_contract": secret, "slices": {"s1": {"spec": secret}},
-            }))
-        (merges / "valid.json").write_text(json.dumps({"main_after": self.base, **secret}))
-        daily, = (self.log_dir / "events").glob("*.jsonl")
-        with daily.open("a") as stream:
-            stream.write("broken\n")
-        status = self._local_bbx(self.runtime, "status", str(linked), "--observer")
-        self.assertCountEqual([row["event_id"] for row in status["events"]], events)
-        self.assertCountEqual([row["run_id"] for row in status["runs"]], ["one", "two"])
-        self.assertEqual([row["main_after"] for row in status["merges"]], [self.base])
-        self.assertEqual((status["corrupt_runs"], status["corrupt_merges"], status["corrupt_events"]), (1, 1, 1))
-        for private in (str(self.plan), "private/**", '"protect"'):
-            self.assertNotIn(private, json.dumps(status))
-        for extra in (("--probe",), ("--stats",), ("--pool",), ("one",), ("one", "s1")):
-            with self.subTest(extra=extra):
-                self.cli("status", *extra, "--observer", expected_code=2)
-
+class StatusAndReleaseScenarios(_HandoffBase):
     def test_pool_exposes_only_public_turn_fields_and_reachability(self):
         snapshot = PoolLiveSnapshot(
             running=True, pid=123, snapshot_root="/private", error="secret", active_turns=1,
@@ -565,8 +460,7 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
         self.assertNotIn("private", json.dumps(pool))
         self.assertNotIn("secret", json.dumps(pool))
 
-    def test_hi_s6_locked_pool_without_socket_is_unreachable_in_cli_and_sidecar(self):
-        snapshot = self.enterContext(release_snapshot())
+    def test_hi_s6_locked_pool_without_socket_is_unreachable_in_cli(self):
         lock = self.cfg_dir / LOCK
         lock.touch(mode=0o600)
         with lock.open("rb") as stream:
@@ -574,8 +468,6 @@ console.log(JSON.stringify([status, live, children.map(child => child.spawnargs)
             pool = self._local_bbx(self.runtime, "status", "--pool")["pool"]
             self.assertEqual((pool["running"], pool["reachable"]), (False, False))
             self.assertNotIn("error", pool)
-            _, live = self.sidecar(snapshot, self.repo)
-            self.assertEqual(live, {"ok": False, "error": "POOL_UNREACHABLE"})
         self.assertTrue(self._local_bbx(self.runtime, "status", "--pool")["pool"]["reachable"])
 
     def hook(self, event, payload):
@@ -693,7 +585,7 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         self.assertLess(wall_elapsed, 1.000)
 
         root = self.tmp / "negative"
-        for directory in ("contracts/ports", "assembly", "boxes/sample", "boxes/observer_ui"):
+        for directory in ("contracts/ports", "assembly", "boxes/sample", "bbx-observer"):
             (root / directory).mkdir(parents=True)
         (root / "contracts/ports/sample_contract.py").write_text(
             "@dataclass(frozen=True)\nclass ReadReceipt:\n    ok: bool\n"
@@ -708,32 +600,25 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         (root / "assembly/receipt.py").write_text(
             "def read(rt: RuntimeContainer):\n    return rt.service.read().get('ok')\n"
         )
-        (root / "boxes/observer_ui/private.py").touch()
+        (root / "bbx-observer/private.py").touch()
         findings = check_handoff_contracts.scan_repository(root)
         expected = {
             "assembly/container.py": "SamplePort.undeclared",
             "assembly/read.py": "worktree_occ",
             "assembly/receipt.py": "typed receipt ReadReceipt",
-            "boxes/observer_ui/private.py": "zero Python",
+            "bbx-observer/private.py": "zero Python",
         }
         self.assertCountEqual([issue.file for issue in findings], expected)
         for issue in findings:
             self.assertIn(expected[issue.file], issue.invariant)
 
-    def test_hi_s9_isolated_release_sidecar_and_candidate_review_turns(self):
+    def test_hi_s9_isolated_release_and_candidate_review_turns(self):
         # Always build from this source tree, including when the suite shares a prebuilt release.
         snapshot = self.enterContext(release_snapshot())
-        observer = snapshot / "bbx-observer"
-        self.assertEqual(list(observer.rglob("*.py")), [])
         runtime = snapshot / "bbx-runtime"
         template = snapshot / "bbx-conductor/prompts/CODE_REVIEW_PROMPT.md"
-        for path in (snapshot, runtime / "bin/bbx", observer / "sidecars/bbx_observer/core.mjs", template):
+        for path in (snapshot, runtime / "bin/bbx", template):
             self.assertFalse(path.stat().st_mode & 0o222, path)
-        event = self.event(self.repo)
-        status, live = self.sidecar(snapshot, self.repo)
-        self.assertEqual([row["event_id"] for row in status["events"]], [event])
-        self.assertTrue(live["ok"], live)
-        self.assertIs(live["pool"]["running"], False)
 
         # The interpreter has no checkout on sys.path. Capture the actual TurnRequest at the model boundary.
         script = """

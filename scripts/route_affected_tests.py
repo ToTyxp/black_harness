@@ -33,9 +33,7 @@ RELEASE_INPUTS = {
     "review-policy.json",
     "contracts/ports/review_contract.py", "contracts/policies/review_policy.py",
     "vocab/protocol.py", "contracts/primitives/runtime_env.py",
-    "contracts/cli/receipt_contract.py", "contracts/ports/observer_contract.py",
-    "scripts/gen_observer_projection.py",
-    "boxes/observer_ui/sidecars/bbx_observer/observer_projection.generated.mjs",
+    "contracts/cli/receipt_contract.py",
     "assembly/build_release.py",
     "assembly/bbx_mcp.py",
     "assembly/runtime_hook.py",
@@ -61,8 +59,9 @@ ARCHIVED_NOTES = ".agents/notes/archived"
 HISTORY_FILES = {ARCHIVED_NOTES, "scripts/checks/docs_history.py"}
 CORE_FILES = {"Makefile", "doc-budgets.json"}
 CORE_PREFIXES = ("vocab/", "contracts/", "assembly/", "scripts/", "tests/")
-# The handoff scenarios exercise both execution boxes and their UI and ledger consumers.
+# The handoff scenarios exercise both execution boxes and their ledger consumers.
 HANDOFF_ASSEMBLY = ("test_handoff_integrity_scenarios",)
+OBSERVER_TEST = "tests/assembly/test_observer_subproject.py"
 CORE_ASSEMBLY = (
     *HANDOFF_ASSEMBLY,
     "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_branch_delivery",
@@ -85,14 +84,14 @@ BOX_TESTS = {
             "test_occ_merge_cleanup", "test_occ_parallel_rounds", "test_occ_plan_tree", "test_occ_rebase_recast",
             "test_occ_rebase_target", "test_occ_recovery", "test_occ_reverify", "test_occ_stage_recovery",
             "test_occ_verifier", "test_codex_runner", "test_job_host", "test_cleanroom_fences", "test_port_conformance",
-            "test_vocab_protocol", "test_runtime_env", "test_receipt_contract", "test_observer_projection",
+            "test_vocab_protocol", "test_runtime_env", "test_receipt_contract",
         ),
         CORE_ASSEMBLY,
     ),
     "codex_runner": (
         ("test_codex_runner", "test_codex_runner_catalog", "test_codex_runner_deadlines", "test_codex_runner_turns",
          "test_job_host", "test_codex_protocol_schema", "test_port_conformance", "test_cleanroom_fences",
-         "test_runtime_env", "test_vocab_protocol", "test_observer_projection"),
+         "test_runtime_env", "test_vocab_protocol"),
         CORE_ASSEMBLY,
     ),
     "security_guard": (
@@ -101,7 +100,7 @@ BOX_TESTS = {
         CORE_ASSEMBLY,
     ),
     "fact_ledger": (
-        ("test_fact_ledger", "test_agy_meter", "test_cleanroom_fences", "test_runtime_env", "test_observer_projection"),
+        ("test_fact_ledger", "test_agy_meter", "test_cleanroom_fences", "test_runtime_env"),
         (
             *HANDOFF_ASSEMBLY,
             "test_assembly_batch_smoke", "test_assembly_blocked_recovery", "test_assembly_handoff",
@@ -112,10 +111,6 @@ BOX_TESTS = {
         ("test_conductor_and_observer", "test_agy_relay", "test_review_engine", "test_cleanroom_fences"),
         ("test_assembly_branch_review", "test_assembly_hooks_and_observer", "test_codex_hook", "test_lead",
          "test_wave_a_plan_tree_review2", *HANDOFF_ASSEMBLY),
-    ),
-    "observer_ui": (
-        ("test_conductor_and_observer", "test_cleanroom_fences", "test_observer_projection"),
-        ("test_assembly_hooks_and_observer", "test_assembly_observer_ledger", *HANDOFF_ASSEMBLY),
     ),
 }
 DIFF_OPTIONS = (
@@ -207,6 +202,10 @@ def _test_module(path):
     return path.removesuffix(".py").replace("/", ".")
 
 
+def _observer_path(path):
+    return path.startswith("bbx-observer/") or path == OBSERVER_TEST
+
+
 def _select_route(root, base, paths, removed):
     history = any(path in HISTORY_FILES or path.startswith(ARCHIVED_NOTES + "/") for path in paths)
 
@@ -217,12 +216,15 @@ def _select_route(root, base, paths, removed):
         if path.startswith("tests/") and (path in removed or not (root / path).is_file()):
             return Route("release-full", base, paths, history, f"deleted or missing test path {path!r}")
 
+    observer = False
     boxes = set()
     core_reason = ""
     for path in paths:
         if path in DOC_FILES or (path.startswith(DOC_PREFIXES) and path.lower().endswith(".md")):
             continue
-        if path.startswith("boxes/"):
+        if _observer_path(path):
+            observer = True
+        elif path.startswith("boxes/"):
             parts = path.split("/", 2)
             if len(parts) == 3 and parts[1] in BOX_TESTS:
                 boxes.add(parts[1])
@@ -233,7 +235,9 @@ def _select_route(root, base, paths, removed):
         else:
             return Route("release-full", base, paths, history, f"unmapped path {path!r}")
 
-    if core_reason or len(boxes) > 1:
+    if observer and not boxes and not core_reason:
+        return Route("box-local", base, paths, history, "observer subproject", (_test_module(OBSERVER_TEST),))
+    if core_reason or len(boxes) > 1 or observer:
         return Route("core-full", base, paths, history, core_reason or "changes span multiple boxes")
     if boxes:
         box = boxes.pop()
@@ -316,6 +320,14 @@ def run_route(root, route):
 
     if route.tier == "docs-only":
         return 0
+    if any(map(_observer_path, route.paths)):
+        tests = sorted((root / "bbx-observer/tests").glob("*.test.mjs"))
+        if not tests:
+            print("No bbx-observer Node tests found", file=sys.stderr)
+            return 1
+        result = subprocess.run(["node", "--test", *map(str, tests)], cwd=root)
+        if result.returncode:
+            return result.returncode
     args = list(route.modules or TEST_DIRECTORIES)
     if route.tier == "core-full":
         args.extend(("--exclude-modules", ",".join(CORE_EXCLUDE_MODULES)))

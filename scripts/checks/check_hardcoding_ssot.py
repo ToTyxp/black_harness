@@ -179,10 +179,14 @@ def _js_token(match):
     return token + "\n" * match[0].count("\n")
 
 
+def _observer_script(file):
+    return file.startswith("bbx-observer/") and (file.endswith((".js", ".mjs", ".cjs")) or "/bin/" in file)
+
+
 def findings(file, source):
     if file.endswith(".py") or ("/hooks/" in file and source.startswith("#!") and "python" in source.splitlines()[0]):
         yield from _python_findings(file, source)
-    elif file.startswith("boxes/observer_ui/") and file.endswith((".js", ".mjs", ".cjs")):
+    elif _observer_script(file):
         code = _JS_TOKENS.sub(_js_token, source)
         for pattern, message in ((_EMPTY_CATCH, "empty observer catch"), (_RAW_DIAGNOSTIC, "raw observer diagnostic")):
             for match in pattern.finditer(code):
@@ -190,7 +194,20 @@ def findings(file, source):
 
 
 def scan_repository(root):
-    return scan_sources(root, findings)
+    issues = scan_sources(root, findings)
+    observer = root / "bbx-observer"
+    if observer.is_dir() and not observer.is_symlink():
+        for path in sorted(observer.rglob("*")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            file = path.relative_to(root).as_posix()
+            if not _observer_script(file):
+                continue
+            try:
+                issues.extend(findings(file, path.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as exc:
+                issues.append(Finding(file, 1, f"cannot scan source ({exc})", "repair the source and rerun"))
+    return issues
 
 
 def main(argv=None):

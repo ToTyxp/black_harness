@@ -1,4 +1,4 @@
-"""Export and verify immutable chmod a-w three-plugin V10 release snapshots."""
+"""Export and verify immutable chmod a-w two-plugin V10 release snapshots."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.primitives.schema import str_tuple
 from vocab import BbxError, parse_commit_oid
 
-BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
+BUNDLES = ("bbx-runtime", "bbx-conductor")
 RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger", "review_engine", "agy_relay")
 RUNTIME_MODULES = (
     "__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "bbx_job_host.py", "runtime_hook.py",
@@ -202,7 +202,7 @@ def build_release_snapshot(
                     raise BbxError(
                         "release",
                         "LEGACY_POSTHOC_SOURCE",
-                        f"Refusing to build three-bundle release from legacy post-hoc tree ({relative})",
+                        f"Refusing to build two-bundle release from legacy post-hoc tree ({relative})",
                     )
 
             staging_dir = releases_dir / f".staging-{oid}-{os.getpid()}"
@@ -267,9 +267,6 @@ def build_release_snapshot(
                 cd_dir = staging_dir / "bbx-conductor"
                 _copy_clean_tree(src_root / "boxes" / "conductor", cd_dir)
 
-                ob_dir = staging_dir / "bbx-observer"
-                _copy_clean_tree(src_root / "boxes" / "observer_ui", ob_dir)
-
                 _freeze_readonly_recursive(staging_dir, executables)
                 validate_release_snapshot(staging_dir)
                 os.rename(staging_dir, final_dir)
@@ -315,10 +312,17 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
     for relative in RETIRED_POSTHOC_SNAPSHOT_PATHS:
         if os.path.lexists(root / relative):
             raise ValueError(f"Retired post-hoc release entry: {relative}")
-    for bundle in BUNDLES:
+    # Only rollback accepts the historical sidecar and its runtime contract.
+    legacy = rollback and os.path.lexists(root / "bbx-observer")
+    bundles = (*BUNDLES, "bbx-observer") if legacy else BUNDLES
+    for bundle in bundles:
         bdir = root / bundle
         if bdir.is_symlink() or not bdir.is_dir():
             raise ValueError(f"Missing release bundle directory: {bundle}")
+
+    for entry in root.iterdir():
+        if entry.name not in bundles:
+            raise ValueError(f"Unexpected release entry: {entry.name}")
 
     for dirpath, dirnames, filenames in os.walk(root):
         for entry in (Path(dirpath), *(Path(dirpath) / n for n in dirnames + filenames)):
@@ -347,12 +351,22 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         if not (runtime / relative).is_file():
             raise ValueError(f"Missing release file: bbx-runtime/{relative}")
 
-    for bundle in ("bbx-conductor", "bbx-observer"):
+    for bundle in bundles[1:]:
         if any((root / bundle).rglob("*.py")):
             raise ValueError(f"{bundle} snapshot must contain zero Python files")
+    observer_contract = "bbx-runtime/contracts/ports/observer_contract.py"
+    if not legacy and os.path.lexists(root / observer_contract):
+        raise ValueError(f"Unexpected release file: {observer_contract}")
+    legacy_files = (
+        observer_contract, "bbx-observer/plugin.json",
+        *(f"bbx-observer/sidecars/bbx_observer/{name}" for name in (
+            "sidecar.json", "core.mjs", "main.mjs", "app.js", "styles.css", "index.html",
+            "observer_projection.generated.mjs",
+        )),
+    ) if legacy else ()
     for relative in (
+        *legacy_files,
         "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
-        "bbx-observer/sidecars/bbx_observer/observer_projection.generated.mjs",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
             "source_metrics.py",
@@ -361,7 +375,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
             "__init__.py", "policies/__init__.py", "ports/__init__.py", "cli/__init__.py",
             "ports/lead_contract.py", "ports/ledger_contract.py", "ports/runner_contract.py",
             "ports/worktree_contract.py", "cli/cli_contract.py", "cli/_cli_grammar.py",
-            "cli/_cli_options.py", "cli/_cli_mcp.py", "cli/receipt_contract.py", "ports/observer_contract.py",
+            "cli/_cli_options.py", "cli/_cli_mcp.py", "cli/receipt_contract.py",
         )),
         *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
         *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
 import os
 from pathlib import Path
@@ -14,9 +13,7 @@ from unittest.mock import patch
 from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
-from contracts.ports.ledger_contract import ObserverLedgerSnapshot
-from contracts.ports.runner_contract import PoolLivePublic, TurnRequest, TurnResult
-from contracts.ports.worktree_contract import ObserverWorktreeStatus
+from contracts.ports.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
 from tests.assembly.test_assembly_branch_review import review_for_merge
@@ -24,23 +21,17 @@ from tests.contracts._occ_test_base import complete
 
 
 class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
-    def test_snapshot_sidecar_reads_runtime_without_creating_state(self) -> None:
-        core = self.snap_a / "bbx-observer/sidecars/bbx_observer/core.mjs"
-        env = {**os.environ, "HOME": str(self.home), "BBX_RUNTIME_BIN": str(self.bbx_bin),
-               "BBX_CONFIG_DIR": str(self.cfg_dir), "BBX_LOG_DIR": str(self.log_dir)}
-        script = """
-const { handleStatus, handlePoolLive } = await import(process.argv[1]);
-console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }), await handlePoolLive()]));
-"""
-        status, pool = json.loads(subprocess.check_output(
-            ["node", "--input-type=module", "-e", script, core.as_uri(), self.tmp.as_uri()],
-            env=env, text=True, timeout=15,
-        ))
-        public = {**asdict(ObserverWorktreeStatus()), **asdict(ObserverLedgerSnapshot())}
-        self.assertEqual(status, {"ok": True, "status": json.loads(json.dumps(public))})
-        self.assertEqual(pool, {"ok": True, "pool": json.loads(json.dumps(asdict(PoolLivePublic(False))))})
-        for directory in (self.cfg_dir, self.log_dir):
-            self.assertEqual(list(directory.iterdir()), [])
+    def test_status_rejects_observer_options(self) -> None:
+        env = {**os.environ, "HOME": str(self.home), "BBX_CONFIG_DIR": str(self.cfg_dir),
+               "BBX_LOG_DIR": str(self.log_dir)}
+        for option in ("--observer", "--observer-detail"):
+            with self.subTest(option=option):
+                result = subprocess.run([self.bbx_bin, "status", option], env=env,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertEqual(json.loads(result.stdout)["code"], "INVALID_ARGUMENTS")
+        self.assertEqual([row["action"] for row in ledger_rows(self.log_dir)], ["cli_rejected"] * 2)
+        self.assertEqual(list(self.cfg_dir.iterdir()), [])
 
     def test_post_tool_truncated_failure_records_one_error_for_registered_receipt(self) -> None:
         rt = self.runtime
@@ -270,7 +261,7 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
                 self.assertIn(reply["reason"], rows[-1]["local_only"]["raw_diag"])
                 before = rows
 
-    def test_headless_exec_wrapper_stripping_zero_event_polling_and_observer(self) -> None:
+    def test_headless_exec_wrapper_stripping_zero_event_polling(self) -> None:
         repo = self.tmp / "exec-repo"
         self.init_repo(repo)
         prompt_text = "COW_MUTATE_PROBE please inspect."
@@ -342,18 +333,9 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
         self.assertEqual((code, failed_probe["ok"], failed_probe["proxy_ok"]), (1, False, False))
         self.assertIn("ledger_stats", failed_probe)
 
-        # Compare workspace and global events after a hook anomaly.
+        # A hook anomaly appends an event.
         self._run_hook("PreToolUse", "")
         self.assertGreater(_events_bytes(), bytes_after_exec)
-
-        before = _events_bytes()
-        code, scoped = self._run_bbx("status", str(repo), "--observer")
-        self.assertEqual(code, 0, scoped)
-        self.assertEqual(len(scoped["events"]), 1)
-        code, overview = self._run_bbx("status", "--observer")
-        self.assertEqual(code, 0, overview)
-        self.assertGreaterEqual(len(overview["events"]), 2)
-        self.assertEqual(_events_bytes(), before)
 
     def test_pre_tool_use_allows_host_subagent_pipelines_and_blocks_bbx_mutations(self) -> None:
         rt = self.runtime

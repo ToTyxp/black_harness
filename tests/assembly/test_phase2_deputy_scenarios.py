@@ -508,7 +508,7 @@ class DeputyScenarios(RuntimeTestBase):
                                           request_id=deputy["request_id"], attempt_id=deputy["attempt_id"])
         pending, = blocked["open_child_leases"]
         self.assertEqual((pending["lease_id"], pending["state"]), (deputy["lease_id"], "UNKNOWN"))
-        summary, = self.cli("status", "--observer")["delegations"]
+        summary, = self.status(TRUNK)["delegations"]
         self.assertEqual((summary["state"], summary["open_child_leases"], summary["unknown_child_leases"]),
                          ("ACTIVE", 1, 1))
         with patch.object(self.runtime.runner, "run_turn") as model:

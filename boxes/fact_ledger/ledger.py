@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import fields
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
-import subprocess
-from typing import get_args, get_type_hints
 from uuid import uuid4
 
 from contracts.ports.ledger_contract import (
@@ -20,8 +17,6 @@ from contracts.ports.ledger_contract import (
     VALID_COMPONENTS,
     VALID_PROVIDERS,
 )
-from contracts.ports.observer_contract import ObserverEvent, ObserverLedgerSnapshot, ObserverUsage
-from contracts.primitives.runtime_env import clean_git_env
 from vocab import BbxError, EventId
 
 from ._index import find_key, refresh_keys
@@ -38,56 +33,6 @@ def _repo_hash(repo: str) -> str:
         return "unknown"
     target = os.path.realpath(repo) if os.path.exists(repo) else repo
     return "repo_" + _digest(target)[:12]
-
-
-_EVENT_HINTS = get_type_hints(ObserverEvent)
-_EVENT_FIELDS = {
-    field.name: tuple(kind for kind in get_args(_EVENT_HINTS[field.name]) if kind is not type(None))
-    for field in fields(ObserverEvent)
-}
-_TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
-
-
-def _observer_hashes(repo: str) -> set[str]:
-    if not repo:
-        return set()
-    workspace = Path(repo).expanduser().resolve()
-    hashes = {_repo_hash(str(workspace))}
-    metadata = workspace / ".git"
-    if metadata.is_file() and not metadata.is_symlink():
-        env = clean_git_env()
-        env["GIT_OPTIONAL_LOCKS"] = "0"
-        result = subprocess.run(
-            ["git", "-C", str(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, timeout=3, env=env,
-        )
-        common = Path(os.fsdecode(result.stdout).removesuffix("\n"))
-        if result.returncode == 0 and common.name == ".git":
-            hashes.add(_repo_hash(str(common.parent)))
-    return hashes
-
-
-def _total(samples: list[dict], field: str) -> int | None:
-    # A partial sum would understate usage when a response lacks this measurement.
-    values = [item.get(field) for item in samples]
-    return sum(values) if all(type(v) is int and v >= 0 for v in values) else None
-
-
-def _usage(events: list[dict]) -> Iterator[ObserverUsage]:
-    for provider, actions in (("codex", ("turn_complete", "turn_failed")), ("agy", ("agy_response",))):
-        samples = [event for event in events if event.get("provider") == provider
-                   and event.get("action") in actions]
-        if not samples:
-            continue
-        row = {"provider": provider, "count": len(samples)}
-        metrics = [event["metrics"] if isinstance(event.get("metrics"), dict) else {} for event in samples]
-        for field in _TOKEN_FIELDS:
-            row[field] = _total(metrics, field)
-        if provider == "agy":
-            row["duration_ms"] = _total(metrics, "response_duration_ms")
-        else:
-            row["duration_ms"] = _total(samples, "duration_ms")
-        yield ObserverUsage(**row)
 
 
 def _records(dir_fd: int) -> Iterator[tuple[str, dict]]:
@@ -194,41 +139,6 @@ class FactLedger:
             return False
         with events_directory(self._log_dir) as dir_fd:
             return dir_fd is not None and _find_preflight(dir_fd, preflight_event_id) is not None
-
-    def observer_snapshot(self, repo: str = "", *, limit: int = 20) -> ObserverLedgerSnapshot:
-        """Read newest matching events and count malformed complete rows in scanned journals."""
-        if not 1 <= limit <= 100:
-            raise ValueError("limit must be between 1 and 100")
-        hashes = _observer_hashes(repo)
-        recent = []
-        corrupt = 0
-
-        def count_corrupt(count: int) -> None:
-            nonlocal corrupt
-            corrupt += count
-
-        with events_directory(self._log_dir) as dir_fd:
-            if dir_fd is None:
-                return ObserverLedgerSnapshot()
-            for name in reversed(list(daily_files(dir_fd))):
-                matches = deque(maxlen=limit - len(recent))
-                with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-                    for record in read_records(stream, on_corrupt=count_corrupt):
-                        if not isinstance(record.get("repo_hash"), str):
-                            corrupt += 1
-                            continue
-                        if not hashes or record["repo_hash"] in hashes:
-                            matches.append(record)
-                recent.extend(reversed(matches))
-                if len(recent) == limit:
-                    break
-        events = tuple(
-            ObserverEvent(**{
-                key: row[key] for key, kinds in _EVENT_FIELDS.items() if type(row.get(key)) in kinds
-            })
-            for row in recent
-        )
-        return ObserverLedgerSnapshot(events, tuple(_usage(recent)), corrupt)
 
     def summarize_recent(self, *, workspace: str = "", limit: int = 50) -> LedgerStatsSummary:
         """Summarize retained matching events and return up to limit recent anomalies."""
