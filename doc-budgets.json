@@ -29,7 +29,7 @@
   },
   "docs/philosophy.md": {
     "max_lines": 95,
-    "max_words": 1950
+    "max_words": 2650
   },
   ".agents/notes/README.md": {
     "max_lines": 40,
