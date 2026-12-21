@@ -132,6 +132,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         if snapshot.merged_verified_sha:
             raise BbxError("batch-init", "BRANCH_INSTANCE_SEALED", target)
         run = {
+            "created_at": _records.utc_now(),
             "run_id": run_id, "target_ref": target, "goal": snapshot.contract.goal or goal,
             "requested_goal": goal, "base_sha": base, "instance_id": snapshot.instance_id,
             "contract_version": snapshot.contract_version,

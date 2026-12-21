@@ -1,6 +1,7 @@
 """Read-only branch snapshots, delegation bindings and authoritative write scopes."""
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -25,6 +26,23 @@ _DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
 
 # A delegated instance must resolve its lease even after revocation.
 _CHILD_INSTANCE_PREFIX = "inst_dep_"
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class StoredDelegation(DelegationLease):
+    """Derive disk timestamps from the same lease transition, including journal recovery."""
+
+    created_at: str = field(init=False)
+    ended_at: str | None = field(init=False)
+
+    def __post_init__(self):
+        end = None if self.state == "ACTIVE" else datetime.fromtimestamp(self.updated_ts, timezone.utc).isoformat()
+        object.__setattr__(self, "created_at", datetime.fromtimestamp(self.created_ts, timezone.utc).isoformat())
+        object.__setattr__(self, "ended_at", end)
 
 
 class InstanceRecord(NamedTuple):
@@ -65,8 +83,9 @@ def decode(record):
     try:
         if not all(isinstance(record[key], list) for key in ("write_scope", "protect", "dirty_paths", "read_pins")):
             raise ValueError("Invalid delegation arrays")
-        lease = DelegationLease(**{
-            **record, "read_pins": tuple(ReadPin(**pin) for pin in record["read_pins"]),
+        lease = StoredDelegation(**{
+            **{k: v for k, v in record.items() if k not in ("created_at", "ended_at")},
+            "read_pins": tuple(ReadPin(**pin) for pin in record["read_pins"]),
             **{key: tuple(record[key]) for key in ("write_scope", "protect", "dirty_paths")},
         })
         if (lease.state not in ("ACTIVE", "ABORTED", "ESCALATED", "ABSORBED")
@@ -81,7 +100,7 @@ def decode(record):
         compile_scope(lease.write_scope)
         scope_patterns(lease.protect)
         return lease
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise BbxError("state", "BAD_DELEGATION", str(exc)) from exc
 
 

@@ -1,6 +1,7 @@
 """Merge cleanup preserves dirty, locked, and open worktrees."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import unittest
@@ -15,6 +16,79 @@ from vocab import BbxError
 
 
 class OccMergeCleanupExam(OccTestBase):
+    def assert_utc_order(self, *timestamps):
+        times = [datetime.fromisoformat(value) for value in timestamps]
+        self.assertTrue(all(t.tzinfo == timezone.utc for t in times))
+        self.assertEqual(times, sorted(times))
+
+    def test_failed_worker_persists_round_interval(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={}),
+              patch.object(_jj_backend, "inspect_worker_binding", side_effect=BbxError("preflight", "NO_WORKER"))):
+            self.init(engine, "one")
+            result = engine.run_slice(self.repo, "batch", "one")
+        self.assertFalse(result["ok"])
+        run = self.repo_state.run("batch")
+        attempt, = run["slices"]["one"]["rounds"]
+        self.assertEqual(attempt["state"], "finished")
+        self.assert_utc_order(run["created_at"], attempt["started_at"], attempt["ended_at"])
+
+    def test_merge_main_keeps_each_review_history_across_resets_without_cleanup(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Deliver", gate="test -f base.txt", agy_session_dir=str(self.root))
+        state = self.repo_state
+        receipts = {}
+        for index in range(3):
+            snapshot = engine.branch_configure(self.repo, "delivery", contract, reset=index > 0)
+            opened, = state.records("instances")
+            created = opened["gate_evidence"]["created_at"]
+            reviews = [self.approve_delivery(engine) for _ in range(index + 1)]
+            receipt = engine.merge_main(self.repo, "delivery", self.base)
+            stored = json.loads(Path(receipt.merge_record).read_bytes())
+            sealed, = state.records("instances")
+            self.assertEqual(stored["created_at"], created)
+            self.assertEqual(stored["merged_at"], sealed["gate_evidence"]["ended_at"])
+            self.assertEqual([row["out_path"] for row in stored["reviews"]], [r.out_path for r in reviews])
+            for row in stored["reviews"]:
+                self.assertEqual(row["reviewed_sha"], self.base)
+                self.assert_utc_order(created, row["started_at"], row["ended_at"], stored["merged_at"])
+            receipts[snapshot.instance_id] = stored
+        self.assertEqual(len(receipts), 3)
+        self.assertEqual({row["instance_id"]: row for row in state.records("merges")}, receipts)
+
+    def test_child_cleanup_keeps_instance_and_delegation_metadata(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        gate = "test -f base.txt"
+        parent = engine.branch_configure(self.repo, "plan", BranchContract(goal="Plan", gate=gate))
+        state = self.repo_state
+        for delegated in (False, True):
+            if delegated:
+                opened = engine.open_delegation(self.repo, branch="plan", deputy_id="api", allow=["src/**"],
+                                                gate=gate, goal="Deliver")
+                branch, key = opened["child_branch"], opened["delegation_id"]
+                active, = state.records("delegations")
+                self.assertIsNone(active["ended_at"])
+            else:
+                branch, key = "leaf", None
+                engine.branch_configure(self.repo, branch, BranchContract(goal="Deliver", gate=gate,
+                                                                          base_ref=parent.target_ref))
+            child = engine.resolve_child_worktree(self.repo, branch).child_wt
+            snapshot = engine.active_branch(self.repo, branch)
+            path = _delivery._instance_path(state, snapshot.target_ref)
+            created = json.loads(path.read_bytes())["gate_evidence"]["created_at"]
+            receipt = engine.merge_branch(self.repo, branch, self.base, cleanup=True)
+            self.assertFalse(path.exists())
+            self.assertFalse(child.exists())
+            stored = json.loads(Path(receipt.merge_record).read_bytes())
+            self.assertEqual((stored["child_wt"], stored["created_at"], stored["base_ref"], stored["delegation_id"]),
+                             (str(child), created, parent.target_ref, key))
+            self.assert_utc_order(created, stored["merged_at"])
+            if delegated:
+                closed, = state.records("delegations")
+                self.assertEqual(closed["created_at"], active["created_at"])
+                self.assert_utc_order(closed["created_at"], created, stored["merged_at"], closed["ended_at"])
+
     def test_merge_cleanup_rejects_dirty_child_before_advancing_main(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract())

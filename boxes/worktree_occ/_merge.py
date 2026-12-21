@@ -17,8 +17,8 @@ from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
 from ._delivery import (
     _branch_runs, _clean_child_checkout, _finish_landing, _finish_merge, _included_pending_merges,
-    _merge_owner, _read_merge, _unsealed_branch, child_ref, load_branch_snapshot, read_pins,
-    registered_child, save_branch_snapshot,
+    _instance_times, _merge_owner, _read_merge, _unsealed_branch, child_path, child_ref,
+    load_branch_snapshot, read_pins, registered_child, save_branch_snapshot,
 )
 from ._review import _aligned_review, _plan_sha256, review_status
 from ._state import write_json
@@ -421,14 +421,26 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
     record = {"target_ref": target, "instance_id": identity, "main_before": current,
               "main_after": after, "verified_sha": verified, "run_ids": sorted(dispositions),
               "slice_dispositions": dispositions, "dest_ref": dest_ref}
+    times = _instance_times(state, snapshot)
+    record.update(child_wt=str(child_path(state, target)), created_at=times.get("created_at"),
+                  base_ref=snapshot.contract.base_ref, delegation_id=snapshot.contract.delegation_id,
+                  merged_at=_records.utc_now())
     if subbranch:
         evidence = asdict(row)
         for field in ("changed_files", "merge_parents"):
             evidence[field] = list(evidence[field])
         record.update(parent_instance_id=parent.instance_id, merged_child=evidence, timing=timing)
+    else:
+        review_times = times.get("review_times", {})
+        record["reviews"] = []
+        for review in snapshot.reviews:
+            row = asdict(review)
+            if review.out_path in review_times:
+                interval = review_times[review.out_path]
+                row.update(started_at=interval["started_at"], ended_at=interval["ended_at"])
+            record["reviews"].append(row)
     if delegation:
-        record.update(delegation_id=delegation.delegation_id, delegation_generation=delegation.generation,
-                      takeover=takeover)
+        record.update(delegation_generation=delegation.generation, takeover=takeover)
     started = monotonic()
     g.advance(repo, dest_ref, current, after, verify=((source, verified),),
               recovering=bool(pending), require_checkout=True,

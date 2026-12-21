@@ -45,6 +45,12 @@ def _worker_policy(request, run, item):
         raise BbxError("run", "INVALID_EFFORT", str(exc)) from exc
 
 
+def _stop_attempt(attempt):
+    attempt.pop("owner_pid", None)
+    if "ended_at" not in attempt:
+        attempt["ended_at"] = _records.utc_now()
+
+
 def _check_expected_round(item, expect_round):
     number = len(item["rounds"])
     if expect_round is not None and expect_round != (number or None):
@@ -234,6 +240,7 @@ class SliceRounds:
         if not attempt.get("reason"):
             row = item["lease"]
             attempt.update(lease_id=row["lease_id"], generation=row["generation"])
+        attempt["started_at"] = _records.utc_now()
         attempt["owner_pid"] = os.getpid()
         item["rounds"].append(attempt)
         try:
@@ -326,7 +333,7 @@ class SliceRounds:
         _budget.update_usage(item, attempt)
         item["rounds"][-1] = attempt
         if finished:
-            attempt.pop("owner_pid", None)
+            _stop_attempt(attempt)
             item["head_sha"] = attempt["head_sha"]
             item["session_id"] = resumable_turn_session_id(attempt)
         leases.save_run(state, run)

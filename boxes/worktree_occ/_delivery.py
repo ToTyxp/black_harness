@@ -211,7 +211,17 @@ def stored_contract(contract):
     return record
 
 
-def save_branch_snapshot(state, snapshot):
+def _instance_times(state, snapshot):
+    previous = read_json(_instance_path(state, snapshot.target_ref))
+    if previous and previous["instance_id"] == snapshot.instance_id:
+        gate = previous.get("gate_evidence")
+        if isinstance(gate, dict) and gate.get("instance_id") == snapshot.instance_id:
+            return {key: gate[key] for key in ("created_at", "ended_at", "review_times") if key in gate}
+        return {}
+    return {"created_at": _records.utc_now()}
+
+
+def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None):
     record = asdict(snapshot)
     record["contract"] = stored_contract(snapshot.contract)
     # Older readers unpack review rows directly and ignore extra snapshot keys.
@@ -231,6 +241,16 @@ def save_branch_snapshot(state, snapshot):
         "instance_id": snapshot.instance_id, "gate": snapshot.contract.gate,
         "verified_sha": gate_sha, "contract_version": gate_version,
     } if gate_sha else {}
+    # Keep the fixed snapshot and review row shapes readable across rollback.
+    times = _instance_times(state, snapshot)
+    if review_started_at is not None:
+        times.setdefault("review_times", {})[snapshot.reviews[-1].out_path] = {
+            "started_at": review_started_at, "ended_at": _records.utc_now(),
+        }
+    if ended_at is not None:
+        times["ended_at"] = ended_at
+    record["gate_evidence"].update(times, instance_id=snapshot.instance_id,
+                                   child_wt=str(child_path(state, snapshot.target_ref)))
     path = _instance_path(state, snapshot.target_ref, create=True)
     write_json(path, record)
 
@@ -773,10 +793,13 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
             _delete_branch_snapshot(state, target)
             snapshot = None
         if snapshot and snapshot.merged_verified_sha != verified:
-            save_branch_snapshot(state, replace(snapshot, merged_verified_sha=verified))
+            save_branch_snapshot(state, replace(snapshot, merged_verified_sha=verified),
+                                 ended_at=receipt.get("merged_at"))
     if pending_path.exists():
         pending_path.unlink()
         sync_directory(path.parent)
+    for key in ("child_wt", "created_at", "base_ref", "merged_at", "reviews"):
+        receipt.pop(key, None)
     return MergeReceipt(**{
         **receipt, "merge_record": str(path), "run_ids": tuple(receipt["run_ids"]),
         "merged_child": child_merge,

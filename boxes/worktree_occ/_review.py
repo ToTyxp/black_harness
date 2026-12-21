@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -16,6 +16,7 @@ from vocab import short_branch_name, BbxError
 from . import _git as g, _lease_state as leases
 from ._clones import cow_sandbox_at
 from ._delivery import _branch_runs, branch_policy, load_branch_snapshot, registered_child, save_branch_snapshot
+from ._records import utc_now
 from ._state import directory, sync_directory, write_json
 
 
@@ -185,6 +186,11 @@ def _interval_paths(repo, base, start, end):
     return paths
 
 
+@dataclass(frozen=True)
+class _OpenReview(BranchReviewSnapshot):
+    started_at: str = field(default_factory=utc_now, compare=False)
+
+
 @contextmanager
 def open_branch_review(repo, state, target):
     with branch_policy(repo, state, target):
@@ -226,7 +232,7 @@ def open_branch_review(repo, state, target):
                         if valid and ancestor and g.ancestor(checkout, row.parent_after, prior))
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
-        yield BranchReviewSnapshot(
+        yield _OpenReview(
             short_branch_name(target), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, base_ref=base_ref,
@@ -328,7 +334,8 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             if out is not None:
                 out.parent.mkdir(parents=True, exist_ok=True)
                 write_json(out, report)
-            save_branch_snapshot(state, replace(snapshot, reviews=(*snapshot.reviews, record)))
+            save_branch_snapshot(state, replace(snapshot, reviews=(*snapshot.reviews, record)),
+                                 review_started_at=review.started_at)
         except BaseException:
             # Keep the archive if replacing the snapshot succeeded before its directory sync failed.
             _discard_review_staging(archive, committed=load_branch_snapshot(state, review.target_ref) != snapshot)

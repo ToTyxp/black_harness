@@ -15,7 +15,7 @@ from vocab import BbxError, parse_run_id, short_branch_name
 
 from . import _budget, _candidate_tree, _delivery, _git as g, _jj_backend as jj, _lease_state as leases, _verify
 from . import _records
-from ._rounds import RoundRequest, _worker_policy
+from ._rounds import RoundRequest, _stop_attempt, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
 
 
@@ -289,13 +289,13 @@ class LeaseKernel:
                     raise BbxError("lease", "LEASE_MISMATCH", sid)
                 stopped = "owner_pid" not in attempt or _host_exited(row["job_pid"])
                 if stopped:
-                    attempt.pop("owner_pid", None)
+                    _stop_attempt(attempt)
                 leases.transition(row, "ABORTED" if stopped else "UNKNOWN", reason)
                 leases.save_run(state, run)
                 return {"ok": stopped, **row}
             if row["state"] == "SUBMITTED" or _never_dispatched(run, item, row):
                 if attempt and attempt.get("lease_id") == lease_id:
-                    attempt.pop("owner_pid", None)
+                    _stop_attempt(attempt)
                 leases.transition(row, "ABORTED", reason)
                 leases.save_run(state, run)
                 return {"ok": True, **row}
@@ -327,7 +327,7 @@ class LeaseKernel:
             leases.bind(current, proof.pool_instance_id, proof.thread_id, proof.turn_id)
             leases.transition(current, "ABORTED", reason)
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
-                attempt.pop("owner_pid", None)
+                _stop_attempt(attempt)
             leases.save_run(state, run)
             return {"ok": True, **current}
 
