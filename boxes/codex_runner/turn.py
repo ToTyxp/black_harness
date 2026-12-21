@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 import math
+from pathlib import Path
 import time
 
 from contracts.ports.guard_contract import TurnSandboxPolicy
@@ -11,6 +12,8 @@ from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEF
 from contracts.ports.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, PoolBinding,
 )
+from contracts.primitives.json_strict import StrictJsonError, loads_strict
+from vocab import BbxError, parse_branch_ref, parse_slice_id, short_branch_name
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._defaults import DETACH_TIMEOUT_SEC
@@ -97,6 +100,21 @@ class BudgetRejected(ValueError):
     pass
 
 
+def _envelope_ids(role: str, prompt: str) -> tuple[str | None, str | None]:
+    """Only structured review and worker envelopes supply public identifiers."""
+    if role not in ("review", "worker"):
+        return None, None
+    try:
+        envelope = loads_strict(prompt)
+        if not isinstance(envelope, dict):
+            return None, None
+        if role == "review":
+            return short_branch_name(parse_branch_ref(envelope.get("branch"))), None
+        return None, parse_slice_id(envelope.get("slice_id"))
+    except (StrictJsonError, BbxError):
+        return None, None
+
+
 class Turn:
     def __init__(
         self,
@@ -119,6 +137,8 @@ class Turn:
         if (any(getattr(self.policy, key) != request.get(key) for key in ("role", "sandbox", "cwd", "repo", "graph_dir"))
                 or self.policy.network_access or self.policy.env_set.get("TMPDIR") != self.policy.turn_tmp):
             raise ValueError("Inconsistent Codex sandbox policy")
+        self.is_write = self.policy.sandbox == "worktree"
+        self.branch, self.slice_id = _envelope_ids(self.policy.role, request["prompt"])
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
         self.detached = asyncio.Event()
@@ -259,6 +279,8 @@ class Turn:
 
     def snapshot(self) -> dict:
         return {
+            "role": self.policy.role, "is_write": self.is_write, "repo_name": Path(self.policy.repo).name,
+            "branch": self.branch, "slice_id": self.slice_id,
             "pool_instance_id": self.pool_instance_id, "session_id": self.sid, "turn_id": self.turn_id,
             "lease_id": self.request.get("lease_id"), "generation": self.request.get("generation"),
             **self.usage.snapshot(),

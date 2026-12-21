@@ -380,7 +380,7 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         limits = replace(get_pool_policy(), max_active_turns=2, max_active_write_turns=1)
         with patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits):
-            self.pool = Pool(self.root, {}, {})
+            self.pool = Pool(self.root, {}, {}, pid=os.getpid())
         self.pool.app.reader = asyncio.get_running_loop().create_future()
         self.addCleanup(self.pool.app.reader.cancel)
         self.pool._ensure_model_catalog = AsyncMock()
@@ -433,6 +433,25 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def assert_started(self, name):
         self.assertEqual(await asyncio.wait_for(self.started.get(), 1), name)
 
+    def test_live_turn_identifiers_are_role_specific(self):
+        cwd = str(self.root)
+        prompt = '{"branch":"feat/demo","slice_id":"one"}'
+        for role, sandbox, branch, slice_id in (
+            ("worker", "worktree", None, "one"),
+            ("review", "cow", "feat/demo", None),
+            ("exec", "readonly", None, None),
+        ):
+            with self.subTest(role=role):
+                request = TurnRequest(cwd, cwd, prompt, role=role, sandbox=sandbox)
+                policy = sandbox_policy(TurnSandboxRequest(role, sandbox, cwd, cwd, profile_name="bbx_turn_test"))
+                turn = Turn(self.pool.app, {**_request(request), "sandbox_policy": policy.to_dict()}, Mock(), Mock())
+                snapshot = turn.snapshot()
+                self.assertEqual((snapshot["role"], snapshot["sandbox"], snapshot["is_write"]),
+                                 (role, sandbox, role == "worker"))
+                self.assertEqual((snapshot["branch"], snapshot["slice_id"], snapshot["repo_name"]),
+                                 (branch, slice_id, self.root.name))
+                self.assertNotIn("prompt", snapshot)
+
     async def test_write_limit_allows_reads_and_total_limit_preserves_fifo(self):
         first, _ = await self.submit("first")
         await self.assert_started("first")
@@ -441,6 +460,10 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         read, _ = await self.submit("read", write=False)
         await self.assert_started("read")
         extra, _ = await self.submit("extra", write=False)
+        status = self.pool.status()
+        self.assertEqual((status["max_active_turns"], status["max_active_write_turns"]), (2, 1))
+        self.assertEqual((status["active_write_turns"], status["active_read_turns"]), (1, 1))
+        self.assertEqual((status["queued_write_turns"], status["queued_read_turns"]), (2, 1))
         self.release["first"].set()
         await self.assert_started("second")
         self.release["read"].set()
@@ -450,6 +473,9 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.release["third"].set()
         self.release["extra"].set()
         await asyncio.gather(first, second, third, read, extra)
+        status = self.pool.status()
+        self.assertEqual((status["active_write_turns"], status["active_read_turns"],
+                          status["queued_write_turns"], status["queued_read_turns"]), (0, 0, 0, 0))
 
     async def test_write_slot_held_until_detach_finishes(self):
         detaching = asyncio.Event()

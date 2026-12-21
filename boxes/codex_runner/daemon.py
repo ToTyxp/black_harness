@@ -231,12 +231,18 @@ class Pool(PoolCatalog):
 
     def status(self) -> dict:
         live = [turn.snapshot() for turn in self.turns]
+        active_writes = sum(self._slots.values())
+        queued_writes = sum(self._waiting.values())
         latest = max(self.turns, key=lambda turn: turn.usage.last_updated, default=None)
         metrics = latest.usage.snapshot() if latest and latest.usage.last_updated else self.recent
         return {
             "running": True, "stopping": self.stopping, "pool_instance_id": self.pool_instance_id,
             "pid": self.app.process.pid if self.pid is None else self.pid, **self.identity,
             "active_turns": len(live), "live_turns": live,
+            "max_active_turns": self._limits.max_active_turns,
+            "max_active_write_turns": self._limits.max_active_write_turns,
+            "active_write_turns": active_writes, "active_read_turns": len(self._slots) - active_writes,
+            "queued_write_turns": queued_writes, "queued_read_turns": len(self._waiting) - queued_writes,
             "recent_tok_per_sec": metrics.get("tok_per_sec"), "cache_hit_rate": metrics.get("cache_hit_rate"),
         }
 
@@ -334,7 +340,7 @@ class Pool(PoolCatalog):
             return turn.result(TEMP_FAILURE_EXIT_CODE, "pool_draining")
         replies = asyncio.create_task(connection.receive())
         ready = pending.ready
-        self._waiting[ready] = turn_request.get("sandbox") == "worktree"
+        self._waiting[ready] = turn.is_write
         try:
             self._admit_waiters()
             await asyncio.wait((ready, replies, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
