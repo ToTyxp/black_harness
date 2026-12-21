@@ -477,24 +477,29 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                                      "--goal", goal)["child_wt"])
         (child / "feature.txt").write_text("feature\n", encoding="utf-8")
         git(child, "add", "feature.txt")
-        git(child, "commit", "-m", "Deliver feature")
-        with patch.object(rt.runner, "run_turn", return_value=PASS) as model:
-            child_review = self._local_bbx(rt, "review", *child_args, "--multi-agent")
-        request = model.call_args.args[0]
-        self.assertTrue(request.multi_agent)
-        self.assertEqual(child_review["review_mode"], "subbranch")
-        objective = json.loads(request.prompt)["objective"]
-        self.assertEqual((objective["branch_goal"], objective["plan"], objective["plan_role"]),
-                         (goal, str(plan), "background_only"))
-        merged = self._local_bbx(rt, "merge-branch", str(repo), "feat/tree--child", child_review["reviewed_sha"])
-        self.assertIs(merged["merged_child"]["review_passed"], True)
-        self.assertEqual(merged["merged_child"]["parent_plan_sha256"], sha256(original).hexdigest())
+        head = commit(child, "-m", "Deliver feature")
+        export = self.tmp / "child-review.json"
+        with (patch.object(rt.occ, "verify_checkout") as gate,
+              patch.object(rt.runner, "run_turn") as model,
+              patch.object(rt.occ, "commit_branch_review") as archive):
+            denied = self._local_bbx(rt, "review", *child_args, "--multi-agent", "--out", str(export), expected_code=2)
+            self.assertEqual(denied["code"], "SUBBRANCH_REVIEW_DISALLOWED")
+            gate.assert_not_called()
+            model.assert_not_called()
+            archive.assert_not_called()
+        self.assertFalse(export.exists())
+        self.assertFalse((self.tmp / "bbx-reviews").exists())
+        self.assertEqual(rt.occ.active_branch(repo, "feat/tree--child").reviews, ())
+        merged = self._local_bbx(rt, "merge-branch", str(repo), "feat/tree--child", head)
+        self.assertEqual(merged["merged_child"]["verified_sha"], head)
 
         with patch.object(rt.runner, "run_turn", return_value=PASS) as run:
-            aggregate = self._local_bbx(rt, "review", *trunk_args)
+            aggregate = self._local_bbx(rt, "review", *trunk_args, "--multi-agent")
             run.assert_called_once()
         envelope = json.loads(run.call_args.args[0].prompt)
-        self.assertEqual(aggregate["review_mode"], "trunk_seam")
+        self.assertTrue(run.call_args.args[0].multi_agent)
+        self.assertEqual(aggregate["review_mode"], "trunk_final")
+        self.assertEqual(aggregate["merged_child_count"], 1)
         self.assertFalse(aggregate["gate_only_refresh"])
         self.assertEqual(envelope["objective"]["plan"], str(plan))
         self.assertEqual(envelope["objective"]["plan_role"], "primary")
@@ -547,21 +552,23 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         trunk = self._local_bbx(rt, "branch", *trunk_args, "--plan", str(plan), "--gate", "test -s feature.txt")
         child = Path(self._local_bbx(rt, "branch", str(repo), "--branch", child_branch, "--base", "feat/tree",
                                      "--goal", "Deliver feature.txt", "--gate", "test -s feature.txt")["child_wt"])
+        incomplete = commit(child, "--allow-empty", "-m", "Missing feature")
+        with patch.object(rt.runner, "run_turn") as model:
+            denied = self._local_bbx(rt, "merge-branch", str(repo), child_branch, incomplete, expected_code=1)
+            self.assertEqual(denied["code"], "CHILD_GATE_FAILED")
+            self.assertEqual(denied["gate_result"]["command"], "test -s feature.txt")
+            model.assert_not_called()
+        self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout, git(repo, "rev-parse", "main").stdout)
         (child / "feature.txt").write_text("feature\n", encoding="utf-8")
         git(child, "add", "feature.txt")
         head = commit(child, "-m", "Deliver feature")
-        child_review = review_for_merge(self, repo, child_branch, head)
-        self.assertEqual(child_review["parent_instance_id"], trunk["instance_id"])
-        self.assertEqual(child_review["parent_contract_version"], trunk["contract_version"])
-        self.assertEqual(child_review["parent_plan_sha256"], sha256(original).hexdigest())
-        self.assertIsNone(child_review["plan_sha256"])
 
         plan.write_bytes(b"Integrate feature.txt and extra.txt.\n")
         digest = sha256(plan.read_bytes()).hexdigest()
         merge_args = ("merge-branch", str(repo), child_branch, head)
         merged = self._local_bbx(rt, *merge_args)
-        self.assertFalse(merged["merged_child"]["review_passed"])
-        self.assertIsNone(merged["merged_child"]["review_out_path"])
+        self.assertEqual(merged["parent_instance_id"], trunk["instance_id"])
+        self.assertEqual(merged["merged_child"]["changed_files"], ["feature.txt"])
         self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout.strip(), head)
 
         with patch.object(rt.runner, "run_turn", return_value=ISSUES) as run:
@@ -570,7 +577,9 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(reviewed["review_mode"], "trunk_final")
         self.assertEqual(reviewed["plan_sha256"], digest)
         scope = json.loads(run.call_args.args[0].prompt)["scope"]
-        self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + child_branch])
+        [fact] = scope["merged_children"]
+        self.assertEqual((fact["child_ref"], fact["verified_sha"]), ("refs/heads/" + child_branch, head))
+        self.assertEqual(scope["changed_files"], ["feature.txt"])
         self.assertEqual(reviewed["reviewed_sha"], head)
         self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
         self.assertFalse(reviewed["gate_only_refresh"])

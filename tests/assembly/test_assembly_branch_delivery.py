@@ -194,23 +194,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             journals.add(repo / ".git/bbx/jj" / f"{run['instance_id']}.json")
         self.assertEqual(len(graphs), 2)
 
-        def review_child(request: TurnRequest) -> TurnResult:
-            prompt = json.loads(request.prompt)
-            self.assertEqual(prompt["base_ref"], trunk_ref)
-            self.assertEqual(prompt["base_sha"], main_sha)
-            self.assertEqual(prompt["main_base_sha"], main_sha)
-            self.assertEqual(prompt["head_sha"], heads[prompt["branch"]])
-            self.assertEqual(git(Path(request.cwd), "rev-parse", trunk_ref).stdout.strip(), main_sha)
-            self.assertTrue(prompt["preflight_checks"]["gate_verified"]["ok"])
-            self.assertEqual(prompt["review_mode"], "subbranch")
-            return PASS
-
-        with patch.object(self.runtime.runner, "run_turn", side_effect=review_child) as model:
-            reviews = self.parallel_cli("review", list(branch_args.values()))
-        self.assertEqual(model.call_count, 2)
-        self.assertEqual({review["reviewed_sha"] for review in reviews}, set(heads.values()))
-
-        left_head, right_head = (heads[names[side]] for side in ("left", "right"))
+        left_head = heads[names["left"]]
         child_merge_call = {"name": "bbx_merge_branch", "args": {
             "repo": str(repo), "branch": names["left"], "verified_sha": left_head, "cleanup": True,
         }}
@@ -233,7 +217,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
 
         left_merge = self.cli("merge-branch", str(repo), names["left"], left_head, "--cleanup")
         self.assertEqual(left_merge["dest_ref"], trunk_ref)
-        self.assertTrue(left_merge["merged_child"]["review_passed"])
+        self.assertEqual(left_merge["merged_child"]["verified_sha"], left_head)
         self.assertFalse(checkouts["left"].exists())
         self.assertEqual(git(trunk_wt, "rev-parse", "HEAD").stdout.strip(), left_head)
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), main_sha)
@@ -256,16 +240,10 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             self.assertNotIn("out_path", failed)
             model.assert_not_called()
         git(checkouts["right"], "merge", "--no-edit", trunk)
-        with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
-            synced = self.cli("review", *branch_args["right"])
-            model.assert_called_once()
-        self.assertEqual(synced["review_mode"], "incremental")
-        self.assertFalse(synced["gate_only_refresh"])
-        self.assertEqual((synced["base_ref"], synced["base_sha"]), (trunk_ref, left_head))
-
-        final_head = synced["reviewed_sha"]
+        final_head = git(checkouts["right"], "rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(final_head, heads[names["right"]])
         right_merge = self.cli("merge-branch", str(repo), names["right"], final_head, "--cleanup")
-        self.assertTrue(right_merge["merged_child"]["review_passed"])
+        self.assertEqual(right_merge["merged_child"]["verified_sha"], final_head)
         self.assertFalse(checkouts["right"].exists())
         self.assertEqual(git(trunk_wt, "rev-parse", "HEAD").stdout.strip(), final_head)
         self.assertEqual(self.cli("gc", str(repo), "--apply")["removed_clones"], [])
@@ -276,13 +254,20 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             aggregate = self.cli("review", *trunk_args)
             model.assert_called_once()
         prompt = json.loads(model.call_args.args[0].prompt)
-        self.assertEqual(aggregate["review_mode"], "trunk_seam")
+        self.assertEqual(aggregate["review_mode"], "trunk_final")
         self.assertFalse(aggregate["gate_only_refresh"])
         self.assertEqual((aggregate["base_ref"], aggregate["base_sha"]), ("refs/heads/main", main_sha))
         self.assertEqual((aggregate["verdict"], aggregate["reviewed_sha"]), ("PASS", final_head))
         self.assertEqual(prompt["objective"]["branch_goal"], "Integrate both outputs")
-        self.assertEqual(prompt["scope"]["changed_files"], [])
-        self.assertEqual(len(prompt["scope"]["merged_children"]), 2)
+        self.assertEqual(aggregate["merged_child_count"], 2)
+        scope = prompt["scope"]
+        self.assertEqual(scope["changed_files"], ["left.txt", "right.txt"])
+        self.assertEqual(scope["trunk_direct_commit_files"], [])
+        self.assertEqual(scope["merged_children"], [
+            {"child_ref": f"refs/heads/{names[side]}", "verified_sha": after,
+             "parent_before": before, "parent_after": after, "changed_files": [f"{side}.txt"]}
+            for side, before, after in (("left", main_sha, left_head), ("right", left_head, final_head))
+        ])
         self.assertEqual(prompt["preflight_checks"]["gate_verified"]["command"], gate)
 
         for options in (("--focus", "Review integration"), ("--protect", "README.md")):
@@ -300,6 +285,25 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             self.assertEqual(json.loads(model.call_args.args[0].prompt)["objective"]["branch_goal"], new_goal)
         self.assertFalse(revised["gate_only_refresh"])
         self.assertEqual(revised["contract_version"], updated["contract_version"])
+        self.assertEqual(revised["review_mode"], "trunk_final")
+
+        (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
+        git(repo, "add", "upstream.txt")
+        advanced = commit(repo, "-m", "Advance main outside both child changes")
+        git(trunk_wt, "merge", "--no-edit", "main")
+        final_head = git(trunk_wt, "rev-parse", "HEAD").stdout.strip()
+        occ = self.runtime.occ
+        with (patch.object(occ, "verify_checkout", wraps=occ.verify_checkout) as verify,
+              patch.object(self.runtime.runner, "run_turn") as model):
+            refreshed = self.cli("review", *trunk_args)
+            verify.assert_called_once()
+            model.assert_not_called()
+        self.assertEqual(refreshed["review_mode"], "gate_only_skip")
+        self.assertTrue(refreshed["gate_only_refresh"])
+        self.assertTrue(refreshed["skipped_llm"])
+        self.assertEqual(refreshed["merged_child_count"], 2)
+        self.assertEqual(refreshed["prior_reviewed_sha"], revised["reviewed_sha"])
+        self.assertEqual((refreshed["main_base_sha"], refreshed["reviewed_sha"]), (advanced, final_head))
 
         approval = self._pre_tool_decision(self.runtime, {
             "cwd": str(repo), "lastUserInput": "Proceed",
@@ -320,7 +324,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         actions = [row["action"] for row in ledger_rows(self.log_dir) if row["action"].startswith("merge_")]
         self.assertEqual(actions, ["merge_branch", "merge_branch", "merge_main"])
 
-    def test_merge_blocks_reviewed_child_changes_to_trunk_protected_path(self) -> None:
+    def test_merge_blocks_child_changes_to_trunk_protected_path(self) -> None:
         repo = self.tmp / "protected-tree"
         self.init_repo(repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -332,16 +336,14 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         (child / "README.md").write_text("Updated by child\n", encoding="utf-8")
         git(child, "add", "README.md")
         child_head = commit(child, "-m", "Update README")
-        with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
-            self.cli("review", *child_args)
         with patch.object(self.runtime.runner, "run_turn") as model:
             denied = self.cli("merge-branch", str(repo), "feat/tree--child", child_head, expected_code=1)
             self.assertEqual(denied["code"], "GIT_FENCE_DENY")
             self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout, git(repo, "rev-parse", "main").stdout)
             model.assert_not_called()
 
-    def test_tree_review_covers_unreviewed_children_direct_changes_and_blockers(self) -> None:
-        cases = ("unreviewed child", "alternate child plan", "direct trunk commit", "blocking trunk report")
+    def test_tree_review_covers_children_direct_changes_and_blockers(self) -> None:
+        cases = ("child only", "direct trunk commit", "blocking trunk report")
         alternate_plan = self.tmp / "alternate.md"
         alternate_plan.write_text("Review a different objective.\n", encoding="utf-8")
         for case in cases:
@@ -358,19 +360,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                 (child / "feature.txt").write_text("result\n", encoding="utf-8")
                 git(child, "add", "feature.txt")
                 child_head = commit(child, "-m", "Child change")
-                if case == "alternate child plan":
-                    with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
-                        alternate = self.cli("review", *child_args, "--plan", str(alternate_plan))
-                    self.assertEqual(alternate["verdict"], "PASS")
-                    self.assertFalse(alternate["frozen_objective_reviewed"])
-                credited = case not in ("unreviewed child", "alternate child plan")
-                if credited:
-                    with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
-                        reviewed = self.cli("review", *child_args)
-                    self.assertTrue(reviewed["frozen_objective_reviewed"])
-                    self.assertEqual((reviewed["verdict"], reviewed["reviewed_sha"]), ("PASS", child_head))
-                merged = self.cli("merge-branch", str(repo), "feat/tree--child", child_head)
-                self.assertIs(merged["merged_child"]["review_passed"], credited)
+                self.cli("merge-branch", str(repo), "feat/tree--child", child_head)
                 self.assertEqual(git(trunk, "rev-parse", "HEAD").stdout.strip(), child_head)
                 if case == "direct trunk commit":
                     (trunk / "direct.txt").write_text("unreviewed\n", encoding="utf-8")
@@ -391,13 +381,13 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                     model.assert_called_once()
                 self.assertFalse(full["gate_only_refresh"])
                 scope = json.loads(model.call_args.args[0].prompt)["scope"]
-                if not credited:
-                    self.assertEqual(full["review_mode"], "trunk_final")
-                    self.assertEqual(scope["unreviewed_children"], ["refs/heads/feat/tree--child"])
-                    self.assertEqual(scope["changed_files"], ["feature.txt"])
-                if case == "direct trunk commit":
-                    self.assertEqual(full["review_mode"], "trunk_seam")
-                    self.assertEqual(scope["changed_files"], ["direct.txt"])
+                self.assertEqual(full["review_mode"], "trunk_final")
+                [fact] = scope["merged_children"]
+                self.assertEqual(fact["verified_sha"], child_head)
+                self.assertEqual(fact["changed_files"], ["feature.txt"])
+                direct = ["direct.txt"] if case == "direct trunk commit" else []
+                self.assertEqual(scope["trunk_direct_commit_files"], direct)
+                self.assertEqual(scope["changed_files"], direct + ["feature.txt"])
                 if case == "blocking trunk report":
                     self.assertTrue(full["frozen_objective_reviewed"])
                     with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
