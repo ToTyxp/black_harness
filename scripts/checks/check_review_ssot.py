@@ -172,7 +172,7 @@ def _skip_findings(tree):
                 if (not {"reusable", "zero_overlap_sync_proven"} <= guards
                         or prior is None or isinstance(prior, ast.Constant)):
                     yield Finding(_ROUTER, literal.lineno, "gate_only_skip without prior review and zero-overlap sync",
-                                  "route reviewed child aggregation to trunk_seam")
+                                  "use trunk_final when coverage or zero-overlap sync is unproven")
                 break
             child = parent
 
@@ -246,7 +246,7 @@ def _prompt_findings(prompt):
     for field, clause in (
         ("multi_agent", r"multi_agent\s*==\s*true[^\n]*Map-Reduce"),
         ("diff_range", r"git diff <scope\.diff_range> --"),
-        ("branch_goal", r"`subbranch`[^\n]*\bbranch_goal\b[^\n]*主"),
+        ("branch_goal", r"`trunk_final`[^\n]*无\s*`plan`[^。\n]*`branch_goal`[^。\n]*主验收判据"),
     ):
         if not re.search(clause, prompt):
             yield Finding(_PROMPT, 1, f"missing explicit {field} instruction", _POLICY_FIX)

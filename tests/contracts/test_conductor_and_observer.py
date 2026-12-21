@@ -352,6 +352,12 @@ class ConductorTests(unittest.TestCase):
                                  r"`gate`")
         self.assertIn("`git diff <scope.diff_range> --`", review)
         self.assertIn("`base_sha...head_sha`", review)
+        self.assertCountEqual(re.findall(r"^- `(\w+)`：", review, re.M), get_review_policy().modes)
+        final = next(line for line in review.splitlines() if line.startswith("- `trunk_final`"))
+        for clause in ("一手计划原件", "无 `plan` 时以冻结的 `branch_goal` 为主验收判据", "逐项", "父计划交付物",
+                       "`merged_children`", "`trunk_direct_commit_files`", "合流行为", "跨盒接缝", "无人认领",
+                       "假设由其他分支完成", "文件全覆盖不能证明父计划无漏项"):
+            self.assertIn(clause, final)
         self.assertRegex(review, r"`incremental`[^\n]*`prior_reviewed_sha\.\.head_sha`")
         self.assertNotRegex(review, r"git diff [^`\n]*(?:HEAD|base_ref)|\.\.HEAD")
         self.assertRegex(review, r"`plan`[^\n]*只读打开该一手计划原件[^\n]*锁定目标、功能边界和设计取舍")

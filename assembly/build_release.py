@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
@@ -16,7 +17,8 @@ from contracts.cli.cli_contract import derive_mcp_timeouts
 from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
 from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
-from contracts.primitives.json_strict import dumps_strict
+from contracts.primitives.json_strict import dumps_strict, loads_strict
+from contracts.primitives.schema import str_tuple
 from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor", "bbx-observer")
@@ -283,6 +285,29 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
+def _rollback_rule_files(runtime: Path) -> set[str]:
+    # Resolve policy modules and their default paths exclusively from the target runtime.
+    script = """
+import sys
+sys.path.insert(0, ".")
+from contracts.policies.guard_policy import load_guard_policy
+from contracts.policies.model_policy import load_model_policy
+from contracts.policies.review_policy import load_review_policy
+from contracts.primitives.json_strict import dumps_strict
+
+guard = load_guard_policy()
+load_model_policy()
+load_review_policy()
+print(dumps_strict(guard.host_confirmation.release_rule_files))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-c", script], cwd=runtime, capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise ValueError(f"Rollback policy validation failed: {result.stderr.strip()}")
+    return set(str_tuple(loads_strict(result.stdout), "release_rule_files"))
+
+
 def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
@@ -307,7 +332,6 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
     guard_path = runtime / GUARD_POLICY_PATH.name
     if not guard_path.is_file():
         raise ValueError(f"Missing release file: {guard_path.relative_to(root)}")
-    expected_rules = set(load_guard_policy(guard_path).host_confirmation.release_rule_files)
     for relative in (
         "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
         "contracts/policies/model_policy.py", MODEL_POLICY_PATH.name,
@@ -315,17 +339,10 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
     ):
         if not (runtime / relative).is_file():
             raise ValueError(f"Missing release file: bbx-runtime/{relative}")
-    load_model_policy(runtime / MODEL_POLICY_PATH.name)
-    load_review_policy(runtime / REVIEW_POLICY_PATH.name)
 
     for bundle in ("bbx-conductor", "bbx-observer"):
         if any((root / bundle).rglob("*.py")):
             raise ValueError(f"{bundle} snapshot must contain zero Python files")
-    rules_dir = root / "bbx-conductor/rules"
-    rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
-    if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
-        raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
-
     for relative in (
         "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
         "bbx-observer/sidecars/bbx_observer/observer_projection.generated.mjs",
@@ -359,3 +376,14 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         target = root / rel_exec
         if not target.is_file() or not (target.stat().st_mode & 0o111):
             raise ValueError(f"Missing or non-executable release entry: {rel_exec}")
+
+    if rollback:
+        expected_rules = _rollback_rule_files(runtime)
+    else:
+        expected_rules = set(load_guard_policy(guard_path).host_confirmation.release_rule_files)
+        load_model_policy(runtime / MODEL_POLICY_PATH.name)
+        load_review_policy(runtime / REVIEW_POLICY_PATH.name)
+    rules_dir = root / "bbx-conductor/rules"
+    rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
+    if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
+        raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")

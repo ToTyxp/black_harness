@@ -240,6 +240,43 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         validate_release_snapshot(self.snap_a)
         validate_release_snapshot(self.snap_a, rollback=True)
 
+    def test_only_rollback_accepts_matching_five_mode_snapshot(self) -> None:
+        self._use_local_snapshot()
+        runtime = self.snap_a / "bbx-runtime"
+        loader = runtime / "contracts/policies/review_policy.py"
+        policy = runtime / "review-policy.json"
+        data = json.loads(policy.read_bytes())
+        modes = data["modes"]
+        modes["subbranch"] = dict(llm_required=True, diff_scope="branch_three_dot",
+                                  objective_binding="branch_goal_primary_plan_background")
+        modes["trunk_seam"] = dict(llm_required=True, diff_scope="trunk_direct_and_open_items",
+                                   objective_binding="full_plan_seams")
+
+        def overwrite(path: Path, content: str) -> None:
+            path.chmod(0o644)
+            path.write_text(content, encoding="utf-8")
+            path.chmod(0o444)
+
+        overwrite(policy, json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "review policy modes"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+        source = loader.read_text(encoding="utf-8")
+        overwrite(loader, source.replace('"incremental", "trunk_final"',
+                                         '"subbranch", "incremental", "trunk_seam", "trunk_final"'))
+        validate_release_snapshot(self.snap_a, rollback=True)
+        with self.assertRaisesRegex(ValueError, "review policy modes"):
+            validate_release_snapshot(self.snap_a)
+
+        modes["trunk_seam"]["llm_required"] = "invalid"
+        overwrite(policy, json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "trunk_seam.llm_required"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+        runtime.chmod(0o755)
+        policy.unlink()
+        runtime.chmod(0o555)
+        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/review-policy.json"):
+            validate_release_snapshot(self.snap_a, rollback=True)
+
     def test_guard_rollback_rejects_missing_policy(self) -> None:
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"

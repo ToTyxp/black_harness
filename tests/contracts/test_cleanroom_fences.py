@@ -458,8 +458,7 @@ class CleanroomFenceTests(unittest.TestCase):
             '    if review.base_ref == "refs/heads/main" and reusable and review.zero_overlap_sync_proven:\n'
             '        return Route(modes["gate_only_skip"], children, last.reviewed_sha)\n'
             '    if reusable: return Route(modes["incremental"], children)\n'
-            '    if all_reviewed: return Route(modes["trunk_seam"], children)\n'
-            '    return Route(modes["trunk_final" if trunk else "subbranch"], children)\n'
+            '    return Route(modes["trunk_final"], children)\n'
         )
         (engine / "envelope.py").write_text(
             'def build_envelope(mode, multi_agent):\n'
@@ -498,14 +497,14 @@ class CleanroomFenceTests(unittest.TestCase):
         router = root / "boxes/review_engine/modes.py"
         envelope = root / "boxes/review_engine/envelope.py"
         prompt = root / "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md"
-        router.write_text(router.read_text(encoding="utf-8").replace('"subbranch"', '"other"') + '\n# "subbranch"\n',
+        router.write_text(router.read_text(encoding="utf-8").replace('"trunk_final"', '"other"') + '\n# "trunk_final"\n',
                           encoding="utf-8")
         envelope.write_text(envelope.read_text(encoding="utf-8").replace('"incremental"', '"typo"'), encoding="utf-8")
         prompt.write_text(prompt.read_text(encoding="utf-8") + '\n- `extra`：unexpected mode\n', encoding="utf-8")
         issues = check_review_ssot.scan_repository(root)
         self.assertCountEqual([item.file for item in issues],
                               [path.relative_to(root).as_posix() for path in (router, router, envelope, prompt)])
-        self.assertIn("subbranch", " ".join(item.invariant for item in issues))
+        self.assertIn("trunk_final", " ".join(item.invariant for item in issues))
         (root / "review-policy.json").write_text('{"schema_version": 1}')
         self.assertEqual([item.file for item in check_review_ssot.scan_repository(root)], ["review-policy.json"])
 
@@ -552,7 +551,7 @@ class CleanroomFenceTests(unittest.TestCase):
             with self.subTest(condition=condition):
                 path.write_text(original + f'    if {condition}: return Route(modes["gate_only_skip"], children{args})\n')
                 issue, = check_review_ssot.scan_repository(root)
-                self.assertEqual((issue.file, issue.line), ("boxes/review_engine/modes.py", 8))
+                self.assertEqual((issue.file, issue.line), ("boxes/review_engine/modes.py", 7))
                 self.assertIn("gate_only_skip", issue.invariant)
 
     def test_review_fence_checks_required_fields_and_blocking_severities(self) -> None:
