@@ -16,6 +16,7 @@ from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, GuardVerdict, HostToolRequest, SessionIdentity, SubagentLock,
 )
+from contracts.ports.lead_contract import DEPUTY_AGENT, RELAY_AGENT, SQUAD_AGENT
 from contracts.primitives.json_strict import load_json_strict
 from vocab.errors import BbxError
 from vocab.ids import MAIN_REF, parse_branch_ref
@@ -55,6 +56,7 @@ _PATH_KEYS = frozenset({
 _ROLES = get_guard_policy().host_roles
 _SPAWN_TOOLS = frozenset({"invoke_subagent", "define_subagent", "manage_subagents", "run_workflow"})
 _DEPUTY_TOOLS = _FILE_READS | {"edit_file", "write_file", "run_command", "manage_task", "send_message"}
+_BBX_RESERVED_AGENTS = frozenset({SQUAD_AGENT, DEPUTY_AGENT, RELAY_AGENT})
 
 
 def _tool_paths(args: dict, cwd: str, home: Path, *, require_targets: bool = False) -> list[str]:
@@ -77,7 +79,7 @@ def _valid_deputy_launch(args: Mapping, lock: SubagentLock, binding: BranchBindi
     if "Subagents" in args and ("TypeName" in args or "Prompt" in args):
         return False
     for spec in specs:
-        if not isinstance(spec, Mapping) or spec.get("TypeName") != "bbx-deputy-lead":
+        if not isinstance(spec, Mapping) or spec.get("TypeName") != DEPUTY_AGENT:
             return False
         prompt = spec.get("Prompt")
         if not isinstance(prompt, str) or not prompt.startswith("[SUBAGENT_LOCK"):
@@ -196,7 +198,7 @@ def _command_verdict(
         payload = _inline_cli_args(command, invocation.repo_operand)
         if any(protected.touches(absolute(path, cwd, protected.home)) for path in invocation.entry_paths):
             return _host_denial("BBX command touches a protected path.")
-        return _bbx_verdict(command.subcommand, payload, cwd, protected, lock, binding, req, status)
+        return _bbx_verdict(command.subcommand, payload, cwd, protected, identity, binding, req, status)
 
     if lock is not None:
         if status is None or binding is None:
@@ -256,9 +258,16 @@ def _deputy_bbx_allowed(subcommand: str, args: Mapping, lock: SubagentLock) -> b
 
 
 def _bbx_verdict(
-    subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, lock: SubagentLock | None,
+    subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, identity: SessionIdentity,
     binding: BranchBindingLookup | None, req: HostToolRequest, status: BranchWorktreeStatus | None,
 ) -> GuardVerdict:
+    lock = identity.lock
+    if identity.kind == "subagent":
+        if subcommand not in _ROLES.host_subagent_bbx:
+            return _host_denial("Host subagent cannot execute this BBX command.", "guard:host.bbx_role_denied")
+        if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=False):
+            return _host_denial(reason)
+        return GuardVerdict("allow")
     flag = force_ask_flag(subcommand, args)
     force = subcommand in FORCE_ASK_BBX or bool(flag)
     if lock is not None:
@@ -430,6 +439,40 @@ def _shell_tool(ctx: _ToolContext) -> GuardVerdict:
     return _command_verdict(command, ctx.cwd, ctx.paths, ctx.identity, ctx.binding, ctx.req, ctx.status)
 
 
+def _invoke_specs(args: Mapping) -> Iterator[Mapping]:
+    if "TypeName" in args or "Prompt" in args or "Subagents" not in args:
+        yield args
+    if isinstance(specs := args.get("Subagents"), list):
+        for item in specs:
+            if isinstance(item, Mapping):
+                yield item
+
+
+def _bbx_agent_launch_denial(args: Mapping, identity: SessionIdentity) -> GuardVerdict | None:
+    for spec in _invoke_specs(args):
+        raw_agent = spec.get("TypeName")
+        agent = raw_agent.strip().lower() if isinstance(raw_agent, str) else ""
+        if agent not in _BBX_RESERVED_AGENTS:
+            continue
+        if identity.kind != "coordinator":
+            return _host_denial("Host subagents cannot invoke BBX orchestration agents.", "guard:host.subagent_role_denied")
+        if agent != SQUAD_AGENT:
+            return _host_denial(f"Coordinator cannot directly invoke {agent}.", "guard:host.subagent_role_denied")
+        prompt = spec.get("Prompt")
+        first_line = prompt.splitlines()[0] if isinstance(prompt, str) and prompt.splitlines() else ""
+        lock = (
+            authenticate(HostToolRequest("invoke_subagent", last_user_input=first_line)).lock
+            if first_line.startswith("[SUBAGENT_LOCK")
+            else None
+        )
+        if not lock or lock.role != "squad_lead":
+            return _host_denial(
+                "Launching bbx-squad-lead requires a valid [SUBAGENT_LOCK role=squad_lead ...] header.",
+                "guard:host.subagent_role_denied",
+            )
+    return None
+
+
 def _spawn_tool(req: HostToolRequest, lock: SubagentLock, binding: BranchBindingLookup | None) -> GuardVerdict:
     if lock.role == "deputy":
         return _host_denial("Deputies cannot manage subagents.", "guard:deputy.spawn_denied")
@@ -457,6 +500,9 @@ def _dispatch(
         return _host_denial("File patch requests require the RPC approval policy.", "guard:host.invalid_request")
     if lock and tool in _SPAWN_TOOLS:
         return _spawn_tool(req, lock, binding)
+    if tool == "invoke_subagent" and identity.kind in ("coordinator", "subagent"):
+        if denial := _bbx_agent_launch_denial(req.args, identity):
+            return denial
 
     mcp = normalize_host_mcp_tool(req.tool_name, req.args)
     if mcp is not None:
@@ -473,15 +519,19 @@ def _dispatch(
             return _host_denial("Deputy branch requires a deputy lock.", "guard:host.bbx_role_denied")
     home = Path.home()
     paths = ProtectedPaths.for_host(
-        home, coordinator=identity.kind == "coordinator", protect_slice_worktrees=identity.kind != "untrusted",
+        home,
+        coordinator=identity.kind in ("coordinator", "subagent"),
+        protect_slice_worktrees=identity.kind != "untrusted",
     )
+    if identity.kind == "subagent":
+        paths = replace(paths, require_direct_bbx=True)
     base = absolute(req.cwd or req.workspace or ".", os.getcwd(), home)
     if mcp is not None:
         subcommand, values = mcp
         mcp_args_to_cli_argv(subcommand, values)
         if paths.touches(base):
             return _host_denial("BBX MCP operation touches a protected path.")
-        return _bbx_verdict(subcommand, values, base, paths, lock, binding, req, status)
+        return _bbx_verdict(subcommand, values, base, paths, identity, binding, req, status)
 
     args = {key.lower(): value for key, value in req.args.items()}
     cwd = absolute(args.get("cwd") or ".", base, home)

@@ -354,3 +354,119 @@ console.log(JSON.stringify([await handleStatus({ workspaceUri: process.argv[2] }
         self.assertEqual(code, 0, overview)
         self.assertGreaterEqual(len(overview["events"]), 2)
         self.assertEqual(_events_bytes(), before)
+
+    def test_pre_tool_use_allows_host_subagent_pipelines_and_blocks_bbx_mutations(self) -> None:
+        rt = self.runtime
+        repo = self.tmp / "boost-target"
+        repo.mkdir()
+        preamble = (
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+            "It is provided by the system as important information to pay attention to.\n\n"
+        )
+        boost_dir = self.home / ".gemini/antigravity/brain/boost-session/.system_generated/logs"
+        boost_dir.mkdir(parents=True)
+        boost_transcript = boost_dir / "transcript_full.jsonl"
+        boost_transcript.write_text(
+            json.dumps({
+                "step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                "content": preamble + "<SYSTEM_MESSAGE>\nThis is a periodic system reminder.\n</SYSTEM_MESSAGE>",
+            }) + "\n"
+            + json.dumps({
+                "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": (
+                    preamble
+                    + "<SYSTEM_MESSAGE>\n"
+                    + "[Message] timestamp=2026-12-21T05:05:13Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH "
+                    + "content=**Task**: /boost 围绕 docs/architecture.md 做深度推演\n</SYSTEM_MESSAGE>"
+                ),
+            }) + "\n",
+            encoding="utf-8",
+        )
+        research_transcript = self.tmp / "research_transcript_full.jsonl"
+        research_transcript.write_text(
+            json.dumps({
+                "step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                "content": preamble + "<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n</SYSTEM_MESSAGE>",
+            }) + "\n"
+            + json.dumps({
+                "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": (
+                    preamble
+                    + "<SYSTEM_MESSAGE>\n"
+                    + "[Message] timestamp=2026-12-19T02:55:27Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH "
+                    + "content=Check whether README.md exists.\n</SYSTEM_MESSAGE>"
+                ),
+            }) + "\n",
+            encoding="utf-8",
+        )
+        broken_lock_transcript = self.tmp / "broken_lock_full.jsonl"
+        broken_lock_transcript.write_text(
+            json.dumps({
+                "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "content": preamble + "<SYSTEM_MESSAGE>\n[Message] sender=parent-conv content=[SUBAGENT_LOCK role=unknown]\n</SYSTEM_MESSAGE>",
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        # /boost pipeline coordinator spawns nested L0 worker, runs shell, writes brain scratch, queries bbx_status.
+        for tool_name, args in (
+            ("invoke_subagent", {"TypeName": "DeepInvestigatorWorkerL0", "Role": "Layer 0 Investigator", "Prompt": "<original_task>audit</original_task>"}),
+            ("run_command", {"CommandLine": "git status"}),
+            ("write_file", {"Path": str(self.home / ".gemini/antigravity/brain/boost-session/scratch/notes.md"), "Content": "ok"}),
+            ("bbx-runtime_bbx_bbx_status", {"repo": str(repo)}),
+        ):
+            with self.subTest(boost_allow=tool_name):
+                decision = self._pre_tool_decision(rt, {
+                    "cwd": str(repo),
+                    "workspacePaths": [str(repo)],
+                    "transcriptPath": str(boost_transcript),
+                    "conversationId": "boost-session",
+                    "toolCall": {"name": tool_name, "args": args},
+                })
+                self.assertEqual(decision["decision"], "allow", decision)
+
+        # research subagent runs read-only shell command without false untrusted denial.
+        research_decision = self._pre_tool_decision(rt, {
+            "cwd": str(repo),
+            "workspacePaths": [str(repo)],
+            "transcriptPath": str(research_transcript),
+            "conversationId": "research-session",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "test -f README.md && echo EXISTS"}},
+        })
+        self.assertEqual(research_decision["decision"], "allow", research_decision)
+
+        # Guardrails stay active for host subagents: BBX writes, BBX agent spawn, credentials, high-risk git.
+        for tool_name, args, expected_decision, expected_rule in (
+            ("bbx-runtime_bbx_bbx_submit", {"repo": str(repo), "branch": "feat/x", "request_id": "r1", "allow": ["a.py"], "verify_cmd": "true"}, "deny", "guard:host.bbx_role_denied"),
+            ("bbx-runtime_bbx_bbx_merge_main", {"repo": str(repo), "branch": "feat/x", "verified_sha": "a" * 40}, "deny", "guard:host.bbx_role_denied"),
+            ("invoke_subagent", {"TypeName": "bbx-squad-lead", "Prompt": f'[SUBAGENT_LOCK role=squad_lead branch=feat/x repo="{repo}"]'}, "deny", "guard:host.subagent_role_denied"),
+            ("read_file", {"Path": str(self.home / ".codex" / ".env")}, "deny", "guard:host.protected_path"),
+            ("run_command", {"CommandLine": "git push origin main"}, "force_ask", "guard:host.confirm_command"),
+        ):
+            with self.subTest(boost_guard=tool_name):
+                decision = self._pre_tool_decision(rt, {
+                    "cwd": str(repo),
+                    "workspacePaths": [str(repo)],
+                    "transcriptPath": str(boost_transcript),
+                    "conversationId": "boost-session",
+                    "toolCall": {"name": tool_name, "args": args},
+                })
+                self.assertEqual(decision["decision"], expected_decision, decision)
+                self.assertIn(expected_rule, decision["reason"])
+
+        # Broken [SUBAGENT_LOCK] fails closed as untrusted; coordinator launching unlocked bbx-squad-lead is blocked at source.
+        broken = self._pre_tool_decision(rt, {
+            "cwd": str(repo),
+            "transcriptPath": str(broken_lock_transcript),
+            "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "DeepInvestigatorWorkerL0", "Prompt": "x"}},
+        })
+        self.assertEqual(broken["decision"], "deny", broken)
+        self.assertIn("guard:host.untrusted", broken["reason"])
+
+        unlocked_squad = self._pre_tool_decision(rt, {
+            "cwd": str(repo),
+            "lastUserInput": "Launch squad lead",
+            "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "bbx-squad-lead", "Prompt": "missing lock"}},
+        })
+        self.assertEqual(unlocked_squad["decision"], "deny", unlocked_squad)
+        self.assertIn("guard:host.subagent_role_denied", unlocked_squad["reason"])

@@ -54,6 +54,7 @@ class HostRolesPolicy:
     deputy_bbx: Tuple[str, ...]
     coordinator_extra_bbx: Tuple[str, ...]
     codex_subagent_bbx: Tuple[str, ...]
+    host_subagent_bbx: Tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -213,7 +214,7 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
 
     raw_host_roles = check_keys(
         root["host_roles"],
-        {"squad_lead_bbx", "deputy_bbx", "coordinator_extra_bbx", "codex_subagent_bbx"},
+        {"squad_lead_bbx", "deputy_bbx", "coordinator_extra_bbx", "codex_subagent_bbx", "host_subagent_bbx"},
         "guard policy host_roles",
     )
     host_roles = HostRolesPolicy(
@@ -223,6 +224,7 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
             raw_host_roles["coordinator_extra_bbx"], "guard policy host_roles.coordinator_extra_bbx",
         ),
         codex_subagent_bbx=str_tuple(raw_host_roles["codex_subagent_bbx"], "guard policy host_roles.codex_subagent_bbx"),
+        host_subagent_bbx=str_tuple(raw_host_roles["host_subagent_bbx"], "guard policy host_roles.host_subagent_bbx"),
     )
 
     raw_sandboxes = check_keys(root["sandboxes"], set(_SANDBOX_MODES_SET), "guard policy sandboxes")

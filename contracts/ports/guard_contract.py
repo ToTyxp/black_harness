@@ -15,7 +15,7 @@ from vocab import MAIN_REF
 if TYPE_CHECKING:
     from .worktree_contract import BranchInstanceSnapshot
 
-AuthKind = Literal["coordinator", "locked", "untrusted"]
+AuthKind = Literal["coordinator", "locked", "subagent", "untrusted"]
 SubagentRole = Literal["squad_lead", "deputy"]
 VerdictAction = Literal["allow", "abstain", "deny", "ask", "force_ask"]
 

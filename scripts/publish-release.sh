@@ -133,7 +133,7 @@ def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
         os.close(fd)
 
 
-def _run_smoke_checks(plugins_dir: Path) -> None:
+def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
     smoke_base = os.environ.get("BBX_SMOKE_TMPDIR") or None
     with TemporaryDirectory(prefix="bbx-smoke-logs-", dir=smoke_base) as smoke_logs:
         env = dict(os.environ)
@@ -149,6 +149,116 @@ def _run_smoke_checks(plugins_dir: Path) -> None:
             check=True,
             capture_output=True,
         )
+        empty_pre = subprocess.run(
+            [sys.executable, "-B", str(hook_bin), "--event", "PreToolUse"],
+            input="",
+            text=True,
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        if loads_strict(empty_pre.stdout).get("decision") != "deny":
+            raise RuntimeError("BBX PreToolUse fail-closed smoke check failed")
+        if mode == "publish":
+            smoke_dir = Path(smoke_logs)
+            preamble = (
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+                "It is provided by the system as important information to pay attention to.\n\n"
+            )
+            boost_transcript = smoke_dir / "boost_transcript_full.jsonl"
+            boost_transcript.write_text(
+                dumps_strict({
+                    "step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE",
+                    "content": preamble + "<SYSTEM_MESSAGE>\nThis is a periodic system reminder.\n</SYSTEM_MESSAGE>",
+                }) + "\n"
+                + dumps_strict({
+                    "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                    "content": (
+                        preamble
+                        + "<SYSTEM_MESSAGE>\n"
+                        + "[Message] timestamp=2026-12-21T05:05:13Z sender=smoke-parent "
+                        + "priority=MESSAGE_PRIORITY_HIGH content=**Task**: /boost smoke check\n</SYSTEM_MESSAGE>"
+                    ),
+                }) + "\n",
+                encoding="utf-8",
+            )
+            bad_lock_transcript = smoke_dir / "bad_lock_transcript_full.jsonl"
+            bad_lock_transcript.write_text(
+                dumps_strict({
+                    "step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                    "content": preamble + "<SYSTEM_MESSAGE>\n[Message] sender=smoke-parent content=[SUBAGENT_LOCK role=unknown]\n</SYSTEM_MESSAGE>",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            pre_cases = (
+                (
+                    "host subagent nested invoke_subagent",
+                    {
+                        "cwd": smoke_logs,
+                        "workspacePaths": [smoke_logs],
+                        "transcriptPath": str(boost_transcript),
+                        "toolCall": {
+                            "name": "invoke_subagent",
+                            "args": {"TypeName": "DeepInvestigatorWorkerL0", "Prompt": "smoke"},
+                        },
+                    },
+                    "allow",
+                    "",
+                ),
+                (
+                    "host subagent read-only shell",
+                    {
+                        "cwd": smoke_logs,
+                        "workspacePaths": [smoke_logs],
+                        "transcriptPath": str(boost_transcript),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+                    },
+                    "allow",
+                    "",
+                ),
+                (
+                    "host subagent bbx mutation denial",
+                    {
+                        "cwd": smoke_logs,
+                        "workspacePaths": [smoke_logs],
+                        "transcriptPath": str(boost_transcript),
+                        "toolCall": {
+                            "name": "bbx-runtime_bbx_bbx_branch",
+                            "args": {"repo": smoke_logs, "branch": "feat/smoke", "goal": "smoke", "gate": "true"},
+                        },
+                    },
+                    "deny",
+                    "guard:host.bbx_role_denied",
+                ),
+                (
+                    "broken subagent lock fail-closed",
+                    {
+                        "cwd": smoke_logs,
+                        "workspacePaths": [smoke_logs],
+                        "transcriptPath": str(bad_lock_transcript),
+                        "toolCall": {
+                            "name": "invoke_subagent",
+                            "args": {"TypeName": "DeepInvestigatorWorkerL0", "Prompt": "smoke"},
+                        },
+                    },
+                    "deny",
+                    "guard:host.untrusted",
+                ),
+            )
+            for label, payload, expected_decision, expected_rule in pre_cases:
+                pre_proc = subprocess.run(
+                    [sys.executable, "-B", str(hook_bin), "--event", "PreToolUse"],
+                    input=dumps_strict(payload),
+                    text=True,
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                verdict = loads_strict(pre_proc.stdout)
+                if verdict.get("decision") != expected_decision or expected_rule not in str(verdict.get("reason", "")):
+                    raise RuntimeError(f"BBX PreToolUse smoke check failed ({label}): {verdict}")
         mcp_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         expected_proc = subprocess.run(
             [
@@ -246,7 +356,7 @@ def main(argv: list[str]) -> int:
             prev_state = _capture_host_state(releases_dir, plugins_dir)
             try:
                 _drain_under_launch_lock(cfg_dir, _swap_pointers)
-                _run_smoke_checks(plugins_dir)
+                _run_smoke_checks(plugins_dir, mode=mode)
             except Exception:
                 _restore_host_state(prev_state, releases_dir, plugins_dir)
                 raise

@@ -8,6 +8,7 @@ from .worktree_contract import BranchInstanceSnapshot
 
 RELAY_AGENT = "bbx-relay"
 SQUAD_AGENT = "bbx-squad-lead"
+DEPUTY_AGENT = "bbx-deputy-lead"
 LEAD_TIERS = ("flash", "inherit")
 RELAY_RESUME = {
     "sync": "同步冻结基准并复验交卷，保留已用修复额度。",

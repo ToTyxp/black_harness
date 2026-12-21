@@ -59,9 +59,9 @@ _HOST_SYSTEM_PREAMBLE = (
     "It is provided by the system as important information to pay attention to."
 )
 _ENVELOPE = re.compile(
-    rf"(?:{re.escape(_HOST_SYSTEM_PREAMBLE)}\s*)?<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender="
+    rf"(?:{re.escape(_HOST_SYSTEM_PREAMBLE)}\s*)?<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender=\S+"
 )
-_CONTENT = re.compile(r"\bcontent=(?=\[SUBAGENT_LOCK)")
+_ENVELOPE_CONTENT = re.compile(r"[^\r\n]*?\bcontent=")
 
 
 def _lock_path(value: str) -> str:
@@ -99,17 +99,31 @@ def _parse_lock(match: re.Match[str]) -> SubagentLock:
     )
 
 
+def _parse_lock_identity(text: str) -> SessionIdentity:
+    match = _LOCK.match(text)
+    if match:
+        try:
+            return SessionIdentity("locked", _parse_lock(match))
+        except (BbxError, OSError, RuntimeError, ValueError):
+            pass
+    return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
+
+
 def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:
     text = text.lstrip()
-    marker = text.startswith("[SUBAGENT_LOCK") or _ENVELOPE.match(text)
-    if marker:
-        content = _CONTENT.search(text) if not text.startswith("[SUBAGENT_LOCK") else None
-        match = _LOCK.match(text, content.end() if content else 0)
-        if match:
-            try:
-                return SessionIdentity("locked", _parse_lock(match))
-            except (BbxError, OSError, RuntimeError, ValueError):
-                pass
+    if text.startswith("[SUBAGENT_LOCK"):
+        return _parse_lock_identity(text)
+    if env := _ENVELOPE.match(text):
+        content = _ENVELOPE_CONTENT.match(text, env.end())
+        if content is None:
+            return SessionIdentity("untrusted", reason="Unrecognized system message.")
+        body = text[content.end():].lstrip()
+        if body.startswith("[SUBAGENT_LOCK"):
+            return _parse_lock_identity(body)
+        if not user_input:
+            if body.strip().removesuffix("</SYSTEM_MESSAGE>").strip():
+                return SessionIdentity("subagent")
+            return SessionIdentity("untrusted", reason="Subagent message lacks content.")
         return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
     if (
         text.startswith("<SYSTEM_MESSAGE>") and "[Message]" in text
@@ -124,6 +138,7 @@ def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | No
 
 def _authenticate_transcript(path: str) -> SessionIdentity:
     coordinator = None
+    subagent = None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -148,13 +163,16 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
                     raise ValueError("Invalid transcript content")
                 identity = _identity_from_input(content, user_input=kind == "USER_INPUT")
                 if identity is not None:
-                    if identity.kind != "coordinator":
+                    if identity.kind in ("locked", "untrusted"):
                         return identity
-                    # A host preamble can precede the initial subagent message.
-                    coordinator = identity
+                    if identity.kind == "coordinator":
+                        # A host preamble can precede the initial subagent message.
+                        coordinator = identity
+                    elif identity.kind == "subagent":
+                        subagent = identity
     except (OSError, ValueError, RecursionError):
         return SessionIdentity("untrusted", reason="Session transcript is unreadable or malformed.")
-    return coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
+    return coordinator or subagent or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
 
 
 def authenticate(req: HostToolRequest) -> SessionIdentity:

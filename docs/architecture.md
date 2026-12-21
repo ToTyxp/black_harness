@@ -42,7 +42,7 @@ flowchart TB
 | `contracts/policies/` | 根目录三策略 Schema 与加载器 | 不裁决 | `guard_policy`、`model_policy`、`review_policy` |
 | `contracts/ports/` | 六盒协议 | 控制面用冻结数据类 | `*Port` |
 | `contracts/cli/` | 命令语法与 MCP 投影 | 不执行命令 | `cli_contract` |
-| `boxes/security_guard/` | 按守卫契约签发 `TurnSandboxPolicy`，独占三态认证、槽 2 与 RPC 裁决、Git 围栏 | 不管账本与代理选路 | `SecurityGuardPort` |
+| `boxes/security_guard/` | 按守卫契约签发 `TurnSandboxPolicy`，独占四态认证、槽 2 与 RPC 裁决、Git 围栏 | 不管账本与代理选路 | `SecurityGuardPort` |
 | `boxes/worktree_occ/` | 工作树与锁、jj 切片、候选审计、验测合流、CoW 检出、Git 事实与报告归档 | 不裁决审查模式、不写全局遥测 | `WorktreeOccPort -> BranchReviewSnapshot` |
 | `boxes/review_engine/` | 硬检、选模式、构造信封、裁决报告 | 不操作 Git | [ReviewPort](../contracts/ports/review_contract.py) |
 | `boxes/agy_relay/` | 经 AGY CLI 绑定分支与通信会话，校验唤起或续接事件，记录回传用量 | 不代队长派工或裁决验收 | `LeadPort -> LeadReply` |
@@ -108,7 +108,7 @@ OCC 开审、审查引擎接收快照与 OCC 归档均要求 `base_ref == refs/h
    - `exec:readonly` 全只读。可写回合限 `cwd` 与独立 `turn_tmp`（`TMPDIR`），确认停止才回收。`worker:worktree`（含 `branch_jj`）与 `review:cow` 的 `.git` 只读、`.jj` 禁访，RPC 禁写 Git。仅 `exec:cow` 可在副本内写 Git。
    - 宿主 `preflight` 在独立 CoW 副本跑门禁，不受审查线程沙箱约束。审查按冻结的 `scope.diff_range` 取证。
    - 工兵与受限子代理只读 `brain/<cid>` 中明确引用的工件。PDP 按 `guard-policy.json` 的 `paths.non_coordinator_denied_subpaths` 拒绝非主控访问含连续路径段 `.system_generated/logs` 的路径。主控可读会话日志，队长与副队长可读自身 `.system_generated/steps` 截断回执。池级 Seatbelt 不枚举会话目录。
-   - 主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，`untrusted` 禁写和执行。主控 `update-spec` 走 `ask`，`merge-main` 等按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`。Shell 嵌套超三层时主控须确认，工兵禁用。
+   - 主控只读切片（含 `--out` 限制）。`PreToolUse` 拒绝空或损坏输入，按四态（`coordinator` / `locked` / `subagent` / `untrusted`）裁决：合法无锁宿主子代理（`subagent`）可读写常规文件与工件、执行非高危命令、嵌套派发非 BBX 子代理并仅调用 `host_subagent_bbx` 只读命令，仍禁碰凭据、切片写与 BBX 编排代理；主控启动 `bbx-squad-lead` 须带合法锁头；坏锁与异常会话归 `untrusted` 禁写和执行。主控与宿主子代理触发 `merge-main` 等高危命令按[确认清单](../boxes/conductor/rules/WORKFLOWS.md)走 `force_ask`，主控 `update-spec` 走 `ask`。Shell 嵌套超三层时非工兵须确认，工兵禁用。
 3. **锁与候选审计**。共享 Git 目录仅按 `policy_lock → run_lock → slice_lock` 嵌套，仅锁元数据变更，调用模型或 `verify_cmd` 前释放。OCC 独立核验工作区绑定、候选 OID、提交身份、软链、写入及保护范围（含重命名两端），拒绝超过 `2 MiB` 的 blob。
 4. **单指针只读快照与平滑交接**：`~/.gemini-codex-runs/releases/current` 指向 `chmod -R a-w` 快照；发布与回滚均须校验三件套、六运行盒及目标三策略契约。切流前排空旧池与旧版 OCC 写操作，释放启动锁后冒烟。MCP 桥拒绝契约版本不匹配的调用。
 5. **分支锁**。锁绑定队长仓库、分支与保护范围。派工、恢复及写 `child_wt` 取锁与快照保护并集。恢复核对实例，合流复核切片规约与当前快照保护。审查输出留在树外。
