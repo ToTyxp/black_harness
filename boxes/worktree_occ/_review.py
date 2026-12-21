@@ -31,17 +31,8 @@ def _plan_sha256(plan: str | None) -> str | None:
         return None
 
 
-def _parent_objective(parent):
-    if parent is None or parent.merged_verified_sha:
-        return None
-    digest = _plan_sha256(parent.contract.plan)
-    if parent.contract.plan and digest is None:
-        return None
-    return parent.instance_id, parent.contract_version, digest
-
-
 def review_status(repo, snapshot, head_sha, base_sha):
-    if not snapshot.reviews:
+    if snapshot.contract.base_ref != g.MAIN_REF or not snapshot.reviews:
         return "UNREVIEWED"
     review = snapshot.reviews[-1]
     if review.contract_version != snapshot.contract_version:
@@ -51,13 +42,9 @@ def review_status(repo, snapshot, head_sha, base_sha):
     # A child can append evidence without advancing its parent's tip at any level.
     if review.merged_child_count != len(snapshot.merged_children):
         return "UNREVIEWED"
-    if snapshot.contract.base_ref == g.MAIN_REF:
-        if not has_frozen_objective_evidence(snapshot.contract, review, snapshot.reviews):
-            return "UNREVIEWED"
-    # Child reviews bind both tips. The merge checks disjoint paths before reusing them.
-    if (base_sha is None or review.base_ref != snapshot.contract.base_ref
-            or review.main_base_sha != base_sha
-            or (review.base_ref == g.MAIN_REF and not g.ancestor(repo, base_sha, head_sha))):
+    if not has_frozen_objective_evidence(snapshot.contract, review, snapshot.reviews):
+        return "UNREVIEWED"
+    if base_sha is None or review.main_base_sha != base_sha or not g.ancestor(repo, base_sha, head_sha):
         return "MAIN_DRIFTED"
     return "FRESH"
 
@@ -208,19 +195,19 @@ def open_branch_review(repo, state, target):
             raise BbxError("review", "CHILD_WORKTREE_REQUIRED", target)
         if snapshot.contract.delegation_id:
             raise BbxError("review", "DELEGATION_REVIEW_DENIED", target)
+        if snapshot.contract.base_ref != g.MAIN_REF:
+            raise BbxError("review", "SUBBRANCH_REVIEW_DISALLOWED", target, exit_code=2)
         if snapshot.merged_verified_sha:
             raise BbxError("review", "BRANCH_INSTANCE_SEALED", target)
         head_sha = g.ref_oid(repo, target)
         base_ref = snapshot.contract.base_ref
         base_sha = g.ref_oid(repo, base_ref)
         if base_sha is None:
-            code = "MAIN_BRANCH_MISSING" if base_ref == g.MAIN_REF else "BASE_BRANCH_MISSING"
-            raise BbxError("review", code, base_ref)
+            raise BbxError("review", "MAIN_BRANCH_MISSING", base_ref)
         if head_sha is None or g.head(child_wt) != head_sha or not g.clean(child_wt, expected=head_sha):
             raise BbxError("review", "DIRTY_CHILD_WORKTREE", str(child_wt))
         plan_sha256 = _plan_sha256(snapshot.contract.plan)
         direct_runs = _has_direct_runs(repo, state, snapshot, head_sha)
-        parent_objective = _parent_objective(load_branch_snapshot(state, base_ref)) if base_ref != g.MAIN_REF else None
     last = snapshot.reviews[-1] if snapshot.reviews else None
     base_refresh_only = bool(last and last.reviewed_sha == head_sha
                              and last.contract_version == snapshot.contract_version
@@ -247,7 +234,7 @@ def open_branch_review(repo, state, target):
             incremental_ancestor_valid=ancestor, incremental_changed_files=incremental,
             zero_overlap_sync_proven=sync, has_direct_branch_runs=direct_runs,
             merged_children=children, merged_children_chain_valid=valid, trunk_direct_commit_files=direct,
-            plan_sha256=plan_sha256, parent_objective=parent_objective,
+            plan_sha256=plan_sha256,
             merge_base_sha=merge_base, prior_merge_base_sha=prior_base, prior_covered_landings=covered,
         )
 
@@ -280,11 +267,13 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
     with branch_policy(repo, state, review.target_ref):
         leases.require_clear(state, review.target_ref, "review")
         snapshot = load_branch_snapshot(state, review.target_ref)
+        if review.base_ref != g.MAIN_REF or (snapshot and snapshot.contract.base_ref != g.MAIN_REF):
+            raise BbxError("review", "SUBBRANCH_REVIEW_DISALLOWED", review.target_ref, exit_code=2)
         if (snapshot is None or snapshot.instance_id != review.instance_id or snapshot.merged_verified_sha
                 or snapshot.contract.delegation_id):
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         if (snapshot.contract_version != review.contract_version
-                or snapshot.contract.base_ref != review.base_ref or snapshot.reviews != review.reviews
+                or snapshot.reviews != review.reviews
                 or (prior_reviewed_sha is not None and prior_reviewed_sha != review.prior_reviewed_sha)
                 or g.ref_oid(repo, review.target_ref) != review.head_sha
                 or g.ref_oid(repo, review.base_ref) != review.main_base_sha):
@@ -310,23 +299,12 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             validate_output(archive, True)
             if out is not None:
                 validate_output(out, False)
-        parent_identity, parent_version, parent_digest = None, None, None
-        if gate_only_refresh and review.zero_overlap_sync_proven:
-            # A sync refresh reuses the earlier review and its parent evidence.
-            last = snapshot.reviews[-1]
-            parent_identity, parent_version, parent_digest = (
-                last.parent_instance_id, last.parent_contract_version, last.parent_plan_sha256,
-            )
-        elif objective := review.parent_objective:
-            if objective == _parent_objective(load_branch_snapshot(state, review.base_ref)):
-                parent_identity, parent_version, parent_digest = objective
         leases.require_clear(state, review.target_ref, "review")
         record = BranchReviewRecord(
             number, review.contract_version, review.head_sha, review.main_base_sha, review.diff_stat,
             str(archive), verdict, aligned, review.base_refresh_only, gate_only_refresh=gate_only_refresh,
             frozen_objective_reviewed=gate_only_refresh or frozen_objective_reviewed,
-            plan_sha256=plan_sha256, base_ref=review.base_ref, parent_instance_id=parent_identity,
-            parent_contract_version=parent_version, parent_plan_sha256=parent_digest,
+            plan_sha256=plan_sha256, base_ref=review.base_ref,
             prior_reviewed_sha=prior_reviewed_sha, review_mode=review_mode,
             merged_child_count=len(children),
         )

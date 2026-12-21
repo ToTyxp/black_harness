@@ -32,7 +32,7 @@ class OccCoordinatorExam(OccTestBase):
             return self.engine.commit_branch_review(
                 self.repo, snapshot, {"verdict": verdict, "intent_aligned": aligned},
                 frozen_objective_reviewed=frozen, plan_sha256=digest,
-                review_mode="trunk_final" if snapshot.contract.base_ref == "refs/heads/main" else "subbranch",
+                review_mode="trunk_final",
             )
 
     def test_legacy_and_invalid_coordinator(self):
@@ -258,12 +258,10 @@ class OccCoordinatorExam(OccTestBase):
             self.engine.verified_delivery(self.repo, before, tip)
         self.assertEqual(unclean.exception.code, "DIRTY_CHILD_WORKTREE")
         dirty.unlink()
-        self.review("leaf")
         self.configure(contract=replace(self.contract, goal="New parent"))
         self.assertIsNone(self.engine.verified_delivery(self.repo, before, tip))
-        self.review("leaf")
         merged = self.engine.merge_branch(self.repo, "leaf", tip)
-        self.assertTrue(merged.merged_child.review_passed)
+        self.assertEqual(merged.merged_child.verified_sha, tip)
         with self.assertRaises(BbxError) as sealed:
             self.engine.verified_delivery(self.repo, before, tip)
         self.assertEqual(sealed.exception.code, "BRANCH_INSTANCE_SEALED")

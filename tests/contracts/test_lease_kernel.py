@@ -654,7 +654,7 @@ class DelegatedLeaseExam(_LeaseKernelBase):
         self.assertFalse((self.child / "src/three.txt").exists())
         with self.engine.open_branch_review(self.repo, "delivery") as review:
             row, = review.merged_children
-            self.assertFalse(row.review_passed)
+            self.assertEqual(row.verified_sha, result["landed_oid"])
             self.assertEqual(row.changed_files, ("src/one.txt", "src/two.txt"))
 
 

@@ -17,10 +17,11 @@ from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
 from ._delivery import (
     _branch_runs, _clean_child_checkout, _finish_landing, _finish_merge, _included_pending_merges,
-    _merge_owner, _unsealed_branch, child_ref, load_branch_snapshot, read_pins, registered_child, save_branch_snapshot,
+    _merge_owner, _read_merge, _unsealed_branch, child_ref, load_branch_snapshot, read_pins,
+    registered_child, save_branch_snapshot,
 )
-from ._review import _aligned_review, _parent_objective, _plan_sha256, review_status
-from ._state import read_json, write_json
+from ._review import _aligned_review, _plan_sha256, review_status
+from ._state import write_json
 from .hooks.rules import check_path
 
 
@@ -143,7 +144,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
 def _merge_records(records, target, identity, verified, tip):
     def read_pair(key):
         path, pending_path = records / f"{key}.json", records / f".{key}.pending"
-        return path, pending_path, read_json(path), read_json(pending_path)
+        return path, pending_path, _read_merge(path), _read_merge(pending_path)
 
     expected = (target, identity, verified)
     legacy = read_pair(verified)
@@ -152,7 +153,7 @@ def _merge_records(records, target, identity, verified, tip):
         history = [
             (candidate.stat().st_mtime_ns, candidate, record)
             for candidate in records.glob(f"{verified}*.json")
-            if (record := read_json(candidate)) and record["target_ref"] == target
+            if (record := _read_merge(candidate)) and record["target_ref"] == target
             and record["verified_sha"] == verified
         ]
         if history:
@@ -192,29 +193,15 @@ def _registered_parent(repo, state, snapshot, dest_ref):
     return parent
 
 
-def _reviewed_parent(last):
-    if last is None:
-        return None, None, None
-    return last.parent_instance_id, last.parent_contract_version, last.parent_plan_sha256
-
-
-def _fresh_review(repo, snapshot, verified, current, parent=None):
+def _require_delivery_review(repo, snapshot, verified, current):
     contract = snapshot.contract
     last = snapshot.reviews[-1] if snapshot.reviews else None
     if (not contract.gate.strip() or not (contract.plan or contract.goal.strip())
             or review_status(repo, snapshot, verified, current) != "FRESH"
             or not _aligned_review(snapshot, last)
-            or last.plan_sha256 != _plan_sha256(contract.plan)
-            or (parent and _reviewed_parent(last) != _parent_objective(parent))):
-        return None
-    return last
-
-
-def _require_delivery_review(repo, snapshot, verified, current):
-    review = _fresh_review(repo, snapshot, verified, current)
-    if review is None:
+            or last.plan_sha256 != _plan_sha256(contract.plan)):
         raise BbxError("merge", "DELIVERY_REVIEW_REQUIRED", snapshot.target_ref)
-    return review
+    return last
 
 
 def verified_delivery(repo, state, snapshot, verified_sha):
@@ -314,12 +301,8 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
     started = monotonic()
     patterns = tuple(dict.fromkeys((*parent.contract.protect, *child.contract.protect)))
     files, fast_forward = _child_delta(repo, request, patterns, delegation)
-    # A Plan child carrying unreviewed descendants must carry that fact to its own parent.
-    review = None
-    if not delegation and all(row.review_passed for row in child.merged_children):
-        review = _fresh_review(repo, child, verified, current, parent)
     cached = child.gate_verified_sha == verified and child.gate_verified_contract_version == child.contract_version
-    if not delegation and not cached and not review and gated is None:
+    if not delegation and not cached and gated is None:
         return request
     if gated is not None and not delegation:
         save_branch_snapshot(state, replace(child, gate_verified_sha=verified,
@@ -349,11 +332,8 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
         if gated and gated.landing != after:
             raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
     row = MergedChildRecord(
-        child.target_ref, child.instance_id, verified, current, after, review is not None,
-        parent_instance_id=parent.instance_id, parent_contract_version=parent.contract_version,
-        parent_plan_sha256=review.parent_plan_sha256 if review else _plan_sha256(parent.contract.plan),
-        changed_files=files,
-        review_out_path=review.out_path if review else None, merge_parents=() if fast_forward else (current, verified),
+        child.target_ref, child.instance_id, verified, current, after,
+        changed_files=files, merge_parents=() if fast_forward else (current, verified),
     )
     timing = pending["timing"] if pending and "timing" in pending else {
         "child_gate_ms": gate_ms, "merge_construct_ms": _elapsed_ms(started), "cas_checkout_ms": 0,

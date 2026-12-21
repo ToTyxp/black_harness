@@ -1,6 +1,5 @@
 """Plan tree configuration, merge recovery, and aggregate review evidence."""
 
-from collections import namedtuple
 from dataclasses import asdict, replace
 from hashlib import sha256
 from inspect import Parameter, signature
@@ -39,11 +38,11 @@ class OccPlanTreeExam(OccTestBase):
         commit_paths(checkout, f"Add {name}", name)
         return _git.head(checkout)
 
-    def review(self, branch, verdict="PASS", *, frozen_objective_reviewed=True, plan_sha256=None):
+    def review(self, branch, verdict="PASS", *, plan_sha256=None):
         with self.engine.open_branch_review(self.repo, branch) as review:
             return self.engine.commit_branch_review(self.repo, review, {"verdict": verdict, "intent_aligned": True},
-                                                    frozen_objective_reviewed=frozen_objective_reviewed,
-                                                    plan_sha256=plan_sha256)
+                                                    frozen_objective_reviewed=True,
+                                                    plan_sha256=plan_sha256, review_mode="trunk_final")
 
     def test_child_base_is_frozen_and_used_for_creation_review_and_status(self):
         base_specified = signature(WorktreeOccPort.branch_configure).parameters["base_specified"]
@@ -63,15 +62,21 @@ class OccPlanTreeExam(OccTestBase):
                                          reset=True)
         self.assertEqual(cycle.exception.code, "BASE_BRANCH_CYCLE")
 
-        with self.engine.open_branch_review(self.repo, "plan--one") as review:
-            self.assertEqual(review.base_ref, self.parent_ref)
-            self.assertEqual(review.main_base_sha, parent_head)
-            self.assertEqual(_git.ref_oid(review.sandbox_cwd, self.parent_ref), parent_head)
-            self.assertEqual(_git.ref_oid(review.sandbox_cwd, _git.MAIN_REF), self.base)
-        self.review("plan--one")
+        with patch("boxes.worktree_occ._review.cow_sandbox_at") as checkout:
+            with self.assertRaises(BbxError) as denied:
+                self.review("plan--one")
+            checkout.assert_not_called()
+        self.assertEqual((denied.exception.code, denied.exception.exit_code), ("SUBBRANCH_REVIEW_DISALLOWED", 2))
+        with self.engine.open_branch_review(self.repo, "plan") as trunk:
+            for forged in (replace(trunk, base_ref=self.parent_ref),
+                           replace(trunk, target_ref=self.parent_ref + "--one")):
+                with self.assertRaises(BbxError) as denied:
+                    self.engine.commit_branch_review(self.repo, forged, {"verdict": "PASS", "intent_aligned": True})
+                self.assertEqual(denied.exception.code, "SUBBRANCH_REVIEW_DISALLOWED")
+                self.assertEqual(denied.exception.exit_code, 2)
         status = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
         self.assertEqual(status["feat/plan--one"]["base_sha"], parent_head)
-        self.assertEqual(status["feat/plan--one"]["review_status"], "FRESH")
+        self.assertEqual(status["feat/plan--one"]["review_status"], "UNREVIEWED")
 
     def test_merge_recovery_updates_parent_then_main_and_gc(self):
         child = self.add_child("plan--one")
@@ -86,7 +91,6 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(result["state"], "ABSORBED", result)
         verified = result["landed_oid"]
         worker = Path(self.engine.status(self.repo, "child-run")["run"]["slices"]["leaf"]["wt_real"])
-        self.review("plan--one")
         with self.assertRaises(BbxError) as wrong_route:
             self.engine.merge_main(self.repo, "plan--one", verified)
         self.assertEqual(wrong_route.exception.code, "SUBBRANCH_USE_MERGE_BRANCH")
@@ -112,13 +116,12 @@ class OccPlanTreeExam(OccTestBase):
             gate = self.engine.verify_checkout(review.sandbox_cwd, review.contract.gate)
             self.assertTrue(gate.ok, gate)
             self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                             frozen_objective_reviewed=True, review_mode="trunk_seam")
+                                             frozen_objective_reviewed=True, review_mode="trunk_final")
 
         receipt = self.engine.merge_branch(self.repo, "plan--one", verified, cleanup=True)
         self.assertEqual(receipt.dest_ref, self.parent_ref)
         [child_record] = self.engine.branch_configure(self.repo, "plan", self.parent_contract).merged_children
-        self.assertTrue(child_record.review_passed)
-        self.assertEqual(child_record.parent_contract_version, 1)
+        self.assertEqual(child_record, receipt.merged_child)
         self.assertEqual(child_record.parent_before, self.base)
         self.assertEqual(child_record.parent_after, verified)
         self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_clones"], [])
@@ -129,7 +132,6 @@ class OccPlanTreeExam(OccTestBase):
     def test_trunk_skip_and_derived_incremental_require_semantic_review(self):
         child = self.add_child("plan--one")
         verified = self.change(child, "feature.txt")
-        self.review("plan--one")
         self.engine.merge_branch(self.repo, "plan--one", verified)
         report = {"verdict": "PASS", "intent_aligned": True}
         for mode in ("gate_only_skip", "incremental"):
@@ -156,21 +158,14 @@ class OccPlanTreeExam(OccTestBase):
         second = self.add_child("plan--two")
         one = self.change(first, "one.txt")
         self.change(second, "two.txt")
-        self.review("plan--one")
-        self.review("plan--two")
         self.engine.merge_branch(self.repo, "plan--one", one, cleanup=True)
         command(second, "merge", "--no-edit", self.parent_ref)
-        with self.engine.open_branch_review(self.repo, "plan--two") as review:
-            self.assertTrue(review.zero_overlap_sync_proven)
-            self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                             gate_only_refresh=True, review_mode="gate_only_skip")
         two = _git.head(second)
         self.engine.merge_branch(self.repo, "plan--two", two)
 
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertTrue(review.merged_children_chain_valid)
             self.assertEqual([row.parent_after for row in review.merged_children], [one, two])
-            self.assertTrue(all(row.review_passed for row in review.merged_children))
             self.review("plan", "ISSUES_FOUND")
             with self.assertRaises(BbxError) as stale:
                 self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
@@ -192,42 +187,37 @@ class OccPlanTreeExam(OccTestBase):
                                                  gate_only_refresh=True, review_mode="gate_only_skip")
             self.assertEqual(stale_base.exception.code, "BRANCH_REVIEW_CAS_FAILED")
 
-    def test_legacy_merge_evidence_keeps_missing_parent_identity(self):
-        child = self.add_child("plan--one")
-        verified = self.change(child, "one.txt")
-        self.review("plan--one")
-        self.engine.merge_branch(self.repo, "plan--one", verified)
-        path = _delivery._instance_path(self.repo_state, self.parent_ref)
-        data = json.loads(path.read_bytes())
-        del data["merged_children"][0]["parent_instance_id"]
-        write_json(path, data)
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertIsNone(review.merged_children[0].parent_instance_id)
-
     def merge_without_review_credit(self, branch, verified):
         result = self.engine.merge_branch(self.repo, branch, verified)
-        self.assertFalse(result.merged_child.review_passed)
-        self.assertIsNone(result.merged_child.review_out_path)
+        self.assertEqual(len(asdict(result.merged_child)), 7)
         self.assertEqual(_git.head(self.parent), result.main_after)
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertEqual(facts.merged_children[-1].verified_sha, verified)
-            self.assertFalse(facts.merged_children[-1].review_passed)
+            self.assertEqual(facts.merged_children[-1], result.merged_child)
         return result
+
+    def test_historical_child_pass_cannot_replace_gate(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "feature.txt")
+        path = _delivery._instance_path(self.repo_state, "refs/heads/feat/leaf")
+        data = json.loads(path.read_bytes())
+        data["reviews"] = [dict(round=1, contract_version=1, reviewed_sha=tip, main_base_sha=self.base,
+                                diff_stat="", out_path="old.json", verdict="PASS", intent_aligned=True,
+                                frozen_objective_reviewed=True, base_ref=self.parent_ref, review_mode="subbranch",
+                                parent_instance_id=self.engine.active_branch(self.repo, "plan").instance_id,
+                                parent_contract_version=1, parent_plan_sha256=None)]
+        write_json(path, data)
+        status = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
+        self.assertEqual(status["feat/leaf"]["review_status"], "UNREVIEWED")
+        with self.verifier(return_value=1) as gate, self.assertRaises(BbxError) as failed:
+            self.engine.merge_branch(self.repo, "leaf", tip)
+        gate.assert_called_once()
+        self.assertEqual(failed.exception.code, "CHILD_GATE_FAILED")
+        self.assertEqual(_git.head(self.parent), self.base)
 
     def test_unreviewed_child_merges_without_review_credit(self):
         child = self.add_child("plan--one")
         verified = self.change(child, "unreviewed.txt")
-        self.merge_without_review_credit("plan--one", verified)
-
-    def test_legacy_dual_objective_child_cannot_supply_merge_credit(self):
-        plan = self.root / "plan.md"
-        plan.write_bytes(b"Background")
-        self.child_contract = replace(self.child_contract, plan=str(plan))
-        child = self.add_child("plan--one")
-        verified = self.change(child, "one.txt")
-        legacy = self.review("plan--one", plan_sha256=sha256(plan.read_bytes()).hexdigest())
-        self.assertTrue(legacy.frozen_objective_reviewed)
-        self.assertIsNone(legacy.review_mode)
         self.merge_without_review_credit("plan--one", verified)
 
     def test_prior_review_covers_only_landings_before_the_reviewed_integration(self):
@@ -243,29 +233,25 @@ class OccPlanTreeExam(OccTestBase):
             self.assertNotEqual(facts.merged_children[-1].parent_after, two)
             self.assertEqual(facts.prior_covered_landings, (one,))
 
-    def test_disjoint_merge_reuses_review_bound_to_both_diverged_tips(self):
+    def test_disjoint_merge_gates_diverged_tip(self):
         first = self.add_child("one")
         second = self.add_child("two")
         one = self.change(first, "one.txt")
         two = self.change(second, "two.txt")
-        self.review("one")
         self.engine.merge_branch(self.repo, "one", one)
-        reviewed = self.review("two")
-        self.assertEqual((reviewed.main_base_sha, reviewed.reviewed_sha), (one, two))
-        with self.verifier(side_effect=AssertionError("repeated child gate")):
+        with self.verifier(return_value=0) as gate:
             receipt = self.engine.merge_branch(self.repo, "two", two)
+        gate.assert_called_once()
         self.assertEqual(receipt.merged_child.merge_parents, (one, two))
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertTrue(facts.merged_children_chain_valid)
-            self.assertTrue(facts.merged_children[-1].review_passed)
-            self.assertEqual(facts.merged_children[-1].review_out_path, reviewed.out_path)
+            self.assertEqual(facts.merged_children[-1], receipt.merged_child)
             self.assertEqual(facts.trunk_direct_commit_files, ())
 
-    def test_review_of_diverged_tips_expires_on_parent_advance_and_cannot_relax_main(self):
+    def test_diverged_child_gate_runs_after_parent_advance_and_cannot_relax_main(self):
         child = self.add_child("leaf")
         tip = self.change(child, "leaf.txt")
         self.change(self.parent, "first.txt")
-        self.review("leaf")
         self.change(self.parent, "second.txt")
         with self.verifier(return_value=0) as gate:
             merged = self.merge_without_review_credit("leaf", tip)
@@ -284,7 +270,6 @@ class OccPlanTreeExam(OccTestBase):
     def test_direct_deletion_after_upstream_sync_survives_equal_interval_trees(self):
         child = self.add_child("leaf")
         tip = self.change(child, "leaf.txt")
-        self.review("leaf")
         self.engine.merge_branch(self.repo, "leaf", tip)
         self.change(self.repo, "upstream.txt")
         command(self.parent, "merge", "--no-edit", "main")
@@ -298,7 +283,6 @@ class OccPlanTreeExam(OccTestBase):
     def test_direct_interval_excludes_clean_sync_but_includes_discarded_upstream_changes(self):
         child = self.add_child("leaf")
         tip = self.change(child, "leaf.txt")
-        self.review("leaf")
         self.engine.merge_branch(self.repo, "leaf", tip)
         self.change(self.repo, "synced.txt")
         command(self.parent, "merge", "--no-edit", "main")
@@ -306,101 +290,26 @@ class OccPlanTreeExam(OccTestBase):
         command(self.parent, "merge", "--no-edit", "-s", "ours", "main")
         child = self.add_child("second")
         second = self.change(child, "second.txt")
-        self.review("second")
         self.engine.merge_branch(self.repo, "second", second)
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertEqual(facts.trunk_direct_commit_files, ("discarded.txt",))
 
-    def test_shared_child_tip_preserves_distinct_review_evidence(self):
+    def test_shared_child_tip_preserves_distinct_git_facts(self):
         first = self.add_child("one")
         second = self.add_child("two")
         tip = self.change(first, "shared.txt")
         command(second, "merge", "--ff-only", tip)
-        one = self.review("one")
         self.engine.merge_branch(self.repo, "one", tip)
-        two = self.review("two")
         self.engine.merge_branch(self.repo, "two", tip)
 
         snapshot = self.engine.active_branch(self.repo, "plan")
         a, b = snapshot.merged_children
         self.assertNotEqual(a.instance_id, b.instance_id)
         self.assertEqual((a.parent_after, b.parent_after), (tip, tip))
-        self.assertEqual((a.review_out_path, b.review_out_path), (one.out_path, two.out_path))
         self.assertEqual((a.changed_files, b.changed_files), (("shared.txt",), ()))
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertTrue(facts.merged_children_chain_valid)
             self.assertEqual(facts.merged_children, snapshot.merged_children)
-
-    def test_unfrozen_objective_has_no_review_credit_on_both_merge_paths(self):
-        first = self.add_child("plan--one")
-        second = self.add_child("plan--two")
-        one = self.change(first, "one.txt")
-        self.change(second, "two.txt")
-        self.review("plan--one", frozen_objective_reviewed=False)
-        self.review("plan--two", frozen_objective_reviewed=False)
-
-        self.merge_without_review_credit("plan--one", one)
-        self.merge_without_review_credit("plan--two", _git.head(second))
-
-    def test_parent_plan_drift_after_child_review_disqualifies_merge_evidence(self):
-        plan = self.root / "plan.md"
-        plan.write_bytes(b"Deliver one.txt.\n")
-        self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
-        self.child_contract = replace(self.child_contract, goal="Deliver one.txt")
-        child = self.add_child("plan--one")
-        verified = self.change(child, "one.txt")
-        digest = sha256(plan.read_bytes()).hexdigest()
-        reviewed = self.review("plan--one")
-        self.assertIsNone(reviewed.plan_sha256)
-        self.assertEqual(reviewed.parent_plan_sha256, digest)
-
-        plan.write_bytes(b"Deliver one.txt and two.txt.\n")
-        self.merge_without_review_credit("plan--one", verified)
-
-    def test_review_credit_requires_parent_identity_and_version_from_review(self):
-        for suffix, reset in (("reset", True), ("update", False), ("legacy", None)):
-            with self.subTest(suffix=suffix):
-                branch = f"plan--{suffix}"
-                child = self.add_child(branch)
-                verified = self.change(child, f"{suffix}.txt")
-                reviewed = self.review(branch)
-                if reset is None:
-                    path = _delivery._instance_path(self.repo_state, f"{self.parent_ref}--{suffix}")
-                    data = json.loads(path.read_bytes())
-                    del data["review_evidence"][str(reviewed.round)]["parent_instance_id"]
-                    write_json(path, data)
-                else:
-                    contract = self.parent_contract if reset else replace(self.parent_contract, goal=suffix)
-                    parent = self.engine.branch_configure(
-                        self.repo, "plan", contract, reset=reset,
-                    )
-                    if reset:
-                        self.assertNotEqual(parent.instance_id, reviewed.parent_instance_id)
-                        self.assertEqual(parent.contract_version, reviewed.parent_contract_version)
-                    else:
-                        self.assertEqual(parent.instance_id, reviewed.parent_instance_id)
-                        self.assertGreater(parent.contract_version, reviewed.parent_contract_version)
-                self.merge_without_review_credit(branch, verified)
-
-    def test_child_sync_refresh_carries_original_parent_plan_evidence(self):
-        plan = self.root / "plan.md"
-        plan.write_bytes(b"Integrate one.txt.\n")
-        self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
-        child = self.add_child("plan--one")
-        self.change(child, "one.txt")
-        first = self.review("plan--one")
-
-        plan.write_bytes(b"Integrate one.txt and two.txt.\n")
-        self.change(self.parent, "parent.txt")
-        command(child, "merge", "--no-edit", self.parent_ref)
-        with self.engine.open_branch_review(self.repo, "plan--one") as review:
-            self.assertTrue(review.zero_overlap_sync_proven)
-            refreshed = self.engine.commit_branch_review(
-                self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                gate_only_refresh=True, review_mode="gate_only_skip", prior_reviewed_sha=first.reviewed_sha,
-            )
-        self.assertEqual(refreshed.parent_plan_sha256, first.parent_plan_sha256)
-        self.merge_without_review_credit("plan--one", _git.head(child))
 
     def test_aggregate_review_requires_parent_plan_evidence_at_open_and_archive(self):
         plan = self.root / "plan.md"
@@ -410,13 +319,11 @@ class OccPlanTreeExam(OccTestBase):
         self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
         child = self.add_child("plan--one")
         verified = self.change(child, "one.txt")
-        self.review("plan--one")
         self.engine.merge_branch(self.repo, "plan--one", verified)
         report = {"verdict": "PASS", "intent_aligned": True}
 
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertEqual(review.plan_sha256, digest)
-            self.assertEqual(review.merged_children[0].parent_plan_sha256, digest)
             with self.assertRaises(BbxError) as invalid:
                 self.engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True,
                                                  review_mode="gate_only_skip")
@@ -428,18 +335,7 @@ class OccPlanTreeExam(OccTestBase):
             self.assertEqual(drift.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertIsNone(review.prior_review)
-            self.assertEqual(review.merged_children[0].parent_plan_sha256, digest)
             self.assertNotEqual(review.plan_sha256, digest)
-
-        plan.write_bytes(original)
-        path = _delivery._instance_path(self.repo_state, self.parent_ref)
-        data = json.loads(path.read_bytes())
-        del data["merged_children"][0]["parent_plan_sha256"]
-        write_json(path, data)
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertEqual(review.plan_sha256, digest)
-            self.assertIsNone(review.merged_children[0].parent_plan_sha256)
-
     def test_review_history_preserves_objective_evidence_and_rejects_stale_plan(self):
         plan = self.root / "plan.md"
         plan.write_bytes(b"Integrate one.txt.\n")
@@ -447,7 +343,6 @@ class OccPlanTreeExam(OccTestBase):
         self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
         child = self.add_child("plan--one")
         verified = self.change(child, "one.txt")
-        self.review("plan--one")
         self.engine.merge_branch(self.repo, "plan--one", verified)
         self.review("plan", "ISSUES_FOUND", plan_sha256=digest)
 
@@ -508,7 +403,6 @@ class OccPlanTreeExam(OccTestBase):
         self.engine.branch_configure(self.repo, "plan", protected)
         child = self.add_child("plan--one")
         tip = self.change(child, "src/é.py")
-        self.review("plan--one")
         with self.assertRaises(BbxError) as denied:
             self.engine.merge_branch(self.repo, "plan--one", tip)
         self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
@@ -520,39 +414,33 @@ class OccPlanTreeExam(OccTestBase):
         child = self.add_child("plan--one")
         command(child, "mv", "base.txt", "renamed.txt")
         command(child, "commit", "-m", "Rename protected file")
-        self.review("plan--one")
         with self.assertRaises(BbxError) as denied:
             self.engine.merge_branch(self.repo, "plan--one", _git.head(child))
         self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
         self.assertIn("base.txt", denied.exception.message)
         self.assertEqual(_git.head(self.parent), self.base)
 
-    def test_trunk_contract_update_invalidates_existing_merge_evidence(self):
+    def test_trunk_contract_update_invalidates_review_and_preserves_merge_facts(self):
         first = self.add_child("plan--one")
         one = self.change(first, "one.txt")
-        self.review("plan--one")
         self.engine.merge_branch(self.repo, "plan--one", one)
 
         with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertEqual(review.merged_children[0].parent_contract_version, review.contract_version)
             updated = self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, goal="New goal"))
             self.assertEqual(updated.contract_version, review.contract_version + 1)
-            self.assertEqual(updated.merged_children[0].parent_contract_version, review.contract_version)
+            self.assertEqual(updated.merged_children, review.merged_children)
             with self.assertRaises(BbxError) as stale:
                 self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
                                                  gate_only_refresh=True, review_mode="gate_only_skip")
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
 
         with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertNotEqual(review.merged_children[0].parent_contract_version, review.contract_version)
+            self.assertEqual(review.merged_children, updated.merged_children)
         second = self.add_child("plan--two")
         two = self.change(second, "two.txt")
-        self.review("plan--two")
         merged = self.engine.merge_branch(self.repo, "plan--two", two)
-        self.assertEqual(merged.merged_child.parent_contract_version, updated.contract_version)
         with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertEqual([row.parent_contract_version for row in review.merged_children],
-                             [updated.contract_version - 1, updated.contract_version])
+            self.assertEqual(review.merged_children, (*updated.merged_children, merged.merged_child))
 
     def test_parallel_children_recover_exact_two_parent_commit_and_track_direct_intervals(self):
         self.change(self.parent, "contract.txt")
@@ -680,27 +568,78 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(failed.exception.details["gate_result"]["exit_code"], 3)
         self.assertEqual(_git.head(self.parent), self.base)
 
-    def test_child_snapshot_legacy_unpack_and_stale_index_recompute(self):
+    def test_legacy_child_journal_receipt_and_snapshot_replay(self):
         child = self.add_child("leaf")
         tip = self.change(child, "leaf.txt")
-        reviewed = self.review("leaf")
-        with self.verifier(side_effect=AssertionError("fresh review already passed")):
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             self.engine.merge_branch(self.repo, "leaf", tip)
+        pending, = self.repo_state.subdir("merges").glob(".*.pending")
+        journal = json.loads(pending.read_bytes())
+        retired = dict(review_passed=True, review_out_path="old.json", parent_contract_version=1,
+                       parent_plan_sha256=None, parent_instance_id=journal["parent_instance_id"])
+        legacy = {**journal["merged_child"], **retired}
+        self.assertEqual(len(legacy), 12)
+        write_json(pending, {**journal, "merged_child": {**legacy, "parent_contract_version": True}})
+        with self.assertRaises(BbxError) as invalid:
+            self.engine.merge_branch(self.repo, "leaf", tip)
+        self.assertEqual(invalid.exception.code, "BAD_BRANCH_SNAPSHOT")
+        self.assertTrue(pending.exists())
+        write_json(pending, {**journal, "merged_child": legacy})
+        receipt = self.engine.merge_branch(self.repo, "leaf", tip)
+        self.assertFalse(pending.exists())
+        path = Path(receipt.merge_record)
+        saved = json.loads(path.read_bytes())
+        self.assertEqual(saved["merged_child"], journal["merged_child"])
+        self.assertEqual(receipt.parent_instance_id, retired["parent_instance_id"])
+        write_json(path, {**saved, "merged_child": legacy})
+        instance = _delivery._instance_path(self.repo_state, self.parent_ref)
+        data = json.loads(instance.read_bytes())
+        data["merged_children"] = [legacy]
+        del data["child_evidence"]
+        write_json(instance, data)
+        for _ in range(2):
+            self.assertEqual(self.engine.merge_branch(self.repo, "leaf", tip), receipt)
+            self.assertEqual(self.engine.active_branch(self.repo, "plan").merged_children, (receipt.merged_child,))
+        for bad in ({"extra": None}, {"review_passed": 1}, {"review_out_path": False},
+                    {"parent_contract_version": True}, {"parent_plan_sha256": []}, {"parent_instance_id": 1}):
+            with self.subTest(bad=bad):
+                corrupt = {**legacy, **bad}
+                write_json(path, {**saved, "merged_child": corrupt})
+                with self.assertRaises(BbxError) as invalid:
+                    self.engine.merge_branch(self.repo, "leaf", tip)
+                self.assertEqual(invalid.exception.code, "BAD_BRANCH_SNAPSHOT")
+                with self.assertRaises(BbxError) as invalid:
+                    self.engine.status(self.repo)
+                self.assertEqual(invalid.exception.code, "BAD_BRANCH_SNAPSHOT")
+                write_json(instance, {**data, "merged_children": [corrupt]})
+                with self.assertRaises(BbxError) as invalid:
+                    self.engine.active_branch(self.repo, "plan")
+                self.assertEqual(invalid.exception.code, "BAD_BRANCH_SNAPSHOT")
+                write_json(instance, data)
+
+    def test_child_snapshot_shape_and_stale_index_recompute(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "leaf.txt")
+        self.engine.merge_branch(self.repo, "leaf", tip)
         path = _delivery._instance_path(self.repo_state, self.parent_ref)
         data = json.loads(path.read_bytes())
-        LegacyChild = namedtuple("LegacyChild", (
-            "child_ref", "instance_id", "verified_sha", "parent_before", "parent_after",
-            "review_passed", "parent_contract_version", "parent_plan_sha256", "parent_instance_id",
-        ))
         [row] = data["merged_children"]
-        self.assertEqual(LegacyChild(**row).verified_sha, tip)
+        self.assertEqual(set(row), {"child_ref", "instance_id", "verified_sha", "parent_before", "parent_after"})
         entry = data["child_evidence"][f"{tip}:{tip}"]
-        self.assertEqual(entry["review_out_path"], reviewed.out_path)
+        self.assertEqual(set(entry), {"instance_id", "parent_before", "changed_files", "merge_parents"})
+        row.update(review_passed=True, parent_contract_version=1, parent_plan_sha256=None, parent_instance_id="old")
+        entry["review_out_path"] = 1
+        write_json(path, data)
+        with self.assertRaises(BbxError) as invalid:
+            self.engine.active_branch(self.repo, "plan")
+        self.assertEqual(invalid.exception.code, "BAD_BRANCH_SNAPSHOT")
+        entry["review_out_path"] = "old.json"
+        write_json(path, data)
+        self.assertEqual(self.engine.active_branch(self.repo, "plan").merged_children[0].changed_files, ("leaf.txt",))
         entry["changed_files"] = ["stale"]
         data["child_evidence"] = {f"{tip}:{self.base}": entry}
         write_json(path, data)
         [stored] = self.engine.active_branch(self.repo, "plan").merged_children
-        self.assertIsNone(stored.review_out_path)
         self.assertEqual(stored.changed_files, ())
         with self.engine.open_branch_review(self.repo, "plan") as facts:
             self.assertEqual(facts.merged_children[0].changed_files, ("leaf.txt",))
@@ -806,8 +745,10 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError):
             self.engine.branch_configure(self.repo, "plan", self.contract, reset=True)
         for branch in ("plan", child):
-            with self.assertRaises(BbxError), self.engine.open_branch_review(self.repo, branch):
+            with self.assertRaises(BbxError) as denied, self.engine.open_branch_review(self.repo, branch):
                 self.fail("Review opened while delegated")
+            if branch == child:
+                self.assertEqual(denied.exception.code, "DELEGATION_REVIEW_DENIED")
         with self.assertRaises(BbxError):
             self.engine.merge_main(self.repo, "plan", self.base)
 
@@ -1179,8 +1120,7 @@ class DelegationExam(OccTestBase):
             self.engine.takeover_delegation(self.repo, branch=child, draft_sha=draft)
         with self.engine.open_branch_review(self.repo, "plan") as review:
             row, = review.merged_children
-            self.assertFalse(row.review_passed)
-            self.assertIsNone(row.review_out_path)
+            self.assertEqual(row.verified_sha, draft)
             self.assertTrue(review.merged_children_chain_valid)
 
     def test_gate_runs_on_actual_merge_commit_and_recovery_precedes_revocation(self):
@@ -1276,13 +1216,13 @@ class DelegationExam(OccTestBase):
             self.engine.takeover_delegation(self.repo, branch=child, draft_sha=tip)
         self.assertEqual(denied.exception.code, "API_PIN_DRIFT")
 
-    def test_plan_subbranch_same_tip_new_delegation_invalidates_review_and_propagates(self):
+    def test_plan_subbranch_same_tip_new_delegation_remains_unreviewed(self):
         sub = "feat/plan--sub"
         self.engine.branch_configure(self.repo, sub, replace(self.contract, base_ref="feat/plan"))
         tip = self.change(sub, "feature")
-        with self.engine.open_branch_review(self.repo, sub) as review:
-            self.engine.commit_branch_review(self.repo, review, {"verdict": "PASS", "intent_aligned": True},
-                                             frozen_objective_reviewed=True, review_mode="subbranch")
+        with self.assertRaises(BbxError) as denied, self.engine.open_branch_review(self.repo, sub):
+            self.fail("Plan child review opened")
+        self.assertEqual(denied.exception.code, "SUBBRANCH_REVIEW_DISALLOWED")
         child = self.delegate(sub)["child_branch"]
         self.engine.merge_branch(self.repo, child, tip)
         statuses = {row["branch"]: row for row in self.engine.status(self.repo)["branches"]}
@@ -1291,5 +1231,4 @@ class DelegationExam(OccTestBase):
         self.engine.merge_branch(self.repo, sub, tip)
         with self.engine.open_branch_review(self.repo, "plan") as review:
             row, = review.merged_children
-            self.assertFalse(row.review_passed)
-            self.assertIsNone(row.review_out_path)
+            self.assertEqual(row.verified_sha, tip)

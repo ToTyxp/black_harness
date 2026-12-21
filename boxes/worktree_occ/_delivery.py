@@ -31,11 +31,40 @@ from .hooks.rules import check_changes
 
 _REVIEW_EVIDENCE_FIELDS = (
     "gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref",
-    "parent_instance_id", "parent_contract_version", "parent_plan_sha256",
     "prior_reviewed_sha", "review_mode", "merged_child_count",
 )
 _REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
-_CHILD_EVIDENCE_FIELDS = ("changed_files", "review_out_path", "merge_parents")
+_CHILD_EVIDENCE_FIELDS = ("changed_files", "merge_parents")
+_RETIRED_REVIEW_EVIDENCE_FIELDS = {
+    "parent_instance_id": (str, type(None)),
+    "parent_contract_version": (int, type(None)),
+    "parent_plan_sha256": (str, type(None)),
+}
+_RETIRED_MERGED_CHILD_FIELDS = {
+    **_RETIRED_REVIEW_EVIDENCE_FIELDS,
+    "review_passed": (bool,),
+    "review_out_path": (str, type(None)),
+}
+
+
+def _strip_retired(row, retired):
+    row = {**row}
+    for key, types in retired.items():
+        if key in row and type(row.pop(key)) not in types:
+            raise TypeError(key)
+    return row
+
+
+def _evidence_index(index, size, retired, allowed):
+    if not isinstance(index, dict):
+        return {}
+    for key, entry in index.items():
+        if isinstance(entry, dict):
+            entry = _strip_retired(entry, retired)
+            if entry.keys() - allowed:
+                raise ValueError("Unknown evidence field")
+            index[key] = entry
+    return index if len(index) == size else {}
 
 
 def read_pins(repo, tip, inputs):
@@ -83,22 +112,36 @@ def _indexed_children(rows):
 
 
 def _merged_child(row):
+    row = _strip_retired(row, _RETIRED_MERGED_CHILD_FIELDS)
     return MergedChildRecord(**{**row, "changed_files": tuple(row.get("changed_files", ())),
                                 "merge_parents": tuple(row.get("merge_parents", ()))})
 
 
+def receipt_child(record):
+    try:
+        return _merged_child(record["merged_child"])
+    except (TypeError, ValueError) as exc:
+        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(record.get("target_ref"))) from exc
+
+
+def _read_merge(path):
+    record = read_json(path)
+    if record and "merged_child" in record:
+        # Recovery can publish this journal directly as a durable receipt.
+        record["merged_child"] = asdict(receipt_child(record))
+    return record
+
+
 def _read_children(record):
     rows = record.get("merged_children", ())
-    index = record.get("child_evidence", {})
-    if not isinstance(index, dict) or len(index) != len(rows):
-        index = {}
+    index = _evidence_index(record.get("child_evidence"), len(rows), _RETIRED_MERGED_CHILD_FIELDS,
+                            ("instance_id", "parent_before", *_CHILD_EVIDENCE_FIELDS))
     for child_key, row in _indexed_children(rows):
         entry = index.get(child_key)
         if (isinstance(entry, dict) and entry.get("instance_id") == row["instance_id"]
                 and entry.get("parent_before") == row["parent_before"]
-                and (entry.get("review_out_path") is None or isinstance(entry["review_out_path"], str))
                 and all(isinstance(entry.get(key), list) and all(isinstance(v, str) for v in entry[key])
-                        for key in ("changed_files", "merge_parents"))):
+                        for key in _CHILD_EVIDENCE_FIELDS)):
             row = {**row, **{field: entry.get(field) for field in _CHILD_EVIDENCE_FIELDS}}
         yield _merged_child(row)
 
@@ -112,10 +155,10 @@ def _read_branch_snapshot(state, path):
         target, identity = record["target_ref"], record["instance_id"]
         coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
         version = record.get("contract_version", 1)
-        review_evidence = record.get("review_evidence", {})
         rows = record.get("reviews", ())
-        if not isinstance(review_evidence, dict) or len(review_evidence) != len(rows):
-            review_evidence = {}
+        review_evidence = _evidence_index(record.get("review_evidence"), len(rows),
+                                          _RETIRED_REVIEW_EVIDENCE_FIELDS,
+                                          (*_REVIEW_BINDING, *_REVIEW_EVIDENCE_FIELDS))
         reviews = []
         for review in rows:
             evidence = review_evidence.get(str(review["round"]), {})
@@ -130,7 +173,7 @@ def _read_branch_snapshot(state, path):
                 evidence = {**evidence, "merged_child_count": 0}
             # Accept snapshots that carry evidence inline until they are rewritten.
             reviews.append(BranchReviewRecord(**{
-                **review,
+                **_strip_retired(review, _RETIRED_REVIEW_EVIDENCE_FIELDS),
                 **{field: evidence[field] for field in _REVIEW_EVIDENCE_FIELDS if field in evidence},
             }))
         gate = record.get("gate_evidence")
@@ -695,13 +738,13 @@ def _merge_owner(record):
 def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
     receipt = {key: value for key, value in record.items() if key != "cleanup"}
     target, verified = record["target_ref"], record["verified_sha"]
-    previous = read_json(path)
+    previous = _read_merge(path)
     if previous is not None and _merge_owner(previous) != _merge_owner(record):
         raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
-    if "merged_child" in record:
+    child_merge = receipt_child(record) if "merged_child" in record else None
+    if child_merge is not None:
         parent = load_branch_snapshot(state, record["dest_ref"])
         if parent is not None and parent.instance_id == record["parent_instance_id"]:
-            child_merge = _merged_child(record["merged_child"])
             if child_merge.parent_after != record["main_after"] or child_merge.verified_sha != verified:
                 raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
             if not any(row.instance_id == child_merge.instance_id and row.parent_after == child_merge.parent_after
@@ -736,7 +779,7 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
         sync_directory(path.parent)
     return MergeReceipt(**{
         **receipt, "merge_record": str(path), "run_ids": tuple(receipt["run_ids"]),
-        "merged_child": _merged_child(receipt["merged_child"]) if "merged_child" in receipt else None,
+        "merged_child": child_merge,
         "timing": MergeTiming(**receipt["timing"]) if "timing" in receipt else None,
     })
 
@@ -745,7 +788,7 @@ def _included_pending_merges(repo, state, targets, *, destinations=()):
     records = state.subdir(MERGES_SUBDIR)
     tips = {}
     for pending_path in sorted(records.glob(".*.pending")):
-        record = read_json(pending_path)
+        record = _read_merge(pending_path)
         if not record:
             continue
         dest = record.get("dest_ref", g.MAIN_REF)

@@ -66,6 +66,17 @@ class OccBranchReviewArchiveExam(OccTestBase):
         self.assertNotIn("prior_reviewed_sha", data["reviews"][-1])
         ext = data["review_evidence"]["2"]
         self.assertEqual((ext["review_mode"], ext["prior_reviewed_sha"]), ("incremental", first.reviewed_sha))
+        retired = dict(parent_instance_id=None, parent_contract_version=1, parent_plan_sha256="old")
+        self.assertTrue(retired.keys().isdisjoint(ext))
+        data["reviews"][0].update(retired)
+        ext.update(retired)
+        write_json(path, data)
+        self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, (first, second))
+        for bad in ({"parent_contract_version": True}, {"parent_instance_id": 1}, {"extra": False}):
+            write_json(path, {**data, "review_evidence": {"1": data["review_evidence"]["1"], "2": {**ext, **bad}}})
+            with self.assertRaises(BbxError) as invalid:
+                engine.active_branch(self.repo, "delivery")
+            self.assertEqual(invalid.exception.code, "BAD_BRANCH_SNAPSHOT")
         ext["reviewed_sha"] = first.reviewed_sha
         write_json(path, data)
         stale = engine.active_branch(self.repo, "delivery").reviews[-1]
@@ -223,13 +234,13 @@ class OccBranchReviewArchiveExam(OccTestBase):
         command(child, "commit", "--allow-empty", "-m", "Move child")
         self.assertEqual(status(), "HEAD_ADVANCED")
 
-    def test_modeless_trunk_pass_and_derived_delta_cannot_authorize_merge(self):
+    def test_retired_or_modeless_trunk_pass_and_derived_delta_cannot_authorize_merge(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Review", gate="test -f base.txt", agy_session_dir=str(self.root))
         engine.branch_configure(self.repo, "delivery", contract)
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         report = {"verdict": "PASS", "intent_aligned": True}
-        for mode, name in ((None, "feature.txt"), ("incremental", "extra.txt")):
+        for mode, name in ((None, "feature.txt"), ("trunk_seam", "old.txt"), ("incremental", "extra.txt")):
             with self.subTest(mode=mode):
                 (child / name).write_text("change\n", encoding="utf-8")
                 commit_paths(child, "Add " + name, name)

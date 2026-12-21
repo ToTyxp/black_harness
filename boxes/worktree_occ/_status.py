@@ -80,6 +80,8 @@ def _repository_status(repo, state):
     def merge_summaries():
         nonlocal total_merges
         for mtime_ns, row in state.iter_records_with_mtime(MERGES_SUBDIR):
+            if "merged_child" in row:
+                delivery.receipt_child(row)
             total_merges += 1
             rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
             yield rank, {
