@@ -313,16 +313,17 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         if os.path.lexists(root / relative):
             raise ValueError(f"Retired post-hoc release entry: {relative}")
     # Only rollback accepts the historical sidecar and its runtime contract.
-    legacy = rollback and os.path.lexists(root / "bbx-observer")
+    entries = tuple(entry.name for entry in root.iterdir())
+    legacy = rollback and "bbx-observer" in entries
     bundles = (*BUNDLES, "bbx-observer") if legacy else BUNDLES
     for bundle in bundles:
         bdir = root / bundle
         if bdir.is_symlink() or not bdir.is_dir():
             raise ValueError(f"Missing release bundle directory: {bundle}")
 
-    for entry in root.iterdir():
-        if entry.name not in bundles:
-            raise ValueError(f"Unexpected release entry: {entry.name}")
+    for name in entries:
+        if name not in bundles:
+            raise ValueError(f"Unexpected release entry: {name}")
 
     for dirpath, dirnames, filenames in os.walk(root):
         for entry in (Path(dirpath), *(Path(dirpath) / n for n in dirnames + filenames)):

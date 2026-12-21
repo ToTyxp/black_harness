@@ -107,24 +107,40 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             saved.rename(entry)
             entry.parent.chmod(0o555)
 
-    def test_only_rollback_accepts_complete_legacy_observer_bundle(self):
-        self._use_local_snapshot()
-        self.assertEqual({p.name for p in self.snap_a.iterdir()}, {"bbx-runtime", "bbx-conductor"})
-        validate_release_snapshot(self.snap_a, rollback=True)
-        observer = self.snap_a / "bbx-observer"
+    def _add_legacy_observer(self, target: Path) -> Path:
+        observer = target / "bbx-observer"
         sidecar = observer / "sidecars/bbx_observer"
-        contract = self.snap_a / "bbx-runtime/contracts/ports/observer_contract.py"
+        contract = target / "bbx-runtime/contracts/ports/observer_contract.py"
         self.assertFalse(contract.exists())
-        self.snap_a.chmod(0o755)
+        target.chmod(0o755)
         sidecar.mkdir(parents=True)
         contract.parent.chmod(0o755)
         for path in (contract, observer / "plugin.json", sidecar / "sidecar.json",
                      sidecar / "core.mjs", sidecar / "main.mjs", sidecar / "index.html",
                      sidecar / "app.js", sidecar / "styles.css", sidecar / "observer_projection.generated.mjs"):
             path.touch(mode=0o444)
-        for directory in (contract.parent, sidecar, sidecar.parent, observer, self.snap_a):
+        for directory in (contract.parent, sidecar, sidecar.parent, observer, target):
             directory.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "bbx-observer"):
+        return sidecar
+
+    def test_publish_rolls_back_to_legacy_snapshot_without_mounting_observer(self) -> None:
+        self._use_local_snapshot()
+        target = self._copy_shared_snapshot("b" * 40)
+        self._add_legacy_observer(target)
+        result = self._run_publisher(
+            "--rollback", target.name, "--config-dir", str(self.cfg_dir),
+            env={**os.environ, "HOME": str(self.home), "BBX_CONFIG_DIR": str(self.cfg_dir)},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.readlink(self.releases_dir / "current"), str(target))
+        self.assertFalse(os.path.lexists(self.plugins_dir / "bbx-observer"))
+
+    def test_only_rollback_accepts_complete_legacy_observer_bundle(self):
+        self._use_local_snapshot()
+        self.assertEqual({p.name for p in self.snap_a.iterdir()}, {"bbx-runtime", "bbx-conductor"})
+        validate_release_snapshot(self.snap_a, rollback=True)
+        sidecar = self._add_legacy_observer(self.snap_a)
+        with self.assertRaisesRegex(ValueError, "Unexpected release entry: bbx-observer"):
             validate_release_snapshot(self.snap_a)
         validate_release_snapshot(self.snap_a, rollback=True)
         sidecar.chmod(0o755)
