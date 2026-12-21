@@ -167,7 +167,7 @@ _JS_TOKENS = re.compile(r"""
     | '(?:\\.|[^'\\])*' | "(?:\\.|[^"\\])*"
 """, re.S | re.X)
 _EMPTY_CATCH = re.compile(r"\bcatch\s*(?:\([^)]*\)\s*|\(\s*(?:\([^)]*\)|\w+)\s*=>\s*)?\{[\s;]*\}")
-_RAW_DIAGNOSTIC = re.compile(r"\b(?:\w+\s*\??\.\s*message|stderr)\b(?!\s*(?:===?|!==?))")
+_RAW_DIAGNOSTIC = re.compile(r"(?:\.\s*message|\bstderr)\b(?!\s*(?:===?|!==?))")
 
 
 def _js_token(match):

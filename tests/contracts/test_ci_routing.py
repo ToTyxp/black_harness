@@ -135,9 +135,11 @@ class RoutingTests(unittest.TestCase):
                 )
 
     def test_observer_routes_to_node_and_assembly_contract(self):
+        self.write(router.OBSERVER_TEST)
+        base = self.commit("observer consumer")
         self.write("bbx-observer/reader.mjs")
         self.write("bbx-observer/tests/reader.test.mjs")
-        route = router.route_changes(self.root, self.base)
+        route = router.route_changes(self.root, base)
         self.assertEqual(route.tier, "box-local")
         self.assertEqual(route.modules, ("tests.assembly.test_observer_subproject",))
         with patch.object(router.subprocess, "run") as run:
@@ -146,6 +148,15 @@ class RoutingTests(unittest.TestCase):
         node, assembly = run.call_args_list
         self.assertEqual(node.args[0], ["node", "--test", str(self.root / "bbx-observer/tests/reader.test.mjs")])
         self.assertIn(route.modules[0], assembly.args[0])
+        with patch.object(router.subprocess, "run") as run:
+            run.return_value.returncode = 1
+            self.assertEqual(router.run_route(self.root, route), 1)
+            run.assert_called_once()
+        (self.root / router.OBSERVER_TEST).unlink()
+        with redirect_stderr(StringIO()) as errors, patch.object(router.subprocess, "run") as run:
+            self.assertEqual(router.run_route(self.root, route), 1)
+            self.assertIn(router.OBSERVER_TEST, errors.getvalue())
+            run.assert_not_called()
 
     def test_handoff_routes_for_conductor_and_ledger(self):
         for box, filename in (

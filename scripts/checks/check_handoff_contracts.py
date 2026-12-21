@@ -443,7 +443,8 @@ def _assembly(files, ports, types, issues, receipts, returns):
 
 
 _LAUNCH = re.compile(
-    r"""\b(?:execFile|spawn|fork|(?<!\.)exec)(?:Sync|Async)?\s*\(|["'\x60](?:node:)?child_process["'\x60]"""
+    r"""\b(?:execFile|spawn|fork|(?<!\.)exec)(?:Sync|Async)?\s*(?:\?\.\s*)?\("""
+    r"""|["'\x60](?:node:)?child_process["'\x60]"""
 )
 
 

@@ -173,14 +173,16 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertFalse(list(check_hardcoding_ssot.findings(file, "if args.pool or args.repo is None: pass")))
 
     def test_hardcoding_fence_rejects_silent_catches_and_raw_diagnostics(self):
-        for file in ("bbx-observer/core.mjs", "bbx-observer/app.js"):
+        for file in ("bbx-observer/core.mjs", "bbx-observer/app.js", "bbx-observer/bin/bbx-observer"):
             with self.subTest(file=file):
                 source = ("// catch {} and err.message\nconst text = 'stderr';\n"
                           "try {} catch (err) { /* ignore */ }\ntry {} catch {\n}\n"
                           "return {error: err.message};\nreturn error?.stderr;\n"
                           "query().catch(() => {});\nreturn err['message'];\n"
-                          "if (error.message === 'POOL_UNREACHABLE') return {error: 'POOL_UNREACHABLE'};")
-                self.assertCountEqual([i.line for i in check_hardcoding_ssot.findings(file, source)], [3, 4, 6, 7, 8, 9])
+                          "if (error.message === 'POOL_UNREACHABLE') return {error: 'POOL_UNREACHABLE'};\n"
+                          "return errors[0]?.message;")
+                self.assertCountEqual([i.line for i in check_hardcoding_ssot.findings(file, source)],
+                                      [3, 4, 6, 7, 8, 9, 11])
 
     def _guard_root(self) -> Path:
         root = self._boundary_root()
@@ -443,12 +445,13 @@ class CleanroomFenceTests(unittest.TestCase):
         core.write_text("readFile('pool-state.json');\nreadFile('.git/bbx');")
         self.assertEqual(check_handoff_contracts.scan_repository(root), [])
         (ui / "private.py").touch()
-        core.write_text("spawn('node', ['private.js']);\nexecFile('bbx', ['status']);\nfork(script);")
+        core.write_text("spawn('node', ['private.js']);\nexecFile('bbx', ['status']);\nfork(script);\n"
+                        "runner.spawnSync?.('bbx');")
         (ui / "bin/bbx-observer").write_text("import { spawn as run } from 'node:child_process';")
         issues = check_handoff_contracts.scan_repository(root)
         self.assertCountEqual([(issue.file, issue.line) for issue in issues], [
             ("bbx-observer/private.py", 1), ("bbx-observer/bin/bbx-observer", 1),
-            *(("bbx-observer/reader.mjs", line) for line in (1, 2, 3)),
+            *(("bbx-observer/reader.mjs", line) for line in (1, 2, 3, 4)),
         ])
         core.write_text("try {} catch {}\nreturn err.message;")
         issues = check_hardcoding_ssot.scan_repository(root)

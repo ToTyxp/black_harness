@@ -321,6 +321,9 @@ def run_route(root, route):
     if route.tier == "docs-only":
         return 0
     if any(map(_observer_path, route.paths)):
+        if not (root / OBSERVER_TEST).is_file():
+            print(f"Missing observer contract test: {OBSERVER_TEST}", file=sys.stderr)
+            return 1
         tests = sorted((root / "bbx-observer/tests").glob("*.test.mjs"))
         if not tests:
             print("No bbx-observer Node tests found", file=sys.stderr)
