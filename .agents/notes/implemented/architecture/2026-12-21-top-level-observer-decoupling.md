@@ -4,7 +4,7 @@ Status: implemented
 
 ## Decision
 
-BBX 将只读观测前端彻底迁出四层 Python 底座，在仓库顶层设立独立零依赖 Node.js 子项目 `bbx-observer/`（仅绑定 `127.0.0.1`、仅开放 `GET`、零 Python、零外部子进程），由本机用户进程直接以 `O_RDONLY` 与防符号链接检查读取 `~/.config/bbx-runtime/` 事件日志、热池 Unix Socket（`pool.sock`）与各仓库 `.git/bbx/` 状态，并按需懒加载轨迹和已归档审查报告。入口与 [启动脚本](../../../../bbx-observer/bin/bbx-observer) 及 `make observe` 解耦于热池发版周期，改动前端不再触发快照切流或热池排空。[架构总览](../../../../docs/architecture.md)
+BBX 将只读观测前端彻底迁出四层 Python 底座，在仓库顶层设立独立零依赖 Node.js 子项目 `bbx-observer/`（仅绑定 `127.0.0.1`、仅开放 `GET`、零 Python、零外部子进程），由本机用户进程直接以 `O_RDONLY` 与防符号链接检查读取热池配置目录（默认 `~/.config/bbx-runtime/`）内的 `pool.sock`、账本日志目录（默认 `~/.gemini-codex-runs/logs`，可由 `BBX_LOG_DIR` 覆盖）内的按日事件文件与各仓库 `.git/bbx/` 状态，并按需懒加载轨迹和已归档审查报告。入口与 [启动脚本](../../../../bbx-observer/bin/bbx-observer) 及 `make observe` 解耦于热池发版周期，改动前端不再触发快照切流或热池排空。[架构总览](../../../../docs/architecture.md)
 
 四层底座同步彻底退役旧观测盒（observer_ui）、旧观测端口契约模块（observer_contract）、旧投影生成脚本（gen_observer_projection）以及 `bbx status` 上的全部 `--observer*` 参数与 Python 侧 `Observer*` DTO，根除受限分支队长或副队长借道 `bin/bbx` 读取受保护会话日志的 Confused Deputy 边界漏洞。[发版装配](../../../../assembly/build_release.py) 与 [publish-release.sh](../../../../scripts/publish-release.sh) 将事前快照收敛为两件套（`bbx-runtime` 与 `bbx-conductor`），同时在 `validate_release_snapshot(rollback=True)` 中保留对历史三件套（含旧版插件侧车目录）快照的回滚校验兼容。
 
