@@ -23,7 +23,8 @@ from assembly.bbx_job_host import launch_jobs
 from assembly.confirmation import confirm_merge
 from assembly.container import (
     RuntimeContainer, agy_brain_dir, build_runtime, find_agy_session, merge_receipt_key,
-    occ_writer, record_codex_turn_event, record_rejection, safe_append_event,
+    occ_writer, record_codex_turn_event, record_rejection, record_repo_registration,
+    record_worker_audit, review_branch, safe_append_event,
 )
 from contracts.cli.cli_contract import (
     CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
@@ -231,6 +232,7 @@ def _handle_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         args.repo, args.branch, contract, reset=args.reset, base_specified=args.base is not None,
         coordinator=args.coordinator,
     )
+    record_repo_registration(rt.ledger, args.repo)
     status = rt.occ.resolve_child_worktree(args.repo, args.branch)
     return {
         "ok": True, "branch": short_branch_name(snapshot.target_ref),
@@ -265,6 +267,7 @@ def _handle_delegate(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, A
         )
     else:
         raise BbxError("cli", "INVALID_ARGUMENTS", "Unknown delegation action", exit_code=2)
+    record_repo_registration(rt.ledger, args.repo)
     receipt = {"ok": True, **result}
     code = 0 if receipt["ok"] else 1
     event_id = safe_append_event(rt.ledger, FactEventInput(
@@ -404,12 +407,14 @@ def _turn_policy(role: str, args: Namespace) -> RoleTurnPolicy:
 
 
 def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
-    outcome = rt.review.run_review(ReviewRequest(
+    request = ReviewRequest(
         repo=args.repo, branch=args.branch, gate=args.gate, plan=args.plan,
         prior_review=args.prior_review, focus=args.focus, protect=tuple(args.protect or ()),
         out=Path(args.out) if args.out is not None else None, agy_session=args.agy_session,
         model=args.model, effort=args.effort, multi_agent=args.multi_agent,
-    ))
+    )
+    with review_branch(args.branch):
+        outcome = rt.review.run_review(request)
     return outcome.to_dict(), outcome.exit_code
 
 
@@ -435,6 +440,7 @@ def _handle_run(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], 
             rebase_target=bool(args.rebase_target),
         )
     )
+    record_worker_audit(rt.ledger, args.repo, res)
     ok = bool(res.get("ok", False))
     turn = res.get("turn") if isinstance(res.get("turn"), Mapping) else {}
     # Deduplicate PostToolUse only when the CLI outcome matches the worker turn outcome;
@@ -604,7 +610,7 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
             )
         )
         head_drifted = sandbox_mode == "readonly" and _repo_head(audit_repo) != repo_head_sha
-    evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started)
+    evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch=f"exec:{sandbox_mode}")
     output_text = turn.raw_text or turn.summary
     out_written: str | None = None
     if args.out and turn.ok:

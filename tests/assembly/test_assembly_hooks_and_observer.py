@@ -21,6 +21,21 @@ from tests.contracts._occ_test_base import complete
 
 
 class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
+    def test_turn_labels_and_session_are_local_to_each_invocation(self) -> None:
+        repo = self.tmp / "turn-events"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/events")
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Review", "--gate", "true")
+        metrics = {"subagent_spawns": 2, "denial_rules": ["rule"], "approval_red": 1}
+        turns = [TurnResult(False, 124, session_id="review-id", reason="turn_timeout", metrics=metrics),
+                 TurnResult(True, 0, session_id="read-id", metrics=metrics)]
+        with patch.object(self.runtime.runner, "run_turn", side_effect=turns):
+            self._local_bbx(self.runtime, "review", *common, expected_code=124)
+            self._local_bbx(self.runtime, "exec", str(repo), "--prompt-text", "Inspect")
+        review, read = [row["metrics"] for row in ledger_rows(self.log_dir) if row["component"] == "codex_runner"]
+        self.assertEqual(review, {**metrics, "branch": "feat/events", "session_id": "review-id"})
+        self.assertEqual(read, {**metrics, "branch": "exec:readonly", "session_id": "read-id"})
+
     def test_status_rejects_observer_options(self) -> None:
         env = {**os.environ, "HOME": str(self.home), "BBX_CONFIG_DIR": str(self.cfg_dir),
                "BBX_LOG_DIR": str(self.log_dir)}
@@ -284,6 +299,11 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertFalse((repo / "cow_probe.txt").exists())
         self.assertEqual(out_file.read_text(encoding="utf-8"), "COW_OK")
         self.assertTrue(exec_res["preflight_event_id"])
+        event = next(row for row in ledger_rows(self.log_dir) if row["event_id"] == exec_res["preflight_event_id"])
+        self.assertEqual(event["metrics"]["branch"], "exec:cow")
+        self.assertEqual(event["metrics"]["session_id"], exec_res["session_id"])
+        for name in ("subagent_spawns", "denial_rules", "approval_red"):
+            self.assertEqual(event["metrics"][name], exec_res["metrics"][name])
 
         def _events_bytes() -> int:
             ev_dir = self.log_dir / "events"

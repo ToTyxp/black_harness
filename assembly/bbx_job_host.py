@@ -15,7 +15,7 @@ from typing import Iterator, Sequence, TextIO
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly.container import RuntimeContainer, build_runtime, occ_writer
+from assembly.container import RuntimeContainer, build_runtime, occ_writer, record_worker_audit
 from contracts.primitives.json_strict import dumps_strict
 from contracts.ports.worktree_contract import SubmitResult
 from vocab import BbxError
@@ -81,7 +81,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         rt = build_runtime()
         with occ_writer(rt.config_dir):
-            rt.occ.run_job(args.repo, lease_id=args.lease_id, generation=args.generation)
+            result = rt.occ.run_job(args.repo, lease_id=args.lease_id, generation=args.generation)
+            if result.get("lease_id") == args.lease_id:
+                record_worker_audit(rt.ledger, args.repo, result)
     except BbxError as exc:
         _diagnose(args.lease_id, exc.code)
         return exc.exit_code or 1

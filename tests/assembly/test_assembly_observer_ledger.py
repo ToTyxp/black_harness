@@ -83,6 +83,27 @@ class AssemblyLedgerTests(_assembly_test_base.AssemblyTestBase):
 
 
 class AssemblySessionPointerTests(_assembly_test_base.RuntimeTestBase):
+    def test_branch_and_delegate_register_only_the_local_repo(self) -> None:
+        repo = self.tmp / "discovery"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/plan", "--goal", "private-goal", "--gate", "true")
+        self._local_bbx(self.runtime, "branch", *common)
+        self.assertEqual(len(ledger_rows(self.log_dir)), 1)
+        receipt = self._local_bbx(self.runtime, "delegate", *common, "--action", "open",
+                                  "--deputy-id", "one", "--allow", "private-scope/**")
+        branch, registration, delegation = ledger_rows(self.log_dir)
+        for row in (branch, registration):
+            self.assertEqual(row["local_only"]["repo"], str(repo))
+            self.assertNotIn(str(repo), json.dumps(to_outbound_allowlist_record(row)))
+        self.assertEqual(delegation["action"], "delegate_open")
+        self.assertEqual(delegation["event_id"], receipt["preflight_event_id"])
+        self.assertEqual(set(delegation["local_only"]), {"workspace_hash"})
+        journal = json.dumps([branch, registration, delegation])
+        for private in ("private-scope", "private-goal", "SUBAGENT_LOCK", receipt["delegation_id"]):
+            self.assertNotIn(private, journal)
+        with patch.object(self.runtime.ledger, "append_event", side_effect=OSError("full")):
+            self._local_bbx(self.runtime, "branch", *common)
+
     def test_stop_and_merge_main_hooks_emit_normalized_session_pointers(self) -> None:
         root = self.tmp
         real_repo = root / "real-repo"

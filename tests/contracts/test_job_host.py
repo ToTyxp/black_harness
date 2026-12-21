@@ -142,6 +142,28 @@ class JobHostTests(RuntimeTestBase):
         occ.wait_any.assert_not_called()
         occ.land_batch.assert_not_called()
 
+    def test_only_worker_audit_denials_are_bound_to_the_lease(self):
+        failure = {"phase": "audit", "code": "GIT_FENCE_DENY", "error": "private path"}
+        result = dict(ok=False, dispatch_kind="worker", lease_id="l1", reason=failure["code"],
+                      turn={"ok": True, "session_id": "session"}, failure=failure)
+        with patch.object(bbx_job_host, "build_runtime", return_value=self.rt):
+            for changes in ({"dispatch_kind": "reverify"}, {"turn": {"ok": False}}, {"lease_id": None},
+                            {"lease_id": "other"}, {"failure": {**failure, "phase": "merge"}}, {}):
+                self.occ.run_job.return_value = {**result, **changes}
+                self.assertEqual(bbx_job_host.main([str(self.tmp), "l1", "2"]), 0)
+        self.occ.merge_branch.side_effect = BbxError("merge", "GIT_FENCE_DENY", "private path")
+        self._local_bbx(self.rt, "merge-branch", str(self.tmp), "feat/jobs--child", "a" * 40, expected_code=1)
+        self.occ.merge_branch.assert_called_once()
+        event, = ledger_rows(self.log_dir)
+        self.assertEqual((event["action"], event["anomaly_type"]), ("verify_failed", "GIT_FENCE_DENY"))
+        self.assertEqual(event["correlation_id"], "l1")
+        self.assertEqual(event["metrics"], {"lease_id": "l1", "session_id": "session"})
+        self.assertNotIn("private path", json.dumps(event))
+        self.occ.status.return_value = {"run": {"branch_contract": {}}}
+        self.occ.run_slice.return_value = {**result, "lease_id": "manual"}
+        self._local_bbx(self.rt, "run", str(self.tmp), "run", "one", expected_code=1)
+        self.assertEqual(ledger_rows(self.log_dir)[-1]["correlation_id"], "manual")
+
     def test_claim_failures_append_only_code_and_lease_to_host_log(self):
         self.occ.run_job.side_effect = [
             BbxError("job", "STALE_GENERATION", str(self.tmp), exit_code=3, details={"secret": "token"}),

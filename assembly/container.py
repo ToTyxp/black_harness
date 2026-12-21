@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import fcntl
 from functools import partial
@@ -211,11 +212,50 @@ def _turn_anomaly_type(turn: TurnResult) -> str:
     return "TURN_EXEC_ERROR"
 
 
+def record_repo_registration(ledger: FactLedger, repo: Path) -> None:
+    # Delegation events retain only a workspace hash. Discovery needs just the local repository.
+    safe_append_event(ledger, FactEventInput("bbx_cli", "other_tool", 0, repo=str(repo), workspace=str(repo)))
+
+
+def record_worker_audit(ledger: FactLedger, repo: Path, result: Mapping[str, Any]) -> None:
+    failure = result.get("failure")
+    turn = result.get("turn")
+    lease = result.get("lease_id")
+    if (result.get("dispatch_kind") != "worker" or result.get("ok") is not False
+            or not isinstance(turn, Mapping) or turn.get("ok") is not True
+            or not isinstance(failure, Mapping) or failure.get("phase") != "audit"
+            or failure.get("code") != "GIT_FENCE_DENY" or not isinstance(lease, str) or not lease):
+        return
+    safe_append_event(ledger, FactEventInput(
+        "worktree_occ", "verify_failed", 1, True, "GIT_FENCE_DENY",
+        repo=str(repo), workspace=str(repo), correlation_id=lease,
+        metrics={"lease_id": lease, "session_id": turn.get("session_id")},
+    ))
+
+
+_review_branch = ContextVar("review_branch", default=None)
+
+
+@contextmanager
+def review_branch(branch: str):
+    """Bind the synchronous review callback to this CLI invocation."""
+    token = _review_branch.set(branch)
+    try:
+        yield
+    finally:
+        _review_branch.reset(token)
+
+
 def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResult, started: float,
-                            attempt_id: str | None = None) -> str:
+                            attempt_id: str | None = None, *, branch: str | None = None) -> str:
     duration_ms = int((time.monotonic() - started) * 1000)
     anomaly = _turn_anomaly_type(turn)
     repo_path = str(repo)
+    metrics = dict(turn.metrics)
+    if turn.session_id:
+        metrics["session_id"] = turn.session_id
+    if label := branch or _review_branch.get():
+        metrics["branch"] = label
     rejected = turn.reason in TURN_BUDGET_REJECTIONS
     if rejected:
         anomaly = "BUDGET_REJECTED"
@@ -234,7 +274,7 @@ def record_codex_turn_event(ledger: FactLedger, repo: str | Path, turn: TurnResu
             repo=repo_path,
             raw_diag=turn.detail or turn.reason,
             duration_ms=duration_ms,
-            metrics=turn.metrics,
+            metrics=metrics,
             preflight_event_id=turn.preflight_event_id,
         ),
     )
