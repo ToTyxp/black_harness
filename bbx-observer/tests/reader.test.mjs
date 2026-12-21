@@ -150,13 +150,19 @@ test('receipt restores cleaned history and restricts reports and traces to the o
   const out_path = join(dir, 'bbx-reviews/old/r1.json');
   save(out_path, report);
   const owner = { target_ref: branch.target_ref, instance_id: 'old', verified_sha: 'abc' };
-  save(join(root, 'merges/old.json'), { ...owner, run_ids: ['r'] });
+  save(join(root, 'merges/old.json'), { ...owner, run_ids: ['r'], parent_instance_id: 'parent' });
   save(join(root, 'merges/old.history'), { ...owner, merged_at: ts,
+    run_ids: ['other'], parent_instance_id: 'other', main_after: 'other', delegation_id: 'delegation',
     child_wt: '/wt/old', created_at: branch.gate_evidence.created_at, base_ref: 'refs/heads/main',
     reviews: [{ ...report, out_path, round: 1, reviewed_sha: 'abc', started_at: ts, ended_at: ts }] });
   save(join(dir, 'codex-home/sessions/2026/12/21/rollout-2026-12-21T12-00-00-thread.jsonl'),
     { timestamp: ts, type: 'event_msg', payload: { type: 'agent_message', message: 'hello' } });
-  const { branches } = await readStatus(repo);
+  const { branches, merges: [merge] } = await readStatus(repo);
+  assert.deepEqual(merge.run_ids, ['r']);
+  assert.equal(merge.parent_instance_ref, 'parent');
+  assert.equal(merge.main_after, undefined);
+  assert.equal(merge.delegation_id, 'delegation');
+  assert.equal(merge.merged_at, ts);
   const old = branches.find(b => b.instance_ref === 'old');
   assert.equal(old.child_wt, '/wt/old');
   assert.equal(old.reviews[0].detail_id, 'old');

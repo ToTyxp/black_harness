@@ -4,7 +4,7 @@ import { HISTORY } from './public/timeline.mjs';
 import { decode, inspect, names, QueryError, read, readPool, roots } from './source.mjs';
 import {
   goalSummary, ObserverBranch, ObserverDelegation, ObserverMerge, ObserverRun, ObserverReadTurn, ObserverEvent,
-  projectObserverStatus,
+  mergeHistoryFields, projectObserverStatus,
 } from './projection.mjs';
 import { bindLeads, traceDetail, reviewDetail } from './traces.mjs';
 
@@ -259,9 +259,7 @@ async function collect(repo, now, journal, detail) {
       const history = decode((await read(path)).bytes);
       if (!['target_ref', 'instance_id', 'verified_sha'].every(key =>
         typeof record[key] === 'string' && history[key] === record[key])) throw new QueryError('INVALID_MERGE');
-      Object.assign(row, { merged_at: history.merged_at, created_at: history.created_at,
-        child_wt: history.child_wt, base_ref: history.base_ref, reviews: history.reviews,
-        delegation_id: history.delegation_id ?? null });
+      Object.assign(row, mergeHistoryFields(history));
     } catch (error) {
       if (error.code !== 'ENOENT') status.corrupt_merges++;
     }

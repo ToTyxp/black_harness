@@ -130,12 +130,25 @@ const ObserverReadTurn = record({
   event_id: nullable(identifier),
 }, ["ts", "policy_id", "duration_ms"]);
 
-const ObserverMerge = record({
+const mergeHistorySchema = {
   child_wt: nullable(localPath),
   created_at: nullable(timestamp),
   base_ref: nullable(branch),
   reviews: sequence(ObserverReviewRecord),
   merged_at: timestamp,
+  delegation_id: nullable(identifier),
+};
+
+export function mergeHistoryFields(history) {
+  // Keep raw reviews for detail lookup until the public projection.
+  const fields = {};
+  for (const key of Object.keys(mergeHistorySchema)) fields[key] = history[key];
+  fields.delegation_id ??= null;
+  return fields;
+}
+
+const ObserverMerge = record({
+  ...mergeHistorySchema,
   verified_sha: nullable(identifier),
   target_ref: nullable(branch),
   main_after: nullable(identifier),
@@ -143,7 +156,6 @@ const ObserverMerge = record({
   dest_ref: nullable(branch),
   instance_ref: nullable(identifier),
   parent_instance_ref: nullable(identifier),
-  delegation_id: nullable(identifier),
 }, ["merged_at"]);
 
 export function goalSummary(value) {
