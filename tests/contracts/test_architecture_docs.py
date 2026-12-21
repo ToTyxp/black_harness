@@ -1,0 +1,240 @@
+"""Exercise the generated architecture inventory and document contracts in a small repository."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts import gen_architecture_index as index
+from scripts.checks import check_architecture_docs as gate
+
+
+OVERVIEW = "docs/architecture.md"
+EXECUTION = "docs/architecture/execution-occ.md"
+BEGIN = "<!-- BEGIN GENERATED: bbx-architecture-index -->"
+END = "<!-- END GENERATED: bbx-architecture-index -->"
+DIAGRAM = "```mermaid\nflowchart LR\n  A --> B\n```"
+DOMAINS = {
+    "execution-occ": (("boxes/worker/", "assembly/host.py"), ("contracts/ports/job.py",)),
+    "security-guard": (("boxes/guard/",), ("contracts/policies/guard.py",)),
+    "review-delivery": (("boxes/review/",), ("contracts/ports/review.py",)),
+    "runtime-surface": (("boxes/ui/", "assembly/_defaults.py"), ("contracts/cli/cli_contract.py",)),
+}
+README = """# BBX
+## 软件目的与设计
+## 核心能力
+## 在 Codex 项目中启用 BBX
+## 架构文档与维护哲学
+## `bbx` 子命令参数速查（自动生成）
+## 常用门禁与发布命令
+"""
+DOMAIN = """# {slug}
+
+- Domain: {slug}
+- Owns: {owns}
+- Contracts: {contracts}
+
+## 1. 边界与职责
+## 2. 核心流与接缝
+## 3. 状态与不变式
+## 4. 策略与门禁归因
+"""
+MAP = """# Architecture
+
+## 1. 分层拓扑
+{diagram}
+
+## 2. 按域路由
+
+| 域文档 | 认领范围 | 核心接缝 | 阅读时机 |
+| :--- | :--- | :--- | :--- |
+{routes}
+
+## 3. 代码真源清单（自动生成）
+
+{begin}
+{end}
+
+## 4. 全局架构红线
+"""
+
+
+def _paths(items):
+    return ", ".join(f"`{path}`" for path in items)
+
+
+class ArchitectureDocsTests(unittest.TestCase):
+    def write(self, file, text=""):
+        path = self.root / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def setUp(self):
+        repo = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        self.root = Path(repo.name)
+        self.write("README.md", README)
+        routes = []
+        for slug, (owns, contracts) in DOMAINS.items():
+            self.write(f"docs/architecture/{slug}.md",
+                       DOMAIN.format(slug=slug, owns=_paths(owns), contracts=_paths(contracts)))
+            routes.append(f"| [{slug}](architecture/{slug}.md) | scope | seam | when |")
+            for path in owns + contracts:
+                if path.endswith("/"):
+                    path += "plugin.json" if path == "boxes/ui/" else "__init__.py"
+                self.write(path)
+        self.write(OVERVIEW, MAP.format(diagram=DIAGRAM, routes="\n".join(routes), begin=BEGIN, end=END))
+        for file in ("assembly/__init__.py", "contracts/ports/__init__.py", "contracts/cli/_options.py",
+                     "contracts/primitives/shared.py", "vocab/ids.py", "boxes/__pycache__/noise.pyc",
+                     "guard-policy.json", "repo-layout.json", "doc-budgets.json", "ignored.json"):
+            self.write(file)
+        self.write("contracts/ports/job.py", """from typing import Protocol
+class ZPort(Protocol): pass
+class APort(typing.Protocol[T]): pass
+class PlainPort: pass
+class _PrivatePort(Protocol): pass
+class Other(Protocol): pass
+raise RuntimeError("must not import")
+""")
+        self.write("scripts/checks/check_sample.py", '#!/usr/bin/env python3\n"""First | line\nSecond line."""\n')
+        self.command(index, 0, "--write")
+
+    def command(self, script, expected, *args):
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            result = script.main(["--root", str(self.root), *args])
+        self.assertEqual(result, expected, output.getvalue())
+        return output.getvalue()
+
+    def reject(self, file, old, new, error):
+        source = (self.root / file).read_text(encoding="utf-8")
+        self.assertIn(old, source)
+        self.write(file, source.replace(old, new, 1))
+        try:
+            self.assertIn(error, self.command(gate, 1))
+        finally:
+            self.write(file, source)
+
+    def test_valid_inventory_and_schema(self):
+        self.command(gate, 0)
+        self.command(index, 0, "--check")
+        path = self.root / OVERVIEW
+        source = path.read_text(encoding="utf-8")
+        self.command(index, 0, "--write")
+        self.assertEqual(source, path.read_text(encoding="utf-8"))
+        for value in ("vocab/", "ids.py", "contracts/primitives/", "shared.py", "guard.py", "cli_contract.py",
+                      "_options.py", "assembly/", "_defaults.py", "host.py", "boxes/worker/` | Python 运行盒",
+                      "boxes/ui/` | 非 Python 插件包", "guard-policy.json", "repo-layout.json", "doc-budgets.json",
+                      "scripts/checks/check_sample.py", r"First \| line", "APort", "ZPort"):
+            self.assertIn(value, source)
+        for value in ("Second line", "ignored.json", "__pycache__", "__init__.py",
+                      "PlainPort", "_PrivatePort", "Other"):
+            self.assertNotIn(value, source)
+        self.assertLess(source.index("APort"), source.index("ZPort"))
+        self.assertLess(source.index("boxes/guard/"), source.index("boxes/worker/"))
+
+    def test_drift_is_read_only_and_custom_path_preserves_crlf(self):
+        path = self.root / "copy.md"
+        original = f"before\r\n{BEGIN}\r\nstale\r\n{END}\r\nafter\r\n".encode()
+        path.write_bytes(original)
+        self.assertIn("stale", self.command(index, 1, "--check", "--path", path.name))
+        self.assertEqual(path.read_bytes(), original)
+        self.command(index, 0, "--write", "--path", str(path))
+        generated = index.render(self.root).replace("\n", "\r\n")
+        self.assertEqual(path.read_bytes(), f"before\r\n{generated}\r\nafter\r\n".encode())
+        self.command(index, 0, "--check", "--path", path.name)
+        self.write("scripts/checks/check_extra.py", '"""Added gate."""')
+        self.assertIn("stale", self.command(index, 1, "--check"))
+
+    def test_invalid_python_does_not_replace_the_index(self):
+        path = self.root / OVERVIEW
+        original = path.read_bytes()
+        self.write("contracts/ports/job.py", "class BrokenPort(")
+        self.assertIn("job.py", self.command(index, 1, "--write"))
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_marker_errors_do_not_rewrite_the_document(self):
+        source = (self.root / OVERVIEW).read_text(encoding="utf-8")
+        for malformed in ("", BEGIN + "\n" + BEGIN, "inline " + BEGIN, END):
+            with self.subTest(malformed=malformed):
+                self.write(OVERVIEW, source.replace(BEGIN, malformed))
+                self.assertIn("markers", self.command(index, 1, "--write"))
+                self.assertEqual((self.root / OVERVIEW).read_text(encoding="utf-8"), source.replace(BEGIN, malformed))
+                self.assertIn("markers", self.command(gate, 1))
+        self.write(OVERVIEW, source)
+        self.reject(OVERVIEW, BEGIN, "extra\n" + BEGIN, "only the architecture index")
+
+    def test_sections_are_ordered_and_cannot_be_faked_in_examples(self):
+        for file, first, second in ((OVERVIEW, "## 1. 分层拓扑", "## 2. 按域路由"),
+                                    (EXECUTION, "## 1. 边界与职责", "## 2. 核心流与接缝"),
+                                    ("README.md", "## 软件目的与设计", "## 核心能力")):
+            with self.subTest(file=file):
+                self.reject(file, first, f"```md\n{first}\n```\n> {first}\n<!-- {first} -->", "sections")
+                self.reject(file, first, first + "\n" + first, "sections")
+                source = (self.root / file).read_text(encoding="utf-8")
+                swapped = source.replace(first, "TEMP").replace(second, first).replace("TEMP", second)
+                self.reject(file, source, swapped, "sections")
+
+    def test_mermaid_limits(self):
+        ten = "~~~Mermaid\n" + "A --> B\n" * 10 + "~~~"
+        self.reject(OVERVIEW, DIAGRAM, ten.replace("~~~Mermaid", "~~~Mermaid\nflowchart LR"), "10 lines")
+        self.reject(OVERVIEW, DIAGRAM, DIAGRAM + "\n" + ten, "unexpected Mermaid")
+        self.reject(EXECUTION, "## 1.", DIAGRAM + "\n## 1.", "unexpected Mermaid")
+        self.write(OVERVIEW, (self.root / OVERVIEW).read_text(encoding="utf-8").replace(DIAGRAM, ten))
+        self.write(EXECUTION, (self.root / EXECUTION).read_text(encoding="utf-8") + f"````md\n{DIAGRAM}\n````\n")
+        self.command(gate, 0)
+
+    def test_metadata_header_and_exact_paths(self):
+        for old, new, message in (
+            ("# execution-occ", "Title", "header"),
+            ("- Domain: execution-occ", "- Domain: different", "header"),
+            ("- Owns:", "- Other:", "Owns"),
+            ("`boxes/worker/`", "boxes/worker/", "Owns"),
+            ("`boxes/worker/`", "`boxes/worker/` extra", "Owns"),
+            ("`boxes/worker/`", "`boxes/gone/`", "unknown Owns"),
+            ("`boxes/worker/`", "`contracts/ports/job.py`", "unknown Owns"),
+            ("`contracts/ports/job.py`", "`assembly/host.py`", "unknown Contracts"),
+            ("## 1.", "- Owns: `boxes/worker/`\n## 1.", "duplicate domain metadata"),
+        ):
+            with self.subTest(new=new):
+                self.reject(EXECUTION, old, new, message)
+
+    def test_every_module_needs_one_claim(self):
+        for path in ("boxes/extra/", "assembly/new.py", "contracts/ports/new.py",
+                     "contracts/policies/new.py", "contracts/cli/new.py"):
+            with self.subTest(path=path):
+                self.write(path + "__init__.py" if path.endswith("/") else path)
+                self.assertIn("unclaimed path " + path, self.command(gate, 1))
+
+    def test_claims_must_be_unique_within_and_across_domains(self):
+        for path in ("boxes/guard/", "boxes/worker/", "assembly/_defaults.py", "contracts/ports/review.py",
+                     "contracts/policies/guard.py", "contracts/cli/cli_contract.py"):
+            with self.subTest(path=path):
+                field = "- Contracts: " if path.startswith("contracts/") else "- Owns: "
+                self.reject(EXECUTION, field, field + f"`{path}`, ", "duplicate claim for " + path)
+
+    def test_routing_table_is_one_to_one(self):
+        target = "architecture/execution-occ.md"
+        self.reject(OVERVIEW, "域文档 |", "文档 |", "routing table")
+        self.reject(OVERVIEW, target, "architecture/obsolete.md", "obsolete.md")
+        self.reject(OVERVIEW, target, "architecture/security-guard.md", "security-guard.md occurs 2 times")
+        link = f"[execution-occ]({target})"
+        self.reject(OVERVIEW, link, f"`{link}`", "invalid domain route")
+        self.reject(OVERVIEW, link, "!" + link, "invalid domain route")
+        self.reject(OVERVIEW, "scope", link, "execution-occ.md occurs 2 times")
+        self.reject(OVERVIEW, "scope", "[old](architecture/gone.md)", "gone.md")
+        row = f"| {link} | scope | seam | when |\n"
+        self.reject(OVERVIEW, row, row + "\n", "routing table")
+        self.reject(OVERVIEW, row, "", "execution-occ.md occurs 0 times")
+        self.write("docs/architecture/extra.md", "# Extra")
+        output = self.command(gate, 1)
+        self.assertIn("found 5 domain documents", output)
+        self.assertIn("extra.md occurs 0 times", output)
+
+
+@unittest.skipUnless((index.ROOT / "docs/architecture").is_dir(), "domain documents are not installed")
+class RepositoryArchitectureTests(unittest.TestCase):
+    def test_repository(self):
+        self.assertEqual(index.main(["--check"]), 0)
+        self.assertEqual(gate.main([]), 0)
