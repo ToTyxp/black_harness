@@ -188,7 +188,12 @@ class PortHandoffTests(RuntimeTestBase):
         )
         self.assertEqual(receipt["reason"], "REVIEW_GATE_FAILED")
         self.runner.run_turn.assert_not_called()
-        self.ledger.append_event.assert_not_called()
+        self.ledger.append_event.assert_called_once()
+        event = self.ledger.append_event.call_args.args[0]
+        self.assertEqual((event.component, event.action, event.exit_code, event.is_anomaly, event.anomaly_type),
+                         ("bbx_cli", "verify_failed", 7, True, "VERIFY_CMD_FAILED"))
+        self.assertEqual(event.raw_diag, "REVIEW_GATE_FAILED")
+        self.assertEqual(event.metrics, {"instance_id": "instance", "gate_reason": "VERIFY_NONZERO_EXIT"})
         self.occ.commit_branch_review.assert_not_called()
 
     def test_review_passes_pinned_facts_through_gate_turn_and_archive(self):
