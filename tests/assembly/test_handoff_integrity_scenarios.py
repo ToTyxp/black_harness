@@ -57,17 +57,15 @@ class _HandoffBase(RuntimeTestBase):
         receipt = self.cli("branch", "--branch", name, "--goal", f"Deliver {name}", "--gate", "true", *options)
         return Path(receipt["child_wt"])
 
-    def review(self, branch, mode, *assumptions, report=PASS):
-        response = {**json.loads(report.raw_text), "assumptions": list(assumptions)}
-        result = replace(report, raw_text=json.dumps(response))
-        with patch.object(self.runtime.runner, "run_turn", return_value=result) as run:
-            receipt = self.cli("review", "--branch", branch)
+    def review(self, mode, *, report=PASS):
+        with patch.object(self.runtime.runner, "run_turn", return_value=report) as run:
+            receipt = self.cli("review", "--branch", TRUNK)
         run.assert_called_once()
         turn = run.call_args.args[0]
         prompt = json.loads(turn.prompt)
         self.assertEqual((turn.role, receipt["review_mode"], prompt["review_mode"]), ("review", mode, mode))
         self.assertEqual(receipt["reviewed_sha"], prompt["head_sha"])
-        self.assertEqual(receipt["verdict"], response["verdict"])
+        self.assertEqual(receipt["verdict"], json.loads(report.raw_text)["verdict"])
         return prompt
 
     def trunk_status(self):
@@ -76,28 +74,31 @@ class _HandoffBase(RuntimeTestBase):
 
 
 class TrunkReviewScenarios(_HandoffBase):
-    def test_hi_s1_parent_plan_and_assumptions_require_semantic_review_before_sync(self):
+    def test_hi_s1_unclaimed_parent_plan_output_blocks_delivery_after_two_child_merges(self):
+        self.plan.write_text("Deliver feature.txt, tests.txt and docs.md.\n")
         trunk = self.branch(plan=self.plan)
-        tip = change(self.branch(LEFT), "feature.txt")
-        self.review(LEFT, "subbranch", ASSUMPTION)
-        self.cli("merge-branch", LEFT, tip)
+        left = change(self.branch(LEFT), "feature.txt")
+        right = change(self.branch(RIGHT), "tests.txt")
+        self.cli("merge-branch", LEFT, left)
+        tip = self.cli("merge-branch", RIGHT, right)["main_after"]
         self.assertFalse((trunk / "docs.md").exists())
         missing_docs = replace(ISSUES, raw_text=ISSUES.raw_text.replace("feature.txt", "docs.md"))
-        prompt = self.review(TRUNK, "trunk_seam", report=missing_docs)
+        prompt = self.review("trunk_final", report=missing_docs)
         self.assertEqual(prompt["objective"]["plan"], str(self.plan))
         self.assertEqual(prompt["objective"]["plan_role"], "primary")
         scope = prompt["scope"]
         self.assertEqual(scope["trunk_direct_commit_files"], [])
-        child, = scope["merged_children"]
-        self.assertEqual(child["changed_files"], ["feature.txt"])
-        self.assertEqual(child["assumptions"], [ASSUMPTION])
-        self.assertEqual(scope["reviewed_children_assumptions"], [ASSUMPTION])
-        self.assertEqual(scope["reviewed_children_open_items"], [])
+        self.assertEqual(prompt["head_sha"], tip)
+        self.assertCountEqual(scope["changed_files"], ["feature.txt", "tests.txt"])
+        self.assertEqual(
+            [(c["child_ref"], c["verified_sha"], c["changed_files"]) for c in scope["merged_children"]],
+            [("refs/heads/" + LEFT, left, ["feature.txt"]), ("refs/heads/" + RIGHT, right, ["tests.txt"])],
+        )
         denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
         self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
 
         tip = change(trunk, "docs.md")
-        fixed = self.review(TRUNK, "incremental")
+        fixed = self.review("incremental")
         self.assertEqual(fixed["scope"]["changed_files"], ["docs.md"])
         upstream = change(self.repo, "upstream.txt")
         git(trunk, "merge", "--no-edit", "main")
@@ -109,6 +110,14 @@ class TrunkReviewScenarios(_HandoffBase):
         self.assertEqual((refresh["prior_reviewed_sha"], refresh["main_base_sha"]), (tip, upstream))
         self.assertEqual(self.trunk_status(), "FRESH")
 
+    def test_hi_s1_historical_seam_and_derived_delta_require_trunk_final(self):
+        self.assert_invalid_trunk_history("trunk_seam")
+        prompt = self.review("trunk_final")
+        self.assertEqual(prompt["objective"]["plan"], str(self.plan))
+        self.assertEqual(self.trunk_status(), "FRESH")
+        merged = self.cli("merge-main", TRUNK, prompt["head_sha"])
+        self.assertEqual(merged["main_after"], prompt["head_sha"])
+
     def test_hi_s1_historical_aggregate_and_derived_delta_cannot_authorize_merge(self):
         self.assert_invalid_trunk_history("gate_only_skip")
 
@@ -118,7 +127,6 @@ class TrunkReviewScenarios(_HandoffBase):
     def assert_invalid_trunk_history(self, initial_mode):
         trunk = self.branch(plan=self.plan)
         tip = change(self.branch(LEFT), "feature.txt")
-        self.review(LEFT, "subbranch")
         self.cli("merge-branch", LEFT, tip)
         occ = self.runtime.occ
         # Archive the historical records without asking today's router to issue them.
@@ -127,7 +135,7 @@ class TrunkReviewScenarios(_HandoffBase):
                 prior = None
                 if mode == "incremental":
                     prior = tip
-                    tip = change(trunk, "fix.txt")
+                    tip = change(trunk, "docs.md")
                 with occ.open_branch_review(self.repo, TRUNK) as facts:
                     record = occ.commit_branch_review(
                         self.repo, facts, json.loads(PASS.raw_text), review_mode=mode,
@@ -146,9 +154,8 @@ class TrunkReviewScenarios(_HandoffBase):
 class ChildReviewScenarios(_HandoffBase):
     def test_hi_s1_delta_crosses_first_child_at_new_tip(self):
         before = change(self.branch(plan=self.plan), "docs.md")
-        self.review(TRUNK, "trunk_final")
+        self.review("trunk_final")
         tip = change(self.branch(LEFT), "feature.txt")
-        self.review(LEFT, "subbranch", ASSUMPTION)
         self.cli("merge-branch", LEFT, tip)
         self.assertNotEqual(before, tip)
         self.assert_invalid_delta_chain(tip, (0, 1, 1))
@@ -157,10 +164,8 @@ class ChildReviewScenarios(_HandoffBase):
         self.branch(plan=self.plan)
         tip = change(self.branch(LEFT), "feature.txt")
         git(self.branch(RIGHT), "merge", "--ff-only", tip)
-        self.review(LEFT, "subbranch")
         self.cli("merge-branch", LEFT, tip)
-        self.review(TRUNK, "trunk_seam")
-        self.review(RIGHT, "subbranch", ASSUMPTION)
+        self.review("trunk_final")
         merged = self.cli("merge-branch", RIGHT, tip)
         self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
         self.assert_invalid_delta_chain(tip, (1, 2, 2))
@@ -168,9 +173,8 @@ class ChildReviewScenarios(_HandoffBase):
     def test_hi_s1_delta_inherits_modeless_intermediate_refresh(self):
         self.branch(plan=self.plan)
         tip = change(self.branch(LEFT), "feature.txt")
-        self.review(LEFT, "subbranch", ASSUMPTION)
         self.cli("merge-branch", LEFT, tip)
-        self.review(TRUNK, "trunk_seam")
+        self.review("trunk_final")
         self.assert_invalid_delta_chain(tip, (1, 1, 1), modeless=True)
 
     def assert_invalid_delta_chain(self, tip, counts, *, modeless=False):
@@ -199,39 +203,33 @@ class ChildReviewScenarios(_HandoffBase):
         denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
         self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
-        scope = self.review(TRUNK, "trunk_seam")["scope"]
-        self.assertEqual(scope["reviewed_children_assumptions"], [ASSUMPTION])
-        self.assertEqual(scope["merged_children"][-1]["assumptions"], [ASSUMPTION])
+        scope = self.review("trunk_final")["scope"]
+        self.assertEqual(len(scope["merged_children"]), counts[-1])
+        self.assertEqual(scope["merged_children"][-1]["parent_after"], tip)
         self.assertEqual(self.trunk_status(), "FRESH")
 
-    def test_hi_s2_new_assumptions_at_new_and_shared_tips_then_unreviewed_child(self):
+    def test_hi_s2_same_tip_child_invalidates_incremental_until_full_review(self):
         trunk = self.branch()
         change(trunk, "contract.txt")
-        self.review(TRUNK, "trunk_final")
+        self.review("trunk_final")
         tip = change(self.branch(LEFT), "feature.txt")
         git(self.branch(RIGHT), "merge", "--ff-only", tip)
-        notes = []
-        for child, note in ((LEFT, ASSUMPTION), (RIGHT, "Verify the shared API")):
-            self.review(child, "subbranch", note)
-            merged = self.cli("merge-branch", child, tip)
-            self.assertEqual(merged["main_after"], tip)
-            self.assertTrue(merged["merged_child"]["review_passed"])
-            self.assertEqual(merged["parent_after"], merged["merged_child"]["parent_after"])
-            if child == RIGHT:
-                self.assertEqual(merged["main_before"], tip)
-                self.assertEqual(self.trunk_status(), "UNREVIEWED")
-            scope = self.review(TRUNK, "trunk_seam")["scope"]
-            notes.append(note)
-            self.assertEqual(scope["reviewed_children_assumptions"], notes)
-            self.assertEqual(scope["reviewed_children_open_items"], [])
-        unreviewed = TRUNK + "--docs"
-        tip = change(self.branch(unreviewed), "docs.md")
-        merged = self.cli("merge-branch", unreviewed, tip)
-        self.assertIsNone(merged["merged_child"]["review_out_path"])
-        scope = self.review(TRUNK, "trunk_final")["scope"]
-        self.assertEqual(scope["unreviewed_children"], ["refs/heads/" + unreviewed])
-        self.assertEqual(scope["reviewed_children_assumptions"], notes)
-        delta = self.review(TRUNK, "incremental")["scope"]
+        self.cli("merge-branch", LEFT, tip)
+        first = self.review("trunk_final")["scope"]
+        self.assertEqual(first["trunk_direct_commit_files"], ["contract.txt"])
+        self.assertEqual(len(first["merged_children"]), 1)
+        self.assertEqual(self.review("incremental")["head_sha"], tip)
+        self.assertEqual(self.trunk_status(), "FRESH")
+
+        merged = self.cli("merge-branch", RIGHT, tip)
+        self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
+        self.assertEqual(self.trunk_status(), "UNREVIEWED")
+        denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
+        self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
+        scope = self.review("trunk_final")["scope"]
+        self.assertEqual([(c["child_ref"], c["parent_after"]) for c in scope["merged_children"]],
+                         [("refs/heads/" + LEFT, tip), ("refs/heads/" + RIGHT, tip)])
+        delta = self.review("incremental")["scope"]
         self.assertEqual(delta["prior_reviewed_sha"], tip)
         self.assertEqual(delta["diff_range"], f"{tip}..{tip}")
         self.assertEqual(delta["changed_files"], [])
@@ -254,7 +252,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
                          ("ABSORBED", ticket["lease_id"], ticket["run_id"]))
         return waited
 
-    def test_hi_s3_worker_and_review_share_the_frozen_child_objective(self):
+    def test_hi_s3_worker_keeps_frozen_child_objective_without_child_review(self):
         self.branch()
         for suffix, plan, intent in (("goal", None, None), ("both", self.plan, None),
                                      ("slice", self.plan, "Write feature.txt")):
@@ -278,12 +276,14 @@ class WorkerAndTransportScenarios(_HandoffBase):
                 payload = json.loads(turn.prompt)
                 self.assertEqual(payload.get("intent"), intent)
                 self.assertNotIn("goal", payload)
-                review = self.review(branch, "subbranch")
-                self.assertEqual(review["head_sha"], waited["landed_oid"])
-                for objective in (payload, review["objective"]):
-                    self.assertEqual(objective["branch_goal"], f"Deliver {branch}")
-                    self.assertEqual(objective.get("plan"), str(plan) if plan else None)
-                    self.assertEqual(objective.get("plan_role"), "background_only" if plan else None)
+                self.assertEqual(payload["branch_goal"], f"Deliver {branch}")
+                self.assertEqual(payload.get("plan"), str(plan) if plan else None)
+                self.assertEqual(payload.get("plan_role"), "background_only" if plan else None)
+                self.assertEqual(git(self.repo, "rev-parse", branch).stdout.strip(), waited["landed_oid"])
+                with patch.object(self.runtime.runner, "run_turn") as reviewer:
+                    denied = self.cli("review", "--branch", branch, expected_code=2)
+                reviewer.assert_not_called()
+                self.assertEqual(denied["code"], "SUBBRANCH_REVIEW_DISALLOWED")
 
     def test_hi_s4_readonly_lease_index_preserves_ticket_replay_and_claim_diagnostic(self):
         self.branch()
@@ -402,7 +402,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
         identities = [{"lease_id": f"l{i}", "run_id": "r", "slice_id": f"s{i}", "generation": 1, "state": "ACTIVE"}
                       for i in range(100)]
         cases = [
-            ("review", branch, {"verdict": "ISSUES_FOUND", "intent_aligned": False, "review_mode": "trunk_seam",
+            ("review", branch, {"verdict": "ISSUES_FOUND", "intent_aligned": False, "review_mode": "trunk_final",
                                 "repo_head_sha": tip, "reviewed_sha": tip, "out_path": "/report", "round": 2}),
             ("submit", submit, {"tickets": identities, "lease_index_warning": "PermissionError",
                                 "job_host_diag_warning": "JOB_HOST_DIAG_UNAVAILABLE",
@@ -753,17 +753,14 @@ run.assert_called_once()
 request = run.call_args.args[0]
 print(json.dumps([result.exit_code, json.loads(request.prompt), request.multi_agent, request.instructions]))
 """
-        for reviewed in (False, True):
-            with self.subTest(first_child_reviewed=reviewed):
-                self.repo = self.tmp / ("mixed" if reviewed else "unreviewed")
+        for branches in (((LEFT, "left.txt"),), ((LEFT, "left.txt"), (RIGHT, "right.txt"))):
+            with self.subTest(children=len(branches)):
+                self.repo = self.tmp / f"tree-{len(branches)}"
                 self.init_repo(self.repo)
                 self.branch()
-                left = change(self.branch(LEFT), "left.txt")
-                right = change(self.branch(RIGHT), "right.txt")
-                if reviewed:
-                    self.review(LEFT, "subbranch")
-                self.cli("merge-branch", LEFT, left)
-                self.cli("merge-branch", RIGHT, right)
+                tips = [(branch, change(self.branch(branch), name)) for branch, name in branches]
+                for branch, tip in tips:
+                    self.cli("merge-branch", branch, tip)
                 raw = subprocess.check_output(
                     [sys.executable, "-I", "-B", "-c", script, str(self.repo), TRUNK],
                     cwd=runtime, env={**os.environ, "TMPDIR": str(self.tmp)},
@@ -771,12 +768,13 @@ print(json.dumps([result.exit_code, json.loads(request.prompt), request.multi_ag
                 )
                 code, prompt, multi_agent, instructions = json.loads(raw)
                 self.assertEqual((code, prompt["review_mode"]), (0, "trunk_final"))
-                self.assertCountEqual(prompt["scope"]["changed_files"], ["left.txt", "right.txt"])
+                self.assertCountEqual(prompt["scope"]["changed_files"], [name for _, name in branches])
                 children = prompt["scope"]["merged_children"]
-                self.assertEqual([child["review_passed"] for child in children], [reviewed, False])
-                self.assertIs(prompt["multi_agent"], not reviewed)
+                self.assertEqual([(c["child_ref"], c["verified_sha"]) for c in children],
+                                 [("refs/heads/" + branch, tip) for branch, tip in tips])
+                self.assertIs(prompt["multi_agent"], len(branches) == 2)
                 self.assertIs(multi_agent, prompt["multi_agent"])
                 self.assertEqual(instructions, template.read_text())
                 for clause in ("multi_agent == true", "Map-Reduce", "merged_children", "trunk_direct_commit_files",
-                               "只读", "跨盒接缝", "终裁"):
+                               "只读", "跨盒接缝", "无人认领", "终裁"):
                     self.assertIn(clause, instructions)
