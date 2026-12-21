@@ -332,8 +332,15 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
     guard_path = runtime / GUARD_POLICY_PATH.name
     if not guard_path.is_file():
         raise ValueError(f"Missing release file: {guard_path.relative_to(root)}")
+    guard_contract = runtime / "contracts/ports/guard_contract.py"
+    if not guard_contract.is_file():
+        # Flat contracts have no standalone policy loader. Report incompatible
+        # guard settings before rejecting the unsupported layout.
+        if (runtime / "contracts/guard_contract.py").is_file():
+            load_guard_policy(guard_path)
+        raise ValueError(f"Missing release file: {guard_contract.relative_to(root)}")
     for relative in (
-        "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
+        "contracts/policies/guard_policy.py",
         "contracts/policies/model_policy.py", MODEL_POLICY_PATH.name,
         "contracts/ports/review_contract.py", "contracts/policies/review_policy.py", REVIEW_POLICY_PATH.name,
     ):

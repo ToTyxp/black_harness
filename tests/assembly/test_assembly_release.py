@@ -277,6 +277,31 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/review-policy.json"):
             validate_release_snapshot(self.snap_a, rollback=True)
 
+    def test_flat_guard_contract_checks_policy_before_rejecting_layout(self) -> None:
+        self._use_local_snapshot()
+        runtime = self.snap_a / "bbx-runtime"
+        contracts = runtime / "contracts"
+        ports = contracts / "ports"
+        contracts.chmod(0o755)
+        ports.chmod(0o755)
+        (ports / "guard_contract.py").rename(contracts / "guard_contract.py")
+        ports.chmod(0o555)
+        contracts.chmod(0o555)
+        missing = "Missing release file: bbx-runtime/contracts/ports/guard_contract.py"
+        for rollback in (False, True):
+            with self.assertRaisesRegex(ValueError, missing):
+                validate_release_snapshot(self.snap_a, rollback=rollback)
+
+        policy = runtime / "guard-policy.json"
+        data = json.loads(policy.read_bytes())
+        del data["host_roles"]["deputy_bbx"]
+        policy.chmod(0o644)
+        policy.write_text(json.dumps(data), encoding="utf-8")
+        policy.chmod(0o444)
+        for rollback in (False, True):
+            with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
+                validate_release_snapshot(self.snap_a, rollback=rollback)
+
     def test_guard_rollback_rejects_missing_policy(self) -> None:
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
