@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _delivery, _git, _records
 from boxes.worktree_occ._state import State, write_json
 from contracts.ports.worktree_contract import (
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, BranchContract,
@@ -164,7 +164,8 @@ class OccBranchBindingExam(OccTestBase):
         engine = WorktreeOccEngine(self.unexpected_worker)
         stale = self.init(engine, "old", run_id="old")
         self.approve_delivery(engine)
-        engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
+        with patch.object(_records, "utc_now", return_value="2025-12-31T00:00:00+00:00"):
+            engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
         live = self.init(engine, "new", run_id="new")
         self.assertNotEqual(stale["instance_id"], live["instance_id"])
         state = self.repo_state
