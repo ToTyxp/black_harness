@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+async function mount(t) {
+  const elements = new Map();
+  const listeners = {};
+  const stream = {};
+  const requests = [];
+  globalThis.document = {
+    addEventListener(name, fn) { listeners[name] = fn; },
+    getElementById(id) {
+      if (id === 'detail-tabs') return null;
+      if (!elements.has(id)) elements.set(id, {
+        clientWidth: 900, addEventListener() {}, replaceChildren() {}, contains: () => false, querySelector: () => ({}),
+      });
+      return elements.get(id);
+    },
+  };
+  globalThis.window = new EventTarget();
+  globalThis.EventSource = class {
+    addEventListener(name, fn) { stream[name] = fn; }
+  };
+  t.mock.method(globalThis, 'setInterval', () => {});
+  t.mock.method(globalThis, 'fetch', async url => {
+    requests.push(Object.fromEntries(new URL(url, 'http://localhost').searchParams));
+    return { ok: true, json: async () => ({ report: '{"verdict":"PASS","intent_aligned":true}' }) };
+  });
+  await import('../public/app.js?' + encodeURIComponent(t.name));
+  return { elements, listeners, stream, requests };
+}
+
+test('granted read slots include reviews and precede live turn registration', async t => {
+  const { elements, stream } = await mount(t);
+  function header(pool) {
+    stream.pool({ data: JSON.stringify({ pool: { running: true, live_turns: [], ...pool }, at: Date.now() }) });
+    return elements.get('pool').innerHTML;
+  }
+  const html = header({ active_turns: 2, active_write_turns: 1, active_read_turns: 3,
+    live_turns: [{ role: 'worker' }, { role: 'review' }] });
+  assert.match(html, /读工兵 <strong>2</);
+  assert.match(html, /审查 <strong>1</);
+  assert.match(html, /总占 <strong>4</);
+  assert.match(header({ active_turns: 3, active_write_turns: 1, active_read_turns: 0 }), /读工兵 <strong>0</);
+  assert.match(header({ active_turns: 3, active_write_turns: 1 }), /读工兵 <strong>2</);
+});
+
+test('merge paths and selection stay separate for same-named rows', async t => {
+  const { elements, stream, listeners } = await mount(t);
+  const ts = new Date(Date.now() - 60000).toISOString();
+  const ref = { repo: '/src', repo_name: 'src', updated_at: ts };
+  const idleAt = new Date(Date.now() - 40 * 60000).toISOString();
+  const branch = { branch: 'child', instance_ref: 'live', base_ref: 'main', child_wt: '/wt', coordinator: 'agy',
+    phases: [{ kind: 'plan', started_at: idleAt, ended_at: idleAt }] };
+  const merges = ['first', 'second'].map(instance_ref =>
+    ({ instance_ref, target_ref: 'child', dest_ref: 'parent', merged_at: ts }));
+  const status = { branches: [branch], merges, events: [], runs: [] };
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  const html = elements.get('timeline').innerHTML;
+  assert.equal(html.match(/<path class="merge /g).length, 2);
+  assert.equal(html.match(/已合入/g).length, 2);
+  assert.match(html, /另有 1 名队长此时段空闲 ▸/);
+  listeners.click({ target: { closest: () => ({ dataset: { toggle: ref.repo } }) } });
+  const expanded = elements.get('timeline').innerHTML;
+  const keys = [...expanded.matchAll(/data-select="([^"]+)">\s*<title>[^<]*child<\/title>/g)].map(m => m[1]);
+  assert.equal(new Set(keys).size, 3);
+});
+
+test('each fully idle repo occupies one clickable row and unfolds independently of the detail panel', async t => {
+  const { elements, stream, listeners, requests } = await mount(t);
+  const ts = new Date(Date.now() - 40 * 60000).toISOString();
+  const branches = ['a', 'b'].map(branch => ({ branch, base_ref: 'main', child_wt: '/wt/' + branch,
+    phases: [{ kind: 'plan', started_at: ts, ended_at: ts }] }));
+  const status = { branches, merges: [], events: [], runs: [] };
+  const repos = ['one', 'two'].map(repo_name => ({ ref: { repo: '/' + repo_name, repo_name, updated_at: ts }, status }));
+  stream.repos({ data: JSON.stringify({ repos }) });
+  const timeline = elements.get('timeline');
+  const toggle = () => listeners.click({ target: { closest: () => ({ dataset: { toggle: '/one' } }) } });
+  assert.equal(timeline.innerHTML.match(/class="row"/g).length, 2);
+  assert.match(timeline.innerHTML, /data-toggle="\/one"/);
+  assert.match(timeline.innerHTML, /2 名队长此时段空闲 ▸/);
+  assert.doesNotMatch(timeline.innerHTML, /data-select/);
+  timeline.setPointerCapture = () => {};
+  const pointer = { pointerId: 1, button: 0, clientX: 50, clientY: 0,
+    target: { closest: () => ({ dataset: { toggle: '/one' } }) } };
+  timeline.onpointerdown(pointer);
+  timeline.onpointermove({ ...pointer, clientX: 60 });
+  timeline.onpointerup({ ...pointer, clientX: 60 });
+  assert.match(elements.get('mode').innerHTML, /回看中/);
+  assert.doesNotMatch(timeline.innerHTML, /data-select/);
+  elements.get('now').onclick();
+  assert.match(elements.get('mode').innerHTML, /实时跟随/);
+  toggle();
+  assert.equal(timeline.innerHTML.match(/data-select/g).length, 2);
+  assert.match(timeline.innerHTML, /2 名队长此时段空闲 ▾/);
+  toggle();
+  elements.get('back').onclick();
+  assert.doesNotMatch(timeline.innerHTML, /此时段空闲/);
+  assert.match(timeline.innerHTML, /树干 a/);
+  elements.get('now').onclick();
+  assert.doesNotMatch(timeline.innerHTML, /data-select/);
+  assert.deepEqual(requests, []);
+});
+
+test('selecting reviews of the same round requests only the associated branch report', async t => {
+  const { elements, listeners, stream, requests } = await mount(t);
+  const ts = new Date().toISOString();
+  const ref = { repo: '/src', repo_name: 'src', updated_at: ts };
+  const branches = ['a', 'b', 'c'].map(name => ({
+    branch: 'feat/' + name, base_ref: 'main', child_wt: '/wt/' + name, coordinator: 'agy',
+    reviews: [{ detail_id: name === 'c' ? null : 'inst_' + name, mode: 'trunk_final',
+      round: 1, verdict: 'PASS', intent_aligned: true, reviewed_sha: 'sha', ended_at: ts }],
+  }));
+  const status = { branches, runs: [], merges: [], events: [], corrupt_branches: 1 };
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  assert.match(elements.get('errors').textContent, /部分记录损坏/);
+  assert.deepEqual(requests, []);
+  const bars = elements.get('timeline').innerHTML.matchAll(/data-select="([^"]+)">\s*<title>r1 trunk_final/g);
+  for (const [, id] of bars) {
+    const dataset = { select: id.replaceAll('&quot;', '"') };
+    listeners.click({ target: { closest: () => ({ dataset }) } });
+  }
+  assert.deepEqual(requests, [{ repo: '/src', key: 'review:inst_a/1' }, { repo: '/src', key: 'review:inst_b/1' }]);
+  assert.match(elements.get('detail').textContent, /没有可读取的审查报告/);
+
+  status.events = [{ event_id: 'failure', action: 'turn_failed', anomaly_type: 'TURN_TIMEOUT', approval_red: 1 }];
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  const reasons = [];
+  for (const [, id] of elements.get('alerts').innerHTML.matchAll(/data-select="([^"]+)"/g)) {
+    const dataset = { select: id.replaceAll('&quot;', '"') };
+    listeners.click({ target: { closest: () => ({ dataset }) } });
+    reasons.push(elements.get('summary').innerHTML.match(/<h3>([^<]+)<\/h3>/)[1]);
+  }
+  assert.deepEqual(reasons, ['TURN_TIMEOUT']);
+});
+
+test('clicking a failed review security alert loads its Codex trace without a report', async t => {
+  const { elements, listeners, stream, requests } = await mount(t);
+  const ts = new Date(Date.now() - 60000).toISOString();
+  const ref = { repo: '/src', repo_name: 'src', updated_at: ts };
+  const events = [{ event_id: 'failed', component: 'codex_runner', action: 'turn_failed', ts,
+    anomaly_type: 'TURN_LOOP_BREAKER', approval_red: 3, session_id: 'review-1' }];
+  const status = { branches: [], merges: [], runs: [], events };
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  assert.deepEqual(requests, []);
+  const html = elements.get('alerts').innerHTML;
+  assert.match(html, /SECURITY_DENY/);
+  const dataset = { select: html.match(/data-select="([^"]+)"/)[1].replaceAll('&quot;', '"') };
+  listeners.click({ target: { closest: () => ({ dataset }) } });
+  assert.match(elements.get('summary').innerHTML, /review-1/);
+  assert.deepEqual(requests, [{ repo: ref.repo, key: 'codex:review-1' }]);
+});
+
+test('gate events, a historical denial and their lead open independent details', async t => {
+  const { elements, listeners, stream, requests } = await mount(t);
+  const ts = new Date(Date.now() - 60000).toISOString();
+  const ref = { repo: '/src', repo_name: 'src', updated_at: ts };
+  const branch = { branch: 'ui', instance_ref: 'live', agy_lead_session_id: 'owner', base_ref: 'main', child_wt: '/wt' };
+  const events = ['gate1', 'gate2'].map(event_id => ({ event_id, action: 'review_gate_failed', instance_ref: 'live', ts }));
+  events.push({ event_id: 'retry', ts, action: 'turn_complete' });
+  const run = { run_id: 'batch', instance_ref: 'live', target_ref: 'ui', updated_at: ts,
+    slices: [{ slice_id: 'one', round: 4, session_id: 'fresh', event_id: 'final', ended_at: ts, exit_code: 0 }],
+    worker_rounds: ['timeout', 'retry', 'final'].map((event_id, i) => ({ event_id, slice_id: 'one',
+      round: [1, 2, 4][i], session_id: i === 2 ? 'fresh' : 'first', approval_red: 2 - i, audit_event_ids: [] })) };
+  const status = { branches: [branch], merges: [], runs: [run], events };
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  function click(id) {
+    const dataset = { select: id.replaceAll('&quot;', '"') };
+    listeners.click({ target: { closest: () => ({ dataset }) } });
+    return elements.get('summary').innerHTML;
+  }
+  const ids = [...elements.get('alerts').innerHTML.matchAll(/data-select="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(new Set(ids).size, 3);
+  const summaries = ids.map(click);
+  for (const event of events) assert.equal(summaries.filter(html => html.includes(event.event_id)).length, 1);
+  assert.deepEqual(requests, [{ repo: ref.repo, key: 'codex:first' }]);
+  const lead = elements.get('timeline').innerHTML.match(/data-select="([^"]+)">\s*<title>树干 ui/);
+  assert.match(click(lead[1]), /Wave · batch/);
+  assert.deepEqual(requests.at(-1), { repo: ref.repo, key: 'agy:owner' });
+});

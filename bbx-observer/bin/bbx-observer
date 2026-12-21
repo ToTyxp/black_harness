@@ -1,0 +1,16 @@
+#!/usr/bin/env node
+const args = process.argv.slice(2);
+const port = args.length === 0 ? '0' : args.length === 2 && args[0] === '--port' ? args[1] : '';
+if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) {
+  console.error('用法: bbx-observer [--port 0-65535]');
+  process.exitCode = 2;
+} else {
+  import('../server.mjs').then(({ startObserver }) => {
+    const server = startObserver(Number(port));
+    server.once('listening', () => console.log(`http://127.0.0.1:${server.address().port}/`));
+    server.once('error', error => {
+      console.error('无法启动 BBX Observer', error.code);
+      process.exitCode = 1;
+    });
+  });
+}
