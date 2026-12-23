@@ -15,6 +15,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+_SUMMARY_BYTES = 4096
 # Git fixtures and runtime setup cost more per line, especially when the
 # assembly fixture launches release subprocesses. Inherited costs overlap.
 _BASE_WEIGHTS = {"RuntimeTestBase": 10, "OccTestBase": 8, "AssemblyTestBase": 8, "LiveRunnerTestBase": 4}
@@ -74,6 +75,28 @@ def _class_tasks(module, path):
     return tasks or [(False, size, module)]
 
 
+def _prioritize(tasks, modules, tiers, granularity, parser):
+    paths = {path.relative_to(ROOT).as_posix(): name for name, path in modules.items()}
+    ranks = {}
+    for rank, csv in enumerate(tiers):
+        for raw in csv.split(","):
+            selector = raw.strip()
+            name = paths.get(selector, selector)
+            if granularity == "module" and name not in modules and name.count(".") == 3:
+                parent, _, case = name.rpartition(".")
+                if case.isidentifier() and parent in modules:
+                    name = parent
+            matches = [
+                task for task in tasks
+                if task == name or (name in modules and task.startswith(name + "."))
+            ]
+            if not matches:
+                parser.error(f"--first selector matches no selected tasks: {selector!r}")
+            for task in matches:
+                ranks.setdefault(task, rank)
+    tasks.sort(key=lambda task: ranks.get(task, len(tiers)))
+
+
 def _run(target, extra_env):
     start = perf_counter()
     result = subprocess.run(
@@ -84,28 +107,55 @@ def _run(target, extra_env):
     return result.returncode, result.stdout, perf_counter() - start
 
 
+def _failure_line(output):
+    first = ""
+    for line in output.splitlines():
+        if line.startswith(("FAIL:", "ERROR:")):
+            return line
+        if not first and line.strip():
+            first = line.strip()
+    return first
+
+
+def _print_failures(failures):
+    header = f"=== FAILED SUMMARY ({len(failures)} failed) ===\n"
+    remaining = _SUMMARY_BYTES - len(header.encode())
+    print(header, end="")
+    for line in failures:
+        size = len(line.encode()) + 1
+        if size > remaining:
+            break
+        print(line)
+        remaining -= size
+
+
 def _run_tasks(tasks, extra_env, granularity, max_workers):
-    failures = 0
+    failures = []
     with ProcessPoolExecutor(max_workers=min(len(tasks), max_workers)) as pool:
         pending = {pool.submit(_run, task, extra_env): task for task in tasks}
         for future in as_completed(pending):
             code, output, elapsed = future.result()
             status = "FAIL" if code else "PASS"
-            print(f"{status} {pending[future]} ({elapsed:.2f}s)", flush=True)
+            task = pending[future]
+            print(f"{status} {task} ({elapsed:.2f}s)", flush=True)
             if code:
-                failures += 1
                 print(output.rstrip(), flush=True)
+                # Leave room for the first diagnostic even with a generated class name.
+                failures.append(f"FAIL {task:.768} ({elapsed:.2f}s): {_failure_line(output):.200}")
 
+    if failures:
+        _print_failures(failures)
     label = "modules" if granularity == "module" else "test tasks"
-    print(f"{len(tasks) - failures}/{len(tasks)} {label} passed")
-    return int(failures > 0)
+    print(f"{len(tasks) - len(failures)}/{len(tasks)} {label} passed")
+    return int(bool(failures))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--granularity", choices=("class", "module"), default="class")
-    parser.add_argument("--exclude-modules", action="append", default=[],
-                        help="module names or file paths to skip, optionally comma-separated")
+    parser.add_argument("--first", action="append", default=[], metavar="CSV",
+                        help="prioritize classes, modules or repository-relative files "
+                             "(comma-separated; repeat for successive priority tiers)")
     parser.add_argument("--max-workers", type=int, default=os.cpu_count() or 1,
                         help="maximum concurrent test tasks (default: CPU count or 1)")
     parser.add_argument("targets", nargs="+")
@@ -113,14 +163,12 @@ def main():
     if args.max_workers < 1:
         parser.error("--max-workers must be a positive integer")
 
-    excluded = {name.strip() for values in args.exclude_modules for name in values.split(",")}
     modules = {}
     for target in args.targets:
         for path in _test_files(target, parser):
             relative = path.relative_to(ROOT)
             module = ".".join(relative.with_suffix("").parts)
-            if excluded.isdisjoint((module, path.stem, path.name, relative.as_posix())):
-                modules[module] = path
+            modules[module] = path
     if not modules:
         parser.error("no test modules found")
 
@@ -132,6 +180,8 @@ def main():
         estimates = [task for name, path in sorted(modules.items()) for task in _class_tasks(name, path)]
     estimates.sort(key=lambda item: (not item[0], -item[1], item[2]))
     tasks = [name for _, _, name in estimates]
+    if args.first:
+        _prioritize(tasks, modules, args.first, args.granularity, parser)
     if any(module.startswith("tests.assembly.") for module in modules):
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
 
