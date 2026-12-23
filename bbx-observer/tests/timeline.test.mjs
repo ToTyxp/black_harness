@@ -130,6 +130,41 @@ test('a gate failure refreshes only its idle lead for six hours without an archi
   assert.deepEqual(repos(failed + HISTORY + 1), []);
 });
 
+test('reopened deputies keep old blocks on the previous instance or the unassigned row', () => {
+  const current = { ...branch, delegation_id: 'new' };
+  const previous = { ...branch, instance_ref: 'previous', delegation_id: 'old' };
+  const active = { child_branch: branch.branch, child_instance_ref: current.instance_ref,
+    delegation_id: 'new', state: 'ACTIVE', updated_at: iso(3) };
+  for (const state of ['ESCALATED', 'ABORTED']) {
+    for (const retained of [true, false]) {
+      const old = { ...active, state, delegation_id: 'old', child_instance_ref: previous.instance_ref,
+        parent_branch: 'feat/parent', updated_at: iso(1) };
+      const branches = retained ? [current, previous] : [current];
+      const data = snapshot({ branches, delegations: [active, old] }, 5);
+      const { repos } = sessions([data], null, now, now);
+      const leads = repos[0].leads;
+      assert.deepEqual(leads.find(l => l.instanceRef === current.instance_ref).delegations, [active]);
+      const owner = leads.find(l => retained ? l.instanceRef === previous.instance_ref : !l.name);
+      assert.deepEqual(owner.delegations, [old]);
+      assert.equal(owner.parent ?? null, retained ? old.parent_branch : null);
+      assert.deepEqual(diagnose(repos).active.map(a => [a.code, a.lead.id, a.at]),
+        [['UNRESOLVED_BLOCK', owner.id, Date.parse(old.updated_at)]]);
+    }
+  }
+});
+
+test('only anonymous delegations can fall back to delegation ID or name', () => {
+  const other = { ...branch, branch: 'feat/other', instance_ref: 'other' };
+  const anonymous = { child_branch: branch.branch, delegation_id: 'legacy', state: 'ACTIVE' };
+  const mismatch = { ...anonymous, child_instance_ref: other.instance_ref, delegation_id: 'wrong' };
+  const missing = { ...anonymous, child_instance_ref: 'gone', delegation_id: 'reused' };
+  const data = snapshot({ branches: [{ ...branch, delegation_id: 'reused' }, other],
+    delegations: [anonymous, mismatch, missing] });
+  const [repo] = sessions([data], null, now, now).repos;
+  assert.deepEqual(repo.leads.find(l => l.name === branch.branch).delegations, [anonymous]);
+  assert.deepEqual(repo.leads.find(l => !l.name).delegations, [mismatch, missing]);
+});
+
 test('escalation and abort refresh the idle deputy until six hours after the delegation update', () => {
   const deputy = { ...branch, branch: 'feat/ui--dep-docs', child_wt: '/wt/docs', parent_branch: branch.branch,
     instance_ref: 'child', delegation_id: 'docs', phases: [{ kind: 'plan', started_at: iso(400) }] };

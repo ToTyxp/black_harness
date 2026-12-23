@@ -46,6 +46,28 @@ test('granted read slots include reviews and precede live turn registration', as
   assert.match(elements.get('pool').innerHTML, /热池待机（按需启动）/);
 });
 
+test('a lost deputy alert selects the unprefixed unassigned row', async t => {
+  const { elements, stream, listeners } = await mount(t);
+  const updated_at = new Date(Date.now() - 60000).toISOString();
+  const ref = { repo: '/src', repo_name: 'src', updated_at };
+  const branch = { branch: 'child', instance_ref: 'new', delegation_id: 'new', base_ref: 'main' };
+  const current = { child_branch: 'child', child_instance_ref: 'new', delegation_id: 'new', state: 'ACTIVE', updated_at };
+  const old = { ...current, child_instance_ref: 'gone', delegation_id: 'old', state: 'ESCALATED' };
+  const status = { branches: [branch], delegations: [current, old], merges: [], events: [], runs: [] };
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  const click = dataset => listeners.click({ target: { closest: () => ({ dataset }) } });
+  click({ toggle: ref.repo });
+  const timeline = elements.get('timeline');
+  assert.match(timeline.innerHTML, /<title>副队长 child<\/title>/);
+  assert.match(timeline.innerHTML, /<title>主控 \/ 未归属<\/title>/);
+  assert.doesNotMatch(timeline.innerHTML, /副队长 主控 \/ 未归属/);
+  const alerts = elements.get('alerts').innerHTML;
+  assert.match(alerts, /UNRESOLVED_BLOCK · old · ESCALATED/);
+  const [, id, at] = alerts.match(/data-select="([^"]+)" data-at="(\d+)"/);
+  click({ select: id.replaceAll('&quot;', '"'), at });
+  assert.match(timeline.innerHTML, /<title>主控 \/ 未归属<\/title>\s*<rect [^>]*class="row selected"/);
+});
+
 test('merge paths and selection stay separate for same-named rows', async t => {
   const { elements, stream, listeners } = await mount(t);
   const ts = new Date(Date.now() - 60000).toISOString();

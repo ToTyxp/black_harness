@@ -158,7 +158,7 @@ function drawTimeline(now) {
       const cls = 'c' + (color + index) % 6;
       if (!idle) rows.set(lead.id, { y, cls, lead });
       const indent = Math.min(lead.depth * 14, left / 4);
-      const role = lead.delegations.length || lead.branch?.delegation_id ? '副队长 ' : lead.parent ? '子支 ' : lead.name ? '树干 ' : '';
+      const role = !lead.name ? '' : lead.delegations.length || lead.branch?.delegation_id ? '副队长 ' : lead.parent ? '子支 ' : '树干 ';
       const title = role + lead.title;
       const bad = active.has(lead) || lead.workers.some(w => active.has(w));
       const textWidth = left - indent - 60;

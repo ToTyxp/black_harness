@@ -220,11 +220,15 @@ function group({ ref, status }, turns, at, now) {
       start, end, data: read });
   }
   for (const lease of status.leases ?? []) (runOwners.get(lease.run_id) ?? owner(lease.branch)).leases.push(lease);
-  for (const delegation of status.delegations ?? []) {
+  function delegationOwner(delegation) {
     const name = branchName(delegation.child_branch);
-    const bound = (delegation.child_instance_ref && byInstance.get(delegation.child_instance_ref))
-      ?? byDelegation.get(delegation.delegation_id);
-    const lead = bound?.name === name ? bound : owner(name);
+    const ref = delegation.child_instance_ref;
+    const bound = ref ? byInstance.get(ref) : byDelegation.get(delegation.delegation_id);
+    if (bound?.name === name) return bound;
+    return ref ? owner(null) : owner(name);
+  }
+  for (const delegation of status.delegations ?? []) {
+    const lead = delegationOwner(delegation);
     if (lead.name) lead.parent ??= branchName(delegation.parent_branch) || null;
     lead.delegations.push(delegation);
     lead.last = Math.max(lead.last, time(delegation.updated_at) ?? 0);
