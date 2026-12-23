@@ -442,11 +442,11 @@ function activate(target) {
     if (at) {
       autoAnchored = false;
       pinnedNow = false;
-      move(Number(at) + WINDOW / 2);
+      return move(Number(at) + WINDOW / 2);
     } else if (node?.lead && !node.worker && layout(node.lead, view, expanded.has(node.lead.id)).idle && node.lead.last > 0) {
       autoAnchored = false;
       pinnedNow = false;
-      move(Math.min(Date.now(), node.lead.last + 2 * MIN));
+      return move(Math.min(Date.now(), node.lead.last + 2 * MIN));
     }
   }
   drawTimeline(Date.now());

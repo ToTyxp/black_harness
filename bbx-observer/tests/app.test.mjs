@@ -1,5 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { MIN, WINDOW } from '../public/timeline.mjs';
+
+function checkInteraction(elements) {
+  const writes = { timeline: 0, mini: 0 };
+  for (const id of Object.keys(writes)) {
+    const element = elements.get(id);
+    let html = element.innerHTML;
+    Object.defineProperty(element, 'innerHTML', {
+      get() { return html; },
+      set(value) { writes[id]++; html = value; },
+    });
+  }
+  return (action, end) => {
+    writes.timeline = writes.mini = 0;
+    action();
+    assert.deepEqual(writes, { timeline: 1, mini: 1 });
+    const range = [end - WINDOW, end].map(t => new Date(t).toTimeString().slice(0, 5));
+    assert.equal(elements.get('range').textContent, range.join(' – '));
+    const follow = end === Date.now();
+    assert.match(elements.get('mode').innerHTML, follow ? /实时跟随/ : /回看中/);
+    assert.equal(elements.get('now').disabled, follow);
+    assert.equal(elements.get('forward').disabled, follow);
+    assert.equal(elements.get('back').disabled, false);
+  };
+}
 
 async function mount(t) {
   const elements = new Map();
@@ -91,7 +116,10 @@ test('merge paths and selection stay separate for same-named rows', async t => {
 
 test('each fully idle repo occupies one clickable row and unfolds independently of the detail panel', async t => {
   const { elements, stream, listeners, requests } = await mount(t);
-  const ts = new Date(Date.now() - 40 * 60000).toISOString();
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const last = now - 40 * MIN;
+  const ts = new Date(last).toISOString();
   const branches = ['a', 'b'].map(branch => ({ branch, base_ref: 'main', child_wt: '/wt/' + branch,
     phases: [{ kind: 'plan', started_at: ts, ended_at: ts }] }));
   const status = { branches, merges: [], events: [], runs: [] };
@@ -114,20 +142,26 @@ test('each fully idle repo occupies one clickable row and unfolds independently 
   timeline.onpointerup({ ...pointer, clientX: 60 });
   assert.match(elements.get('mode').innerHTML, /回看中/);
   assert.doesNotMatch(timeline.innerHTML, /data-select/);
-  elements.get('now').onclick();
-  assert.match(elements.get('mode').innerHTML, /实时跟随/);
-  toggle();
+  const check = checkInteraction(elements);
+  check(elements.get('now').onclick, now);
+  check(toggle, now);
   assert.equal(timeline.innerHTML.match(/data-select/g).length, 2);
   assert.match(timeline.innerHTML, /2 名队长此时段空闲 ▾/);
-  const idleSelect = timeline.innerHTML.match(/data-select="([^"]+)">\s*<title>树干 a/)[1].replaceAll('&quot;', '"');
-  listeners.click({ target: { closest: () => ({ dataset: { select: idleSelect } }) } });
-  assert.match(elements.get('mode').innerHTML, /回看中/);
-  elements.get('now').onclick();
-  toggle();
-  elements.get('back').onclick();
+  const selectLead = name => () => {
+    const rows = timeline.innerHTML.matchAll(/data-select="([^"]+)">\s*<title>树干 ([^<]+)<\/title>/g);
+    const select = [...rows].find(row => row[2] === name)[1].replaceAll('&quot;', '"');
+    listeners.click({ target: { closest: () => ({ dataset: { select } }) } });
+  };
+  check(selectLead('a'), last + 2 * MIN);
+  assert.match(timeline.innerHTML, /<title>树干 a<\/title>\s*<rect [^>]*class="row selected"/);
+  check(elements.get('now').onclick, now);
+  check(toggle, now);
+  assert.doesNotMatch(timeline.innerHTML, /data-select/);
+  check(elements.get('back').onclick, now - WINDOW / 2);
   assert.doesNotMatch(timeline.innerHTML, /此时段空闲/);
-  assert.match(timeline.innerHTML, /树干 a/);
-  elements.get('now').onclick();
+  check(selectLead('b'), now - WINDOW / 2);
+  assert.match(timeline.innerHTML, /<title>树干 b<\/title>\s*<rect [^>]*class="row selected"/);
+  check(elements.get('forward').onclick, now);
   assert.doesNotMatch(timeline.innerHTML, /data-select/);
   assert.deepEqual(requests, []);
 });
@@ -166,7 +200,10 @@ test('selecting reviews of the same round requests only the associated branch re
 
 test('clicking a failed review security alert loads its Codex trace without a report', async t => {
   const { elements, listeners, stream, requests } = await mount(t);
-  const ts = new Date(Date.now() - 60000).toISOString();
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const failure = now - 40 * MIN;
+  const ts = new Date(failure).toISOString();
   const ref = { repo: '/src', repo_name: 'src', updated_at: ts };
   const events = [{ event_id: 'failed', component: 'codex_runner', action: 'turn_failed', ts,
     anomaly_type: 'TURN_LOOP_BREAKER', approval_red: 3, session_id: 'review-1' }];
@@ -175,8 +212,10 @@ test('clicking a failed review security alert loads its Codex trace without a re
   assert.deepEqual(requests, []);
   const html = elements.get('alerts').innerHTML;
   assert.match(html, /SECURITY_DENY/);
-  const dataset = { select: html.match(/data-select="([^"]+)"/)[1].replaceAll('&quot;', '"') };
-  listeners.click({ target: { closest: () => ({ dataset }) } });
+  const [, id, at] = html.match(/data-select="([^"]+)" data-at="(\d+)"/);
+  const dataset = { select: id.replaceAll('&quot;', '"'), at };
+  const check = checkInteraction(elements);
+  check(() => listeners.click({ target: { closest: () => ({ dataset }) } }), failure + WINDOW / 2);
   assert.match(elements.get('summary').innerHTML, /review-1/);
   assert.deepEqual(requests, [{ repo: ref.repo, key: 'codex:review-1' }]);
 });
