@@ -684,6 +684,9 @@ import importlib
 importlib.import_module("tests.contracts.test_example")
 from importlib import import_module as load
 load("tests.assembly.test_example")
+importlib.import_module(".test_example", "tests.contracts")
+load(name="..assembly.test_example", package=__package__)
+load("._occ_test_base", __package__)
 from tests.contracts import _occ_test_base
 from tests.assembly.fixtures import change
 """
@@ -694,7 +697,7 @@ from tests.assembly.fixtures import change
         self.assertCountEqual(
             [(issue.file, issue.line) for issue in issues],
             [("tool.py", 1)] + [(f"tests/contracts/{name}", line)
-                                for name in ("test_consumer.py", "_support.py") for line in (1, 2, 3, 5, 7)],
+                                for name in ("test_consumer.py", "_support.py") for line in (1, 2, 3, 5, 7, 8, 9)],
         )
         for issue in issues:
             self.assertIn("forbidden test leaf import", issue.invariant)

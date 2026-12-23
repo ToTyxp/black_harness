@@ -271,6 +271,11 @@ class ArchiveHistoryTests(unittest.TestCase):
                 self.assertEqual(len(base), length)
                 self.assert_history(root, base.upper(), 0)
 
+    def test_history_rejects_empty_base_sha(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as error:
+            check_docs_and_notes.main(["--mode", "history", "--base-sha", ""])
+        self.assertEqual(error.exception.code, 2)
+
     def test_history_rejects_worktree_archive_edit(self):
         root, base = self.archive_repo()
         (root / self.archive).write_text("Modified archive\n", encoding="utf-8")

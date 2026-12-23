@@ -4,6 +4,7 @@ import argparse
 import ast
 from collections.abc import Iterator
 from dataclasses import dataclass
+from importlib.util import resolve_name
 import os
 from pathlib import Path
 import re
@@ -277,9 +278,28 @@ def dynamic_import(call, name):
     return UNRESOLVED_IMPORT
 
 
+def _relative_module(rel_parts, call, module):
+    arg = call.args[1] if len(call.args) > 1 else next(
+        (k.value for k in call.keywords if k.arg == "package"), None
+    )
+    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+        package = arg.value
+    elif isinstance(arg, ast.Name) and arg.id == "__package__":
+        package = ".".join(rel_parts[:-1])
+    else:
+        return UNRESOLVED_IMPORT
+    try:
+        return resolve_name(module, package)
+    except ImportError:
+        return UNRESOLVED_IMPORT
+
+
 def dynamic_modules(rel_parts, call, name, extra_modules=()):
     module = dynamic_import(call, name)
     if module is None:
+        return
+    if name == "import_module" and module.startswith("."):
+        yield _relative_module(rel_parts, call, module)
         return
     if name != "__import__" or module == UNRESOLVED_IMPORT:
         yield module
