@@ -31,6 +31,19 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CleanroomFenceTests(unittest.TestCase):
+    def test_core_test_files_exist(self) -> None:
+        for path in (
+            "tests/assembly/test_handoff_integrity_scenarios.py",
+            "tests/contracts/test_port_conformance.py",
+            "tests/contracts/test_codex_protocol_schema.py",
+            "tests/contracts/test_runtime_env.py",
+            "tests/contracts/test_vocab_protocol.py",
+            "tests/contracts/test_receipt_contract.py",
+            "tests/contracts/test_test_runner.py",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), path)
+
     def _boundary_root(self) -> Path:
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

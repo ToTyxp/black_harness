@@ -30,7 +30,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.repo = self.tmp / "project"
         self.base = self.init_repo(self.repo, {
             "README.md": "# Project\n",
-            "Makefile": "check-core check:\n\t@test -s README.md\n",
+            "Makefile": "check-fast check:\n\t@test -s README.md\n",
         })
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         self.model = self.enterContext(patch.object(self.runtime.runner, "run_turn", return_value=PASS))
@@ -174,8 +174,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(self.runtime.occ.active_branch(self.repo, TRUNK).reviews, ())
 
     def test_wa_s2_markdown_whitespace_warns_and_only_full_gate_forbids_retests(self):
-        head = change(self.branch(gate="make check-core"), "README.md", "# Project  \n")
-        for number, (command, full) in enumerate((("make check-core", False), ("make check", True)), 1):
+        head = change(self.branch(gate="make check-fast"), "README.md", "# Project  \n")
+        for number, (command, full) in enumerate((("make check-fast", False), ("make check", True)), 1):
             with self.subTest(command=command):
                 self.branch(gate=command)
                 receipt, prompt = self.semantic_review(TRUNK, "trunk_final")

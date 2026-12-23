@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 from scripts import gen_architecture_index as index
-from scripts.checks import check_architecture_docs as gate
+from scripts.checks import check_architecture_docs as gate, check_docs_and_notes
+from tests.assembly.fixtures import change, git, init_repo
 
 
 OVERVIEW = "docs/architecture.md"
@@ -240,6 +241,46 @@ raise RuntimeError("must not import")
         output = self.command(gate, 1)
         self.assertIn("found 5 domain documents", output)
         self.assertIn("extra.md occurs 0 times", output)
+
+
+class ArchiveHistoryTests(unittest.TestCase):
+    archive = ".agents/notes/archived/a.md"
+
+    def archive_repo(self, algorithm="sha1"):
+        repo = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        root = Path(repo.name).resolve()
+        git(root, "init", "--template=", f"--object-format={algorithm}")
+        base = init_repo(root, {self.archive: "Original archive\n"})
+        return root, base
+
+    def assert_history(self, root, base, expected):
+        output = StringIO()
+        with redirect_stdout(output):
+            result = check_docs_and_notes.main([
+                "--root", str(root), "--mode", "history", "--base-sha", base,
+            ])
+        self.assertEqual(result, expected, output.getvalue())
+        if expected == 1:
+            self.assertIn("existing archive entry was changed or removed", output.getvalue())
+
+    def test_history_accepts_uppercase_base_sha(self):
+        for algorithm, length in (("sha1", 40), ("sha256", 64)):
+            with self.subTest(algorithm=algorithm):
+                root, base = self.archive_repo(algorithm)
+                self.assertEqual(len(base), length)
+                self.assert_history(root, base.upper(), 0)
+
+    def test_history_rejects_worktree_archive_edit(self):
+        root, base = self.archive_repo()
+        (root / self.archive).write_text("Modified archive\n", encoding="utf-8")
+        self.assert_history(root, base.upper(), 1)
+
+    def test_history_rejects_committed_archive_edit_before_later_commit(self):
+        root, base = self.archive_repo()
+        change(root, self.archive, "Modified archive\n")
+        change(root, "README.md", "Latest documentation\n")
+        self.assert_history(root, base, 1)
 
 
 class RepositoryArchitectureTests(unittest.TestCase):

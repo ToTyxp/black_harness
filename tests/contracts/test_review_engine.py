@@ -213,7 +213,7 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(result.details["hotspot_advisories"], ("boxes/b.py (2 lines, max CC=2 in check)",))
 
     def test_warning_and_exact_gate_coverage_in_envelope(self):
-        for command, full in (("make check", True), (" make   check ", True), ("make check-core", False),
+        for command, full in (("make check", True), (" make   check ", True), ("make check-fast", False),
                               ("make check && true", False)):
             with self.subTest(command=command):
                 review = replace(self.review, contract=replace(self.contract, gate=command),
@@ -381,7 +381,7 @@ class ReviewEngineExam(TestCase):
                        prior_covered_landings=(PRIOR,), main_base_sha="d" * 40, zero_overlap_sync_proven=True)
         for root, gate, expected in (
             (full, "make check", "gate_only_skip"),
-            (full, "make check-core", "incremental"),
+            (full, "make check-fast", "incremental"),
             (replace(full, verdict="ISSUES_FOUND"), "make check", "incremental"),
             (replace(full, intent_aligned=False), "make check", "incremental"),
         ):
