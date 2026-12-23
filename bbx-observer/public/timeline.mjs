@@ -233,6 +233,27 @@ function group({ ref, status }, turns, at, now) {
     lead.delegations.push(delegation);
     lead.last = Math.max(lead.last, time(delegation.updated_at) ?? 0);
   }
+  // A pool sample can predate lease release and carry no run ID.
+  function alreadyFinished(turn, runId, sliceId, branch, start) {
+    if (at == null || turn.elapsed_sec == null || !sliceId || !turn.session_id) return false;
+    const target = branchName(branch);
+    const candidates = runId ? [runOwners.get(runId)] : leads.values();
+    for (const lead of candidates) {
+      for (const worker of lead?.workers ?? []) {
+        if (worker.kind !== 'write' || !worker.run) continue;
+        if (runId && worker.run.run_id !== runId) continue;
+        if (target && worker.run.target_ref && branchName(worker.run.target_ref) !== target) continue;
+        if (worker.data.slice_id !== sliceId || worker.data.session_id !== turn.session_id) continue;
+        if (!worker.data.started_at || !worker.data.ended_at) continue;
+        if (!(worker.start <= start && at < worker.end)) continue;
+        const conflict = status.leases?.some(lease =>
+          lease.run_id === worker.run.run_id && lease.slice_id === sliceId &&
+          (lease.state === 'UNKNOWN' || !matchesLease(lease, turn)));
+        if (!conflict) return true;
+      }
+    }
+    return false;
+  }
   for (const turn of turns) {
     const kind = turn.role === 'review' ? 'review' : turn.is_write || turn.role === 'worker' ? 'write' : 'read';
     const lease = status.leases?.find(l => matchesLease(l, turn));
@@ -240,6 +261,7 @@ function group({ ref, status }, turns, at, now) {
     const sliceId = lease?.slice_id ?? turn.slice_id;
     const start = at - (turn.elapsed_sec ?? 0) * 1000;
     const branch = lease?.branch ?? turn.branch;
+    if (kind === 'write' && alreadyFinished(turn, runId, sliceId, branch, start)) continue;
     let path = workspaces.has(turn.workspace) ? turn.workspace : turn.repo;
     if (!path && !turn.workspace && turn.repo_name && turn.repo_name !== ref.repo_name) {
       const named = [...workspaces.keys()].filter(key => key?.split('/').at(-1) === turn.repo_name);

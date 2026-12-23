@@ -371,6 +371,48 @@ test('live writes join by exact lease generation or run and slice, keeping ambig
   }
 });
 
+test('a completed write supersedes only fully covered pool samples with matching identity', () => {
+  const slice = { ...run.slices[0], session_id: 'session', exit_code: 0 };
+  const turn = { role: 'worker', is_write: true, repo: '/src', branch: branch.branch,
+    lease_id: 'L', generation: 1, session_id: slice.session_id, slice_id: slice.slice_id, elapsed_sec: 600 };
+  const lease = { lease_id: 'L', generation: 1, run_id: run.run_id, slice_id: slice.slice_id,
+    branch: branch.branch, state: 'ACTIVE' };
+  const sample = now - 10 * MIN;
+  function group({ change, record, leases = [], at = sample } = {}) {
+    const data = snapshot({ runs: [{ ...run, slices: [{ ...slice, ...record }] }], leases });
+    const live = { ...turn, ...change };
+    return sessions([data], { live_turns: [live] }, at, now).repos[0].leads;
+  }
+
+  for (const options of [{}, { change: { run_id: run.run_id, lease_id: null } },
+    { leases: [lease] }, { leases: [{ ...lease, slice_id: 's2' }] }]) {
+    const [lead, ...others] = group(options);
+    assert.equal(others.length, 0);
+    assert.equal(lead.live, false);
+    assert.equal(lead.workers.length, 1);
+    assert.equal(lead.workers[0].end, Date.parse(slice.ended_at));
+  }
+
+  for (const options of [
+    { at: Date.parse(slice.ended_at) },
+    { at: now, change: { elapsed_sec: 30 } },
+    { change: { elapsed_sec: 601 } },
+    { at: null }, { change: { elapsed_sec: null } },
+    { change: { slice_id: 's2' } }, { change: { slice_id: null } },
+    { change: { session_id: null } }, { change: { session_id: 'other', run_id: run.run_id } },
+    { change: { run_id: 'other' } }, { change: { branch: 'feat/other' } },
+    { record: { started_at: null } }, { record: { ended_at: null, exit_code: null } },
+    { leases: [{ ...lease, state: 'UNKNOWN' }] },
+    { leases: [{ ...lease, generation: 2 }] },
+    { leases: [lease], change: { lease_id: null } },
+  ]) {
+    const leads = group(options);
+    const live = leads.flatMap(lead => lead.workers).filter(worker => worker.live);
+    assert.equal(live.length, 1, JSON.stringify(options));
+    assert.deepEqual(live[0].live, { ...turn, ...options.change });
+  }
+});
+
 test('a live review follows the reopened instance sharing the same worktree', () => {
   const current = { ...branch, phases: [{ kind: 'plan', started_at: iso(10) }] };
   const old = { ...branch, instance_ref: 'old', merged_at: iso(12), phases: [{ kind: 'plan', started_at: iso(30) }] };
