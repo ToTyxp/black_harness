@@ -284,7 +284,10 @@ def _relative_module(rel_parts, call, module):
     )
     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
         package = arg.value
-    elif isinstance(arg, ast.Name) and arg.id == "__package__":
+    elif (isinstance(arg, ast.Name) and arg.id == "__package__") or (
+        isinstance(arg, ast.Attribute) and arg.attr == "parent"
+        and isinstance(arg.value, ast.Name) and arg.value.id == "__spec__"
+    ):
         package = ".".join(rel_parts[:-1])
     else:
         return UNRESOLVED_IMPORT
@@ -299,7 +302,10 @@ def dynamic_modules(rel_parts, call, name, extra_modules=()):
     if module is None:
         return
     if name == "import_module" and module.startswith("."):
-        yield _relative_module(rel_parts, call, module)
+        resolved = _relative_module(rel_parts, call, module)
+        yield resolved
+        if resolved == UNRESOLVED_IMPORT:
+            yield module
         return
     if name != "__import__" or module == UNRESOLVED_IMPORT:
         yield module

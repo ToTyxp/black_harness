@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 from contextlib import redirect_stdout
 from io import StringIO
 import json
@@ -17,6 +18,7 @@ from scripts.checks import (
     check_box_boundaries, check_docs_and_notes, check_fast, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot,
     check_no_test_backdoors, check_review_ssot, plugin_sources,
 )
+from scripts.checks._common import UNRESOLVED_IMPORT, dynamic_modules
 from vocab import (
     CHILD_WORKTREES_DIR,
     WORKTREE_ROOT_PREFIX,
@@ -666,12 +668,24 @@ from scripts.checks import check_other
 from scripts.checks.check_other import main
 from importlib import import_module as load
 load("scripts.checks.check_other")
+load(".check_other", __spec__.parent)
+load(".check_other", package=unknown)
 from ._common import Finding
 """
         for name in ("check_fast.py", "check_example.py"):
             (directory / name).write_text(source, encoding="utf-8")
         self.assertCountEqual([(issue.file, issue.line) for issue in check_box_boundaries.scan_repository(root)],
-                              [("scripts/checks/check_example.py", line) for line in (1, 2, 3, 4, 6)])
+                              [("scripts/checks/check_example.py", line) for line in (1, 2, 3, 4, 6, 7, 8)])
+
+    def test_relative_dynamic_import_preserves_unresolved_target(self):
+        parts = Path("scripts/checks/check_example.py").parts
+        for package, expected in (
+            ("__spec__.parent", ["scripts.checks.check_other"]),
+            ("other.parent", [UNRESOLVED_IMPORT, ".check_other"]),
+        ):
+            with self.subTest(package=package):
+                call = ast.parse(f'import_module(".check_other", package={package})', mode="eval").body
+                self.assertCountEqual(dynamic_modules(parts, call, "import_module"), expected)
 
     def test_test_leaves_cannot_be_imported_by_any_module(self):
         root = self._boundary_root()
