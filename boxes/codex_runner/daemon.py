@@ -19,9 +19,9 @@ from contracts.ports.runner_contract import (
 )
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
-from ._admission import PendingTurn, PoolAdmission, StoppedTurn
+from ._admission import PendingTurn, PoolAdmission, StoppedTurn, budget_deadline_expired
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC
-from ._stops import has_record, record_start
+from ._stops import has_record, record_start, record_unstarted
 from .app_server import AppServer
 from .catalog import PoolCatalog, parse_model_catalog as parse_model_catalog
 from .home import (
@@ -195,8 +195,46 @@ class Pool(PoolAdmission, PoolCatalog):
     async def _run_turn(
         self, turn_request: dict, connection: TurnConnection, key: tuple[str, int] | None, pending: PendingTurn,
     ) -> dict | None:
-        effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
-        await self._ensure_model_catalog(effective_model=effective_model)
+        replies = None
+        ready = pending.ready
+
+        def listen() -> asyncio.Task:
+            nonlocal replies
+            if replies is None:
+                replies = asyncio.create_task(connection.receive())
+            return replies
+
+        async def abort_catalog_wait(refresh: asyncio.Task[None]) -> None:
+            self._catalog_waiters.add(ready)
+            try:
+                reader = listen()
+                await asyncio.wait((refresh, reader, ready, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
+                if not (pending.withdrawn or reader.done() or self.app.reader.done() or self.stopping):
+                    refresh.result()
+            finally:
+                self._catalog_waiters.remove(ready)
+
+        try:
+            effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
+            await self._ensure_model_catalog(effective_model=effective_model, abort_wait=abort_catalog_wait)
+            turn = self._make_turn(turn_request, connection)
+            reader = listen()
+            if result := self._pending_result(pending, reader, turn):
+                return result
+            self._waiting[ready] = turn.is_write
+            self._admit_waiters()
+            await asyncio.wait((ready, reader, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
+            if result := self._pending_result(pending, reader, turn):
+                return result
+            return await self._execute_turn(turn, reader, key, pending)
+        finally:
+            if ready in self._waiting or ready in self._slots:
+                self._release_slot(ready)
+            if replies is not None and not replies.done():
+                replies.cancel()
+                await asyncio.gather(replies, return_exceptions=True)
+
+    def _make_turn(self, turn_request: dict, connection: TurnConnection) -> Turn:
         effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
         tier_candidates = resolve_service_tier_candidates(
             turn_request.get("service_tier"),
@@ -211,7 +249,7 @@ class Pool(PoolAdmission, PoolCatalog):
                 record_start(self.config, request_id, attempt_id, binding, self.app.process.pid)
             await connection.confirm_start(attempt_id, binding)
 
-        turn = Turn(
+        return Turn(
             self.app,
             turn_request,
             connection.approve,
@@ -224,37 +262,16 @@ class Pool(PoolAdmission, PoolCatalog):
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )
-        if pending.withdrawn:
-            return turn.result(130, "turn_cancelled")
-        if self.stopping:
-            self._withdraw(pending)
-            return turn.result(TEMP_FAILURE_EXIT_CODE, "pool_draining")
-        replies = asyncio.create_task(connection.receive())
-        ready = pending.ready
-        self._waiting[ready] = turn.is_write
-        try:
-            self._admit_waiters()
-            await asyncio.wait((ready, replies, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
-            if pending.withdrawn:
-                return turn.result(130, "turn_cancelled")
-            if not (replies.done() or self.app.reader.done() or self.stopping):
-                return await self._execute_turn(turn, replies, key)
-            self._withdraw(pending)
-            if replies.done():
-                return turn.result(130, "turn_cancelled")
-            if self.app.reader.done():
-                return turn.result(TEMP_FAILURE_EXIT_CODE, "app_server_error", "Codex app-server closed its stream")
-            return turn.result(TEMP_FAILURE_EXIT_CODE, "pool_draining")
-        finally:
-            if not pending.withdrawn:
-                self._release_slot(ready)
-            if not replies.done():
-                replies.cancel()
-                await asyncio.gather(replies, return_exceptions=True)
 
     async def _execute_turn(
-        self, turn: Turn, replies: asyncio.Task, key: tuple[str, int] | None,
+        self, turn: Turn, replies: asyncio.Task, key: tuple[str, int] | None, pending: PendingTurn,
     ) -> dict | None:
+        if budget_deadline_expired(turn.budget):
+            turn.usage.started = time.monotonic()
+            if pending.identity and not pending.withdrawn:
+                with suppress(OSError):
+                    record_unstarted(self.config, pending.identity, self.pool_instance_id)
+            return turn.result(64, "budget_rejected", "Invalid or expired budget deadline")
         temporary = Path(turn.policy.turn_tmp) if turn.policy.turn_tmp else None
         if temporary is not None:
             try:
@@ -304,6 +321,8 @@ class Pool(PoolAdmission, PoolCatalog):
                         await asyncio.wait_for(self.changed.wait(), POOL_IDLE_POLL_SEC)
         finally:
             try:
+                self.stop()
+                await self._close_catalog_refresh()
                 if self._app_shutdown is not None:
                     await asyncio.shield(self._app_shutdown)
                 else:

@@ -2,11 +2,12 @@
 
 import asyncio
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import shutil
 import time
 
-from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding, StopConfirmation
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._stops import record_stop, record_unstarted
@@ -27,6 +28,14 @@ class PendingTurn:
     ready: asyncio.Future
     identity: AttemptIdentity | None = None
     withdrawn: bool = False
+
+
+def budget_deadline_expired(budget: BudgetEnvelope | None, *, now: float | None = None) -> bool:
+    if budget is None or budget.deadline_ts is None:
+        return False
+    deadline = budget.deadline_ts
+    return (type(deadline) not in (int, float) or not math.isfinite(deadline)
+            or (time.time() if now is None else now) >= deadline)
 
 
 def _cleanup_turn_tmp(temporary: Path | None, stopped: bool, result: dict | None) -> None:
@@ -101,6 +110,18 @@ class PoolAdmission:
         if pending.identity is None:
             return StopConfirmation(False, "binding_unknown")
         return record_unstarted(self.config, pending.identity, self.pool_instance_id)
+
+    def _pending_result(self, pending: PendingTurn, replies: asyncio.Task, turn: Turn) -> dict | None:
+        if pending.withdrawn:
+            return turn.result(130, "turn_cancelled")
+        if not (replies.done() or self.app.reader.done() or self.stopping):
+            return None
+        self._withdraw(pending)
+        if replies.done():
+            return turn.result(130, "turn_cancelled")
+        if self.app.reader.done():
+            return turn.result(TEMP_FAILURE_EXIT_CODE, "app_server_error", "Codex app-server closed its stream")
+        return turn.result(TEMP_FAILURE_EXIT_CODE, "pool_draining")
 
     def _interrupt_pending(self, request: dict, entry: PendingTurn) -> StopConfirmation:
         if (request["action"] != "interrupt" or not entry.identity or entry.withdrawn

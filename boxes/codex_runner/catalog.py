@@ -1,7 +1,7 @@
 """Model tier decoding and the pool's catalog cache."""
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 import time
 
@@ -63,6 +63,7 @@ class PoolCatalog:
         self.catalog_refresh_ttl_sec = MODEL_CATALOG_REFRESH_TTL_SEC
         self.fallback_ttl_sec = SERVICE_TIER_FALLBACK_TTL_SEC
         self._catalog_lock = asyncio.Lock()
+        self._catalog_refresh_task: asyncio.Task[None] | None = None
         self._catalog_loaded = False
         self._catalog_loaded_at = 0.0
         self._catalog_cold_retry_done = False
@@ -94,7 +95,10 @@ class PoolCatalog:
         if self._catalog_unsupported:
             return False
         current = time.monotonic() if now is None else now
-        if self._last_catalog_attempt and (current - self._last_catalog_attempt) < self.catalog_retry_cooldown_sec:
+        # Cooldown prevents another fetch but callers can still join this one.
+        refreshing = self._catalog_refresh_task is not None and not self._catalog_refresh_task.done()
+        if (not refreshing and self._last_catalog_attempt
+                and current - self._last_catalog_attempt < self.catalog_retry_cooldown_sec):
             return False
         if not self._catalog_loaded:
             return True
@@ -152,10 +156,27 @@ class PoolCatalog:
             cursor = next_cursor
         return merged, default_model, complete
 
-    async def _ensure_model_catalog(self, *, effective_model: str | None = None) -> None:
+    async def _ensure_model_catalog(
+        self, *, effective_model: str | None = None,
+        abort_wait: Callable[[asyncio.Task[None]], Awaitable[None]] | None = None,
+    ) -> None:
         if not self._catalog_needs_refresh(effective_model):
             return
-        await self._refresh_model_catalog(effective_model=effective_model)
+        task = self._catalog_refresh_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._refresh_model_catalog(effective_model=effective_model))
+            self._catalog_refresh_task = task
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        if abort_wait is None:
+            await asyncio.shield(task)
+        else:
+            await abort_wait(task)
+
+    async def _close_catalog_refresh(self) -> None:
+        task = self._catalog_refresh_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _refresh_model_catalog(self, *, effective_model: str | None = None) -> None:
         async with self._catalog_lock:

@@ -1,23 +1,128 @@
 """Model catalog refresh and service tier fallback contracts."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner.app_server import RpcRejected
-from boxes.codex_runner.daemon import Pool, parse_model_catalog
+from boxes.codex_runner.daemon import Pool, TurnConnection, parse_model_catalog
 from boxes.codex_runner.home import inherited_effort, inherited_model, prepare_home
 from boxes.codex_runner.turn import (
     normalize_service_tier, resolve_service_tier_candidates, should_fallback_service_tier,
     was_service_tier_silently_dropped,
 )
 from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS, MODEL_CATALOG_TIMEOUT_SEC
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
+
+
+class CatalogCancellationTests(LiveRunnerTestBase):
+    subprocess_app_server = False
+
+    def setUp(self):
+        super().setUp()
+        self.refreshing = Event()
+        self.release = asyncio.Event()
+        self.listening = [Event(), Event()]
+        self.connections = []
+        self.calls = []
+        refresh = Pool._refresh_model_catalog
+        receive = TurnConnection.receive
+
+        async def observe(connection):
+            self.connections.append(connection)
+            self.listening[len(self.connections) - 1].set()
+            return await receive(connection)
+
+        async def degraded(pool, *, effective_model=None):
+            if pool._catalog_loaded:
+                return await refresh(pool, effective_model=effective_model)
+            self.pool = pool
+            pool._catalog_loaded = True
+            pool._catalog_loaded_at = time.monotonic() - pool.catalog_refresh_ttl_sec
+            call = pool.app.call
+
+            async def delayed(method, params, timeout=None):
+                self.calls.append(method)
+                if method == "model/list":
+                    self.refreshing.set()
+                    await self.release.wait()
+                    return _catalog_response("fast")
+                return await call(method, params, timeout=timeout)
+
+            pool.app.call = delayed
+
+        self.enterContext(patch.object(Pool, "_refresh_model_catalog", degraded))
+        self.enterContext(patch.object(TurnConnection, "receive", observe))
+        self.executor = self.enterContext(ThreadPoolExecutor(max_workers=2))
+        self.addCleanup(self.socket_loop.loop.call_soon_threadsafe, self.release.set)
+        self.cancel = Event()
+        self.identity = AttemptIdentity("request", "one", "job", 1)
+        request = replace(self.request, lease_id="job", generation=1, cancel_check=self.cancel.is_set,
+                          budget=BudgetEnvelope(attempt_id="one"))
+        self.first = self.executor.submit(self.runner.run_turn, request, request_id="request")
+        self.assertTrue(self.refreshing.wait(2))
+        self.assertTrue(self.listening[0].wait(2))
+
+    def assert_withdrawn(self, status=130, reason="turn_cancelled"):
+        result = self.first.result(2)
+        self.assertEqual((result.exit_code, result.reason), (status, reason), result)
+        self.assertFalse(result.start_unknown)
+        self.assertEqual(result.started_attempt_ids, ())
+        stop = self.runner.recorded_stop("request", "one", "job", 1, self.pool.pool_instance_id, None, None)
+        self.assertTrue(stop.proves_unstarted(self.identity), stop)
+        self.assertEqual(self.calls, ["model/list"])
+        self.assertFalse(self.pool._waiting or self.pool._slots)
+
+    def test_client_cancel_leaves_shared_refresh_running(self):
+        second = self.executor.submit(self.runner.run_turn, self.request)
+        self.assertTrue(self.listening[1].wait(2))
+        self.cancel.set()
+        self.assert_withdrawn()
+        self.assertFalse(self.pool._catalog_refresh_task.done())
+        self.socket_loop.loop.call_soon_threadsafe(self.release.set)
+        self.assertTrue(second.result(2).ok)
+        self.assertEqual(self.calls.count("model/list"), 1)
+        self.assertEqual(self.calls.count("turn/start"), 1)
+        self.assertEqual(len(self.connections), 2)
+        self.assertFalse(self.pool._catalog_waiters)
+
+    def test_connection_eof(self):
+        self.socket_loop.loop.call_soon_threadsafe(self.connections[0].reader.feed_eof)
+        self.assert_withdrawn()
+
+    def test_app_server_eof(self):
+        self.socket_loop.loop.call_soon_threadsafe(self.pool.app.stdout.feed_eof)
+        self.assert_withdrawn(75, "app_server_error")
+
+    def test_interrupt_pending_lease(self):
+        stop = self.runner.interrupt_turn(pool_instance_id=self.pool.pool_instance_id, lease_id="job",
+                                          generation=1, request_id="request", attempt_id="one")
+        self.assertTrue(stop.proves_unstarted(self.identity))
+        self.assert_withdrawn()
+
+    def test_drain_cancels_refresh(self):
+        self.socket_loop.loop.call_soon_threadsafe(self.pool.stop)
+        self.assert_withdrawn(75, "pool_draining")
+        self.transport.pools[self.config].result(2)
+        self.assertTrue(self.pool._catalog_refresh_task.cancelled())
+
+    def test_cancel_wins_when_refresh_also_completes(self):
+        def finish():
+            self.release.set()
+            self.connections[0].reader.feed_data(b'{"action":"cancel"}\n')
+
+        self.socket_loop.loop.call_soon_threadsafe(finish)
+        self.assert_withdrawn()
+        self.assertTrue(self.pool._catalog_refresh_task.done())
 
 
 class RunnerCatalogTests(LiveRunnerTestBase):

@@ -3,15 +3,97 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
+import time
 import unittest
 from unittest.mock import patch
 
+from boxes.codex_runner._admission import budget_deadline_expired
+from boxes.codex_runner.daemon import Pool
+from boxes.codex_runner.turn import Turn
+from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.guard_contract import RpcApprovalDecision
-from contracts.ports.runner_contract import BudgetEnvelope
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
 class RunnerDeadlineTests(LiveRunnerTestBase):
+    def test_deadline_boundary_and_invalid_values(self):
+        self.assertFalse(budget_deadline_expired(None))
+        self.assertFalse(budget_deadline_expired(BudgetEnvelope()))
+        self.assertFalse(budget_deadline_expired(BudgetEnvelope(deadline_ts=2), now=1))
+        for value in (1, False, "2", float("nan"), float("inf")):
+            self.assertTrue(budget_deadline_expired(BudgetEnvelope(deadline_ts=value), now=1))
+
+    def test_queued_expiry_skips_stalled_open_and_releases_write_slot(self):
+        limits = replace(get_pool_policy(), max_active_write_turns=1)
+        self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
+        queued = [Event(), Event()]
+        admit = Pool._admit_waiters
+
+        def notify(pool):
+            admit(pool)
+            if pool._waiting:
+                queued[len(pool._waiting) - 1].set()
+
+        self.enterContext(patch.object(Pool, "_admit_waiters", notify))
+        write = replace(self.request, sandbox="worktree", role="worker")
+        first = replace(write, prompt="Idle turn", lease_id="first", generation=1, timeout_sec=6)
+        stalled = self.path / "stall-open"
+        stalled.mkdir()
+        identity = AttemptIdentity("queued", "one", "second", 1)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            active = executor.submit(self.runner.run_turn, first)
+            binding = self.wait_binding("first")
+            deadline = time.time() + 60
+            second = replace(write, cwd=str(stalled), lease_id="second", generation=1, timeout_sec=3,
+                             budget=BudgetEnvelope(attempt_id="one", deadline_ts=deadline))
+            expired_root = self.path / "expired-turns"
+            with patch.object(self.runner, "turn_tmp_root", expired_root):
+                expired = executor.submit(self.runner.run_turn, second, request_id="queued")
+                self.assertTrue(queued[0].wait(2))
+            successor = executor.submit(self.runner.run_turn, write)
+            self.assertTrue(queued[1].wait(2))
+            with patch("time.time", return_value=deadline):
+                self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
+                active.result(2)
+                result = expired.result(2)
+                self.assertEqual((result.exit_code, result.reason), (64, "budget_rejected"))
+                self.assertEqual(result.started_attempt_ids, ())
+                self.assertFalse(result.start_unknown or result.can_retry_salvage)
+                self.assertFalse(expired_root.exists())
+                stop = self.runner.recorded_stop("queued", "one", "second", 1, result.pool_instance_id, None, None)
+                self.assertTrue(stop.proves_unstarted(identity))
+                self.assertTrue(successor.result(2).ok)
+        self.assertNotIn(str(stalled), [entry["cwd"] for entry in self.log("thread/start")])
+
+    def test_resume_deadline_checked_before_and_after_rpc(self):
+        deadline = time.time() + 60
+        request = replace(self.request, session_id="existing",
+                          budget=BudgetEnvelope(attempt_id="one", deadline_ts=deadline))
+        pools = []
+        execute = Pool._execute_turn
+
+        async def capture(pool, *args):
+            pools.append(pool)
+            return await execute(pool, *args)
+
+        self.enterContext(patch.object(Pool, "_execute_turn", capture))
+        with patch("time.time", return_value=deadline):
+            expired = self.runner.run_turn(request)
+        self.assertEqual((expired.exit_code, expired.reason), (64, "budget_rejected"))
+        self.assertFalse(self.log("thread/resume") or self.log("thread/unsubscribe") or pools[0].app.routes)
+        open_thread = Turn.open_thread
+        with patch("time.time", return_value=deadline - 1) as clock:
+            async def resume(turn, params):
+                clock.return_value = deadline
+                return await open_thread(turn, params)
+
+            with patch.object(Turn, "open_thread", resume):
+                during = self.runner.run_turn(request)
+        self.assertEqual((during.exit_code, during.reason), (64, "budget_rejected"))
+        self.assertEqual(len(self.log("thread/resume")), 1)
+        self.assertFalse(self.log("turn/start") or pools[0].app.routes)
+
     def test_cancel_receipt_deadline_preserves_confirmed_start_and_reports_pending_cleanup(self) -> None:
         cancelled = Event()
         bindings = []
