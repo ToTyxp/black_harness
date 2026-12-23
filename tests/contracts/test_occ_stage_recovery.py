@@ -6,33 +6,17 @@ from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
-from tests.contracts._occ_test_base import OccTestBase, complete
+from tests.contracts._occ_test_base import OccTestBase, complete, interrupt_at_staged_ref, interrupt_reverify_stage
 from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
-    def interrupt_at_staged_ref(self, staged_ref):
-        publish = _git.publish_ref
-
-        def interrupt(repo, ref, oid):
-            publish(repo, ref, oid)
-            if ref == staged_ref:
-                raise KeyboardInterrupt
-
-        return patch.object(_git, "publish_ref", side_effect=interrupt)
-
-    def interrupt_reverify_stage(self, engine, sid):
-        staged_ref = _git.staged_ref("batch", sid)
-        with self.interrupt_at_staged_ref(staged_ref), self.assertRaises(KeyboardInterrupt):
-            engine.reverify_slice(self.repo, "batch", sid, auto_stage=True, expect_round=1)
-        return staged_ref
-
     def test_reverify_finishes_pending_stage_without_dispatch_or_verification(self):
         dispatch = Mock(side_effect=self.edit_worker)
         engine = WorktreeOccEngine(dispatch)
         run = self.init(engine, "resume")
         staged_ref = _git.staged_ref("batch", "resume")
-        with self.interrupt_at_staged_ref(staged_ref), self.assertRaises(KeyboardInterrupt):
+        with interrupt_at_staged_ref(staged_ref), self.assertRaises(KeyboardInterrupt):
             engine.run_slice(self.repo, "batch", "resume", auto_stage=True)
         pending = engine.status(self.repo, "batch")["run"]["slices"]["resume"]
         oid = pending["pending_stage"]
@@ -62,7 +46,7 @@ class OccStageRecoveryExam(OccTestBase):
         first = engine.run_slice(self.repo, "batch", "resume")
         self.assertTrue(first["ok"], first)
         oid = first["pinned_oid"]
-        staged_ref = self.interrupt_reverify_stage(engine, "resume")
+        staged_ref = interrupt_reverify_stage(self, engine, "resume")
         pending = state.run("batch")["slices"]["resume"]
         self.assertEqual(pending["pending_stage"], oid)
         self.assertIsNone(pending["staged_oid"])
@@ -99,7 +83,7 @@ class OccStageRecoveryExam(OccTestBase):
         worker_wt = Path(run["slices"]["second"]["wt_real"])
         self.run_and_stage(engine, "first")
         self.assertTrue(engine.run_slice(self.repo, "batch", "second")["ok"])
-        self.interrupt_reverify_stage(engine, "second")
+        interrupt_reverify_stage(self, engine, "second")
         resumed = engine.reverify_slice(self.repo, "batch", "second", auto_stage=True)
         self.assertTrue(resumed["resumed_pending_stage"])
         self.assertEqual(_git.head(worker_wt), self.base)

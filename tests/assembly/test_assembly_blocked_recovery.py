@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
-from tests.assembly.test_assembly_branch_review import review_for_merge
+from tests.assembly._assembly_test_base import review_for_merge
 
 
 class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):

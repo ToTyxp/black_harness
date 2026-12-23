@@ -17,22 +17,10 @@ from boxes.worktree_occ import _delivery, _git, _merge, _verify
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.policies.review_policy import get_review_policy
 from scripts.checks import check_review_ssot
-from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
-from tests.assembly.fixtures import commit, git
-from tests.assembly.test_assembly_branch_review import ISSUES, PASS
+from tests.assembly._assembly_test_base import ISSUES, PASS, REPO_ROOT, RuntimeTestBase
+from tests.assembly.fixtures import LEFT, RIGHT, TRUNK, change, commit, git
 from tests.contracts import _occ_test_base
 from vocab import BbxError
-
-
-TRUNK = "feat/tree"
-LEFT = "feat/tree--left"
-RIGHT = "feat/tree--right"
-
-
-def change(checkout, name, content="delivered\n"):
-    (checkout / name).write_text(content, encoding="utf-8")
-    git(checkout, "add", "--", name)
-    return commit(checkout, "-m", f"Update {name}")
 
 
 class PlanTreeReviewTests(RuntimeTestBase):

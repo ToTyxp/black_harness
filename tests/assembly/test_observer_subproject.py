@@ -15,9 +15,8 @@ from boxes.codex_runner.transport import new_socket_path, remove_socket
 from boxes.codex_runner.wire import STATE, decode, encode
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.runner_contract import StopConfirmation, TurnResult
-from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
-from tests.assembly.test_assembly_branch_review import review_for_merge
-from tests.assembly.test_wave_a_plan_tree_review2 import change
+from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
+from tests.assembly.fixtures import change
 from tests.contracts._occ_test_base import complete
 
 

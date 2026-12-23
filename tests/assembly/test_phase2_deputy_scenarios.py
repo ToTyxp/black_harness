@@ -13,10 +13,8 @@ from assembly.runtime_hook import handle_pre_tool_use
 from boxes.worktree_occ import _verify
 from contracts.cli.cli_contract import mcp_args_to_cli_argv
 from contracts.ports.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
-from tests.assembly._assembly_test_base import RuntimeTestBase
-from tests.assembly.fixtures import git
-from tests.assembly.test_assembly_branch_review import ISSUES, PASS
-from tests.assembly.test_wave_a_plan_tree_review2 import change
+from tests.assembly._assembly_test_base import ISSUES, PASS, RuntimeTestBase
+from tests.assembly.fixtures import change, git
 from vocab import BbxError
 
 

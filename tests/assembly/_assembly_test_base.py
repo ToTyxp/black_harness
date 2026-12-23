@@ -21,11 +21,70 @@ from assembly.runtime_hook import main as hook_main
 from boxes.codex_runner import CodexRunner
 from boxes.codex_runner.transport import SOCKET_NAME
 from boxes.codex_runner.wire import STATE
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.ports.runner_contract import TurnResult
 from tests.assembly.fixtures import LoopbackListener, init_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
 SHARED_RELEASE_DIR_ENV = "BBX_TEST_SHARED_RELEASE_DIR"
 _SNAPSHOT_SHA = "a" * 40
+
+
+def fake_runtime(releases, tag, *, version=CLI_CONTRACT_VERSION):
+    root = releases / (tag * 40) / "bbx-runtime"
+    target = root / "bin" / "bbx"
+    target.parent.mkdir(parents=True)
+    (root / "contracts" / "cli").mkdir(parents=True)
+    (root / "contracts" / "cli" / "cli_contract.py").write_text(f"CLI_CONTRACT_VERSION = {version!r}\n", encoding="utf-8")
+    target.write_text(
+        '''import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+assert os.environ["BBX_OUTPUT_PROFILE"] == "mcp"
+argv = sys.argv[1:]
+prompt = next((arg.removeprefix("--prompt-text=") for arg in argv if arg.startswith("--prompt-text=")), "")
+markers = Path(os.environ["BBX_TEST_MARKERS"])
+receipt = markers / "receipt.json"
+if receipt.exists():
+    sys.stdout.buffer.write(receipt.read_bytes())
+    sys.exit(7 if "--stats" in argv else 0)
+if prompt.startswith("long"):
+    if prompt.startswith("long-stubborn"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    subprocess.Popen([sys.executable, "-B", "-c", """
+import fcntl, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(sys.argv[1], 'w') as marker:
+    fcntl.flock(marker, fcntl.LOCK_EX)
+    marker.write(str(os.getpid()))
+    marker.flush()
+    time.sleep(60)
+""", str(markers / f"{prompt}.grandchild")])
+if prompt.startswith(("hold-", "long")):
+    (markers / f"{prompt}.pid").write_text(str(os.getpid()))
+    release = markers / f"{prompt}.release"
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline and not release.exists():
+        time.sleep(0.02)
+if "--prompt-text=huge" in argv:
+    sys.stdout.write("x" * 1_200_000)
+    sys.exit(19)
+if "--prompt-text=diagnostic" in argv:
+    sys.stderr.write("y" * 1_200_000)
+    sys.exit(19)
+stdin = sys.stdin.read()
+print(json.dumps({"ok": "--stats" not in argv, "argv": argv, "stdin": stdin, "snapshot": __file__}))
+sys.exit(7 if "--stats" in argv else 0)
+''', encoding="utf-8",
+    )
+    return target
 
 
 def _cleanup_tmp(scratch: TemporaryDirectory) -> None:
@@ -130,6 +189,29 @@ class RuntimeTestBase(unittest.TestCase):
         code, out = self._local_hook(rt, "PreToolUse", json.dumps(payload))
         self.assertEqual(code, 0, out)
         return json.loads(out)
+
+
+PASS = TurnResult(True, 0, raw_text=json.dumps({
+    "verdict": "PASS", "intent_aligned": True, "problem_summary": "Verified pinned checkout",
+    "issues": [], "assumptions": [], "open_items": [],
+}))
+ISSUES = TurnResult(True, 0, raw_text=json.dumps({
+    "verdict": "ISSUES_FOUND", "intent_aligned": False, "problem_summary": "Incomplete delivery",
+    "issues": [{"severity": "P1", "title": "Missing output", "location": "feature.txt", "fix": "Add output"}],
+    "assumptions": [], "open_items": [],
+}))
+
+
+def review_for_merge(case: RuntimeTestBase, repo: Path, branch: str, verified_sha: str) -> dict:
+    """Run the frozen gate and archive an aligned model response for the expected tip."""
+    with (patch("tempfile.tempdir", str(case.tmp)),
+          patch.object(case.runtime.runner, "run_turn", return_value=PASS) as reviewer):
+        review = case._local_bbx(case.runtime, "review", str(repo), "--branch", branch)
+        reviewer.assert_called_once()
+    case.assertTrue(review["frozen_objective_reviewed"])
+    case.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
+                     ("PASS", True, verified_sha))
+    return review
 
 
 class AssemblyTestBase(RuntimeTestBase):

@@ -660,6 +660,32 @@ from ._common import Finding
         self.assertCountEqual([(issue.file, issue.line) for issue in check_box_boundaries.scan_repository(root)],
                               [("scripts/checks/check_example.py", line) for line in (1, 2, 3, 4, 6)])
 
+    def test_test_leaves_cannot_be_imported_by_any_module(self):
+        root = self._boundary_root()
+        directory = root / "tests/contracts"
+        directory.mkdir(parents=True)
+        source = """import tests.assembly.test_example
+from tests.contracts.test_example import helper
+from . import test_example as example
+import importlib
+importlib.import_module("tests.contracts.test_example")
+from importlib import import_module as load
+load("tests.assembly.test_example")
+from tests.contracts import _occ_test_base
+from tests.assembly.fixtures import change
+"""
+        for name in ("test_consumer.py", "_support.py"):
+            (directory / name).write_text(source, encoding="utf-8")
+        (root / "tool.py").write_text("from tests.assembly import test_example as example\n", encoding="utf-8")
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual(
+            [(issue.file, issue.line) for issue in issues],
+            [("tool.py", 1)] + [(f"tests/contracts/{name}", line)
+                                for name in ("test_consumer.py", "_support.py") for line in (1, 2, 3, 5, 7)],
+        )
+        for issue in issues:
+            self.assertIn("forbidden test leaf import", issue.invariant)
+
     def test_box_import_graph_resolves_package_members_individually(self) -> None:
         root = self._boundary_root()
         box = root / "boxes/alpha"

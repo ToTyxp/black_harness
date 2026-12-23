@@ -11,31 +11,9 @@ from unittest.mock import patch
 
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
+from tests.assembly._assembly_test_base import ISSUES, PASS
 from tests.assembly.fixtures import commit, git, ledger_rows
 from tests.contracts._occ_test_base import complete
-
-
-PASS = TurnResult(True, 0, raw_text=json.dumps({
-    "verdict": "PASS", "intent_aligned": True, "problem_summary": "Verified pinned checkout",
-    "issues": [], "assumptions": [], "open_items": [],
-}))
-ISSUES = TurnResult(True, 0, raw_text=json.dumps({
-    "verdict": "ISSUES_FOUND", "intent_aligned": False, "problem_summary": "Incomplete delivery",
-    "issues": [{"severity": "P1", "title": "Missing output", "location": "feature.txt", "fix": "Add output"}],
-    "assumptions": [], "open_items": [],
-}))
-
-
-def review_for_merge(case: _assembly_test_base.RuntimeTestBase, repo: Path, branch: str, verified_sha: str) -> dict:
-    """Run the frozen gate and archive an aligned model response for the expected tip."""
-    with (patch("tempfile.tempdir", str(case.tmp)),
-          patch.object(case.runtime.runner, "run_turn", return_value=PASS) as reviewer):
-        review = case._local_bbx(case.runtime, "review", str(repo), "--branch", branch)
-        reviewer.assert_called_once()
-    case.assertTrue(review["frozen_objective_reviewed"])
-    case.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
-                     ("PASS", True, verified_sha))
-    return review
 
 
 class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):

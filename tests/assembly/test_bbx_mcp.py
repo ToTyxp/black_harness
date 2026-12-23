@@ -15,11 +15,10 @@ from unittest.mock import Mock, patch
 from assembly import bbx_mcp
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
-from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase
+from tests.assembly._assembly_test_base import BRIDGE, REPO_ROOT, RuntimeTestBase, fake_runtime
 from tests.assembly.fixtures import init_repo, mcp_session
 
 
-BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
 CHILD_CLEANUP_TIMEOUT_SEC = bbx_mcp.MCP_CHILD_TERM_GRACE_SEC + 2
 
 
@@ -73,7 +72,7 @@ class StdioMcpTests(unittest.TestCase):
     def setUpClass(cls):
         super().setUpClass()
         scratch = cls.enterClassContext(TemporaryDirectory(prefix="bbx-mcp-runtime-"))
-        cls.default_runtime = cls.fake_runtime(Path(scratch).resolve(), "a")
+        cls.default_runtime = fake_runtime(Path(scratch).resolve(), "a")
 
     def setUp(self):
         scratch = TemporaryDirectory(prefix="bbx-mcp-")
@@ -82,62 +81,6 @@ class StdioMcpTests(unittest.TestCase):
         self.env = {**os.environ, "BBX_TEST_MARKERS": str(self.root)}
         self.releases = self.root / "custom-releases"
         self.runtime_env = {**self.env, "BBX_RUNTIME_BIN": str(self.default_runtime)}
-
-    @staticmethod
-    def fake_runtime(releases, tag, *, version=CLI_CONTRACT_VERSION):
-        root = releases / (tag * 40) / "bbx-runtime"
-        target = root / "bin" / "bbx"
-        target.parent.mkdir(parents=True)
-        (root / "contracts" / "cli").mkdir(parents=True)
-        (root / "contracts" / "cli" / "cli_contract.py").write_text(f"CLI_CONTRACT_VERSION = {version!r}\n", encoding="utf-8")
-        target.write_text(
-            '''import json
-import os
-from pathlib import Path
-import shutil
-import signal
-import subprocess
-import sys
-import time
-
-assert os.environ["BBX_OUTPUT_PROFILE"] == "mcp"
-argv = sys.argv[1:]
-prompt = next((arg.removeprefix("--prompt-text=") for arg in argv if arg.startswith("--prompt-text=")), "")
-markers = Path(os.environ["BBX_TEST_MARKERS"])
-receipt = markers / "receipt.json"
-if receipt.exists():
-    sys.stdout.buffer.write(receipt.read_bytes())
-    sys.exit(7 if "--stats" in argv else 0)
-if prompt.startswith("long"):
-    if prompt.startswith("long-stubborn"):
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    subprocess.Popen([sys.executable, "-B", "-c", """
-import fcntl, os, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-with open(sys.argv[1], 'w') as marker:
-    fcntl.flock(marker, fcntl.LOCK_EX)
-    marker.write(str(os.getpid()))
-    marker.flush()
-    time.sleep(60)
-""", str(markers / f"{prompt}.grandchild")])
-if prompt.startswith(("hold-", "long")):
-    (markers / f"{prompt}.pid").write_text(str(os.getpid()))
-    release = markers / f"{prompt}.release"
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline and not release.exists():
-        time.sleep(0.02)
-if "--prompt-text=huge" in argv:
-    sys.stdout.write("x" * 1_200_000)
-    sys.exit(19)
-if "--prompt-text=diagnostic" in argv:
-    sys.stderr.write("y" * 1_200_000)
-    sys.exit(19)
-stdin = sys.stdin.read()
-print(json.dumps({"ok": "--stats" not in argv, "argv": argv, "stdin": stdin, "snapshot": __file__}))
-sys.exit(7 if "--stats" in argv else 0)
-''', encoding="utf-8",
-        )
-        return target
 
     def use_snapshot(self, target):
         next_link = self.releases / "next"
@@ -489,9 +432,9 @@ sys.exit(7 if "--stats" in argv else 0)
         env = self.env.copy()
         env.pop("BBX_RUNTIME_BIN", None)
         self.releases = self.root / bridge
-        initial = self.fake_runtime(self.releases, "a", version=bridge)
-        incompatible = self.fake_runtime(self.releases, "b", version=runtime)
-        compatible = self.fake_runtime(self.releases, "c", version=bridge)
+        initial = fake_runtime(self.releases, "a", version=bridge)
+        incompatible = fake_runtime(self.releases, "b", version=runtime)
+        compatible = fake_runtime(self.releases, "c", version=bridge)
         self.use_snapshot(initial)
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
         entry.parent.mkdir()

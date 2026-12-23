@@ -8,9 +8,8 @@ import subprocess
 from unittest.mock import patch
 
 from contracts.ports.runner_contract import DeliverableItem, TurnRequest, TurnResult
-from tests.assembly._assembly_test_base import RuntimeTestBase
+from tests.assembly._assembly_test_base import ISSUES, PASS, RuntimeTestBase
 from tests.assembly.fixtures import commit, git
-from tests.assembly.test_assembly_branch_review import ISSUES, PASS
 
 
 class OccScenarios(RuntimeTestBase):

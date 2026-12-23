@@ -22,12 +22,11 @@ from contracts.ports.worktree_contract import (
     LeaseTicket, TicketBinding, WorktreeOccPort,
 )
 from scripts.checks import check_handoff_contracts
-from tests.assembly import test_bbx_mcp
-from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, release_snapshot
-from tests.assembly.fixtures import git, ledger_rows, mcp_session
-from tests.assembly.test_assembly_branch_review import ISSUES, PASS
-from tests.assembly.test_wave_a_plan_tree_review2 import LEFT, RIGHT, TRUNK, change
-from tests.contracts import test_codex_protocol_schema
+from tests.assembly._assembly_test_base import (
+    BRIDGE, ISSUES, PASS, REPO_ROOT, RuntimeTestBase, fake_runtime, release_snapshot,
+)
+from tests.assembly.fixtures import LEFT, RIGHT, TRUNK, change, git, ledger_rows, mcp_session
+from tests.contracts._codex_protocol import verify_codex_protocol_schemas
 from tests.contracts._occ_test_base import complete
 from vocab import BbxError
 
@@ -365,9 +364,9 @@ class WorkerAndTransportScenarios(_HandoffBase):
             "cli_contract.CLI_CONTRACT_VERSION = '12.0'\n"
             "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
         )
-        for entry, bridge, runtime in ((old_bridge, "12.0", "13.0"), (test_bbx_mcp.BRIDGE, "13.0", "12.0")):
+        for entry, bridge, runtime in ((old_bridge, "12.0", "13.0"), (BRIDGE, "13.0", "12.0")):
             with self.subTest(bridge=bridge, runtime=runtime):
-                binary = test_bbx_mcp.StdioMcpTests.fake_runtime(self.tmp / runtime, "b", version=runtime)
+                binary = fake_runtime(self.tmp / runtime, "b", version=runtime)
                 env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
                 with mcp_session(entry, env) as session:
                     session.call("bbx_submit", repo=str(self.repo), branch=TRUNK, request_id="once")
@@ -390,7 +389,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
                          [f"feature.txt:{i}" for i in range(1, 51)])
 
     def test_hi_s5_oversized_stdio_receipts_keep_evidence_and_fail_closed_on_overflow(self):
-        binary = test_bbx_mcp.StdioMcpTests.fake_runtime(self.tmp / "releases", "b")
+        binary = fake_runtime(self.tmp / "releases", "b")
         env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
         branch = {"branch": TRUNK}
         request_id = "retry-" + "x" * (8 * 1024)
@@ -409,7 +408,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
             ("exec", {"prompt_text": "inspect"}, {"head_drifted": True, "repo_head_sha": tip, "out": "/output"}),
             ("wait", branch, {"state": "ABSORBED", "landed_oid": landing, "request_id": request_id}),
         ]
-        with mcp_session(test_bbx_mcp.BRIDGE, env) as session:
+        with mcp_session(BRIDGE, env) as session:
             def transmit(command, args, receipt, *, incomplete):
                 self.assertGreater(len(json.dumps(receipt)), 1 << 20)
                 frame = encode_cli_receipt(receipt, "mcp")
@@ -560,7 +559,7 @@ class StatusAndReleaseScenarios(_HandoffBase):
 
     def test_hi_s8_codex_requests_notifications_and_responses_match_both_exports(self):
         # Use the same live app-server schema exports and wire exchange as the contract exam.
-        test_codex_protocol_schema.CodexProtocolSchemaTest("test_protocol").debug()
+        verify_codex_protocol_schemas(self)
 
     def test_hi_s8_handoff_fence_accepts_repository_and_identifies_four_violations(self):
         # Time the first scan in a fresh interpreter, excluding interpreter startup.

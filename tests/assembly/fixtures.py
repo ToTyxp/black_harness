@@ -23,6 +23,17 @@ def commit(repo: Path, *args: str) -> str:
     return git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
+TRUNK = "feat/tree"
+LEFT = "feat/tree--left"
+RIGHT = "feat/tree--right"
+
+
+def change(checkout, name, content="delivered\n"):
+    (checkout / name).write_text(content, encoding="utf-8")
+    git(checkout, "add", "--", name)
+    return commit(checkout, "-m", f"Update {name}")
+
+
 def _seed_repo(path: Path, files: tuple[tuple[str, str], ...]) -> str:
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-b", "main", "--template=")

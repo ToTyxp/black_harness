@@ -14,7 +14,7 @@ from assembly.bbx_cli import main as bbx_main
 from contracts.ports.runner_contract import TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import commit, git, ledger_rows
-from tests.assembly.test_assembly_branch_review import ISSUES, PASS
+from tests.assembly._assembly_test_base import ISSUES, PASS
 from tests.contracts._occ_test_base import complete
 
 

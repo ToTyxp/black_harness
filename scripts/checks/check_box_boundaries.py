@@ -133,6 +133,19 @@ def _box_findings(imports):
                           "break the module dependency cycle")
 
 
+TEST_LEAF = re.compile(r"tests\.[^.]+\.test_[^.]*")
+
+
+class _ImportTargets:
+    """Expand package members even when the referenced test file is absent."""
+
+    def __contains__(self, module):
+        return module in RETIRED_MODULES or TEST_LEAF.fullmatch(module) is not None
+
+
+IMPORT_TARGETS = _ImportTargets()
+
+
 def _python_imports(
     source: str, rel: Path, offset: int, findings: list[Finding], box_imports
 ) -> Iterator[tuple[str, int]]:
@@ -146,16 +159,15 @@ def _python_imports(
         return
 
     nodes = tuple(ast.walk(tree))
-    if rel.parts[0] in LAYERS or _is_leaf_check(rel):
-        aliases = call_aliases(nodes)
-        for call in nodes:
-            if isinstance(call, ast.Call):
-                for module in dynamic_modules(rel.parts, call, call_name(call.func, aliases), RETIRED_MODULES):
-                    yield module, offset + call.lineno
+    aliases = call_aliases(nodes)
+    for call in nodes:
+        if isinstance(call, ast.Call):
+            for module in dynamic_modules(rel.parts, call, call_name(call.func, aliases), IMPORT_TARGETS):
+                yield module, offset + call.lineno
     if box_imports is not None:
         box_imports[rel] = list(_box_imports(tree))
     for node in nodes:
-        for module, lineno in resolve_import_module(rel.parts, node, RETIRED_MODULES):
+        for module, lineno in resolve_import_module(rel.parts, node, IMPORT_TARGETS):
             yield module, offset + lineno
 
 
@@ -229,6 +241,9 @@ def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box
                     filename, line, f"forbidden retired import {module!r}",
                     "remove the import of the retired module",
                 ))
+            elif TEST_LEAF.match(module):
+                findings.append(Finding(filename, line, f"forbidden test leaf import {module!r}",
+                                        "move shared fixtures to a non-test support module"))
             elif _is_leaf_check(rel) and _is_peer(module, rel):
                 findings.append(Finding(filename, line, f"forbidden peer check import {module!r}",
                                         "move shared helpers to scripts/checks/_common.py"))

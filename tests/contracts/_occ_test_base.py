@@ -18,6 +18,24 @@ DEFAULT_VERIFY_CMD = "test -f base.txt"
 _real_execute = _verify._execute
 
 
+def interrupt_at_staged_ref(staged_ref):
+    publish = _git.publish_ref
+
+    def interrupt(repo, ref, oid):
+        publish(repo, ref, oid)
+        if ref == staged_ref:
+            raise KeyboardInterrupt
+
+    return patch.object(_git, "publish_ref", side_effect=interrupt)
+
+
+def interrupt_reverify_stage(case, engine, sid):
+    staged_ref = _git.staged_ref("batch", sid)
+    with interrupt_at_staged_ref(staged_ref), case.assertRaises(KeyboardInterrupt):
+        engine.reverify_slice(case.repo, "batch", sid, auto_stage=True, expect_round=1)
+    return staged_ref
+
+
 def command(repo, *args, check=True):
     return subprocess.run(["git", "-C", str(repo), *args], env=_git.git_env(),
                           capture_output=True, text=True, check=check)

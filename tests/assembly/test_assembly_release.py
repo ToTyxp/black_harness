@@ -10,8 +10,7 @@ from unittest.mock import patch
 
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from tests.assembly import _assembly_test_base
-from tests.assembly._assembly_test_base import REPO_ROOT
-from tests.assembly.test_assembly_branch_review import review_for_merge
+from tests.assembly._assembly_test_base import REPO_ROOT, review_for_merge
 from vocab import BbxError
 
 

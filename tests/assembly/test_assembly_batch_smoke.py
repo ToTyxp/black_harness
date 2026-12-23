@@ -11,15 +11,10 @@ from contracts.ports.runner_contract import TurnRequest, TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
-from tests.contracts import test_occ_stage_recovery
-from tests.contracts._occ_test_base import complete
+from tests.contracts._occ_test_base import complete, interrupt_reverify_stage
 
 
 class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
-    # Reuse the contract exam's interruption at staged-ref publication.
-    interrupt_at_staged_ref = test_occ_stage_recovery.OccStageRecoveryExam.interrupt_at_staged_ref
-    interrupt_reverify_stage = test_occ_stage_recovery.OccStageRecoveryExam.interrupt_reverify_stage
-
     def setUp(self) -> None:
         super().setUp()
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
@@ -237,7 +232,7 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             )
             attempt = self._local_bbx(rt, "run", str(repo), "batch", "one")
 
-        staged_ref = self.interrupt_reverify_stage(rt.occ, "one")
+        staged_ref = interrupt_reverify_stage(self, rt.occ, "one")
         reverify = ("reverify", str(repo), "batch", "one", "--auto-stage", "--expect-round")
         stale = self._local_bbx(rt, *reverify, "1", expected_code=1)
         self.assertEqual((stale["phase"], stale["code"]), ("round", "ROUND_CONFLICT"))
