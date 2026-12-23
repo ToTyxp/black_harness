@@ -364,6 +364,50 @@ print(FactLedger(sys.argv[1]).append_event(event))
         self.assertEqual((summary.avg_tok_per_sec, summary.cache_hit_rate), (24.5, 0.75))
         self.assertEqual(self.ledger.summarize_recent(workspace="different").total_events, 0)
 
+    def test_cache_hit_rate_enforces_unit_interval_across_projection_summary_and_delegation(self):
+        other = {"tok_per_sec": 11, "elapsed_sec": 2, "parallel_speedup_ratio": 3.5}
+        for rate in (0, 0.0, 0.5, 1, 1.0):
+            with self.subTest(rate=rate):
+                metrics = {**other, "cache_hit_rate": rate}
+                projected = to_outbound_allowlist_record({"metrics": metrics})
+                self.assertEqual(projected["metrics"], metrics)
+                self.assertIs(type(projected["metrics"]["cache_hit_rate"]), type(rate))
+        for rate in (-0.01, 1.000001, 1.01, 3, True, False, float("nan"), float("inf")):
+            with self.subTest(rate=rate):
+                projected = to_outbound_allowlist_record({"metrics": {**other, "cache_hit_rate": rate}})
+                self.assertEqual(projected["metrics"], other)
+
+        def snapshot():
+            return {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                    for path in self.events.glob("*.jsonl")}
+
+        for rate in (3, 1.01):
+            with self.subTest(rate=rate):
+                workspace = str(self.root / str(rate))
+                self.ledger.append_event(FactEventInput(
+                    "codex_runner", "turn_preflight", 0, workspace=workspace,
+                    metrics={"tok_per_sec": 4.0, "cache_hit_rate": 0.5},
+                ))
+                metrics = {"tok_per_sec": 11.0, "cache_hit_rate": rate}
+                failed = self.ledger.append_event(FactEventInput(
+                    "codex_runner", "turn_failed", 1, workspace=workspace, is_anomaly=True,
+                    metrics=metrics,
+                ))
+                delegated = self.ledger.append_event(FactEventInput(
+                    "worktree_occ", "delegate_open", 0, metrics=metrics,
+                ))
+                before = snapshot()
+                stored = {row["event_id"]: row["metrics"] for data, _ in before.values()
+                          for row in map(json.loads, data.splitlines())}
+                self.assertEqual(stored[failed], metrics)
+                self.assertEqual(stored[delegated], {"tok_per_sec": 11.0})
+
+                summary = self.ledger.summarize_recent(workspace=workspace, limit=1)
+                self.assertEqual(snapshot(), before)
+                self.assertEqual((summary.total_events, summary.anomaly_count), (2, 1))
+                self.assertEqual((summary.avg_tok_per_sec, summary.cache_hit_rate), (7.5, 0.5))
+                self.assertEqual(summary.recent_anomalies[0]["metrics"], {"tok_per_sec": 11.0})
+
     def test_merge_projection_validates_full_commit_oids(self):
         sha = "Ab" * 32
         event = {

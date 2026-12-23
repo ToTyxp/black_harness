@@ -16,7 +16,12 @@ _COUNTERS = (
     "step_count", "batch_wall_ms", "critical_path_ms", "coordinator_wakeups",
     "auto_healed_slices", "loop_breakers_tripped",
 )
-_MEASUREMENTS = ("tok_per_sec", "cache_hit_rate", "elapsed_sec", "parallel_speedup_ratio")
+_MEASUREMENTS = {
+    "tok_per_sec": _MAX_INT,
+    "cache_hit_rate": 1,
+    "elapsed_sec": _MAX_INT,
+    "parallel_speedup_ratio": _MAX_INT,
+}
 _TIERS = frozenset(VALID_SERVICE_TIERS)
 _PROBE_ENUMS = {
     "requested_tier": _TIERS,
@@ -53,9 +58,9 @@ def _counters(values: Mapping, keys: tuple[str, ...]) -> dict:
 
 def _probe_metrics(values: Mapping) -> dict:
     result = _counters(values, _COUNTERS)
-    for key in _MEASUREMENTS:
+    for key, maximum in _MEASUREMENTS.items():
         value = values.get(key)
-        if type(value) in (int, float) and 0 <= value <= _MAX_INT:
+        if type(value) in (int, float) and 0 <= value <= maximum:
             result[key] = value
     for key, options in _PROBE_ENUMS.items():
         if value := enum_value(values.get(key), options, ""):
