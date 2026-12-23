@@ -436,6 +436,33 @@ class ReviewEngineExam(TestCase):
         synced = replace(review, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
         self.assertEqual(self.run_review(synced)[0]["review_mode"], "incremental")
 
+    def test_focus_text_never_widens_reusable_scope_while_blocking_sync_skip(self):
+        review = self.history(PASS, review_mode="trunk_final")
+        synced = replace(review, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        self.assertEqual(self.run_review(synced)[0]["review_mode"], "gate_only_skip")
+        for focus in (
+            "Check that users can complete checkout", "Verify entire frame",
+            "全案合流后补了薄接线", "无需全量复审，只查修复", "只核对“全量复审”按钮文案",
+            "full review", "请全量复审", "请审查全部变更",
+        ):
+            for snapshot in (review, synced):
+                with self.subTest(focus=focus, synced=snapshot.zero_overlap_sync_proven):
+                    self.runner.run_turn.reset_mock()
+                    receipt, _ = self.run_review(snapshot, focus=focus)
+                    self.assertEqual(receipt["review_mode"], "incremental")
+                    self.runner.run_turn.assert_called_once()
+                    prompt = self.prompt()
+                    self.assertEqual(prompt["scope"]["diff_range"], f"{PRIOR}..{HEAD}")
+                    self.assertEqual(prompt["objective"]["focus"], focus)
+
+        for change in (
+            {"reviews": ()}, {"plan_sha256": "other"}, {"contract_version": 3},
+            {"merged_children": (self.child(),), "merged_children_chain_valid": True},
+        ):
+            with self.subTest(change=change):
+                receipt, _ = self.run_review(replace(review, **change), focus="无需全量复审，只查修复")
+                self.assertEqual(receipt["review_mode"], "trunk_final")
+
     def test_incremental_requires_every_piece_of_prior_evidence(self):
         review = self.history(review_mode="trunk_final")
         last = review.reviews[-1]
@@ -453,8 +480,9 @@ class ReviewEngineExam(TestCase):
                 self.assertEqual(receipt["review_mode"], "trunk_final")
                 self.assertIsNone(receipt["prior_reviewed_sha"])
                 self.assertEqual(self.prompt()["scope"]["diff_range"], f"{changed.main_base_sha}...{HEAD}")
-        for focus in ("full review", "请全量复审"):
-            self.assertEqual(self.run_review(review, focus=focus)[0]["review_mode"], "trunk_final")
+        forced = choose_route(review, get_review_policy(), digest=None, frozen=True, prior=BLOCKED,
+                              focus="", extra_protect=(), full_suite_verified=True, force_full=True)
+        self.assertEqual(forced.mode.name, "trunk_final")
         Path(review.prior_review).write_text("{}", encoding="utf-8")
         self.assertEqual(self.run_review(review)[0]["review_mode"], "trunk_final")
 

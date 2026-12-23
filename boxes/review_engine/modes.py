@@ -1,7 +1,6 @@
 """Select the review scope from instance-local review and merge evidence."""
 
 from dataclasses import dataclass
-import re
 from typing import Any
 
 from contracts.policies.review_policy import ReviewModeSpec, ReviewPolicy
@@ -71,15 +70,6 @@ def _blocked(review: BranchReviewSnapshot, digest: str | None) -> bool:
     return False
 
 
-def _full_review_requested(focus: str) -> bool:
-    # Ordinary watchpoints supplement a delta review. Explicit full reviews widen it.
-    return bool(re.search(
-        r"\b(?:full|complete|entire|whole)\b|full_review|from scratch|review everything"
-        r"|全量|全面|完整复?审|全审|全案",
-        focus, re.I,
-    ))
-
-
 def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: str | None,
                  frozen: bool, prior: dict[str, Any] | None, focus: str,
                  extra_protect: tuple[str, ...], full_suite_verified: bool, force_full: bool = False) -> Route:
@@ -87,7 +77,7 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
     modes = policy.modes
     children = review.merged_children
     full = Route(modes["trunk_final"], children)
-    if (force_full or _full_review_requested(focus) or not frozen
+    if (force_full or not frozen
             or (review.plan_sha256 is not None and review.plan_sha256 != digest)):
         return full
 
