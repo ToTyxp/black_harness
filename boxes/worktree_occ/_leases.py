@@ -342,12 +342,13 @@ class LeaseKernel:
         deadline = monotonic() + timeout_sec
         while True:
             delegation = _records.require_active_branch(state, target)
+            instance_id = delegation.child_instance_id if delegation else _records.instance(state, target)
             expired = monotonic() >= deadline
             found = []
             for run in leases.runs(state):
                 if run["target_ref"] != target or "request" not in run:
                     continue
-                if delegation and run["instance_id"] != delegation.child_instance_id:
+                if run["instance_id"] != instance_id:
                     continue
                 for item in run["slices"].values():
                     if not (row := item.get("lease")):
@@ -376,6 +377,8 @@ class LeaseKernel:
                     if row.state == "ESCALATED":
                         with state.slice_transaction(row.run_id, row.slice_id):
                             run, item, _ = _load(state, row.run_id, row.slice_id, row.lease_id)
+                            if not delegation and _records.instance(state, target) != row.instance_id:
+                                raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
                             item["reported"] = True
                             leases.save_run(state, run)
                     return {"ok": row.state == "ABSORBED", **asdict(row)}

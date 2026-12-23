@@ -486,6 +486,62 @@ class LeaseAdmissionExam(_LeaseKernelBase):
         self.assertEqual(self.wait(key)["state"], "UNKNOWN")
 
 
+class LeaseWaitInstanceExam(_LeaseKernelBase):
+    def unread_failure(self):
+        batch = self.submit("old", spec("one"))
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
+        self.check_error("BRANCH_CONTRACT_CHANGED", self.job, batch.tickets[0].lease_id)
+        return batch
+
+    def check_reopened_branch(self, batch):
+        old, = batch.tickets
+        self.assertEqual(self.wait(), {"ok": True, "timed_out": False, "pending": []})
+        self.check_error("LEASE_NOT_FOUND", self.wait, old.lease_id)
+        self.assertEqual(self.submit("old", spec("one")), replace(batch, replayed=True))
+        new, = self.submit("new", spec("one")).tickets
+        self.assertNotEqual(new.instance_id, old.instance_id)
+        self.check_error("LEASE_NOT_FOUND", self.wait, old.lease_id, new.lease_id)
+        pending = {"ok": True, "timed_out": True, "pending": [new.lease_id]}
+        self.assertEqual(self.wait(), pending)
+        self.assertEqual(self.wait(new.lease_id), pending)
+        self.job(new.lease_id)
+        result = self.wait()
+        self.assertEqual((result["state"], result["lease_id"]), ("ABSORBED", new.lease_id))
+        self.assertNotIn("reported", self.repo_state.run(old.run_id)["slices"]["one"])
+
+    def test_wait_after_reset(self):
+        batch = self.unread_failure()
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="New"), reset=True)
+        self.check_reopened_branch(batch)
+
+    def test_wait_after_merge_cleanup_and_reopen(self):
+        batch = self.unread_failure()
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="New"))
+        self.check_reopened_branch(batch)
+
+    def test_wait_reports_same_instance_contract_failure_once(self):
+        old, = self.unread_failure().tickets
+        result = self.wait()
+        self.assertEqual((result["state"], result["detail"], result["lease_id"]),
+                         ("ESCALATED", "BRANCH_CONTRACT_CHANGED", old.lease_id))
+        self.assertTrue(self.repo_state.run(old.run_id)["slices"]["one"]["reported"])
+        self.assertEqual(self.wait()["pending"], [])
+
+    def test_reset_between_scan_and_transaction_keeps_failure_unread(self):
+        old, = self.unread_failure().tickets
+        transaction = State.slice_transaction
+
+        def reset_before_lock(state, run_id, slice_id):
+            self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="New"), reset=True)
+            return transaction(state, run_id, slice_id)
+
+        with patch.object(State, "slice_transaction", reset_before_lock):
+            self.check_error("BRANCH_INSTANCE_MISMATCH", self.wait)
+        self.assertNotIn("reported", self.repo_state.run(old.run_id)["slices"]["one"])
+
+
 class DelegatedLeaseExam(_LeaseKernelBase):
     def setUp(self):
         super().setUp()
