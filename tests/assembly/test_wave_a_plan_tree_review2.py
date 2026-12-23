@@ -328,7 +328,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
             commit(trunk, "-m", "Add feature files")
             for requested in (None, False, True):
                 with self.subTest(count=count, requested=requested):
-                    args = {"repo": str(self.repo), "branch": TRUNK, "focus": "full review"}
+                    self.cli("branch", "--branch", TRUNK, "--goal",
+                             f"Deliver {count} feature files with multi_agent={requested}", "--gate", "true")
+                    args = {"repo": str(self.repo), "branch": TRUNK}
                     if requested is not None:
                         args["multi_agent"] = requested
                     self.model.reset_mock()
@@ -375,7 +377,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
         change(trunk, "left.txt", "integrated\n")
         _, delta = self.semantic_review(TRUNK, "incremental")
         self.assertEqual(delta["scope"]["changed_files"], ["left.txt"])
-        _, full = self.semantic_review(TRUNK, "trunk_final", "--focus", "full review")
+        self.cli("branch", "--branch", TRUNK, "--goal", "Integrate both children with the updated contract",
+                 "--gate", "make check")
+        _, full = self.semantic_review(TRUNK, "trunk_final")
         self.assertEqual(full["scope"]["trunk_direct_commit_files"], ["contract.txt", "left.txt"])
         self.assertCountEqual(full["scope"]["changed_files"], ["contract.txt", "left.txt", "right.txt"])
 
@@ -385,7 +389,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.cli("merge-branch", LEFT, tip)
         _, initial = self.semantic_review(TRUNK, "trunk_final")
         self.assertEqual(initial["scope"]["changed_files"], ["feature.txt"])
-        blocked, _ = self.semantic_review(TRUNK, "trunk_final", "--focus", "full review", report=ISSUES)
+        self.cli("branch", "--branch", TRUNK, "--goal", "Deliver the merged feature", "--gate", "true")
+        blocked, _ = self.semantic_review(TRUNK, "trunk_final", report=ISSUES)
         retried, prompt = self.semantic_review(TRUNK, "incremental", report=ISSUES)
         self.assertEqual(prompt["scope"]["prior_review"], blocked["out_path"])
         self.assertEqual((retried["reviewed_sha"], retried["verdict"]), (tip, "ISSUES_FOUND"))
