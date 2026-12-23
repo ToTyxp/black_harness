@@ -26,7 +26,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 3. 多波次派工与自治恢复
 
-`bbx_submit` 从快照继承 `plan` 或 `goal`、`protect`、主控会话目录与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 与聚焦的 `verify_cmd`。单片用 `allow` 声明排他写范围 `X`，按需用 `read_pins` 固定读集，`context_refs` 只传仓库相对路径。重试必须同号原参，异参报 `REQUEST_CONFLICT`。
+`bbx_submit` 从快照继承 `plan` 或 `goal`、`protect`、主控会话目录与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 与聚焦的 `verify_cmd`（已锁定既有回归用例时直接复用同一完整测试标识）。单片用 `allow` 声明排他写范围 `X`，按需用 `read_pins` 固定读集，`context_refs` 只传仓库相对路径。重试必须同号原参，异参报 `REQUEST_CONFLICT`。
 
 单批至多 12 片。每条目标分支只设一名 `bbx_wait` 吸纳者。保存完整 `bbx_submit` 回执，断连后凭原票继续等。`bbx_wait` 传 `repo`、`branch`，可用 `lease_ids` 限定票据，`timeout_sec` 默认 240 秒。超时继续等，直到本波全部处置。
 
@@ -35,7 +35,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 按四步拆片与收口，一波合流后从同一分支的新 HEAD 派下一波。
 
 1. **Amdahl 止损**。改动全部落在同一紧耦合模块或函数环内，或仅做单模块微改时，保持 `N=1`。
-2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块交付先在 `Wave 0` 用单片冻结最小共享公开契约。两模块间存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。其余同波同门禁的独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片，在单分支内用 `jj` 共址的 `slices[]` 并行派发。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波。
+2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块交付先在 `Wave 0` 用单片冻结最小共享公开契约。两模块间存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。其余同波同门禁的独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片，可共进退时在单分支内用 `jj` 共址的 `slices[]` 合批派发。需独立发票或首票即触发下游时逐片提交。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波。
 3. **LPT 配平**。按估计耗时配平各批，把最重切片放在 `slices[0]`。
 4. **Reduce 整合**。`bbx_wait` 复核吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正，或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，始终遵守 `protect` 与 §4 的审查修复上限。
 
@@ -73,7 +73,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 委派与子分支（`base_ref != refs/heads/main`）冻结 `make check-fast` 加聚焦单测，通过 `gate` 且 `verified_sha == HEAD` 即交卷，由父支队长或主控调用 `bbx_merge_branch`。子支队长与副队长禁止调用 `bbx_review`。只读 `bbx_exec` 探查不授予合入资格。
 - 树干（`base_ref == refs/heads/main`）合流后调用 `bbx_review`，预检自动运行 `make check`，勿手工重复跑。纯汇总树干由主控调用。
 
-开审默认仅传 `repo`、`branch`，运行时绑定 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)，报告只读归档在工作树外。
+开审默认仅传 `repo`、`branch`（审查范围由快照证据决定，`focus` 不触发全审），运行时绑定 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)，报告只读归档在工作树外。
 
 - 允许的 `focus`（仅执行期现场增量）：`"focus": "handoff 在 child_wt 补了 assembly 导出接线，核对跨盒导入"`
 - 禁止的 `focus`（复读计划与规则）：`"focus": "仅改 6 个文件，检查禁用词正则并跑全套门禁"`

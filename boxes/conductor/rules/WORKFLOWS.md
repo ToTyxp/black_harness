@@ -66,7 +66,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 - 单批至多 12 片。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 `bbx_wait` 吸纳者。
 - 传 `repo`、`branch`、唯一 `request_id` 和聚焦离线 `verify_cmd`。同号原参返回原票，异参报 `REQUEST_CONFLICT`。CLI 保存每片完整票据，MCP 保存整份回执。还原 `binding` 需 `request_id`、`run_id`、`ticket_defaults` 与 `tickets[i]`（含 `slice_id`、`lease_id`、`generation` 和 `attempt_id`）。票据只证明登记成功。遇 `lease_index_warning` 或断连，保留原票继续等，禁止换号重派。`evidence_incomplete=true` 时须查完整回执或归档报告，禁止推定通过。
 - 单片用 `allow`，`context_refs` 只传仓库相对路径，按需加 `read_pins`。
-- 多片用扁平 `slices` 数组，各片填 `slice_id`、`scope.allowed`，按需加 `intent`、`context_refs` 与 `read_pins`，缺省 `verify_cmd` 继承顶层值。禁混传顶层 `allow`、`context_refs` 或 `read_pins`。队长用[内联示例](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复)，CLI 脚本可用 `--slices-file`。
+- 多片用扁平 `slices` 数组。同支同基准、写集互斥且可共进退时合批，减少重复准入。需独立发票或首票即触发下游时逐片提交。各片填 `slice_id`、`scope.allowed`，按需加 `intent`、`context_refs` 与 `read_pins`，缺省 `verify_cmd` 继承顶层值。禁混传顶层 `allow`、`context_refs` 或 `read_pins`。队长用[内联示例](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复)，CLI 脚本可用 `--slices-file`。
 - `ScopeLease` 的 `X` 按路径排他写，含新增路径和重命名双端。经 NFD 与大小写折叠后若不能证明写集互斥，须合片或分波。`R-pin` 固定 `read_pins` 文件版本，吸纳时重核。
 
 ```text
@@ -87,7 +87,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 ## `bbx_review` 树干出口审查与 `bbx_exec` 探路排障
 
 - 广域摸底用 `bbx_exec` 的 `readonly` 和 `multi_agent=true`，薄接线或解冲突后可在 `child_wt` 用 `cow` 隔离快验。探查不授予合入资格。计划核验见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
-- 开审、归档与合入前均须复核零未处置租约。仅 `base_ref == refs/heads/main` 的树干可送审。全案合流后树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。仅有现场增量时补 `focus`。预检执行总门禁 `make check`，审查须对照计划或目标覆盖未审子支、委派和跨支接缝。报告只读归档在工作树外。
+- 开审、归档与合入前均须复核零未处置租约。仅 `base_ref == refs/heads/main` 的树干可送审。全案合流后树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。审查范围由快照证据决定，`focus` 仅传现场关注点，不改变比较基准。预检执行总门禁 `make check`，审查须对照计划或目标覆盖未审子支、委派和跨支接缝。报告只读归档在工作树外。
 - `reviewed_sha` 只取回执的 `repo_head_sha`。仅基准漂移时重新取证并复验，已用轮次继续计入。`ISSUES_FOUND` 时按最新 `prior_review` 派工修复，吸纳后复审。窗口用尽、打转、越界或缺证时交回实证，按各主控规程裁决续批。
 
 ```text
@@ -133,7 +133,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 ## `bbx_status`、高频恢复与清理
 
 - `bbx_status` 严格只读，不建锁、不改权限、不吸纳或释锁。`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要。传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
-- 本机用户在 BBX 源码仓库根目录运行 `./bbx-observer/bin/bbx-observer` 或 `make observe` 启动顶层只读面板。队长与副队长禁止借面板读取会话日志。坏记录计数非零时保留告警。`bbx status --pool` 返回 `reachable=false` 表示失联，不能据此判定空闲。
+- 本机用户在 BBX 源码仓库根目录运行 `./bbx-observer/bin/bbx-observer` 或 `make observe` 启动顶层只读面板。队长与副队长禁止借面板读取会话日志。非活动记录默认展示 6 小时，`UNKNOWN` 与坏记录计数非零时常驻告警。长任务收尾须凭 `bbx_status` 与未决清单核销，禁凭面板空白推定无遗留失败。`bbx status --pool` 返回 `reachable=false` 表示失联，不能据此判定空闲。
 - 恢复时禁止无租约启动或发布。
 
 - **`bbx_run`**：`continue=true` 恢复绑定会话，可传 `findings` 并设 `auto_stage=true`；切片语义冲突用 `rebase_target=true` 交回原热会话修正。

@@ -235,6 +235,18 @@ class ConductorTests(unittest.TestCase):
                        "不建锁、不改权限", "lease_index_warning", "evidence_incomplete=true"):
             self.assertIn(anchor, workflows)
 
+        self.assertIn("一次合并交接", gemini)
+        for guide in (gemini, squad):
+            self.assertIn("同一完整测试标识", guide)
+        for guide in (workflows, squad):
+            self.assertIn("可共进退", guide)
+            self.assertIn("需独立发票或首票即触发下游时逐片提交", guide)
+            self.assertIn("审查范围由快照证据决定", guide)
+        self.assertIn("非活动记录默认展示 6 小时", workflows)
+        self.assertIn("凭 `bbx_status` 与未决清单核销", workflows)
+        self.assertIn("`focus` 仅传现场关注点，不改变比较基准", workflows)
+        self.assertIn("`focus` 不触发全审", squad)
+
         self.assertIn(BRANCH_LOCK, squad)
         self.assertIn("最多做 1 次目录或接口签名核对", squad)
         self.assertIn("只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema", squad)
