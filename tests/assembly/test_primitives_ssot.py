@@ -138,6 +138,12 @@ class PrimitiveGateTests(unittest.TestCase):
         self.write("assembly/a.py", "import contracts.primitives.example\ncontracts.primitives.example.check()")
         self.assertEqual([i.file for i in gate.scan_repository(self.root)], [unused])
 
+    def test_contract_package_alias_uses_base_before_member_expansion(self):
+        self.write("contracts/primitives/example.py", "def check(): pass")
+        self.write("contracts/ports/a_contract.py", "from .. import policies, primitives as p\np.example.check()")
+        self.write("assembly/a.py", "from contracts.primitives.example import check as run\nrun()")
+        self.assertEqual(gate.scan_repository(self.root), [])
+
     def test_default_scope_hooks_heredocs_and_paths(self):
         self.write("vocab/a.py", "import math")
         self.write("contracts/primitives/json_strict.py", "import json\ndef loads(raw): return json.loads(raw)")

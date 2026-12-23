@@ -7,11 +7,15 @@ from collections import defaultdict
 from pathlib import Path
 
 if __package__:
-    from . import check_box_boundaries as boundaries
-    from ._common import Finding, LAYERS
+    from ._common import (
+        Finding, LAYERS, UNRESOLVED_IMPORT, call_aliases, call_name, dynamic_import, iter_repo_files,
+        python_heredocs, read_source, resolve_base_import,
+    )
 else:
-    import check_box_boundaries as boundaries
-    from _common import Finding, LAYERS
+    from _common import (
+        Finding, LAYERS, UNRESOLVED_IMPORT, call_aliases, call_name, dynamic_import, iter_repo_files,
+        python_heredocs, read_source, resolve_base_import,
+    )
 
 
 JSON_OWNER = "contracts/primitives/json_strict.py"
@@ -39,7 +43,7 @@ def _path_engine(node):
                 if isinstance(part, ast.Constant) and isinstance(part.value, str)}
     if not literals.intersection({"*", "**", "*?", "*?["}):
         return False
-    calls = {boundaries._call_name(part.func, {}) for part in ast.walk(node) if isinstance(part, ast.Call)}
+    calls = {call_name(part.func, {}) for part in ast.walk(node) if isinstance(part, ast.Call)}
     return (
         {"split", "zip"} <= calls and "/" in literals and "**" in literals
         or {"popleft", "appendleft"} <= calls and "*" in literals
@@ -58,19 +62,19 @@ def _persistent_temp(call):
     return any(isinstance(value, ast.Constant) and not value.value for value in values)
 
 
-def _called_primitives(tree, rel):
+def _called_primitives(nodes, rel):
     """Resolve direct calls through imported functions, modules and package aliases."""
     imports = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.ImportFrom):
-            module = boundaries._resolve_import_module(rel.parts, node)[0][0]
+            module = resolve_base_import(rel.parts, node)
             for alias in node.names:
                 imports[alias.asname or alias.name] = f"{module}.{alias.name}"
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.asname or alias.name.partition(".")[0]
                 imports[name] = alias.name if alias.asname else name
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -109,7 +113,7 @@ def _env_key(node, keys):
 
 
 def _environment(node, aliases):
-    name = boundaries._call_name(node, aliases)
+    name = call_name(node, aliases)
     if name in ("environ", "environb", "env") or name and name.endswith("_env"):
         return True
     if isinstance(node, ast.Call):
@@ -123,7 +127,7 @@ def _environment(node, aliases):
 def _environment_violation(node, aliases, keys):
     key = ""
     if isinstance(node, ast.Call):
-        name = boundaries._call_name(node.func, aliases)
+        name = call_name(node.func, aliases)
         if name in ("getenv", "getenvb") or (
             name in ("get", "pop", "setdefault", "__getitem__") and isinstance(node.func, ast.Attribute)
             and _environment(node.func.value, aliases)
@@ -147,7 +151,7 @@ def _environment_violation(node, aliases, keys):
         ]
         for test in filters:
             for part in ast.walk(test):
-                if (isinstance(part, ast.Call) and boundaries._call_name(part.func, aliases) == "startswith"
+                if (isinstance(part, ast.Call) and call_name(part.func, aliases) == "startswith"
                         and part.args and any(_env_key(arg, keys) == "GIT_" for arg in ast.walk(part.args[0]))):
                     return "private Git environment cleanup"
     if key.startswith(("BBX_", "CODEX_")):
@@ -161,19 +165,20 @@ def findings(file, source, offset=0, *, callers=None, report=True):
         if report:
             yield Finding(file, offset + (exc.lineno or 1), f"syntax error: {exc.msg}", "fix Python syntax")
         return
+    nodes = tuple(ast.walk(tree))
     if callers is not None:
         rel = Path(file)
-        for module in _called_primitives(tree, rel):
+        for module in _called_primitives(nodes, rel):
             callers[module].add(_caller(rel))
     if not report:
         return
-    aliases = boundaries._call_aliases(tree, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize",
-                                              "getenv", "getenvb", "environ", "environb"))
+    aliases = call_aliases(nodes, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize",
+                                   "getenv", "getenvb", "environ", "environb"))
     # Release tooling has its own host inputs. Runtime ownership covers the four production layers.
     check_env = file != ENV_OWNER and file.partition("/")[0] in LAYERS
     keys = {}
     if check_env:
-        for stmt in ast.walk(tree):
+        for stmt in nodes:
             if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
                 continue
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
@@ -188,7 +193,7 @@ def findings(file, source, offset=0, *, callers=None, report=True):
                     aliases[target.id] = "getenv"
                 elif (key := _env_key(value, keys)).startswith(("BBX_", "CODEX_", "GIT_")):
                     keys[target.id] = key
-    for node in ast.walk(tree):
+    for node in nodes:
         if check_env and (violation := _environment_violation(node, aliases, keys)):
             line = node.target.lineno if isinstance(node, ast.comprehension) else node.lineno
             yield Finding(file, offset + line, violation, f"use {ENV_OWNER}")
@@ -205,12 +210,12 @@ def findings(file, source, offset=0, *, callers=None, report=True):
             if file != PATH_OWNER and _path_engine(node):
                 yield Finding(file, offset + node.lineno, f"duplicate path algorithm {node.name}", f"use {PATH_OWNER}")
         elif isinstance(node, ast.Call):
-            name = boundaries._call_name(node.func, aliases)
+            name = call_name(node.func, aliases)
             if file != PATH_OWNER and name == "normalize":
                 form = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "form"), None)
                 if isinstance(form, ast.Constant) and form.value == "NFD":
                     yield Finding(file, offset + node.lineno, "private NFD normalization", f"use {PATH_OWNER}")
-            module = boundaries._dynamic_import(node, name)
+            module = dynamic_import(node, name)
             if module is not None:
                 modules = [module]
             if file != ATOMIC_OWNER and (
@@ -222,7 +227,7 @@ def findings(file, source, offset=0, *, callers=None, report=True):
             root = module.partition(".")[0]
             if root == "fnmatch" and file != PATH_OWNER:
                 yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {PATH_OWNER}")
-            if file != JSON_OWNER and (root == "json" or module == boundaries.UNRESOLVED_IMPORT):
+            if file != JSON_OWNER and (root == "json" or module == UNRESOLVED_IMPORT):
                 yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {JSON_OWNER}")
 
 
@@ -233,7 +238,7 @@ def scan_repository(root: Path, paths=None) -> list[Finding]:
     scanned = 0
     primitives = {}
     callers = defaultdict(set)
-    for path in boundaries._iter_repo_files(root):
+    for path in iter_repo_files(root):
         rel = path.relative_to(root)
         file = rel.as_posix()
         production = rel.parts[0] in LAYERS or file in SCRIPTS
@@ -248,8 +253,8 @@ def scan_repository(root: Path, paths=None) -> list[Finding]:
         if report and primitive and path.suffix == ".py" and path.name != "__init__.py":
             primitives[".".join(rel.with_suffix("").parts)] = file
         try:
-            source, _, shell = boundaries._read_source(path, check_text=True)
-            snippets = boundaries._python_heredocs(source) if shell else [(source, 0)]
+            source, _, shell = read_source(path, check_text=True)
+            snippets = python_heredocs(source) if shell else [(source, 0)]
             for snippet, offset in snippets:
                 scanned += int(report)
                 issues.extend(findings(file, snippet, offset, report=report,

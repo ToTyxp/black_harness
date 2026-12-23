@@ -110,9 +110,10 @@ def findings(file, source):
     from contracts.policies.review_policy import REVIEW_MODES
 
     tree = ast.parse(source, filename=file)
-    builders = _BUILDERS | {alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    nodes = tuple(ast.walk(tree))
+    builders = _BUILDERS | {alias.asname for node in nodes if isinstance(node, ast.ImportFrom)
                             for alias in node.names if alias.asname and alias.name in _BUILDERS}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(getattr(node, "body", None), list):
             for block in (node.body, getattr(node, "orelse", ()), getattr(node, "finalbody", ())):
                 for line in _envelope_writes(block):
@@ -139,17 +140,17 @@ def _mode_literals(node):
         yield node
 
 
-def _skip_findings(tree):
+def _skip_findings(nodes):
     # History comparisons may mention a skip. Selecting one requires a previous
     # semantic chain and a proven sync on the same positive branch.
-    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
 
     def conditions(test):
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
             return set().union(*(conditions(item) for item in test.values))
         return {_name(test)}
 
-    for literal in ast.walk(tree):
+    for literal in nodes:
         if _string(literal) != "gate_only_skip":
             continue
         child = literal
@@ -256,11 +257,12 @@ def _prompt_findings(prompt):
 
 def _engine_findings(file, source, modes, routed):
     tree = ast.parse(source, filename=file)
+    nodes = tuple(ast.walk(tree))
     if file == _ROUTER:
-        yield from _skip_findings(tree)
+        yield from _skip_findings(nodes)
     elif file == _ENGINE + "envelope.py":
         yield from _builder_findings(tree)
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Subscript) and _name(node.value) == "modes":
             key = node.slice
         elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)

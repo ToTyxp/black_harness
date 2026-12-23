@@ -6,20 +6,23 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterator
 from functools import cache
-import os
 from pathlib import Path
 import re
 import sys
-import tokenize
 
 if __package__:
-    from ._common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git, run_repository_gate
+    from ._common import (
+        Finding, LAYERS, call_aliases, call_name, dynamic_modules, iter_repo_files, python_heredocs,
+        read_source, resolve_base_import, resolve_import_module, run_repository_gate,
+    )
 else:
-    from _common import BASE_IGNORED_DIRS, Finding, LAYERS, nul_paths, run_git, run_repository_gate
+    from _common import (
+        Finding, LAYERS, call_aliases, call_name, dynamic_modules, iter_repo_files, python_heredocs,
+        read_source, resolve_base_import, resolve_import_module, run_repository_gate,
+    )
 
 
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__", "typing_extensions"}
-SKIPPED_SOURCE_DIRS = BASE_IGNORED_DIRS | {"build", "dist", ".worktrees"}
 CONTRACT_LEVELS = ("primitives", "policies", "ports", "cli")
 LAYER_IMPORTS = {
     "vocab": {"vocab"},
@@ -41,16 +44,6 @@ RETIRED_MODULES = frozenset({
     "contracts.atlas_contract",
 })
 CLEANROOM_TEXT_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".sh", ".md", ".json", ".html", ".css"}
-SHELL_SHEBANG = re.compile(rb"^#![ \t]*(?:\S*/)?(?:env[ \t]+(?:-S[ \t]+)?)?[a-z]*sh(?:\s|$)")
-HEREDOC_OP = re.compile(r"<<(?P<strip_tabs>-?)[ \t]*(?P<quote>['\"]?)(?P<delimiter>[\w.-]+)(?P=quote)(?=[ \t;&|()<>]|$)")
-PYTHON_CMD_SEGMENT = re.compile(
-    r"""
-    ^[ \t]*
-    (?:(?:[A-Za-z_]\w*=(?:'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|[^\s]*)[ \t]+)|exec[ \t]+)*
-    (?:[^\s'"<>;&|()#]+/)?python3?(?=[ \t<]|$)
-    """,
-    re.VERBOSE,
-)
 CONTAMINATION_PATTERNS = (
     (
         re.compile(r"--backend\b"),
@@ -68,216 +61,6 @@ CONTAMINATION_PATTERNS = (
         "target ~/.gemini/config/plugins/bbx-runtime (or bbx-conductor)",
     ),
 )
-
-
-def _iter_repo_files(root: Path) -> Iterator[Path]:
-    if (root / ".git").exists():
-        try:
-            tracked_and_untracked = run_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-        except (OSError, ValueError):
-            pass
-        else:
-            paths = set(nul_paths(tracked_and_untracked))
-            for name in sorted(paths):
-                rel = Path(name)
-                path = root / rel
-                if (not BASE_IGNORED_DIRS.intersection(rel.parts)
-                        and not path.is_symlink()
-                        and path.is_file()
-                        and not any((root / parent).is_symlink() for parent in rel.parents)):
-                    yield path
-            return
-
-    walked_files = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [name for name in dirnames if name not in SKIPPED_SOURCE_DIRS]
-        for name in filenames:
-            path = Path(dirpath) / name
-            if name not in SKIPPED_SOURCE_DIRS and not path.is_symlink() and path.is_file():
-                walked_files.append(path)
-    yield from sorted(walked_files, key=Path.as_posix)
-
-
-def _heredocs_on_line(line: str) -> list[tuple[str, bool, bool]]:
-    heredocs: list[tuple[str, bool, bool]] = []
-    quote = ""
-    escaped = False
-    cmd_start = 0
-    index = 0
-    length = len(line)
-    while index < length:
-        ch = line[index]
-        if escaped:
-            escaped = False
-            index += 1
-            continue
-        if quote == "'":
-            if ch == "'":
-                quote = ""
-            index += 1
-            continue
-        if ch == "\\":
-            escaped = True
-            index += 1
-            continue
-        if quote == '"':
-            if ch == '"':
-                quote = ""
-            index += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            index += 1
-            continue
-        if ch == "#" and (index == 0 or line[index - 1] in " \t;|&("):
-            break
-        if ch in ";|&(":
-            cmd_start = index + 1
-            index += 1
-            continue
-        if ch == "<" and line.startswith("<<", index):
-            if line.startswith("<<<", index):
-                index += 3
-                continue
-            match = HEREDOC_OP.match(line, index)
-            if match:
-                segment = line[cmd_start:index]
-                heredocs.append((match["delimiter"], bool(match["strip_tabs"]), bool(PYTHON_CMD_SEGMENT.match(segment))))
-                index = match.end()
-                continue
-        index += 1
-    return heredocs
-
-
-def _has_line_continuation(line: str) -> bool:
-    return (len(line) - len(line.rstrip("\\"))) % 2 == 1
-
-
-def _python_heredocs(source: str) -> Iterator[tuple[str, int]]:
-    lines = iter(enumerate(source.split("\n"), start=1))
-    for lineno, line in lines:
-        parts = [line]
-        last_lineno = lineno
-        while _has_line_continuation(parts[-1]):
-            parts[-1] = parts[-1][:-1]
-            try:
-                last_lineno, next_line = next(lines)
-            except StopIteration:
-                break
-            parts.append(next_line)
-        logical = "".join(parts)
-        heredocs = _heredocs_on_line(logical)
-        if not heredocs:
-            continue
-        cursor = last_lineno
-        for delimiter, strip_tabs, is_python in heredocs:
-            body_offset = cursor
-            body: list[str] = []
-            for body_lineno, body_line in lines:
-                cursor = body_lineno
-                if strip_tabs:
-                    body_line = body_line.lstrip("\t")
-                if body_line == delimiter:
-                    break
-                body.append(body_line)
-            if is_python:
-                yield "\n".join(body), body_offset
-
-
-def _resolve_import_module(rel_parts: tuple[str, ...], node: ast.AST) -> list[tuple[str, int]]:
-    if isinstance(node, ast.Import):
-        return [(alias.name, node.lineno) for alias in node.names]
-    if not isinstance(node, ast.ImportFrom):
-        return []
-
-    base: tuple[str, ...] = ()
-    if node.level:
-        package_depth = len(rel_parts) - node.level
-        if package_depth < 0 or (package_depth == 0 and rel_parts[:2] == ("contracts", "primitives")):
-            return [("<invalid-relative-import>", node.lineno)]
-        base = rel_parts[:package_depth]
-    if node.module:
-        base += tuple(node.module.split("."))
-    names = [alias.name for alias in node.names]
-    return [(target, node.lineno) for target in _from_modules(rel_parts, ".".join(base), names)]
-
-
-def _from_modules(rel_parts, module, names):
-    if names and rel_parts[0] == "contracts" and len(rel_parts) > 2 and module == "contracts":
-        for name in names:
-            yield f"contracts.{name}"
-        return
-    yield module
-    for name in names:
-        candidate = f"{module}.{name}"
-        if name != "*" and (module == "boxes" or candidate in RETIRED_MODULES):
-            yield candidate
-
-
-UNRESOLVED_IMPORT = "<unresolved dynamic import>"
-
-
-def _call_name(expr, aliases):
-    if isinstance(expr, ast.Name):
-        return aliases.get(expr.id, expr.id)
-    if isinstance(expr, ast.Attribute):
-        return expr.attr
-    if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "getattr"
-            and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant)
-            and isinstance(expr.args[1].value, str)):
-        return expr.args[1].value
-    return None
-
-
-def _call_aliases(tree, extra_names=()):
-    names = {"__import__", "import_module", *extra_names}
-    aliases = {
-        name.asname: name.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
-        for name in node.names if name.asname and name.name in names
-    }
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and (name := _call_name(node.value, aliases)) in names:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    aliases[target.id] = name
-    return aliases
-
-
-def _dynamic_import(call, name):
-    if name not in ("__import__", "import_module"):
-        return None
-    arg = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "name"), None)
-    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-        return arg.value
-    return UNRESOLVED_IMPORT
-
-
-def _dynamic_modules(rel_parts, call, name):
-    module = _dynamic_import(call, name)
-    if module is None:
-        return
-    if name != "__import__" or module == UNRESOLVED_IMPORT:
-        yield module
-        return
-    if any(isinstance(arg, ast.Starred) for arg in call.args[:4]) or any(k.arg is None for k in call.keywords):
-        yield UNRESOLVED_IMPORT
-        return
-    fromlist = call.args[3] if len(call.args) > 3 else next(
-        (k.value for k in call.keywords if k.arg == "fromlist"), None
-    )
-    if fromlist is None or (isinstance(fromlist, ast.Constant) and fromlist.value is None):
-        yield module
-        return
-    if not isinstance(fromlist, (ast.List, ast.Tuple)):
-        yield UNRESOLVED_IMPORT
-        return
-    names = []
-    for item in fromlist.elts:
-        if isinstance(item, ast.Constant) and isinstance(item.value, str) and item.value != "*":
-            names.append(item.value)
-        else:
-            yield UNRESOLVED_IMPORT
-    yield from _from_modules(rel_parts, module, names)
 
 
 def _box_imports(node, local=False):
@@ -323,7 +106,7 @@ def _box_findings(imports):
     for module, path in files.items():
         box = ".".join(path.parts[:2])
         for node, local in imports[path]:
-            base = _resolve_import_module(path.parts, node)[0][0] if isinstance(node, ast.ImportFrom) else ""
+            base = resolve_base_import(path.parts, node) if isinstance(node, ast.ImportFrom) else ""
             for alias in node.names:
                 target = base or alias.name
                 top = target.partition(".")[0]
@@ -362,35 +145,18 @@ def _python_imports(
         )
         return
 
-    if rel.parts[0] in LAYERS:
-        aliases = _call_aliases(tree)
-        for call in ast.walk(tree):
+    nodes = tuple(ast.walk(tree))
+    if rel.parts[0] in LAYERS or _is_leaf_check(rel):
+        aliases = call_aliases(nodes)
+        for call in nodes:
             if isinstance(call, ast.Call):
-                for module in _dynamic_modules(rel.parts, call, _call_name(call.func, aliases)):
+                for module in dynamic_modules(rel.parts, call, call_name(call.func, aliases), RETIRED_MODULES):
                     yield module, offset + call.lineno
-    nodes = ast.walk(tree)
     if box_imports is not None:
         box_imports[rel] = list(_box_imports(tree))
-        nodes = (node for node, _ in box_imports[rel])
     for node in nodes:
-        for module, lineno in _resolve_import_module(rel.parts, node):
+        for module, lineno in resolve_import_module(rel.parts, node, RETIRED_MODULES):
             yield module, offset + lineno
-
-
-def _read_source(path, check_text):
-    is_python = path.suffix == ".py"
-    is_shell = path.suffix == ".sh"
-    if not path.suffix:
-        with path.open("rb") as stream:
-            shebang = stream.readline(256)
-        is_shell = bool(SHELL_SHEBANG.match(shebang))
-        is_python = not is_shell and shebang.startswith(b"#!") and b"python" in shebang
-    if is_python:
-        with tokenize.open(path) as stream:
-            return stream.read(), is_python, is_shell
-    if is_shell or check_text:
-        return path.read_text(encoding="utf-8"), is_python, is_shell
-    return None
 
 
 def _text_findings(filename, source):
@@ -445,6 +211,15 @@ def _layer_import_finding(filename, line, module, layer, box_name, siblings):
     return Finding(filename, line, f"{layer}/ cannot import {module!r}", LAYER_IMPORT_FIXES[layer])
 
 
+def _is_leaf_check(rel):
+    return rel.parent == Path("scripts/checks") and rel.match("check_*.py") and rel.name != "check_fast.py"
+
+
+def _is_peer(module, rel):
+    name = module.lstrip(".").removeprefix("scripts.checks.").removeprefix("checks.").partition(".")[0]
+    return name.startswith("check_") and name != rel.stem
+
+
 def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box_imports):
     filename = rel.as_posix()
     for source, offset in python_sources:
@@ -454,6 +229,9 @@ def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box
                     filename, line, f"forbidden retired import {module!r}",
                     "remove the import of the retired module",
                 ))
+            elif _is_leaf_check(rel) and _is_peer(module, rel):
+                findings.append(Finding(filename, line, f"forbidden peer check import {module!r}",
+                                        "move shared helpers to scripts/checks/_common.py"))
             elif layer and (issue := _layer_import_finding(filename, line, module, layer, box_name, siblings)):
                 findings.append(issue)
 
@@ -487,7 +265,7 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
         suffix in CLEANROOM_TEXT_SUFFIXES or (path.parent.name == "hooks" and not suffix)
     )
     try:
-        contents = _read_source(path, check_text)
+        contents = read_source(path, check_text)
     except (OSError, SyntaxError, UnicodeDecodeError, LookupError) as exc:
         findings.append(Finding(
             filename, 1, f"cannot read source: {exc}", "make the file readable with a valid source encoding",
@@ -509,7 +287,7 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
             siblings = sibling_modules(box_root, packages=True)
             if path.parent != box_root:
                 siblings |= sibling_modules(path.parent, packages=False)
-        python_sources = ((source, 0),) if is_python else _python_heredocs(source)
+        python_sources = ((source, 0),) if is_python else python_heredocs(source)
         _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings,
                        box_imports if is_layer_module and box_name else None)
     return is_layer_module
@@ -524,7 +302,7 @@ def scan_repository(root: Path) -> list[Finding]:
     sibling_modules = cache(_sibling_modules)
     box_imports = {}
     py_count = 0
-    for path in _iter_repo_files(root):
+    for path in iter_repo_files(root):
         py_count += _scan_file(root, path, sibling_modules, findings, box_imports)
     findings.extend(_box_findings(box_imports))
     if py_count == 0:

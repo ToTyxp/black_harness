@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from contracts.cli.cli_contract import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import (
-    check_box_boundaries, check_docs_and_notes, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot,
+    check_box_boundaries, check_docs_and_notes, check_fast, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot,
     check_no_test_backdoors, check_review_ssot, plugin_sources,
 )
 from vocab import (
@@ -622,6 +622,43 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertEqual([(item.file, item.line) for item in issues],
                          [("assembly/tool.py", line) for line in (1, 2, 3, 5)]
                          + [("boxes/worktree_occ/helper.py", line) for line in (1, 2, 3, 8, 12)])
+
+    def test_check_fast_rejects_registration_drift_before_running_checks(self):
+        root = self._boundary_root()
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+        directory = root / "scripts/checks"
+        directory.mkdir(parents=True)
+        for path in (ROOT / "scripts/checks").glob("check_*.py"):
+            (directory / path.name).touch()
+        extra = directory / "check_extra.py"
+        extra.touch()
+        with patch.object(check_fast, "__file__", str(directory / "check_fast.py")), \
+                patch.object(check_fast.check_repo_layout, "main") as first, redirect_stdout(StringIO()) as output:
+            self.assertEqual(check_fast.main(), 1)
+            self.assertIn("check_extra", output.getvalue())
+            extra.unlink()
+            reduced = tuple(check for check in check_fast.CHECKS if check is not check_box_boundaries)
+            with patch.object(check_fast, "CHECKS", reduced):
+                self.assertEqual(check_fast.main(), 1)
+            self.assertIn("check_box_boundaries", output.getvalue())
+            first.assert_not_called()
+
+    def test_only_check_fast_can_import_peer_checks(self):
+        root = self._boundary_root()
+        directory = root / "scripts/checks"
+        directory.mkdir(parents=True)
+        source = """import check_other
+from . import check_other as other
+from scripts.checks import check_other
+from scripts.checks.check_other import main
+from importlib import import_module as load
+load("scripts.checks.check_other")
+from ._common import Finding
+"""
+        for name in ("check_fast.py", "check_example.py"):
+            (directory / name).write_text(source, encoding="utf-8")
+        self.assertCountEqual([(issue.file, issue.line) for issue in check_box_boundaries.scan_repository(root)],
+                              [("scripts/checks/check_example.py", line) for line in (1, 2, 3, 4, 6)])
 
     def test_box_import_graph_resolves_package_members_individually(self) -> None:
         root = self._boundary_root()
