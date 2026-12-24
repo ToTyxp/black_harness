@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from contracts.primitives import runtime_env
 from boxes.agy_relay import AgyRelay
@@ -25,7 +25,7 @@ from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, Ho
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.lead_contract import LeadPort
 from contracts.ports.review_contract import ReviewPort
-from contracts.ports.runner_contract import StopConfirmation, TurnResult
+from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import WorkerEvents
 from vocab import HEADS_PREFIX, BbxError, parse_branch_ref, parse_commit_oid
 
@@ -52,6 +52,12 @@ def occ_writer(config_dir: Path):
         yield fd
     finally:
         os.close(fd)
+
+
+def drain_under_launch_lock(config_dir: Path, swap_fn: Callable[[], None], timeout_sec: float = 15.0) -> None:
+    """Call after draining OCC writers and before running release smoke checks."""
+    runner: CodexRunnerPort = CodexRunner(config_dir=resolve_config_dir(config_dir))
+    runner.drain_under_launch_lock(swap_fn, timeout_sec)
 
 
 def agy_brain_dir() -> Path:

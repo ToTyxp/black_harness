@@ -1,5 +1,6 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 import fcntl
@@ -212,6 +213,18 @@ class CodexRunner:
             errors.append(str(exc))
         return ProbeSnapshot(bool(path and proxy_ok), proxy_ok, path, self.read_pool_live_status(), ". ".join(errors))
 
+    def drain_under_launch_lock(self, swap_fn: Callable[[], None], timeout_sec: float) -> None:
+        self.config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        gate = self._try_lock(LAUNCH_LOCK, create=True, blocking=True)
+        if gate is None:
+            raise RuntimeError("Could not acquire Codex pool launch lock")
+        try:
+            if not self.drain_pool(timeout_sec):
+                raise RuntimeError("Codex pool failed to drain within timeout; aborting pointer switch")
+            swap_fn()
+        finally:
+            os.close(gate)
+
     def drain_pool(self, timeout_sec: float = DRAIN_TIMEOUT_SEC) -> bool:
         deadline = time.monotonic() + max(timeout_sec, 0)
         stopping_pid = None
@@ -280,7 +293,7 @@ class CodexRunner:
     def _try_launch_gate(self) -> int | None:
         return self._try_lock(LAUNCH_LOCK, create=True)
 
-    def _try_lock(self, name: str, *, create: bool) -> int | None:
+    def _try_lock(self, name: str, *, create: bool, blocking: bool = False) -> int | None:
         flags = os.O_NOFOLLOW | os.O_NONBLOCK
         flags |= os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
         fd = os.open(self.config_dir / name, flags, 0o600)
@@ -290,7 +303,7 @@ class CodexRunner:
                 raise OSError(f"Invalid Codex pool lock: {name}")
             if name == LOCK and stat.S_IMODE(info.st_mode) != 0o600:
                 raise OSError("Invalid Codex pool lock file permissions")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             return None

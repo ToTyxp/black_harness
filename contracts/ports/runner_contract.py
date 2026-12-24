@@ -355,6 +355,10 @@ class CodexRunnerPort(Protocol):
 
     def drain_pool(self, timeout_sec: float = 30.0) -> bool: ...
 
+    def drain_under_launch_lock(self, swap_fn: Callable[[], None], timeout_sec: float) -> None:
+        """Exclude pool launches through the swap, raising without swapping if draining fails."""
+        ...
+
     def confirm_turn_stopped(
         self,
         *,

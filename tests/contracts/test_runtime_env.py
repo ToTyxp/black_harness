@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +27,37 @@ class RuntimeEnvTests(unittest.TestCase):
         self.assertEqual(runtime.resolve_codex_home(home=home, env=env), home / "chosen")
         self.assertEqual(runtime.resolve_codex_home("~/explicit", home=home, env=env), home / "explicit")
         self.assertEqual(runtime.resolve_codex_bin(env), str(Path.home() / "bin/codex"))
+
+    def test_managed_paths_respect_home_and_do_not_create_directories(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "home"
+            env = {"HOME": str(home)}
+            self.assertEqual(runtime.resolve_host_home(env), home)
+            for name in ("bbx-turn-tmp", "bbx-verify", "bbx-reviews", "bbx-cow", "bbx-guard"):
+                self.assertEqual(runtime.resolve_cache_dir(name, env), home / ".cache" / name)
+            self.assertEqual(runtime.resolve_releases_dir(env), home / ".gemini-codex-runs/releases")
+            self.assertEqual(runtime.resolve_plugins_dir(env), home / ".gemini/config/plugins")
+            self.assertIsNone(runtime.resolve_smoke_tmpdir(env))
+            self.assertFalse(home.exists())
+
+    def test_managed_path_overrides_and_cache_precedence(self):
+        home = Path.cwd()
+        env = {"HOME": str(home), "BBX_CACHE_DIR": "~/cache", "XDG_CACHE_HOME": "~/xdg",
+               "BBX_RELEASES_DIR": " releases ", "BBX_PLUGINS_DIR": "~/plugins", "BBX_SMOKE_TMPDIR": "~/smoke"}
+        with patch.dict(os.environ, env):
+            self.assertEqual(runtime.resolve_host_home(), home)
+            self.assertEqual(runtime.resolve_cache_dir("bbx-cow"), home / "cache/bbx-cow")
+            self.assertEqual(runtime.resolve_releases_dir(), home / "releases")
+            self.assertEqual(runtime.resolve_plugins_dir(), home / "plugins")
+            self.assertEqual(runtime.resolve_smoke_tmpdir(), home / "smoke")
+            self.assertIsNone(runtime.resolve_smoke_tmpdir({}))
+        env["BBX_CACHE_DIR"] = " "
+        self.assertEqual(runtime.resolve_cache_dir("bbx-cow", env), home / "xdg/bbx-cow")
+
+    def test_cache_requires_one_directory_name(self):
+        for name in ("", " ", ".", "..", "/absolute", "../escape", "a/b", "a\\b", "a\0b"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                runtime.resolve_cache_dir(name, {})
 
     def test_profile_consumed_once_even_on_error(self):
         with patch.dict(os.environ, {"BBX_OUTPUT_PROFILE": "mcp"}):

@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
+import fcntl
 from hashlib import sha256
 from inspect import Parameter, getmembers, iscoroutinefunction, isfunction, signature
 from io import StringIO
@@ -62,6 +63,34 @@ class RuntimePortTests(RuntimeTestBase):
                     for extra in by_name.values():
                         self.assertIsNot(extra.default, Parameter.empty, detail)
 
+    def test_cutover_holds_launch_lock_through_drain_and_swap(self):
+        lock = self.cfg_dir / ".pool-launch.lock"
+
+        def check_locked():
+            with lock.open("rb") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def drain(timeout_sec):
+            check_locked()
+            calls.append(("drain", timeout_sec))
+            return drained
+
+        def swap():
+            check_locked()
+            calls.append("swap")
+            if error:
+                raise RuntimeError("swap failed")
+
+        runner = self.runtime.runner
+        for drained, error in ((True, None), (False, "failed to drain"), (True, "swap failed")):
+            with self.subTest(error=error), patch.object(runner, "drain_pool", side_effect=drain):
+                calls = []
+                with self.assertRaisesRegex(RuntimeError, error) if error else nullcontext():
+                    runner.drain_under_launch_lock(swap, 2.5)
+                self.assertEqual(calls, [("drain", 2.5)] + (["swap"] if drained else []))
+                with lock.open("rb") as other:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_occ_invalid_claim_do_not_dispatch(self):
         runner, guard = _port(CodexRunnerPort), _port(SecurityGuardPort)
         occ = WorktreeOccEngine(worker_turn=runner.run_turn, git_fence=guard.check_git_fence)
@@ -88,6 +117,14 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertIsInstance(self.rt, container.RuntimeContainer)
         self.worker = occ.call_args.kwargs
         self.runner_args = runner.call_args.kwargs
+
+    def test_cutover_delegates_to_runner_port(self):
+        swap = create_autospec(lambda: None)
+        with patch.object(container, "CodexRunner", return_value=self.runner) as factory:
+            container.drain_under_launch_lock(self.cfg_dir, swap)
+        factory.assert_called_once_with(config_dir=self.cfg_dir)
+        self.runner.drain_under_launch_lock.assert_called_once_with(swap, 15.0)
+        swap.assert_not_called()
 
     def test_worker_dispatch_uses_occ_identity_and_pairs_ledger_events(self):
         self.assertIs(self.runner_args["approval_handler"], self.guard.evaluate_rpc_approval)

@@ -20,6 +20,44 @@ def _env(env: Mapping[str, str] | None) -> Mapping[str, str]:
     return os.environ if env is None else env
 
 
+def resolve_host_home(env: Mapping[str, str] | None = None) -> Path:
+    home = _env(env).get("HOME")
+    return (Path(home) if home else Path.home()).resolve()
+
+
+def _host_path(raw: str, env: Mapping[str, str] | None) -> Path:
+    path = Path(raw)
+    if path.parts[:1] == ("~",):
+        path = resolve_host_home(env).joinpath(*path.parts[1:])
+    return path.expanduser().resolve()
+
+
+def resolve_cache_dir(subdir: str, env: Mapping[str, str] | None = None) -> Path:
+    """Resolve one managed cache root without creating it."""
+    if (not isinstance(subdir, str) or not subdir.strip() or subdir in (".", "..")
+            or "/" in subdir or "\\" in subdir or "\0" in subdir):
+        raise ValueError("Expected a single cache directory name")
+    source = _env(env)
+    base = source.get("BBX_CACHE_DIR", "").strip() or source.get("XDG_CACHE_HOME", "").strip() or "~/.cache"
+    return _host_path(base, env) / subdir
+
+
+def resolve_releases_dir(env: Mapping[str, str] | None = None) -> Path:
+    raw = _env(env).get("BBX_RELEASES_DIR", "").strip() or f"~/{RUNS_HOME_SUBDIR}/releases"
+    return _host_path(raw, env)
+
+
+def resolve_plugins_dir(env: Mapping[str, str] | None = None) -> Path:
+    raw = _env(env).get("BBX_PLUGINS_DIR", "").strip() or "~/.gemini/config/plugins"
+    return _host_path(raw, env)
+
+
+def resolve_smoke_tmpdir(env: Mapping[str, str] | None = None) -> Path | None:
+    """Leave the parent selection to TemporaryDirectory when no override is set."""
+    raw = _env(env).get("BBX_SMOKE_TMPDIR", "").strip()
+    return _host_path(raw, env) if raw else None
+
+
 def runtime_dirs(env: Mapping[str, str] | None = None) -> tuple[str, str]:
     """Keep home expansion deferred until the caller resolves a path."""
     source = _env(env)

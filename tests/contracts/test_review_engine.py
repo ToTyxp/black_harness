@@ -16,7 +16,9 @@ from boxes.review_engine.modes import choose_route
 from boxes.review_engine.preflight import preflight
 from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.ledger_contract import FactLedgerPort
-from contracts.policies.review_policy import REVIEW_POLICY_PATH, RepairBudget, get_review_policy, load_review_policy
+from contracts.policies.review_policy import (
+    REVIEW_POLICY_PATH, RepairBudget, get_review_policy, is_full_suite_gate, load_review_policy,
+)
 from contracts.ports.review_contract import ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest
 from contracts.ports.runner_contract import CodexRunnerPort, TurnResult
 from contracts.ports.worktree_contract import (
@@ -212,9 +214,27 @@ class ReviewEngineExam(TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.details["hotspot_advisories"], ("boxes/b.py (2 lines, max CC=2 in check)",))
 
+    def test_full_suite_gate_only_normalizes_spaces_and_tabs(self):
+        self.assertTrue(is_full_suite_gate("\t make \t  check\t"))
+        for separator in ("\n", "\r", "\0", "\v", "\f", "\x1c", "\x7f", "\x85", "\xa0", "\u2028", "\u2029"):
+            for command in (f"make{separator}check", f"{separator}make check", f"make check{separator}"):
+                with self.subTest(command=command):
+                    self.assertFalse(is_full_suite_gate(command))
+
+    def test_full_suite_policy_commands_use_the_same_single_line_rule(self):
+        path = self.root / "policy.json"
+        policy = json.loads(REVIEW_POLICY_PATH.read_bytes())
+        policy["preflight"]["full_suite_gate_commands"] = ["run\t  suite"]
+        path.write_text(json.dumps(policy))
+        self.assertTrue(is_full_suite_gate("run suite", load_review_policy(path)))
+        policy["preflight"]["full_suite_gate_commands"] = ["run\nsuite"]
+        path.write_text(json.dumps(policy))
+        with self.assertRaisesRegex(ValueError, "full_suite_gate_commands"):
+            load_review_policy(path)
+
     def test_warning_and_exact_gate_coverage_in_envelope(self):
         for command, full in (("make check", True), (" make   check ", True), ("make check-fast", False),
-                              ("make check && true", False)):
+                              ("make check && true", False), ("make\ncheck", False)):
             with self.subTest(command=command):
                 review = replace(self.review, contract=replace(self.contract, gate=command),
                                  diff_check=ReviewDiffCheck(whitespace_warnings=("a.py:1",)))

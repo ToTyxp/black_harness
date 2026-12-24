@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Optional, Tuple
 
@@ -73,6 +74,13 @@ def _positive_int(value: Any, field: str) -> int:
     return value
 
 
+def _normalize_gate(command: str) -> str:
+    # Tabs are the only permitted control characters. Never join separate shell lines.
+    if re.search(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]", command):
+        return ""
+    return re.sub(r"[ \t]+", " ", command.strip(" \t"))
+
+
 def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
     try:
         data = loads_strict(path.read_bytes())
@@ -116,6 +124,8 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
         raw_pre["hotspot_advisory"], {"max_file_lines", "max_function_cc", "max_items"},
         "review policy preflight.hotspot_advisory",
     )
+    gate_field = "review policy preflight.full_suite_gate_commands"
+    gate_commands = str_tuple(raw_pre["full_suite_gate_commands"], gate_field)
     preflight = ReviewPreflightPolicy(
         hotspot_advisory=HotspotAdvisoryPolicy(**{
             key: _positive_int(value, f"preflight.hotspot_advisory.{key}")
@@ -124,11 +134,7 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
         protect_violation=raw_pre["protect_violation"],
         conflict_markers=raw_pre["conflict_markers"],
         whitespace_issues=raw_pre["whitespace_issues"],
-        full_suite_gate_commands=tuple(
-            " ".join(cmd.split()) for cmd in str_tuple(
-                raw_pre["full_suite_gate_commands"], "review policy preflight.full_suite_gate_commands",
-            )
-        ),
+        full_suite_gate_commands=tuple(non_empty_str(_normalize_gate(cmd), gate_field) for cmd in gate_commands),
         forbid_redundant_tests_when_full_suite=raw_pre["forbid_redundant_tests_when_full_suite"],
     )
 
@@ -190,5 +196,5 @@ def get_review_policy() -> ReviewPolicy:
 def is_full_suite_gate(command: str, policy: ReviewPolicy | None = None) -> bool:
     """Return True only when the normalized gate command matches a declared full-suite command."""
     active = _POLICY if policy is None else policy
-    normalized = " ".join((command or "").strip().split())
-    return normalized in active.preflight.full_suite_gate_commands
+    normalized = _normalize_gate(command or "")
+    return bool(normalized) and normalized in active.preflight.full_suite_gate_commands
