@@ -82,7 +82,7 @@ class OccTestBase(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="bbx-occ-exam-"))).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
-        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), BBX_CACHE_DIR=str(self.home / ".cache")))
         self.enterContext(patch.object(_verify, "_execute", new=self._execute_fixture))
         self.repo = self.root / "main"
         # Copy the object store and writable Git metadata along with the checkout.

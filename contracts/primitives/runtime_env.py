@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
+from hashlib import sha256
 from ipaddress import ip_address
 import os
 from pathlib import Path
@@ -49,6 +50,15 @@ def resolve_cache_dir(subdir: str, env: Mapping[str, str] | None = None) -> Path
     source = _env(env)
     base = source.get("BBX_CACHE_DIR", "").strip() or source.get("XDG_CACHE_HOME", "").strip() or "~/.cache"
     return expand_host_path(base, env).resolve() / subdir
+
+
+def resolve_pool_socket_path(config: Path, short_root: Path = Path("/tmp")) -> Path:
+    """Identify the Unix endpoint without creating a directory or reading pool state."""
+    path = config / "pool.sock"
+    if len(os.fsencode(path)) <= 100:
+        return path
+    identity = str(os.getuid()).encode() + os.fsencode(config.resolve())
+    return short_root / ("bbx-runner-" + sha256(identity).hexdigest()[:16]) / path.name
 
 
 def resolve_releases_dir(env: Mapping[str, str] | None = None) -> Path:

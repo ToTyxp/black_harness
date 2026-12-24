@@ -1,7 +1,6 @@
 """Pool process startup and private stream connections."""
 
 from contextlib import contextmanager, suppress
-from hashlib import sha256
 import os
 from pathlib import Path
 import selectors
@@ -14,6 +13,7 @@ import time
 from typing import Protocol
 
 from contracts.ports.runner_contract import CancelCheck
+from contracts.primitives.runtime_env import resolve_pool_socket_path
 
 from ._defaults import CANCEL_POLL_SEC, CONTROL_TIMEOUT, POOL_LOCK_POLL_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .wire import MESSAGE_LIMIT, PoolProtocolError, decode, encode, read_state
@@ -120,13 +120,10 @@ def _socket_path(config: Path, path: Path) -> bool:
 
 
 def new_socket_path(config: Path) -> Path:
-    path = config / SOCKET_NAME
-    if len(os.fsencode(path)) <= 100:
+    path = resolve_pool_socket_path(config, SHORT_SOCKET_ROOT)
+    if path.parent == config:
         return path
-    identity = str(os.getuid()).encode() + os.fsencode(config.resolve())
-    directory = SHORT_SOCKET_ROOT / (SOCKET_PREFIX + sha256(identity).hexdigest()[:16])
-    directory.mkdir(mode=0o700, exist_ok=True)
-    path = directory / SOCKET_NAME
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     if not _socket_path(config, path):
         raise PoolProtocolError("Invalid pool socket directory")
     return path

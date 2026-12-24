@@ -25,7 +25,7 @@ from contracts.ports.guard_contract import (
 from contracts.primitives.path_rules import matches_path_globs
 from contracts.ports.lead_contract import DEPUTY_AGENT, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
-from tests.assembly.fixtures import git, init_repo
+from tests._support.fixtures import git, init_repo
 from vocab.errors import BbxError
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX, parse_branch_ref
 

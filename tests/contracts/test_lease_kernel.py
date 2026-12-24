@@ -2,57 +2,24 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import replace
 import os
 from pathlib import Path
 from threading import Barrier
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from assembly import bbx_job_host
 from boxes.worktree_occ import (
     WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _lease_state, _state,
 )
 from boxes.worktree_occ._state import State, file_lock
-from contracts.ports.ledger_contract import FactLedgerPort
 from contracts.ports.runner_contract import PoolBinding, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
-from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete
+from tests._support.lease import LeaseKernelBase, spec
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, command, commit_paths, complete
 from vocab import BbxError
 
 
-def spec(sid, pattern=None, pins=()):
-    return {"slice_id": sid, "scope": {"allowed": [pattern or f"src/{sid}.txt"]},
-            "intent": "Write one file", "read_pins": pins, "verify_cmd": DEFAULT_VERIFY_CMD}
-
-
-class _LeaseKernelBase(OccTestBase):
-    def setUp(self):
-        super().setUp()
-        self.runtime = SimpleNamespace(config_dir=self.root, log_dir=self.root)
-        self.engine = WorktreeOccEngine(self.edit_worker)
-        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
-        self.child = self.engine.resolve_child_worktree(self.repo, "delivery").child_wt
-
-    def job(self, key, generation=1):
-        return self.engine.run_job(self.repo, lease_id=key, generation=generation)
-
-    def submit(self, key, *slices):
-        return self.engine.submit(self.repo, branch="delivery", request_id=key, slices=slices)
-
-    def wait(self, *keys):
-        return self.engine.wait_any(self.repo, branch="delivery", lease_ids=keys, timeout_sec=0)
-
-    def abort(self, key, callback=None):
-        return self.engine.abort_lease(self.repo, branch="delivery", lease_id=key, confirm_stopped=callback)
-
-    def check_error(self, code, fn, *args, **kwargs):
-        with self.assertRaises(BbxError) as caught:
-            fn(*args, **kwargs)
-        self.assertEqual(caught.exception.code, code)
-
-
-class LeaseAdmissionExam(_LeaseKernelBase):
+class LeaseAdmissionExam(LeaseKernelBase):
     @patch.object(_jj_backend, "require_version")
     def test_large_delegations_keep_independent_scope_limits(self, _version):
         paths = []
@@ -132,52 +99,6 @@ class LeaseAdmissionExam(_LeaseKernelBase):
         self.check_error("SCOPE_CONFLICT", self.submit, "batch", wildcard, exact)
         self.submit("first", exact)
         self.check_error("SCOPE_CONFLICT", self.submit, "second", wildcard)
-
-    def test_concurrent_replay_is_atomic_for_the_whole_batch(self):
-        with ThreadPoolExecutor(2) as pool:
-            futures = [pool.submit(self.submit, "same", spec("one"), spec("two")) for _ in range(2)]
-            a, b = [future.result(timeout=5) for future in futures]
-        self.assertEqual({a.replayed, b.replayed}, {True, False})
-        self.assertEqual(a, replace(b, replayed=a.replayed))
-        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
-            for receipt in (a, b):
-                bbx_job_host.launch_jobs(self.runtime, self.repo, receipt)
-        self.assertEqual(spawn.call_count, 2)
-        self.assertEqual([call.args[0][-2:] for call in spawn.call_args_list],
-                         [[ticket.lease_id, str(ticket.generation)] for ticket in a.tickets])
-        self.assertTrue(self.wait()["timed_out"])
-        self.check_error("REQUEST_CONFLICT", self.submit, "same", spec("one"))
-        self.check_error("SCOPE_CONFLICT", self.submit, "bad", spec("x", "SRC/**"))
-        self.check_error("SCOPE_CONFLICT", self.submit, "bad", spec("a", "lib/é/**"), spec("b", "LIB/é/new"))
-        self.assertEqual(len(self.engine.open_leases(self.repo, "delivery")), 2)
-
-    def test_index_failure_warns_without_reissuing_or_relaunching_tickets(self):
-        write = _state.write_json
-
-        def fail_index(path, data):
-            if path.parent.name == "leases":
-                raise PermissionError("private index path")
-            write(path, data)
-
-        with patch.object(_state, "write_json", side_effect=fail_index):
-            first = self.submit("readonly", spec("one"))
-            replay = self.submit("readonly", spec("one"))
-        self.assertTrue(first.ok)
-        self.assertIs(first.replayed, False)
-        self.assertEqual(first.lease_index_warning, "PermissionError")
-        self.assertEqual(replay, replace(first, replayed=True))
-        [ticket] = first.tickets
-        self.assertEqual(ticket.state, "ACTIVE")
-        saved = self.repo_state.run(first.run_id)["request"]["receipt"]
-        self.assertEqual(saved["tickets"], [asdict(ticket)])
-        self.assertNotIn("lease_index_warning", saved)
-        self.check_error("SCOPE_CONFLICT", self.submit, "overlap", spec("one"))
-        recovered = self.submit("readonly", spec("one"))
-        self.assertEqual(recovered, replace(replay, lease_index_warning=None))
-        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
-            for receipt in (first, replay, recovered):
-                bbx_job_host.launch_jobs(self.runtime, self.repo, receipt)
-        spawn.assert_called_once()
 
     def test_index_path_error_is_disposable_but_run_write_failure_propagates(self):
         with patch.object(_state, "write_json", side_effect=PermissionError), self.assertRaises(PermissionError):
@@ -292,18 +213,6 @@ class LeaseAdmissionExam(_LeaseKernelBase):
         self.check_error("LEASE_REQUIRED", self.engine.land_batch, self.repo, run_id)
         self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, run_id, "one", patch={})
         self.check_error("SCOPE_CONFLICT", self.engine.land_batch, self.repo, "batch")
-
-    def test_failed_launch_keeps_complete_tickets_and_blocks_unconfirmed_retry(self):
-        result = self.submit("lost", spec("one"), spec("two"))
-        self.assertEqual(len(self.engine.open_leases(self.repo, "delivery")), 2)
-        with patch.object(bbx_job_host.subprocess, "Popen", side_effect=OSError("no host")):
-            self.check_error("JOB_HOST_START_FAILED", bbx_job_host.launch_jobs, self.runtime, self.repo, result)
-        self.engine = WorktreeOccEngine(self.unexpected_worker)
-        self.assertEqual(replace(result, replayed=True), self.submit("lost", spec("one"), spec("two")))
-        with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
-            self.assertEqual(self.wait()["state"], "UNKNOWN")
-        self.check_error("SCOPE_CONFLICT", self.submit, "retry", spec("one"))
 
     def test_job_scope_change_and_parallel_reservation_cover_unclaimed_jobs(self):
         self.engine.branch_configure(self.repo, "delivery", BranchContract(max_parallel=2))
@@ -425,21 +334,6 @@ class LeaseAdmissionExam(_LeaseKernelBase):
         self.assertTrue(self.wait()["ok"])
         self.assertTrue(all((self.child / f"src/{sid}.txt").exists() for sid in ("one", "two")))
 
-    def test_launch_interrupted_after_registration_never_restarts_batch(self):
-        result = self.submit("crash", spec("one"), spec("two"))
-        with (patch.object(bbx_job_host.subprocess, "Popen", side_effect=KeyboardInterrupt),
-              self.assertRaises(KeyboardInterrupt)):
-            bbx_job_host.launch_jobs(self.runtime, self.repo, result)
-        self.engine = WorktreeOccEngine(self.unexpected_worker)
-        replay = self.submit("crash", spec("one"), spec("two"))
-        self.assertIs(replay.replayed, True)
-        with patch.object(bbx_job_host.subprocess, "Popen") as spawn:
-            bbx_job_host.launch_jobs(self.runtime, self.repo, replay)
-            spawn.assert_not_called()
-        self.assertEqual(len(replay.tickets), 2)
-        with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
-
     def test_changed_binding_cannot_authorize_a_host_or_stop(self):
         ticket, = self.submit("original", spec("one")).tickets
         state = self.repo_state
@@ -486,7 +380,7 @@ class LeaseAdmissionExam(_LeaseKernelBase):
         self.assertEqual(self.wait(key)["state"], "UNKNOWN")
 
 
-class LeaseWaitInstanceExam(_LeaseKernelBase):
+class LeaseWaitInstanceExam(LeaseKernelBase):
     def unread_failure(self):
         batch = self.submit("old", spec("one"))
         self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
@@ -542,7 +436,7 @@ class LeaseWaitInstanceExam(_LeaseKernelBase):
         self.assertNotIn("reported", self.repo_state.run(old.run_id)["slices"]["one"])
 
 
-class DelegatedLeaseExam(_LeaseKernelBase):
+class DelegatedLeaseExam(LeaseKernelBase):
     def setUp(self):
         super().setUp()
         self.branch = self.engine.open_delegation(
@@ -714,27 +608,7 @@ class DelegatedLeaseExam(_LeaseKernelBase):
             self.assertEqual(row.changed_files, ("src/one.txt", "src/two.txt"))
 
 
-class LeaseRecoveryExam(_LeaseKernelBase):
-    def test_dead_submitter_cannot_change_scope_and_only_ticket_generation_can_claim(self):
-        ticket, = self.submit("handoff", spec("one", "src/**")).tickets
-        key = ticket.lease_id
-        for generation in (True, 0, -1, "1", ticket.generation + 1):
-            self.check_error("LEASE_MISMATCH", self.job, key, generation)
-        with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual(self.wait(key)["state"], "UNKNOWN")
-            self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, ticket.run_id, "one",
-                             patch={"scope": {"allowed": ["other/**"]}})
-            lease, = self.engine.open_leases(self.repo, "delivery")
-            self.assertEqual((lease.state, lease.write_scope), ("UNKNOWN", ("src/**",)))
-            self.check_error("SCOPE_CONFLICT", self.submit, "other", spec("other"))
-        self.runtime.occ = self.engine
-        self.runtime.ledger = Mock(spec=FactLedgerPort)
-        with patch.object(bbx_job_host, "build_runtime", return_value=self.runtime):
-            self.assertEqual(bbx_job_host.main([str(self.repo), key, str(ticket.generation)]), 0)
-        self.runtime.ledger.append_event.assert_not_called()
-        self.check_error("LEASE_MISMATCH", self.job, key)
-        self.assertEqual(self.wait(key)["state"], "ABSORBED")
-
+class LeaseRecoveryExam(LeaseKernelBase):
     def test_failure_before_authorization_releases_scope_without_charge(self):
         self.engine = WorktreeOccEngine(self.unexpected_worker)
 

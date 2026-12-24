@@ -26,7 +26,7 @@ from contracts.ports.guard_contract import (
 )
 from scripts.checks.check_guard_ssot import scan_repository
 from tests.assembly._assembly_test_base import AssemblyTestBase, REPO_ROOT, RuntimeTestBase
-from tests.assembly.fake_codex_server import thread_settings
+from tests._support.fake_codex_server import thread_settings
 from tests.assembly.fixtures import git, ledger_rows
 from tests.contracts import _codex_runner_test_base as peers
 

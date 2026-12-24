@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import CancelledError, Future, wait
 from contextlib import asynccontextmanager, contextmanager, suppress
 import errno
+import fcntl
 from functools import partial
 from inspect import getfile
 from itertools import count
@@ -31,7 +32,7 @@ from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 from contracts.ports.runner_contract import CancelCheck, TurnRequest
-from tests.assembly.fake_codex_server import FakeCodex
+from tests._support.fake_codex_server import FakeCodex
 
 
 APPROVALS = (
@@ -432,6 +433,23 @@ class SocketPairTransport:
         return client
 
 
+def hold_detached_pool():
+    """Run a real pool and stdio child on the socket-pair fixture until the scheduler reaps them."""
+    config = Path(os.environ["BBX_CONFIG_DIR"])
+    with (config / "pool.lock").open("wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        loop = SocketPairLoop()
+        transport = SocketPairTransport(loop.loop)
+        try:
+            transport.launch(config, lock.fileno(), {"codex": os.environ["CODEX_BIN"]}, {}, time.monotonic() + 10)
+            status = control(transport, config, "status")
+            print(status["pid"], flush=True)
+            time.sleep(30)
+        finally:
+            transport.close()
+            loop.close()
+
+
 class LoopbackPorts:
     def __init__(self) -> None:
         self.ports = set()
@@ -561,7 +579,7 @@ class LiveRunnerTestBase(unittest.TestCase):
             "import sys\n"
             "sys.dont_write_bytecode = True\n"
             f"sys.path.insert(0, {str(repo)!r})\n"
-            "from tests.assembly.fake_codex_server import serve_stdio\n"
+            "from tests._support.fake_codex_server import serve_stdio\n"
             f"from {module} import {server.__name__}\n"
             f"serve_stdio({server.__name__}, *{args!r})\n",
             encoding="utf-8",

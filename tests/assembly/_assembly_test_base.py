@@ -10,20 +10,15 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
-from assembly.bbx_cli import main as bbx_main
 from assembly.build_release import build_release_snapshot
-from assembly.container import build_runtime
 from assembly.runtime_hook import main as hook_main
-from boxes.codex_runner import CodexRunner
-from boxes.codex_runner.transport import SOCKET_NAME
-from boxes.codex_runner.wire import STATE
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.ports.runner_contract import TurnResult
-from tests.assembly.fixtures import LoopbackListener, init_repo
+from tests._support.runtime import RuntimeTestBase as IsolatedRuntimeTestBase
+from tests._support.sandbox import scratch_directory
+from tests.assembly.fixtures import LoopbackListener
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
@@ -87,76 +82,27 @@ sys.exit(7 if "--stats" in argv else 0)
     return target
 
 
-def _cleanup_tmp(scratch: TemporaryDirectory) -> None:
-    # Restore directory write bits for deletion without following release symlinks.
-    for root, _, _ in os.walk(scratch.name):
-        os.chmod(root, 0o700)
-    scratch.cleanup()
-
-
 @contextmanager
 def release_snapshot(sha: str = _SNAPSHOT_SHA):
     """Own a read-only snapshot and its current link for the caller's lifetime."""
-    scratch = TemporaryDirectory(prefix="bbx10-release-")
-    try:
-        releases = Path(scratch.name).resolve() / "releases"
+    with scratch_directory(prefix="bbx10-release-") as scratch:
+        releases = scratch / "releases"
         snapshot = build_release_snapshot(REPO_ROOT, releases, sha)
         (releases / "current").symlink_to(snapshot, target_is_directory=True)
         releases.chmod(0o555)
         yield snapshot
-    finally:
-        _cleanup_tmp(scratch)
 
 
-class RuntimeTestBase(unittest.TestCase):
-    init_repo = staticmethod(init_repo)
-
-    def setUp(self) -> None:
-        scratch = TemporaryDirectory(prefix="bbx10-")
-        self.addCleanup(_cleanup_tmp, scratch)
-        self.tmp = Path(scratch.name).resolve()
-        self.fake_bin = Path(__file__).with_name("fake_codex_server.py").resolve()
-
-        self.home = self.tmp / "home"
-        self.cfg_dir = self.tmp / "cfg"
-        self.log_dir = self.tmp / "logs"
-        for directory in (self.home, self.cfg_dir, self.log_dir):
-            directory.mkdir()
-
-    def tearDown(self) -> None:
-        if (self.cfg_dir / SOCKET_NAME).exists() or (self.cfg_dir / STATE).exists():
-            self.assertTrue(CodexRunner(config_dir=self.cfg_dir).drain_pool(5.0), "Test pool failed to drain")
-
+class RuntimeTestBase(IsolatedRuntimeTestBase):
     @cached_property
     def listener(self) -> LoopbackListener:
         listener = LoopbackListener()
         self.addCleanup(listener.close)
         return listener
 
-    @cached_property
-    def runtime(self):
-        return build_runtime(config_dir=self.cfg_dir, log_dir=self.log_dir)
-
     def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        env = dict(os.environ)
-        env.update({
-            "HOME": str(self.home),
-            "CODEX_BIN": str(self.fake_bin),
-            "BBX_PROXY_HOST": "127.0.0.1",
-            "BBX_PROXY_PORT": str(self.listener.port),
-            "BBX_CONFIG_DIR": str(self.cfg_dir),
-            "BBX_LOG_DIR": str(self.log_dir),
-        })
-        if extra:
-            env.update(extra)
-        return env
-
-    def _local_bbx(self, rt, *args: str, expected_code: int = 0) -> dict:
-        with redirect_stdout(StringIO()) as stdout:
-            code = bbx_main(args, container=rt)
-        receipt = json.loads(stdout.getvalue())
-        self.assertEqual(code, expected_code, receipt)
-        return receipt
+        os.environ.update(BBX_PROXY_HOST="127.0.0.1", BBX_PROXY_PORT=str(self.listener.port))
+        return {**os.environ, **(extra or {})}
 
     def _run_ticket(self, repo, ticket):
         return self.runtime.occ.run_job(Path(repo), lease_id=ticket["lease_id"], generation=ticket["generation"])

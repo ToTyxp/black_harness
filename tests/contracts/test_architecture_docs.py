@@ -8,7 +8,7 @@ import unittest
 
 from scripts import gen_architecture_index as index
 from scripts.checks import check_architecture_docs as gate, check_docs_and_notes
-from tests.assembly.fixtures import change, git, init_repo
+from tests._support.fixtures import change, git, init_repo
 
 
 OVERVIEW = "docs/architecture.md"

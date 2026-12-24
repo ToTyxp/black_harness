@@ -1,16 +1,23 @@
 """Contracts for parallel unittest scheduling and the Node test gate."""
 
 from collections import Counter
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, suppress
 from io import StringIO
+import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
+from contracts.primitives.runtime_env import resolve_pool_socket_path
 from scripts import run_tests_parallel as runner
+from tests._support import sandbox
+from tests._support.runtime import RuntimeTestBase
 
 
 def _case(name, size, body="pass"):
@@ -64,6 +71,59 @@ class NodeRunnerTests(unittest.TestCase):
         self.assertIn("leaf failed", self.run_gate(1))
 
 
+class SandboxTests(unittest.TestCase):
+    def test_case_restores_host_paths_and_cached_git_seed_outlives_first_checkout(self):
+        seed = {"README.md": "unchanged"}
+        with patch.dict(os.environ, BBX_RUNTIME_BIN="/foreign", CODEX_HOME="/foreign"):
+            for _ in range(2):
+                case = RuntimeTestBase()
+                try:
+                    case.setUp()
+                    self.assertNotIn("BBX_RUNTIME_BIN", os.environ)
+                    for key in ("HOME", "XDG_CACHE_HOME", "BBX_CACHE_DIR", "CODEX_HOME", "TMPDIR",
+                                "BBX_CONFIG_DIR", "BBX_LOG_DIR", "BBX_SMOKE_TMPDIR"):
+                        self.assertTrue(Path(os.environ[key]).is_relative_to(case.tmp), key)
+                    self.assertEqual(tempfile.gettempdir(), os.environ["TMPDIR"])
+                    self.assertEqual(case.runtime.runner.turn_tmp_root, Path(os.environ["BBX_CACHE_DIR"]) / "bbx-turn-tmp")
+                    checkout = case.tmp / "repo"
+                    case.init_repo(checkout, seed)
+                    self.assertEqual((checkout / "README.md").read_text(), "unchanged")
+                    (checkout / "README.md").write_text("edited")
+                finally:
+                    case.doCleanups()
+                self.assertFalse(case.tmp.exists())
+                self.assertEqual(os.environ["CODEX_HOME"], "/foreign")
+                self.assertEqual(os.environ["BBX_RUNTIME_BIN"], "/foreign")
+
+    def test_short_socket_cleanup_uses_lock_parent_and_never_follows_links(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        task = root / "task"
+        config = task / ("c" * 110)
+        config.mkdir(parents=True)
+        (config / "pool.lock").touch()
+        external = root / ("e" * 110)
+        external.mkdir()
+        (external / "pool.lock").touch()
+        (task / "outside").symlink_to(external)
+        owned = resolve_pool_socket_path(config, root)
+        foreign = resolve_pool_socket_path(external, root)
+        owned.parent.mkdir(mode=0o700)
+        foreign.parent.mkdir(mode=0o700)
+        (config / "pool-state.json").write_text(f'{{"socket_path":"{foreign}"}}')
+
+        def endpoint(path):
+            return resolve_pool_socket_path(path, root)
+
+        with patch.object(sandbox, "resolve_pool_socket_path", side_effect=endpoint):
+            sandbox.reap_sandbox(task)
+            self.assertFalse(owned.parent.exists())
+            self.assertTrue(foreign.parent.is_dir())
+            owned.parent.symlink_to(foreign.parent)
+            with self.assertRaisesRegex(RuntimeError, "Invalid test socket directory"):
+                sandbox.reap_sandbox(task)
+            self.assertTrue(foreign.parent.is_dir())
+
+
 class ParallelRunnerTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -72,9 +132,12 @@ class ParallelRunnerTests(unittest.TestCase):
         script = self.root / "scripts/run_tests_parallel.py"
         script.parent.mkdir()
         shutil.copyfile(runner.__file__, script)
+        for package in ("contracts", "vocab"):
+            (self.root / package).symlink_to(runner.ROOT / package)
         self.package = self.root / "tests/sample"
         self.package.mkdir(parents=True)
         (self.root / "tests/__init__.py").touch()
+        (self.root / "tests/_support").symlink_to(runner.ROOT / "tests/_support")
         (self.package / "__init__.py").touch()
         self.write_module("a", _case("Large", 500) + _case("Small", 10))
         self.write_module("b", _case("Medium", 200))
@@ -96,6 +159,60 @@ class ParallelRunnerTests(unittest.TestCase):
         output = self.run_cli(*args)
         self.assertNotIn("FAILED SUMMARY", output)
         return [line.split()[1] for line in output.splitlines() if line.startswith("PASS ")]
+
+    def test_parent_reaps_detached_pools_when_task_is_killed(self):
+        marker = self.root / "sessions"
+        launch = "from tests.contracts._codex_runner_test_base import hold_detached_pool; hold_detached_pool()"
+        self.write_module("crash", f"""
+import os, signal, subprocess, sys
+from pathlib import Path
+
+class Crash(unittest.TestCase):
+    def test_crash(self):
+        task = Path(os.environ["HOME"]).parent
+        with open({str(marker)!r}, "w") as record:
+            print(task, file=record, flush=True)
+            for name in ("one", "two"):
+                config = task / name
+                config.mkdir(mode=0o700)
+                pool = subprocess.Popen([sys.executable, "-B", "-c", {launch!r}], start_new_session=True,
+                                        cwd={str(runner.ROOT)!r}, stdout=subprocess.PIPE,
+                                        env=dict(os.environ, BBX_CONFIG_DIR=str(config)))
+                app = int(pool.stdout.readline())
+                self.assertEqual(os.getpgid(app), pool.pid)
+                print(pool.pid, app, file=record, flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+""")
+        output = self.run_cli(expected=1)
+        self.assertIn("FAIL tests.sample.test_crash.Crash", output)
+        self.assertIn(f"Test task terminated by signal {signal.SIGKILL}", output)
+        task, *sessions = marker.read_text().splitlines()
+        self.assertEqual(len(sessions), 2, output)
+        groups = [int(line.split()[0]) for line in sessions]
+        try:
+            self.assertFalse(Path(task).exists())
+            deadline = time.monotonic() + 3
+            while groups:
+                group = groups[-1]
+                with suppress(ProcessLookupError):
+                    while True:
+                        os.killpg(group, 0)
+                        self.assertLess(time.monotonic(), deadline, f"Pool group {group} survived SIGKILL")
+                        time.sleep(0.02)
+                groups.pop()
+        finally:
+            for group in groups:
+                with suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+
+    def test_hard_timeout_kills_the_task_group(self):
+        self.write_module("hang", _case("Hang", 1, "import time; time.sleep(30)"))
+        with (patch.object(runner, "ROOT", self.root), patch.object(runner, "_TASK_TIMEOUT_SEC", 0.5)):
+            code, detail, elapsed = runner._run("tests.sample.test_hang", self.root, {})
+        self.assertEqual(code, -signal.SIGKILL)
+        self.assertIn("Timeout", detail)
+        self.assertLess(elapsed, 5)
+        self.assertFalse(list(self.root.glob("task-*")))
 
     def test_stable_tiers_preserve_all_lpt_tasks(self):
         baseline = self.passed_tasks()

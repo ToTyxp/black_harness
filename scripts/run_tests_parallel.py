@@ -3,18 +3,28 @@
 
 import argparse
 import ast
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, suppress
 from fnmatch import fnmatchcase
 from importlib import import_module
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import tempfile
 from time import perf_counter
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from tests._support.sandbox import reap_sandbox, sandbox_env, scratch_directory
+
+_TASK_TIMEOUT_SEC = 900
 _SUMMARY_BYTES = 4096
 # Git fixtures and runtime setup cost more per line, especially when the
 # assembly fixture launches release subprocesses. Inherited costs overlap.
@@ -97,14 +107,34 @@ def _prioritize(tasks, modules, tiers, granularity, parser):
     tasks.sort(key=lambda task: ranks.get(task, len(tiers)))
 
 
-def _run(target, extra_env):
+def _run(target, suite_scratch, extra_env):
     start = perf_counter()
-    result = subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", target],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
-        env={**os.environ, **extra_env},
-    )
-    return result.returncode, result.stdout, perf_counter() - start
+    with scratch_directory(prefix="task-", parent=suite_scratch) as task_scratch:
+        env = {**sandbox_env(task_scratch), **extra_env}
+        # A detached child retaining stdout must never delay detection of the test's exit.
+        with tempfile.TemporaryFile(dir=task_scratch) as output:
+            diagnostic = ""
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-B", "-m", "unittest", target], cwd=ROOT,
+                    stdout=output, stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                )
+                try:
+                    code = process.wait(timeout=_TASK_TIMEOUT_SEC)
+                except subprocess.TimeoutExpired:
+                    code = -signal.SIGKILL
+                    diagnostic = f"Timeout after {_TASK_TIMEOUT_SEC}s: {target}\n"
+                finally:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            finally:
+                reap_sandbox(task_scratch)
+            output.seek(0)
+            if code < 0 and not diagnostic:
+                diagnostic = f"Test task terminated by signal {-code}\n"
+            detail = diagnostic + output.read().decode(errors="replace")
+    return code, detail, perf_counter() - start
 
 
 def _failure_line(output):
@@ -129,10 +159,10 @@ def _print_failures(failures):
         remaining -= size
 
 
-def _run_tasks(tasks, extra_env, granularity, max_workers):
+def _run_tasks(tasks, suite_scratch, extra_env, granularity, max_workers):
     failures = []
-    with ProcessPoolExecutor(max_workers=min(len(tasks), max_workers)) as pool:
-        pending = {pool.submit(_run, task, extra_env): task for task in tasks}
+    with ThreadPoolExecutor(max_workers=min(len(tasks), max_workers)) as pool:
+        pending = {pool.submit(_run, task, suite_scratch, extra_env): task for task in tasks}
         for future in as_completed(pending):
             code, output, elapsed = future.result()
             status = "FAIL" if code else "PASS"
@@ -172,7 +202,16 @@ def main():
     if not modules:
         parser.error("no test modules found")
 
-    sys.path.insert(0, str(ROOT))
+    with ExitStack() as stack:
+        suite_scratch = stack.enter_context(scratch_directory(prefix="bbx-suite-"))
+        env = sandbox_env(suite_scratch)
+        stack.enter_context(patch.dict(os.environ, env, clear=True))
+        stack.enter_context(patch.object(tempfile, "tempdir", env["TMPDIR"]))
+        stack.callback(reap_sandbox, suite_scratch)
+        return _schedule(args, parser, modules, suite_scratch, stack)
+
+
+def _schedule(args, parser, modules, suite_scratch, stack):
     # Queue integration fixtures first, then prefer longer tasks within each group.
     if args.granularity == "module":
         estimates = [(False, path.stat().st_size, name) for name, path in modules.items()]
@@ -182,13 +221,12 @@ def main():
     tasks = [name for _, _, name in estimates]
     if args.first:
         _prioritize(tasks, modules, args.first, args.granularity, parser)
+    extra_env = {}
     if any(module.startswith("tests.assembly.") for module in modules):
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
 
-        with release_snapshot() as snapshot:
-            return _run_tasks(tasks, {SHARED_RELEASE_DIR_ENV: str(snapshot)}, args.granularity,
-                              args.max_workers)
-    return _run_tasks(tasks, {}, args.granularity, args.max_workers)
+        extra_env[SHARED_RELEASE_DIR_ENV] = str(stack.enter_context(release_snapshot()))
+    return _run_tasks(tasks, suite_scratch, extra_env, args.granularity, args.max_workers)
 
 
 if __name__ == "__main__":

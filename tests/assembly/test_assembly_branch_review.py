@@ -10,6 +10,7 @@ from threading import Barrier
 from unittest.mock import patch
 
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
+from contracts.primitives.runtime_env import resolve_cache_dir
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import ISSUES, PASS
 from tests.assembly.fixtures import commit, git, ledger_rows
@@ -293,7 +294,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual((gate_result["command"], gate_result["exit_code"], gate_result["reason"]),
                                  (gate, gate_code, gate_reason))
                 self.assertFalse(export.exists())
-                self.assertFalse((self.tmp / "bbx-reviews").exists())
+                self.assertFalse(resolve_cache_dir("bbx-reviews").exists())
                 [status] = self._local_bbx(rt, "status", str(repo))["branches"]
                 self.assertEqual(status["review_status"], "UNREVIEWED")
                 self.assertIsNone(status["latest_review"])
@@ -483,7 +484,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             model.assert_not_called()
             archive.assert_not_called()
         self.assertFalse(export.exists())
-        self.assertFalse((self.tmp / "bbx-reviews").exists())
+        self.assertFalse(resolve_cache_dir("bbx-reviews").exists())
         self.assertEqual(rt.occ.active_branch(repo, "feat/tree--child").reviews, ())
         merged = self._local_bbx(rt, "merge-branch", str(repo), "feat/tree--child", head)
         self.assertEqual(merged["merged_child"]["verified_sha"], head)

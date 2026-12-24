@@ -12,7 +12,7 @@ from boxes.codex_runner.app_server import AppServer
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import decode, encode
 from contracts.ports.guard_contract import TurnSandboxRequest
-from tests.assembly.fake_codex_server import AssemblyFakeCodex
+from tests._support.fake_codex_server import AssemblyFakeCodex
 from tests.contracts._codex_runner_test_base import sandbox_policy
 
 
