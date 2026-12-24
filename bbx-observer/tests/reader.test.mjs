@@ -5,7 +5,7 @@ import { Duplex } from 'node:stream';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
-import { requestStatus } from '../source.mjs';
+import { QueryError, requestStatus } from '../source.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readDetail, readPool, readRepos, readStatus, validDetail } from '../reader.mjs';
@@ -45,7 +45,7 @@ test('live detail checks the current pool session and exact repo or derived chil
   save(join(root, 'instances/ui.json'), { ...branch, gate_evidence: { ...branch.gate_evidence, child_wt: other } });
   const endpoint = join(dir, 'pool.sock');
   save(endpoint, '');
-  save(join(dir, 'pool-state.json'), { socket_path: endpoint, token: 'private' });
+  save(join(dir, 'pool-observer.json'), { socket_path: endpoint, token: 'private' });
   const pool = { running: true, max_active_turns: 16, max_active_write_turns: 12, active_write_turns: 0,
     active_read_turns: 3, queued_write_turns: 0, queued_read_turns: 0, live_turns: [
       { role: 'exec', repo, repo_name: 'repo', session_id: 'first' },
@@ -84,9 +84,69 @@ test('live detail checks the current pool session and exact repo or derived chil
   await assert.rejects(readDetail(repo, 'codex:first'), /INVALID_DETAIL/);
 });
 
+test('only observer credentials are opened and stale sockets are offline', async t => {
+  const { dir, save } = fixture(t);
+  const offline = { running: false, live_turns: [] };
+  const endpoint = join(dir, 'pool.sock');
+  const path = join(dir, 'pool-observer.json');
+  save(join(dir, 'pool-state.json'), { socket_path: endpoint, token: 'control' });
+  const opened = t.mock.method(fs, 'open');
+  const lstat = fs.lstat;
+  t.mock.method(fs, 'lstat', async name => {
+    const stat = await lstat(name);
+    if (name === endpoint) stat.isSocket = () => true;
+    return stat;
+  });
+  let code;
+  t.mock.method(net, 'createConnection', () => new Duplex({
+    read() { this.destroy(code === 'QUERY_TIMEOUT' ? new QueryError(code) : Object.assign(new Error(), { code })); },
+    write(data, encoding, done) {
+      assert.deepEqual(JSON.parse(data), { action: 'status', token: 'observer' });
+      done();
+    },
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  assert.deepEqual(await readPool(), offline);
+  assert.equal(opened.mock.callCount(), 0);
+  save(path, '{');
+  await assert.rejects(readPool(), new QueryError('INVALID_POOL'));
+  save(path, { socket_path: '/tmp/bbx-runner-' + process.pid + '/pool.sock', token: 'observer' });
+  assert.deepEqual(await readPool(), offline);
+  save(path, { socket_path: endpoint, token: 'observer' });
+  assert.deepEqual(await readPool(), offline);
+  save(endpoint, '');
+  for (code of ['ECONNREFUSED', 'ENOENT']) assert.deepEqual(await readPool(), offline);
+  code = 'QUERY_TIMEOUT';
+  await assert.rejects(readPool(), new QueryError(code));
+});
+
+test('default runtime trusts the HOME link only', async t => {
+  const { dir, save } = fixture(t);
+  process.env.HOME = join(dir, 'alias');
+  symlinkSync(dir, process.env.HOME);
+  delete process.env.BBX_CONFIG_DIR;
+  const config = join(dir, '.config/bbx-runtime');
+  const path = join(config, 'pool-observer.json');
+  save(path, '{');
+  await assert.rejects(readPool(), new QueryError('INVALID_POOL'));
+  save(path, { socket_path: '/tmp/bbx-runner-' + process.pid + '/pool.sock', token: 'observer' });
+  assert.deepEqual(await readPool(), { running: false, live_turns: [] });
+  symlinkSync(config, join(dir, 'linked-config'));
+  process.env.BBX_CONFIG_DIR = join(dir, 'linked-config');
+  await assert.rejects(readPool(), /UNSAFE_PATH/);
+  process.env.BBX_CONFIG_DIR = dir;
+  symlinkSync(join(dir, 'missing'), join(dir, 'pool.sock'));
+  save(join(dir, 'pool-observer.json'), { socket_path: join(dir, 'pool.sock'), token: 'observer' });
+  await assert.rejects(readPool(), /UNSAFE_PATH/);
+});
+
 test('private state checks mode, owner, symlinks and socket placement before connecting', async t => {
   const { dir, save } = fixture(t);
-  const path = join(dir, 'pool-state.json');
+  const path = join(dir, 'pool-observer.json');
   save(path, { socket_path: join(dir, 'elsewhere/pool.sock'), token: 'private' });
   await assert.rejects(readPool(), /INVALID_POOL/);
   chmodSync(path, 0o644);
@@ -98,7 +158,7 @@ test('private state checks mode, owner, symlinks and socket placement before con
   mock.mock.restore();
   const sub = join(dir, 'sub');
   mkdirSync(sub);
-  symlinkSync(path, join(sub, 'pool-state.json'));
+  symlinkSync(path, join(sub, 'pool-observer.json'));
   process.env.BBX_CONFIG_DIR = sub;
   await assert.rejects(readPool(), /UNSAFE_PATH/);
 });

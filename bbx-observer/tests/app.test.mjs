@@ -68,7 +68,7 @@ test('granted read slots include reviews and precede live turn registration', as
   assert.match(header({ active_turns: 3, active_write_turns: 1, active_read_turns: 0 }), /读工兵 <strong>0</);
   assert.match(header({ active_turns: 3, active_write_turns: 1 }), /读工兵 <strong>2</);
   stream.pool({ data: JSON.stringify({ pool: { running: false, stopping: false, live_turns: [] }, at: Date.now() }) });
-  assert.match(elements.get('pool').innerHTML, /热池待机（按需启动）/);
+  assert.match(elements.get('pool').innerHTML, /热池未连接/);
 });
 
 test('a lost deputy alert selects the unprefixed unassigned row', async t => {

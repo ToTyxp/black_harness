@@ -14,7 +14,7 @@ for (const file of ['index.html', 'styles.css', 'app.js', 'timeline.mjs', 'diagn
   });
 }
 
-function poll(server, interval, refresh) {
+function poll(interval, refresh) {
   let pending = false;
   async function tick() {
     if (pending) return;
@@ -25,9 +25,8 @@ function poll(server, interval, refresh) {
       pending = false;
     }
   }
-  const timer = setInterval(tick, interval);
-  server.once('close', () => clearInterval(timer));
   tick();
+  return setInterval(tick, interval);
 }
 
 async function snapshot(ref, previous, now, journal) {
@@ -39,12 +38,15 @@ async function snapshot(ref, previous, now, journal) {
 }
 
 export function startObserver(port = 0) {
+  let closing = false;
+  const timers = [];
   const clients = new Set();
   const latest = new Map();
   let repos = new Map();
   let liveTurns = [];
 
   function publish(name, data) {
+    if (closing) return;
     const message = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
     latest.set(name, message);
     for (const client of clients) {
@@ -102,6 +104,7 @@ export function startObserver(port = 0) {
     const asset = assets.get(req.url);
     if (asset) return res.writeHead(200, { 'Content-Type': asset.type + '; charset=utf-8' }).end(asset.body);
     if (req.url === '/api/stream') {
+      if (closing) return res.writeHead(503).end();
       res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
       res.write(': connected\n\n');
       for (const message of latest.values()) res.write(message);
@@ -121,8 +124,25 @@ export function startObserver(port = 0) {
       res.writeHead(502).end(JSON.stringify({ error: publicError(error) }));
     }
   });
+
+  function stopPolling() {
+    closing = true;
+    for (const timer of timers.splice(0)) clearInterval(timer);
+  }
+
+  server.once('close', stopPolling);
+  server.shutdown = () => {
+    if (closing) return;
+    stopPolling();
+    server.close();
+    for (const client of clients) client.end();
+    clients.clear();
+    const grace = setTimeout(() => server.closeAllConnections?.(), POOL_INTERVAL_MS);
+    grace.unref();
+    server.once('close', () => clearTimeout(grace));
+  };
   return server.listen(port, host, () => {
-    poll(server, POOL_INTERVAL_MS, refreshPool);
-    poll(server, REPO_INTERVAL_MS, refreshRepos);
+    if (closing) return;
+    timers.push(poll(POOL_INTERVAL_MS, refreshPool), poll(REPO_INTERVAL_MS, refreshRepos));
   });
 }

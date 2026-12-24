@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { Server } from 'node:http';
+import { get, Server } from 'node:http';
 import { join } from 'node:path';
 import test from 'node:test';
 import { POOL_INTERVAL_MS, REPO_INTERVAL_MS } from '../config.mjs';
@@ -17,6 +17,7 @@ test('loopback, GET and discovery restrictions, shared polling, lazy detail and 
     t.mock.method(globalThis, 'setInterval', (tick, interval) => {
       assert.ok(!ticks.has(interval));
       ticks.set(interval, tick);
+      return interval;
     });
     t.mock.method(Server.prototype, 'listen', function (port, host, ready) {
       assert.equal(host, '127.0.0.1');
@@ -60,4 +61,39 @@ test('loopback, GET and discovery restrictions, shared polling, lazy detail and 
     save(journal, '');
     await ticks.get(REPO_INTERVAL_MS)();
     assert.match(request('/api/stream').body, /UNKNOWN/);
+
+    const cleared = t.mock.method(globalThis, 'clearInterval', interval => ticks.delete(interval));
+    const close = t.mock.method(server, 'close', () => assert.equal(ticks.size, 0));
+    const end = t.mock.method(first, 'end');
+    const before = first.body;
+    const pending = ticks.get(POOL_INTERVAL_MS)();
+    server.shutdown();
+    server.shutdown();
+    assert.equal(cleared.mock.callCount(), 2);
+    assert.equal(close.mock.callCount(), 1);
+    assert.equal(end.mock.callCount(), 1);
+    assert.equal(request('/api/stream').code, 503);
+    await pending;
+    assert.equal(first.body, before);
   });
+
+test('shutdown closes a live loopback SSE subscription', { timeout: 5000 }, async t => {
+  fixture(t);
+  const server = startObserver();
+  try {
+    await once(server, 'listening');
+  } catch (error) {
+    if (error.code === 'EPERM') return t.skip('sandbox denies loopback listen');
+    throw error;
+  }
+  t.after(() => server.shutdown());
+  const req = get('http://127.0.0.1:' + server.address().port + '/api/stream', { agent: false });
+  t.after(() => req.destroy());
+  const [res] = await once(req, 'response');
+  assert.equal(res.statusCode, 200);
+  await once(res, 'data');
+  const closed = Promise.all([once(res, 'end'), once(server, 'close')]);
+  server.shutdown();
+  server.shutdown();
+  await closed;
+});

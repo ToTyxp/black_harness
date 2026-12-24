@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { POOL_INTERVAL_MS, runtimeDirs } from './config.mjs';
 import { projectPoolLive } from './projection.mjs';
 
-export const roots = () => runtimeDirs(homedir());
+export const roots = () => runtimeDirs(realpathSync(homedir()));
 const frameLimit = 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -44,10 +44,11 @@ export function decode(bytes) {
 
 export async function inspect(path) {
   const info = await lstat(path);
+  if (info.isSymbolicLink()) throw new QueryError('UNSAFE_PATH');
   const canonical = await realpath(path);
   // Darwin exposes /tmp and /var through system links.
   const expected = process.platform === 'darwin' ? path.replace(/^\/(tmp|var)\//, '/private/$1/') : path;
-  if (canonical !== expected || info.isSymbolicLink() || info.uid !== process.getuid()) {
+  if (canonical !== expected || info.uid !== process.getuid()) {
     throw new QueryError('UNSAFE_PATH');
   }
   return info;
@@ -91,23 +92,27 @@ export async function read(path, { limit = 16 * frameLimit, part, privateMode = 
 
 export async function readPool() {
   const config = resolve(roots().config);
-  let state;
   try {
-    state = decode((await read(join(config, 'pool-state.json'), { privateMode: true, limit: frameLimit })).bytes);
+    if (!(await inspect(config)).isDirectory()) throw new QueryError('UNSAFE_PATH');
+    const credential = await read(join(config, 'pool-observer.json'), { privateMode: true, limit: frameLimit });
+    const state = decode(credential.bytes);
+    if (!state) throw new QueryError('INVALID_POOL');
+    const { socket_path: path, token } = state;
+    if (typeof token !== 'string' || !token || typeof path !== 'string' ||
+        Buffer.byteLength(path) > 103 || path.includes('\0')) throw new QueryError('INVALID_POOL');
+    if (path !== join(config, 'pool.sock')) {
+      if (!/^\/tmp\/bbx-runner-[\w-]+\/pool\.sock$/.test(path) ||
+          ((await inspect(dirname(path))).mode & 0o7777) !== 0o700) throw new QueryError('INVALID_POOL');
+    }
+    const info = await inspect(path);
+    if (!info.isSocket() || (info.mode & 0o7777) !== 0o600) throw new QueryError('INVALID_POOL');
+    return await requestStatus(createConnection({ path }), token);
   } catch (error) {
-    if (error.code === 'ENOENT') return { running: false, live_turns: [] };
-    throw error;
+    if (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') return { running: false, live_turns: [] };
+    if (error instanceof QueryError) throw error;
+    if (['EACCES', 'EPERM', 'ELOOP'].includes(error.code)) throw new QueryError('UNSAFE_PATH');
+    throw new QueryError('INVALID_POOL');
   }
-  const { socket_path: path, token } = state;
-  if (typeof token !== 'string' || !token || typeof path !== 'string' ||
-      Buffer.byteLength(path) > 103 || path.includes('\0')) throw new QueryError('INVALID_POOL');
-  if (path !== join(config, 'pool.sock')) {
-    if (!/^\/tmp\/bbx-runner-[\w-]+\/pool\.sock$/.test(path) ||
-        ((await inspect(dirname(path))).mode & 0o7777) !== 0o700) throw new QueryError('INVALID_POOL');
-  }
-  const info = await inspect(path);
-  if (!info.isSocket() || (info.mode & 0o7777) !== 0o600) throw new QueryError('INVALID_POOL');
-  return requestStatus(createConnection({ path }), token);
 }
 
 export async function requestStatus(socket, token) {

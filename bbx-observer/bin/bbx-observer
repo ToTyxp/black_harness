@@ -7,6 +7,8 @@ if (!/^\d{1,5}$/.test(port) || Number(port) > 65535) {
 } else {
   import('../server.mjs').then(({ startObserver }) => {
     const server = startObserver(Number(port));
+    process.on('SIGINT', server.shutdown);
+    process.on('SIGTERM', server.shutdown);
     server.once('listening', () => console.log(`http://127.0.0.1:${server.address().port}/`));
     server.once('error', error => {
       console.error('无法启动 BBX Observer', error.code);

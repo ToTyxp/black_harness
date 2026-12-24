@@ -41,7 +41,7 @@ function header() {
   if (pool) {
     const running = pool.running && !pool.stopping;
     if (!running && !pool.stopping) {
-      items.push(dot('sub') + '热池待机（按需启动）');
+      items.push(dot('sub') + '热池未连接');
     } else {
       const reviews = pool.live_turns.filter(t => t.role === 'review').length;
       const threads = pool.live_turns.filter(t => t.role === 'exec').reduce((n, t) => n + (t.subagent_spawns ?? 0), 0);
