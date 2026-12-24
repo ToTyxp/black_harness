@@ -48,9 +48,12 @@ def _trusted_entry(raw: str, home: Path) -> bool:
     try:
         path = Path(os.path.abspath(raw))
         resolved = Path(raw).resolve(strict=True)
-        home = home.resolve()
-        installed = Path(expand_path(_INSTALLED_RUNTIME, home))
-        releases = Path(expand_path(_RELEASES, home))
+        real_home = home.resolve()
+        # Normalize only HOME so an arbitrary link to a trusted entry cannot impersonate it.
+        if path.is_relative_to(home):
+            path = real_home / path.relative_to(home)
+        installed = Path(expand_path(_INSTALLED_RUNTIME, real_home))
+        releases = Path(expand_path(_RELEASES, real_home))
         if not resolved.is_file():
             return False
         if path == _ASSEMBLY_ENTRY:

@@ -174,21 +174,24 @@ def _covers_protect(required: tuple[str, ...], inherited: tuple[str, ...], args:
 
 
 def _session_scratch(req: HostToolRequest, home: Path) -> tuple[str, ...]:
-    brain = Path(expand_path(WORKER_READONLY_ROOTS[0], home))
-    sessions = set()
+    brains = {Path(expand_path(WORKER_READONLY_ROOTS[0], root)) for root in (home, home.resolve())}
+    session_ids = set()
     if req.conversation_id and Path(req.conversation_id).parts == (req.conversation_id,) and (
         req.conversation_id not in {".", ".."} and not req.conversation_id.startswith(".")
     ):
-        sessions.add(brain / req.conversation_id)
-    if req.transcript_path and contained(req.transcript_path, str(brain)):
-        relative = Path(os.path.abspath(req.transcript_path)).relative_to(brain)
-        if len(relative.parts) > 1 and not relative.parts[0].startswith("."):
-            sessions.add(brain / relative.parts[0])
+        session_ids.add(req.conversation_id)
+    for brain in brains:
+        if req.transcript_path and contained(req.transcript_path, str(brain)):
+            relative = Path(os.path.abspath(req.transcript_path)).relative_to(brain)
+            if len(relative.parts) > 1 and not relative.parts[0].startswith("."):
+                session_ids.add(relative.parts[0])
+    # The transcript and output may use different HOME spellings for the same session.
+    sessions = (brain / name for brain in brains for name in session_ids)
     return tuple(
         str(scratch) for session in sessions
         if session.is_dir() and not session.is_symlink()
         and not (scratch := session / "scratch").is_symlink()
-        and contained(str(scratch), str(brain))
+        and contained(str(scratch), str(session.parent))
     )
 
 

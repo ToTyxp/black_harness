@@ -95,6 +95,12 @@ class _SecurityGuardTestCase(unittest.TestCase):
         self.brain = self.antigravity / "brain/cid"
         self.brain.mkdir(parents=True)
 
+    def use_symlink_home(self):
+        alias = self.root / "home-link"
+        alias.symlink_to(self.home, target_is_directory=True)
+        self.enterContext(patch.dict(os.environ, HOME=str(alias)))
+        return alias
+
     def host(
         self, tool="run_command", *, login="Root request", args=None, command="", cwd=None, binding=True,
         transcript_path="",
@@ -506,13 +512,23 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
         alternate.parent.mkdir(parents=True)
         alternate.write_bytes(self.entry.read_bytes())
         alternate.chmod(0o700)
-        alias = self.root / "home-link"
-        alias.symlink_to(self.home, target_is_directory=True)
-        with patch.dict(os.environ, HOME=str(alias), BBX_PLUGINS_DIR=str(plugins), BBX_RUNTIME_BIN=str(alternate)):
+        self.use_symlink_home()
+        with patch.dict(os.environ, BBX_PLUGINS_DIR=str(plugins), BBX_RUNTIME_BIN=str(alternate)):
             self.assertEqual(self.host(command=self.bbx("status")).action, "allow")
             command = shlex.join([str(alternate), "status"])
             self.assertEqual(self.host(command=command).action, "abstain")
             self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
+
+    def test_symlink_home_trusts_only_the_installed_entry_and_valid_targets(self):
+        self.use_symlink_home()
+        command = "~/.gemini/config/plugins/bbx-runtime/bin/bbx status"
+        self.assertEqual(self.host(command=command, login=self.lock).action, "allow")
+        (self.home / "bbx").symlink_to(self.entry)
+        self.assertEqual(self.host(command="~/bbx status", login=self.lock).action, "deny")
+        alternate = self.outside / "bbx"
+        self.entry.rename(alternate)
+        self.entry.symlink_to(alternate)
+        self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
 
     def test_release_entry_is_trusted_at_its_published_path(self):
         release = self.home / ".gemini-codex-runs/releases/verified-release/bbx-runtime"
@@ -537,6 +553,42 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
 
 
 class BranchBbxTests(_SecurityGuardTestCase):
+    def test_symlink_home_bounds_exec_to_current_session_scratch(self):
+        alias = self.use_symlink_home()
+        scratch = self.brain / "scratch"
+        scratch.mkdir()
+        request = {"repo": str(self.repo), "prompt_text": "Inspect"}
+
+        def check(action, directory):
+            for home in (alias, self.home):
+                out = home / directory.relative_to(self.home) / "out.json"
+                with self.subTest(out=out, action=action):
+                    self.assert_bbx(action, "exec", {**request, "out": str(out)}, login=self.lock)
+
+        check("allow", scratch)
+        check("deny", self.brain.parent / "other/scratch")
+        scratch.rename(self.brain / "reports")
+        scratch.symlink_to("reports", target_is_directory=True)
+        check("deny", scratch)
+        scratch.unlink()
+        scratch.mkdir()
+        self.brain.rename(self.brain.parent / "other")
+        self.brain.symlink_to("other", target_is_directory=True)
+        check("deny", scratch)
+
+    def test_symlink_home_matches_transcript_and_output_across_home_spellings(self):
+        alias = self.use_symlink_home()
+        (self.brain / "scratch").mkdir()
+        (self.brain / "events.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": self.lock}))
+        linked = alias / self.brain.relative_to(self.home)
+        for source, target in ((linked, self.brain), (self.brain, linked)):
+            with self.subTest(source=source):
+                args = {"repo": str(self.repo), "prompt_text": "Inspect", "out": str(target / "scratch/out.json")}
+                request = HostToolRequest(
+                    mcp_tool_name("exec"), args, cwd=str(self.child), transcript_path=str(source / "events.jsonl"),
+                )
+                self.assertEqual(self.guard.evaluate_host_tool(request, branch_binding=self.binding).action, "allow")
+
     def test_lease_commands_require_bound_repo_branch_and_protection(self):
         for command, options in (
             ("submit", {"request_id": "req-1", "intent": "Test", "read_pins": ["api.py"], "verify_cmd": "true"}),
@@ -2861,6 +2913,14 @@ class TurnSandboxTests(_SecurityGuardTestCase):
 
 
 class RpcApprovalTests(_SecurityGuardTestCase):
+    def test_symlink_home_keeps_brain_readonly_and_credentials_private(self):
+        for home in (self.use_symlink_home(), self.home):
+            artifact = home / self.brain.relative_to(self.home) / "artifact.json"
+            with self.subTest(home=home):
+                self.assertTrue(self.rpc(command=f"cat {artifact}").accept)
+                self.assertFalse(self.rpc(command=f"touch {artifact}", readonly=False).accept)
+                self.assertEqual(self.host(command=f"cat {home}/.codex/config.toml").action, "deny")
+
     def test_recursive_mutations_check_deep_credentials_and_metadata(self):
         deep = self.wt / "tree/a/b"
         deep.mkdir(parents=True)

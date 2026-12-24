@@ -468,6 +468,27 @@ class GuardPool(peers.LiveRunnerTestBase):
 
 
 class GuardRelease(AssemblyTestBase):
+    def test_codex_hook_accepts_installed_tilde_entry_with_symlink_home(self):
+        self._use_local_snapshot()
+        alias = self.tmp / "home-link"
+        alias.symlink_to(self.home, target_is_directory=True)
+        repo = self.tmp / "project"
+        self.init_repo(repo)
+        groups = project_hooks(repo, self.releases_dir / "current")
+        hooks = repo / ".codex/hooks.json"
+        hooks.parent.mkdir()
+        hooks.write_text(json.dumps({"hooks": {name: [group] for name, group in groups.items()}}))
+        payload = {
+            "session_id": "guard-test", "hook_event_name": "PreToolUse", "cwd": str(repo),
+            "tool_name": "Bash", "tool_input": {"command": "~/.gemini/config/plugins/bbx-runtime/bin/bbx status"},
+        }
+        result = subprocess.run(
+            shlex.split(groups["PreToolUse"]["hooks"][0]["command"]), cwd=repo,
+            env=dict(os.environ, HOME=str(alias)), input=json.dumps(payload),
+            text=True, capture_output=True, check=True, timeout=15,
+        )
+        self.assertEqual(json.loads(result.stdout), {})
+
     def test_s3_installed_hooks_record_the_same_protected_path_rule(self):
         self._use_local_snapshot()
         repo = self.tmp / "project"
