@@ -60,6 +60,21 @@ class GuardProfileBase(RuntimeTestBase):
 
 
 class GuardProfiles(GuardProfileBase):
+    def test_private_turn_under_task_tmp_is_separate_from_release_smoke(self):
+        cwd = self.tmp / "work"
+        cwd.mkdir()
+        turn = Path(os.environ["TMPDIR"]) / "case/turns/turn"
+        req = TurnSandboxRequest("exec", "cow", str(cwd), str(self.repo), turn_tmp=str(turn))
+        policy = self.runtime.guard.resolve_turn_sandbox(req)
+        self.assertEqual(policy.env_set["TMPDIR"], str(turn.resolve()))
+
+        smoke = Path(os.environ["BBX_SMOKE_TMPDIR"])
+        self.assertTrue(smoke.is_dir())
+        alias = self.tmp / "smoke-link"
+        alias.symlink_to(smoke, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "turn_tmp overlaps"):
+            self.runtime.guard.resolve_turn_sandbox(replace(req, turn_tmp=str(alias / "turn")))
+
     def test_s1_s2_thread_profiles_and_rpc_share_the_role_boundary(self):
         graph = self.tmp / "branch_jj"
         for role in ("worker", "review", "exec"):

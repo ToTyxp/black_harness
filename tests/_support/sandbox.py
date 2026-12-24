@@ -25,7 +25,9 @@ def sandbox_env(root: Path) -> dict[str, str]:
     home = root / "home"
     cache = home / ".cache"
     tmp = root / "tmp"
-    for directory in (home, cache, tmp, root / "cfg", root / "logs"):
+    # The guard reserves the entire smoke tree. Cases also allocate private turns under TMPDIR.
+    smoke = root / "smoke"
+    for directory in (home, cache, tmp, smoke, root / "cfg", root / "logs"):
         directory.mkdir(mode=0o700)
     registry = root / _REGISTRY
     registry.touch(mode=0o600)
@@ -33,7 +35,7 @@ def sandbox_env(root: Path) -> dict[str, str]:
         "HOME": str(home), "TMPDIR": str(tmp), "CODEX_HOME": str(home / ".codex"),
         "XDG_CACHE_HOME": str(cache), "BBX_CACHE_DIR": str(cache),
         "BBX_CONFIG_DIR": str(root / "cfg"), "BBX_LOG_DIR": str(root / "logs"),
-        "BBX_SMOKE_TMPDIR": str(tmp), "BBX_TEST_SESSION_FILE": str(registry),
+        "BBX_SMOKE_TMPDIR": str(smoke), "BBX_TEST_SESSION_FILE": str(registry),
         "CODEX_BIN": str(Path(__file__).with_name("fake_codex_server.py")),
         "PYTHONPATH": str(_SESSION_SITE), "PYTHONDONTWRITEBYTECODE": "1",
     })

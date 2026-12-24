@@ -22,6 +22,7 @@ class RuntimeEnvTests(unittest.TestCase):
             self.assertEqual(runtime.resolve_host_home(env), alias)
             self.assertEqual(runtime.expand_host_path("~/plan", env), alias / "plan")
             self.assertEqual(runtime.resolve_config_dir(env), home / ".config/bbx-runtime")
+            self.assertEqual(runtime.resolve_cache_dir("bbx-turn-tmp", env), home / ".cache/bbx-turn-tmp")
 
     def test_defaults_and_explicit_environment(self):
         with patch.dict(os.environ, {"BBX_CONFIG_DIR": "elsewhere", "CODEX_HOME": "other"}):
