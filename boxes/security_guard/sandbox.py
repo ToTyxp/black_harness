@@ -7,6 +7,7 @@ from pathlib import Path
 
 from contracts.policies.guard_policy import SandboxAccess, get_guard_policy
 from contracts.primitives.path_rules import fold
+from contracts.primitives.runtime_env import resolve_host_home
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 
 from .policy import RUNS_ROOT, expand_path, path_forms, within, worker_readonly_paths, worker_seatbelt_denied_paths
@@ -36,7 +37,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
     except KeyError as exc:
         raise ValueError(f"Unsupported turn role/sandbox: {req.role}/{req.sandbox}") from exc
 
-    home = Path.home()
+    home = resolve_host_home()
     cwd = _directory(req.cwd, "cwd")
     repo = _directory(req.repo, "repo")
     config = Path(_directory(req.config_dir, "config_dir")) if req.config_dir else None

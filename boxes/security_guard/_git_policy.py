@@ -10,7 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from contracts.policies.guard_policy import get_guard_policy
-from contracts.primitives.runtime_env import clean_git_env
+from contracts.primitives.runtime_env import clean_git_env, resolve_cache_dir
 from vocab.ids import COMMIT_OID_RE, HEADS_PREFIX, short_branch_name
 
 from ._file_policy import BranchCommand, _OUTSIDE_ALLOW, _branch_write_denial, _path_denial
@@ -457,7 +457,9 @@ def _git_merge_changed_paths(
     objects, = _git_paths(boundary, "rev-parse", "--path-format=absolute", "--git-path", "objects")
     if "\n" in objects.removesuffix("\n"):
         raise ValueError("Git object directory cannot be verified.")
-    with TemporaryDirectory(prefix="bbx-merge-probe-") as directory:
+    root = resolve_cache_dir("bbx-guard")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="bbx-merge-probe-", dir=root) as directory:
         probe_objects = Path(directory)
         (probe_objects / "info").mkdir()
         (probe_objects / "info/alternates").write_bytes(os.fsencode(objects))

@@ -11,6 +11,7 @@ from contracts.cli.cli_contract import (
 )
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest
+from contracts.primitives.runtime_env import resolve_host_home
 from vocab import BbxError
 from vocab.ids import DELEGATION_BRANCH_SEP, parse_branch_ref
 
@@ -160,7 +161,7 @@ def inspect_codex_tool(
 ) -> GuardVerdict:
     """Check visible host inputs without authenticating them as AGY or granting approval."""
     try:
-        home = Path.home()
+        home = resolve_host_home()
         paths = replace(ProtectedPaths.for_host(home, coordinator=True), require_direct_bbx=True)
         cwd = req.cwd
         workspace = Path(req.workspace)

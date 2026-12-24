@@ -14,13 +14,15 @@ from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS, is_bbx_help_argv, parse_bbx_subcommand_args, validate_bbx_subcommand_options,
 )
 from contracts.ports.guard_contract import ExtractedBbxCommand
+from contracts.primitives.runtime_env import DEFAULT_PLUGINS_DIR, resolve_host_home
 
 from .policy import RUNS_ROOT, absolute, expand_path
 from .shell_guard import PYTHON, ShellCommand, split_commands
 
 
 BBX_NAMES = frozenset({"bbx", "bbx.py", "bbx_cli.py"})
-_INSTALLED_RUNTIME = "~/.gemini/config/plugins/bbx-runtime"
+# Publisher overrides do not grant trust to arbitrary executable paths.
+_INSTALLED_RUNTIME = DEFAULT_PLUGINS_DIR + "/bbx-runtime"
 _RELEASES = RUNS_ROOT + "/releases"
 _RELEASE_ENTRIES = (("bin", "bbx"), ("assembly", "bbx_cli.py"))
 _ASSEMBLY_ENTRY = Path(__file__).resolve().parents[2] / "assembly" / "bbx_cli.py"
@@ -144,7 +146,7 @@ def parse_invocation(segments: list[ShellCommand], cwd: str, home: Path) -> BbxI
 def classify_bbx_command(command: str, cwd: str) -> ExtractedBbxCommand | None:
     if "\x00" in command:
         return None
-    home = Path.home()
+    home = resolve_host_home()
     try:
         invocation = parse_invocation(split_commands(command, home), os.path.abspath(expand_path(cwd, home)), home)
     except (OSError, RuntimeError, ValueError):

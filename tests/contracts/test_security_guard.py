@@ -1736,6 +1736,8 @@ class BranchShellTests(_SecurityGuardTestCase):
 
 
     def test_branch_merge_checks_paths_after_directory_renames(self):
+        cache = self.root / "cache"
+        self.enterContext(patch.dict(os.environ, BBX_CACHE_DIR=str(cache)))
         init_repo(self.repo, {"src/one.txt": "one\n", "src/two.txt": "two\n"})
         git(self.repo, "switch", "-c", "feat/parent")
         git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
@@ -1762,6 +1764,7 @@ class BranchShellTests(_SecurityGuardTestCase):
         ))
         self.assertEqual(self.host(command=command, login=self.lock).action, "allow")
         self.assertEqual(set(objects.rglob("*")), before)
+        self.assertEqual(list((cache / "bbx-guard").iterdir()), [])
 
     def test_branch_merge_continue_requires_single_merge_head_from_frozen_base(self):
         base = init_repo(self.repo, {"local.txt": "base\n", "docs/guard.md": "protected\n"})

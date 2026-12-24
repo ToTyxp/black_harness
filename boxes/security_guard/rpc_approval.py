@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import os
-from pathlib import Path
 import shlex
 
 from contracts.ports.guard_contract import (
     RPC_APPROVAL_METHODS, RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL,
     RpcApprovalDecision, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest,
 )
+from contracts.primitives.runtime_env import resolve_host_home
 
 from .command_policy import inspect_shell
 from .policy import ProtectedPaths, absolute, contained
@@ -131,7 +131,7 @@ def _evaluate(req: RpcApprovalRequest) -> RpcApprovalDecision:
             requested.append((_path(action["path"]), False))
 
     policy = _turn_policy(req)
-    home = Path.home()
+    home = resolve_host_home()
     protected = ProtectedPaths.for_turn(home, policy)
     cwd = policy.cwd if params.get("cwd") is None else absolute(_path(params["cwd"]), policy.cwd, home)
     if protected.touches(cwd) or not contained(cwd, policy.cwd):

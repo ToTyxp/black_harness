@@ -61,7 +61,7 @@ def drain_under_launch_lock(config_dir: Path, swap_fn: Callable[[], None], timeo
 
 
 def agy_brain_dir() -> Path:
-    return Path.home() / ".gemini" / "antigravity" / "brain"
+    return runtime_env.resolve_host_home() / ".gemini" / "antigravity" / "brain"
 
 
 def find_agy_session(raw: str) -> Path | None:
@@ -79,19 +79,19 @@ def find_agy_session(raw: str) -> Path | None:
 
 def resolve_log_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
-        return Path(override).expanduser().resolve()
+        return runtime_env.expand_host_path(override).resolve()
     return runtime_env.resolve_log_dir()
 
 
 def resolve_config_dir(override: Optional[Path] = None) -> Path:
     if override is not None:
-        return Path(override).expanduser().resolve()
+        return runtime_env.expand_host_path(override).resolve()
     return runtime_env.resolve_config_dir()
 
 
 def resolve_hooks_dir(override: Optional[Path] = None) -> Optional[Path]:
     if override is not None:
-        return Path(override).expanduser().resolve()
+        return runtime_env.expand_host_path(override).resolve()
     runtime_root = Path(__file__).resolve().parents[1]
     bundled = runtime_root / "hooks"
     if (bundled / "pre-commit").is_file() and (bundled / "commit-msg").is_file():

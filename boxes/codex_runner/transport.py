@@ -1,6 +1,7 @@
 """Pool process startup and private stream connections."""
 
 from contextlib import contextmanager, suppress
+from hashlib import sha256
 import os
 from pathlib import Path
 import selectors
@@ -8,7 +9,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 from threading import Thread
 import time
 from typing import Protocol
@@ -123,7 +123,13 @@ def new_socket_path(config: Path) -> Path:
     path = config / SOCKET_NAME
     if len(os.fsencode(path)) <= 100:
         return path
-    return Path(tempfile.mkdtemp(prefix=SOCKET_PREFIX, dir=SHORT_SOCKET_ROOT)) / SOCKET_NAME
+    identity = str(os.getuid()).encode() + os.fsencode(config.resolve())
+    directory = SHORT_SOCKET_ROOT / (SOCKET_PREFIX + sha256(identity).hexdigest()[:16])
+    directory.mkdir(mode=0o700, exist_ok=True)
+    path = directory / SOCKET_NAME
+    if not _socket_path(config, path):
+        raise PoolProtocolError("Invalid pool socket directory")
+    return path
 
 
 def remove_socket(config: Path, path: Path) -> None:

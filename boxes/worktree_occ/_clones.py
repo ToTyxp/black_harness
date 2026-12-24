@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from contracts.primitives.runtime_env import resolve_cache_dir
 from vocab import DELEGATION_WORKTREES_DIR, BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g
@@ -66,7 +67,9 @@ def cow_sandbox(repo):
 @contextmanager
 def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
     """Yield a detached checkout with the supplied HEAD and frozen base."""
-    with tempfile.TemporaryDirectory(prefix="bbx-cow-") as scratch:
+    root = resolve_cache_dir("bbx-cow")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bbx-cow-", dir=root) as scratch:
         checkout = Path(scratch).resolve() / "work"
         checkout.mkdir()
         _clone_objects(repo, head_sha, checkout)

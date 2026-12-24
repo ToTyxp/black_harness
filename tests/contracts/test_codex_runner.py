@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ from boxes.codex_runner.home import (
     proxy_preflight,
 )
 from boxes.codex_runner.runner import _StartReport, _request, _result
-from boxes.codex_runner.transport import LineReader, check_cancelled
+from boxes.codex_runner.transport import LineReader, check_cancelled, new_socket_path, remove_socket
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
 from boxes.worktree_occ import WorktreeOccEngine, _jj_backend
@@ -218,6 +219,38 @@ class OfflineRunnerTests(unittest.TestCase):
                     result = runner.run_turn(TurnRequest(temporary, temporary, "Example", timeout_sec=timeout))
                     self.assertEqual((result.exit_code, result.reason), (64, "invalid_codex_request"))
             self.assertFalse(config.exists())
+
+    def test_private_socket_directory_is_stable_and_verified(self):
+        self.assertEqual(new_socket_path(Path("/short")), Path("/short/pool.sock"))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        config = root / ("c" * 110)
+        config.mkdir()
+        alias = root / ("a" * 110)
+        alias.symlink_to(config)
+        digest = sha256(os.fsencode(f"{os.getuid()}{config}")).hexdigest()[:16]
+        with patch("boxes.codex_runner.transport.SHORT_SOCKET_ROOT", root):
+            path = new_socket_path(config)
+            self.assertEqual(path, root / f"bbx-runner-{digest}/pool.sock")
+            self.assertEqual(path.parent.lstat().st_mode & 0o7777, 0o700)
+            self.assertEqual(new_socket_path(alias), path)
+            foreign = Mock(st_mode=path.parent.lstat().st_mode, st_uid=os.getuid() + 1)
+            with patch.object(Path, "lstat", return_value=foreign), self.assertRaises(PoolProtocolError):
+                new_socket_path(config)
+            path.parent.chmod(0o755)
+            with self.assertRaises(PoolProtocolError):
+                new_socket_path(config)
+            path.parent.chmod(0o700)
+            remove_socket(config, path)
+            self.assertFalse(path.parent.exists())
+            path.parent.symlink_to(config)
+            with self.assertRaises(PoolProtocolError):
+                new_socket_path(config)
+
+    def test_turn_scratch_uses_managed_cache_unless_explicit(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        with patch.dict(os.environ, BBX_CACHE_DIR=str(root)):
+            self.assertEqual(CodexRunner().turn_tmp_root, root / "bbx-turn-tmp")
+            self.assertEqual(CodexRunner(turn_tmp_root=root).turn_tmp_root, root)
 
     def test_socket_reader_preserves_partial_lines_and_buffered_frames_across_polls(self) -> None:
         polled_partial = Event()

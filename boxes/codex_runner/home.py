@@ -15,7 +15,9 @@ from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import VALID_REASONING_EFFORTS, get_pool_policy
 from contracts.primitives.atomic_io import write_bytes_atomic
 from contracts.primitives.json_strict import dumps_bytes_strict, dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, resolve_codex_bin, resolve_codex_home, resolve_loopback_proxy
+from contracts.primitives.runtime_env import (
+    clean_git_env, expand_host_path, resolve_codex_bin, resolve_codex_home, resolve_loopback_proxy,
+)
 from vocab import APPROVAL_POLICY_FILENAME, BbxError, TEMP_FAILURE_EXIT_CODE
 
 from ._defaults import PROXY_CONNECT_TIMEOUT_SEC
@@ -240,7 +242,7 @@ def _covers_any(candidate: Path, targets: tuple[Path, ...]) -> bool:
 def checked_bin_paths(config: Path, codex_bin: str | None) -> tuple[Path, ...]:
     if not codex_bin:
         return ()
-    raw = Path(codex_bin).expanduser()
+    raw = expand_host_path(codex_bin)
     # A directory alias can hide a launcher inside config even when its final target is outside.
     paths = (Path(os.path.abspath(raw)), raw.parent.resolve() / raw.name, raw.resolve())
     if _covers_any(config, paths):
@@ -263,7 +265,7 @@ def prepare_home(
     if source != home:
         _copy_auth(source, home)
     write_private(home / ".env", proxy_settings(proxy))
-    denied_set = {str(Path(path).expanduser()) for path in denied_paths}
+    denied_set = {str(expand_host_path(path)) for path in denied_paths}
     denied_set.discard(str(home))
     if protected_bins:
         denied_set = {p for p in denied_set if not _covers_any(Path(p), protected_bins)}

@@ -29,6 +29,25 @@ class OccVerifierExam(OccTestBase):
         self.assertTrue(verify.ok, verify)
         self.assertFalse((self.repo / "local-cache.tmp").exists())
 
+    def test_successful_shell_exit_kills_background_process(self):
+        pid_file = self.root / "background.pid"
+        frozen = f"trap '' TERM; sleep 30 & echo $! > {shlex.quote(str(pid_file))}; exit 0"
+        result = _verify.verify(self.repo, self.base, frozen)
+        pid = int(pid_file.read_text())
+        self.assertGreater(pid, 0)
+        deadline = monotonic() + 2
+        while monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            sleep(0.01)
+        else:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+            self.fail(f"Background process {pid} survived a successful verification")
+        self.assertTrue(result.ok, result)
+
     def test_verifier_signals_stop_the_process_group(self):
         script = dedent("""\
             from pathlib import Path
@@ -102,7 +121,8 @@ class OccVerifierExam(OccTestBase):
         self.assertEqual(result.reason, "VERIFY_NONZERO_EXIT")
 
     def test_verify_js_cache_paths_and_pnpm_configuration(self):
-        cache = self.home / ".cache/bbx-verify"
+        self.enterContext(patch.dict(os.environ, BBX_CACHE_DIR=str(self.root / "cache")))
+        cache = self.root / "cache/bbx-verify"
         frozen = (
             'test "$npm_config_cache" = "$1/npm" '
             '&& test "$pnpm_config_store_dir" = "$1/pnpm-store" '
@@ -119,6 +139,7 @@ class OccVerifierExam(OccTestBase):
             self.assertEqual(list((cache / name).glob(".write-check-*")), [])
 
     def test_verify_falls_back_when_an_existing_cache_is_read_only(self):
+        self.enterContext(patch.dict(os.environ, BBX_CACHE_DIR=str(self.home / ".cache")))
         read_only = self.home / ".cache/bbx-verify/yarn"
         read_only.mkdir(parents=True)
         read_only.chmod(0o500)

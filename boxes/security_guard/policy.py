@@ -20,7 +20,7 @@ from contracts.primitives.path_rules import (
     Scope, ScopeAtom, allows_path, conflicts_path, fold, is_metadata_path, matches, matches_path_globs,
     scope_contains, scope_patterns,
 )
-from contracts.primitives.runtime_env import resolve_codex_home
+from contracts.primitives.runtime_env import expand_host_user as expand_path, resolve_codex_home, resolve_host_home
 from vocab import APPROVAL_POLICY_FILENAME, BbxError
 from vocab.ids import (
     CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, WORKTREE_ROOT_PREFIX, is_ordinary_branch, parse_branch_ref,
@@ -182,12 +182,6 @@ def authenticate(req: HostToolRequest) -> SessionIdentity:
         return transcript
     direct = _identity_from_input(req.last_user_input, user_input=True)
     return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
-
-
-def expand_path(path: str, home: Path) -> str:
-    if path == "~" or path.startswith("~/"):
-        return str(home) + path[1:]
-    return os.path.expanduser(path)
 
 
 def absolute(path: str, cwd: str, home: Path) -> str:
@@ -382,7 +376,7 @@ def worker_seatbelt_denied_paths(
     codex_bin: str | None = None, checkout: str = "",
 ) -> frozenset[str]:
     """Freeze lexical and resolved paths for the pool profile and turn approvals."""
-    home = Path.home() if home is None else home
+    home = resolve_host_home() if home is None else home
     sources = {str(resolve_codex_home(codex_home, home=home))}
     if codex_home:
         sources.add(expand_path(codex_home, home))

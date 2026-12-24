@@ -10,6 +10,7 @@ import tempfile
 from threading import current_thread, main_thread
 
 from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
+from contracts.primitives.runtime_env import resolve_cache_dir, resolve_host_home
 from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _git as g
@@ -73,7 +74,7 @@ def _checkout(repo, oid, target):
 
 
 def _execute(checkout, writable, command, log):
-    home = Path.home()
+    home = resolve_host_home()
     paths = os.environ.get("PATH", os.defpath).split(os.pathsep)
     for path in ("/opt/homebrew/bin", "/usr/local/bin", str(home / ".local/bin"), str(home / ".cargo/bin")):
         if path not in paths:
@@ -86,9 +87,8 @@ def _execute(checkout, writable, command, log):
             env[name] = os.environ[name]
         elif (home / directory).is_dir():
             env[name] = str(home / directory)
-    cache = home / ".cache/bbx-verify"
     try:
-        _cache_dirs(env, cache)
+        _cache_dirs(env, resolve_cache_dir("bbx-verify"))
     except OSError:
         _cache_dirs(env, writable / "cache")
 
@@ -116,9 +116,6 @@ def _execute(checkout, writable, command, log):
                     raise SystemExit(128 + signal.SIGTERM)
                 return process.wait(timeout=VERIFY_TIMEOUT_SEC)
             except subprocess.TimeoutExpired:
-                waiting = False
-                _signal_group(process.pid, signal.SIGKILL)
-                process.wait()
                 return TURN_TIMEOUT_EXIT_CODE
             except (KeyboardInterrupt, SystemExit):
                 waiting = False
@@ -127,10 +124,13 @@ def _execute(checkout, writable, command, log):
                     process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
-                finally:
-                    _signal_group(process.pid, signal.SIGKILL)
-                    process.wait()
                 raise
+            finally:
+                waiting = False
+                # The shell may exit successfully while descendants still hold the checkout.
+                _signal_group(process.pid, signal.SIGKILL)
+                if process.returncode is None:
+                    process.wait()
     finally:
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)

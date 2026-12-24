@@ -33,6 +33,10 @@ class RuntimeEnvTests(unittest.TestCase):
             home = Path(tmp).resolve() / "home"
             env = {"HOME": str(home)}
             self.assertEqual(runtime.resolve_host_home(env), home)
+            self.assertEqual(runtime.resolve_config_dir(env), home / ".config/bbx-runtime")
+            self.assertEqual(runtime.resolve_log_dir(env), home / ".gemini-codex-runs/logs")
+            self.assertEqual(runtime.resolve_codex_home(env=env), home / ".codex")
+            self.assertEqual(runtime.resolve_codex_bin({**env, "CODEX_BIN": "~/bin/codex"}), str(home / "bin/codex"))
             for name in ("bbx-turn-tmp", "bbx-verify", "bbx-reviews", "bbx-cow", "bbx-guard"):
                 self.assertEqual(runtime.resolve_cache_dir(name, env), home / ".cache" / name)
             self.assertEqual(runtime.resolve_releases_dir(env), home / ".gemini-codex-runs/releases")

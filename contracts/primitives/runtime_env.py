@@ -11,6 +11,7 @@ from typing import Literal
 from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
 RUNS_HOME_SUBDIR = ".gemini-codex-runs"
+DEFAULT_PLUGINS_DIR = "~/.gemini/config/plugins"
 DEFAULT_CONFIG_DIR = "~/.config/bbx-runtime"
 DEFAULT_LOG_DIR = f"~/{RUNS_HOME_SUBDIR}/logs"
 OutputProfile = Literal["cli", "mcp"]
@@ -25,11 +26,19 @@ def resolve_host_home(env: Mapping[str, str] | None = None) -> Path:
     return (Path(home) if home else Path.home()).resolve()
 
 
-def _host_path(raw: str, env: Mapping[str, str] | None) -> Path:
+def expand_host_user(raw: str, home: Path) -> str:
+    """Keep the literal spelling of shell operands, including empty strings and slashes."""
+    if raw == "~" or raw.startswith("~/"):
+        return str(home) + raw[1:]
+    return os.path.expanduser(raw)
+
+
+def expand_host_path(raw: str | Path, env: Mapping[str, str] | None = None, *, home: Path | None = None) -> Path:
+    """Expand the home prefix while retaining relative paths and final symlinks."""
     path = Path(raw)
     if path.parts[:1] == ("~",):
-        path = resolve_host_home(env).joinpath(*path.parts[1:])
-    return path.expanduser().resolve()
+        return (home or resolve_host_home(env)).joinpath(*path.parts[1:])
+    return path.expanduser()
 
 
 def resolve_cache_dir(subdir: str, env: Mapping[str, str] | None = None) -> Path:
@@ -39,23 +48,23 @@ def resolve_cache_dir(subdir: str, env: Mapping[str, str] | None = None) -> Path
         raise ValueError("Expected a single cache directory name")
     source = _env(env)
     base = source.get("BBX_CACHE_DIR", "").strip() or source.get("XDG_CACHE_HOME", "").strip() or "~/.cache"
-    return _host_path(base, env) / subdir
+    return expand_host_path(base, env).resolve() / subdir
 
 
 def resolve_releases_dir(env: Mapping[str, str] | None = None) -> Path:
     raw = _env(env).get("BBX_RELEASES_DIR", "").strip() or f"~/{RUNS_HOME_SUBDIR}/releases"
-    return _host_path(raw, env)
+    return expand_host_path(raw, env).resolve()
 
 
 def resolve_plugins_dir(env: Mapping[str, str] | None = None) -> Path:
-    raw = _env(env).get("BBX_PLUGINS_DIR", "").strip() or "~/.gemini/config/plugins"
-    return _host_path(raw, env)
+    raw = _env(env).get("BBX_PLUGINS_DIR", "").strip() or DEFAULT_PLUGINS_DIR
+    return expand_host_path(raw, env).resolve()
 
 
 def resolve_smoke_tmpdir(env: Mapping[str, str] | None = None) -> Path | None:
     """Leave the parent selection to TemporaryDirectory when no override is set."""
     raw = _env(env).get("BBX_SMOKE_TMPDIR", "").strip()
-    return _host_path(raw, env) if raw else None
+    return expand_host_path(raw, env).resolve() if raw else None
 
 
 def runtime_dirs(env: Mapping[str, str] | None = None) -> tuple[str, str]:
@@ -66,11 +75,11 @@ def runtime_dirs(env: Mapping[str, str] | None = None) -> tuple[str, str]:
 
 
 def resolve_config_dir(env: Mapping[str, str] | None = None) -> Path:
-    return Path(runtime_dirs(env)[0]).expanduser().resolve()
+    return expand_host_path(runtime_dirs(env)[0], env).resolve()
 
 
 def resolve_log_dir(env: Mapping[str, str] | None = None) -> Path:
-    return Path(runtime_dirs(env)[1]).expanduser().resolve()
+    return expand_host_path(runtime_dirs(env)[1], env).resolve()
 
 
 def resolve_runtime_bin_override(env: Mapping[str, str] | None = None) -> str | None:
@@ -87,14 +96,13 @@ def consume_output_profile(env: MutableMapping[str, str] | None = None) -> Outpu
 
 def resolve_codex_home(explicit: str | Path | None = None, *, home: Path | None = None,
                        env: Mapping[str, str] | None = None) -> Path:
-    path = Path(explicit or _env(env).get("CODEX_HOME") or "~/.codex")
-    if home is not None and path.parts[:1] == ("~",):
-        path = home.joinpath(*path.parts[1:])
-    return path.expanduser().resolve()
+    raw = explicit or _env(env).get("CODEX_HOME") or "~/.codex"
+    return expand_host_path(raw, env, home=home).resolve()
 
 
 def resolve_codex_bin(env: Mapping[str, str] | None = None) -> str:
-    return os.path.expanduser(_env(env).get("CODEX_BIN") or "codex")
+    raw = _env(env).get("CODEX_BIN") or "codex"
+    return expand_host_user(raw, resolve_host_home(env)) if raw.startswith("~") else raw
 
 
 def resolve_loopback_proxy(env: Mapping[str, str] | None = None) -> tuple[str, int]:

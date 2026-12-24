@@ -27,13 +27,12 @@ from contracts.cli.cli_contract import (
     MCP_OUTPUT_LIMIT_BYTES as _OUTPUT_LIMIT,
     MCP_PREVIEW_BYTES as _PREVIEW_BYTES,
     MCP_SHUTDOWN_GRACE_SEC,
-    RUNS_HOME_SUBDIR,
     build_mcp_tool_schemas,
     mcp_args_to_cli_argv,
     subcommand_from_mcp_tool,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
-from contracts.primitives.runtime_env import resolve_runtime_bin_override
+from contracts.primitives.runtime_env import expand_host_path, resolve_releases_dir, resolve_runtime_bin_override
 from vocab import BbxError
 
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -41,7 +40,7 @@ _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 def _runtime_bin() -> Path:
     if override := resolve_runtime_bin_override():
-        candidate = Path(override).expanduser()
+        candidate = expand_host_path(override)
     else:
         root = Path(__file__).resolve().parents[1]
         releases = root.parent.parent
@@ -53,7 +52,7 @@ def _runtime_bin() -> Path:
         if installed:
             candidate = releases / "current" / "bbx-runtime" / "bin" / "bbx"
         else:
-            current = Path.home() / RUNS_HOME_SUBDIR / "releases" / "current" / "bbx-runtime" / "bin" / "bbx"
+            current = resolve_releases_dir() / "current" / "bbx-runtime" / "bin" / "bbx"
             sibling = root / "bin" / "bbx"
             if current.is_file():
                 candidate = current

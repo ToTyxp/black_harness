@@ -20,20 +20,20 @@ REPO_ROOT = Path(sys.argv[1]).resolve()
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from assembly._defaults import DEFAULT_CONFIG_DIR
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
-from assembly.container import OCC_WRITERS_LOCK
-from boxes.codex_runner import CodexRunner
-from boxes.codex_runner.transport import LAUNCH_LOCK
+from assembly.container import OCC_WRITERS_LOCK, drain_under_launch_lock, resolve_config_dir
+from contracts.primitives.runtime_env import (
+    clean_git_env, expand_host_path, resolve_plugins_dir, resolve_releases_dir, resolve_smoke_tmpdir,
+)
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from vocab import BbxError, parse_commit_oid
+from vocab import parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
 UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
 
 
-def _canon_dir(raw: str) -> Path:
-    path = Path(raw).expanduser()
+def _canon_dir(raw: Path) -> Path:
+    path = expand_host_path(raw)
     path.mkdir(parents=True, exist_ok=True)
     return path.resolve()
 
@@ -101,7 +101,7 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
 
 @contextmanager
 def _drain_occ(cfg_dir: Path):
-    # Writers can launch a pool, so always drain them before taking LAUNCH_LOCK.
+    # Writers can launch a pool, so always drain them before blocking pool launches.
     cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(cfg_dir / OCC_WRITERS_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -119,24 +119,10 @@ def _drain_occ(cfg_dir: Path):
         os.close(fd)
 
 
-def _drain_under_launch_lock(cfg_dir: Path, swap_fn: Any) -> None:
-    cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock_path = cfg_dir / LAUNCH_LOCK
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        if not CodexRunner(config_dir=cfg_dir).drain_pool(15.0):
-            raise RuntimeError("Codex pool failed to drain within timeout; aborting pointer switch")
-        swap_fn()
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
-
-
 def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
-    smoke_base = os.environ.get("BBX_SMOKE_TMPDIR") or None
+    smoke_base = resolve_smoke_tmpdir()
     with TemporaryDirectory(prefix="bbx-smoke-logs-", dir=smoke_base) as smoke_logs:
-        env = dict(os.environ)
+        env = clean_git_env()
         env["BBX_LOG_DIR"] = smoke_logs
         bbx_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx"
         hook_bin = plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
@@ -291,15 +277,15 @@ def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Atomic single-pointer publisher and rollback tool for BBX V10")
     parser.add_argument("--target-sha", default="")
-    parser.add_argument("--releases-dir", default=os.environ.get("BBX_RELEASES_DIR") or "~/.gemini-codex-runs/releases")
-    parser.add_argument("--plugins-dir", default=os.environ.get("BBX_PLUGINS_DIR") or "~/.gemini/config/plugins")
-    parser.add_argument("--config-dir", default=os.environ.get("BBX_CONFIG_DIR", "").strip() or DEFAULT_CONFIG_DIR)
+    parser.add_argument("--releases-dir", type=Path)
+    parser.add_argument("--plugins-dir", type=Path)
+    parser.add_argument("--config-dir", type=Path)
     parser.add_argument("--rollback", default="")
     args = parser.parse_args(argv)
 
-    releases_dir = _canon_dir(args.releases_dir)
-    plugins_dir = _canon_dir(args.plugins_dir)
-    cfg_dir = Path(args.config_dir).expanduser().resolve()
+    releases_dir = _canon_dir(args.releases_dir or resolve_releases_dir())
+    plugins_dir = _canon_dir(args.plugins_dir or resolve_plugins_dir())
+    cfg_dir = resolve_config_dir(args.config_dir)
     current_link = releases_dir / "current"
 
     mode = "rollback_v10" if args.rollback else "publish"
@@ -307,9 +293,10 @@ def main(argv: list[str]) -> int:
     try:
         if mode == "publish":
             if not target_sha:
+                git_env = clean_git_env()
                 branch = subprocess.run(
                     ["git", "-C", str(REPO_ROOT), "symbolic-ref", "-q", "--short", "HEAD"],
-                    capture_output=True,
+                    capture_output=True, env=git_env,
                     text=True,
                 ).stdout.strip()
                 if branch != "main":
@@ -318,7 +305,7 @@ def main(argv: list[str]) -> int:
                     )
                 dirty = subprocess.run(
                     ["git", "-C", str(REPO_ROOT), "status", "--porcelain"],
-                    capture_output=True,
+                    capture_output=True, env=git_env,
                     text=True,
                     check=True,
                 ).stdout.strip()
@@ -326,7 +313,7 @@ def main(argv: list[str]) -> int:
                     raise RuntimeError("Refusing publish from dirty working tree")
                 target_sha = subprocess.run(
                     ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "HEAD"],
-                    capture_output=True,
+                    capture_output=True, env=git_env,
                     text=True,
                     check=True,
                 ).stdout.strip()
@@ -355,7 +342,7 @@ def main(argv: list[str]) -> int:
         with _drain_occ(cfg_dir):
             prev_state = _capture_host_state(releases_dir, plugins_dir)
             try:
-                _drain_under_launch_lock(cfg_dir, _swap_pointers)
+                drain_under_launch_lock(cfg_dir, _swap_pointers)
                 _run_smoke_checks(plugins_dir, mode=mode)
             except Exception:
                 _restore_host_state(prev_state, releases_dir, plugins_dir)

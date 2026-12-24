@@ -18,6 +18,7 @@ from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
 from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
 from contracts.primitives.json_strict import dumps_strict, loads_strict
+from contracts.primitives.runtime_env import clean_git_env, expand_host_path
 from contracts.primitives.schema import str_tuple
 from vocab import BbxError, parse_commit_oid
 
@@ -140,17 +141,17 @@ def _freeze_readonly_recursive(target: Path, executables: set[Path]) -> None:
 
 
 def _extract_git_commit_tree(repo_root: Path, oid: str, dest: Path) -> Path:
+    env = clean_git_env()
     verify = subprocess.run(
         ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{oid}^{{commit}}"],
-        capture_output=True,
+        capture_output=True, env=env,
         text=True,
     )
     if verify.returncode != 0 or verify.stdout.strip().lower() != oid.lower():
         raise BbxError("release", "COMMIT_NOT_FOUND", f"Commit {oid} does not exist in {repo_root}")
     archive = subprocess.Popen(
         ["git", "-C", str(repo_root), "archive", "--format=tar", oid],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
     )
     assert archive.stdout is not None and archive.stderr is not None
     untar = subprocess.run(["tar", "-xf", "-", "-C", str(dest)], stdin=archive.stdout, capture_output=True)
@@ -177,7 +178,7 @@ def build_release_snapshot(
 ) -> Path:
     oid = str(parse_commit_oid(target_sha, phase="release"))
     repo_root = repo_root.resolve()
-    releases_dir = releases_dir.expanduser().resolve()
+    releases_dir = expand_host_path(releases_dir).resolve()
     releases_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     final_dir = releases_dir / oid
     lock_file = releases_dir / f".build-{oid}.lock"
@@ -245,6 +246,7 @@ def build_release_snapshot(
                 bin_bbx.write_text(CLI_WRAPPER, encoding="utf-8")
                 bin_mcp = rt_dir / "bin" / "bbx-mcp"
                 bin_mcp.write_text(MCP_WRAPPER, encoding="utf-8")
+                # Keep the entry point paired with codex_project.py from the pinned tree.
                 manager = src_root / "scripts" / "codex-mode.py"
                 if not manager.is_file():
                     raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing scripts/codex-mode.py in {oid}")

@@ -18,6 +18,7 @@ from contracts.ports.guard_contract import (
 )
 from contracts.ports.lead_contract import DEPUTY_AGENT, RELAY_AGENT, SQUAD_AGENT
 from contracts.primitives.json_strict import load_json_strict
+from contracts.primitives.runtime_env import resolve_host_home
 from vocab.errors import BbxError
 from vocab.ids import MAIN_REF, parse_branch_ref
 
@@ -517,7 +518,7 @@ def _dispatch(
         status = _branch_status(binding, lock.repo, lock.branch)
         if status.delegation_id:
             return _host_denial("Deputy branch requires a deputy lock.", "guard:host.bbx_role_denied")
-    home = Path.home()
+    home = resolve_host_home()
     paths = ProtectedPaths.for_host(
         home,
         coordinator=identity.kind in ("coordinator", "subagent"),

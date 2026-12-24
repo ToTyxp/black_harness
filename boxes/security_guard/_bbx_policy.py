@@ -17,6 +17,7 @@ from contracts.primitives.path_rules import (
     compile_scope, is_metadata_path, matches_path_globs, scope_contains, scope_patterns, strict_shrink,
     write_scopes_overlap,
 )
+from contracts.primitives.runtime_env import resolve_host_home
 from vocab.ids import (
     CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, MAIN_REF, is_ordinary_branch, parse_branch_ref, parse_run_id,
     parse_slice_id, short_branch_name,
@@ -322,7 +323,7 @@ def validate_verify_command(command: str, cwd: str) -> str | None:
     try:
         if not command.strip() or "\x00" in command:
             return "Verification command is missing or malformed."
-        home = Path.home()
+        home = resolve_host_home()
         location = absolute(cwd or ".", os.getcwd(), home)
         paths = replace(ProtectedPaths.for_host(home, coordinator=False), checkout=location)
         segments = split_commands(command, home)
@@ -369,7 +370,7 @@ def validate_bbx_paths(
 ) -> str | None:
     """Apply the host path policy to direct CLI operands before consuming them."""
     try:
-        paths = ProtectedPaths.for_host(Path.home(), coordinator=True)
+        paths = ProtectedPaths.for_host(resolve_host_home(), coordinator=True)
         return _bbx_path_denial(
             subcommand, args, cwd, paths, child_wt=child_wt, review_archive=review_archive,
         ) or None

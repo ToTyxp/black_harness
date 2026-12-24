@@ -16,7 +16,7 @@ from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
-from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, WorktreeOccPort
+from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -25,6 +25,20 @@ POISON_FIELDS = ('"x":0,"x":1', '"x":NaN', '"x":1e999')
 
 
 class WorktreeOccExam(OccTestBase):
+    def test_review_without_session_uses_managed_cache(self):
+        cache = self.root / "custom/cache"
+        self.enterContext(patch.dict("os.environ", BBX_CACHE_DIR=str(cache)))
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
+        report = {"verdict": "PASS", "intent_aligned": True}
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            self.assertEqual(review.sandbox_cwd.parent.parent, cache / "bbx-cow")
+            recorded = engine.commit_branch_review(self.repo, review, report)
+        self.assertFalse(review.sandbox_cwd.exists())
+        archive = cache / "bbx-reviews" / instance.instance_id / "r1.json"
+        self.assertEqual(recorded.out_path, str(archive))
+        self.assertEqual(json.loads(archive.read_bytes()), report)
+
     def test_run_rejects_invalid_json_as_bad_state_record(self):
         state = self.repo_state
         path = state.subdir(RUN_LOCKS_SUBDIR, create=True) / "batch.json"

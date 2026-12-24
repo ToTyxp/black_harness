@@ -7,10 +7,10 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
-import tempfile
 
 from contracts.ports.review_contract import has_frozen_objective_evidence
 from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
+from contracts.primitives.runtime_env import resolve_cache_dir
 from vocab import short_branch_name, BbxError
 
 from . import _git as g, _lease_state as leases
@@ -293,8 +293,8 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             raise BbxError("review", "BRANCH_REVIEW_CAS_FAILED", review.target_ref)
         number = len(snapshot.reviews) + 1
         session = review.contract.agy_session_dir or agy_session_dir
-        root = Path(session) / "scratch" if session else Path(tempfile.gettempdir()).resolve()
-        archive_dir = root / REVIEW_ARCHIVE_DIR / snapshot.instance_id
+        archives = Path(session) / "scratch" / REVIEW_ARCHIVE_DIR if session else resolve_cache_dir(REVIEW_ARCHIVE_DIR)
+        archive_dir = archives / snapshot.instance_id
         archive = archive_dir / f"r{number}.json"
         if out is not None:
             out = Path(out).resolve()
@@ -314,8 +314,11 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             prior_reviewed_sha=prior_reviewed_sha, review_mode=review_mode,
             merged_child_count=len(children),
         )
-        directory(root, create=True)
-        directory(archive_dir.parent, create=True)
+        if session:
+            directory(archives.parent, create=True)
+        else:
+            archives.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory(archives, create=True)
         directory(archive_dir, create=True)
         if snapshot.reviews:
             _discard_review_staging(Path(snapshot.reviews[-1].out_path), committed=True)

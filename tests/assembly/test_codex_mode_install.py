@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import runpy
 import shlex
 import subprocess
 import sys
@@ -11,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from assembly.codex_project import is_enabled
+from assembly.codex_project import _manage, is_enabled
 from contracts.primitives import atomic_io
 from tests.assembly.fixtures import git, init_repo
 
@@ -63,10 +62,17 @@ class CodexModeInstallTests(unittest.TestCase):
                 raise OSError("directory sync failed")
             sync(directory)
 
-        with patch.object(sys, "path", sys.path.copy()), patch.dict(os.environ, BBX_RELEASES_DIR=str(self.releases)):
-            manage = runpy.run_path(str(SCRIPT))["_manage"]
+        with patch.dict(os.environ, BBX_RELEASES_DIR=str(self.releases)):
             with patch.object(atomic_io, "sync_directory", fail_once), self.assertRaisesRegex(OSError, "directory sync"):
-                manage(self.repo, self.repo / ".git", "enable")
+                _manage(self.repo, self.repo / ".git", "enable")
+
+    def test_git_environment_cannot_redirect_installation(self):
+        other = self.root / "other"
+        init_repo(other)
+        with patch.dict(os.environ, GIT_DIR=str(other / ".git"), GIT_WORK_TREE=str(other)):
+            self.assertTrue(self.run_mode("enable")["changed"])
+        self.assertTrue(is_enabled(self.repo, self.current))
+        self.assertFalse((other / ".codex/hooks.json").exists())
 
     def test_directory_sync_failure_unwinds_both_files(self):
         self.exclude.parent.mkdir(exist_ok=True)

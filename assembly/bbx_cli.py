@@ -32,7 +32,7 @@ from contracts.cli.cli_contract import (
 )
 from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.primitives.json_strict import load_json_strict, loads_strict
-from contracts.primitives.runtime_env import OutputProfile, clean_git_env, consume_output_profile
+from contracts.primitives.runtime_env import OutputProfile, clean_git_env, consume_output_profile, expand_host_path
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewRequest
@@ -99,7 +99,7 @@ def _read_stdin_json(*, phase: str) -> Any:
 
 def _read_json_file(path: Path, *, phase: str) -> Any:
     try:
-        return load_json_strict(path.expanduser().read_text(encoding="utf-8"), phase=phase)
+        return load_json_strict(expand_host_path(path).read_text(encoding="utf-8"), phase=phase)
     except (OSError, ValueError, RecursionError) as exc:
         raise BbxError(phase, "INVALID_JSON_FILE", f"{path}: {exc}", exit_code=2) from exc
 
@@ -192,7 +192,7 @@ def _source_file(raw: str | None, flag: str, phase: str) -> str | None:
         return None
     if not isinstance(raw, str):
         raise BbxError(phase, "INVALID_SOURCE_FILE", f"{flag} requires a file path.", exit_code=2)
-    path = Path(raw).expanduser().resolve()
+    path = expand_host_path(raw).resolve()
     if not path.is_file():
         raise BbxError(phase, "SOURCE_FILE_NOT_FOUND", f"Missing {flag} file: {path}", exit_code=2)
     return str(path)
@@ -578,14 +578,14 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     if args.prompt_text is not None:
         prompt_text = sys.stdin.read() if args.prompt_text == "-" else args.prompt_text
     else:
-        prompt_path = Path(args.prompt).expanduser()
+        prompt_path = expand_host_path(args.prompt)
         if not prompt_path.is_file():
             raise BbxError("exec", "PROMPT_NOT_FOUND", f"Missing --prompt file: {prompt_path}", exit_code=2)
         prompt_text = prompt_path.read_text(encoding="utf-8")
     agy_session_dir = _resolve_agy_session(args.agy_session)
     instructions_text: str | None = None
     if args.instructions:
-        inst_path = Path(args.instructions).expanduser()
+        inst_path = expand_host_path(args.instructions)
         if not inst_path.is_file():
             raise BbxError("exec", "INSTRUCTIONS_NOT_FOUND", f"Missing --instructions file: {inst_path}", exit_code=2)
         instructions_text = inst_path.read_text(encoding="utf-8")
@@ -622,7 +622,7 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     output_text = turn.raw_text or turn.summary
     out_written: str | None = None
     if args.out and turn.ok:
-        out_path = Path(args.out).expanduser()
+        out_path = expand_host_path(args.out)
         _check_host_paths(rt, "exec", {"out": str(out_path)})
         _write_exec_output(out_path, output_text)
         out_written = str(out_path)

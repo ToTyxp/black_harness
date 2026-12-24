@@ -22,7 +22,7 @@ from contracts.ports.runner_contract import (
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
-from contracts.primitives.runtime_env import resolve_codex_home, runtime_dirs
+from contracts.primitives.runtime_env import expand_host_path, resolve_cache_dir, resolve_codex_home, runtime_dirs
 from vocab.errors import BbxError
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
@@ -100,14 +100,14 @@ class CodexRunner:
         seatbelt_denied_paths: SeatbeltDenyLookup | None = None,
         sandbox_resolver: TurnSandboxResolver | None = None, turn_tmp_root: Path | None = None,
     ) -> None:
-        self.config_dir = Path(config_dir if config_dir is not None else runtime_dirs()[0]).expanduser().absolute()
+        self.config_dir = expand_host_path(config_dir if config_dir is not None else runtime_dirs()[0]).absolute()
         self.snapshot_root = str(PACKAGE_ROOT if snapshot_root is None else snapshot_root)
         self.approval_handler = approval_handler
         self.proxy_check = proxy_check
         self.transport = UnixPoolTransport() if transport is None else transport
         self.seatbelt_denied_paths = seatbelt_denied_paths
         self.sandbox_resolver = sandbox_resolver
-        self.turn_tmp_root = turn_tmp_root or Path.home() / ".cache" / "bbx-turn-tmp"
+        self.turn_tmp_root = turn_tmp_root or resolve_cache_dir("bbx-turn-tmp")
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
         try:
@@ -318,7 +318,7 @@ class CodexRunner:
         token = secrets.token_hex(16)
         temporary = None
         if get_guard_policy().sandboxes[turn["sandbox"]].private_tmp:
-            temporary = str(self.turn_tmp_root.expanduser().resolve() / f"turn-{token}")
+            temporary = str(expand_host_path(self.turn_tmp_root).resolve() / f"turn-{token}")
         request = TurnSandboxRequest(
             role=turn["role"], sandbox=turn["sandbox"], cwd=turn["cwd"], repo=turn["repo"],
             config_dir=str(self.config_dir), graph_dir=turn["graph_dir"], turn_tmp=temporary,
