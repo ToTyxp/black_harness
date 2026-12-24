@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import asdict
 import math
 from pathlib import Path
 import time
@@ -10,7 +11,7 @@ import time
 from contracts.ports.guard_contract import TurnSandboxPolicy
 from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
 from contracts.ports.runner_contract import (
-    MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, PoolBinding,
+    MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, LiveTurnPublic, PoolBinding,
 )
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
 from vocab import BbxError, parse_branch_ref, parse_slice_id, short_branch_name
@@ -277,15 +278,18 @@ class Turn:
         return PoolBinding(self.pool_instance_id, self.sid, self.turn_id,
                            self.request["lease_id"], self.request["generation"])
 
-    def snapshot(self) -> dict:
-        return {
+    def snapshot(self, *, public: bool = False) -> dict:
+        row = {
             "role": self.policy.role, "is_write": self.is_write,
             "repo": self.policy.repo, "repo_name": Path(self.policy.repo).name,
             "branch": self.branch, "slice_id": self.slice_id,
-            "pool_instance_id": self.pool_instance_id, "session_id": self.sid, "turn_id": self.turn_id,
             "lease_id": self.request.get("lease_id"), "generation": self.request.get("generation"),
-            **self.usage.snapshot(),
         }
+        usage = {"session_id": self.sid, "turn_id": self.turn_id, **self.usage.snapshot()}
+        if public:
+            metrics = LiveTurnPublic.from_mapping(usage)
+            return {**row, "sandbox": self.policy.sandbox, **(asdict(metrics) if metrics else {})}
+        return {**row, "pool_instance_id": self.pool_instance_id, **usage}
 
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
         return {

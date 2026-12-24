@@ -1,5 +1,6 @@
 """Runner settings, approvals, cancellation, and turn telemetry contracts."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -131,8 +132,17 @@ class RunnerTurnTests(LiveRunnerTestBase):
 
     def test_unconfirmed_nonleased_stop_retains_turn_tmp(self) -> None:
         close = InProcessAppServer.close
+        waiting = Event()
+        exited = asyncio.Event()
+        self.addCleanup(self.socket_loop.loop.call_soon_threadsafe, exited.set)
+
+        async def wait_for_exit():
+            waiting.set()
+            await exited.wait()
+            return 0
 
         async def unconfirmed(app):
+            app.process.wait = wait_for_exit
             await close(app)
             return False
 
@@ -142,6 +152,16 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.assertTrue(result.pool_exited)
         self.assertFalse(result.can_retry_salvage)
         self.assertTrue(result.metrics["turn_tmp_retained"])
+        self.assertTrue(waiting.wait(2))
+        self.assertFalse((self.config / "pool-state.json").exists())
+        self.assertFalse((self.config / "pool-observer.json").exists())
+        self.assertFalse(self.runner.drain_pool(0.1))
+        swap = Mock()
+        with self.assertRaises(RuntimeError):
+            self.runner.drain_under_launch_lock(swap, 0.1)
+        swap.assert_not_called()
+        self.socket_loop.loop.call_soon_threadsafe(exited.set)
+        self.assertTrue(self.runner.drain_pool(2))
         tmp = self.log("thread/start")[0]["config"]["shell_environment_policy"]["set"]["TMPDIR"]
         self.assertTrue(Path(tmp).is_dir())
 

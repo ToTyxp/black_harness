@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
 import selectors
+import signal
 import socket
 import stat
 import subprocess
@@ -90,10 +91,11 @@ class LineReader:
 def exchange(transport: PoolTransport, config: Path, request: dict, timeout: float = CONTROL_TIMEOUT,
              cancel_check: CancelCheck | None = None):
     check_cancelled(cancel_check)
+    deadline = time.monotonic() + timeout
     state = read_state(config)
-    with transport.connect(config, state, timeout) as conn:
+    with transport.connect(config, state, max(0, deadline - time.monotonic())) as conn:
         check_cancelled(cancel_check)
-        conn.settimeout(timeout)
+        conn.settimeout(max(0, deadline - time.monotonic()))
         with selectors.DefaultSelector() as selector:
             stream = LineReader(conn, selector)
             conn.sendall(encode({**request, "token": state["token"]}))
@@ -103,8 +105,9 @@ def exchange(transport: PoolTransport, config: Path, request: dict, timeout: flo
 def control(transport: PoolTransport, config: Path, action: str, timeout: float = CONTROL_TIMEOUT) -> dict:
     try:
         timeout = min(CONTROL_TIMEOUT, timeout)
+        deadline = time.monotonic() + timeout
         with exchange(transport, config, {"action": action}, timeout) as (_, stream):
-            return stream.read(timeout)
+            return stream.read(deadline - time.monotonic())
     except (OSError, ValueError, TypeError, KeyError):
         return {"running": False}
 
@@ -176,20 +179,26 @@ class UnixPoolTransport:
                 if (code := process.poll()) is not None:
                     detail = process.stderr.read(2048).decode(errors="replace").strip()
                     raise OSError(detail or f"Codex pool startup exited with code {code}")
-                status = control(self, config, "status", CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT)
+                interval = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
+                status = control(self, config, "status", min(interval, deadline - time.monotonic()))
                 if status.get("pid") == process.pid:
                     Thread(target=process.wait, daemon=True).start()
                     return
-                time.sleep(POOL_LOCK_POLL_SEC)
+                time.sleep(min(POOL_LOCK_POLL_SEC, max(0, deadline - time.monotonic())))
             raise TimeoutError("Codex pool startup timed out")
         except BaseException:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=PROCESS_SHUTDOWN_TIMEOUT_SEC)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            # The bootstrap child can outlive the group leader.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=PROCESS_SHUTDOWN_TIMEOUT_SEC)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=PROCESS_SHUTDOWN_TIMEOUT_SEC)
+            else:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
             raise
         finally:
             process.stderr.close()

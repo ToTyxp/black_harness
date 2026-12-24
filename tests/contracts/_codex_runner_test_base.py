@@ -385,7 +385,8 @@ class SocketPairTransport:
                 pool = Pool(config, identity, proxy, denied_paths=denied_paths)
                 if self.fake_log is not None:
                     pool.app = InProcessAppServer(self.fake_log)
-                    pool.pid = os.getpid()
+                    # In-process fixtures have no daemon. Use a PID outside the host PID range.
+                    pool.pid = 2**30
                 await pool.serve(listen)
             except BaseException as exc:
                 if not ready.done():

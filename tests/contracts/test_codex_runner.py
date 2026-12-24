@@ -4,17 +4,20 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import selectors
+import signal
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import tomllib
 import unittest
-from unittest.mock import AsyncMock, Mock, create_autospec, patch
+from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
 from boxes.codex_runner._stops import record_start
@@ -25,7 +28,7 @@ from boxes.codex_runner.home import (
     proxy_preflight,
 )
 from boxes.codex_runner.runner import _StartReport, _request, _result
-from boxes.codex_runner.transport import LineReader, check_cancelled, new_socket_path, remove_socket
+from boxes.codex_runner.transport import LineReader, UnixPoolTransport, check_cancelled, new_socket_path, remove_socket
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
@@ -39,6 +42,56 @@ from tests.contracts._codex_runner_test_base import (
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_launch_timeout_reaps_group_with_bounded_waits(self):
+        process = Mock(pid=123, stdin=io.BytesIO(), stderr=io.BytesIO())
+        process.wait.side_effect = [subprocess.TimeoutExpired("daemon", 1), -9]
+        with patch("subprocess.Popen", return_value=process), patch("os.killpg") as killpg:
+            with self.assertRaises(TimeoutError):
+                UnixPoolTransport().launch(Path("/"), 4, {"codex": "test", "snapshot_root": "/"}, {}, 0)
+        self.assertEqual(killpg.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+        self.assertEqual(process.wait.call_count, 2)
+        for invocation in process.wait.call_args_list:
+            self.assertGreater(invocation.kwargs["timeout"], 0)
+
+    def test_switch_requires_launch_lock_and_observed_pid_exit(self):
+        runner = CodexRunner(config_dir=Path(self.enterContext(TemporaryDirectory())))
+        swap = Mock()
+        gate = runner._try_launch_gate()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "launch lock"):
+                runner.drain_under_launch_lock(swap, 0.05)
+        finally:
+            os.close(gate)
+        lock = runner._lock_pool(create=True)
+
+        def stop(*args):
+            os.close(lock)
+            return {"stopping": True, "pid": os.getpid()}
+
+        with patch("boxes.codex_runner.runner.control", side_effect=stop):
+            with self.assertRaisesRegex(RuntimeError, "drain"):
+                runner.drain_under_launch_lock(swap, 0.15)
+        swap.assert_not_called()
+
+    def test_drain_cannot_succeed_on_pid_change_while_locked(self):
+        runner = CodexRunner(config_dir=Path(self.enterContext(TemporaryDirectory())))
+        lock = runner._lock_pool(create=True)
+        self.addCleanup(os.close, lock)
+        replies = [{"stopping": True, "pid": 123}, {"running": True, "pid": 456}]
+        with patch("boxes.codex_runner.runner.control", side_effect=replies + [{}] * 4) as control:
+            self.assertFalse(runner.drain_pool(0.2))
+        self.assertGreaterEqual(control.call_count, 2)
+
+    def test_rotation_waits_for_observed_pid_after_lock_release(self):
+        transport = create_autospec(PoolTransport, instance=True)
+        runner = CodexRunner(config_dir=Path(self.enterContext(TemporaryDirectory())), transport=transport)
+        old = {"running": True, "pid": os.getpid(), "stopping": False}
+        with patch("boxes.codex_runner.runner.control", side_effect=[old, dict(old, stopping=True), {}, {}]), \
+                patch("boxes.codex_runner.runner.STARTUP_TIMEOUT", 0.12):
+            with self.assertRaises(TimeoutError):
+                runner._ensure_pool({"snapshot_root": "new"}, {}, None, ())
+        transport.launch.assert_not_called()
+
     def test_poison_json_rejected_by_pool_receipt_and_models_cache(self):
         request = TurnRequest("/", "/", "Example", output_schema=CUSTOM_SCHEMA)
         with TemporaryDirectory() as tmp:
@@ -920,6 +973,26 @@ class RunnerPoolTests(LiveRunnerTestBase):
                     client.settimeout(2)
                     client.sendall(encode({"action": "stop", "token": "invalid-token"}))
                     self.assertEqual(client.recv(1), b"")
+                observer_path = config / "pool-observer.json"
+                self.assertEqual(observer_path.stat().st_mode & 0o777, 0o600)
+                observer = decode(observer_path.read_bytes())
+                self.assertNotEqual(observer["token"], state["token"])
+                self.assertEqual({**observer, "token": state["token"]}, state)
+                for action in ("stop", "run", "interrupt", "confirm_stopped", "unknown", "Status", "status"):
+                    with self.subTest(action=action), runner.transport.connect(config, observer, 2) as client:
+                        client.settimeout(2)
+                        client.sendall(encode({"action": action, "token": observer["token"]}))
+                        with client.makefile("rb") as stream:
+                            reply = stream.readline()
+                        if action != "status":
+                            self.assertEqual(reply, b"")
+                            continue
+                        public = decode(reply)
+                        self.assertEqual(public["active_turns"], 1)
+                        self.assertIn("queued_read_turns", public)
+                        self.assertFalse({"pool_instance_id", "pid", "codex", "snapshot_root", "config_digest",
+                                          "proxy_digest"}.intersection(public))
+                        self.assertNotIn("pool_instance_id", public["live_turns"][0])
                 live = self.make_runner(config=config).read_pool_live_status()
                 self.assertEqual((live.running, live.active_turns, len(live.live_turns)), (True, 1, 1))
                 self.assertFalse(live.stopping)
@@ -939,6 +1012,37 @@ class RunnerPoolTests(LiveRunnerTestBase):
 
 
 class RunnerRotationTests(LiveRunnerTestBase):
+    def test_snapshot_switch_at_launch_gate_precedes_any_control(self):
+        root = self.path / "old" / "bbx-runtime"
+        root.mkdir(parents=True)
+        current = self.path / "current"
+        current.symlink_to(root.parent)
+        new = self.path / "new"
+        new.mkdir()
+        acquire = self.runner._try_launch_gate
+
+        def switch():
+            current.unlink()
+            current.symlink_to(new)
+            return acquire()
+
+        with patch("boxes.codex_runner.runner.PACKAGE_ROOT", root), \
+                patch.object(self.runner, "_try_launch_gate", side_effect=switch), \
+                patch("boxes.codex_runner.runner.control") as control, patch.object(self.runner.transport, "launch") as launch:
+            result = self.runner.run_turn(self.request)
+        self.assertEqual((result.phase, result.reason), ("release", "STALE_SNAPSHOT"))
+        control.assert_not_called()
+        launch.assert_not_called()
+
+    def test_observer_write_error_does_not_disable_control(self):
+        self.config.mkdir(mode=0o700)
+        (self.config / "pool-observer.json").mkdir()
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            result = self.runner.run_turn(self.request)
+            self.assertTrue(result.ok, result)
+            self.assertIn("observer", errors.getvalue())
+            self.assertTrue(self.runner.drain_pool(5))
+
     def test_pool_rotates_on_approval_policy_or_guard_denials_change(self) -> None:
         first = self.runner.run_turn(self.request)
         self.assertTrue(first.ok, first)

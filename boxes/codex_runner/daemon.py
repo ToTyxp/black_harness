@@ -115,20 +115,21 @@ class Pool(PoolAdmission, PoolCatalog):
         self.bindings: dict[tuple[str, int], PendingTurn | Turn | StoppedTurn] = {}
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
+        self.observer_token = secrets.token_urlsafe(32)
+        self.observer_path = config / "pool-observer.json"
         self.stopping = False
         self._app_shutdown: asyncio.Task[bool] | None = None
         self.changed = asyncio.Event()
         self.last_turn_finished = time.monotonic()
 
-    def status(self) -> dict:
-        live = [turn.snapshot() for turn in self.turns]
+    def status(self, *, public: bool = False) -> dict:
+        live = [turn.snapshot(public=public) for turn in self.turns]
         active_writes = sum(self._slots.values())
         queued_writes = sum(self._waiting.values())
         latest = max(self.turns, key=lambda turn: turn.usage.last_updated, default=None)
         metrics = latest.usage.snapshot() if latest and latest.usage.last_updated else self.recent
-        return {
-            "running": True, "stopping": self.stopping, "pool_instance_id": self.pool_instance_id,
-            "pid": self.app.process.pid if self.pid is None else self.pid, **self.identity,
+        status = {
+            "running": True, "stopping": self.stopping,
             "active_turns": len(live), "live_turns": live,
             "max_active_turns": self._limits.max_active_turns,
             "max_active_write_turns": self._limits.max_active_write_turns,
@@ -137,14 +138,25 @@ class Pool(PoolAdmission, PoolCatalog):
             "recent_tok_per_sec": metrics.get("tok_per_sec"), "cache_hit_rate": metrics.get("cache_hit_rate"),
         }
 
+        if not public:
+            status.update(self.identity, pool_instance_id=self.pool_instance_id,
+                          pid=self.app.process.pid if self.pid is None else self.pid)
+        return status
+
     async def session(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             request = decode(await asyncio.wait_for(reader.readline(), POOL_REQUEST_TIMEOUT_SEC))
             token = request.get("token")
-            if not isinstance(token, str) or not secrets.compare_digest(token.encode(), self.token.encode()):
+            if not isinstance(token, str):
                 return
             action = request.get("action")
             connection = TurnConnection(reader, writer)
+            if secrets.compare_digest(token.encode(), self.observer_token.encode()):
+                if action == "status":
+                    await connection.send(self.status(public=True))
+                return
+            if not secrets.compare_digest(token.encode(), self.token.encode()):
+                return
             if action in ("status", "stop"):
                 if action == "stop":
                     self.stop()
@@ -301,7 +313,19 @@ class Pool(PoolAdmission, PoolCatalog):
             await self._finalize_turn_execution(turn, task, replies, key, temporary, result)
         return result
 
+    def _set_observer(self, address: dict | None) -> None:
+        try:
+            if address is None:
+                self.observer_path.unlink(missing_ok=True)
+            else:
+                write_private(self.observer_path, encode({**address, "token": self.observer_token}))
+        except OSError as exc:
+            # The launcher closes its stderr pipe after readiness.
+            with suppress(OSError):
+                print(f"Cannot update pool observer credentials: {exc}", file=sys.stderr, flush=True)
+
     async def serve(self, listen: PoolListener) -> None:
+        self._set_observer(None)
         state_path = self.config / STATE
         try:
             home = prepare_home(self.config, self.proxy, self.denied_paths, codex_bin=self.identity.get("codex"))
@@ -311,6 +335,7 @@ class Pool(PoolAdmission, PoolCatalog):
             await self.app.start(self.identity["codex"], home, self.proxy)
             await self._refresh_model_catalog()
             async with listen(self.session) as address:
+                self._set_observer(address)
                 write_private(state_path, encode({**address, "token": self.token}))
                 while True:
                     idle = time.monotonic() - self.last_turn_finished
@@ -320,15 +345,19 @@ class Pool(PoolAdmission, PoolCatalog):
                     with suppress(TimeoutError):
                         await asyncio.wait_for(self.changed.wait(), POOL_IDLE_POLL_SEC)
         finally:
+            self.stop()
+            self._set_observer(None)
             try:
-                self.stop()
-                await self._close_catalog_refresh()
-                if self._app_shutdown is not None:
-                    await asyncio.shield(self._app_shutdown)
-                else:
-                    await self.app.close()
-            finally:
                 state_path.unlink(missing_ok=True)
+                await self._close_catalog_refresh()
+            finally:
+                if self._app_shutdown is not None:
+                    exited = await asyncio.shield(self._app_shutdown)
+                else:
+                    exited = await self.app.close()
+                if not exited:
+                    # Keep the inherited pool lock until the child is reaped.
+                    await self.app.process.wait()
 
 
 @asynccontextmanager

@@ -22,12 +22,14 @@ from contracts.ports.runner_contract import (
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
     WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
-from contracts.primitives.runtime_env import expand_host_path, resolve_cache_dir, resolve_codex_home, runtime_dirs
+from contracts.primitives.runtime_env import (
+    expand_host_path, resolve_cache_dir, resolve_codex_home, runtime_dirs, verify_current_snapshot,
+)
 from vocab.errors import BbxError
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._defaults import (
-    CANCEL_POLL_SEC, CONTROL_TIMEOUT, DETACH_TIMEOUT_SEC, DRAIN_CONTROL_TIMEOUT_FLOOR_SEC,
+    CANCEL_POLL_SEC, CONTROL_TIMEOUT, DETACH_TIMEOUT_SEC,
     DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC, STARTUP_TIMEOUT,
 )
 from ._stops import read_stop
@@ -90,6 +92,34 @@ def _valid_live_status(status: dict) -> bool:
         if key == "cache_hit_rate" and value > 1:
             return False
     return True
+
+
+def _processes_gone(pids: set[int]) -> bool:
+    for pid in pids:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except (OSError, OverflowError):
+            return False
+        return False
+    return True
+
+
+def _observe_pool(status: dict, pids: set[int]) -> None:
+    if status.get("running") or status.get("stopping"):
+        pid = status.get("pid")
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("Invalid Codex pool pid")
+        pids.add(pid)
+
+
+def _poll_before(deadline: float) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    time.sleep(min(remaining, POOL_LOCK_POLL_SEC))
+    return time.monotonic() < deadline
 
 
 class CodexRunner:
@@ -214,40 +244,46 @@ class CodexRunner:
         return ProbeSnapshot(bool(path and proxy_ok), proxy_ok, path, self.read_pool_live_status(), ". ".join(errors))
 
     def drain_under_launch_lock(self, swap_fn: Callable[[], None], timeout_sec: float) -> None:
+        deadline = time.monotonic() + max(timeout_sec, 0)
         self.config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        gate = self._try_lock(LAUNCH_LOCK, create=True, blocking=True)
-        if gate is None:
-            raise RuntimeError("Could not acquire Codex pool launch lock")
+        while (gate := self._try_launch_gate()) is None:
+            if not _poll_before(deadline):
+                raise RuntimeError("Could not acquire Codex pool launch lock within timeout")
         try:
-            if not self.drain_pool(timeout_sec):
+            if not self._drain_until(deadline) or time.monotonic() > deadline:
                 raise RuntimeError("Codex pool failed to drain within timeout; aborting pointer switch")
             swap_fn()
         finally:
             os.close(gate)
 
     def drain_pool(self, timeout_sec: float = DRAIN_TIMEOUT_SEC) -> bool:
-        deadline = time.monotonic() + max(timeout_sec, 0)
-        stopping_pid = None
+        return self._drain_until(time.monotonic() + max(timeout_sec, 0))
+
+    def _drain_until(self, deadline: float) -> bool:
+        observed = set()
+        stopping = False
         while True:
             try:
                 fd = self._lock_pool(create=False)
             except FileNotFoundError:
-                return True
+                return not observed
             except OSError:
                 return False
             if fd is not None:
-                os.close(fd)
-                return True
-            remaining = deadline - time.monotonic()
-            status = control(self.transport, self.config_dir, "stop" if stopping_pid is None else "status",
-                             timeout=max(DRAIN_CONTROL_TIMEOUT_FLOOR_SEC, remaining))
-            if status.get("stopping"):
-                stopping_pid = status["pid"]
-            elif stopping_pid is not None and status.get("running") and status["pid"] != stopping_pid:
-                return True
-            if remaining <= 0:
+                try:
+                    if _processes_gone(observed):
+                        return True
+                finally:
+                    os.close(fd)
+            elif (remaining := deadline - time.monotonic()) > 0:
+                status = control(self.transport, self.config_dir, "status" if stopping else "stop", remaining)
+                try:
+                    _observe_pool(status, observed)
+                except ValueError:
+                    return False
+                stopping = stopping or bool(status.get("stopping"))
+            if not _poll_before(deadline):
                 return False
-            time.sleep(min(remaining, POOL_LOCK_POLL_SEC))
 
     def run_turn(self, req: TurnRequest, *, request_id: str | None = None) -> TurnResult:
         starts = _StartReport()
@@ -277,7 +313,10 @@ class CodexRunner:
             except (OSError, ValueError, TypeError, OverflowError) as exc:
                 return TurnResult(False, 64, req.session_id, phase="preflight", reason="invalid_codex_request", detail=str(exc))
 
-            self._ensure_pool(identity, proxy, req.cancel_check, denied_paths)
+            try:
+                self._ensure_pool(identity, proxy, req.cancel_check, denied_paths)
+            except BbxError as exc:
+                return TurnResult(False, exc.exit_code, req.session_id, phase=exc.phase, reason=exc.code, detail=str(exc))
             response = self._run(turn, identity, req, starts, policy)
             return _result(req, response)
         except _CancelUnconfirmed as exc:
@@ -293,7 +332,7 @@ class CodexRunner:
     def _try_launch_gate(self) -> int | None:
         return self._try_lock(LAUNCH_LOCK, create=True)
 
-    def _try_lock(self, name: str, *, create: bool, blocking: bool = False) -> int | None:
+    def _try_lock(self, name: str, *, create: bool) -> int | None:
         flags = os.O_NOFOLLOW | os.O_NONBLOCK
         flags |= os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
         fd = os.open(self.config_dir / name, flags, 0o600)
@@ -303,7 +342,7 @@ class CodexRunner:
                 raise OSError(f"Invalid Codex pool lock: {name}")
             if name == LOCK and stat.S_IMODE(info.st_mode) != 0o600:
                 raise OSError("Invalid Codex pool lock file permissions")
-            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             return None
@@ -338,30 +377,39 @@ class CodexRunner:
         deadline = time.monotonic() + STARTUP_TIMEOUT
         control_timeout = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
         private_directory(self.config_dir)
-        while time.monotonic() < deadline:
+        while (gate := self._try_launch_gate()) is None:
+            if not _poll_before(deadline):
+                raise TimeoutError("Codex pool launch lock is busy")
             check_cancelled(cancel_check)
-            gate = self._try_launch_gate()
-            if gate is not None:
-                try:
-                    status = control(self.transport, self.config_dir, "status", control_timeout)
-                    if status.get("running") and not status.get("stopping"):
-                        if all(status.get(key) == value for key, value in identity.items()):
-                            return
+        try:
+            verify_current_snapshot(PACKAGE_ROOT)
+            # Keep the gate through rotation so another launcher cannot miss the retiring PID.
+            observed = set()
+            while time.monotonic() < deadline:
+                check_cancelled(cancel_check)
+                status = control(self.transport, self.config_dir, "status",
+                                 min(control_timeout, deadline - time.monotonic()))
+                _observe_pool(status, observed)
+                if status.get("running") and not status.get("stopping"):
+                    if all(status.get(key) == value for key, value in identity.items()):
+                        return
+                    check_cancelled(cancel_check)
+                    stopped = control(self.transport, self.config_dir, "stop",
+                                      min(control_timeout, deadline - time.monotonic()))
+                    _observe_pool(stopped, observed)
+                if (lock := self._lock_pool(create=True)) is not None:
+                    try:
                         check_cancelled(cancel_check)
-                        control(self.transport, self.config_dir, "stop", control_timeout)
-                    if (lock := self._lock_pool(create=True)) is not None:
-                        try:
-                            check_cancelled(cancel_check)
+                        if _processes_gone(observed) and time.monotonic() < deadline:
                             self.transport.launch(self.config_dir, lock, identity, proxy, deadline, denied,
                                                   cancel_check=cancel_check)
-                        finally:
-                            os.close(lock)
-                        return
-                finally:
-                    fcntl.flock(gate, fcntl.LOCK_UN)
-                    os.close(gate)
-            time.sleep(POOL_LOCK_POLL_SEC)
-        raise TimeoutError("Codex pool is still starting or draining")
+                            return
+                    finally:
+                        os.close(lock)
+                _poll_before(deadline)
+            raise TimeoutError("Codex pool is still starting or draining")
+        finally:
+            os.close(gate)
 
     def _run(self, turn: dict, identity: dict, req: TurnRequest, starts: _StartReport,
              policy: TurnSandboxPolicy) -> dict:
