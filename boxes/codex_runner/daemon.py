@@ -320,9 +320,10 @@ class Pool(PoolAdmission, PoolCatalog):
             else:
                 write_private(self.observer_path, encode({**address, "token": self.observer_token}))
         except OSError as exc:
-            # The launcher closes its stderr pipe after readiness.
+            # Flush startup diagnostics before publishing the control state.
+            operation = "remove" if address is None else "write"
             with suppress(OSError):
-                print(f"Cannot update pool observer credentials: {exc}", file=sys.stderr, flush=True)
+                print(f"Cannot {operation} pool observer credentials: {exc}", file=sys.stderr, flush=True)
 
     async def serve(self, listen: PoolListener) -> None:
         self._set_observer(None)

@@ -182,6 +182,11 @@ class UnixPoolTransport:
                 interval = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
                 status = control(self, config, "status", min(interval, deadline - time.monotonic()))
                 if status.get("pid") == process.pid:
+                    # The daemon flushes startup diagnostics before readiness and keeps stderr open.
+                    with suppress(OSError, ValueError):
+                        os.set_blocking(process.stderr.fileno(), False)
+                        if diagnostics := process.stderr.read():
+                            print(diagnostics.decode(errors="replace"), end="", file=sys.stderr, flush=True)
                     Thread(target=process.wait, daemon=True).start()
                     return
                 time.sleep(min(POOL_LOCK_POLL_SEC, max(0, deadline - time.monotonic())))

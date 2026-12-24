@@ -784,6 +784,17 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
 class RunnerPoolTests(LiveRunnerTestBase):
     unix_transport = True
 
+    def test_launcher_forwards_observer_write_error_from_daemon(self):
+        if not isinstance(self.runner.transport, UnixPoolTransport):
+            self.skipTest("Requires Unix socket access for a separate pool daemon")
+        self.config.mkdir(mode=0o700)
+        (self.config / "pool-observer.json").mkdir()
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            result = self.runner.run_turn(self.request)
+        self.assertTrue(result.ok, result)
+        self.assertIn("Cannot write pool observer credentials", errors.getvalue())
+        self.assertTrue(self.runner.drain_pool(5))
+
     def test_interrupt_and_confirm_are_bound_to_the_live_pool_and_lease(self) -> None:
         request = replace(self.request, prompt="Interruptible turn", lease_id="job", generation=1, timeout_sec=8)
         with ThreadPoolExecutor(max_workers=1) as executor:
