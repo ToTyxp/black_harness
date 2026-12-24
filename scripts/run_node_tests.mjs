@@ -18,6 +18,8 @@ if (!files.length) {
 } else {
   // IDs are local to each child process. Imported tests belong to the entry file.
   const counts = new Map(files.map(file => [file, { parents: new Set(), leaves: 0 }]));
+  // An inherited child marker makes node:test skip the entire run.
+  delete process.env.NODE_TEST_CONTEXT;
   const tests = run({ files, isolation: 'process', concurrency: true, signal: controller.signal });
   tests.on('test:enqueue', ({ entryFile, parentId }) => {
     if (entryFile) counts.get(entryFile).parents.add(parentId);
@@ -29,7 +31,15 @@ if (!files.length) {
       return;
     }
     const count = counts.get(entryFile);
-    if (details.type === 'test' && !skip && !todo && !count.parents.has(testId)) count.leaves++;
+    if (details.type === 'test' && skip === undefined && todo === undefined && !count.parents.has(testId)) {
+      count.leaves++;
+    }
+  });
+  tests.once('end', () => {
+    if (controller.signal.aborted) return;
+    for (const [file, count] of counts) {
+      if (!count.leaves) return zeroTests(file);
+    }
   });
   tests.on('test:summary', ({ success }) => {
     if (!success) process.exitCode ||= 1;

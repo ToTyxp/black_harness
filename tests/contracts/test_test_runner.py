@@ -31,9 +31,9 @@ class NodeRunnerTests(unittest.TestCase):
         self.tests = self.root / "bbx-observer/tests"
         self.tests.mkdir(parents=True)
 
-    def run_gate(self, expected):
+    def run_gate(self, expected, *node_args):
         script = Path(runner.__file__).with_name("run_node_tests.mjs")
-        result = subprocess.run(["node", str(script)], cwd=self.root, text=True,
+        result = subprocess.run(["node", *node_args, str(script)], cwd=self.root, text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode, expected, result.stdout)
         return result.stdout
@@ -48,12 +48,32 @@ class NodeRunnerTests(unittest.TestCase):
         path = self.tests / "pending.test.mjs"
         for body in (
             "test.skip('skip'); test.todo('todo');",
+            "test('skip', t => t.skip(''));",
+            "test('todo', t => t.todo(''));",
             "describe('empty', () => {});",
             "test('parent', async t => { await t.test('child', t => t.skip('later')); });",
         ):
             with self.subTest(body=body):
                 path.write_text("import { describe, test } from 'node:test';\n" + body)
                 self.assertIn(path.name, self.run_gate(65))
+
+    def test_inherited_node_test_context_still_runs_files(self):
+        (self.tests / "good.test.mjs").write_text("import test from 'node:test'; test('executed', () => {});")
+        with patch.dict(os.environ, NODE_TEST_CONTEXT="child-v8"):
+            self.assertIn("executed", self.run_gate(0))
+            (self.tests / "empty.test.mjs").touch()
+            self.assertIn("empty.test.mjs", self.run_gate(65))
+
+    def test_stream_end_rejects_discovered_file_without_events(self):
+        for name in ("first", "second"):
+            (self.tests / f"{name}.test.mjs").write_text("import test from 'node:test'; test('ok', () => {});")
+        preload = self.root / "partial.cjs"
+        preload.write_text(
+            "const test = require('node:test');\n"
+            "const run = test.run;\n"
+            "test.run = options => run({ ...options, files: options.files.slice(0, 1) });\n"
+        )
+        self.assertIn("second.test.mjs", self.run_gate(65, "--require", str(preload)))
 
     def test_nested_leaves_in_imported_helper_count_per_process(self):
         (self.tests / "helper.mjs").write_text(

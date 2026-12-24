@@ -141,15 +141,11 @@ def _mode_literals(node):
 
 
 def _skip_findings(nodes):
-    # History comparisons may mention a skip. Selecting one requires a previous
-    # semantic chain and a proven sync on the same positive branch.
+    # History comparisons may mention a skip. Selecting one requires all
+    # four guards on the same positive branch, even without merged children.
     parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
-    required = {"reusable", "review.zero_overlap_sync_proven"}
-    # Policy routing must require both facts on every skip path, including
-    # paths with no merged children.
-    if any((isinstance(node, ast.arg) and node.arg == "full_suite_verified")
-           or _name(node) in {"ReviewPolicy", "full_suite_verified", "merge_base_sha"} for node in nodes):
-        required.update({"full_suite_verified", "review.merge_base_sha == review.main_base_sha"})
+    required = {"reusable", "review.zero_overlap_sync_proven", "full_suite_verified",
+                "review.merge_base_sha == review.main_base_sha"}
 
     def conditions(test):
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):

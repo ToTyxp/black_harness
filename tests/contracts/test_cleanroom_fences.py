@@ -485,9 +485,10 @@ class CleanroomFenceTests(unittest.TestCase):
         engine = root / "boxes/review_engine"
         engine.mkdir()
         (engine / "modes.py").write_text(
-            'def choose_route(review, modes, reusable, children, last):\n'
+            'def choose_route(review, modes, reusable, children, last, full_suite_verified):\n'
             '    if last.review_mode in ("incremental", "gate_only_skip"): pass\n'
-            '    if review.base_ref == "refs/heads/main" and reusable and review.zero_overlap_sync_proven:\n'
+            '    if (review.base_ref == "refs/heads/main" and reusable and review.zero_overlap_sync_proven\n'
+            '            and full_suite_verified and review.merge_base_sha == review.main_base_sha):\n'
             '        return Route(modes["gate_only_skip"], children, last.reviewed_sha)\n'
             '    if reusable: return Route(modes["incremental"], children)\n'
             '    return Route(modes["trunk_final"], children)\n'
@@ -571,6 +572,15 @@ class CleanroomFenceTests(unittest.TestCase):
                 self.assertIn(field, issue.invariant)
                 path.write_text(original)
 
+    def test_review_fence_requires_suite_and_ancestry_even_when_router_omits_both(self) -> None:
+        root = self._review_root()
+        path = root / "boxes/review_engine/modes.py"
+        path.write_text(path.read_text().replace(", full_suite_verified", "").replace(
+            " and full_suite_verified and review.merge_base_sha == review.main_base_sha", ""))
+        issue, = check_review_ssot.scan_repository(root)
+        self.assertIn("full_suite_verified", issue.invariant)
+        self.assertIn("review.merge_base_sha == review.main_base_sha", issue.invariant)
+
     def test_review_fence_rejects_aggregation_skip_even_alongside_valid_sync(self) -> None:
         root = self._review_root()
         path = root / "boxes/review_engine/modes.py"
@@ -584,9 +594,11 @@ class CleanroomFenceTests(unittest.TestCase):
             ("reusable and review.zero_overlap_sync_proven", ", None"),
         ):
             with self.subTest(condition=condition):
-                path.write_text(original + f'    if {condition}: return Route(modes["gate_only_skip"], children{args})\n')
+                path.write_text(original + '    if full_suite_verified and review.merge_base_sha == review.main_base_sha'
+                                f' and ({condition}): return Route(modes["gate_only_skip"], children{args})\n')
                 issue, = check_review_ssot.scan_repository(root)
-                self.assertEqual((issue.file, issue.line), ("boxes/review_engine/modes.py", 7))
+                self.assertEqual((issue.file, issue.line),
+                                 ("boxes/review_engine/modes.py", len(original.splitlines()) + 1))
                 self.assertIn("gate_only_skip", issue.invariant)
 
     def test_review_fence_checks_required_fields_and_blocking_severities(self) -> None:
