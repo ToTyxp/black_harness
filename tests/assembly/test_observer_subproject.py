@@ -7,6 +7,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from boxes.codex_runner.daemon import Pool
@@ -234,19 +235,25 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         self.assertTrue(workers[0][-1])
 
     def test_pool_status_frame(self):
-        pool = Pool(self.cfg_dir, {}, {}, pid=os.getpid())
-        live = {"role": "worker", "sandbox": "worktree", "is_write": True, "repo_name": "repo",
-                "branch": "feat/plan", "slice_id": "ready", "lease_id": "lease", "generation": 1}
-        frame = pool.status()
-        frame.update(active_turns=1, active_write_turns=1, queued_write_turns=2, queued_read_turns=3,
-                     live_turns=[dict(live, token=pool.token)])
-        # Use the runner's short socket directory when the fixture root exceeds sun_path.
-        path = new_socket_path(self.tmp)
-        self.addCleanup(remove_socket, self.tmp, path)
+        # Keep the socket fixture short even when the test home exceeds sun_path.
+        root = Path(self.enterContext(TemporaryDirectory(dir=self.tmp.parent, prefix="")))
+        path = new_socket_path(root)
+        self.addCleanup(remove_socket, root, path)
         self.assertLessEqual(len(os.fsencode(path)), 103)
         config = path.parent
-        write_private(config / STATE, encode({"socket_path": str(path), "token": pool.token}))
+        pool = Pool(config, {}, {}, pid=os.getpid())
+        self.assertNotEqual(pool.token, pool.observer_token)
+        live = {"role": "worker", "sandbox": "worktree", "is_write": True, "repo_name": "repo",
+                "branch": "feat/plan", "slice_id": "ready", "lease_id": "lease", "generation": 1}
+        frame = pool.status(public=True)
+        frame.update(active_turns=1, active_write_turns=1, queued_write_turns=2, queued_read_turns=3,
+                     live_turns=[dict(live, token=pool.observer_token)])
+        address = {"socket_path": str(path)}
+        write_private(config / STATE, encode({**address, "token": pool.token}))
         self.addCleanup((config / STATE).unlink, missing_ok=True)
+        pool._set_observer(address)
+        self.addCleanup(pool._set_observer, None)
+        self.assertEqual(decode(pool.observer_path.read_bytes()), {**address, "token": pool.observer_token})
         path.touch(mode=0o600)
         self.addCleanup(path.unlink, missing_ok=True)
 
@@ -254,14 +261,14 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             server.settimeout(5)
             with server.makefile("rb") as stream:
                 request = decode(stream.readline())
-                self.assertEqual(request, {"action": "status", "token": pool.token})
+                self.assertEqual(request, {"action": "status", "token": pool.observer_token})
                 server.sendall(encode(frame))
 
         # Substitute only the named socket endpoint with a connected Unix socket pair.
         server, client = socket.socketpair()
         with server, client, ThreadPoolExecutor(max_workers=1) as executor:
             response = executor.submit(respond, server)
-            result = self.node("""
+            script = """
                 import fs from 'node:fs/promises';
                 import net from 'node:net';
                 import assert from 'node:assert/strict';
@@ -269,6 +276,12 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
                 const [, config, fd] = process.argv;
                 process.env.BBX_CONFIG_DIR = config;
                 const endpoint = config + '/pool.sock';
+                const opened = [];
+                const open = fs.open;
+                fs.open = (path, ...args) => {
+                    opened.push(path);
+                    return open(path, ...args);
+                };
                 const lstat = fs.lstat;
                 fs.lstat = async path => {
                     const stat = await lstat(path);
@@ -281,11 +294,18 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
                 };
                 syncBuiltinESMExports();
                 const { readPool } = await import('./bbx-observer/reader.mjs');
-                console.log(JSON.stringify(await readPool()));
-            """, str(config), str(client.fileno()), pass_fds=(client.fileno(),))
+                const result = await readPool();
+                assert.deepEqual(opened, fd ? [config + '/pool-observer.json'] : []);
+                console.log(JSON.stringify(result));
+            """
+            result = self.node(script, str(config), str(client.fileno()), pass_fds=(client.fileno(),))
             response.result()
         self.assertEqual(result["live_turns"], [live])
         self.assertNotIn(pool.token, json.dumps(result))
+        self.assertNotIn(pool.observer_token, json.dumps(result))
         for key in ("max_active_turns", "max_active_write_turns", "active_write_turns",
                     "active_read_turns", "queued_write_turns", "queued_read_turns"):
             self.assertEqual(result[key], frame[key], key)
+        pool._set_observer(None)
+        self.assertTrue((config / STATE).is_file())
+        self.assertEqual(self.node(script, str(config)), {"running": False, "live_turns": []})

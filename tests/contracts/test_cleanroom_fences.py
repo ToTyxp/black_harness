@@ -436,6 +436,9 @@ class CleanroomFenceTests(unittest.TestCase):
             ("fact_ledger", "logs.glob('events/*.jsonl')"),
             ("fact_ledger", "(logs / 'events').glob('*.jsonl')"),
             ("codex_runner", "(config / 'pool-state.json').read_text()"),
+            ("codex_runner", "(config / 'pool-observer.json').read_text()"),
+            ("codex_runner", "open('pool.lock')"),
+            ("codex_runner", "open('.pool-launch.lock')"),
             ("codex_runner", "(config / 'codex-home').iterdir()"),
             ("codex_runner", "open('turn-starts/name.json')"),
             ("codex_runner", "open('turn-stops/name.json')"),
@@ -457,8 +460,14 @@ class CleanroomFenceTests(unittest.TestCase):
         ui = root / "bbx-observer"
         (ui / "bin").mkdir(parents=True)
         core = ui / "reader.mjs"
-        core.write_text("readFile('pool-state.json');\nreadFile('.git/bbx');")
+        (ui / "tests").mkdir()
+        (ui / "tests/reader.mjs").write_text("readFile('pool-state.json');")
+        core.write_text("readFile('pool-observer.json');\nreadFile('.git/bbx');")
         self.assertEqual(check_handoff_contracts.scan_repository(root), [])
+        core.write_text("readFile('.git/bbx');\nreadFile('pool-state.json');")
+        issue, = check_handoff_contracts.scan_repository(root)
+        self.assertEqual((issue.file, issue.line), ("bbx-observer/reader.mjs", 2))
+        self.assertIn("pool-state.json", issue.invariant)
         (ui / "private.py").touch()
         core.write_text("spawn('node', ['private.js']);\nexecFile('bbx', ['status']);\nfork(script);\n"
                         "runner.spawnSync?.('bbx');")

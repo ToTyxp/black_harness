@@ -27,8 +27,9 @@ _STORAGE = (
     ("worktree_occ", ("common",), re.compile(r"""common(?:_dir)?\s*[/,]\s*["']bbx["']""")),
     ("fact_ledger", ("events/", 'events"', "events'"), re.compile(
         r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
-    ("codex_runner", ("pool-state.json", "codex-home", "turn-starts", "turn-stops"),
-     re.compile(r"pool-state\.json|codex-home|turn-starts|turn-stops")),
+    ("codex_runner", ("pool-state.json", "pool-observer.json", "pool.lock", ".pool-launch.lock",
+                      "codex-home", "turn-starts", "turn-stops"),
+     re.compile(r"pool-(?:state|observer)\.json|pool\.lock|\.pool-launch\.lock|codex-home|turn-starts|turn-stops")),
 )
 
 
@@ -448,7 +449,12 @@ _LAUNCH = re.compile(
 )
 
 
-def _observer_launches(file, source):
+def _observer_boundaries(file, source):
+    if not file.startswith(_OBSERVER + "tests/"):
+        for line, text in enumerate(source.splitlines(), 1):
+            if "pool-state.json" in text:
+                yield Finding(file, line, "observer must not reference pool-state.json",
+                              "use pool-observer.json for read-only status")
     for match in _LAUNCH.finditer(source):
         yield Finding(file, source.count("\n", 0, match.start()) + 1,
                       "observer must not launch subprocesses", "read local facts directly")
@@ -535,7 +541,7 @@ def _scan_repository(root: Path) -> list[Finding]:
             if "\r" in source:
                 source = source.replace("\r\n", "\n").replace("\r", "\n")
             if file.startswith(_OBSERVER):
-                issues.extend(_observer_launches(file, source))
+                issues.extend(_observer_boundaries(file, source))
                 continue
             if file.startswith(("assembly/", "boxes/")):
                 issues.extend(_boundaries(file, source))
