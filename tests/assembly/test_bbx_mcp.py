@@ -437,11 +437,9 @@ class StdioMcpTests(unittest.TestCase):
         compatible = fake_runtime(self.releases, "c", version=bridge)
         self.use_snapshot(initial)
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
-        entry.parent.mkdir()
-        entry.write_bytes(BRIDGE.read_bytes())
-        shutil.copy2(REPO_ROOT / "model-policy.json", initial.parents[1])
-        shutil.copy2(REPO_ROOT / "guard-policy.json", initial.parents[1])
-        for package in ("vocab", "contracts"):
+        for policy in ("model-policy.json", "guard-policy.json", "review-policy.json"):
+            shutil.copy2(REPO_ROOT / policy, initial.parents[1])
+        for package in ("vocab", "contracts", "assembly", "boxes"):
             shutil.copytree(
                 REPO_ROOT / package,
                 initial.parents[1] / package,

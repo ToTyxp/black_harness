@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import chdir, ExitStack
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT, review_for_merge
+from tests.assembly.fixtures import mcp_session
 from vocab import BbxError
 
 
@@ -121,6 +123,40 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         for directory in (contract.parent, sidecar, sidecar.parent, observer, target):
             directory.chmod(0o555)
         return sidecar
+
+    def test_resident_mcp_survives_startup_snapshot_collection(self):
+        self._use_local_snapshot()
+        target = self._copy_shared_snapshot("b" * 40)
+        runtime = self.plugins_dir / "bbx-runtime"
+        with ExitStack() as stack:
+            with chdir(runtime):
+                session = stack.enter_context(mcp_session(runtime / "bin/bbx-mcp", os.environ.copy()))
+            session.send("ping", request_id=1)
+            self.assertEqual(session.receive()["result"], {})
+
+            current = self.releases_dir / "current"
+            current.unlink()
+            current.symlink_to(target)
+            for tag in "cdef0":
+                (self.releases_dir / (tag * 40)).mkdir()
+            os.utime(self.snap_a, (1, 1))
+            result = self._run_publisher("--rollback", target.name, "--config-dir", str(self.cfg_dir),
+                                         env=os.environ.copy())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(self.snap_a.exists())
+
+            session.call("bbx_unknown", 2)
+            rejected = session.receive()["result"]
+            self.assertTrue(rejected["isError"])
+            self.assertIn("Unknown BBX tool", rejected["content"][0]["text"])
+            session.proc.stdin.write("INVALID\n")
+            session.proc.stdin.flush()
+            self.assertEqual(session.receive()["error"]["code"], -32700)
+            session.call("bbx_status", 3, stats=True)
+            response = session.receive()["result"]
+            stats = json.loads(response["content"][0]["text"])["ledger_stats"]
+            self.assertEqual([row["action"] for row in stats["recent_anomalies"][:2]],
+                             ["cli_rejected", "cli_rejected"])
 
     def test_publish_rolls_back_to_legacy_snapshot_without_mounting_observer(self) -> None:
         self._use_local_snapshot()

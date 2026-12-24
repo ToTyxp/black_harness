@@ -7,7 +7,6 @@ import ast
 from functools import partial
 import os
 from pathlib import Path
-import re
 import selectors
 import signal
 import subprocess
@@ -19,6 +18,7 @@ from typing import Any, Callable
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly.container import record_rejection
 from contracts.cli.cli_contract import (
     CLI_CONTRACT_VERSION,
     MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS,
@@ -33,8 +33,9 @@ from contracts.cli.cli_contract import (
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
 from contracts.primitives.runtime_env import expand_host_path, resolve_releases_dir, resolve_runtime_bin_override
-from vocab import BbxError
+from vocab import COMMIT_OID_RE, BbxError
 
+_ROOT = Path(__file__).resolve().parents[1]
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
@@ -42,11 +43,11 @@ def _runtime_bin() -> Path:
     if override := resolve_runtime_bin_override():
         candidate = expand_host_path(override)
     else:
-        root = Path(__file__).resolve().parents[1]
+        root = _ROOT
         releases = root.parent.parent
         installed = root.name == "bbx-runtime" and (
             releases.name == "releases"
-            or re.fullmatch(r"[0-9a-f]{40}", root.parent.name)
+            or COMMIT_OID_RE.fullmatch(root.parent.name)
             or (releases / "current").is_symlink()
         )
         if installed:
@@ -271,8 +272,6 @@ class _Bridge:
                 raise ValueError("BBX tool arguments must be an object")
             argv, payload = mcp_args_to_cli_argv(subcommand, arguments)
         except ValueError as exc:
-            from assembly.container import record_rejection
-
             record_rejection("INVALID_ARGUMENTS")
             return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
         request_id = arguments.get("request_id")
@@ -404,13 +403,14 @@ class _Bridge:
 
 
 def main() -> int:
+    # The plugin starts inside its runtime, which release GC can remove.
+    if _ROOT.name == "bbx-runtime" and Path.cwd().is_relative_to(_ROOT.parent):
+        os.chdir(_ROOT.parent.parent)
     bridge = _Bridge()
     for line in sys.stdin.buffer:
         try:
             message = load_json_strict(line.decode("utf-8"), phase="mcp")
         except BbxError as exc:
-            from assembly.container import record_rejection
-
             record_rejection(exc.code)
             bridge._send(_rpc_error(-32700, f"Parse error ({exc.code})"))
             continue
