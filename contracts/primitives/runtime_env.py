@@ -119,6 +119,14 @@ def anchor_runtime_paths(env: MutableMapping[str, str]) -> None:
         if raw and not raw.startswith(("/", "~")):
             env[key] = str(Path(raw).absolute())
 
+    # Codex preserves whitespace and looks up bare executable names on PATH.
+    for key in ("CODEX_HOME", "CODEX_BIN"):
+        raw = env.get(key, "")
+        if key == "CODEX_BIN" and os.sep not in raw:
+            continue
+        if raw and not raw.startswith(("/", "~")):
+            env[key] = os.path.join(os.getcwd(), raw)
+
 
 def consume_output_profile(env: MutableMapping[str, str] | None = None) -> OutputProfile:
     source = os.environ if env is None else env

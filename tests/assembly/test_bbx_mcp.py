@@ -447,13 +447,15 @@ class StdioMcpTests(unittest.TestCase):
         entry = self._install_bridge(initial)
         plugin = initial.parents[1]
         override = plugin / "bin/override"
-        env = {**self.env, "BBX_RUNTIME_BIN": "bin/override", "BBX_CONFIG_DIR": "cfg", "BBX_LOG_DIR": "logs"}
+        env = {**self.env, "BBX_RUNTIME_BIN": "bin/override", "BBX_CONFIG_DIR": "cfg", "BBX_LOG_DIR": "logs",
+               "CODEX_HOME": "native", "CODEX_BIN": "bin/override"}
         with chdir(plugin), mcp_session(entry, env) as session:
             for index, tag in enumerate(("b", "c"), 1):
                 target = fake_runtime(self.releases, tag)
                 target.write_text(
                     "import os, json\n"
                     "paths = [__file__, os.getcwd(), os.environ['BBX_CONFIG_DIR'], os.environ['BBX_LOG_DIR']]\n"
+                    "paths.extend([os.environ['CODEX_HOME'], os.path.realpath(os.environ['CODEX_BIN'])])\n"
                     "print(json.dumps({'ok': True, 'paths': paths}))\n",
                     encoding="utf-8",
                 )
@@ -464,6 +466,7 @@ class StdioMcpTests(unittest.TestCase):
                 self.assertFalse(result["isError"], result)
                 self.assertEqual(json.loads(result["content"][0]["text"])["paths"], [
                     str(target), str(self.releases), str(plugin / "cfg"), str(plugin / "logs"),
+                    str(plugin / "native"), str(target),
                 ])
 
     def _check_hot_swap(self, bridge, runtime):

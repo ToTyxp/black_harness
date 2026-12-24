@@ -82,6 +82,18 @@ class RuntimeEnvTests(unittest.TestCase):
             "BBX_CACHE_DIR": "~/cache", "BBX_RELEASES_DIR": "/releases", "BBX_PLUGINS_DIR": " ",
         })
 
+    def test_anchor_codex_paths_preserves_command_lookup_and_home_expansion(self):
+        env = {"CODEX_HOME": "native home", "CODEX_BIN": "./codex"}
+        runtime.anchor_runtime_paths(env)
+        self.assertEqual(runtime.resolve_codex_home(env=env), Path.cwd() / "native home")
+        self.assertEqual(Path(runtime.resolve_codex_bin(env)), Path.cwd() / "codex")
+        for home, binary in (("", ""), ("~/native", "codex-dev"), ("/native", "~/bin/codex"),
+                             ("/native", "/bin/codex")):
+            with self.subTest(home=home, binary=binary):
+                env = {"CODEX_HOME": home, "CODEX_BIN": binary}
+                runtime.anchor_runtime_paths(env)
+                self.assertEqual(env, {"CODEX_HOME": home, "CODEX_BIN": binary})
+
     def test_snapshot_check_uses_physical_root_and_local_release_tree(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
