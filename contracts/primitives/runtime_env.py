@@ -111,6 +111,15 @@ def resolve_runtime_bin_override(env: Mapping[str, str] | None = None) -> str | 
     return _env(env).get("BBX_RUNTIME_BIN", "").strip() or None
 
 
+def anchor_runtime_paths(env: MutableMapping[str, str]) -> None:
+    """Bind relative overrides to the launch directory without following symlinks."""
+    for key in ("BBX_RUNTIME_BIN", "BBX_CONFIG_DIR", "BBX_LOG_DIR", "BBX_RELEASES_DIR",
+                "BBX_PLUGINS_DIR", "BBX_CACHE_DIR", "BBX_SMOKE_TMPDIR"):
+        raw = env.get(key, "").strip()
+        if raw and not raw.startswith(("/", "~")):
+            env[key] = str(Path(raw).absolute())
+
+
 def consume_output_profile(env: MutableMapping[str, str] | None = None) -> OutputProfile:
     source = os.environ if env is None else env
     profile = source.pop("BBX_OUTPUT_PROFILE", "cli")

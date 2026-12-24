@@ -71,6 +71,17 @@ class RuntimeEnvTests(unittest.TestCase):
         env["BBX_CACHE_DIR"] = " "
         self.assertEqual(runtime.resolve_cache_dir("bbx-cow", env), home / "xdg/bbx-cow")
 
+    def test_anchor_runtime_paths_only_binds_relative_overrides(self):
+        env = {"BBX_RUNTIME_BIN": " bin/bbx ", "BBX_CONFIG_DIR": "../cfg", "BBX_LOG_DIR": "logs",
+               "BBX_CACHE_DIR": "~/cache", "BBX_RELEASES_DIR": "/releases", "BBX_PLUGINS_DIR": " "}
+        runtime.anchor_runtime_paths(env)
+        self.assertEqual(env, {
+            "BBX_RUNTIME_BIN": str(Path.cwd() / "bin/bbx"),
+            "BBX_CONFIG_DIR": str(Path.cwd() / "../cfg"),
+            "BBX_LOG_DIR": str(Path.cwd() / "logs"),
+            "BBX_CACHE_DIR": "~/cache", "BBX_RELEASES_DIR": "/releases", "BBX_PLUGINS_DIR": " ",
+        })
+
     def test_snapshot_check_uses_physical_root_and_local_release_tree(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

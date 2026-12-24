@@ -32,7 +32,9 @@ from contracts.cli.cli_contract import (
     subcommand_from_mcp_tool,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
-from contracts.primitives.runtime_env import expand_host_path, resolve_releases_dir, resolve_runtime_bin_override
+from contracts.primitives.runtime_env import (
+    anchor_runtime_paths, expand_host_path, resolve_releases_dir, resolve_runtime_bin_override,
+)
 from vocab import COMMIT_OID_RE, BbxError
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -405,6 +407,7 @@ class _Bridge:
 def main() -> int:
     # The plugin starts inside its runtime, which release GC can remove.
     if _ROOT.name == "bbx-runtime" and Path.cwd().is_relative_to(_ROOT.parent):
+        anchor_runtime_paths(os.environ)
         os.chdir(_ROOT.parent.parent)
     bridge = _Bridge()
     for line in sys.stdin.buffer:

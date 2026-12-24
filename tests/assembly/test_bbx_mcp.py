@@ -1,5 +1,6 @@
 """Stdio protocol and subprocess lifecycle tests for the BBX MCP bridge."""
 
+from contextlib import chdir
 import fcntl
 import json
 import os
@@ -428,14 +429,7 @@ class StdioMcpTests(unittest.TestCase):
             with self.subTest(bridge=bridge, runtime=runtime):
                 self._check_hot_swap(bridge, runtime)
 
-    def _check_hot_swap(self, bridge, runtime):
-        env = self.env.copy()
-        env.pop("BBX_RUNTIME_BIN", None)
-        self.releases = self.root / bridge
-        initial = fake_runtime(self.releases, "a", version=bridge)
-        incompatible = fake_runtime(self.releases, "b", version=runtime)
-        compatible = fake_runtime(self.releases, "c", version=bridge)
-        self.use_snapshot(initial)
+    def _install_bridge(self, initial):
         entry = initial.parents[1] / "assembly" / "bbx_mcp.py"
         for policy in ("model-policy.json", "guard-policy.json", "review-policy.json"):
             shutil.copy2(REPO_ROOT / policy, initial.parents[1])
@@ -446,6 +440,41 @@ class StdioMcpTests(unittest.TestCase):
                 dirs_exist_ok=True,
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
             )
+        return entry
+
+    def test_installed_bridge_anchors_relative_overrides_and_follows_bin_symlink(self):
+        initial = fake_runtime(self.releases, "a")
+        entry = self._install_bridge(initial)
+        plugin = initial.parents[1]
+        override = plugin / "bin/override"
+        env = {**self.env, "BBX_RUNTIME_BIN": "bin/override", "BBX_CONFIG_DIR": "cfg", "BBX_LOG_DIR": "logs"}
+        with chdir(plugin), mcp_session(entry, env) as session:
+            for index, tag in enumerate(("b", "c"), 1):
+                target = fake_runtime(self.releases, tag)
+                target.write_text(
+                    "import os, json\n"
+                    "paths = [__file__, os.getcwd(), os.environ['BBX_CONFIG_DIR'], os.environ['BBX_LOG_DIR']]\n"
+                    "print(json.dumps({'ok': True, 'paths': paths}))\n",
+                    encoding="utf-8",
+                )
+                override.unlink(missing_ok=True)
+                override.symlink_to(target)
+                session.call("bbx_status", index)
+                result = session.receive()["result"]
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["paths"], [
+                    str(target), str(self.releases), str(plugin / "cfg"), str(plugin / "logs"),
+                ])
+
+    def _check_hot_swap(self, bridge, runtime):
+        env = self.env.copy()
+        env.pop("BBX_RUNTIME_BIN", None)
+        self.releases = self.root / bridge
+        initial = fake_runtime(self.releases, "a", version=bridge)
+        incompatible = fake_runtime(self.releases, "b", version=runtime)
+        compatible = fake_runtime(self.releases, "c", version=bridge)
+        self.use_snapshot(initial)
+        entry = self._install_bridge(initial)
         contract = initial.parents[1] / "contracts" / "cli" / "cli_contract.py"
         contract.write_text(contract.read_text(encoding="utf-8").replace(
             f'CLI_CONTRACT_VERSION = "{CLI_CONTRACT_VERSION}"', f'CLI_CONTRACT_VERSION = "{bridge}"',
