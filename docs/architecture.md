@@ -56,7 +56,7 @@ flowchart LR
 | `repo-layout.json` | 配置 |
 | `review-policy.json` | 策略 |
 | `scripts/checks/check_architecture_docs.py` | Check architecture and README sections, domain routing and exclusive module ownership. |
-| `scripts/checks/check_box_boundaries.py` | Enforce N02 §2.4 four-layer import boundaries and V10 cleanroom anti-contamination invariants. |
+| `scripts/checks/check_box_boundaries.py` | Enforce four-layer boundaries, script isolation, single-box contract tests and cleanroom rules. |
 | `scripts/checks/check_docs_and_notes.py` | Check repository documentation offline, or enforce history against a pinned base. |
 | `scripts/checks/check_fast.py` | Run static gates and read-only generator checks in one interpreter. |
 | `scripts/checks/check_guard_ssot.py` | Check guard policy, production sandbox settings and conductor confirmation lists. |
@@ -65,7 +65,7 @@ flowchart LR
 | `scripts/checks/check_mcp_schemas.py` | Verify MCP tool schemas stay compatible with Antigravity's linear-time regex validator. |
 | `scripts/checks/check_model_policy.py` | Check the plan audit examples against the runtime model policy. |
 | `scripts/checks/check_no_test_backdoors.py` | Keep test controls out of production plugin code. |
-| `scripts/checks/check_primitives_ssot.py` | Enforce single ownership of strict JSON, atomic replacement, paths, runtime environment and source metrics. |
+| `scripts/checks/check_primitives_ssot.py` | Enforce primitive ownership and restrict stateful operations to designated modules. |
 | `scripts/checks/check_repo_layout.py` | Check the layout and local artifacts of a working tree or exported snapshot. |
 | `scripts/checks/check_review_ssot.py` | Keep review routing, templates and envelope construction in review_engine. |
 <!-- END GENERATED: bbx-architecture-index -->

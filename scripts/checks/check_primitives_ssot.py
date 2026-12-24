@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce single ownership of strict JSON, atomic replacement, paths, runtime environment and source metrics."""
+"""Enforce primitive ownership and restrict stateful operations to designated modules."""
 
 import argparse
 import ast
@@ -29,6 +29,59 @@ _PATH_ALGORITHMS = {
     "may_overlap", "within_scope", "is_subscope", "scope_patterns", "is_metadata_path",
 }
 SCRIPTS = {"scripts/codex-mode.py", "scripts/publish-release.sh"}
+# Process creation and session ownership are independent permissions.
+_STATEFUL_OWNERS = {
+    "Popen": {
+        "assembly/bbx_job_host.py", "assembly/bbx_mcp.py", "assembly/build_release.py",
+        "boxes/agy_relay/__init__.py", "boxes/codex_runner/transport.py",
+        "boxes/worktree_occ/_git.py", "boxes/worktree_occ/_verify.py", "scripts/run_tests_parallel.py",
+    },
+    "create_subprocess_exec": {"boxes/codex_runner/app_server.py"},
+    "create_subprocess_shell": set(),
+    "start_new_session": {
+        "assembly/bbx_job_host.py", "assembly/bbx_mcp.py", "boxes/codex_runner/transport.py",
+        "boxes/worktree_occ/_verify.py", "scripts/run_tests_parallel.py",
+    },
+    "setsid": set(),
+    "start_unix_server": {"boxes/codex_runner/daemon.py"},
+    "flock": {
+        ATOMIC_OWNER, "assembly/build_release.py", "assembly/codex_project.py", "assembly/container.py",
+        "boxes/codex_runner/runner.py", "boxes/fact_ledger/storage.py", "scripts/publish-release.sh",
+    },
+    "TemporaryDirectory": {
+        "assembly/build_release.py", "boxes/security_guard/_git_policy.py", "boxes/worktree_occ/_candidate_tree.py",
+        "boxes/worktree_occ/_clones.py", "boxes/worktree_occ/_verify.py", "scripts/publish-release.sh",
+    },
+    "mkdtemp": set(),
+    "gettempdir": set(),
+    "home": {ENV_OWNER},
+    "expanduser": {ENV_OWNER, "contracts/cli/_cli_grammar.py", "contracts/cli/_cli_options.py"},
+}
+
+
+def _keyword_arguments(node):
+    for keyword in node.keywords:
+        if keyword.arg is not None:
+            yield keyword.arg, keyword.value, keyword.lineno
+        elif isinstance(keyword.value, ast.Dict):
+            for key, value in zip(keyword.value.keys, keyword.value.values):
+                if isinstance(key, ast.Constant):
+                    yield key.value, value, key.lineno
+
+
+def _stateful_calls(node, aliases):
+    name = call_name(node.func, aliases)
+    if name == "home" and isinstance(node.func, ast.Attribute):
+        receiver = node.func.value
+        if call_name(receiver.func if isinstance(receiver, ast.Call) else receiver, aliases) != "Path":
+            name = None
+    if name in _STATEFUL_OWNERS and name != "start_new_session":
+        yield name, node.lineno
+    for key, value, line in _keyword_arguments(node):
+        if key == "preexec_fn" and call_name(value, aliases) == "setsid":
+            yield "setsid", line
+        if key == "start_new_session" and isinstance(value, ast.Constant) and value.value is True:
+            yield key, line
 
 
 def _path_engine(node):
@@ -53,12 +106,7 @@ def _path_engine(node):
 def _persistent_temp(call):
     # delete is the ninth positional parameter of NamedTemporaryFile.
     values = list(call.args[8:9])
-    for keyword in call.keywords:
-        if keyword.arg == "delete":
-            values.append(keyword.value)
-        elif keyword.arg is None and isinstance(keyword.value, ast.Dict):
-            values.extend(value for key, value in zip(keyword.value.keys, keyword.value.values)
-                          if isinstance(key, ast.Constant) and key.value == "delete")
+    values.extend(value for key, value, _ in _keyword_arguments(call) if key == "delete")
     return any(isinstance(value, ast.Constant) and not value.value for value in values)
 
 
@@ -158,24 +206,8 @@ def _environment_violation(node, aliases, keys):
         return f"direct environment read {key}"
 
 
-def findings(file, source, offset=0, *, callers=None, report=True):
-    try:
-        tree = ast.parse(source, filename=file)
-    except SyntaxError as exc:
-        if report:
-            yield Finding(file, offset + (exc.lineno or 1), f"syntax error: {exc.msg}", "fix Python syntax")
-        return
-    nodes = tuple(ast.walk(tree))
-    if callers is not None:
-        rel = Path(file)
-        for module in _called_primitives(nodes, rel):
-            callers[module].add(_caller(rel))
-    if not report:
-        return
-    aliases = call_aliases(nodes, ("mkstemp", "NamedTemporaryFile", "truncate", "normalize",
-                                   "getenv", "getenvb", "environ", "environb"))
-    # Release tooling has its own host inputs. Runtime ownership covers the four production layers.
-    check_env = file != ENV_OWNER and file.partition("/")[0] in LAYERS
+def _host_findings(file, nodes, offset, aliases):
+    check_env = file != ENV_OWNER and (file.startswith("scripts/") or file.partition("/")[0] in LAYERS)
     keys = {}
     if check_env:
         for stmt in nodes:
@@ -197,6 +229,16 @@ def findings(file, source, offset=0, *, callers=None, report=True):
         if check_env and (violation := _environment_violation(node, aliases, keys)):
             line = node.target.lineno if isinstance(node, ast.comprehension) else node.lineno
             yield Finding(file, offset + line, violation, f"use {ENV_OWNER}")
+        if isinstance(node, ast.Call):
+            for operation, line in _stateful_calls(node, aliases):
+                if file not in _STATEFUL_OWNERS[operation]:
+                    fix = f"use {ENV_OWNER}" if operation in {"home", "expanduser"} else "use the owning module"
+                    label = "Path.home" if operation == "home" else operation
+                    yield Finding(file, offset + line, f"forbidden stateful operation {label}", fix)
+
+
+def _runtime_findings(file, nodes, offset, aliases):
+    for node in nodes:
         modules = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
@@ -231,6 +273,28 @@ def findings(file, source, offset=0, *, callers=None, report=True):
                 yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {JSON_OWNER}")
 
 
+def findings(file, source, offset=0, *, callers=None, report=True):
+    try:
+        tree = ast.parse(source, filename=file)
+    except SyntaxError as exc:
+        if report:
+            yield Finding(file, offset + (exc.lineno or 1), f"syntax error: {exc.msg}", "fix Python syntax")
+        return
+    nodes = tuple(ast.walk(tree))
+    if callers is not None:
+        rel = Path(file)
+        for module in _called_primitives(nodes, rel):
+            callers[module].add(_caller(rel))
+    if not report:
+        return
+    aliases = call_aliases(nodes, (*_STATEFUL_OWNERS, "Path", "mkstemp", "NamedTemporaryFile", "truncate", "normalize",
+                                   "getenv", "getenvb", "environ", "environb"))
+    yield from _host_findings(file, nodes, offset, aliases)
+    # Offline tools share host and resource rules, but are not runtime primitive consumers.
+    if not file.startswith("scripts/") or file in SCRIPTS:
+        yield from _runtime_findings(file, nodes, offset, aliases)
+
+
 def scan_repository(root: Path, paths=None) -> list[Finding]:
     root = root.resolve()
     selected = [(root / path).resolve() for path in paths or ()]
@@ -243,17 +307,20 @@ def scan_repository(root: Path, paths=None) -> list[Finding]:
         file = rel.as_posix()
         production = rel.parts[0] in LAYERS or file in SCRIPTS
         # Path filters restrict diagnostics, but reuse evidence spans the repository.
-        report = any(path.is_relative_to(base) for base in selected) if selected else production
+        report = (any(path.is_relative_to(base) for base in selected) if selected
+                  else production or rel.parts[0] == "scripts")
         if not report and not production:
             continue
-        hook = not path.suffix and path.parent.name == "hooks"
-        if not hook and path.suffix not in {".py", ".sh"}:
+        if path.suffix not in {"", ".py", ".sh"}:
             continue
         primitive = rel.parts[:2] == ("contracts", "primitives")
         if report and primitive and path.suffix == ".py" and path.name != "__init__.py":
             primitives[".".join(rel.with_suffix("").parts)] = file
         try:
-            source, _, shell = read_source(path, check_text=True)
+            contents = read_source(path, check_text=path.parent.name == "hooks")
+            if contents is None:
+                continue
+            source, _, shell = contents
             snippets = python_heredocs(source) if shell else [(source, 0)]
             for snippet, offset in snippets:
                 scanned += int(report)

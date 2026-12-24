@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
+from contracts.primitives.runtime_env import expand_host_path, resolve_host_home
 from contracts.ports.ledger_contract import FactLedgerPort
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.policies.review_policy import get_review_policy
@@ -27,7 +28,7 @@ from .report import archived_report, parse_report
 def _source(raw: str | None, flag: str) -> str | None:
     if raw is None:
         return None
-    path = Path(raw).expanduser().resolve()
+    path = expand_host_path(raw).resolve()
     if not path.is_file():
         raise BbxError("review", "SOURCE_FILE_NOT_FOUND", f"Missing {flag} file: {path}", exit_code=2)
     return str(path)
@@ -46,7 +47,7 @@ def _digest(plan: str | None, *, require_content: bool = False) -> str | None:
 
 
 def _session(plan: str | None, explicit: str | None) -> str | None:
-    brain = Path.home() / ".gemini/antigravity/brain"
+    brain = resolve_host_home() / ".gemini/antigravity/brain"
     root = brain.resolve()
 
     def resolve(raw: str) -> Path:
@@ -112,7 +113,7 @@ class ReviewEngine(ReviewPort):
             raise BbxError("review", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
         policy = get_review_policy()
         repo = request.repo
-        out = request.out.expanduser().absolute() if request.out is not None else None
+        out = expand_host_path(request.out).absolute() if request.out is not None else None
         operands = {"repo": str(repo), "out": str(out) if out else None, "plan": request.plan,
                     "prior_review": request.prior_review}
         self._paths(operands)

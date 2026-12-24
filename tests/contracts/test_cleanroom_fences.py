@@ -16,7 +16,7 @@ from unittest.mock import patch
 from contracts.cli.cli_contract import BBX_SUBCOMMANDS, parse_bbx_subcommand_args
 from scripts.checks import (
     check_box_boundaries, check_docs_and_notes, check_fast, check_guard_ssot, check_handoff_contracts, check_hardcoding_ssot,
-    check_no_test_backdoors, check_review_ssot, plugin_sources,
+    check_no_test_backdoors, check_primitives_ssot, check_review_ssot, plugin_sources,
 )
 from scripts.checks._common import UNRESOLVED_IMPORT, dynamic_modules
 from vocab import (
@@ -658,6 +658,91 @@ class CleanroomFenceTests(unittest.TestCase):
             self.assertIn("check_box_boundaries", output.getvalue())
             first.assert_not_called()
 
+    def test_host_paths_and_environment_belong_to_runtime_env(self):
+        root = self._boundary_root()
+        (root / "scripts/checks").mkdir(parents=True)
+        (root / "boxes/sample").mkdir()
+        (root / "boxes/sample/tool.py").write_text("from pathlib import Path as P\nP.home()\n")
+        (root / "scripts/checks/tool.py").write_text(
+            "from os import getenv as read\nread('CODEX_HOME')\nos.path.expanduser('~')\n"
+        )
+        (root / "scripts/tool.sh").write_text(
+            "cat <<EOF\nPath.home()\nEOF\npython3 - <<'PY'\nos.environ['BBX_CONFIG_DIR']\nPY\n"
+        )
+        issues = check_primitives_ssot.scan_repository(root)
+        self.assertEqual([(i.file, i.line) for i in issues], [
+            ("boxes/sample/tool.py", 2), ("scripts/checks/tool.py", 2),
+            ("scripts/checks/tool.py", 3), ("scripts/tool.sh", 5),
+        ])
+        for issue in issues:
+            self.assertIn(check_primitives_ssot.ENV_OWNER, issue.prescription)
+
+    def test_stateful_operations_have_independent_module_owners(self):
+        root = self._boundary_root()
+        # The release builder can spawn a process but cannot create a session.
+        (root / "assembly/build_release.py").write_text(
+            "subprocess.Popen(cmd, start_new_session=False)\nsubprocess.Popen(cmd,\n    start_new_session=True)\n"
+        )
+        issue, = check_primitives_ssot.scan_repository(root)
+        self.assertEqual((issue.file, issue.line), ("assembly/build_release.py", 3))
+        self.assertIn("start_new_session", issue.invariant)
+        for source, operation in (
+            ("from subprocess import Popen as spawn\nspawn(cmd)", "Popen"),
+            ("asyncio.create_subprocess_exec(cmd)", "create_subprocess_exec"),
+            ("asyncio.create_subprocess_shell(cmd)", "create_subprocess_shell"),
+            ("run(cmd, **{'start_new_session': True})", "start_new_session"),
+            ("os.setsid()", "setsid"), ("run(cmd, preexec_fn=os.setsid)", "setsid"),
+            ("asyncio.start_unix_server(handler)", "start_unix_server"),
+            ("lock = fcntl.flock\nlock(fd, mode)", "flock"),
+            ("tempfile.TemporaryDirectory()", "TemporaryDirectory"),
+            ("tempfile.mkdtemp()", "mkdtemp"), ("tempfile.gettempdir()", "gettempdir"),
+        ):
+            with self.subTest(source=source):
+                issue, = check_primitives_ssot.findings("scripts/tool.py", source)
+                self.assertIn(operation, issue.invariant)
+
+    def test_scripts_cannot_import_boxes_in_python_or_shell(self):
+        root = self._boundary_root()
+        (root / "scripts/checks").mkdir(parents=True)
+        (root / "scripts/checks/tool.py").write_text(
+            "from assembly import container\nfrom boxes import alpha as a\nimport boxes.beta.api\n"
+        )
+        (root / "scripts/publish-release.sh").write_text(
+            "cat <<EOF\nimport boxes.example\nEOF\nexec python3 - <<'PY'\n"
+            "from boxes.alpha import api\n__import__('boxes.beta')\nPY\n"
+        )
+        issues = check_box_boundaries.scan_repository(root)
+        self.assertCountEqual([(i.file, i.line) for i in issues], [
+            ("scripts/checks/tool.py", 2), ("scripts/checks/tool.py", 3),
+            ("scripts/publish-release.sh", 5), ("scripts/publish-release.sh", 6),
+        ])
+        for issue in issues:
+            self.assertIn("scripts/ cannot import", issue.invariant)
+
+    def test_contract_tests_isolate_boxes_and_assembly_per_file(self):
+        root = self._boundary_root()
+        directory = root / "tests/contracts"
+        directory.mkdir(parents=True)
+        (directory / "one.py").write_text("import boxes.alpha.api\nfrom boxes.alpha import impl\n")
+        (directory / "other.py").write_text("from assembly import container\nfrom tests._support import fixtures\n")
+        self.assertEqual(check_box_boundaries.scan_repository(root), [])
+        for source, line, message in (
+            ("from boxes import alpha as a, beta", 1, "multiple boxes"),
+            ("import boxes.alpha\nfrom importlib import import_module as load\nload('boxes.beta.api')",
+             3, "multiple boxes"),
+            ("import assembly.container\nfrom boxes import alpha", 2, "mixes assembly"),
+            ("import boxes.beta\nfrom assembly import container", 2, "mixes assembly"),
+            ("from tests.assembly.fixtures import change", 1, "tests.assembly"),
+            ("from .. import assembly", 1, "tests.assembly"),
+            ("from tests import assembly as support", 1, "tests.assembly"),
+            ("importlib.import_module('..assembly.fixtures', __package__)", 1, "tests.assembly"),
+        ):
+            with self.subTest(source=source):
+                (directory / "_helper.py").write_text(source)
+                issue, = check_box_boundaries.scan_repository(root)
+                self.assertEqual((issue.file, issue.line), ("tests/contracts/_helper.py", line))
+                self.assertIn(message, issue.invariant)
+
     def test_only_check_fast_can_import_peer_checks(self):
         root = self._boundary_root()
         directory = root / "scripts/checks"
@@ -702,7 +787,7 @@ importlib.import_module(".test_example", "tests.contracts")
 load(name="..assembly.test_example", package=__package__)
 load("._occ_test_base", __package__)
 from tests.contracts import _occ_test_base
-from tests.assembly.fixtures import change
+from tests._support.fixtures import change
 """
         for name in ("test_consumer.py", "_support.py"):
             (directory / name).write_text(source, encoding="utf-8")

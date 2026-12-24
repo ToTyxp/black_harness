@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce N02 §2.4 four-layer import boundaries and V10 cleanroom anti-contamination invariants."""
+"""Enforce four-layer boundaries, script isolation, single-box contract tests and cleanroom rules."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ class _ImportTargets:
     """Expand package members even when the referenced test file is absent."""
 
     def __contains__(self, module):
-        return module in RETIRED_MODULES or TEST_LEAF.fullmatch(module) is not None
+        return module == "tests.assembly" or module in RETIRED_MODULES or TEST_LEAF.fullmatch(module) is not None
 
 
 IMPORT_TARGETS = _ImportTargets()
@@ -160,15 +160,15 @@ def _python_imports(
 
     nodes = tuple(ast.walk(tree))
     aliases = call_aliases(nodes)
-    for call in nodes:
-        if isinstance(call, ast.Call):
-            for module in dynamic_modules(rel.parts, call, call_name(call.func, aliases), IMPORT_TARGETS):
-                yield module, offset + call.lineno
     if box_imports is not None:
         box_imports[rel] = list(_box_imports(tree))
     for node in nodes:
-        for module, lineno in resolve_import_module(rel.parts, node, IMPORT_TARGETS):
-            yield module, offset + lineno
+        if isinstance(node, ast.Call):
+            for module in dynamic_modules(rel.parts, node, call_name(node.func, aliases), IMPORT_TARGETS):
+                yield module, offset + node.lineno
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for module, lineno in resolve_import_module(rel.parts, node, IMPORT_TARGETS):
+                yield module, offset + lineno
 
 
 def _text_findings(filename, source):
@@ -232,8 +232,32 @@ def _is_peer(module, rel):
     return name.startswith("check_") and name != rel.stem
 
 
+def _contract_test_findings(filename, imports):
+    boxes = {}
+    assembly_line = None
+    for line, module in sorted(imports):
+        if module == "tests.assembly" or module.startswith("tests.assembly."):
+            yield Finding(filename, line, f"tests/contracts/ cannot import {module!r}",
+                          "move common fixtures to tests/_support/")
+        elif module.startswith("boxes."):
+            boxes.setdefault(module.split(".")[1], line)
+        elif module == "assembly" or module.startswith("assembly."):
+            assembly_line = assembly_line or line
+    box_lines = list(boxes.values())
+    if len(box_lines) > 1:
+        yield Finding(filename, box_lines[1], f"multiple boxes in one contract test: {sorted(boxes)}",
+                      "move cross-box tests to tests/assembly/")
+    if assembly_line and box_lines:
+        yield Finding(filename, max(assembly_line, box_lines[0]), "contract test mixes assembly and box imports",
+                      "move integration tests to tests/assembly/")
+
+
 def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box_imports):
     filename = rel.as_posix()
+    leaf_check = _is_leaf_check(rel)
+    contract_test = rel.parts[:2] == ("tests", "contracts")
+    test_imports = []
+    script_boxes = {}
     for source, offset in python_sources:
         for module, line in _python_imports(source, rel, offset, findings, box_imports):
             if any(module == name or module.startswith(name + ".") for name in RETIRED_MODULES):
@@ -244,11 +268,21 @@ def _check_imports(python_sources, rel, layer, box_name, siblings, findings, box
             elif TEST_LEAF.match(module):
                 findings.append(Finding(filename, line, f"forbidden test leaf import {module!r}",
                                         "move shared fixtures to a non-test support module"))
-            elif _is_leaf_check(rel) and _is_peer(module, rel):
+            elif leaf_check and _is_peer(module, rel):
                 findings.append(Finding(filename, line, f"forbidden peer check import {module!r}",
                                         "move shared helpers to scripts/checks/_common.py"))
             elif layer and (issue := _layer_import_finding(filename, line, module, layer, box_name, siblings)):
                 findings.append(issue)
+            elif contract_test:
+                test_imports.append((line, module))
+            elif rel.parts[0] == "scripts" and (module == "boxes" or module.startswith("boxes.")):
+                # A from-import yields both the package and each requested member.
+                script_boxes[line] = module
+    for line, module in script_boxes.items():
+        findings.append(Finding(filename, line, f"scripts/ cannot import {module!r}",
+                                "use assembly entry points or public contracts"))
+    if contract_test:
+        findings.extend(_contract_test_findings(filename, test_imports))
 
 
 def _scan_file(root, path, sibling_modules, findings, box_imports):
