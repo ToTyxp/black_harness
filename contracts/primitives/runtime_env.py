@@ -23,8 +23,9 @@ def _env(env: Mapping[str, str] | None) -> Mapping[str, str]:
 
 
 def resolve_host_home(env: Mapping[str, str] | None = None) -> Path:
+    """Keep HOME aliases visible to callers that validate both lexical and real paths."""
     home = _env(env).get("HOME")
-    return (Path(home) if home else Path.home()).resolve()
+    return (Path(home) if home else Path.home()).absolute()
 
 
 def expand_host_user(raw: str, home: Path) -> str:

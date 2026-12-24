@@ -311,6 +311,24 @@ class ReviewEngineExam(TestCase):
         self.runner.run_turn.assert_not_called()
         self.occ.commit_branch_review.assert_not_called()
 
+    def test_session_under_symlink_home_requires_a_direct_real_directory(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.enterContext(patch.dict(os.environ, HOME=str(alias)))
+        session = alias / ".gemini/antigravity/brain/example"
+        session.mkdir(parents=True)
+        link = session.with_name("link")
+        link.symlink_to(session, target_is_directory=True)
+        for path in (session, session.resolve(), session.name):
+            with self.subTest(path=path):
+                self.run_review(agy_session=str(path))
+                self.assertEqual(self.occ.commit_branch_review.call_args.kwargs["agy_session_dir"],
+                                 str(session.resolve()))
+        for path in (link, link.parent.resolve() / link.name, session / ".." / session.name):
+            with self.subTest(path=path), self.assertRaises(BbxError) as caught:
+                self.run_review(agy_session=str(path))
+            self.assertEqual(caught.exception.code, "AGY_SESSION_NOT_FOUND")
+
     def test_trunk_keeps_goal_plan_and_primary_sources(self):
         self.enterContext(patch.dict(os.environ, HOME=str(self.root)))
         session = self.root / ".gemini/antigravity/brain/example"

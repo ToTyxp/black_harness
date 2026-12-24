@@ -7,7 +7,10 @@ from pathlib import Path
 
 from contracts.policies.guard_policy import SandboxAccess, get_guard_policy
 from contracts.primitives.path_rules import fold
-from contracts.primitives.runtime_env import resolve_host_home
+from contracts.primitives.runtime_env import (
+    resolve_codex_bin, resolve_config_dir, resolve_host_home, resolve_log_dir, resolve_plugins_dir,
+    resolve_releases_dir, resolve_runtime_bin_override, resolve_smoke_tmpdir,
+)
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 
 from .policy import RUNS_ROOT, expand_path, path_forms, within, worker_readonly_paths, worker_seatbelt_denied_paths
@@ -27,6 +30,19 @@ def _overlap(left: str, right: str) -> bool:
         within(fold(a), fold(b)) or within(fold(b), fold(a))
         for a in path_forms(left) for b in path_forms(right)
     )
+
+
+def _host_reservations(home: Path) -> tuple[str, ...]:
+    """Host overrides reserve paths against writable scratch, never grant execution trust."""
+    paths = [resolve_config_dir(), resolve_log_dir(), resolve_releases_dir(), resolve_plugins_dir()]
+    if smoke := resolve_smoke_tmpdir():
+        paths.append(smoke)
+    if runtime := resolve_runtime_bin_override():
+        paths.append(Path(expand_path(runtime, home)))
+    codex = resolve_codex_bin()
+    if os.sep in codex:
+        paths.append(Path(codex))
+    return tuple(map(str, paths))
 
 
 def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
@@ -74,7 +90,8 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
     tmp = None
     if template.private_tmp:
         tmp = _directory(req.turn_tmp, "turn_tmp")
-        reserved = (*denied, *readonly, expand_path(RUNS_ROOT, home), str(config) if config else None,
+        reserved = (*denied, *readonly, *_host_reservations(home), expand_path(RUNS_ROOT, home),
+                    str(config) if config else None, req.codex_bin,
                     cwd, repo, graph, "/tmp", "/private/tmp")
         shared = os.environ.get("TMPDIR")
         if (shared and tmp == os.path.realpath(shared)) or any(

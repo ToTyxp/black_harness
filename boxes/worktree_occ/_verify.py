@@ -10,7 +10,7 @@ import tempfile
 from threading import current_thread, main_thread
 
 from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
-from contracts.primitives.runtime_env import resolve_cache_dir, resolve_host_home
+from contracts.primitives.runtime_env import expand_host_user, resolve_cache_dir, resolve_host_home
 from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _git as g
@@ -76,7 +76,8 @@ def _checkout(repo, oid, target):
 def _execute(checkout, writable, command, log):
     home = resolve_host_home()
     paths = os.environ.get("PATH", os.defpath).split(os.pathsep)
-    for path in ("/opt/homebrew/bin", "/usr/local/bin", str(home / ".local/bin"), str(home / ".cargo/bin")):
+    for entry in ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.cargo/bin"):
+        path = expand_host_user(entry, home)
         if path not in paths:
             paths.append(path)
     env = {"PATH": os.pathsep.join(paths), "LANG": os.environ.get("LANG", "en_US.UTF-8"), "PORT": "0",

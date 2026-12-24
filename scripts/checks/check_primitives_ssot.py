@@ -22,6 +22,7 @@ JSON_OWNER = "contracts/primitives/json_strict.py"
 ATOMIC_OWNER = "contracts/primitives/atomic_io.py"
 PATH_OWNER = "contracts/primitives/path_rules.py"
 ENV_OWNER = "contracts/primitives/runtime_env.py"
+ENV_MODULE = ".".join(Path(ENV_OWNER).with_suffix("").parts)
 METRICS_OWNER = "contracts/primitives/source_metrics.py"
 _PATH_ALGORITHMS = {
     "compile_scope", "allows_path", "scope_contains", "strict_shrink", "write_scopes_overlap",
@@ -135,6 +136,8 @@ def _called_primitives(nodes, rel):
             module = target.rpartition(".")[0]
             if module.startswith("contracts.primitives."):
                 yield module
+                if module == ENV_MODULE:
+                    yield target
 
 
 def _caller(rel):
@@ -273,7 +276,7 @@ def _runtime_findings(file, nodes, offset, aliases):
                 yield Finding(file, offset + node.lineno, f"forbidden import {module!r}", f"use {JSON_OWNER}")
 
 
-def findings(file, source, offset=0, *, callers=None, report=True):
+def findings(file, source, offset=0, *, callers=None, report=True, primitives=None):
     try:
         tree = ast.parse(source, filename=file)
     except SyntaxError as exc:
@@ -283,10 +286,17 @@ def findings(file, source, offset=0, *, callers=None, report=True):
     nodes = tuple(ast.walk(tree))
     if callers is not None:
         rel = Path(file)
-        for module in _called_primitives(nodes, rel):
-            callers[module].add(_caller(rel))
+        for name in _called_primitives(nodes, rel):
+            callers[name].add(_caller(rel))
     if not report:
         return
+    if file == ENV_OWNER and primitives is not None:
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and (
+                node.name.startswith(("expand_host_", "resolve_")) and node.name != "resolve_loopback_proxy"
+                or node.name == "runtime_dirs"
+            ):
+                primitives[f"{ENV_MODULE}.{node.name}"] = (file, node.lineno)
     aliases = call_aliases(nodes, (*_STATEFUL_OWNERS, "Path", "mkstemp", "NamedTemporaryFile", "truncate", "normalize",
                                    "getenv", "getenvb", "environ", "environb"))
     yield from _host_findings(file, nodes, offset, aliases)
@@ -315,7 +325,7 @@ def scan_repository(root: Path, paths=None) -> list[Finding]:
             continue
         primitive = rel.parts[:2] == ("contracts", "primitives")
         if report and primitive and path.suffix == ".py" and path.name != "__init__.py":
-            primitives[".".join(rel.with_suffix("").parts)] = file
+            primitives[".".join(rel.with_suffix("").parts)] = (file, 1)
         try:
             contents = read_source(path, check_text=path.parent.name == "hooks")
             if contents is None:
@@ -324,14 +334,14 @@ def scan_repository(root: Path, paths=None) -> list[Finding]:
             snippets = python_heredocs(source) if shell else [(source, 0)]
             for snippet, offset in snippets:
                 scanned += int(report)
-                issues.extend(findings(file, snippet, offset, report=report,
+                issues.extend(findings(file, snippet, offset, report=report, primitives=primitives,
                                        callers=callers if production and not primitive else None))
         except (OSError, SyntaxError, ValueError, LookupError) as exc:
             if report:
                 issues.append(Finding(file, 1, f"cannot scan source: {exc}", "repair source encoding"))
-    for module, file in primitives.items():
-        if len(callers[module]) < 2:
-            issues.append(Finding(file, 1, f"{module} requires at least two independent production callers",
+    for name, (file, line) in primitives.items():
+        if len(callers[name]) < 2:
+            issues.append(Finding(file, line, f"{name} requires at least two independent production callers",
                                   "keep private logic in its owning box or layer"))
     if not scanned:
         issues.append(Finding(".", 1, "zero Python sources scanned", "check the selected paths"))

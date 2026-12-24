@@ -130,6 +130,21 @@ class PrimitiveGateTests(unittest.TestCase):
         self.assertEqual(gate.scan_repository(self.root), [])
         self.assertEqual(gate.scan_repository(self.root, [path]), [])
 
+    def test_runtime_paths_require_independent_callers_per_function(self):
+        self.write(gate.ENV_OWNER, "def resolve_host_home(): pass\ndef resolve_plugins_dir(): pass\n")
+        use = "from contracts.primitives import runtime_env as env\nenv.resolve_host_home()\n"
+        plugins = "from contracts.primitives.runtime_env import resolve_plugins_dir as locate\nlocate()\n"
+        self.write("assembly/a.py", use)
+        self.write("boxes/a/first.py", use + plugins)
+        self.write("boxes/a/second.py", plugins)
+        self.write("tests/example.py", plugins)
+        self.write("scripts/run_tests_parallel.py", plugins)
+        issue, = gate.scan_repository(self.root, [gate.ENV_OWNER])
+        self.assertEqual((issue.file, issue.line), (gate.ENV_OWNER, 2))
+        self.assertIn("resolve_plugins_dir", issue.invariant)
+        self.write("scripts/publish-release.sh", f"python3 <<'PY'\n{plugins}PY\n")
+        self.assertEqual(gate.scan_repository(self.root), [])
+
     def test_cross_layer_calls_and_unused_primitive(self):
         self.write("contracts/primitives/example.py", "def check(): pass")
         unused = "contracts/primitives/unused.py"

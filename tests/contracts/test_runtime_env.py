@@ -11,6 +11,18 @@ from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
 
 class RuntimeEnvTests(unittest.TestCase):
+    def test_home_keeps_symlink_until_a_managed_root_is_resolved(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            home.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(home, target_is_directory=True)
+            env = {"HOME": str(alias)}
+            self.assertEqual(runtime.resolve_host_home(env), alias)
+            self.assertEqual(runtime.expand_host_path("~/plan", env), alias / "plan")
+            self.assertEqual(runtime.resolve_config_dir(env), home / ".config/bbx-runtime")
+
     def test_defaults_and_explicit_environment(self):
         with patch.dict(os.environ, {"BBX_CONFIG_DIR": "elsewhere", "CODEX_HOME": "other"}):
             self.assertEqual(runtime.resolve_config_dir({}), (Path.home() / ".config/bbx-runtime").resolve())

@@ -23,6 +23,7 @@ from contracts.ports.guard_contract import (
     TurnSandboxRequest,
 )
 from contracts.primitives.path_rules import matches_path_globs
+from contracts.primitives.runtime_env import resolve_pool_socket_path
 from contracts.ports.lead_contract import DEPUTY_AGENT, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
 from tests._support.fixtures import git, init_repo
@@ -498,6 +499,20 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
             self.assertTrue(matches_path_globs(path, ("docs/**/*.md", "café?.md")))
         for path in ("doc/a.md", "docs/sub/a.txt", "sub/café1.md", "café22.md"):
             self.assertFalse(matches_path_globs(path, ("docs/**/*.md", "café?.md")))
+
+    def test_plugin_override_does_not_authorize_an_alternate_entry(self):
+        plugins = self.outside / "plugins"
+        alternate = plugins / "bbx-runtime/bin/bbx"
+        alternate.parent.mkdir(parents=True)
+        alternate.write_bytes(self.entry.read_bytes())
+        alternate.chmod(0o700)
+        alias = self.root / "home-link"
+        alias.symlink_to(self.home, target_is_directory=True)
+        with patch.dict(os.environ, HOME=str(alias), BBX_PLUGINS_DIR=str(plugins), BBX_RUNTIME_BIN=str(alternate)):
+            self.assertEqual(self.host(command=self.bbx("status")).action, "allow")
+            command = shlex.join([str(alternate), "status"])
+            self.assertEqual(self.host(command=command).action, "abstain")
+            self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
 
     def test_release_entry_is_trusted_at_its_published_path(self):
         release = self.home / ".gemini-codex-runs/releases/verified-release/bbx-runtime"
@@ -2624,6 +2639,28 @@ class TurnSandboxTests(_SecurityGuardTestCase):
         ):
             with self.subTest(tmp=tmp), self.assertRaises(ValueError):
                 self.guard.resolve_turn_sandbox(replace(req, config_dir=str(config), turn_tmp=str(tmp)))
+
+    def test_private_scratch_cannot_overlap_host_overrides(self):
+        req = self.request("worker", "worktree")
+        for key in ("BBX_PLUGINS_DIR", "BBX_RELEASES_DIR", "BBX_CONFIG_DIR", "BBX_LOG_DIR", "BBX_SMOKE_TMPDIR"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: str(self.turn_tmp.parent)}):
+                with self.assertRaisesRegex(ValueError, "turn_tmp overlaps"):
+                    self.guard.resolve_turn_sandbox(req)
+        for key in ("CODEX_BIN", "BBX_RUNTIME_BIN"):
+            with self.subTest(key=key), patch.dict(os.environ, {key: str(self.turn_tmp / "bin/tool")}):
+                with self.assertRaisesRegex(ValueError, "turn_tmp overlaps"):
+                    self.guard.resolve_turn_sandbox(req)
+
+    def test_external_pool_socket_directory_is_denied_at_pool_and_turn_scope(self):
+        config = self.root / ("c" * 110)
+        directory = resolve_pool_socket_path(config).parent
+        self.assertNotEqual(directory, config)
+        self.assertIn(str(directory), self.guard.worker_seatbelt_denied_paths(config))
+        req = replace(self.request("exec", "readonly"), config_dir=str(config))
+        policy = self.guard.resolve_turn_sandbox(req)
+        self.assertEqual(policy.filesystem[str(directory.resolve())], "none")
+        with self.assertRaisesRegex(ValueError, "pool socket directory"):
+            self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(directory / "codex")))
 
     def test_pool_denials_include_only_checkout_independent_local_roots(self):
         config = self.root / "runtime"

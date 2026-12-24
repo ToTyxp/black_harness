@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
+from assembly.container import find_agy_session
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from contracts.primitives.runtime_env import resolve_cache_dir
 from tests.assembly import _assembly_test_base
@@ -28,6 +29,20 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             self.assertNotIn(key, result, f"Duplicate JSON field: {key}")
             result[key] = value
         return result
+
+    def test_find_session_under_symlink_home(self):
+        alias = self.tmp / "alias"
+        alias.symlink_to(self.home, target_is_directory=True)
+        session = alias / ".gemini/antigravity/brain/example"
+        session.mkdir(parents=True)
+        link = session.with_name("link")
+        link.symlink_to(session, target_is_directory=True)
+        with patch.dict(os.environ, HOME=str(alias)):
+            self.assertEqual(find_agy_session(str(session)), session)
+            self.assertEqual(find_agy_session(str(session.resolve())), session.resolve())
+            self.assertEqual(find_agy_session(session.name), session)
+            self.assertIsNone(find_agy_session(str(link)))
+            self.assertIsNone(find_agy_session(str(session / ".." / session.name)))
 
     def test_exec_policy_defaults_overrides_and_invalid_model(self):
         repo = self.tmp / "exec"

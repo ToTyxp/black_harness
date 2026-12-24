@@ -48,6 +48,7 @@ def _trusted_entry(raw: str, home: Path) -> bool:
     try:
         path = Path(os.path.abspath(raw))
         resolved = Path(raw).resolve(strict=True)
+        home = home.resolve()
         installed = Path(expand_path(_INSTALLED_RUNTIME, home))
         releases = Path(expand_path(_RELEASES, home))
         if not resolved.is_file():

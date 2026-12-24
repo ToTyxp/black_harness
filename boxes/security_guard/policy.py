@@ -20,7 +20,9 @@ from contracts.primitives.path_rules import (
     Scope, ScopeAtom, allows_path, conflicts_path, fold, is_metadata_path, matches, matches_path_globs,
     scope_contains, scope_patterns,
 )
-from contracts.primitives.runtime_env import expand_host_user as expand_path, resolve_codex_home, resolve_host_home
+from contracts.primitives.runtime_env import (
+    expand_host_user as expand_path, resolve_codex_home, resolve_host_home, resolve_pool_socket_path,
+)
 from vocab import APPROVAL_POLICY_FILENAME, BbxError
 from vocab.ids import (
     CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, WORKTREE_ROOT_PREFIX, is_ordinary_branch, parse_branch_ref,
@@ -383,19 +385,24 @@ def worker_seatbelt_denied_paths(
     paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS,
              *(os.path.join(source, name) for source in sources for name in _PATHS.codex_home_sensitive_entries))
     denied = {form for path in paths for form in path_forms(expand_path(path, home))}
-    config_roots = path_forms(str(config_dir)) if config_dir is not None else set()
+    pool_roots = set()
     if config_dir is not None:
-        denied.update(config_roots)
+        pool_roots.update(path_forms(str(config_dir)))
+        # A long config path puts the private pool endpoint outside the config deny root.
+        socket_dir = resolve_pool_socket_path(config_dir).parent
+        if socket_dir != config_dir:
+            pool_roots.update(path_forms(str(socket_dir)))
+        denied.update(pool_roots)
         denied.update(_local_denied_paths(config_dir, checkout, home))
         denied.discard(os.path.abspath(config_dir / "codex-home"))
     if codex_bin:
         executable = expand_path(codex_bin, home)
         binaries = path_forms(executable)
-        # Resolve parent aliases without losing a final symlink inside config_dir.
+        # Resolve parent aliases without losing a final symlink inside a pool directory.
         parent, name = os.path.split(executable)
         entry = os.path.join(os.path.realpath(parent), name)
-        if any(within(fold(path), fold(root)) for root in config_roots for path in (*binaries, entry)):
-            raise ValueError("codex_bin and its target must be outside config_dir")
+        if any(within(fold(path), fold(root)) for root in pool_roots for path in (*binaries, entry)):
+            raise ValueError("codex_bin and its target must be outside config_dir and the pool socket directory")
         exemptions = {root for root in denied if any(within(binary, root) for binary in binaries)}
         if checkout and exemptions and any(
             within(fold(admin), fold(root))
