@@ -71,6 +71,43 @@ class RuntimeEnvTests(unittest.TestCase):
         env["BBX_CACHE_DIR"] = " "
         self.assertEqual(runtime.resolve_cache_dir("bbx-cow", env), home / "xdg/bbx-cow")
 
+    def test_snapshot_check_uses_physical_root_and_local_release_tree(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "checkout"
+            source.mkdir()
+            alias = root / "bbx-runtime"
+            alias.symlink_to(source)
+            self.assertIsNone(runtime.verify_current_snapshot(alias))
+
+            releases = root / "custom"
+            installed = releases / "active" / "bbx-runtime"
+            installed.mkdir(parents=True)
+            (releases / "current").symlink_to("active")
+            home = root / "home"
+            home.symlink_to(root)
+            with patch.dict(os.environ, {"HOME": str(home), "BBX_RELEASES_DIR": str(source)}):
+                self.assertIsNone(runtime.verify_current_snapshot(home / "custom/current/bbx-runtime"))
+
+    def test_snapshot_check_rejects_missing_broken_looping_or_switched_current(self):
+        with TemporaryDirectory() as tmp:
+            releases = Path(tmp)
+            installed = releases / "old" / "bbx-runtime"
+            installed.mkdir(parents=True)
+            (releases / "new").mkdir()
+            current = releases / "current"
+            for target in (None, "missing", "current", "new"):
+                with self.subTest(target=target):
+                    if target is not None:
+                        current.symlink_to(target)
+                    with self.assertRaises(BbxError) as caught:
+                        runtime.verify_current_snapshot(installed)
+                    error = caught.exception
+                    self.assertEqual((error.phase, error.code, error.message),
+                                     ("release", "STALE_SNAPSHOT", "Retry through releases/current"))
+                    if target is not None:
+                        current.unlink()
+
     def test_cache_requires_one_directory_name(self):
         for name in ("", " ", ".", "..", "/absolute", "../escape", "a/b", "a\\b", "a\0b"):
             with self.subTest(name=name), self.assertRaises(ValueError):

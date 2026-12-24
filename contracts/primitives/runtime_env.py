@@ -67,6 +67,20 @@ def resolve_releases_dir(env: Mapping[str, str] | None = None) -> Path:
     return expand_host_path(raw, env).resolve()
 
 
+def verify_current_snapshot(runtime_root: Path) -> None:
+    """Require an installed runtime to belong to its release tree's active snapshot."""
+    resolved = runtime_root.resolve()
+    if resolved.name != "bbx-runtime":
+        return
+    current = resolved.parents[1] / "current"
+    try:
+        active = current.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise BbxError("release", "STALE_SNAPSHOT", "Retry through releases/current") from exc
+    if active != resolved.parent:
+        raise BbxError("release", "STALE_SNAPSHOT", "Retry through releases/current")
+
+
 def resolve_plugins_dir(env: Mapping[str, str] | None = None) -> Path:
     raw = _env(env).get("BBX_PLUGINS_DIR", "").strip() or DEFAULT_PLUGINS_DIR
     return expand_host_path(raw, env).resolve()
