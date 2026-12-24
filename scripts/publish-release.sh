@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -22,11 +23,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from assembly.container import OCC_WRITERS_LOCK, drain_under_launch_lock, resolve_config_dir
+from contracts.primitives.atomic_io import file_lock
 from contracts.primitives.runtime_env import (
     clean_git_env, expand_host_path, resolve_plugins_dir, resolve_releases_dir, resolve_smoke_tmpdir,
 )
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from vocab import parse_commit_oid
+from vocab import COMMIT_OID_RE, parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
 UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
@@ -99,6 +101,29 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
         )
 
 
+def _writer_diagnostics(lock: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-Fpcfl", "--", str(lock)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    candidates = []
+    pid = command = ""
+    for line in result.stdout[:8192].decode(errors="replace").splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p":
+            pid, command = value, ""
+        elif field == "c":
+            command = value[:64]
+        elif field == "l" and pid.isdecimal() and pid != str(os.getpid()):
+            candidates.append(f"pid={pid} command={command!r} lock={value[:1]!r}")
+            if len(candidates) == 8:
+                break
+    return "; candidates: " + ", ".join(candidates) if candidates else ""
+
+
 @contextmanager
 def _drain_occ(cfg_dir: Path):
     # Writers can launch a pool, so always drain them before blocking pool launches.
@@ -112,7 +137,8 @@ def _drain_occ(cfg_dir: Path):
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise RuntimeError("OCC writers failed to drain before cutover")
+                    detail = _writer_diagnostics(cfg_dir / OCC_WRITERS_LOCK)
+                    raise RuntimeError(f"OCC writers failed to drain before cutover{detail}")
                 time.sleep(0.1)
         yield
     finally:
@@ -126,7 +152,7 @@ def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
         env["BBX_LOG_DIR"] = smoke_logs
         bbx_bin = plugins_dir / "bbx-runtime" / "bin" / "bbx"
         hook_bin = plugins_dir / "bbx-runtime" / "runtime" / "runtime_hook.py"
-        subprocess.run([sys.executable, "-B", str(bbx_bin), "status", "--pool"], env=env, check=True, capture_output=True)
+        subprocess.run([sys.executable, "-B", str(bbx_bin), "status", "--pool"], env=env, check=True, capture_output=True, timeout=15)
         subprocess.run(
             [sys.executable, "-B", str(hook_bin), "--event", "Stop"],
             input="{}",
@@ -134,6 +160,7 @@ def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
             env=env,
             check=True,
             capture_output=True,
+            timeout=15,
         )
         empty_pre = subprocess.run(
             [sys.executable, "-B", str(hook_bin), "--event", "PreToolUse"],
@@ -274,6 +301,52 @@ def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
             raise RuntimeError("BBX MCP handshake smoke check failed")
 
 
+def _retire_snapshots(releases: Path, plugins: Path, snap: Path, prev: dict[str, Any]) -> list[Path]:
+    current = (releases / "current").resolve(strict=True)
+    protected = {current, snap.resolve()}
+    if prev["current"] is not None:
+        protected.add((releases / prev["current"]).resolve())
+    for name, target in prev["plugins"].items():
+        link = plugins / name
+        if link.is_symlink():
+            protected.add(link.resolve())
+        if target is not None:
+            protected.add((plugins / target).resolve())
+
+    history = [
+        (entry.lstat().st_mtime_ns, entry.name, entry)
+        for entry in releases.iterdir()
+        if COMMIT_OID_RE.fullmatch(entry.name) and entry != current
+        and not entry.is_symlink() and entry.is_dir()
+    ]
+    trash = []
+    for _, oid, entry in sorted(history, reverse=True)[5:]:
+        if any(entry == path or entry in path.parents for path in protected):
+            continue
+        try:
+            with file_lock(releases / f".build-{oid}.lock", blocking=False):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                retired = releases / f".trash-{os.getpid()}-{oid}"
+                os.replace(entry, retired)
+                trash.append(retired)
+        except BlockingIOError:
+            continue
+        except (OSError, ValueError) as exc:
+            print(f"Warning: cannot retire {entry}: {exc}", file=sys.stderr)
+    return trash
+
+
+def _remove_retired(trash: list[Path]) -> None:
+    for path in trash:
+        try:
+            for _, _, _, fd in os.fwalk(path, follow_symlinks=False):
+                os.fchmod(fd, os.fstat(fd).st_mode | 0o300)
+            shutil.rmtree(path)
+        except OSError as exc:
+            print(f"Warning: cannot remove {path}: {exc}", file=sys.stderr)
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Atomic single-pointer publisher and rollback tool for BBX V10")
     parser.add_argument("--target-sha", default="")
@@ -286,6 +359,15 @@ def main(argv: list[str]) -> int:
     releases_dir = _canon_dir(args.releases_dir or resolve_releases_dir())
     plugins_dir = _canon_dir(args.plugins_dir or resolve_plugins_dir())
     cfg_dir = resolve_config_dir(args.config_dir)
+    try:
+        with file_lock(releases_dir / ".publish.lock"):
+            return _publish(args, releases_dir, plugins_dir, cfg_dir)
+    except (OSError, ValueError) as exc:
+        print(f"Release transaction failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cfg_dir: Path) -> int:
     current_link = releases_dir / "current"
 
     mode = "rollback_v10" if args.rollback else "publish"
@@ -338,19 +420,42 @@ def main(argv: list[str]) -> int:
             if stale_link.is_symlink():
                 stale_link.unlink()
 
+    def switch() -> None:
+        try:
+            _swap_pointers()
+        except BaseException:
+            _restore_host_state(prev_state, releases_dir, plugins_dir)
+            raise
+
+    def restore() -> None:
+        nonlocal restoring
+        restoring = True
+        _restore_host_state(prev_state, releases_dir, plugins_dir)
+
     try:
         with _drain_occ(cfg_dir):
             prev_state = _capture_host_state(releases_dir, plugins_dir)
+            drain_under_launch_lock(cfg_dir, switch)
             try:
-                drain_under_launch_lock(cfg_dir, _swap_pointers)
                 _run_smoke_checks(plugins_dir, mode=mode)
-            except Exception:
-                _restore_host_state(prev_state, releases_dir, plugins_dir)
+            except BaseException as smoke_error:
+                restoring = False
+                try:
+                    drain_under_launch_lock(cfg_dir, restore)
+                except Exception as exc:
+                    reason = "指针恢复失败" if restoring else "二次排空未完成、指针未回退"
+                    raise RuntimeError(f"Smoke failed: {smoke_error}; {reason}: {exc}") from exc
                 raise
+            try:
+                trash = _retire_snapshots(releases_dir, plugins_dir, snap_dir, prev_state)
+            except Exception as exc:
+                print(f"Warning: cannot retire snapshots: {exc}", file=sys.stderr)
+                trash = []
     except Exception as exc:
-        print(f"Release cutover failed (rolled back): {exc}", file=sys.stderr)
+        print(f"Release cutover failed: {exc}", file=sys.stderr)
         return 1
 
+    _remove_retired(trash)
     print(
         dumps_strict(
             {

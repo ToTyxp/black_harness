@@ -46,9 +46,7 @@ def occ_writer(config_dir: Path):
     fd = os.open(config_dir / OCC_WRITERS_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH)
-        current = runtime.parents[1] / "current"
-        if current.resolve() != runtime.parent:
-            raise BbxError("release", "STALE_SNAPSHOT", "Retry through releases/current")
+        runtime_env.verify_current_snapshot(runtime)
         yield fd
     finally:
         os.close(fd)
