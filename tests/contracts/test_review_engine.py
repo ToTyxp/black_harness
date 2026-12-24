@@ -95,6 +95,11 @@ class ReviewEngineExam(TestCase):
     def tree(self, *children, **overrides):
         return replace(self.review, merged_children=children, merged_children_chain_valid=True, **overrides)
 
+    def sync(self, review, **overrides):
+        upstream = "d" * 40
+        return replace(review, main_base_sha=upstream, merge_base_sha=upstream,
+                       zero_overlap_sync_proven=True, **overrides)
+
     def test_repair_budget(self):
         path = self.root / "policy.json"
         policy = json.loads(REVIEW_POLICY_PATH.read_bytes())
@@ -380,8 +385,8 @@ class ReviewEngineExam(TestCase):
     def test_sync_skip_requires_full_coverage_of_every_landing(self):
         children = (self.child(parent_after=PRIOR), self.child("dep-b", parent_after=PRIOR, merge_parents=()))
         history = self.history(PASS, review_mode="trunk_final", merged_child_count=2)
-        tree = replace(history, merged_children=children, merged_children_chain_valid=True,
-                       prior_covered_landings=(PRIOR,), main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        tree = self.sync(history, merged_children=children, merged_children_chain_valid=True,
+                         prior_covered_landings=(PRIOR,))
         self.assertEqual(self.run_review(tree)[0]["review_mode"], "gate_only_skip")
         self.occ.verify_checkout.assert_called_once_with(tree.sandbox_cwd, self.contract.gate)
         self.runner.run_turn.assert_not_called()
@@ -397,8 +402,8 @@ class ReviewEngineExam(TestCase):
         history = self.history(PASS, review_mode="trunk_final", merged_child_count=1)
         full, = history.reviews
         delta = replace(full, round=2, review_mode="incremental", prior_reviewed_sha=PRIOR)
-        tree = replace(history, merged_children=(self.child(parent_after=PRIOR),), merged_children_chain_valid=True,
-                       prior_covered_landings=(PRIOR,), main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        tree = self.sync(history, merged_children=(self.child(parent_after=PRIOR),), merged_children_chain_valid=True,
+                         prior_covered_landings=(PRIOR,))
         for root, gate, expected in (
             (full, "make check", "gate_only_skip"),
             (full, "make check-fast", "incremental"),
@@ -453,12 +458,29 @@ class ReviewEngineExam(TestCase):
         self.assertEqual((scope["diff_range"], scope["changed_files"]), (f"{PRIOR}..{HEAD}", ["a.py"]))
         self.assertEqual(scope["prior_reviewed_sha"], PRIOR)
         self.assertEqual(self.prompt()["objective"]["focus"], "Verify the fix")
-        synced = replace(review, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        synced = self.sync(review)
         self.assertEqual(self.run_review(synced)[0]["review_mode"], "incremental")
+
+    def test_childless_sync_requires_full_gate_and_current_main_ancestor_to_skip(self):
+        synced = self.sync(self.history(PASS, review_mode="trunk_final"))
+        for review in (
+            replace(synced, contract=replace(self.contract, gate="make check-fast")),
+            replace(synced, contract=replace(self.contract, gate="make\ncheck")),
+            replace(synced, merge_base_sha=None),
+            replace(synced, merge_base_sha=BASE, base_refresh_only=True, head_sha=PRIOR, incremental_changed_files=()),
+        ):
+            with self.subTest(gate=review.contract.gate, merge_base=review.merge_base_sha):
+                self.runner.run_turn.reset_mock()
+                result, _ = self.run_review(review)
+                self.assertEqual(result["review_mode"], "incremental")
+                self.assertFalse(result["gate_only_refresh"])
+                self.runner.run_turn.assert_called_once()
+                self.assertEqual(self.prompt()["scope"]["diff_range"], f"{PRIOR}..{review.head_sha}")
+                self.assertIs(self.prompt()["base_refresh_only"], review.base_refresh_only)
 
     def test_focus_text_never_widens_reusable_scope_while_blocking_sync_skip(self):
         review = self.history(PASS, review_mode="trunk_final")
-        synced = replace(review, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        synced = self.sync(review)
         self.assertEqual(self.run_review(synced)[0]["review_mode"], "gate_only_skip")
         for focus in (
             "Check that users can complete checkout", "Verify entire frame",
@@ -519,7 +541,7 @@ class ReviewEngineExam(TestCase):
 
     def test_trunk_sync_skip_preserves_open_items(self):
         history = self.history({**PASS, "open_items": ["check docs"]}, review_mode="trunk_final")
-        review = replace(history, main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        review = self.sync(history)
         result, code = self.run_review(review, protect=self.contract.protect)
         self.assertEqual((result["review_mode"], result["skipped_llm"], code), ("gate_only_skip", True, 0))
         self.assertTrue(result["gate_only_refresh"])
@@ -539,8 +561,9 @@ class ReviewEngineExam(TestCase):
             (PASS, {"main_base_sha": "d" * 40}),
         ):
             with self.subTest(report=report, changes=changes):
-                review = replace(self.history(report, review_mode="trunk_final", **changes), main_base_sha="d" * 40,
-                                 zero_overlap_sync_proven=True)
+                review = self.sync(self.history(report, review_mode="trunk_final", **changes))
+                if review.reviews[-1].main_base_sha == review.main_base_sha:
+                    review = replace(review, prior_merge_base_sha=review.main_base_sha)
                 result, _ = self.run_review(review)
                 self.assertFalse(result["gate_only_refresh"])
         self.assertEqual(self.runner.run_turn.call_count, 6)
@@ -553,8 +576,7 @@ class ReviewEngineExam(TestCase):
             for rows in ((root,), (root, delta)):
                 for synced in (False, True):
                     with self.subTest(mode=mode, round=len(rows), synced=synced):
-                        review = replace(history, reviews=rows, zero_overlap_sync_proven=synced,
-                                         main_base_sha="d" * 40 if synced else BASE)
+                        review = replace(self.sync(history) if synced else history, reviews=rows)
                         receipt, _ = self.run_review(review)
                         self.assertEqual(receipt["review_mode"], "trunk_final")
                         self.assertIsNone(receipt["prior_reviewed_sha"])
@@ -567,9 +589,8 @@ class ReviewEngineExam(TestCase):
                         prior_reviewed_sha=PRIOR)
         child = self.child(parent_after=PRIOR)
         for rows in ((aggregate,), (aggregate, delta)):
-            tree = replace(history, reviews=rows, merged_children=(child,), merged_children_chain_valid=True,
-                           prior_covered_landings=(PRIOR,), changed_files=("a.py",),
-                           main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+            tree = self.sync(history, reviews=rows, merged_children=(child,), merged_children_chain_valid=True,
+                             prior_covered_landings=(PRIOR,), changed_files=("a.py",))
             self.assertEqual(self.run_review(tree)[0]["review_mode"], "trunk_final")
 
     def test_trunk_review_already_covers_child_at_its_merge_commit(self):
@@ -672,8 +693,7 @@ class ReviewEngineExam(TestCase):
         plan = self.root / "plan.md"
         plan.write_bytes(b"v1")
         history = self.history(PASS, review_mode="trunk_final", plan_sha256=sha256(b"v1").hexdigest())
-        tree = replace(history, contract=replace(self.contract, plan=str(plan)),
-                       main_base_sha="d" * 40, zero_overlap_sync_proven=True)
+        tree = self.sync(history, contract=replace(self.contract, plan=str(plan)))
 
         def race(*args, **kwargs):
             if kwargs["gate_only_refresh"]:

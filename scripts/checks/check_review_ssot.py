@@ -144,11 +144,17 @@ def _skip_findings(nodes):
     # History comparisons may mention a skip. Selecting one requires a previous
     # semantic chain and a proven sync on the same positive branch.
     parents = {child: node for node in nodes for child in ast.iter_child_nodes(node)}
+    required = {"reusable", "review.zero_overlap_sync_proven"}
+    # Policy routing must require both facts on every skip path, including
+    # paths with no merged children.
+    if any((isinstance(node, ast.arg) and node.arg == "full_suite_verified")
+           or _name(node) in {"ReviewPolicy", "full_suite_verified", "merge_base_sha"} for node in nodes):
+        required.update({"full_suite_verified", "review.merge_base_sha == review.main_base_sha"})
 
     def conditions(test):
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
             return set().union(*(conditions(item) for item in test.values))
-        return {_name(test)}
+        return {ast.unparse(test)}
 
     for literal in nodes:
         if _string(literal) != "gate_only_skip":
@@ -169,10 +175,12 @@ def _skip_findings(nodes):
                 if route:
                     prior = (route.args[2] if len(route.args) > 2 else
                              next((kw.value for kw in route.keywords if kw.arg == "prior_sha"), None))
-                if (not {"reusable", "zero_overlap_sync_proven"} <= guards
-                        or prior is None or isinstance(prior, ast.Constant)):
-                    yield Finding(_ROUTER, literal.lineno, "gate_only_skip without prior review and zero-overlap sync",
-                                  "use trunk_final when coverage or zero-overlap sync is unproven")
+                missing = required - guards
+                if prior is None or isinstance(prior, ast.Constant):
+                    missing.add("prior_sha")
+                if missing:
+                    yield Finding(_ROUTER, literal.lineno, f"gate_only_skip missing {sorted(missing)}",
+                                  "require prior coverage, zero-overlap sync, a full suite and main ancestry")
                 break
             child = parent
 
@@ -246,6 +254,7 @@ def _prompt_findings(prompt):
     for field, clause in (
         ("multi_agent", r"multi_agent\s*==\s*true[^\n]*Map-Reduce"),
         ("diff_range", r"git diff <scope\.diff_range> --"),
+        ("incremental", r"`incremental`[^\n]*上游变更[^。\n]*分支改动[^。\n]*跨文件语义交互"),
         ("branch_goal", r"`trunk_final`[^\n]*无\s*`plan`[^。\n]*`branch_goal`[^。\n]*主验收判据"),
     ):
         if not re.search(clause, prompt):

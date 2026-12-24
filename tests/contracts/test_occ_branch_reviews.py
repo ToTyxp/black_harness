@@ -529,14 +529,18 @@ class OccBranchReviewRefreshExam(OccTestBase):
         session.mkdir(parents=True)
         plan = session / "plan.md"
         plan.write_bytes(b"v1")
-        contract = BranchContract(plan=str(plan), gate="test -d src", agy_session_dir=str(session))
+        contract = BranchContract(plan=str(plan), gate="make check", agy_session_dir=str(session))
         occ.branch_configure(self.repo, "delivery", contract)
+        child = occ.resolve_child_worktree(self.repo, "delivery").child_wt
+        (child / "Makefile").write_text("check:\n\t@test -d src\n")
+        commit_paths(child, "Add review gate", "Makefile")
         report = {"verdict": "PASS", "intent_aligned": True, "problem_summary": "Reviewed v1",
                   "issues": [], "assumptions": [], "open_items": []}
         with occ.open_branch_review(self.repo, "delivery") as review:
             first = occ.commit_branch_review(self.repo, review, report, frozen_objective_reviewed=True,
                                              plan_sha256=review.plan_sha256, review_mode="trunk_final")
         command(self.repo, "commit", "--allow-empty", "-m", "Advance main")
+        command(child, "merge", "--no-edit", "main")
 
         updated = {**report, "problem_summary": "Reviewed v2"}
         runner, guard = Mock(), Mock()

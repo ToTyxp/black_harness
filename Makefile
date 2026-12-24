@@ -13,7 +13,7 @@ gen:
 
 check-fast:
 	PYTHONPATH=. $(PYTHON) -B -m scripts.checks.check_fast
-	node --test bbx-observer/tests/*.test.mjs
+	node scripts/run_node_tests.mjs
 
 check: check-fast
 	PYTHONPATH=. $(PYTHON) -B scripts/checks/check_docs_and_notes.py --mode history --base-sha "$(BASE_SHA)"

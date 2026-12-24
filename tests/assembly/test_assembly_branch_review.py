@@ -306,11 +306,14 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
 
     def test_clean_sync_merge_skips_model_unless_review_inputs_change(self) -> None:
         repo = self.tmp / "sync-review"
-        self.init_repo(repo)
+        self.init_repo(repo, {
+            "README.md": "# Target Repo\n",
+            "Makefile": "check:\n\t@git rev-parse --verify refs/heads/main && test -s feature.txt && touch build-output\n",
+        })
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         rt = self.runtime
         args = (str(repo), "--branch", "feat/sync-review")
-        gate = "git rev-parse --verify refs/heads/main && test -s feature.txt && touch build-output"
+        gate = "make check"
         branch = self._local_bbx(rt, "branch", *args, "--goal", "Deliver feature.txt", "--gate", gate,
                                  "--protect", "README.md")
         child = Path(branch["child_wt"])
@@ -400,13 +403,13 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
 
     def test_same_path_plan_edit_requires_model_review_after_clean_sync(self) -> None:
         repo = self.tmp / "plan-review"
-        self.init_repo(repo)
+        self.init_repo(repo, {"Makefile": "check:\n\t@test -s feature.txt\n"})
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         plan = self.tmp / "delivery.md"
         plan.write_text("Deliver feature.txt.\n", encoding="utf-8")
         rt = self.runtime
         args = (str(repo), "--branch", "feat/plan-review")
-        registration = ("--plan", str(plan), "--gate", "test -s feature.txt")
+        registration = ("--plan", str(plan), "--gate", "make check")
         branch = self._local_bbx(rt, "branch", *args, *registration)
         child = Path(branch["child_wt"])
         (child / "feature.txt").write_text("feature\n", encoding="utf-8")

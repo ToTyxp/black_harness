@@ -1,4 +1,4 @@
-"""Contracts for parallel unittest scheduling and failure reporting."""
+"""Contracts for parallel unittest scheduling and the Node test gate."""
 
 from collections import Counter
 from contextlib import redirect_stdout
@@ -16,6 +16,52 @@ from scripts import run_tests_parallel as runner
 def _case(name, size, body="pass"):
     return (f"class {name}(unittest.TestCase):\n"
             f"    def test_example(self):\n        {body}  # {'x' * size}\n")
+
+
+class NodeRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.tests = self.root / "bbx-observer/tests"
+        self.tests.mkdir(parents=True)
+
+    def run_gate(self, expected):
+        script = Path(runner.__file__).with_name("run_node_tests.mjs")
+        result = subprocess.run(["node", str(script)], cwd=self.root, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(result.returncode, expected, result.stdout)
+        return result.stdout
+
+    def test_no_files_or_empty_file_alongside_real_tests(self):
+        self.run_gate(65)
+        (self.tests / "good.test.mjs").write_text("import test from 'node:test'; test('ok', () => {});")
+        (self.tests / "empty.test.mjs").touch()
+        self.assertIn("empty.test.mjs", self.run_gate(65))
+
+    def test_only_skip_todo_or_containers_do_not_count(self):
+        path = self.tests / "pending.test.mjs"
+        for body in (
+            "test.skip('skip'); test.todo('todo');",
+            "describe('empty', () => {});",
+            "test('parent', async t => { await t.test('child', t => t.skip('later')); });",
+        ):
+            with self.subTest(body=body):
+                path.write_text("import { describe, test } from 'node:test';\n" + body)
+                self.assertIn(path.name, self.run_gate(65))
+
+    def test_nested_leaves_in_imported_helper_count_per_process(self):
+        (self.tests / "helper.mjs").write_text(
+            "import test from 'node:test';\n"
+            "test('parent', async t => { await t.test('leaf', () => {}); });\n"
+        )
+        for name in ("first", "second"):
+            (self.tests / f"{name}.test.mjs").write_text("import './helper.mjs';")
+        self.run_gate(0)
+
+    def test_failed_leaf_preserves_failure_and_diagnostic(self):
+        (self.tests / "fail.test.mjs").write_text(
+            "import test from 'node:test'; test('failure', () => { throw Error('leaf failed'); });"
+        )
+        self.assertIn("leaf failed", self.run_gate(1))
 
 
 class ParallelRunnerTests(unittest.TestCase):

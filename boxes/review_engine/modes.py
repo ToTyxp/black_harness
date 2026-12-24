@@ -70,6 +70,30 @@ def _blocked(review: BranchReviewSnapshot, digest: str | None) -> bool:
     return False
 
 
+def _prior_covers_snapshot(review: BranchReviewSnapshot, last: BranchReviewRecord,
+                           digest: str | None, prior: dict[str, Any]) -> bool:
+    if (not _same_objective(review, last, digest) or prior["verdict"] != last.verdict
+            or prior["intent_aligned"] != last.intent_aligned):
+        return False
+
+    # Syncing the same base tip can change the three-dot diff even for an empty HEAD delta.
+    if last.main_base_sha == review.main_base_sha:
+        if not review.merge_base_sha or review.prior_merge_base_sha != review.merge_base_sha:
+            return False
+    elif not review.zero_overlap_sync_proven:
+        return False
+
+    children = review.merged_children
+    if children:
+        # Distinct merges can share a landing SHA. Check the reviewed prefix too.
+        if (not review.merged_children_chain_valid or len(children) > last.merged_child_count
+                or len(children) > _semantic_child_count(review, digest)):
+            return False
+        landings = set(review.prior_covered_landings)
+        return all(child.parent_after in landings for child in children)
+    return True
+
+
 def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: str | None,
                  frozen: bool, prior: dict[str, Any] | None, focus: str,
                  extra_protect: tuple[str, ...], full_suite_verified: bool, force_full: bool = False) -> Route:
@@ -77,41 +101,18 @@ def choose_route(review: BranchReviewSnapshot, policy: ReviewPolicy, *, digest: 
     modes = policy.modes
     children = review.merged_children
     full = Route(modes["trunk_final"], children)
-    if (force_full or not frozen
+    if (force_full or not frozen or not review.reviews or prior is None
             or (review.plan_sha256 is not None and review.plan_sha256 != digest)):
         return full
 
     # Review history belongs to this snapshot's instance. Never search past the
     # latest record for a more favorable ancestor or a matching plan.
-    last = review.reviews[-1] if review.reviews else None
-    reusable = (last is not None and prior is not None and _same_objective(review, last, digest)
-                and prior["verdict"] == last.verdict and prior["intent_aligned"] == last.intent_aligned)
-
-    # Syncing the same base tip can change the three-dot diff even for an empty HEAD delta.
-    if reusable:
-        if last.main_base_sha == review.main_base_sha:
-            if not review.merge_base_sha or review.prior_merge_base_sha != review.merge_base_sha:
-                return full
-        elif not review.zero_overlap_sync_proven:
-            return full
-
-    if reusable and children:
-        if not review.merged_children_chain_valid:
-            return full
-        # Distinct merges can share a landing SHA. Check the reviewed prefix too.
-        landings = set(review.prior_covered_landings)
-        semantic_count = _semantic_child_count(review, digest)
-        for index, child in enumerate(children):
-            if (child.parent_after not in landings or index >= last.merged_child_count
-                    or index >= semantic_count):
-                return full
-
-    blocked = _blocked(review, digest)
-
-    can_skip = not focus and set(extra_protect).issubset(review.contract.protect) and not blocked
+    last = review.reviews[-1]
+    reusable = _prior_covers_snapshot(review, last, digest, prior)
+    can_skip = not focus and set(extra_protect).issubset(review.contract.protect) and not _blocked(review, digest)
     if (can_skip and reusable and last.verdict == "PASS" and last.intent_aligned
             and review.zero_overlap_sync_proven and last.main_base_sha != review.main_base_sha
-            and (not children or full_suite_verified)
+            and full_suite_verified and review.merge_base_sha == review.main_base_sha
             and has_frozen_objective_evidence(review.contract, last, review.reviews, require_passing_root=True)):
         return Route(modes["gate_only_skip"], children, last.reviewed_sha, tuple(prior["open_items"]))
 
