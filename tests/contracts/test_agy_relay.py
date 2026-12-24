@@ -2,11 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from io import StringIO
 import json
+import os
 from pathlib import Path
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import uuid4
 
 from boxes.agy_relay import AgyRelay, _report
@@ -45,7 +48,7 @@ class DispatchTests(unittest.TestCase):
         old = '{"contract_version":1}'
         self.path.write_text(old)
         session, recipient = str(uuid4()), str(uuid4())
-        proc = popen.return_value.__enter__.return_value
+        proc = popen.return_value
         proc.wait.return_value = 0
 
         def events():
@@ -67,8 +70,12 @@ class DispatchTests(unittest.TestCase):
                                                               response="{}")))
 
         proc.stdout = events()
-        with self.path.open() as previous:
+        with self.path.open() as previous, patch.dict(os.environ, GIT_DIR="bad", GIT_WORK_TREE="bad"):
             self.assertEqual(self.dispatch().recipient, recipient)
+        env = popen.call_args.kwargs["env"]
+        self.assertFalse(any(key.startswith("GIT_") for key in env))
+        self.assertEqual(env["PATH"], os.environ["PATH"])
+        proc.wait.assert_called_once_with(timeout=5.0)
         with self.assertRaises(BbxError) as bound:
             self.dispatch()
         self.assertEqual(bound.exception.code, "LEAD_ALREADY_BOUND")
@@ -87,14 +94,44 @@ class DispatchTests(unittest.TestCase):
 
     @patch("boxes.agy_relay.subprocess.Popen")
     def test_invalid_stream_event_aborts_process(self, popen):
-        proc = popen.return_value.__enter__.return_value
+        proc = popen.return_value
+        proc.poll.return_value = None
         for fields in self.poisons:
-            proc.stdout = ['{"event":"progress",' + fields + '}']
+            proc.stdout = StringIO('{"event":"progress",' + fields + '}')
             with self.subTest(fields=fields), self.assertRaises(BbxError) as error:
                 self.dispatch()
             self.assertEqual(error.exception.code, "AGY_PROTOCOL_ERROR")
             self.assertFalse(self.path.exists())
-        self.assertEqual(proc.kill.call_count, len(self.poisons))
+        self.assertEqual(proc.terminate.call_count, len(self.poisons))
+        self.assertEqual(proc.wait.call_args_list, [call(timeout=5.0)] * len(self.poisons))
+        proc.kill.assert_not_called()
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    def test_interrupt_escalates_only_after_grace_period(self, popen):
+        proc = popen.return_value
+        proc.stdout.__iter__.side_effect = KeyboardInterrupt
+        proc.poll.return_value = None
+        proc.wait.side_effect = [TimeoutExpired("agy", 5), -9]
+        with self.assertRaises(KeyboardInterrupt):
+            self.dispatch()
+        self.assertEqual(proc.method_calls, [
+            call.poll(), call.terminate(), call.wait(timeout=5.0), call.kill(),
+            call.wait(timeout=5.0), call.stdout.close(),
+        ])
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    def test_exit_timeout_after_eof_cancels_client(self, popen):
+        proc = popen.return_value
+        proc.stdout = StringIO()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [TimeoutExpired("agy", 5), -15]
+        with self.assertRaises(BbxError) as error:
+            self.dispatch()
+        self.assertEqual(error.exception.code, "AGY_FAILED")
+        self.assertEqual(proc.method_calls, [
+            call.wait(timeout=5.0), call.poll(), call.terminate(), call.wait(timeout=5.0),
+        ])
+        self.assertTrue(proc.stdout.closed)
 
     def test_invalid_final_report(self):
         for fields in self.poisons:

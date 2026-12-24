@@ -14,6 +14,7 @@ from uuid import UUID
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
+from contracts.primitives.runtime_env import clean_git_env
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 
@@ -63,6 +64,19 @@ def _contact(step, request):
     raise BbxError("lead", "INVALID_LEAD_CONTACT", "AGY did not contact the requested squad.")
 
 
+_EXIT_TIMEOUT = 5.0
+
+
+def _cancel(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=_EXIT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=_EXIT_TIMEOUT)
+
+
 def _run(repo, request, conversation, bind):
     argv = ["agy", "--agent", RELAY_AGENT, "--output-format", "stream-json"]
     if conversation:
@@ -71,9 +85,12 @@ def _run(repo, request, conversation, bind):
     usage = Counter()
     result = recipient = session = None
     started = monotonic()
-    with TemporaryFile() as errors, subprocess.Popen(
-        argv, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, encoding="utf-8",
-    ) as proc:
+    with TemporaryFile() as errors:
+        # Popen.__exit__ waits without a timeout, so close stdout explicitly.
+        proc = subprocess.Popen(
+            argv, cwd=repo, env=clean_git_env(), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=errors, encoding="utf-8",
+        )
         try:
             for line in proc.stdout:
                 event = loads_strict(line)
@@ -94,10 +111,13 @@ def _run(repo, request, conversation, bind):
                         bind(session, recipient)
                 elif event["event"] == "result":
                     result = event["result"]
+            status = proc.wait(timeout=_EXIT_TIMEOUT)
         except BaseException:
-            proc.kill()
+            _cancel(proc)
             raise
-        if proc.wait() or not result or result.get("status") != "SUCCESS":
+        finally:
+            proc.stdout.close()
+        if status or not result or result.get("status") != "SUCCESS":
             errors.seek(0)
             raise BbxError("lead", "AGY_FAILED", errors.read(512).decode(errors="replace").strip()
                            or "AGY did not return a successful result.")
@@ -155,6 +175,8 @@ class AgyRelay(LeadPort):
         except BbxError as exc:
             exc.details.update(binding)
             raise
+        except subprocess.TimeoutExpired as exc:
+            raise BbxError("lead", "AGY_FAILED", "AGY did not exit in time.", details=binding) from exc
         except FileNotFoundError as exc:
             raise BbxError("lead", "AGY_UNAVAILABLE", str(exc), details=binding) from exc
         except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
