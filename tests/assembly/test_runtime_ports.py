@@ -59,9 +59,9 @@ class RuntimePortTests(RuntimeTestBase):
             with lock.open("rb") as other, self.assertRaises(BlockingIOError):
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        def drain(timeout_sec):
+        def drain(deadline):
             check_locked()
-            calls.append(("drain", timeout_sec))
+            calls.append(("drain", deadline))
             return drained
 
         def swap():
@@ -72,11 +72,13 @@ class RuntimePortTests(RuntimeTestBase):
 
         runner = self.runtime.runner
         for drained, error in ((True, None), (False, "failed to drain"), (True, "swap failed")):
-            with self.subTest(error=error), patch.object(runner, "drain_pool", side_effect=drain):
+            with (self.subTest(error=error),
+                  patch("boxes.codex_runner.runner.time.monotonic", return_value=100.0),
+                  patch.object(runner, "_drain_until", side_effect=drain)):
                 calls = []
                 with self.assertRaisesRegex(RuntimeError, error) if error else nullcontext():
                     runner.drain_under_launch_lock(swap, 2.5)
-                self.assertEqual(calls, [("drain", 2.5)] + (["swap"] if drained else []))
+                self.assertEqual(calls, [("drain", 102.5)] + (["swap"] if drained else []))
                 with lock.open("rb") as other:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

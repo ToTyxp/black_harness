@@ -435,13 +435,22 @@ class GuardPool(peers.LiveRunnerTestBase):
     def check_unconfirmed_child_stop(self, *, cancel):
         close = peers.InProcessAppServer.close
         cancelled = Event()
+        waiting = Event()
+        exited = asyncio.Event()
+        self.addCleanup(self.socket_loop.loop.call_soon_threadsafe, exited.set)
         approve = self.runner.approval_handler
 
         def cancel_on_approval(request):
             cancelled.set()
             return approve(request)
 
+        async def wait_for_exit():
+            waiting.set()
+            await exited.wait()
+            return 0
+
         async def unconfirmed(app):
+            app.process.wait = wait_for_exit
             await close(app)
             return False
 
@@ -460,6 +469,8 @@ class GuardPool(peers.LiveRunnerTestBase):
         if cancel:
             self.assertEqual((result.exit_code, result.reason), (130, "turn_cancelled"))
         self.assertEqual(len(self.log("turn/interrupt")), 3 if cancel else 2)
+        self.assertTrue(waiting.wait(2))
+        self.assertFalse(self.runner.drain_pool(0))
         self.assertTrue(result.pool_exited, result)
         self.assertTrue(result.metrics["turn_tmp_retained"])
         self.assertFalse(result.can_retry_salvage)
