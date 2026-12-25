@@ -15,11 +15,12 @@ from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _delivery, _git
+from contracts.cli.receipt_contract import compact_submit_result
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
 from contracts.ports.runner_contract import CodexRunnerPort, PoolLiveSnapshot, StopConfirmation
 from contracts.ports.worktree_contract import (
-    LeaseTicket, TicketBinding, WorktreeOccPort,
+    LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
 )
 from scripts.checks import check_handoff_contracts
 from tests.assembly._assembly_test_base import (
@@ -241,7 +242,8 @@ class WorkerAndTransportScenarios(_HandoffBase):
         ticket, = submitted["tickets"]
         self.assertEqual(submitted["run_id"], ticket["run_id"])
         host.Popen.assert_called_once()
-        with patch.object(bbx_job_host, "build_runtime", return_value=self.runtime):
+        with (patch.object(bbx_job_host, "build_runtime", return_value=self.runtime),
+              patch.object(bbx_job_host, "_await_go", return_value=True)):
             self.assertEqual(bbx_job_host.main(host.Popen.call_args.args[0][3:]), 0)
         waited = self.cli("wait", "--branch", branch, "--lease-ids", ticket["lease_id"], "--timeout-sec", "0")
         self.assertEqual((waited["state"], waited["lease_id"], waited["run_id"]),
@@ -259,6 +261,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
                 options = ["--intent", intent] if intent else []
                 with (patch.object(bbx_job_host, "subprocess", DEVNULL=subprocess.DEVNULL) as host,
                       patch.object(self.runtime.runner, "run_turn", side_effect=self.feature_worker) as run):
+                    host.Popen.return_value.pid = os.getpid()
                     submitted = self.cli(
                         "submit", "--branch", branch, "--request-id", suffix,
                         "--allow", "feature.txt", "--verify-cmd", "test -s feature.txt", *options,
@@ -290,15 +293,11 @@ class WorkerAndTransportScenarios(_HandoffBase):
         args = ("submit", "--branch", TRUNK, "--request-id", "same", "--allow", "feature.txt", "--verify-cmd", "true")
         failure = BbxError("job", "STALE_GENERATION", str(self.repo), details={"private": "worker input"})
 
-        def claim(command, *, stderr, **kwargs):
-            with redirect_stderr(stderr):
-                self.assertNotEqual(bbx_job_host.main(command[3:]), 0)
-
-        # Intercept only the detached launch. Git and registration still use real subprocesses.
-        with (patch.object(bbx_job_host, "subprocess", wraps=subprocess) as host,
+        with (patch.object(bbx_job_host, "subprocess") as host,
               patch.object(bbx_job_host, "build_runtime", return_value=self.runtime),
-              patch.object(self.runtime.occ, "run_job", side_effect=failure) as job):
-            host.Popen.side_effect = claim
+              patch.object(bbx_job_host, "_await_go", return_value=True),
+              patch.object(self.runtime.occ, "run_camp", side_effect=failure) as job):
+            host.Popen.return_value.pid = os.getpid()
             for replayed in (False, True):
                 receipt = self.cli(*args)
                 self.assertTrue(receipt["ok"])
@@ -318,7 +317,9 @@ class WorkerAndTransportScenarios(_HandoffBase):
                     self.assertEqual(ticket.binding.attempt_id, ticket.attempt_id)
                     saved = json.loads((index.parent / "runs" / (receipt["run_id"] + ".json")).read_bytes())
                 self.assertEqual(receipt["tickets"], saved["request"]["receipt"]["tickets"])
-        job.assert_called_once_with(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+            with (self.log_dir / "job-host.stderr.log").open("a") as stream, redirect_stderr(stream):
+                self.assertNotEqual(bbx_job_host.main(host.Popen.call_args.args[0][3:]), 0)
+        job.assert_called_once_with(self.repo, SubmitResult("same", ticket.run_id, (ticket,), False, "PermissionError"))
         diagnostic = json.loads((self.log_dir / "job-host.stderr.log").read_bytes())
         self.assertEqual(diagnostic, {"code": failure.code, "lease_id": ticket.lease_id})
         self.assertEqual(list(index.iterdir()), [])
@@ -333,6 +334,7 @@ class WorkerAndTransportScenarios(_HandoffBase):
 
         with (patch.object(bbx_job_host, "subprocess", DEVNULL=subprocess.DEVNULL) as host,
               patch.object(self.runtime.runner, "run_turn", side_effect=self.feature_worker) as run):
+            host.Popen.return_value.pid = os.getpid()
             first = self.cli(*args)
             self.assertTrue(first["ok"])
             self.assertIs(first["replayed"], False)
@@ -544,10 +546,15 @@ class StatusAndReleaseScenarios(_HandoffBase):
         self.assertTrue(runtime.confirm_stopped(binding).confirmed)
         runner.recorded_stop.assert_called_once_with("request", "attempt", "lease", 2, "pool", "thread", "turn")
         runner.interrupt_turn.assert_called_once_with(**binding)
-        with patch.object(bbx_job_host, "build_runtime", return_value=runtime):
-            self.assertEqual(bbx_job_host.main([str(self.repo), "lease", "2"]), 0)
-        occ.run_job.assert_called_once_with(self.repo, lease_id="lease", generation=2)
+        identity = TicketBinding("request", "lease", 2, "instance", "run", "s", "attempt")
+        ticket = LeaseTicket("lease", "request", TRUNK, "instance", "run", "s", 2, "ACTIVE", "attempt", identity)
+        receipt = SubmitResult("request", "run", (ticket,), False)
+        with (patch.object(bbx_job_host, "build_runtime", return_value=runtime),
+              patch.object(bbx_job_host, "_await_go", return_value=True)):
+            self.assertEqual(bbx_job_host.main([str(self.repo), json.dumps(compact_submit_result(receipt))]), 0)
+        occ.run_camp.assert_called_once_with(self.repo, receipt)
 
+        occ.create_cow_sandbox.side_effect = self.runtime.occ.create_cow_sandbox
         occ.open_branch_review.side_effect = self.runtime.occ.open_branch_review
         occ.verify_checkout.side_effect = self.runtime.occ.verify_checkout
         occ.commit_branch_review.side_effect = self.runtime.occ.commit_branch_review

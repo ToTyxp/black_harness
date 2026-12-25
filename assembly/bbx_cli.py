@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, fields, replace
 import math
 import os
 from pathlib import Path
 from stat import S_ISREG
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
@@ -36,7 +38,7 @@ from contracts.primitives.runtime_env import OutputProfile, clean_git_env, consu
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewRequest
-from contracts.ports.runner_contract import PoolLiveSnapshot, TurnRequest
+from contracts.ports.runner_contract import PoolLiveSnapshot, TurnRequest, turn_cancel_check
 from contracts.ports.worktree_contract import (
     BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, MergeReceipt,
 )
@@ -600,10 +602,11 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     sandbox_mode = args.sandbox or "readonly"
     started = time.monotonic()
     checkout = rt.occ.create_cow_sandbox(args.repo) if sandbox_mode == "cow" else nullcontext(args.repo)
-    with checkout as audit_repo:
-        repo_head_sha = _repo_head(audit_repo)
-        turn = rt.runner.run_turn(
-            TurnRequest(
+    with checkout as handle:
+        audit_repo = handle.checkout if sandbox_mode == "cow" else handle
+        try:
+            repo_head_sha = _repo_head(audit_repo)
+            request = TurnRequest(
                 cwd=str(audit_repo),
                 repo=str(args.repo),
                 prompt=prompt_text,
@@ -616,7 +619,13 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
                 session_id=args.session,
                 multi_agent=bool(args.multi_agent),
             )
-        )
+        except BaseException:
+            if sandbox_mode == "cow":
+                handle.mark_stopped()
+            raise
+        turn = rt.runner.run_turn(request)
+        if sandbox_mode == "cow" and turn.can_release_checkout:
+            handle.mark_stopped()
         head_drifted = sandbox_mode == "readonly" and _repo_head(audit_repo) != repo_head_sha
     evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch=f"exec:{sandbox_mode}")
     output_text = turn.raw_text or turn.summary
@@ -735,6 +744,26 @@ _HANDLERS = {
 }
 
 
+@contextmanager
+def _cancel_on_term(command):
+    if command not in ("exec", "review", "run") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    cancelled = False
+
+    def cancel(signum, frame):
+        nonlocal cancelled
+        cancelled = True
+
+    previous = signal.signal(signal.SIGTERM, cancel)
+    token = turn_cancel_check.set(lambda: cancelled)
+    try:
+        yield
+    finally:
+        turn_cancel_check.reset(token)
+        signal.signal(signal.SIGTERM, previous)
+
+
 def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | None = None) -> int:
     parser = build_bbx_parser(
         _JsonArgumentParser,
@@ -756,7 +785,8 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
             raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
         rt = container if container is not None else build_runtime()
         with nullcontext() if args.command in ("status", "exec") else occ_writer(rt.config_dir):
-            payload, code = args.handler(rt, args)
+            with _cancel_on_term(args.command):
+                payload, code = args.handler(rt, args)
         _emit(payload, profile)
         return code
     except BbxError as exc:

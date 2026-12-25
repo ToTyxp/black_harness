@@ -207,7 +207,8 @@ class CodexSeatbelt(GuardProfileBase):
 
     def test_s2_cow_git_writes_are_exclusive_to_exec(self):
         for role in ("exec", "review"):
-            with self.subTest(role=role), self.runtime.occ.create_cow_sandbox(self.repo) as cwd:
+            with self.subTest(role=role), self.runtime.occ.create_cow_sandbox(self.repo) as handle:
+                cwd = handle.checkout
                 policy = self.profile(role, cwd, role)
                 self.sandbox(policy, "/bin/sh", "-c", "echo test > draft")
                 self.sandbox(policy, "touch", str(self.repo / "probe"), denied=True)
@@ -222,6 +223,7 @@ class CodexSeatbelt(GuardProfileBase):
                 else:
                     self.sandbox(policy, "touch", ".git/probe", denied=True)
                     self.sandbox(policy, "git", "add", "draft", denied=True)
+                handle.mark_stopped()
         self.assertEqual(git(self.repo, "rev-parse", "HEAD").stdout.strip(), self.base)
 
     def test_s3_resume_replaces_tmp_and_denies_local_paths_in_seatbelt_and_rpc(self):
@@ -241,6 +243,8 @@ class CodexSeatbelt(GuardProfileBase):
 
         async def resume():
             app = AppServer()
+            app.config = self.cfg_dir
+            app.instance = "resume"
             home = self.tmp / "app"
             home.mkdir()
             (home / "config.toml").write_text('cli_auth_credentials_store = "file"\n[analytics]\nenabled = false\n')
@@ -433,26 +437,12 @@ class GuardPool(peers.LiveRunnerTestBase):
         self.check_unconfirmed_child_stop(cancel=True)
 
     def check_unconfirmed_child_stop(self, *, cancel):
-        close = peers.InProcessAppServer.close
         cancelled = Event()
-        waiting = Event()
-        exited = asyncio.Event()
-        self.addCleanup(self.socket_loop.loop.call_soon_threadsafe, exited.set)
         approve = self.runner.approval_handler
 
         def cancel_on_approval(request):
             cancelled.set()
             return approve(request)
-
-        async def wait_for_exit():
-            waiting.set()
-            await exited.wait()
-            return 0
-
-        async def unconfirmed(app):
-            app.process.wait = wait_for_exit
-            await close(app)
-            return False
 
         def acknowledge_only(peer, method, request_id, params):
             peer.record(method, **params)
@@ -460,8 +450,7 @@ class GuardPool(peers.LiveRunnerTestBase):
 
         with (patch.object(peers.ContractFakeCodex, "interrupt", acknowledge_only),
               patch.object(self.runner, "approval_handler", cancel_on_approval),
-              patch.object(peers.InProcessAppServer, "close", unconfirmed),
-              patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.1)):
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.1)):
             result = self.runner.run_turn(replace(
                 self.request, prompt="Hold children" if cancel else "Parent completed",
                 cancel_check=cancelled.is_set if cancel else None,
@@ -469,9 +458,9 @@ class GuardPool(peers.LiveRunnerTestBase):
         if cancel:
             self.assertEqual((result.exit_code, result.reason), (130, "turn_cancelled"))
         self.assertEqual(len(self.log("turn/interrupt")), 3 if cancel else 2)
-        self.assertTrue(waiting.wait(2))
-        self.assertFalse(self.runner.drain_pool(0))
-        self.assertTrue(result.pool_exited, result)
+        self.assertTrue(result.stop_unconfirmed, result)
+        self.assertFalse(result.pool_exited)
+        self.assertEqual(self.runner.read_pool_live_status().active_turns, 1)
         self.assertTrue(result.metrics["turn_tmp_retained"])
         self.assertFalse(result.can_retry_salvage)
         tmp = self.log("thread/start")[0]["config"]["shell_environment_policy"]["set"]["TMPDIR"]

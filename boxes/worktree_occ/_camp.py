@@ -137,7 +137,7 @@ class WorkerCamp:
         started = monotonic()
         try:
             jj.create_worker(repo, state, run, item, self._fence)
-            return self._rounds.run(RoundRequest(
+            result = self._rounds.run(RoundRequest(
                 repo, state, run_id, sid, lease_id=lease_id, model=budget["frozen_model"],
                 effort=item["reserved_effort"], max_attempts=budget["max_attempts"],
             ))
@@ -147,5 +147,10 @@ class WorkerCamp:
             if events := self._rounds.worker_events:
                 events.finish(str(repo), TurnResult(False, 1, reason=error), started, budget["attempt_id"])
             raise
+        else:
+            events = self._rounds.worker_events
+            if events and events.audit and result.get("lease_id") == lease_id:
+                events.audit(repo, result)
+            return result
         finally:
             _release(state, run_id, sid, lease_id, error)

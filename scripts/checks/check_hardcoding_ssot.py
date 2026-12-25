@@ -25,6 +25,7 @@ _MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
 _HOTSPOT_BUDGETS = {"max_file_lines", "max_function_cc", "max_items"}
 _BUDGETS = _HOTSPOT_BUDGETS | {
     "max_threads", "max_depth", "max_active_turns", "max_active_write_turns",
+    "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec",
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
     "window_rounds", "branch_max_rounds", "auto_multi_agent_min_files", "auto_multi_agent_min_children",
     "timeout_sec", "default_turn_timeout_sec", "model_catalog_timeout_sec",

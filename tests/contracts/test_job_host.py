@@ -4,12 +4,14 @@ from contextlib import redirect_stderr
 from dataclasses import asdict, replace
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
-from unittest.mock import Mock, create_autospec, patch
+from unittest.mock import create_autospec, patch
 
-from assembly import bbx_job_host
+from assembly import bbx_job_host, container
+from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
 from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
 from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation
 from contracts.ports.worktree_contract import (
@@ -49,26 +51,29 @@ class JobHostTests(RuntimeTestBase):
             for _ in range(2):
                 result = self._local_bbx(self.rt, *args)
                 self.assertEqual(result["tickets"], [asdict(t) for t in self.tickets])
-                self.assertEqual(spawn.call_count, 2)
+                spawn.assert_called_once()
             spawn.return_value.wait.assert_not_called()
         sent = self.occ.submit.call_args.kwargs
         self.assertEqual(sent["request_id"], "req")
         self.assertEqual(sent["slices"][0]["scope"]["protected"], ["docs/**", "README.md"])
         self.assertEqual(sent["slices"][0]["read_pins"], ["contracts/api.py"])
-        for call, ticket in zip(spawn.call_args_list, self.tickets):
-            self.assertEqual(call.args[0], [
-                sys.executable, "-B", str(Path(bbx_job_host.__file__).resolve()), "--",
-                str(self.repo), ticket.lease_id, str(ticket.generation),
-            ])
-            self.assertTrue(call.kwargs["start_new_session"])
-            self.assertTrue(call.kwargs["close_fds"])
-            for stream in ("stdin", "stdout"):
-                self.assertEqual(call.kwargs[stream], subprocess.DEVNULL)
-            stderr = call.kwargs["stderr"]
-            self.assertEqual(Path(stderr.name), self.log_dir / "job-host.stderr.log")
-            self.assertTrue(stderr.closed)
-            self.assertEqual(call.kwargs["env"]["BBX_CONFIG_DIR"], str(self.cfg_dir))
-            self.assertEqual(call.kwargs["env"]["BBX_LOG_DIR"], str(self.log_dir))
+        call = spawn.call_args
+        receipt = SubmitResult("req", "run", self.tickets, False)
+        self.assertEqual(call.args[0][:-1], [
+            sys.executable, "-B", str(Path(bbx_job_host.__file__).resolve()), "--", str(self.repo),
+        ])
+        self.assertEqual(restore_submit_result(json.loads(call.args[0][-1])), receipt)
+        self.occ.handoff_camp.assert_called_once_with(self.repo, receipt, job_pid=spawn.return_value.pid)
+        spawn.return_value.stdin.write.assert_called_once_with(b"GO\n")
+        self.assertEqual(call.kwargs["stdin"], subprocess.PIPE)
+        self.assertEqual(call.kwargs["stdout"], subprocess.DEVNULL)
+        self.assertTrue(call.kwargs["start_new_session"])
+        self.assertTrue(call.kwargs["close_fds"])
+        stderr = call.kwargs["stderr"]
+        self.assertEqual(Path(stderr.name), self.log_dir / "job-host.stderr.log")
+        self.assertTrue(stderr.closed)
+        self.assertEqual(call.kwargs["env"]["BBX_CONFIG_DIR"], str(self.cfg_dir))
+        self.assertEqual(call.kwargs["env"]["BBX_LOG_DIR"], str(self.log_dir))
         self.assertFalse(hasattr(self.occ, "work"))
         self.occ.wait_any.assert_not_called()
 
@@ -136,23 +141,45 @@ class JobHostTests(RuntimeTestBase):
                     bbx_job_host.launch_jobs(self.rt, self.repo, receipt)
             spawn.assert_not_called()
 
-    def test_host_claims_one_generation_and_never_publishes(self):
-        occ = Mock()
-        with patch.object(bbx_job_host, "build_runtime", return_value=replace(self.rt, occ=occ)):
-            self.assertEqual(bbx_job_host.main([str(self.repo), "l1", "2"]), 0)
-            occ.run_job.assert_called_once_with(self.repo, lease_id="l1", generation=2)
-        occ.wait_any.assert_not_called()
-        occ.land_batch.assert_not_called()
+    def test_pipe_eof_partial_frame_and_timeout_do_not_authorize_work(self):
+        for frame in (b"", b"GO", b"NO\n", b"GO\n"):
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader, patch("sys.stdin", reader):
+                with os.fdopen(write_fd, "wb") as writer:
+                    writer.write(frame)
+                self.assertEqual(bbx_job_host._await_go(), frame == b"GO\n")
+        with (patch("sys.stdin") as stdin, patch.object(bbx_job_host.select, "select", return_value=([], [], []))):
+            stdin.fileno.return_value = 0
+            self.assertFalse(bbx_job_host._await_go())
+
+    def test_host_waits_for_go_before_building_runtime(self):
+        receipt = SubmitResult("req", "run", self.tickets, False)
+        args = [str(self.repo), json.dumps(compact_submit_result(receipt))]
+        with (patch.object(bbx_job_host, "build_runtime", return_value=self.rt) as build,
+              patch.object(bbx_job_host, "_await_go", side_effect=[False, True])):
+            self.assertEqual(bbx_job_host.main(args), 1)
+            build.assert_not_called()
+            self.assertEqual(bbx_job_host.main(args), 0)
+            self.occ.run_camp.assert_called_once_with(self.repo, receipt)
+        self.occ.wait_any.assert_not_called()
+        self.occ.land_batch.assert_not_called()
+
+    def test_handoff_failure_closes_pipe_without_go(self):
+        receipt = SubmitResult("req", "run", self.tickets, False)
+        self.occ.handoff_camp.side_effect = [BbxError("lease", "LEASE_MISMATCH"), None]
+        with patch.object(bbx_job_host.subprocess, "Popen") as spawn, self.assertRaises(BbxError):
+            bbx_job_host.launch_jobs(self.rt, self.repo, receipt)
+        spawn.return_value.stdin.write.assert_not_called()
+        spawn.return_value.stdin.__exit__.assert_called_once()
+        self.occ.handoff_camp.assert_called_with(self.repo, receipt, failure="JOB_HOST_START_FAILED")
 
     def test_only_worker_audit_denials_are_bound_to_the_lease(self):
         failure = {"phase": "audit", "code": "GIT_FENCE_DENY", "error": "private path"}
         result = dict(ok=False, dispatch_kind="worker", lease_id="l1", reason=failure["code"],
                       turn={"ok": True, "session_id": "session"}, failure=failure)
-        with patch.object(bbx_job_host, "build_runtime", return_value=self.rt):
-            for changes in ({"dispatch_kind": "reverify"}, {"turn": {"ok": False}}, {"lease_id": None},
-                            {"lease_id": "other"}, {"failure": {**failure, "phase": "merge"}}, {}):
-                self.occ.run_job.return_value = {**result, **changes}
-                self.assertEqual(bbx_job_host.main([str(self.repo), "l1", "2"]), 0)
+        for changes in ({"dispatch_kind": "reverify"}, {"turn": {"ok": False}}, {"lease_id": None},
+                        {"failure": {**failure, "phase": "merge"}}, {}):
+            container.record_worker_audit(self.rt.ledger, self.repo, {**result, **changes})
         self.occ.merge_branch.side_effect = BbxError("merge", "GIT_FENCE_DENY", "private path")
         self._local_bbx(self.rt, "merge-branch", str(self.repo), "feat/jobs--child", "a" * 40, expected_code=1)
         self.occ.merge_branch.assert_called_once()
@@ -167,33 +194,26 @@ class JobHostTests(RuntimeTestBase):
         self.assertEqual(ledger_rows(self.log_dir)[-1]["correlation_id"], "manual")
 
     def test_claim_failures_append_only_code_and_lease_to_host_log(self):
-        self.occ.run_job.side_effect = [
-            BbxError("job", "STALE_GENERATION", str(self.repo), exit_code=3, details={"secret": "token"}),
-            RuntimeError("private worker input"),
-        ]
-        exits = []
-
-        def run_host(command, *, stderr, **kwargs):
-            with redirect_stderr(stderr):
-                exits.append(bbx_job_host.main(command[3:]))
-
-        with (patch.object(bbx_job_host, "build_runtime", return_value=self.rt),
-              patch.object(bbx_job_host.subprocess, "Popen", side_effect=run_host)):
-            bbx_job_host.launch_jobs(self.rt, self.repo, SubmitResult("req", "run", self.tickets, False))
-        self.assertEqual(exits, [3, 1])
         log = self.log_dir / "job-host.stderr.log"
+        log.write_bytes(b"x" * (1 << 20))
+        self.occ.run_camp.side_effect = [
+            BbxError("job", "STALE_GENERATION", str(self.repo), exit_code=3),
+            RuntimeError("private worker input"), BbxError("job", "BAD\nprivate", exit_code=0),
+        ]
+        with (bbx_job_host._open_diag_stderr(self.log_dir) as (stream, warning),
+              patch.object(bbx_job_host, "build_runtime", return_value=self.rt),
+              patch.object(bbx_job_host, "_await_go", return_value=True), redirect_stderr(stream)):
+            self.assertIsNone(warning)
+            for ticket, code in zip(self.tickets + self.tickets[:1], (3, 1, 1)):
+                receipt = SubmitResult("req", "run", (ticket,), False)
+                self.assertEqual(bbx_job_host.main([str(self.repo), json.dumps(compact_submit_result(receipt))]), code)
+        self.assertEqual(log.with_suffix(".log.1").stat().st_size, 1 << 20)
         self.assertEqual(log.stat().st_mode & 0o077, 0)
         self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [
             {"code": "STALE_GENERATION", "lease_id": "l1"},
             {"code": "INTERNAL_ERROR", "lease_id": "l2"},
+            {"code": "INTERNAL_ERROR", "lease_id": "l1"},
         ])
-
-    def test_startup_error_redacts_malformed_diagnostic_fields(self):
-        failure = BbxError("job", "BAD\nprivate", exit_code=0)
-        with (patch.object(bbx_job_host, "build_runtime", side_effect=failure),
-              redirect_stderr(StringIO()) as stderr):
-            self.assertEqual(bbx_job_host.main([str(self.repo), "/private/path", "1"]), 1)
-        self.assertEqual(json.loads(stderr.getvalue()), {"code": "INTERNAL_ERROR", "lease_id": "REDACTED"})
 
     def test_wait_is_bounded_and_abort_requires_bound_pool_evidence(self):
         self.occ.wait_any.return_value = {"ready": False}

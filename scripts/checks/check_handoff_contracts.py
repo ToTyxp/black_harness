@@ -28,8 +28,8 @@ _STORAGE = (
     ("fact_ledger", ("events/", 'events"', "events'"), re.compile(
         r"""events/|/\s*["']events["']|["']events["']\s*(?:/|\)\.glob)|(?:join|Path)\([^)]*["']events["']""")),
     ("codex_runner", ("pool-state.json", "pool-observer.json", "pool.lock", ".pool-launch.lock",
-                      "codex-home", "turn-starts", "turn-stops"),
-     re.compile(r"pool-(?:state|observer)\.json|pool\.lock|\.pool-launch\.lock|codex-home|turn-starts|turn-stops")),
+                      "app-hold.lock", "app-server.json", "codex-home", "turn-starts", "turn-stops"),
+     re.compile(r"pool-(?:state|observer)\.json|pool\.lock|\.pool-launch\.lock|app-hold\.lock|app-server\.json|codex-home|turn-starts|turn-stops")),
 )
 
 

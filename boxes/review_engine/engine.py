@@ -135,7 +135,7 @@ class ReviewEngine(ReviewPort):
                 output_schema=schema, multi_agent=envelope.multi_agent,
             )
             turn = self.runner.run_turn(request)
-            if not (turn.stop_unconfirmed or turn.pool_exited or turn.start_unknown):
+            if turn.can_release_checkout:
                 handle.mark_stopped()
             return turn
 

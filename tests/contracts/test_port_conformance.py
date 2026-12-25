@@ -9,6 +9,7 @@ from time import monotonic
 from unittest.mock import ANY, call, create_autospec, patch
 
 from assembly import bbx_job_host, container
+from contracts.cli.receipt_contract import compact_submit_result
 from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.lead_contract import LeadPort
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
@@ -19,7 +20,7 @@ from contracts.ports.runner_contract import (
 )
 from contracts.ports.worktree_contract import (
     BranchContract, BranchReviewRecord, BranchReviewSnapshot, VerifyResult,
-    WorkerEvents, WorktreeOccPort,
+    CowHandle, LeaseTicket, SubmitResult, TicketBinding, WorkerEvents, WorktreeOccPort,
 )
 from tests._support.runtime import RuntimeTestBase
 from vocab import BbxError
@@ -116,13 +117,17 @@ class PortHandoffTests(RuntimeTestBase):
                                                           thread_id="thread", turn_id="turn")
 
     def test_job_host_claims_only_the_requested_generation(self):
-        self.occ.run_job.side_effect = [{"ok": True}, BbxError("lease", "LEASE_MISMATCH", "private", exit_code=3)]
+        self.occ.run_camp.side_effect = [None, BbxError("lease", "LEASE_MISMATCH", "private", exit_code=3)]
+        expected = []
         with (patch.object(bbx_job_host, "build_runtime", return_value=self.rt),
-              redirect_stderr(StringIO()) as stderr):
-            self.assertEqual(bbx_job_host.main([str(self.tmp), "lease", "3"]), 0)
-            self.assertEqual(bbx_job_host.main([str(self.tmp), "lease", "2"]), 3)
-        self.assertEqual(self.occ.method_calls, [call.run_job(self.tmp, lease_id="lease", generation=n)
-                                                for n in (3, 2)])
+              patch.object(bbx_job_host, "_await_go", return_value=True), redirect_stderr(StringIO()) as stderr):
+            for n, code in ((3, 0), (2, 3)):
+                binding = TicketBinding("req", "lease", n, "inst", "run", "s", "a")
+                ticket = LeaseTicket("lease", "req", "branch", "inst", "run", "s", n, "ACTIVE", "a", binding)
+                receipt = SubmitResult("req", "run", (ticket,), False)
+                self.assertEqual(bbx_job_host.main([str(self.tmp), json.dumps(compact_submit_result(receipt))]), code)
+                expected.append(call.run_camp(self.tmp, receipt))
+        self.assertEqual(self.occ.method_calls, expected)
         self.assertEqual(json.loads(stderr.getvalue()), {"code": "LEASE_MISMATCH", "lease_id": "lease"})
 
     def review_snapshot(self):
@@ -137,6 +142,7 @@ class PortHandoffTests(RuntimeTestBase):
         self.guard.validate_bbx_paths.return_value = None
         self.guard.validate_verify_command.return_value = None
         self.occ.open_branch_review.return_value = nullcontext(snapshot)
+        self.occ.create_cow_sandbox.return_value = nullcontext(CowHandle(self.tmp / "turn", lambda: None))
         return snapshot
 
     def test_failed_gate_returns_through_review_port_without_turn_or_archive(self):
@@ -185,7 +191,7 @@ class PortHandoffTests(RuntimeTestBase):
         turn = self.runner.run_turn.call_args.args[0]
         self.assertIsInstance(turn, TurnRequest)
         self.assertEqual((turn.role, turn.sandbox, turn.repo, turn.cwd),
-                         ("review", "cow", str(snapshot.child_wt), str(snapshot.sandbox_cwd)))
+                         ("review", "cow", str(snapshot.child_wt), str(self.tmp / "turn")))
         envelope = json.loads(turn.prompt)
         self.assertTrue(turn.multi_agent and envelope["multi_agent"])
         self.assertEqual(envelope["objective"]["branch_goal"], contract.goal)

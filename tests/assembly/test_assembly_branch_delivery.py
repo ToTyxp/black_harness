@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from stat import S_IMODE
@@ -452,6 +453,23 @@ class AssemblyExecTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(receipt["code"], "OUTPUT_WRITE_FAILED", receipt)
         self.assertTrue(out.is_symlink())
         self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
+    def test_sigterm_cancels_exec_and_only_confirmed_stops_release_cow(self):
+        repo = self.tmp / "cancel"
+        self.init_repo(repo)
+        previous = signal.getsignal(signal.SIGTERM)
+        for uncertain in (True, False):
+            def cancel(request):
+                self.assertFalse(request.cancel_check())
+                signal.raise_signal(signal.SIGTERM)
+                self.assertTrue(request.cancel_check())
+                return TurnResult(False, 130, reason="turn_cancelled", stop_unconfirmed=uncertain)
+
+            with patch.object(self.runtime.runner, "run_turn", side_effect=cancel) as turn:
+                self._local_bbx(self.runtime, "exec", str(repo), "--prompt-text", "Review",
+                                "--sandbox", "cow", expected_code=130)
+            self.assertEqual(Path(turn.call_args.args[0].cwd).exists(), uncertain)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
 
     def test_exec_receipt_flags_readonly_head_drift_and_keeps_cow_pinned(self) -> None:
         repo = self.tmp / "drift"

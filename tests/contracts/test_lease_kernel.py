@@ -225,6 +225,34 @@ class LeaseAdmissionExam(LeaseKernelBase):
         self.assertEqual(self.wait(a.lease_id)["detail"], "GIT_FENCE_DENY")
         self.assertEqual(self.engine.open_leases(self.repo, "delivery")[0].lease_id, b.lease_id)
 
+    def test_detach_timeout_preserves_same_camp_sibling_and_both_audits(self):
+        audited = {}
+
+        def worker(request):
+            if request.lease_id == first.lease_id:
+                return TurnResult(False, 124, session_id="one", pool_instance_id="shared", stop_unconfirmed=True)
+            return self.edit_worker(request)
+
+        def audit(repo, result):
+            self.assertEqual(repo, self.repo)
+            audited[result["lease_id"]] = result
+
+        events = WorkerEvents(lambda repo, key: key, lambda *args: "event", audit)
+        self.engine = WorktreeOccEngine(worker, worker_events=events)
+        receipt = self.submit("detach", spec("one"), spec("two"))
+        first, second = receipt.tickets
+        self.engine.handoff_camp(self.repo, receipt, job_pid=os.getpid())
+        for ticket in receipt.tickets:
+            self.engine.bind_lease(self.repo, PoolBinding(
+                "shared", ticket.slice_id, None, ticket.lease_id, ticket.generation,
+            ))
+        self.engine.run_camp(self.repo, receipt)
+        self.assertEqual(audited[first.lease_id]["reason"], "RESULT_UNKNOWN")
+        self.assertFalse(audited[first.lease_id]["turn"]["pool_exited"])
+        self.assertTrue(audited[second.lease_id]["ok"])
+        self.assertEqual({row.slice_id: row.state for row in self.engine.open_leases(self.repo, "delivery")},
+                         {"one": "UNKNOWN", "two": "SUBMITTED"})
+
     def test_shared_pool_exit_parks_bound_jobs_and_fences_late_host(self):
         def worker(request):
             self.assertEqual((request.lease_id, request.generation), (a.lease_id, a.generation))

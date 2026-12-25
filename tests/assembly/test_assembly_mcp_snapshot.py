@@ -58,7 +58,13 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
                         return SubmitResult(request_id=ticket.request_id, run_id=ticket.run_id,
                                             tickets=(ticket,), replayed=False)
 
-                    def run_job(self, repo, *, lease_id, generation):
+                    def handoff_camp(self, repo, receipt, *, job_pid):
+                        (repo / "host").write_text(str(job_pid))
+
+                    def run_camp(self, repo, receipt):
+                        assert int((repo / "host").read_text()) == os.getpid()
+                        ticket, = receipt.tickets
+                        lease_id, generation = ticket.lease_id, ticket.generation
                         assert (repo / "registered").read_text() == "req"
                         assert os.getsid(0) == os.getpid()
                         deadline = time.monotonic() + 10

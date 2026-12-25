@@ -203,6 +203,7 @@ class WorkerBudgetPort(Protocol):
 class WorkerEvents:
     preflight: Callable[[str, str], str]
     finish: Callable[[str, TurnResult, float, str | None], str]
+    audit: Callable[[Path, Mapping[str, Any]], None] | None = None
 
 
 @dataclass(frozen=True)

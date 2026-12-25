@@ -303,7 +303,7 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         self.write_fake_binary(SalvageFakeCodex, str(self.log_path), interrupt)
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.path)}))
         if interrupt == "timeout":
-            self.enterContext(patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.25))
+            self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.25))
 
         events = Turn.events
 
@@ -346,6 +346,11 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
             proof = self.runner.confirm_turn_stopped(**binding)
             self.assertFalse(proof.confirmed)
             self.assertFalse(engine.abort_lease(self.repo, **abort, confirm_stopped=lambda _: proof)["ok"])
+
+            self.assertTrue(first["turn"]["stop_unconfirmed"])
+            self.assertFalse(first["turn"]["pool_exited"])
+            os.kill(pid, 0)
+            self.assertTrue(self.runner.drain_pool(10))
 
             def verify_exit(current):
                 self.assertEqual({key: current[key] for key in binding}, binding)

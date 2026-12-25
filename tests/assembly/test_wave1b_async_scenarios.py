@@ -24,7 +24,9 @@ class SubmitReceiptTests(RuntimeTestBase):
                 "--allow", "result", "--verify-cmd", "true", "--intent", "Deliver result")
         binding = TicketBinding("same", "busy", 1, "inst", "run", "s1", "attempt")
         ticket = LeaseTicket("busy", "same", "feat/jobs", "inst", "run", "s1", 1, "ACTIVE", "attempt", binding)
-        with patch.object(self.runtime.occ, "submit") as submit, patch("assembly.bbx_job_host.subprocess.Popen") as spawn:
+        with (patch.object(self.runtime.occ, "submit") as submit,
+              patch.object(self.runtime.occ, "handoff_camp") as handoff,
+              patch("assembly.bbx_job_host.subprocess.Popen") as spawn):
             for replayed in (False, True):
                 submit.return_value = SubmitResult("same", "run", (ticket,), replayed, "PermissionError")
                 receipt = self._local_bbx(self.runtime, *args)
@@ -39,6 +41,7 @@ class SubmitReceiptTests(RuntimeTestBase):
                 self.assertEqual(event["anomaly_type"], "LEASE_INDEX_WARNING")
                 self.assertEqual(event["local_only"]["raw_diag"], "PermissionError")
             spawn.assert_called_once()
+            handoff.assert_called_once()
 
 
 class AsyncScenarios(AssemblyTestBase):
@@ -285,8 +288,8 @@ from assembly import bbx_cli
 from boxes.worktree_occ import _jj_backend
 _jj_backend.create_worker = lambda *args: os._exit(75)
 def claim(rt, repo, receipt):
-    ticket, = receipt.tickets
-    rt.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
+    rt.occ.handoff_camp(repo, receipt, job_pid=os.getpid())
+    rt.occ.run_camp(repo, receipt)
 bbx_cli.launch_jobs = claim
 raise SystemExit(bbx_cli.main())
 """
@@ -411,7 +414,10 @@ raise SystemExit(bbx_cli.main())
         self.until(lambda: [row.state for row in self.leases()] == ["UNKNOWN", "UNKNOWN"])
         self.submit("peer", request="another", error="SCOPE_CONFLICT")
         self.assertTrue(self.runtime.runner.drain_pool(10))
-        self.assertFalse(list((self.cfg_dir / "turn-stops").glob("*.json")))
+        proofs = [json.loads(path.read_bytes()) for path in (self.cfg_dir / "turn-stops").glob("*.json")]
+        self.assertCountEqual([row["lease_id"] for row in proofs], [row.lease_id for row in self.leases()])
+        self.assertTrue(all(len(row) == 7 for row in proofs))
+        self.assertFalse(list((self.cfg_dir / "turn-starts").glob("*.json")))
         key = first["tickets"][0]["lease_id"]
         self.assertEqual(self.cli("abort", *self.options, "--lease-id", key)["state"], "ABORTED")
         peer, = self.leases()

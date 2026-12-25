@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, cast, get_type_hints
@@ -18,6 +19,7 @@ ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
 SeatbeltDenyLookup = Callable[[Optional[Path]], frozenset[str]]
 TurnSandboxResolver = Callable[[TurnSandboxRequest], TurnSandboxPolicy]
 CancelCheck = Callable[[], bool]
+turn_cancel_check = ContextVar[Optional[CancelCheck]]("turn_cancel_check", default=None)
 
 MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC = 1.5
 MODEL_CATALOG_RETRY_COOLDOWN_SEC = 15.0
@@ -188,7 +190,7 @@ class TurnRequest:
     session_id: Optional[str] = None
     multi_agent: bool = False
     timeout_sec: Optional[float] = None
-    cancel_check: Optional[CancelCheck] = None
+    cancel_check: Optional[CancelCheck] = field(default_factory=turn_cancel_check.get)
     service_tier: Optional[str] = None
     budget: Optional[BudgetEnvelope] = None
     lease_id: Optional[str] = field(default=None, kw_only=True)
@@ -262,6 +264,10 @@ class TurnResult:
     turn_id: Optional[str] = None
     pool_exited: bool = False
     stop_unconfirmed: bool = False
+
+    @property
+    def can_release_checkout(self) -> bool:
+        return not (self.stop_unconfirmed or self.pool_exited or self.start_unknown)
 
     def __post_init__(self) -> None:
         if self.stop_unconfirmed and self.can_retry_salvage:

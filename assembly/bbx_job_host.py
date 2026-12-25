@@ -1,4 +1,4 @@
-"""Run one persisted OCC job independently of the submitting CLI and MCP session."""
+"""Run one persisted OCC batch independently of the submitting CLI and MCP session."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import asdict
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 from typing import Iterator, Sequence, TextIO
@@ -15,8 +16,10 @@ from typing import Iterator, Sequence, TextIO
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly.container import RuntimeContainer, build_runtime, occ_writer, record_worker_audit
-from contracts.primitives.json_strict import dumps_strict
+from assembly.container import RuntimeContainer, build_runtime, occ_writer
+from contracts.primitives.json_strict import dumps_strict, loads_strict
+from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
+from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
 from contracts.ports.worktree_contract import SubmitResult
 from vocab import BbxError
 
@@ -25,7 +28,10 @@ from vocab import BbxError
 def _open_diag_stderr(log_dir: Path) -> Iterator[tuple[TextIO | int, str | None]]:
     try:
         log_dir.mkdir(parents=True, exist_ok=True)
-        stream = open(log_dir / "job-host.stderr.log", "a", encoding="utf-8",
+        log = log_dir / "job-host.stderr.log"
+        if log.exists() and log.lstat().st_size >= 1 << 20:
+            log.replace(log.with_suffix(".log.1"))
+        stream = open(log, "a", encoding="utf-8",
                       opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600))
     except OSError:
         yield subprocess.DEVNULL, "JOB_HOST_DIAG_UNAVAILABLE"
@@ -44,20 +50,28 @@ def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: SubmitResult) -> str 
     env = {**os.environ, "BBX_CONFIG_DIR": str(rt.config_dir), "BBX_LOG_DIR": str(rt.log_dir)}
     # Inherit only the release lock so cutover cannot race the child's Python startup.
     with occ_writer(rt.config_dir) as writer_fd, _open_diag_stderr(rt.log_dir) as (stderr, warning):
-        for ticket in receipt.tickets:
-            lease, generation = ticket.lease_id, ticket.generation
-            try:
-                subprocess.Popen(
-                    [sys.executable, "-B", str(host), "--", str(repo), lease, str(generation)],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
-                    start_new_session=True, close_fds=True, env=env,
-                    pass_fds=() if writer_fd is None else (writer_fd,),
-                )
-            except (OSError, ValueError) as exc:
-                # The WAL remains authoritative, including jobs whose launch is uncertain.
-                raise BbxError("submit", "JOB_HOST_START_FAILED", str(exc),
-                               details={"lease_id": lease, "tickets": [asdict(t) for t in receipt.tickets]}) from exc
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(host), "--", str(repo), dumps_strict(compact_submit_result(receipt))],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
+                start_new_session=True, close_fds=True, env=env,
+                pass_fds=() if writer_fd is None else (writer_fd,),
+            )
+            with proc.stdin:
+                rt.occ.handoff_camp(repo, receipt, job_pid=proc.pid)
+                proc.stdin.write(b"GO\n")
+                proc.stdin.flush()
+        except Exception as exc:
+            rt.occ.handoff_camp(repo, receipt, failure="JOB_HOST_START_FAILED")
+            raise BbxError("submit", "JOB_HOST_START_FAILED", str(exc),
+                           details={"tickets": [asdict(t) for t in receipt.tickets]}) from exc
     return warning
+
+
+def _await_go() -> bool:
+    fd = sys.stdin.fileno()
+    ready, _, _ = select.select([fd], [], [], MCP_CALL_TIMEOUT_SEC)
+    return bool(ready) and os.read(fd, 3) == b"GO\n"
 
 
 def _diagnose(lease_id: str, code: str) -> None:
@@ -72,23 +86,24 @@ def _diagnose(lease_id: str, code: str) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
-    parser.add_argument("lease_id")
-    parser.add_argument("generation", type=int)
+    parser.add_argument("receipt")
     args = parser.parse_args(argv)
-    if not args.repo.is_absolute() or not args.lease_id.strip() or args.generation < 1:
-        parser.error("Expected absolute repo, lease ID and positive generation")
-    # OCC claims this generation and owns candidate export, settlement and crash recovery.
+    if not args.repo.is_absolute():
+        parser.error("Expected absolute repo")
+    if not _await_go():
+        return 1
+    key = "REDACTED"
     try:
+        receipt = restore_submit_result(loads_strict(args.receipt))
+        key = receipt.tickets[0].lease_id if len(receipt.tickets) == 1 else "REDACTED"
         rt = build_runtime()
         with occ_writer(rt.config_dir):
-            result = rt.occ.run_job(args.repo, lease_id=args.lease_id, generation=args.generation)
-            if result.get("lease_id") == args.lease_id:
-                record_worker_audit(rt.ledger, args.repo, result)
+            rt.occ.run_camp(args.repo, receipt)
     except BbxError as exc:
-        _diagnose(args.lease_id, exc.code)
+        _diagnose(key, exc.code)
         return exc.exit_code or 1
     except Exception:
-        _diagnose(args.lease_id, "INTERNAL_ERROR")
+        _diagnose(key, "INTERNAL_ERROR")
         return 1
     return 0
 

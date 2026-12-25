@@ -4,10 +4,12 @@ from dataclasses import replace
 import json
 import os
 import signal
+import subprocess
+import sys
 from unittest.mock import patch
 
 from boxes.codex_runner import _stops
-from boxes.codex_runner._app_hold import publish
+from boxes.codex_runner._app_hold import publish, released
 from boxes.codex_runner.runner import _StartReport, _TURN_CONTROL_TIMEOUT_SEC, _CANCEL_RECEIPT_TIMEOUT_SEC
 from boxes.codex_runner._defaults import CONTROL_TIMEOUT
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
@@ -45,19 +47,24 @@ class StopTests(LiveRunnerTestBase):
         self.assertEqual(self.runner.run_turn(request, request_id="request").reason, "lease_busy")
 
     def test_double_absence_rereads_stop_after_atomic_handoff(self):
-        identity = AttemptIdentity("request", "a", "lease", 1)
+        for attempt in ("a", "a:2"):
+            with self.subTest(attempt=attempt):
+                self.check_atomic_handoff(attempt)
+
+    def check_atomic_handoff(self, attempt):
+        identity = AttemptIdentity("request", attempt, "lease", 1)
         binding = PoolBinding("pool", "thread", "turn", "lease", 1)
-        _stops.record_start(self.config, "request", "a", binding, os.getpid())
+        _stops.record_start(self.config, "request", attempt, binding, os.getpid())
         read = _stops._read
 
         def concurrent(path):
             if path.parent.name == "turn-starts":
-                _stops.record_stop(self.config, "request", "a", binding)
+                _stops.record_stop(self.config, "request", attempt, binding)
                 _stops.remove_start(self.config, identity)
             return read(path)
 
         with patch.object(_stops, "_read", concurrent):
-            self.assertTrue(self.runner.recorded_stop("request", "a", "lease", 1, None, None, None).confirmed)
+            self.assertTrue(self.runner.recorded_stop("request", attempt, "lease", 1, None, None, None).confirmed)
 
     def test_exchange_failure_preserves_first_reservation(self):
         starts = _StartReport()
@@ -78,6 +85,23 @@ class StopTests(LiveRunnerTestBase):
             self.assertTrue(self.runner.drain_pool())
             lookup.assert_not_called()
             signal_group.assert_not_called()
+
+    def test_daemon_sigkill_leaves_only_the_inherited_app_lock(self):
+        self.config.mkdir(mode=0o700)
+        pool_fd = self.runner._lock_pool(create=True)
+        app_fd = self.runner._try_lock("app-hold.lock", create=True)
+        wait = [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"]
+        with (subprocess.Popen(wait, stdin=subprocess.PIPE, pass_fds=(pool_fd,)) as daemon,
+              subprocess.Popen(wait, stdin=subprocess.PIPE, pass_fds=(app_fd,), start_new_session=True) as app):
+            os.close(pool_fd)
+            os.close(app_fd)
+            publish(self.config, "old", app.pid)
+            daemon.kill()
+            daemon.wait(timeout=5)
+            self.assertFalse(released(self.config))
+            self.assertTrue(self.runner.drain_pool(5))
+            self.assertEqual(app.wait(timeout=5), -signal.SIGTERM)
+            self.assertTrue(released(self.config))
 
     def test_held_lock_requires_matching_group_and_release(self):
         self.config.mkdir(mode=0o700)
