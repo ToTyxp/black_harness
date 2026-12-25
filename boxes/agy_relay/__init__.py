@@ -15,7 +15,7 @@ from uuid import UUID
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, lead_binding_key, resolve_primary_worktree
+from contracts.primitives.runtime_env import clean_git_env, lead_binding_keys, lead_binding_paths
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
@@ -206,29 +206,36 @@ class AgyRelay(LeadPort):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():
             raise BbxError("lead", "CODEX_BRANCH_REQUIRED", snapshot.target_ref)
         request = {"bbx_relay": action or "start", "tier": tier, "lock": _lock(repo, snapshot)}
-        key = lead_binding_key(resolve_primary_worktree(repo), snapshot.instance_id)
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            path = self.directory / key
+            keys = lead_binding_keys(lead_binding_paths(repo), snapshot.instance_id)
+            paths = tuple(self.directory / key for key in keys)
             with ExitStack() as stack:
                 try:
-                    stack.enter_context(file_lock(self.directory / f"{key}.lock", blocking=False))
+                    for path in paths:
+                        stack.enter_context(file_lock(path.with_suffix(".lock"), blocking=False))
                 except BlockingIOError as exc:
                     raise BbxError("lead", "LEAD_BUSY", snapshot.target_ref) from exc
-                binding = _read_binding(path)
+                for path in paths:
+                    candidate = _read_binding(path)
+                    if candidate.get("contract_version") != snapshot.contract_version:
+                        continue
+                    if binding and binding != candidate:
+                        raise BbxError("lead", "RELAY_SESSION_MISMATCH", "Conflicting relay bindings.")
+                    binding = candidate
                 if conversation:
-                    if (binding.get("conversation") != conversation or binding["tier"] != tier
-                            or binding["contract_version"] != snapshot.contract_version):
+                    if binding.get("conversation") != conversation or binding["tier"] != tier:
                         raise BbxError("lead", "RELAY_SESSION_MISMATCH", snapshot.target_ref)
                     request.update(recipient=binding["recipient"], message=RELAY_RESUME[action])
-                elif binding.get("contract_version") == snapshot.contract_version:
+                elif binding:
                     raise BbxError("lead", "LEAD_ALREADY_BOUND", "Resume the existing squad.")
 
                 def bind(session, recipient):
                     binding.update(conversation=session, recipient=recipient, tier=tier,
                                    contract_version=snapshot.contract_version)
-                    write_json_atomic(path, binding)
+                    for path in paths:
+                        write_json_atomic(path, binding)
 
                 return _run(repo, request, conversation, bind)
         except BbxError as exc:

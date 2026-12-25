@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import patch
+from uuid import uuid4
 
 from assembly._defaults import STABLE_RELEASES
 from assembly.container import build_runtime
@@ -131,6 +132,58 @@ class DirtyRollbackTests(RuntimeTestBase):
         observer = dict(socket_path=str(resolve_pool_socket_path(self.cfg)), token="test")
         write_private(self.cfg / "pool-observer.json", json.dumps(observer).encode())
         self.assertEqual((self.cfg / "pool-observer.json").stat().st_mode & 0o777, 0o600)
+
+    def test_linked_lead_round_trip(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        agy = self.tmp / "agy"
+        agy.write_text("""#!/usr/bin/env python3
+import json, os, sys
+request = json.loads(sys.argv[-1])
+session, recipient = os.environ["SESSION"], os.environ["RECIPIENT"]
+print(json.dumps(dict(event="init", conversation_id=session, init=dict(agent="bbx-relay"))))
+if "--conversation" in sys.argv:
+    assert sys.argv[6] == session and request["recipient"] == recipient
+    params = dict(Recipient=recipient, Message=request["message"])
+    call = dict(tool_name="send_message", tool_info=dict(parameters=params))
+else:
+    assert request["bbx_relay"] == "start"
+    lead = dict(type_name="bbx-squad-lead", initial_prompt=request["lock"], conversation_id=recipient)
+    call = dict(tool_name="invoke_subagent", subagent_info=dict(subagents=[lead]))
+print(json.dumps(dict(event="step_update", step_update=dict(state="DONE", conversation_id=session, **call))))
+result = dict(status="SUCCESS", conversation_id=session, response=json.dumps(dict(error="paused")))
+print(json.dumps(dict(event="result", result=result)))
+""")
+        agy.chmod(0o700)
+        os.environ["PATH"] = str(self.tmp) + os.pathsep + os.environ["PATH"]
+        for stable in STABLE_RELEASES:
+            with self.subTest(stable=stable):
+                self.publish("--rollback", stable)
+                primary = self.tmp / stable
+                self.init_repo(primary)
+                for old_first in (True, False):
+                    branch = "feat/old" if old_first else "feat/new"
+                    snapshot = self.local("branch", str(primary), "--branch", branch, "--goal", "Lead",
+                                          "--gate", "true", "--coordinator", "codex")
+                    self.repo = Path(snapshot["child_wt"])
+                    args = ("--branch", branch, "--tier", "flash")
+                    os.environ["SESSION"], os.environ["RECIPIENT"] = str(uuid4()), str(uuid4())
+                    resume = ("--conversation", os.environ["SESSION"], "--action", "sync")
+
+                    def current(repo, *extra):
+                        return self._local_bbx(self.runtime, "lead", str(repo), *args, *extra, expected_code=1)["code"]
+
+                    if old_first:
+                        self.assertEqual(self.cli("lead", *args, error=True)["code"], "LEAD_BLOCKED")
+                        self.assertEqual(current(primary), "LEAD_ALREADY_BOUND")
+                        self.assertEqual(current(self.repo, *resume), "LEAD_BLOCKED")
+                    else:
+                        self.assertEqual(current(self.repo), "LEAD_BLOCKED")
+                    self.assertEqual(self.cli("lead", *args, *resume, error=True)["code"], "LEAD_BLOCKED")
+                    self.assertEqual(current(primary, *resume), "LEAD_BLOCKED")
+                    self.repo = primary
+                    self.assertEqual(self.cli("lead", *args, *resume, error=True)["code"], "LEAD_BLOCKED")
 
     def test_stable_round_trip(self):
         self.assertTrue(STABLE_RELEASES)

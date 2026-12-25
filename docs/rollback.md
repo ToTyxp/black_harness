@@ -44,6 +44,7 @@
 
 运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback`。[tests/assembly/test_assembly_dirty_rollback.py](../tests/assembly/test_assembly_dirty_rollback.py) 遍历稳定名单，每次往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
 
+- **队长续接**。`4fdc987` 按传入路径读取绑定。在该版本列入稳定名单期间，新版同时维护原路径与工作树根路径的绑定镜像。关联工作树分别由两版首发，另一版须能续接同一会话和队长，主工作树不得绕过已有绑定。
 - **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类别名及新版索引。
 - **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。回放钩子仅新增一条响应，旧索引更新，新索引字节不变。
 - **HEAD 接回**。验证新版索引追上新增行，再次回放零重复。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。

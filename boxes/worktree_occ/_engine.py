@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 from uuid import uuid4
 
-from contracts.primitives.runtime_env import resolve_config_dir
+from contracts.primitives.runtime_env import resolve_config_dir, resolve_primary_worktree
 from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.ports.worktree_contract import (
     BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
@@ -63,8 +63,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract,
                                          reset=reset, base_specified=base_specified, coordinator=coordinator)
 
-    def primary_worktree(self, repo: Path) -> Path:
-        return g.repository(repo)[0]
+    primary_worktree = staticmethod(resolve_primary_worktree)
 
     def active_branch(self, repo: Path, branch: str):
         repo, state = g.repository(repo)

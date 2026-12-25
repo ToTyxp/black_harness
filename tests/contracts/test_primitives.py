@@ -14,7 +14,9 @@ from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
     loads_strict,
 )
-from contracts.primitives.runtime_env import lead_binding_key, resolve_primary_worktree, sandbox_prefix
+from contracts.primitives.runtime_env import (
+    lead_binding_key, lead_binding_paths, resolve_primary_worktree, sandbox_prefix,
+)
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from contracts.primitives.source_metrics import collect_hotspot_advisories
 from vocab import BbxError
@@ -30,6 +32,10 @@ class OwnershipTests(unittest.TestCase):
             (gitdir / "commondir").write_text("../..\n")
             (linked / "src").mkdir(parents=True)
             (linked / ".git").write_text("gitdir: ../main repo/.git/worktrees/linked\n")
+            (gitdir / "gitdir").write_text("../../../../linked/.git\n")
+            self.assertEqual(lead_binding_paths(primary), (linked, primary))
+            (gitdir / "gitdir").write_text(str(primary / ".git"))
+            self.assertEqual(lead_binding_paths(primary), (primary,))
             self.assertEqual(resolve_primary_worktree(primary), primary)
             self.assertEqual(resolve_primary_worktree(linked / "src"), primary)
 

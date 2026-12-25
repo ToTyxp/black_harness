@@ -53,7 +53,14 @@ class PortHandoffTests(RuntimeTestBase):
         self.occ.gc.return_value = {"refs": [], "sealed_instances": ["sealed"]}
         self.runner.gc.return_value = {"turn_tmp": []}
         self.rt.relay.gc.return_value = {"bindings": []}
-        key = sha256(f"{self.tmp.resolve()}\0sealed".encode()).hexdigest()
+        linked = self.tmp / "linked"
+        linked.mkdir()
+        entry = self.tmp / ".git/worktrees/linked"
+        entry.mkdir(parents=True)
+        (entry / "commondir").write_text("../..\n")
+        (entry / "gitdir").write_text(str(linked / ".git"))
+        (linked / ".git").write_text(f"gitdir: {entry}\n")
+        keys = tuple(sorted(sha256(f"{path}\0sealed".encode()).hexdigest() for path in (self.tmp, linked)))
         with patch("assembly.bbx_cli.occ_writer") as writer:
             result = self._local_bbx(self.rt, "gc", str(self.tmp))
             writer.assert_not_called()
@@ -65,7 +72,7 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertEqual(self.occ.gc.call_args_list, [call(self.tmp, apply=a) for a in (False, True)])
         self.assertEqual(self.runner.gc.call_args_list, [call(apply=a) for a in (False, True)])
         self.assertEqual(self.rt.relay.gc.call_args_list,
-                         [call(apply=a, sealed_keys=(key,)) for a in (False, True)])
+                         [call(apply=a, sealed_keys=keys) for a in (False, True)])
 
     def test_merge_cleanup_scopes_collection_and_preserves_success_on_failure(self):
         receipt = MergeReceipt("feat/x", "parent", "a", "b", "b", (), {}, "main", "record")

@@ -108,13 +108,13 @@ def sandbox_prefix(kind: str, config_dir: Path) -> str:
     return f"{kind}-{sha256(os.fsencode(config_dir.resolve())).hexdigest()}-"
 
 
-def resolve_primary_worktree(repo: Path) -> Path:
+def _worktree_roots(repo: Path) -> tuple[Path, Path]:
     """Follow Git's worktree pointers without launching a subprocess."""
     root = repo.resolve()
     for directory in (root, *root.parents):
         marker = directory / ".git"
         if marker.is_dir():
-            return directory
+            return directory, directory
         if marker.is_file():
             prefix, _, target = marker.read_text().rstrip("\r\n").partition(": ")
             if prefix != "gitdir" or not target:
@@ -122,16 +122,50 @@ def resolve_primary_worktree(repo: Path) -> Path:
             gitdir = directory / target
             common = gitdir / "commondir"
             if not common.is_file():
-                return directory
+                return directory, directory
             path = common.read_text().rstrip("\r\n")
             if not path:
                 raise ValueError(f"Empty commondir: {common}")
-            return (gitdir / path).resolve().parent
-    return root
+            return (gitdir / path).resolve().parent, directory
+    return root, root
 
 
-def lead_binding_key(primary: Path, instance_id: str) -> str:
-    return sha256(f"{primary.resolve()}\0{instance_id}".encode()).hexdigest()
+def resolve_primary_worktree(repo: Path) -> Path:
+    return _worktree_roots(repo)[0]
+
+
+def lead_binding_paths(repo: Path) -> tuple[Path, ...]:
+    """Include the exact stable-release operand and verified Git worktree roots."""
+    primary, current = _worktree_roots(repo)
+    paths = {primary, current, repo, repo.resolve()}
+    registry = primary / ".git/worktrees"
+    if registry.is_dir():
+        for entry in registry.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            try:
+                target = (entry / "gitdir").read_text().rstrip("\r\n")
+                marker = entry / target
+                if marker.name != ".git" or not marker.is_file():
+                    continue
+                prefix, _, pointer = marker.read_text().rstrip("\r\n").partition(": ")
+                if prefix != "gitdir" or not pointer or (marker.parent / pointer).resolve() != entry:
+                    continue
+                linked = marker.parent.resolve()
+                if resolve_primary_worktree(linked) == primary:
+                    paths.add(linked)
+            except FileNotFoundError:
+                continue
+    return tuple(sorted(paths))
+
+
+def lead_binding_keys(paths: tuple[Path, ...], instance_id: str) -> tuple[str, ...]:
+    return tuple(sorted({lead_binding_key(path, instance_id, raw=True) for path in paths}))
+
+
+def lead_binding_key(primary: Path, instance_id: str, *, raw: bool = False) -> str:
+    path = primary if raw else primary.resolve()
+    return sha256(f"{path}\0{instance_id}".encode()).hexdigest()
 
 
 def resolve_log_dir(env: Mapping[str, str] | None = None) -> Path:
