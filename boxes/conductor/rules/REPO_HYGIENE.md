@@ -14,6 +14,8 @@ description: 用户要求整理仓库、降熵体检、初始化仓管、归档�
 | `AGENTS.md` | Git，智能体入口 | 薄根 `AGENTS.md` 只放全仓长期红线、门禁入口和权威文档链接。 |
 | `README.md` | Git，对外门面 | ≤100 行，说明用途、快速开始与公开入口。 |
 | `docs/architecture.md` 与 `docs/architecture/*.md` | Git，现状架构总览与按域子文档 | 总览给出分层拓扑、按域路由与全局红线，域文档说明职责、接缝、不变式与门禁归因。`make gen` 自动生成代码真源清单，`make check-fast` 校验章节 Schema、路由与模块唯一认领。篇幅按 `doc-budgets.json` 管理。 |
+| `docs/lifecycle.md` | Git，生命周期 | 登记资源归属、活性证明、合入自清、`bbx gc` 巡检与永久保留项。 |
+| `docs/rollback.md` | Git，回滚规范 | 登记 `STABLE_RELEASES` 换代、磁盘兼容与双向脏态验收。 |
 | `.agents/notes/{proposed,implemented,rejected,archived}/{class}/` | Git，提案与决策史 | 保留提案、采纳或拒绝的理由、约束、证据及后续归档。 |
 | `docs/postmortem/` | Git，事故复盘 | 记录影响、触发条件、根因和修复，每份必填 `Guardrails` 小节，指向防复发的门禁和回归证据。 |
 | `TODO.md` | 本地 | 短任务队列，任务完成即删。 |

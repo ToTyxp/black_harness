@@ -22,12 +22,12 @@
 
 1. `bbx_submit` 按 `request_id` 幂等登记，预扣额度、持久化票据。每批一个宿主，`handoff_camp` 登记共享 PID 后才发 `GO`，按写槽并发，逐片记 `host_released`。启动失败转 `ESCALATED`，恢复时补建工作区。原参重试取原票，异参报 `REQUEST_CONFLICT`。`LeaseTicket` 与 `TicketBinding` 绑定请求、实例、批次、切片、`lease_id`、`generation` 与 `attempt_id`。`SubmitResult` 要求 `replayed` 为布尔值，批内租约 ID 非空唯一，代次为正整数。
 2. jj 最低版本见 [MIN_JJ_VERSION](../../vocab/protocol.py)，不满足时报 `JJ_VERSION_UNSUPPORTED`，禁止回退到纯 Git。OCC 在仓外按实例建 Git 与 jj 共址仓，同步基线后按批次、切片、代次用 `jj workspace add` 建区。
-3. `bbx_submit` 和 `bbx_run` 单轮执行，队长据回执续跑。工兵读根 `AGENTS.md`，只编辑和跑聚焦检查，不暂存、提交或操作 jj。`TurnResult.deliverables` 列全相对 `base_sha` 的改动，含前轮保留项。`path` 相对仓库根目录。`op` 为 `rename` 时用 `from_path` 指明原路径，`add`、`modify`、`delete` 时填 `null`。
+3. `bbx_submit` 和 `bbx_run` 单轮执行，队长据回执续跑。工兵读根 `AGENTS.md`，只编辑和跑聚焦检查，不暂存、提交或操作 jj。`TurnResult.deliverables` 列全相对 `base_sha` 的改动。路径相对仓根，仅重命名填 `from_path`，否则填 `null`。
 4. `completed` 清单非空，`blocked` 空清单不产候选。宿主用临时索引只导出清单项，执行一次 `git commit-tree -p <base_sha>`，保存 `manifest_sha256` 与 `candidate_oid`。
 
 ### 等待与吸纳
 
-1. `bbx_wait` 通过 `wait_any` 有界等待分支上任一未处置租约，可用 `lease_ids` 限定范围。默认时限见 `worktree_contract.py` 的 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
+1. `bbx_wait` 用 `wait_any` 限时等任一未处置租约，可用 `lease_ids` 限定范围。默认时限见 `worktree_contract.py` 的 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
 2. OCC 冻结尖端与读集，核验摘要、工作区绑定、候选 OID、提交身份和范围，用 `git merge-tree` 构造合并候选。
 3. 锁外在干净检出执行 `verify_cmd`。通过后重新加锁，复核实例、代次、租约、切片规约、当前保护、读集和尖端，CAS 吸纳到 `child_wt` 并释放租约。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验已有候选。
 
@@ -38,9 +38,10 @@
 - 租约正常流转为 `ACTIVE → SUBMITTED → ABSORBED`。合并冲突或验测失败转 `ESCALATED`，交队长处置。恢复须核对实例。`bbx_run`、`bbx_land_batch` 禁止无租约启动或发布，`bbx_update_spec` 改范围重查互斥。
 - `bbx_abort` 按池实例、线程、轮次、租约与代次核实停止，确认中止后转 `ABORTED`。宿主失联未确认停止或共享池异常退出时，受影响作业转 `UNKNOWN`，保留占位，禁止重派或复用工作区，须池端停止证明或外部绑定实证才解封。
 - `bbx_merge_branch` 免人工确认，主队长仅合直属委派支。合流验父子保护并集和绑定 `verified_sha`、契约版本的子支 `gate` 绿灯。优先快进，分叉且文件零交集时用 `git merge-tree` 二父合并，重叠须同步。`parent_after` 记录父支落点，合流只记录 Git 事实。
+- `merge-main --cleanup` 自清树干与已合子支的干净底稿。`bbx gc` 巡检见[生命周期](../lifecycle.md)。
 
 ## 4. 策略与门禁归因
 
 - [model-policy.json](../../model-policy.json) 由 `model_policy` 按角色与模型目录解析，查线程设置核验。所有分支与委派共享单热池，`pool` 的 `max_active_turns` 与 `max_active_write_turns` 分别限总槽和写槽，`max_threads` 与 `max_depth` 限单回合子代理线程数与深度。写槽满时审查和探路可用剩余总槽。排队取消不扣工兵次数，准入后才计 `timeouts.turn_sec`。
 - `detach_sec` 内未确认停止仅封存本租约，后台清理占槽。滞留达 `stalled_detach_sec` 或槽满则暂停准入，健康回合结束后回收进程组。CoW 仅在未派发或确认停止时用 `mark_stopped()` 删除。
-- 静态检查见 `check_model_policy.py` 与 `check_handoff_contracts.py`。契约测试见 [队长通信](../../tests/contracts/test_agy_relay.py)、[运行器](../../tests/contracts/test_codex_runner_turns.py)、[租约](../../tests/contracts/test_lease_kernel.py) 与 [候选](../../tests/contracts/test_occ_candidates.py)。
+- 静检见 `check_model_policy.py` 与 `check_handoff_contracts.py`。契约测试见 [队长通信](../../tests/contracts/test_agy_relay.py)、[运行器](../../tests/contracts/test_codex_runner_turns.py)、[租约](../../tests/contracts/test_lease_kernel.py) 与 [候选](../../tests/contracts/test_occ_candidates.py)。

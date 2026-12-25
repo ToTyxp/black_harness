@@ -27,6 +27,14 @@
     "max_lines": 65,
     "max_words": 1300
   },
+  "docs/lifecycle.md": {
+    "max_lines": 95,
+    "max_words": 2400
+  },
+  "docs/rollback.md": {
+    "max_lines": 85,
+    "max_words": 2200
+  },
   "docs/philosophy.md": {
     "max_lines": 95,
     "max_words": 2650

@@ -5,7 +5,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 # BBX 派工与合流手册
 
-14 个 MCP 工具对应下表。CLI 另有 `lead`、`recast`、`gc`，共 17 个子命令。示例入口可替换为 `BBX_RUNTIME_BIN` 指向的可执行文件。MCP 仓库与文件参数用宿主绝对路径。`--out` 禁止写入 `child_wt`，`bbx_exec` 的提示词与 Schema 文件须在 `child_wt` 和切片工作树外。
+除下表 14 个 MCP 工具，CLI 另有 `lead`、`recast`、`gc`，共 17 个子命令。示例入口可替换为 `BBX_RUNTIME_BIN` 指向的可执行文件。MCP 仓库与文件参数用宿主绝对路径。`--out` 禁止写入 `child_wt`，`bbx_exec` 的提示词与 Schema 文件须在 `child_wt` 和切片工作树外。
 
 | 用途 | MCP 工具 | CLI 等价入口 |
 | --- | --- | --- |
@@ -107,7 +107,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 - 委派与 Plan 子支冻结 `make check-fast` 加聚焦单测，通过 `gate`、工作树干净且 `verified_sha == HEAD` 即交卷。主控合 Plan 子支，主队长合直属委派支，均用 `bbx_merge_branch` 顺次合回冻结父支，无需人工确认。
 - 可快进或分叉后改动文件零交集时直接合回。`MERGE_OVERLAP_REQUIRES_SYNC` 时交原队长在 `child_wt` 同步 `base_ref` 并重验。`MERGE_CONFLICT` 时先解冲突，上游触及 `protect` 交主控处理。
 - 主控在已检出的 `feat/*` 上用 `git merge --no-edit <ref>`。守卫配置检查通过时，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解冲突并暂存后用 `env GIT_EDITOR=: git merge --continue`，直接 `git merge --continue` 会触发确认。
-- 树干合入前确认工作树干净、`FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。同回合正文先按下方模板呈报，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发人工确认。两种合入均可用 `--cleanup` 清理。
+- 树干合入前确认工作树干净、`FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。同回合正文先按下方模板呈报，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发人工确认。两种合入均可用 `--cleanup`，合入主干时自清树干与已合子支的干净底稿。收尾用 `bbx gc <repo>` 巡检。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-branch <repo> feat/<plan>--<sub> <verified_sha> --cleanup
