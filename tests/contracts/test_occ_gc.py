@@ -1,0 +1,186 @@
+"""OCC garbage collection against real Git refs, locks and host caches."""
+
+import os
+from pathlib import Path
+import shutil
+from time import time
+from unittest.mock import patch
+
+from boxes.worktree_occ import WorktreeOccEngine, _git
+from contracts.ports.worktree_contract import BranchContract
+from contracts.primitives.atomic_io import file_lock, try_lock_existing
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
+from vocab import COLD_ARCHIVE_RETENTION_SEC, POLICY_LOCK_FILE
+
+
+class OccGcExam(OccTestBase):
+    def setUp(self):
+        super().setUp()
+        self.engine = WorktreeOccEngine(self.edit_worker)
+        self.cache = self.home / ".cache"
+
+    def test_preview_never_creates_or_holds_repository_locks_during_git(self):
+        state = self.repo_state
+        self.engine.gc(self.repo)
+        self.assertFalse(state.root.exists())
+        run = self.init(self.engine, "one")
+        policy = state.root / POLICY_LOCK_FILE
+        run_lock = state.root / "runs/batch.lock"
+        sid = state.root / "slices/batch__one.lock"
+        sid.unlink(missing_ok=True)
+        before = set(state.root.rglob("*"))
+        git = _git.git
+
+        def check(*args, **kwargs):
+            for path in (policy, run_lock):
+                with try_lock_existing(path) as status:
+                    self.assertNotEqual(status, "busy")
+            return git(*args, **kwargs)
+
+        with patch.object(_git, "git", check):
+            preview = self.engine.gc(self.repo)
+        self.assertFalse(preview["clones"][0]["reclaimable"])
+        self.assertEqual(before, set(state.root.rglob("*")))
+        self.assertTrue(Path(run["slices"]["one"]["wt_real"]).exists())
+
+    def test_ref_buckets_and_targeted_cleanup(self):
+        run = self.init(self.engine, "one")
+        staged = self.run_and_stage(self.engine, "one")
+        landed = self.engine.land_batch(self.repo, "batch")
+        self.approve_delivery(self.engine)
+        receipt = self.engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
+        other = self.init(self.engine, "other", run_id="other")
+        live = _git.imported_ref("other", "other")
+        _git.publish_ref(self.repo, live, other["base_sha"])
+        tree = _git.line(self.repo, "rev-parse", "HEAD^{tree}")
+        lost = _git.line(self.repo, "commit-tree", tree, "-m", "orphan")
+        for name, oid in (("reachable", self.base), ("lost", lost)):
+            _git.publish_ref(self.repo, "refs/bbx/" + name, oid)
+        preview = self.engine.gc(self.repo)
+        buckets = {r["ref"]: r["bucket"] for r in preview["refs"]}
+        self.assertEqual(buckets[live], "active")
+        self.assertEqual(buckets[staged["staged_ref"]], "disposed")
+        self.assertEqual(buckets["refs/bbx/reachable"], "orphan_reachable")
+        self.assertEqual(buckets["refs/bbx/lost"], "orphan_unreachable")
+        self.assertTrue(all(preview["orphan_ref_buckets"].values()))
+        state = self.repo_state
+        archive = state.workspace_root / "batch/.recast-old"
+        archive.mkdir()
+        with state.slice_lock("batch", "one"):
+            busy = self.engine.gc(self.repo, apply=True, instance_ids=[run["instance_id"]])
+            self.assertFalse(busy["removed_clones"])
+            self.assertTrue(archive.exists())
+        result = self.engine.gc(self.repo, apply=True, instance_ids=[run["instance_id"]])
+        self.assertFalse(archive.parent.exists())
+        self.assertTrue((state.root / "runs/batch.json").is_file())
+        self.assertIn(staged["staged_ref"], result["removed_refs"])
+        self.assertTrue(result["removed_graphs"])
+        self.assertTrue(Path(receipt.merge_record).exists())
+        self.assertEqual(set(self.engine.gc(self.repo, apply=True)["removed_refs"]),
+                         {"refs/bbx/lost", "refs/bbx/reachable"})
+        self.assertEqual(_git.ref_oid(self.repo, live), other["base_sha"])
+
+    def _escalated_draft(self):
+        gate = "test -f base.txt"
+        self.engine.branch_configure(self.repo, "plan", BranchContract(goal="Plan", gate=gate))
+        child = self.engine.open_delegation(self.repo, branch="plan", deputy_id="one", allow=["src/**"],
+                                            goal="Deliver", gate=gate)
+        path = Path(child["child_wt"])
+        (path / "src/a").write_text("draft")
+        commit_paths(path, "Draft", "src/a")
+        self.engine.escalate_delegation(self.repo, branch=child["child_branch"])
+        ref = "refs/bbx/drafts/" + child["delegation_id"]
+        self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
+        return ref, child["child_branch"], _git.head(path)
+
+    def test_taken_over_draft_is_disposed_while_parent_is_active(self):
+        ref, branch, tip = self._escalated_draft()
+        self.engine.takeover_delegation(self.repo, branch=branch, draft_sha=tip)
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertIn(ref, result["removed_refs"])
+        self.assertEqual(next(r["bucket"] for r in result["refs"] if r["ref"] == ref), "disposed")
+        self.assertTrue(self.repo_state.records("delegations"))
+
+    def test_escalated_draft_lives_until_parent_retires(self):
+        ref, _, _ = self._escalated_draft()
+        parent = self.engine.resolve_child_worktree(self.repo, "plan").child_wt
+        command(self.repo, "worktree", "remove", str(parent))
+        command(self.repo, "branch", "-D", "feat/plan")
+        self.assertIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
+        self.assertTrue(self.repo_state.records("delegations"))
+
+    def test_only_idle_empty_locks_and_stale_indexes_are_removed(self):
+        state = self.repo_state
+        runs = state.subdir("runs", create=True)
+        slices = state.subdir("slices", create=True)
+        stale = state.subdir("leases", create=True) / "gone+one.json"
+        stale.write_text("{}")
+        (runs / "nonempty.lock").write_bytes(b"x")
+        (runs / "gone.lock").touch()
+        (slices / "gone__one.lock").touch()
+        with file_lock(runs / "busy.lock"):
+            self.engine.gc(self.repo, apply=True)
+            self.assertTrue((runs / "busy.lock").exists())
+        self.assertTrue((runs / "nonempty.lock").exists())
+        self.assertFalse((runs / "gone.lock").exists())
+        self.assertFalse((slices / "gone__one.lock").exists())
+        self.assertFalse(stale.exists())
+        self.assertTrue((state.root / POLICY_LOCK_FILE).exists())
+
+    def test_cow_lock_precedes_visibility_and_pool_snapshot(self):
+        active = None
+        engine = WorktreeOccEngine(self.edit_worker, active_cow_paths=lambda: active)
+        with engine.create_cow_sandbox(self.repo) as handle:
+            path = handle.checkout.parent
+            with try_lock_existing(path / ".cow.lock") as status:
+                self.assertEqual(status, "busy")
+            active = ()
+            engine.gc(self.repo, apply=True)
+            self.assertTrue(path.exists())
+        for active in (None, (str(handle.checkout),)):
+            engine.gc(self.repo, apply=True)
+            self.assertTrue(path.exists())
+        staging = path.parent / ".staging-cow-old"
+        staging.mkdir()
+        os.utime(staging, (1, 1))
+        fresh = path.parent / ".staging-cow-new"
+        fresh.mkdir()
+
+        def snapshot():
+            with try_lock_existing(path / ".cow.lock") as status:
+                self.assertEqual(status, "busy")
+            return ()
+
+        engine = WorktreeOccEngine(self.edit_worker, active_cow_paths=snapshot)
+        engine.gc(self.repo, apply=True)
+        self.assertFalse(path.exists())
+        handle.mark_stopped()
+        self.assertFalse(staging.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_review_age_and_active_instance(self):
+        branch = self.engine.branch_configure(self.repo, "plan", BranchContract())
+        root = self.cache / "bbx-reviews"
+        old = time() - COLD_ARCHIVE_RETENTION_SEC - 10
+        for name in (branch.instance_id, "inst_cold", "inst_recent"):
+            path = root / name
+            path.mkdir(parents=True)
+            (path / "review").touch()
+            if name != "inst_recent":
+                os.utime(path / "review", (old, old))
+            os.utime(path, (old, old))
+        self.engine.gc(self.repo, apply=True, instance_ids=[branch.instance_id])
+        self.assertTrue((root / "inst_cold").exists())
+        self.engine.gc(self.repo, apply=True)
+        self.assertEqual({p.name for p in root.iterdir()}, {branch.instance_id, "inst_recent"})
+
+    def test_clean_and_missing_child_worktrees(self):
+        children = self.repo_state.workspace_root / "children"
+        for name in ("clean", "dirty", "missing", "locked"):
+            command(self.repo, "worktree", "add", "--detach", str(children / name), self.base)
+        (children / "dirty/untracked").touch()
+        command(self.repo, "worktree", "lock", str(children / "locked"))
+        shutil.rmtree(children / "missing")
+        self.engine.gc(self.repo, apply=True)
+        self.assertEqual({w.path for w in _git.worktrees(self.repo)},
+                         {self.repo, children / "dirty", children / "locked"})

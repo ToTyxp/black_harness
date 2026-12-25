@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from contracts.primitives import atomic_io
 from contracts.primitives.runtime_env import resolve_cache_dir
 from contracts.ports.worktree_contract import CowHandle
 from vocab import DELEGATION_WORKTREES_DIR, BbxError, CHILD_WORKTREES_DIR
@@ -70,14 +71,26 @@ def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
     """Yield a detached checkout with the supplied HEAD and frozen base."""
     root = resolve_cache_dir("bbx-cow")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix="bbx-cow-", dir=root)).resolve()
+    staging = Path(tempfile.mkdtemp(prefix=".staging-cow-", dir=root)).resolve()
+    scratch = staging.with_name("bbx-cow-" + staging.name.removeprefix(".staging-cow-"))
+    with atomic_io.file_lock(staging / ".cow.lock", blocking=True):
+        os.rename(staging, scratch)
+        with _checkout(repo, head_sha, base_sha, base_ref, scratch) as handle:
+            yield handle
+
+
+@contextmanager
+def _checkout(repo, head_sha, base_sha, base_ref, scratch):
+    identity = scratch.lstat()
     stopped = False
     closed = False
 
     def mark_stopped():
         nonlocal stopped
         if not stopped and closed:
-            shutil.rmtree(scratch)
+            with atomic_io.try_lock_existing(scratch / ".cow.lock") as status:
+                if status == "acquired" and os.path.samestat(identity, scratch.lstat()):
+                    shutil.rmtree(scratch)
         stopped = True
 
     checkout = scratch / "work"

@@ -1,6 +1,6 @@
 """The WorktreeOccPort implementation and scope of each OCC lock."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
@@ -12,10 +12,10 @@ from contracts.ports.worktree_contract import (
     BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
     MergeReceipt, VerifyResult, WorkerEvents, WorkerTurnCallable,
 )
-from vocab import MERGES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id
+from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
-from . import _budget, _candidate_tree, _delegations, _jj_backend as jj
+from . import _budget, _gc, _delegations, _jj_backend as jj
 from . import _lease_state as leases, _records
 from ._leases import LeaseKernel
 from ._rounds import RoundRequest, SliceRounds
@@ -23,7 +23,6 @@ from ._spec import (
     _bind_spec, _covers_protection, _manifest, _patched_spec, item_for, latest, missing_spec,
     protection_keys, require_open, slice_base, spec_fields, staged_round,
 )
-from ._state import read_json
 from ._status import _repository_status
 
 
@@ -47,9 +46,10 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
-        validate_verify_command=None,
+        validate_verify_command=None, active_cow_paths=None,
     ):
         self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease)
+        self._active_cow_paths = active_cow_paths
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
 
@@ -344,94 +344,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         except (BbxError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ValueError):
             return False
 
-    def gc(self, repo: Path, *, apply=False):
-        repo, state = g.repository(repo)
-        inventory = {"clones": [], "refs": [], "branches": [], "removed_clones": [], "removed_refs": [],
-                     "removed_branches": [], "graphs": [], "removed_graphs": []}
-        instances = {}
-        receipts = {}
-        for snapshot in leases.runs(state):
-            identity = snapshot["instance_id"]
-            instances.setdefault(identity, []).append(snapshot)
-            run_id = snapshot["run_id"]
-            for sid in snapshot["planned_slices"]:
-                try:
-                    with state.slice_transaction(run_id, sid):
-                        run = state.run(run_id)
-                        main = g.ref_oid(repo, g.MAIN_REF)
-                        merge = next((row for row in state.records(MERGES_SUBDIR)
-                                      if row["target_ref"] == run["target_ref"]
-                                      and row["instance_id"] == run["instance_id"]
-                                      and run_id in row["run_ids"] and main
-                                      and g.ancestor(repo, row["main_after"], main)), None)
-                        cleared = self._collect(repo, state, run, sid, merge, inventory, apply=apply)
-                        # One retained or busy slice vetoes collection for the entire instance.
-                        checked = receipts.setdefault(identity, merge)
-                        if not cleared or run != snapshot or checked != merge:
-                            receipts[identity] = None
-                except (OSError, ValueError, BbxError) as exc:
-                    receipts[identity] = None
-                    inventory.setdefault("warnings", []).append({"slice_id": sid, "detail": str(exc)})
-        if instances:
-            self._collect_graphs(repo, state, instances, receipts, inventory, apply=apply)
-        delivery.collect_branch_snapshots(repo, state, inventory, apply=apply)
-        return inventory
-
-    def _collect_graphs(self, repo, state, instances, receipts, inventory, *, apply):
-        # All runs of an instance share one graph. Recheck after releasing the slice and run locks.
-        with state.policy_lock():
-            current = {}
-            for run in leases.runs(state):
-                current.setdefault(run["instance_id"], []).append(run)
-            merges = {row["instance_id"]: row for row in state.records(MERGES_SUBDIR)}
-            pending = {row["instance_id"] for path in state.subdir(MERGES_SUBDIR).glob(".*.pending")
-                       if (row := read_json(path))}
-            main = g.ref_oid(repo, g.MAIN_REF)
-            for identity, runs in instances.items():
-                try:
-                    merge = receipts.get(identity)
-                    eligible = (merge is not None and merges.get(identity) == merge and identity not in pending
-                                and current.get(identity) == runs and main is not None
-                                and g.ancestor(repo, merge["main_after"], main))
-                    jj.collect_graph(state, runs, self._fence, inventory, eligible=eligible, apply=apply)
-                except (OSError, ValueError, BbxError) as exc:
-                    inventory.setdefault("warnings", []).append({"instance_id": identity, "detail": str(exc)})
-
-    def _collect(self, repo, state, run, sid, merge, inventory, *, apply):
-        run_id = run["run_id"]
-        item = run["slices"][sid]
-        wt = Path(item["wt_real"])
-        disposition = None
-        if merge:
-            if "slice_dispositions" in merge:
-                disposition = merge["slice_dispositions"].get(run_id, {}).get(sid)
-            elif run["landed"] and sid in run["landed"]["slice_heads"]:
-                disposition = "engine_landed"
-        disposed = disposition in ("engine_landed", "coordinator_resolved")
-        stable = (item["ready"] and not run["pending_landing"] and (latest(item) or {}).get("state") != "started"
-                  and not any(item.get(key) for key in ("pending_stage", "pending_rebase", "pending_recast")))
-        reclaimable = disposed and stable
-        if wt.is_dir() or wt.is_symlink():
-            reclaimable = reclaimable and _candidate_tree.reclaimable(
-                repo, jj.inspect_worker(state, run, item, self._fence), item,
-            )
-            inventory["clones"].append({"wt_real": str(wt), "reclaimable": reclaimable})
-            if apply and reclaimable:
-                jj.remove_worker(state, run, item, self._fence)
-                inventory["removed_clones"].append(str(wt))
-        refs = [(g.staged_ref(run_id, sid), item["staged_oid"], disposed and stable),
-                (g.imported_ref(run_id, sid), item["head_sha"], disposed and stable)]
-        if sid == run["planned_slices"][0]:
-            refs.append((delivery.prepared_ref(run), delivery.prepared_oid(run),
-                         bool(merge) and not run["pending_landing"]))
-        for ref, oid, eligible in refs:
-            if current := g.ref_oid(repo, ref):
-                remove_ref = eligible and current == oid
-                inventory["refs"].append({"ref": ref, "oid": current, "reclaimable": remove_ref})
-                if apply and remove_ref:
-                    g.git(repo, "update-ref", "--no-deref", "-d", ref, current)
-                    inventory["removed_refs"].append(ref)
-        return reclaimable and run.get("merged_verified_sha") == merge["verified_sha"]
+    def gc(self, repo: Path, *, apply: bool = False, instance_ids: Sequence[str] = ()):
+        return _gc.collect(repo, self._fence, self._active_cow_paths, apply, instance_ids)
 
     def create_cow_sandbox(self, repo: Path):
         return clones.cow_sandbox(repo)

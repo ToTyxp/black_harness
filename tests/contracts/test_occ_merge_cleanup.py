@@ -291,7 +291,12 @@ class OccMergeCleanupExam(OccTestBase):
     def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_workspaces(self):
         engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "landed", "resolved", "dirty", "moved")
-        open_run = self.init(engine, "open", run_id="still-open")
+        discarded = self.init(engine, "unused", run_id="discarded")
+        open_run = engine.batch_init(
+            self.repo, branch="other", run_id="still-open", goal="Open",
+            slices=[{"slice_id": "open", "spec": {"intent": "Open", "verify_cmd": "test -f base.txt",
+                     "scope": {"allowed": ["src/**"], "protected": []}, "context_refs": ["base.txt"]}}],
+        )["run"]
         paths = {sid: Path(item["wt_real"]) for sid, item in run["slices"].items()}
         staged = self.run_and_stage(engine, "landed")
         remaining = ("resolved", "dirty", "moved")
@@ -330,7 +335,9 @@ class OccMergeCleanupExam(OccTestBase):
         collected = engine.gc(self.repo, apply=True)
         self.assertEqual(collected["removed_graphs"], [])
         self.assertTrue((self.repo_state.subdir("jj") / f"{run['instance_id']}.json").is_file())
-        self.assertEqual(set(collected["removed_clones"]), {str(paths["landed"]), str(paths["resolved"])})
+        self.assertEqual(set(collected["removed_clones"]), {
+            str(paths["landed"]), str(paths["resolved"]), discarded["slices"]["unused"]["wt_real"],
+        })
         self.assertIn(keep, collected["removed_refs"])
         self.assertIn(staged["staged_ref"], collected["removed_refs"])
         self.assertIn(_git.imported_ref("batch", "resolved"), collected["removed_refs"])
