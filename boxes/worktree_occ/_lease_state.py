@@ -266,7 +266,7 @@ def pool_lost(state, pool, origin):
 
 def result_unknown(turn):
     # A lost client connection after acknowledgement has no terminal pool reply.
-    return (turn["start_unknown"] or turn["pool_exited"]
+    return (turn["stop_unconfirmed"] or turn["start_unknown"] or turn["pool_exited"]
             or (turn["reason"] in ("pool_unavailable", "turn_cancelled")
                 and bool(turn["metrics"].get("started_attempt_ids"))))
 

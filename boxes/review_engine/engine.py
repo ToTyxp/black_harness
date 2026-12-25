@@ -106,6 +106,39 @@ class ReviewEngine(ReviewPort):
             raise BbxError("review", "INVALID_SCHEMA", "Expected a review schema object.")
         return instructions, schema
 
+    def _objective(self, review, request, operands):
+        require_trunk(review)
+        contract = review.contract
+        last = review.reviews[-1] if review.reviews else None
+        raw_prior = review.prior_review or (last.out_path if last else None) or request.prior_review
+        raw_plan = contract.plan or request.plan
+        self._paths({**operands, "plan": raw_plan, "prior_review": raw_prior}, review.child_wt)
+        plan = _source(raw_plan, "--plan")
+        session = _session(plan, contract.agy_session_dir or request.agy_session)
+        focus = (request.focus or "").strip()
+        goal = contract.goal.strip()
+        if not (plan or goal or focus):
+            raise BbxError("review", "REVIEW_OBJECTIVE_REQUIRED",
+                           "Standalone review requires --plan or --focus.", exit_code=2)
+        gate = contract.gate or request.gate
+        if not gate or not gate.strip():
+            raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
+        self._gate(gate, review.sandbox_cwd)
+        return last, raw_prior, plan, session, focus, goal, gate
+
+    def _run_turn(self, review, envelope, turn_policy, instructions, schema):
+        prompt = dumps_strict(envelope.to_dict(), ensure_ascii=False, indent=2)
+        with self.occ.create_cow_sandbox(review.sandbox_cwd) as handle:
+            request = TurnRequest(
+                cwd=str(handle.checkout), repo=str(review.child_wt), role="review", sandbox="cow",
+                prompt=prompt, model=turn_policy.model, effort=turn_policy.effort, instructions=instructions,
+                output_schema=schema, multi_agent=envelope.multi_agent,
+            )
+            turn = self.runner.run_turn(request)
+            if not (turn.stop_unconfirmed or turn.pool_exited or turn.start_unknown):
+                handle.mark_stopped()
+            return turn
+
     def run_review(self, request: ReviewRequest) -> ReviewOutcome:
         try:
             turn_policy = resolve_role_turn_policy("review", model=request.model, effort=request.effort)
@@ -121,23 +154,7 @@ class ReviewEngine(ReviewPort):
             self._gate(request.gate, repo)
         started = time.monotonic()
         with self.occ.open_branch_review(repo, request.branch) as review:
-            require_trunk(review)
-            contract = review.contract
-            last = review.reviews[-1] if review.reviews else None
-            raw_prior = review.prior_review or (last.out_path if last else None) or request.prior_review
-            raw_plan = contract.plan or request.plan
-            self._paths({**operands, "plan": raw_plan, "prior_review": raw_prior}, review.child_wt)
-            plan = _source(raw_plan, "--plan")
-            session = _session(plan, contract.agy_session_dir or request.agy_session)
-            focus = (request.focus or "").strip()
-            goal = contract.goal.strip()
-            if not (plan or goal or focus):
-                raise BbxError("review", "REVIEW_OBJECTIVE_REQUIRED",
-                               "Standalone review requires --plan or --focus.", exit_code=2)
-            gate = contract.gate or request.gate
-            if not gate or not gate.strip():
-                raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
-            self._gate(gate, review.sandbox_cwd)
+            last, raw_prior, plan, session, focus, goal, gate = self._objective(review, request, operands)
             receipt = {"repo_head_sha": review.head_sha, "instance_id": review.instance_id,
                        "base_ref": review.base_ref, "base_sha": review.main_base_sha,
                        "main_base_sha": review.main_base_sha}
@@ -145,7 +162,7 @@ class ReviewEngine(ReviewPort):
             if not checks.ok:
                 return ReviewOutcome({**receipt, **checks.to_dict()}, checks.exit_code)
             receipt["preflight_checks"] = checks.to_dict()
-            frozen = bool(contract.plan or (goal and not plan))
+            frozen = bool(review.contract.plan or (goal and not plan))
             digest = _digest(plan, require_content=not goal)
             previous = None
             if last and raw_prior == last.out_path:
@@ -186,12 +203,7 @@ class ReviewEngine(ReviewPort):
             instructions, schema = self._templates(session)
             envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus,
                                       multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)))
-            turn = self.runner.run_turn(TurnRequest(
-                cwd=str(review.sandbox_cwd), repo=str(review.child_wt), role="review", sandbox="cow",
-                prompt=dumps_strict(envelope.to_dict(), ensure_ascii=False, indent=2),
-                model=turn_policy.model, effort=turn_policy.effort, instructions=instructions, output_schema=schema,
-                multi_agent=envelope.multi_agent,
-            ))
+            turn = self._run_turn(review, envelope, turn_policy, instructions, schema)
             event = self.record_turn_event(self.ledger, repo, turn, started)
             receipt.update(ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
                            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),

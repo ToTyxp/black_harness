@@ -1,7 +1,7 @@
 """Freeze Git facts and archive branch review evidence."""
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import os
@@ -218,7 +218,10 @@ def open_branch_review(repo, state, target):
     base_refresh_only = bool(last and last.reviewed_sha == head_sha
                              and last.contract_version == snapshot.contract_version
                              and last.base_ref == base_ref and last.main_base_sha != base_sha)
-    with cow_sandbox_at(child_wt, head_sha, base_sha, base_ref=base_ref) as checkout:
+    with cow_sandbox_at(child_wt, head_sha, base_sha, base_ref=base_ref) as handle, ExitStack() as cleanup:
+        # Only synchronous Git reads and isolated preflight checks use this snapshot.
+        checkout = handle.checkout
+        cleanup.callback(handle.mark_stopped)
         revisions = f"{base_sha}...{head_sha}"
         diff_stat = g.line(checkout, "diff", "--no-ext-diff", "--shortstat", revisions).strip()
         changed = g.diff_paths(checkout, revisions)

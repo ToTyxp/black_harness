@@ -8,7 +8,7 @@ import unittest
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
-from boxes.worktree_occ._rounds import WORKER_HARNESS_INSTRUCTIONS
+from boxes.worktree_occ._worker import WORKER_HARNESS_INSTRUCTIONS
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract

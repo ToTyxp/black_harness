@@ -1,0 +1,139 @@
+"""Validate and publish a single submitted lease."""
+
+from dataclasses import asdict
+
+from contracts.ports.worktree_contract import OPEN_LEASE_STATES
+from vocab import BbxError
+
+from . import _candidate_tree, _delivery, _git as g, _lease_state as leases, _records, _verify
+from ._spec import latest
+
+
+def _load(state, run_id, sid, lease_id):
+    run = state.run(run_id)
+    item = run["slices"][sid]
+    row = item.get("lease")
+    if not row or row["lease_id"] != lease_id:
+        raise BbxError("lease", "LEASE_MISMATCH", sid)
+    leases.require_owner(run, item, lease_id, row["state"])
+    # A terminal receipt can outlive the scope released by a shrink.
+    scope = row["write_scope"] if row["state"] in OPEN_LEASE_STATES else None
+    _records.require_active_branch(state, run["target_ref"], run=run, scope=scope)
+    return run, item, row
+
+
+def _validate(repo, state, run, item, row):
+    sid = item["slice_id"]
+    _records.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
+    leases.require_owner(run, item, row["lease_id"], "SUBMITTED")
+    snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+    if snapshot.contract_version != run["contract_version"]:
+        raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", sid)
+    attempt = latest(item)
+    if (not attempt or not attempt["ok"] or attempt["lease_id"] != row["lease_id"]
+            or attempt["generation"] != row["generation"] or attempt["spec"] != item["spec"]
+            or attempt["budget"]["attempt_id"] != row["attempt_id"]
+            or attempt["base_sha"] != run["base_sha"] or attempt["pinned_oid"] != row["candidate_oid"]
+            or leases.digest(attempt["turn"]["deliverables"]) != row["manifest_sha256"]):
+        raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
+    target = run["target_ref"]
+    tip = g.ref_oid(repo, target)
+    if not tip or not g.ancestor(repo, run["base_sha"], tip):
+        raise BbxError("lease", "BRANCH_CAS_FAILED", target)
+    checkout = _delivery.registered_child(repo, state, target)
+    if not checkout or str(checkout) != run["child_wt"]:
+        raise BbxError("lease", "WORKTREE_MISMATCH", target)
+    _delivery.read_pins(repo, tip, row["read_pins"])
+    return tip, snapshot.contract.protect
+
+
+def _finish(repo, state, run, row, prepared):
+    leases.transition(row, "ABSORBED")
+    _delivery._finish_landing(repo, state, run, prepared)
+    return {"ok": True, **row, "landed_oid": prepared["landed_oid"], "verify": prepared["verify"]}
+
+
+def _recover_landing(repo, state, run, row):
+    """Resolve the WAL before applying today's branch contract to any new publication."""
+    pending = run["pending_landing"]
+    if pending.get("lease_id") != row["lease_id"]:
+        raise BbxError("lease", "LANDING_PENDING", run["run_id"])
+    if (row["state"] != "SUBMITTED"
+            or pending["slice_heads"].get(row["slice_id"]) != pending["landed_oid"]):
+        raise BbxError("lease", "LEASE_MISMATCH", row["slice_id"])
+    if _delivery.reconcile_landing(repo, state, run):
+        return _finish(repo, state, run, row, pending)
+    return None
+
+
+def _absorb(repo, state, lease):
+    run_id, sid, key = lease.run_id, lease.slice_id, lease.lease_id
+    with state.slice_transaction(run_id, sid):
+        run, item, row = _load(state, run_id, sid, key)
+        if leases.projected(row) != lease:
+            raise BbxError("lease", "LEASE_MISMATCH", sid)
+        if run["pending_landing"] and (completed := _recover_landing(repo, state, run, row)):
+            return completed
+        tip, protect = _validate(repo, state, run, item, row)
+        g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
+
+    attempt = latest(item)
+    source = row["candidate_oid"]
+    ref = g.imported_ref(run_id, sid)
+    if g.ref_oid(repo, ref) != source:
+        raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
+    _candidate_tree.audit(repo, run, item, attempt)
+
+    def recheck():
+        current, draft, owned = _load(state, run_id, sid, key)
+        # A host may finish unwinding during verification without changing the candidate.
+        expected = {**item, "host_released": True} if draft.get("host_released") else item
+        if (draft != expected or current["pending_landing"] or current["partial_landed"] != run["partial_landed"]
+                or current["target_ref"] != run["target_ref"] or current["landed"]):
+            raise BbxError("lease", "LEASE_MISMATCH", sid)
+        if _validate(repo, state, current, draft, owned) != (tip, protect):
+            raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
+        if g.ref_oid(repo, ref) != source:
+            raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
+        return current, draft, owned
+
+    try:
+        merged = _delivery._replay(repo, tip, run["base_sha"], source, attempt["spec"]["scope"])
+    except BbxError as exc:
+        if exc.code != "BATCH_CONFLICT":
+            raise
+        with state.slice_transaction(run_id, sid):
+            current, draft, owned = recheck()
+            leases.transition(owned, "ESCALATED", exc.code)
+            draft["reported"] = True
+            leases.save_run(state, current)
+            return {"ok": False, **owned, "reason": exc.code}
+
+    prior = run.get("partial_landed") or {}
+    heads = {**prior.get("slice_heads", {}), sid: merged}
+    prepared = {
+        "lease_id": key, "current_tip": tip, "target_ref": run["target_ref"], "landed_oid": merged,
+        "slice_heads": heads, "partial": len(heads) < len(run["slices"]), "advanced": True,
+        "commit_map": [*prior.get("commit_map", ()), {"slice_id": sid, "source_oid": source, "landed_oid": merged}],
+    }
+    _delivery._check_landing_protection(repo, run, prepared, protect)
+    verified = _verify.verify(repo, merged, attempt["spec"]["verify_cmd"])
+    prepared["verify"] = asdict(verified)
+
+    with state.slice_transaction(run_id, sid):
+        current, draft, owned = recheck()
+
+        if not verified.ok:
+            leases.transition(owned, "ESCALATED", verified.reason)
+            draft["reported"] = True
+            leases.save_run(state, current)
+            return {"ok": False, **owned, "verify": prepared["verify"], "reason": verified.reason}
+
+        def record():
+            current.update(pending_landing=prepared, prepared_oid=merged)
+            leases.save_run(state, current)
+            g.publish_ref(repo, _delivery.prepared_ref(current), merged)
+
+        g.advance(repo, run["target_ref"], tip, merged, verify=((ref, source),), require_checkout=True,
+                  record=record)
+        return _finish(repo, state, current, owned, prepared)

@@ -4,14 +4,14 @@ from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
+from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.primitives.json_strict import dumps_strict
-from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
+from contracts.ports.runner_contract import TurnResult
 from vocab import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
-from . import _records, _lease_state as leases
-from ._spec import _require_run_open, item_for, latest, missing_spec, require_open, slice_base, spec_fields
+from . import _stage, _worker, _records, _lease_state as leases
+from ._spec import item_for, latest, missing_spec, require_open, slice_base
 from ._state import State, directory, write_bytes_atomic
 
 
@@ -94,57 +94,8 @@ def _can_continue_work(previous):
     )
 
 
-_PRIMARY_SOURCE_INSTRUCTIONS = (
-    "First consult any primary-source files explicitly referenced by plan or prior_review "
-    "as strictly read-only references; never modify them or scan unreferenced session logs. "
-    "When prior_review is present, resolve all P0/P1 blocking issues in it within scope.allowed. "
-    "Use repository-relative context_refs to study the source, design the minimal in-scope implementation "
-    "without speculative refactoring, and run focused verification."
-)
-
-
-WORKER_HARNESS_INSTRUCTIONS = (
-    "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
-    f"- {_PRIMARY_SOURCE_INSTRUCTIONS}\n"
-    "- If plan_role is background_only, branch_goal is primary and plan provides context only. "
-    "If plan_role is primary, follow plan. Without a plan, follow branch_goal when present. "
-    "Use intent to narrow the work to this slice.\n"
-    "- Edit only scope.allowed. Never modify scope.protected, .git, .jj or .task-tmp. Keep scratch in $TMPDIR.\n"
-    "- Do not commit, stage or run jj. The host builds a single candidate against base_sha.\n"
-    "- Return JSON with state (completed, blocked or failed), summary, assumptions and deliverables. "
-    "List every intended change relative to base_sha, including prior rounds, as {path, op, from_path} with op add, "
-    "modify, delete or rename. Set from_path to the original path for rename and null otherwise. "
-    "Completed requires a nonempty list. Blocked with [] creates no candidate.\n"
-    "- Run focused smoke checks only. Report external blockers with command and error. "
-    "The host runs verify_cmd on the frozen candidate."
-)
-
-
-def _prompt(run, item, attempt, note, findings):
-    frozen_spec = attempt["spec"]
-    prompt_spec = spec_fields(frozen_spec)
-    if not prompt_spec.get("intent"):
-        prompt_spec.pop("intent", None)
-    contract = run["branch_contract"]
-    if contract["goal"].strip():
-        prompt_spec.pop("goal", None)
-        prompt_spec["branch_goal"] = contract["goal"]
-    if prompt_spec.get("plan"):
-        background = contract["base_ref"] != g.MAIN_REF and "branch_goal" in prompt_spec
-        prompt_spec["plan_role"] = "background_only" if background else "primary"
-    payload = {
-        "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
-        "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
-        "spec_version": attempt["spec_version"], **prompt_spec, "findings": findings or "", "note": note,
-    }
-    if (
-        run["goal"]
-        and not frozen_spec.get("plan")
-        and not frozen_spec.get("goal")
-        and run["goal"] != frozen_spec.get("intent")
-    ):
-        payload["goal"] = run["goal"]
-    return dumps_strict(payload, ensure_ascii=False, indent=2)
+def _pool_lost(turn):
+    return turn["pool_exited"] and turn["pool_instance_id"] and not turn["stop_unconfirmed"]
 
 
 def _turn_data(turn):
@@ -154,6 +105,7 @@ def _turn_data(turn):
             "deliverables": [{k: v for k, v in asdict(entry).items() if v is not None}
                              for entry in turn.deliverables],
             "pool_instance_id": turn.pool_instance_id, "turn_id": turn.turn_id,
+            "stop_unconfirmed": turn.stop_unconfirmed,
             "pool_exited": turn.pool_exited, "start_unknown": turn.start_unknown,
             "reason": turn.reason, "detail": turn.detail,
             "preflight_event_id": turn.preflight_event_id, "metrics": dict(turn.metrics)}
@@ -175,6 +127,20 @@ class SliceRounds:
         self.worker_turn = worker_turn
         self.fence = fence
 
+    @staticmethod
+    def _resume(item, previous, work_retry, resume):
+        work_findings = None
+        if (work_retry and previous and previous["round_id"] != item.get("recast_after_round_id")
+                and resumable_turn_session_id(previous) == item["session_id"]):
+            if (error := previous.get("recovery_error")):
+                raise BbxError(error["phase"], error["code"], error["error"], details={
+                    "round_id": previous["round_id"], "fence_ok": False, "recovery_error": error,
+                })
+            if _can_continue_work(previous):
+                resume = True
+                work_findings = _retry_findings(previous)
+        return resume, work_findings
+
     def _start(self, request: RoundRequest, run, *, resume):
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
         reverify, work_retry = request.reverify, request.work_retry
@@ -193,16 +159,7 @@ class SliceRounds:
             run = state.run(run_id)
             item = item_for(run, sid)
             previous = latest(item)
-        work_findings = None
-        if (work_retry and previous and previous["round_id"] != item.get("recast_after_round_id")
-                and resumable_turn_session_id(previous) == item["session_id"]):
-            if (error := previous.get("recovery_error")):
-                raise BbxError(error["phase"], error["code"], error["error"], details={
-                    "round_id": previous["round_id"], "fence_ok": False, "recovery_error": error,
-                })
-            if _can_continue_work(previous):
-                resume = True
-                work_findings = _retry_findings(previous)
+        resume, work_findings = self._resume(item, previous, work_retry, resume)
         base = slice_base(run, item)
         if reverify and not self._candidate(item, base):
             raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", self._reverify_denial(item, base))
@@ -324,7 +281,7 @@ class SliceRounds:
         row = None
         if attempt.get("lease_id") and attempt.get("owner_pid"):
             # The reporting turn is already parked with its peers. Only its loss evidence may settle.
-            lost = finished and attempt["turn"]["pool_exited"] and attempt["turn"]["pool_instance_id"]
+            lost = finished and _pool_lost(attempt["turn"])
             row = leases.require_owner(run, item, attempt["lease_id"], "UNKNOWN" if lost else "ACTIVE")
             # A new tier reservation supersedes the preceding turn's stop proof.
             if len(attempt.get("attempt_states", {})) > len(previous.get("attempt_states", {})) > 0:
@@ -423,6 +380,10 @@ class SliceRounds:
                 if request.lease_id:
                     leases.require_owner(run, item, request.lease_id)
                 else:
+                    if not reverify and not item["ready"] and item.get("lease", {}).get("state") == "ESCALATED":
+                        leases.require_owner(run, item, item["lease"]["lease_id"], "ESCALATED")
+                        _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+                        jj.prepare_worker(repo, state, run, item, self.fence)
                     leases.prepare_manual(run, item)
             item = item_for(run, sid)
             if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
@@ -431,7 +392,7 @@ class SliceRounds:
                     number = _check_expected_round(item, expect_round)
                     if attempt.get("round_id") != f"r{number}" or attempt.get("pinned_oid") != pending:
                         raise BbxError("round", "ROUND_CONFLICT", f"Pending stage does not match r{number}")
-                staged = self._stage(repo, state, run_id, sid)
+                staged = _stage.stage(repo, state, run_id, sid)
                 return {**attempt, **staged, "resumed_pending_stage": True}
             if not reverify:
                 _worker_policy(request, run, item)
@@ -445,62 +406,22 @@ class SliceRounds:
 
         try:
             result = self._run_attempt(repo, state, run, item, attempt)
-            if result["turn"]["pool_exited"] and result["turn"]["pool_instance_id"]:
+            if _pool_lost(result["turn"]):
                 leases.pool_lost(state, result["turn"]["pool_instance_id"], result["lease_id"])
             with state.slice_transaction(run_id, sid):
                 self._save(state, run_id, sid, result, finished=True)
-                return self._receipt(repo, state, run_id, sid, result, auto_stage)
+                return _stage.receipt(repo, state, run_id, sid, result, auto_stage)
         except BaseException:
             with state.slice_transaction(run_id, sid):
                 self._release_interrupted(state, run_id, sid, attempt)
             raise
-
-    def _turn(self, repo, state, run, item, attempt):
-        def save():
-            with state.slice_transaction(run["run_id"], item["slice_id"]):
-                self._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
-
-        def bind(binding):
-            if (binding.lease_id != attempt["lease_id"] or binding.generation != attempt["generation"]
-                    or not binding.thread_id or not binding.turn_id):
-                raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
-            self.bind_lease(repo, binding, attempt_id=next(reversed(quota.states)))
-
-        quota = _budget.WorkerBudget(repo, attempt, save, self.worker_events)
-        budget = quota.budget
-        try:
-            if attempt.get("reason") == "BUDGET_PARALLEL_EXCEEDED":
-                raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
-            wt, graph = jj.inspect_worker_binding(state, run, item, self.fence)
-            request = TurnRequest(
-                cwd=str(wt), repo=str(repo), graph_dir=str(graph),
-                prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
-                sandbox="worktree", role="worker", model=budget.frozen_model, effort=attempt["effort"],
-                instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
-                session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
-                lease_id=attempt["lease_id"], generation=attempt["generation"],
-                reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
-            )
-            quota.reserve_attempt()
-            try:
-                turn = self.worker_turn(request)
-            except BbxError as exc:
-                turn = TurnResult(False, exc.exit_code, session_id=request.session_id,
-                                  phase=exc.phase, reason=exc.code, detail=str(exc),
-                                  start_unknown=exc.phase not in ("preflight", "budget", "ledger"))
-            except Exception as exc:
-                turn = TurnResult(False, TEMP_FAILURE_EXIT_CODE, session_id=request.session_id,
-                                  reason="TURN_INTERRUPTED", detail=str(exc), can_retry_salvage=True, start_unknown=True)
-        except BbxError as exc:
-            turn = TurnResult(False, exc.exit_code, phase=exc.phase, reason=exc.code, detail=str(exc))
-        return quota.settle(turn)
 
     def _run_attempt(self, repo, state, run, item, attempt):
         reverify = attempt["dispatch_kind"] == "reverify"
         if reverify:
             turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
         else:
-            turn = self._turn(repo, state, run, item, attempt)
+            turn = _worker.dispatch(self, repo, state, run, item, attempt)
         attempt.update(turn=_turn_data(turn), worker_state=turn.worker_state, ok=False, staged=False,
                        head_sha=item["head_sha"], fence_ok=False, delta_commits=[],
                        reason=turn.reason or "WORKER_NOT_COMPLETED")
@@ -549,48 +470,3 @@ class SliceRounds:
                 return
         if attempt["dispatch_kind"] == "reverify":
             raise BbxError("reverify", "NO_COMPLETED_CANDIDATE")
-
-    def _receipt(self, repo, state, run_id, sid, result, auto_stage):
-        if result["ok"] and auto_stage:
-            try:
-                result = {**result, **self._stage(repo, state, run_id, sid)}
-            except BbxError as exc:
-                result = {**result, "ok": False, "staged": False, "reason": exc.code, "stage_error": exc.to_payload()}
-        return {"run_id": run_id, "slice_id": sid, **result}
-
-    def _stage(self, repo, state, run_id, sid):
-        # The caller holds the slice lock. The pending record survives a crash between ref and state writes.
-        run = state.run(run_id)
-        item = item_for(run, sid)
-        if item.get("pending_rebase"):
-            raise BbxError("stage", "REBASE_INTERRUPTED", sid)
-        staged = item["staged_oid"]
-        ref = g.staged_ref(run_id, sid)
-        if staged is None:
-            _require_run_open(run, phase="stage")
-            attempt = latest(item)
-            pending = item["pending_stage"]
-            if not pending:
-                require_open(run, item)
-                if not attempt or not attempt.get("ok"):
-                    raise BbxError("stage", "NO_VERIFIED_ROUND", sid)
-                if attempt["pinned_oid"] != item["head_sha"]:
-                    raise BbxError("stage", "NO_VERIFIED_ROUND", sid)
-                if attempt["spec_version"] != item["spec_version"]:
-                    raise BbxError("stage", "SPEC_VERSION_CONFLICT", sid)
-                pending = attempt["pinned_oid"]
-            if (not attempt.get("ok") or pending != attempt["pinned_oid"] or pending != item["head_sha"]
-                    or attempt["spec_version"] != item["spec_version"]):
-                raise BbxError("stage", "NO_VERIFIED_ROUND", sid)
-            candidate.audit(repo, run, item, attempt)
-            if not item["pending_stage"]:
-                item["pending_stage"] = pending
-                leases.save_run(state, run)
-            g.publish_ref(repo, ref, pending)
-            item.update(staged_oid=pending, staged_round_id=attempt["round_id"], pending_stage=None)
-            leases.save_run(state, run)
-            staged = pending
-        if run["landed"] is None and g.ref_oid(repo, ref) != staged:
-            raise BbxError("stage", "STAGE_SHA_MISMATCH", ref)
-        return {"ok": True, "run_id": run_id, "slice_id": sid, "staged": True, "staged_oid": staged,
-                "staged_ref": ref, "round_id": item["staged_round_id"]}

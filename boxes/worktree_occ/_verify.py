@@ -213,9 +213,11 @@ def verify_checkout(checkout: Path, command: str) -> VerifyResult:
 
 def verify_at(checkout, command, head, base_ref, base_sha) -> VerifyResult:
     try:
-        with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as gate_checkout:
+        with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as handle:
+            gate_checkout = handle.checkout
             main = base_sha if base_ref == g.MAIN_REF else g.ref_oid(gate_checkout, g.MAIN_REF)
             result = _run_check(gate_checkout, command, gate_checkout.parent)
+            handle.mark_stopped()
             try:
                 _check_pinned_checkout(gate_checkout, head, main)
                 if base_ref != g.MAIN_REF and g.ref_oid(gate_checkout, base_ref) != base_sha:

@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from contracts.primitives.runtime_env import resolve_cache_dir
+from contracts.ports.worktree_contract import CowHandle
 from vocab import DELEGATION_WORKTREES_DIR, BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g
@@ -60,8 +61,8 @@ def cow_sandbox(repo):
         main_base_sha = g.ref_oid(repo, g.MAIN_REF)
         if delivery_child and (not g.clean(repo, expected=head_sha) or g.head(repo) != head_sha):
             raise BbxError("exec", "DIRTY_CHILD_WORKTREE", f"Commit or clear pending changes before CoW: {repo}")
-    with cow_sandbox_at(repo, head_sha, main_base_sha) as checkout:
-        yield checkout
+    with cow_sandbox_at(repo, head_sha, main_base_sha) as handle:
+        yield handle
 
 
 @contextmanager
@@ -69,8 +70,18 @@ def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
     """Yield a detached checkout with the supplied HEAD and frozen base."""
     root = resolve_cache_dir("bbx-cow")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="bbx-cow-", dir=root) as scratch:
-        checkout = Path(scratch).resolve() / "work"
+    scratch = Path(tempfile.mkdtemp(prefix="bbx-cow-", dir=root)).resolve()
+    stopped = False
+    closed = False
+
+    def mark_stopped():
+        nonlocal stopped
+        if not stopped and closed:
+            shutil.rmtree(scratch)
+        stopped = True
+
+    checkout = scratch / "work"
+    try:
         checkout.mkdir()
         _clone_objects(repo, head_sha, checkout)
         g.git(checkout, "checkout", "--quiet", "--detach", head_sha)
@@ -86,4 +97,12 @@ def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
                     or g.git(checkout, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--",
                              str(repo), main, check=False).returncode == 0):
                 g.git(checkout, "update-ref", g.MAIN_REF, main)
-        yield checkout
+    except BaseException:
+        shutil.rmtree(scratch)
+        raise
+    try:
+        yield CowHandle(checkout, mark_stopped)
+    finally:
+        closed = True
+        if stopped:
+            shutil.rmtree(scratch)

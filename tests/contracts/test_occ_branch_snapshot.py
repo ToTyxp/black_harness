@@ -249,7 +249,9 @@ class OccBranchSnapshotExam(OccTestBase):
     def test_cow_checkout_has_independent_files_and_objects(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         (self.repo / "base.txt").write_text("local edit\n", encoding="utf-8")
-        with engine.create_cow_sandbox(self.repo) as checkout:
+        with engine.create_cow_sandbox(self.repo) as handle:
+            checkout = handle.checkout
+            handle.mark_stopped()
             self.assertEqual(command(checkout, "rev-parse", "HEAD").stdout.strip(), self.base)
             self.assertEqual((checkout / "base.txt").read_text(encoding="utf-8"), "base\n")
             (checkout / "base.txt").write_text("private\n", encoding="utf-8")
@@ -276,7 +278,9 @@ class OccBranchSnapshotExam(OccTestBase):
         expected = command(child, "diff", "refs/heads/main...HEAD").stdout
         self.assertIn("+delivery change\n", expected)
 
-        with engine.create_cow_sandbox(child) as checkout:
+        with engine.create_cow_sandbox(child) as handle:
+            checkout = handle.checkout
+            handle.mark_stopped()
             self.assertEqual(_git.head(checkout), _git.head(child))
             self.assertEqual(_git.ref_oid(checkout, _git.MAIN_REF), _git.head(self.repo))
             self.assertEqual(command(checkout, "diff", "refs/heads/main...HEAD").stdout, expected)

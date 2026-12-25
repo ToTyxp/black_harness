@@ -5,7 +5,7 @@ import os
 from time import monotonic, time
 
 from contracts.policies.model_policy import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, resolve_role_turn_policy
-from contracts.ports.runner_contract import BudgetEnvelope, TurnResult
+from contracts.ports.runner_contract import BudgetEnvelope, TurnResult, next_attempt_id
 from contracts.ports.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
 from vocab import BbxError
 
@@ -141,7 +141,7 @@ class WorkerBudget(WorkerBudgetPort):
         if previous is not None:
             # A tier retry also proves the preceding attempt ran.
             self.states[previous] = "started"
-            key = f"{key}:{len(self.states) + 1}"
+            key = next_attempt_id(key, len(self.states))
         try:
             if previous is not None or not self.preflight_reserved:
                 preflight(self.events, self.repo, key)
@@ -187,7 +187,7 @@ class WorkerBudget(WorkerBudgetPort):
             if key in turn.started_attempt_ids or started:
                 self.states[key] = "started"
             else:
-                self.states[key] = "unknown" if turn.start_unknown else "unused"
+                self.states[key] = "unknown" if turn.start_unknown or turn.stop_unconfirmed else "unused"
         reserved = list(self.states)
         turn = replace(turn, metrics={
             **turn.metrics, "authorized_attempt_ids": reserved,

@@ -150,11 +150,16 @@ def create_worker(repo, state, run, item, fence, *, rebuilding=False):
         if _records.instance(state, current["target_ref"]) != current["instance_id"]:
             raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", current["target_ref"])
         draft = current["slices"][sid]
-        if not draft["ready"]:
-            timing = _create_workspace(repo, state, current, draft, fence, started, lock_ms)
-            draft.update(ready=True, workspace_timing=timing)
-            leases.save_run(state, current)
-        return draft["workspace_timing"]
+        return prepare_worker(repo, state, current, draft, fence, started, lock_ms)
+
+
+def prepare_worker(repo, state, run, item, fence, started=None, lock_ms=0):
+    """Caller holds the slice transaction for both creation and readiness publication."""
+    if not item["ready"]:
+        timing = _create_workspace(repo, state, run, item, fence, started if started is not None else monotonic(), lock_ms)
+        item.update(ready=True, workspace_timing=timing)
+        leases.save_run(state, run)
+    return item["workspace_timing"]
 
 
 def _create_workspace(repo, state, run, item, fence, started, lock_ms):

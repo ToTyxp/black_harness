@@ -22,7 +22,7 @@ from contracts.policies.review_policy import (
 from contracts.ports.review_contract import ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest
 from contracts.ports.runner_contract import CodexRunnerPort, TurnResult
 from contracts.ports.worktree_contract import (
-    BranchContract, BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, ReviewDiffCheck, VerifyResult,
+    BranchContract, BranchReviewRecord, BranchReviewSnapshot, CowHandle, MergedChildRecord, ReviewDiffCheck, VerifyResult,
     WorktreeOccPort,
 )
 from vocab import BbxError
@@ -56,6 +56,9 @@ class ReviewEngineExam(TestCase):
             "feat/tree", "refs/heads/feat/tree", self.root / "child", self.root / "cow", "instance", 2,
             self.contract, HEAD, BASE, "2 files changed", None, False, changed_files=("a.py", "b.py"),
         )
+
+        self.stopped = Mock()
+        self.occ.create_cow_sandbox.return_value = nullcontext(CowHandle(self.root / "runner", self.stopped))
 
     def archive(self, repo, review, report, *, validate_output, out, agy_session_dir, **metadata):
         path = self.root / "archive.json"
@@ -348,7 +351,7 @@ class ReviewEngineExam(TestCase):
         self.assertEqual(prompt["scope"]["diff_range"], f"{BASE}...{HEAD}")
         turn = self.turn()
         self.assertEqual((turn.role, turn.sandbox, turn.model, turn.effort), ("review", "cow", "custom", "max"))
-        self.assertEqual((turn.cwd, turn.repo), (str(review.sandbox_cwd), str(review.child_wt)))
+        self.assertEqual((turn.cwd, turn.repo), (str(self.root / "runner"), str(review.child_wt)))
         self.assertEqual(turn.prompt.count(str(plan)), 1)
         self.assertIn(str(session), turn.instructions)
         self.assertIn("read only explicitly referenced files", turn.instructions)
@@ -765,16 +768,25 @@ class ReviewEngineExam(TestCase):
         ]
         for text in ["{", '{"verdict":"PASS",' + json.dumps(PASS)[1:], *map(json.dumps, invalid)]:
             with self.subTest(text=text):
+                self.stopped.reset_mock()
                 self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=text)
                 with self.assertRaises(BbxError) as raised:
                     self.run_review()
                 self.assertEqual(raised.exception.code, "INVALID_REVIEW_REPORT")
+                self.stopped.assert_called_once_with()
         self.occ.commit_branch_review.assert_not_called()
         for severity in ("P0", "P1"):
             report = {**BLOCKED, "issues": [{**ISSUE, "severity": severity}]}
             self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(report))
             self.assertEqual(self.run_review()[0]["verdict"], "ISSUES_FOUND")
             self.assertEqual(self.occ.commit_branch_review.call_args.args[2], report)
+
+    def test_uncertain_runner_retains_its_checkout(self):
+        for flag in ("stop_unconfirmed", "pool_exited", "start_unknown"):
+            with self.subTest(flag=flag):
+                self.runner.run_turn.return_value = TurnResult(False, 75, **{flag: True})
+                self.assertEqual(self.run_review()[1], 75)
+                self.stopped.assert_not_called()
 
     def test_turn_failure_records_event_without_archive(self):
         self.runner.run_turn.return_value = TurnResult(False, 9, reason="timeout", preflight_event_id="runner")

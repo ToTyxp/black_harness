@@ -343,22 +343,13 @@ class LeaseAdmissionExam(LeaseKernelBase):
         self.check_error("LEASE_MISMATCH", self.job, ticket.lease_id)
         self.check_error("LEASE_MISMATCH", self.abort, ticket.lease_id, lambda _: StopConfirmation(True))
 
-    def test_wait_allows_host_claim_after_submitter_exit(self):
+    def test_wait_reports_lost_submitter_without_claim_grace_period(self):
         with patch.object(_jj_backend, "require_version"):
             ticket, = self.submit("handoff", spec("one")).tickets
-        key = ticket.lease_id
-
-        def claim(_delay):
-            # Stop immediately after claim so the job outcome is independent of workspace setup.
-            with patch.object(_jj_backend, "create_worker", side_effect=BbxError("job", "SETUP_FAILED")):
-                self.check_error("SETUP_FAILED", self.job, key)
-
         with (patch.object(os, "kill", side_effect=ProcessLookupError),
-              patch("boxes.worktree_occ._leases.sleep", side_effect=claim) as poll):
-            self.assertEqual(self.wait(key)["state"], "UNKNOWN")
-            result = self.engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=5)
-        self.assertEqual((result["state"], result["detail"]), ("ESCALATED", "SETUP_FAILED"))
-        poll.assert_called_once()
+              patch("boxes.worktree_occ._leases.sleep", side_effect=AssertionError("unexpected grace period"))):
+            result = self.engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=5)
+        self.assertEqual((result["state"], result["detail"]), ("UNKNOWN", "JOB_HOST_LOST"))
 
     def test_wait_distinguishes_expired_handoff_from_lost_claimed_host(self):
         with patch.object(_jj_backend, "require_version"):
