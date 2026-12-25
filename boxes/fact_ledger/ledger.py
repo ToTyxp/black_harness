@@ -21,7 +21,7 @@ from vocab import BbxError, EventId
 
 from ._index import WriteIndex, has_reference
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
-from .storage import append_records, daily_files, events_directory, open_regular, read_records
+from .storage import append_record, append_records, daily_files, events_directory, open_regular, read_records
 
 
 def _digest(value: str) -> str:
@@ -133,7 +133,10 @@ class FactLedger:
                     ids.append(record["event_id"])
                     index.stage(name, record)
                 for name, batch in records.items():
-                    append_records(dir_fd, name, batch)
+                    if single:
+                        append_record(dir_fd, name, batch[0])
+                    else:
+                        append_records(dir_fd, name, batch)
                 index.publish()
             return tuple(ids)
         except (OSError, TypeError, ValueError, RecursionError) as exc:

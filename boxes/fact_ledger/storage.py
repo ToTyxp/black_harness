@@ -152,6 +152,10 @@ def sync_record_file(dir_fd: int, name: str) -> None:
     os.fsync(dir_fd)
 
 
+def append_record(dir_fd: int, name: str, record: dict) -> None:
+    append_records(dir_fd, name, (record,))
+
+
 def append_records(dir_fd: int, name: str, records: Sequence[dict]) -> None:
     payload = b"".join(dumps_bytes_strict(record, separators=(",", ":")) + b"\n" for record in records)
     with open_regular(dir_fd, name, os.O_CREAT | os.O_RDWR | os.O_APPEND) as fd:
