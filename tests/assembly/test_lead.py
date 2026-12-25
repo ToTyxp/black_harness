@@ -1,5 +1,6 @@
 """The AGY stream alone never proves delivery."""
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -110,6 +111,26 @@ emit(event="result", result=dict(conversation_id=session, status={status!r}, res
             next_turn = self.dispatch("--conversation", self.session, "--action", "sync", expected=0)
             self.assertEqual(next_turn["review"]["round"], 2)
             self.assertEqual(next_turn["recipient"], self.lead)
+
+        with patch("assembly.bbx_cli.confirm_merge", return_value=True):
+            self._local_bbx(self.runtime, "merge-main", str(self.repo), "feat/topic", self.sha, "--cleanup")
+        self.assertFalse(self.child.exists())
+        directory = self.runtime.config_dir / "leads"
+        keys = sorted(sha256(f"{p}\0{self.snapshot['instance_id']}".encode()).hexdigest()
+                      for p in (self.repo, self.child))
+        files = {directory / (key + suffix) for key in keys for suffix in ("", ".lock")}
+        self.assertEqual(set(directory.iterdir()), files)
+
+        def collect(*args):
+            return self._local_bbx(self.runtime, "gc", str(self.repo), *args)["relay"]["bindings"]
+
+        self.assertEqual(collect("--apply"), [])
+        for path in files:
+            os.utime(path, (1, 1))
+        self.assertEqual(collect(), keys)
+        self.assertEqual(set(directory.iterdir()), files)
+        self.assertEqual(collect("--apply"), keys)
+        self.assertEqual(list(directory.iterdir()), [])
 
     def test_wrong_lock_rejected_before_session_binding(self):
         self.fake(wrong_lock=True)

@@ -117,11 +117,13 @@ class RuntimeContainer:
     def collect_garbage(self, repo: Path, *, apply: bool = False) -> dict[str, Any]:
         inventory = self.occ.gc(repo, apply=apply)
         primary = runtime_env.resolve_primary_worktree(repo)
-        paths = runtime_env.lead_binding_paths(repo, primary)
+        paths = runtime_env.lead_binding_paths(repo, primary) + tuple(map(Path, inventory["historical_worktrees"]))
+        primary_keys = tuple(runtime_env.lead_binding_keys((primary,), identity)[0]
+                             for identity in inventory["sealed_instances"])
         sealed_keys = tuple(key for identity in inventory["sealed_instances"]
                             for key in runtime_env.lead_binding_keys(paths, identity))
         return {**inventory, "runner": self.runner.gc(apply=apply),
-                "relay": self.relay.gc(apply=apply, sealed_keys=sealed_keys)}
+                "relay": self.relay.gc(apply=apply, sealed_keys=sealed_keys, primary_keys=primary_keys)}
 
     def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup: bool,
                    confirm: Callable[[MergeConfirmation], bool]) -> MergeReceipt:

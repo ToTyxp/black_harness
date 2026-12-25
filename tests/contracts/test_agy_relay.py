@@ -81,6 +81,53 @@ class DispatchTests(unittest.TestCase):
         self.relay.gc(apply=True, sealed_keys=[self.path.name])
         self.assertFalse(self.path.exists() or self.lock.exists())
 
+    def test_removed_alias_proves_ownership_without_primary_and_rechecks_under_lock(self):
+        mirror = self.path.with_name("b" * 64)
+        lock = mirror.with_suffix(".lock")
+        lock.touch()
+        os.utime(lock, (1, 1))
+        keys = (self.path.name,)
+
+        def record(primary, members):
+            mirror.write_text(json.dumps(dict(primary_key=primary, binding_keys=members)))
+            os.utime(mirror, (1, 1))
+
+        def collect(apply=False):
+            return self.relay.gc(sealed_keys=keys, primary_keys=keys, apply=apply)["bindings"]
+
+        record(self.path.name, keys)
+        self.assertEqual(collect(True), [])
+        record(self.path.name, [*keys, mirror.name])
+        self.assertEqual(collect(), [mirror.name])
+
+        def replace(path):
+            record("c" * 64, ["c" * 64, mirror.name])
+            return try_lock_existing(path)
+
+        with patch("boxes.agy_relay.try_lock_existing", side_effect=replace):
+            self.assertEqual(collect(True), [])
+        self.assertTrue(mirror.exists() and lock.exists())
+        record(self.path.name, [*keys, mirror.name])
+        self.assertEqual(collect(True), [mirror.name])
+        self.assertFalse(mirror.exists() or lock.exists())
+
+    def test_resume_merges_history_with_four_field_mirror(self):
+        alias = self.repo / "alias"
+        alias.symlink_to(self.repo)
+        raw = self.path.with_name(sha256(f"{alias}\0instance".encode()).hexdigest())
+        core = dict(conversation=str(uuid4()), recipient=str(uuid4()), tier="flash", contract_version=2)
+        raw.write_text(json.dumps(core))
+        history = [self.path.name, "d" * 64]
+        self.path.write_text(json.dumps(dict(core, primary_key=self.path.name, binding_keys=history)))
+
+        def resume(repo, request, conversation, bind):
+            bind(conversation, request["recipient"])
+
+        with patch("boxes.agy_relay._run", side_effect=resume):
+            self.relay.dispatch(alias, self.snapshot, "flash", conversation=core["conversation"], action="sync")
+        self.assertEqual(raw.read_bytes(), self.path.read_bytes())
+        self.assertEqual(json.loads(raw.read_text())["binding_keys"], sorted([*history, raw.name]))
+
     def test_busy_sidecar_precedes_binding_read(self):
         self.path.write_text('{"x":NaN}')
         with file_lock(self.lock), self.assertRaises(BbxError) as busy:
@@ -129,8 +176,10 @@ class DispatchTests(unittest.TestCase):
             yield json.dumps(dict(event="step_update", step_update=step))
             self.assertEqual(self.lock.stat().st_ino, inode)
             self.assertEqual(previous.read(), old)
-            self.assertEqual(json.loads(self.path.read_text()), dict(conversation=session, recipient=recipient,
-                                                                     tier="flash", contract_version=2))
+            keys = sorted(sha256(f"{p}\0instance".encode()).hexdigest() for p in (self.repo, linked, alias))
+            self.assertEqual(json.loads(self.path.read_text()), dict(
+                conversation=session, recipient=recipient, tier="flash", contract_version=2,
+                primary_key=self.path.name, binding_keys=keys))
             with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(BbxError) as busy:
                 pool.submit(self.dispatch).result(timeout=5)
             self.assertEqual(busy.exception.code, "LEAD_BUSY")

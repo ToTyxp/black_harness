@@ -154,14 +154,35 @@ def _cold_files(cutoff: float, *items: Path) -> tuple[Path, ...]:
     return tuple(files)
 
 
-def _collect_binding(path: Path, cutoff: float, apply: bool) -> bool:
+def _history(binding, key, primaries):
+    primary = binding.get("primary_key")
+    keys = binding.get("binding_keys")
+    if (isinstance(primary, str) and primary in primaries and isinstance(keys, list)
+            and key in keys and primary in keys
+            and all(isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) for k in keys)):
+        return keys
+    return ()
+
+
+def _owned_mirror(path, primaries):
+    try:
+        return bool(_history(_read_binding(path), path.name, primaries))
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def _collect_binding(path: Path, cutoff: float, apply: bool, proof: set[str] | None) -> bool:
     lock = path.with_suffix(".lock")
     files = _cold_files(cutoff, path, lock)
-    if not files:
+    if not files or proof is not None and not _owned_mirror(path, proof):
         return False
+
+    def unchanged(items):
+        return files == _cold_files(cutoff, *items) and (proof is None or _owned_mirror(path, proof))
+
     if not apply:
         with try_lock_existing(lock) as state:
-            return state != "busy" and files == _cold_files(cutoff, path, lock)
+            return state != "busy" and unchanged((path, lock))
 
     # A missing sidecar needs an exclusive birth so its own fresh mtime is
     # distinguishable from a concurrent dispatch's lock.
@@ -179,7 +200,7 @@ def _collect_binding(path: Path, cutoff: float, apply: bool) -> bool:
         if created is not None and not os.path.samestat(created, lock.lstat()):
             return False
         check = (path,) if created is not None else (path, lock)
-        if files != _cold_files(cutoff, *check):
+        if not unchanged(check):
             return False
         if path in files:
             path.unlink()
@@ -191,14 +212,24 @@ class AgyRelay(LeadPort):
     def __init__(self, config_dir: Path):
         self.directory = config_dir / "leads"
 
-    def gc(self, *, apply: bool = False, sealed_keys: Sequence[str] = ()) -> dict:
+    def gc(self, *, apply: bool = False, sealed_keys: Sequence[str] = (),
+           primary_keys: Sequence[str] = ()) -> dict:
         collected = []
         if not self.directory.is_symlink() and self.directory.is_dir():
             cutoff = time() - COLD_ARCHIVE_RETENTION_SEC
-            for key in sorted(set(sealed_keys)):
-                if not re.fullmatch(r"[0-9a-f]{64}", key):
-                    raise ValueError("Invalid sealed binding key")
-                if _collect_binding(self.directory / key, cutoff, apply):
+            known, primaries = set(sealed_keys), set(primary_keys)
+            if not primaries <= known:
+                raise ValueError("Unsealed primary binding key")
+            if any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in known):
+                raise ValueError("Invalid sealed binding key")
+            candidates = set()
+            for path in self.directory.iterdir() if known else ():
+                key = path.name.removesuffix(".lock")
+                if key in known or primaries and re.fullmatch(r"[0-9a-f]{64}", path.name):
+                    candidates.add(key)
+            for key in sorted(candidates):
+                proof = None if key in known else primaries
+                if _collect_binding(self.directory / key, cutoff, apply, proof):
                     collected.append(key)
         return {"applied": apply, "bindings": collected}
 
@@ -211,6 +242,8 @@ class AgyRelay(LeadPort):
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             primary = resolve_primary_worktree(repo)
             keys = lead_binding_keys(lead_binding_paths(repo, primary), snapshot.instance_id)
+            primary_key, = lead_binding_keys((primary,), snapshot.instance_id)
+            history = set(keys)
             paths = tuple(self.directory / key for key in keys)
             with ExitStack() as stack:
                 try:
@@ -220,11 +253,14 @@ class AgyRelay(LeadPort):
                     raise BbxError("lead", "LEAD_BUSY", snapshot.target_ref) from exc
                 for path in paths:
                     candidate = _read_binding(path)
+                    history.update(_history(candidate, path.name, {primary_key}))
                     if candidate.get("contract_version") != snapshot.contract_version:
                         continue
-                    if binding and binding != candidate:
+                    session = {field: candidate[field] for field in
+                               ("conversation", "recipient", "tier", "contract_version")}
+                    if binding and binding != session:
                         raise BbxError("lead", "RELAY_SESSION_MISMATCH", "Conflicting relay bindings.")
-                    binding = candidate
+                    binding = session
                 if conversation:
                     if binding.get("conversation") != conversation or binding["tier"] != tier:
                         raise BbxError("lead", "RELAY_SESSION_MISMATCH", snapshot.target_ref)
@@ -235,8 +271,9 @@ class AgyRelay(LeadPort):
                 def bind(session, recipient):
                     binding.update(conversation=session, recipient=recipient, tier=tier,
                                    contract_version=snapshot.contract_version)
+                    record = dict(binding, primary_key=primary_key, binding_keys=sorted(history))
                     for path in paths:
-                        write_json_atomic(path, binding)
+                        write_json_atomic(path, record)
 
                 return _run(repo, request, conversation, bind)
         except BbxError as exc:

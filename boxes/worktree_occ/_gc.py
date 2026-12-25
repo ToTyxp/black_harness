@@ -333,6 +333,10 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
     _refs(repo, owners, selected, {g.ref_oid(repo, name) for name in deputies}, out, apply)
     if not selected:
         out["sealed_instances"] = sorted(merged.keys() - active - changed)
+        # Relay mirrors span branches, including checkouts already removed by cleanup.
+        history = {str(delivery.child_path(state, row["target_ref"])) for row in merged.values()}
+        history.update(run["child_wt"] for run in runs)
+        out["historical_worktrees"] = sorted(history)
         _orphan_graphs(state, groups, active, fence, out, apply)
         _children(repo, state, snapshots, deputies, out, apply)
         _reviews(out, active, apply)
@@ -358,6 +362,7 @@ def collect(repo, fence, callback, apply, instance_ids, config_dir):
              "leases", "archives", "cows", "reviews")
     out = {prefix + kind: [] for kind in kinds for prefix in ("", "removed_")}
     out["sealed_instances"] = []
+    out["historical_worktrees"] = []
     out["warnings"] = []
     out["orphan_ref_buckets"] = dict(active=0, disposed=0, orphan_reachable=0, orphan_unreachable=0)
     directory(state.root)
