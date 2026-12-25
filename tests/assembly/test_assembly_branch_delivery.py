@@ -141,6 +141,28 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
     def test_merge_cleanup_collects_children(self):
         self._deliver_tree(cleanup=True)
 
+    def test_replay_cleanup_collects_sealed_children(self):
+        repo = self.tmp / "replay"
+        head = self.init_repo(repo)
+        args = (str(repo), "--branch", "feat/tree")
+        self.cli("branch", *args, "--goal", "Integrate", "--gate", "true")
+        child = self.cli("branch", str(repo), "--branch", "feat/leaf", "--base", "feat/tree",
+                         "--goal", "Deliver", "--gate", "true")
+        occ = self.runtime.occ
+        self.assertEqual(occ.primary_worktree(Path(child["child_wt"])), repo.resolve())
+        run = occ.batch_init(repo, branch="feat/leaf", run_id="unused", goal="Draft", slices=[
+            {"slice_id": "one", "spec": {"intent": "Edit", "verify_cmd": "true",
+             "scope": {"allowed": ["src/**"], "protected": []}, "context_refs": ["README.md"]}},
+        ])["run"]
+        worker = Path(run["slices"]["one"]["wt_real"])
+        self.cli("merge-branch", str(repo), "feat/leaf", head, "--cleanup")
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
+            self.cli("review", *args)
+        self.cli("merge-main", str(repo), "feat/tree", head)
+        self.assertTrue(worker.exists())
+        self.cli("merge-main", str(repo), "feat/tree", head, "--cleanup")
+        self.assertFalse(worker.exists())
+
     def _deliver_tree(self, cleanup):
         repo = self.tmp / "plan-tree"
         main_sha = self.init_repo(repo)

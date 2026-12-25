@@ -23,12 +23,14 @@
 
 ## 合入与收尾巡检
 
-1. `bbx merge-main <repo> <branch> <verified_sha> --cleanup` 成功后，[总装](../assembly/container.py)按回执实例定向清理，快照匹配时纳入 `merged_children`。稳定且干净的废批也可回收。清理异常记诊断，合入回执仍有效。
-2. 收尾用 `bbx gc <repo>` 干跑。仓库和配置根零 `O_CREAT`，按策略、批次、切片顺序非阻塞探测已有锁，执行 Git 或 jj 检查前释锁。核对 `warnings`、`refs`、`orphan_ref_buckets`、`runner` 与 `relay`，忙锁导致的跳过不能当作零残留。
+1. `bbx merge-main <repo> <branch> <verified_sha> --cleanup` 成功后，[总装](../assembly/container.py)按回执实例定向清理，按主干可达的子支回执 `parent_instance_id` 纳入已合入子支，封存后重放同样适用。稳定且干净的废批可回收克隆，`.recast-*` 归档仅随回执列明的稳定批次回收。清理异常记诊断，合入回执仍有效。
+2. 收尾用 `bbx gc <repo>` 干跑。仓库和配置根零 `O_CREAT`，在策略锁内逐个非阻塞探测并立即释放批次与切片锁，执行 Git 或 jj 检查前释锁。核对 `warnings`、`refs`、`orphan_ref_buckets`、`runner` 与 `relay`，忙锁导致的跳过不能当作零残留。
 3. [回收器](../boxes/worktree_occ/_gc.py)枚举 `refs/bbx/**`。活跃归属、符号引用、未接管且父支活跃的升级草稿归 `active`，已处置且对象匹配归 `disposed`。无主提交按分支或标签是否可达分入 `orphan_reachable` 或 `orphan_unreachable`。后两桶仅全量巡检可收，删除不可达引用前核实无需救回提交。
-4. 人工确认（`force_ask`）后执行 `bbx gc <repo> --apply`。重新盘点并按旧对象 ID 条件删引用，清理失效登记、干净无锁孤立子树、已结清的重建残留和空目录。核对实际删除清单并再次干跑。
+4. 人工确认（`force_ask`）后执行 `bbx gc <repo> --apply`。重新盘点，导入引用核对当前头或重铸记录中来源为 `imported_ref` 的旧头，按实际对象 ID 条件删引用，清理失效登记、干净无锁孤立子树、已结清的重建残留和空目录。核对实际删除清单并再次干跑。
 
-**沙箱检查顺序**。CoW 在 `.staging-cow-*` 内先锁住工作区父目录的 `<scratch>/.cow.lock` 再改名。回收先枚举，再探锁并持有到删除，暂存目录还须超过 60 秒。运行器也先枚举临时目录。随后查询私有 `active_sandboxes`，排除排队、执行及 `DETACHING` 至收割结束的回合，删除前用 `samestat` 复核。池不在线时须池锁和应用持有锁均空闲才可判空，活性未知时两类沙箱全部保留。
+**队长绑定**。派发与回收按主工作树真实路径和实例 ID 生成同一绑定键。仅本仓合入回执已上主干且无活跃占用的实例进入冷绑定回收范围。
+
+**沙箱检查顺序**。CoW 与回合临时目录名含配置根真实路径摘要，仅由同配置的池证明失活，归属不明时保留。CoW 在 `.staging-cow-*` 内先锁住工作区父目录的 `<scratch>/.cow.lock` 再改名。回收先枚举，再探锁并持有到删除，暂存目录还须超过 60 秒。运行器也先枚举临时目录。随后查询私有 `active_sandboxes`，排除排队、执行及 `DETACHING` 至收割结束的回合，删除前用 `samestat` 复核。池不在线时须池锁和应用持有锁均空闲才可判空，活性未知时两类沙箱全部保留。
 
 ## 新增有状态资源的七步准入检查
 

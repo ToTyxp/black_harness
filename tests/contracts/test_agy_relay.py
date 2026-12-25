@@ -28,7 +28,7 @@ class DispatchTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.repo = Path(temp.name)
-        self.relay = AgyRelay(self.repo)
+        self.relay = AgyRelay(self.repo, lambda repo: self.repo)
         self.relay.directory.mkdir()
         self.snapshot = BranchInstanceSnapshot("refs/heads/feat/a", "instance", contract_version=2,
                                                contract=BranchContract(gate="check"), coordinator="codex")
@@ -40,16 +40,20 @@ class DispatchTests(unittest.TestCase):
         return self.relay.dispatch(self.repo, self.snapshot, "flash", conversation=None, action=None)
 
     def test_gc_missing_sidecar_dry_run_and_cold_apply(self):
-        missing = AgyRelay(self.repo / "missing")
+        missing = AgyRelay(self.repo / "missing", Path.resolve)
         missing.gc()
         self.assertFalse(missing.directory.exists())
         self.path.write_text("{}")
         os.utime(self.path, (1, 1))
-        self.assertEqual(self.relay.gc()["bindings"], [self.path.name])
+        foreign = self.path.with_name("a" * 64)
+        foreign.write_text("{}")
+        os.utime(foreign, (1, 1))
+        self.assertEqual(self.relay.gc(sealed_keys=[self.path.name])["bindings"], [self.path.name])
         self.assertFalse(self.lock.exists())
         self.assertTrue(self.path.exists())
-        self.relay.gc(apply=True)
+        self.relay.gc(apply=True, sealed_keys=[self.path.name])
         self.assertFalse(self.path.exists() or self.lock.exists())
+        self.assertTrue(foreign.exists())
 
     def test_gc_skips_hot_and_active_before_lock_and_rechecks_cold(self):
         self.path.write_text("{}")
@@ -57,13 +61,13 @@ class DispatchTests(unittest.TestCase):
         cold = time() - COLD_ARCHIVE_RETENTION_SEC - 1
         with patch("boxes.agy_relay.try_lock_existing") as probe:
             os.utime(self.path, (cold, cold))
-            self.relay.gc(apply=True)
+            self.relay.gc(apply=True, sealed_keys=[self.path.name])
             os.utime(self.lock, (cold, cold))
-            self.relay.gc(active_keys=[self.path.name])
+            self.relay.gc(apply=True)
             probe.assert_not_called()
         with file_lock(self.lock):
-            self.assertEqual(self.relay.gc()["bindings"], [])
-            self.relay.gc(apply=True)
+            self.assertEqual(self.relay.gc(sealed_keys=[self.path.name])["bindings"], [])
+            self.relay.gc(apply=True, sealed_keys=[self.path.name])
         self.assertTrue(self.lock.exists() and self.path.exists())
 
         def refresh(lock):
@@ -71,10 +75,10 @@ class DispatchTests(unittest.TestCase):
             return try_lock_existing(lock)
 
         with patch("boxes.agy_relay.try_lock_existing", side_effect=refresh):
-            self.relay.gc(apply=True)
+            self.relay.gc(apply=True, sealed_keys=[self.path.name])
         self.assertTrue(self.lock.exists() and self.path.exists())
         os.utime(self.path, (cold, cold))
-        self.relay.gc(apply=True)
+        self.relay.gc(apply=True, sealed_keys=[self.path.name])
         self.assertFalse(self.path.exists() or self.lock.exists())
 
     def test_busy_sidecar_precedes_binding_read(self):
@@ -111,7 +115,8 @@ class DispatchTests(unittest.TestCase):
 
         proc.stdout = events()
         with self.path.open() as previous, patch.dict(os.environ, GIT_DIR="bad", GIT_WORK_TREE="bad"):
-            self.assertEqual(self.dispatch().recipient, recipient)
+            reply = self.relay.dispatch(self.repo / "linked", self.snapshot, "flash", conversation=None, action=None)
+            self.assertEqual(reply.recipient, recipient)
         env = popen.call_args.kwargs["env"]
         self.assertFalse(any(key.startswith("GIT_") for key in env))
         self.assertEqual(env["PATH"], os.environ["PATH"])

@@ -12,6 +12,7 @@ from boxes.codex_runner.daemon import Pool
 from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import BudgetEnvelope
 from contracts.primitives.atomic_io import file_lock
+from contracts.primitives.runtime_env import sandbox_prefix
 from tests.contracts._codex_runner_test_base import ContractFakeCodex, LiveRunnerTestBase
 
 
@@ -22,8 +23,13 @@ class SupervisorTests(LiveRunnerTestBase):
         root = self.runner.turn_tmp_root
         self.runner.gc()
         self.assertFalse(root.exists() or self.config.exists())
-        stale = root / "turn-old"
+        stale = root / (sandbox_prefix("turn", self.config) + "old")
         stale.mkdir(parents=True)
+        unknown = root / "turn-old"
+        unknown.mkdir()
+        with patch.object(self.runner, "config_dir", self.path / "other"):
+            self.runner.gc(apply=True)
+        self.assertTrue(stale.exists())
         record = self.config / "turn-stops" / "receipt.json"
         record.parent.mkdir(parents=True)
         record.write_text("{}")
@@ -37,11 +43,11 @@ class SupervisorTests(LiveRunnerTestBase):
         self.assertTrue(stale.exists())
         self.runner.gc(apply=True)
         self.assertFalse(stale.exists())
-        self.assertTrue(record.exists())
+        self.assertTrue(record.exists() and unknown.exists())
 
     def test_gc_snapshots_directories_before_query_and_rechecks_identity(self):
         root = self.runner.turn_tmp_root
-        stale = root / "turn-old"
+        stale = root / (sandbox_prefix("turn", self.config) + "old")
         stale.mkdir(parents=True)
         link = root / "turn-link"
         link.symlink_to(self.repo)

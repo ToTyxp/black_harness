@@ -1,6 +1,7 @@
 """Independent Git CoW copies for diagnostics and review."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import shutil
@@ -10,11 +11,26 @@ import sys
 import tempfile
 
 from contracts.primitives import atomic_io
-from contracts.primitives.runtime_env import resolve_cache_dir
+from contracts.primitives.runtime_env import resolve_cache_dir, resolve_config_dir, sandbox_prefix
 from contracts.ports.worktree_contract import CowHandle
 from vocab import DELEGATION_WORKTREES_DIR, BbxError, CHILD_WORKTREES_DIR
 
 from . import _git as g
+
+
+_config = ContextVar("cow_config", default=None)
+
+
+@contextmanager
+def configured_sandbox(manager, config_dir):
+    """Bind the pool identity during checkout creation, including nested reviews."""
+    with ExitStack() as stack:
+        token = _config.set(config_dir)
+        try:
+            handle = stack.enter_context(manager)
+        finally:
+            _config.reset(token)
+        yield handle
 
 
 def _plain_objects(objects):
@@ -71,7 +87,8 @@ def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
     """Yield a detached checkout with the supplied HEAD and frozen base."""
     root = resolve_cache_dir("bbx-cow")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix=".staging-cow-", dir=root)).resolve()
+    prefix = sandbox_prefix(".staging-cow", _config.get() or resolve_config_dir())
+    staging = Path(tempfile.mkdtemp(prefix=prefix, dir=root)).resolve()
     scratch = staging.with_name("bbx-cow-" + staging.name.removeprefix(".staging-cow-"))
     with atomic_io.file_lock(staging / ".cow.lock", blocking=True):
         os.rename(staging, scratch)

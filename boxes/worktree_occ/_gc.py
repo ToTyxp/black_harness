@@ -9,7 +9,7 @@ from time import time
 
 from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR
 from contracts.primitives.atomic_io import try_lock_existing
-from contracts.primitives.runtime_env import resolve_cache_dir
+from contracts.primitives.runtime_env import resolve_cache_dir, sandbox_prefix
 from vocab import (
     BbxError, CHILD_WORKTREES_DIR, COLD_ARCHIVE_RETENTION_SEC, DELEGATIONS_SUBDIR, DELEGATION_BRANCH_SEP,
     DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, LEASES_SUBDIR, MERGES_SUBDIR, POLICY_LOCK_FILE,
@@ -33,9 +33,10 @@ def _path(out, kind, path, eligible, apply, remove=shutil.rmtree):
         out["removed_" + kind].append(str(path))
 
 
-def _cows(out, callback, apply):
+def _cows(out, callback, apply, config_dir):
     root = resolve_cache_dir("bbx-cow")
-    candidates = _dirs(root, "bbx-cow-*") + _dirs(root, ".staging-cow-*")
+    candidates = [path for kind in ("bbx-cow", ".staging-cow")
+                  for path in _dirs(root, sandbox_prefix(kind, config_dir) + "*")]
     with ExitStack() as locks:
         unlocked = {}
         for path in candidates:
@@ -67,7 +68,7 @@ def _stable(item):
             and not any(item.get(key) for key in ("pending_stage", "pending_rebase", "pending_recast")))
 
 
-def _locks(state, stack, runs):
+def _locks(state, runs):
     bindings = {f"{run['run_id']}__{sid}": run["run_id"] for run in runs for sid in run["slices"]}
     # A held slice can outlive the policy transaction that started it.
     busy = set()
@@ -77,11 +78,11 @@ def _locks(state, stack, runs):
             run_id = path.stem if name == RUN_LOCKS_SUBDIR else bindings.get(path.stem, path.stem.partition("__")[0])
             if run_id in busy:
                 continue
-            status = stack.enter_context(try_lock_existing(path))
-            if status == "busy":
-                busy.add(run_id)
-            elif status == "acquired" and path.lstat().st_size == 0:
-                files.append((run_id, path))
+            with try_lock_existing(path) as status:
+                if status == "busy":
+                    busy.add(run_id)
+                elif status == "acquired" and path.lstat().st_size == 0:
+                    files.append((run_id, path))
     return busy, [(rid, path) for rid, path in files if rid not in busy]
 
 
@@ -146,10 +147,18 @@ def _worker(repo, state, run, item, fence, out, eligible, apply):
     return clean
 
 
+def _imported_heads(item):
+    heads = {item["head_sha"]}
+    heads.update(row["previous_head_sha"] for row in item.get("recasts", ())
+                 if row.get("previous_head_source") == "imported_ref")
+    return heads
+
+
 def _batch(repo, state, run, fence, out, eligible, merge, apply, owners):
     rid = parse_run_id(run["run_id"])
     identity = run["instance_id"]
     stable = eligible and not run["pending_landing"] and all(map(_stable, run["slices"].values()))
+    merged_run = merge is not None and rid in merge["run_ids"]
     cleared = stable
     for sid, item in run["slices"].items():
         ready = stable and _disposed(run, sid, merge)
@@ -159,11 +168,11 @@ def _batch(repo, state, run, fence, out, eligible, merge, apply, owners):
             out["warnings"].append({"slice_id": sid, "detail": str(exc)})
             clean = False
         cleared &= clean
-        disposed = clean or (ready and merge is not None and rid in merge["run_ids"])
-        owners[g.staged_ref(rid, sid)] = identity, item["staged_oid"], disposed
-        owners[g.imported_ref(rid, sid)] = identity, item["head_sha"], disposed
-    owners[delivery.prepared_ref(run)] = identity, delivery.prepared_oid(run), stable and (cleared or bool(merge))
-    if stable and merge:
+        disposed = clean or (ready and merged_run)
+        owners[g.staged_ref(rid, sid)] = identity, (item["staged_oid"],), disposed
+        owners[g.imported_ref(rid, sid)] = identity, _imported_heads(item), disposed
+    owners[delivery.prepared_ref(run)] = identity, (delivery.prepared_oid(run),), stable and (cleared or bool(merge))
+    if stable and merged_run:
         for path in _dirs(state.workspace_root / rid, ".recast-*"):
             _path(out, "archives", path, True, apply)
     return cleared
@@ -200,7 +209,7 @@ def _refs(repo, owners, selected, deputies, out, apply):
             key, expected, disposed = owners[ref]
             if selected and key not in selected:
                 continue
-            bucket = "disposed" if disposed and expected == oid else "active"
+            bucket = "disposed" if disposed and oid in expected else "active"
         elif selected:
             continue
         else:
@@ -299,11 +308,15 @@ def _retain_changed(groups, changed, settled, owners):
 
 def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
     snapshots, active, merged, delegations, before = _ownership(repo, state, runs, busy)
+    if selected:
+        # A sealed trunk may no longer have a branch snapshot on cleanup replay.
+        parents = selected.intersection(merged)
+        selected.update(key for key, row in merged.items() if row.get("parent_instance_id") in parents)
     owners = {}
     for lease in delegations:
         keep = (lease.state == "ACTIVE" or lease.state == "ESCALATED" and not lease.takeover_oid
                 and lease.parent_instance_id in active)
-        owners[_delegations.draft_ref(lease)] = lease.child_instance_id, lease.frozen_draft_sha, not keep
+        owners[_delegations.draft_ref(lease)] = lease.child_instance_id, (lease.frozen_draft_sha,), not keep
     groups = defaultdict(list)
     settled = set()
     for run in runs:
@@ -319,6 +332,7 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
     deputies = _unbound_deputies(repo, snapshots, active)
     _refs(repo, owners, selected, {g.ref_oid(repo, name) for name in deputies}, out, apply)
     if not selected:
+        out["sealed_instances"] = sorted(merged.keys() - active - changed)
         _orphan_graphs(state, groups, active, fence, out, apply)
         _children(repo, state, snapshots, deputies, out, apply)
         _reviews(out, active, apply)
@@ -338,11 +352,12 @@ def _branches(repo, state, out, apply):
     delivery.collect_branch_snapshots(repo, state, out, apply=apply)
 
 
-def collect(repo, fence, callback, apply, instance_ids):
+def collect(repo, fence, callback, apply, instance_ids, config_dir):
     repo, state = g.repository(repo)
     kinds = ("clones", "graphs", "refs", "branches", "children", "directories", "locks",
              "leases", "archives", "cows", "reviews")
     out = {prefix + kind: [] for kind in kinds for prefix in ("", "removed_")}
+    out["sealed_instances"] = []
     out["warnings"] = []
     out["orphan_ref_buckets"] = dict(active=0, disposed=0, orphan_reachable=0, orphan_unreachable=0)
     directory(state.root)
@@ -355,13 +370,12 @@ def collect(repo, fence, callback, apply, instance_ids):
             out["warnings"].append({"detail": "Policy lock busy"})
             return out
         runs = leases.runs(state)
-        with ExitStack() as probes:
-            busy, files = _locks(state, probes, runs)
+        busy, files = _locks(state, runs)
         if not apply:
             stack.close()
             if not instance_ids:
                 _branches(repo, state, out, apply)
         _inventory(repo, state, runs, busy, files, fence, set(instance_ids), out, apply)
     if not instance_ids:
-        _cows(out, callback, apply)
+        _cows(out, callback, apply, config_dir)
     return out

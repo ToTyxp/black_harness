@@ -20,7 +20,7 @@ from contracts.ports.runner_contract import (
 )
 from contracts.ports.worktree_contract import (
     BranchContract, BranchReviewRecord, BranchReviewSnapshot, VerifyResult,
-    BranchInstanceSnapshot, MergeReceipt, MergedChildRecord,
+    MergeReceipt,
     CowHandle, LeaseTicket, SubmitResult, TicketBinding, WorkerEvents, WorktreeOccPort,
 )
 from tests._support.runtime import RuntimeTestBase
@@ -50,35 +50,31 @@ class PortHandoffTests(RuntimeTestBase):
 
     def test_gc_handoffs_and_dry_run_writer_exclusion(self):
         self.assertIs(self.worker["active_cow_paths"], self.runner.active_cow_paths)
-        self.occ.status.return_value = {"branches": [
-            {"instance_id": "live", "coordinator": "codex"},
-            {"instance_id": "other", "coordinator": "agy"},
-        ]}
-        self.occ.gc.return_value = {"refs": []}
+        self.occ.primary_worktree.return_value = self.tmp / "primary"
+        self.occ.gc.return_value = {"refs": [], "sealed_instances": ["sealed"]}
         self.runner.gc.return_value = {"turn_tmp": []}
         self.rt.relay.gc.return_value = {"bindings": []}
-        key = sha256(f"{self.tmp}\0live".encode()).hexdigest()
+        key = sha256(f"{self.tmp.resolve()}/primary\0sealed".encode()).hexdigest()
         with patch("assembly.bbx_cli.occ_writer") as writer:
             result = self._local_bbx(self.rt, "gc", str(self.tmp))
             writer.assert_not_called()
-            self.assertEqual(result, {"ok": True, "refs": [], "runner": {"turn_tmp": []},
+            self.assertEqual(result, {"ok": True, "refs": [], "sealed_instances": ["sealed"],
+                                      "runner": {"turn_tmp": []},
                                       "relay": {"bindings": []}})
             self._local_bbx(self.rt, "gc", str(self.tmp), "--apply")
             writer.assert_called_once_with(self.cfg_dir)
         self.assertEqual(self.occ.gc.call_args_list, [call(self.tmp, apply=a) for a in (False, True)])
         self.assertEqual(self.runner.gc.call_args_list, [call(apply=a) for a in (False, True)])
         self.assertEqual(self.rt.relay.gc.call_args_list,
-                         [call(apply=a, active_keys=(key,)) for a in (False, True)])
+                         [call(apply=a, sealed_keys=(key,)) for a in (False, True)])
 
     def test_merge_cleanup_scopes_collection_and_preserves_success_on_failure(self):
-        child = MergedChildRecord("feat/x--y", "child", "b", "a", "b")
-        self.occ.active_branch.return_value = BranchInstanceSnapshot("feat/x", "parent", merged_children=(child,))
         receipt = MergeReceipt("feat/x", "parent", "a", "b", "b", (), {}, "main", "record")
         self.occ.merge_main.return_value = receipt
         self.occ.gc.side_effect = OSError("busy")
         self.assertIs(self.rt.merge_main(self.tmp, "feat/x", "b", cleanup=True, confirm=bool), receipt)
-        self.occ.gc.assert_called_once_with(self.tmp, apply=True, instance_ids=("parent", "child"))
-        self.rt.cleanup_merged_trunk(self.tmp, replace(receipt, instance_id="new"), self.occ.active_branch.return_value)
+        self.occ.gc.assert_called_once_with(self.tmp, apply=True, instance_ids=("parent",))
+        self.rt.cleanup_merged_trunk(self.tmp, replace(receipt, instance_id="new"))
         self.occ.gc.assert_called_with(self.tmp, apply=True, instance_ids=("new",))
         self.runner.gc.assert_not_called()
         self.rt.relay.gc.assert_not_called()

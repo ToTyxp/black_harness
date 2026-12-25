@@ -1,9 +1,8 @@
 """Run a single branch-bound AGY relay through the public CLI."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -16,7 +15,7 @@ from uuid import UUID
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env
+from contracts.primitives.runtime_env import clean_git_env, lead_binding_key
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
@@ -189,16 +188,17 @@ def _collect_binding(path: Path, cutoff: float, apply: bool) -> bool:
 
 
 class AgyRelay(LeadPort):
-    def __init__(self, config_dir: Path):
+    def __init__(self, config_dir: Path, primary_worktree: Callable[[Path], Path]):
+        self.primary_worktree = primary_worktree
         self.directory = config_dir / "leads"
 
-    def gc(self, *, apply: bool = False, active_keys: Sequence[str] = ()) -> dict:
+    def gc(self, *, apply: bool = False, sealed_keys: Sequence[str] = ()) -> dict:
         collected = []
         if not self.directory.is_symlink() and self.directory.is_dir():
             cutoff = time() - COLD_ARCHIVE_RETENTION_SEC
-            keys = {item.stem for item in self.directory.iterdir()
-                    if re.fullmatch(r"[0-9a-f]{64}(?:\.lock)?", item.name)}
-            for key in sorted(keys.difference(active_keys)):
+            for key in sorted(set(sealed_keys)):
+                if not re.fullmatch(r"[0-9a-f]{64}", key):
+                    raise ValueError("Invalid sealed binding key")
                 if _collect_binding(self.directory / key, cutoff, apply):
                     collected.append(key)
         return {"applied": apply, "bindings": collected}
@@ -207,7 +207,7 @@ class AgyRelay(LeadPort):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():
             raise BbxError("lead", "CODEX_BRANCH_REQUIRED", snapshot.target_ref)
         request = {"bbx_relay": action or "start", "tier": tier, "lock": _lock(repo, snapshot)}
-        key = sha256(f"{repo}\0{snapshot.instance_id}".encode()).hexdigest()
+        key = lead_binding_key(self.primary_worktree(repo), snapshot.instance_id)
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)

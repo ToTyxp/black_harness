@@ -103,6 +103,15 @@ def resolve_config_dir(env: Mapping[str, str] | None = None) -> Path:
     return expand_host_path(runtime_dirs(env)[0], env).resolve()
 
 
+def sandbox_prefix(kind: str, config_dir: Path) -> str:
+    """Partition shared cache entries by canonical pool configuration root."""
+    return f"{kind}-{sha256(os.fsencode(config_dir.resolve())).hexdigest()}-"
+
+
+def lead_binding_key(primary: Path, instance_id: str) -> str:
+    return sha256(f"{primary.resolve()}\0{instance_id}".encode()).hexdigest()
+
+
 def resolve_log_dir(env: Mapping[str, str] | None = None) -> Path:
     return expand_host_path(runtime_dirs(env)[1], env).resolve()
 

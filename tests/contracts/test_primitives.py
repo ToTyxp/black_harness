@@ -14,9 +14,22 @@ from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
     loads_strict,
 )
+from contracts.primitives.runtime_env import lead_binding_key, sandbox_prefix
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from contracts.primitives.source_metrics import collect_hotspot_advisories
 from vocab import BbxError
+
+
+class OwnershipTests(unittest.TestCase):
+    def test_aliases_share_identity_and_distinct_roots_do_not(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            alias = root / "alias"
+            alias.symlink_to(root)
+            self.assertEqual(sandbox_prefix("turn", alias), sandbox_prefix("turn", root))
+            self.assertNotEqual(sandbox_prefix("turn", root / "b"), sandbox_prefix("turn", root))
+            self.assertEqual(lead_binding_key(alias, "one"), lead_binding_key(root, "one"))
+            self.assertNotEqual(lead_binding_key(root / "b", "one"), lead_binding_key(root, "one"))
 
 
 class HotspotTests(unittest.TestCase):

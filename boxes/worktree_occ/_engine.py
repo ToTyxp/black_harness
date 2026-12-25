@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 from uuid import uuid4
 
+from contracts.primitives.runtime_env import resolve_config_dir
 from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.ports.worktree_contract import (
     BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
@@ -46,9 +47,10 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
-        validate_verify_command=None, active_cow_paths=None,
+        validate_verify_command=None, active_cow_paths=None, config_dir: Path | None = None,
     ):
         self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease)
+        self._config_dir = (config_dir or resolve_config_dir()).resolve()
         self._active_cow_paths = active_cow_paths
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
@@ -61,6 +63,9 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract,
                                          reset=reset, base_specified=base_specified, coordinator=coordinator)
 
+    def primary_worktree(self, repo: Path) -> Path:
+        return g.repository(repo)[0]
+
     def active_branch(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
         return delivery.active_branch(repo, state, delivery.child_ref(branch))
@@ -71,7 +76,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
 
     def open_branch_review(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
-        return _review.open_branch_review(repo, state, delivery.child_ref(branch))
+        manager = _review.open_branch_review(repo, state, delivery.child_ref(branch))
+        return clones.configured_sandbox(manager, self._config_dir)
 
     def verify_checkout(self, checkout: Path, command: str) -> VerifyResult:
         return _verify.verify_checkout(checkout, command)
@@ -345,7 +351,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             return False
 
     def gc(self, repo: Path, *, apply: bool = False, instance_ids: Sequence[str] = ()):
-        return _gc.collect(repo, self._fence, self._active_cow_paths, apply, instance_ids)
+        return _gc.collect(repo, self._fence, self._active_cow_paths, apply, instance_ids, self._config_dir)
 
     def create_cow_sandbox(self, repo: Path):
-        return clones.cow_sandbox(repo)
+        return clones.configured_sandbox(clones.cow_sandbox(repo), self._config_dir)

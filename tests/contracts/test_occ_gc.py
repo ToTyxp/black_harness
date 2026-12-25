@@ -43,6 +43,27 @@ class OccGcExam(OccTestBase):
         self.assertEqual(before, set(state.root.rglob("*")))
         self.assertTrue(Path(run["slices"]["one"]["wt_real"]).exists())
 
+    def test_lock_probes_release_previous_descriptor(self):
+        self.init(self.engine, "one")
+        root = self.repo_state.root
+        for index in range(128):
+            (root / f"runs/past{index}.lock").touch()
+            (root / f"slices/past{index}__one.lock").touch()
+        previous = None
+
+        def probe(path):
+            nonlocal previous
+            if path.parent.name in ("runs", "slices"):
+                if previous is not None:
+                    with try_lock_existing(previous) as status:
+                        self.assertNotEqual(status, "busy")
+                previous = path
+            return try_lock_existing(path)
+
+        with patch("boxes.worktree_occ._gc.try_lock_existing", probe):
+            self.assertEqual(len(self.engine.gc(self.repo)["locks"]), 256)
+            self.assertEqual(len(self.engine.gc(self.repo, apply=True)["removed_locks"]), 256)
+
     def test_ref_buckets_and_targeted_cleanup(self):
         run = self.init(self.engine, "one")
         staged = self.run_and_stage(self.engine, "one")
@@ -58,6 +79,7 @@ class OccGcExam(OccTestBase):
             _git.publish_ref(self.repo, "refs/bbx/" + name, oid)
         preview = self.engine.gc(self.repo)
         buckets = {r["ref"]: r["bucket"] for r in preview["refs"]}
+        self.assertEqual(preview["sealed_instances"], [receipt.instance_id])
         self.assertEqual(buckets[live], "active")
         self.assertEqual(buckets[staged["staged_ref"]], "disposed")
         self.assertEqual(buckets["refs/bbx/reachable"], "orphan_reachable")
@@ -79,6 +101,26 @@ class OccGcExam(OccTestBase):
         self.assertEqual(set(self.engine.gc(self.repo, apply=True)["removed_refs"]),
                          {"refs/bbx/lost", "refs/bbx/reachable"})
         self.assertEqual(_git.ref_oid(self.repo, live), other["base_sha"])
+
+    def test_discarded_recasts_keep_archives_and_require_imported_evidence(self):
+        self.init(self.engine, "one")
+        self.init(self.engine, "old", "unknown", run_id="unused")
+        for sid in ("old", "unknown"):
+            self.assertTrue(self.engine.run_slice(self.repo, "unused", sid)["ok"])
+            row = self.engine.recast_slice(self.repo, "unused", sid, reason="reset")
+            self.assertEqual(row["previous_head_source"], "imported_ref")
+        old = _git.imported_ref("unused", "old")
+        unknown = _git.imported_ref("unused", "unknown")
+        self.run_and_stage(self.engine, "one")
+        landed = self.engine.land_batch(self.repo, "batch")
+        self.approve_delivery(self.engine)
+        receipt = self.engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
+        _git.publish_ref(self.repo, unknown, landed["landed_oid"])
+        result = self.engine.gc(self.repo, apply=True, instance_ids=[receipt.instance_id])
+        self.assertIn(old, result["removed_refs"])
+        self.engine.gc(self.repo, apply=True)
+        self.assertEqual(_git.ref_oid(self.repo, unknown), landed["landed_oid"])
+        self.assertTrue(Path(row["archive"]).exists())
 
     def _escalated_draft(self):
         gate = "test -f base.txt"
@@ -140,10 +182,14 @@ class OccGcExam(OccTestBase):
         for active in (None, (str(handle.checkout),)):
             engine.gc(self.repo, apply=True)
             self.assertTrue(path.exists())
-        staging = path.parent / ".staging-cow-old"
+        other = WorktreeOccEngine(self.edit_worker, config_dir=self.home / "other", active_cow_paths=lambda: ())
+        other.gc(self.repo, apply=True)
+        self.assertTrue(path.exists())
+        prefix = path.name.replace("bbx-cow-", ".staging-cow-")
+        staging = path.parent / (prefix + "-old")
         staging.mkdir()
         os.utime(staging, (1, 1))
-        fresh = path.parent / ".staging-cow-new"
+        fresh = path.parent / (prefix + "-new")
         fresh.mkdir()
 
         def snapshot():

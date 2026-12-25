@@ -26,7 +26,7 @@ from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.lead_contract import LeadPort
 from contracts.ports.review_contract import ReviewPort
 from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation, TurnResult
-from contracts.ports.worktree_contract import BranchInstanceSnapshot, MergeConfirmation, MergeReceipt, WorkerEvents
+from contracts.ports.worktree_contract import MergeConfirmation, MergeReceipt, WorkerEvents
 from vocab import HEADS_PREFIX, BbxError, parse_branch_ref, parse_commit_oid
 
 
@@ -116,34 +116,22 @@ class RuntimeContainer:
 
     def collect_garbage(self, repo: Path, *, apply: bool = False) -> dict[str, Any]:
         inventory = self.occ.gc(repo, apply=apply)
-        active_keys = tuple(
-            sha256(f"{repo}\0{branch['instance_id']}".encode()).hexdigest()
-            for branch in self.occ.status(repo)["branches"] if branch["coordinator"] == "codex"
-        )
+        primary = self.occ.primary_worktree(repo)
+        sealed_keys = tuple(runtime_env.lead_binding_key(primary, identity)
+                            for identity in inventory["sealed_instances"])
         return {**inventory, "runner": self.runner.gc(apply=apply),
-                "relay": self.relay.gc(apply=apply, active_keys=active_keys)}
+                "relay": self.relay.gc(apply=apply, sealed_keys=sealed_keys)}
 
     def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup: bool,
                    confirm: Callable[[MergeConfirmation], bool]) -> MergeReceipt:
-        snapshot = None
-        if cleanup:
-            # Cleanup removes the snapshot. A replay may already have sealed the branch.
-            try:
-                snapshot = self.occ.active_branch(repo, branch)
-            except (BbxError, OSError):
-                snapshot = None
         receipt = self.occ.merge_main(repo, branch, verified_sha, cleanup=cleanup, confirm=confirm)
         if cleanup:
-            self.cleanup_merged_trunk(repo, receipt, snapshot)
+            self.cleanup_merged_trunk(repo, receipt)
         return receipt
 
-    def cleanup_merged_trunk(self, repo: Path, receipt: MergeReceipt,
-                             snapshot: BranchInstanceSnapshot | None = None) -> None:
-        instances = [receipt.instance_id]
-        if snapshot and snapshot.instance_id == receipt.instance_id:
-            instances.extend(child.instance_id for child in snapshot.merged_children)
+    def cleanup_merged_trunk(self, repo: Path, receipt: MergeReceipt) -> None:
         try:
-            self.occ.gc(repo, apply=True, instance_ids=tuple(instances))
+            self.occ.gc(repo, apply=True, instance_ids=(receipt.instance_id,))
         except Exception as exc:
             safe_append_event(self.ledger, FactEventInput(
                 "bbx_cli", "other_tool", 1, True, "TOOL_EXEC_ERROR", repo=str(repo),
@@ -359,7 +347,7 @@ def build_runtime(
         ))
 
     occ = WorktreeOccEngine(
-        active_cow_paths=runner.active_cow_paths,
+        config_dir=cfg, active_cow_paths=runner.active_cow_paths,
         worker_turn=lambda request: runner.run_turn(request, request_id=occ.worker_request_id(request)),
         worker_events=WorkerEvents(preflight, partial(record_codex_turn_event, ledger),
                                    partial(record_worker_audit, ledger)),
@@ -375,6 +363,6 @@ def build_runtime(
         log_dir=logs,
         review=ReviewEngine(occ=occ, runner=runner, guard=guard, ledger=ledger,
                             prompts_dir=prompts_dir, record_turn_event=record_codex_turn_event),
-        relay=AgyRelay(cfg),
+        relay=AgyRelay(cfg, occ.primary_worktree),
         hooks_dir=hooks,
     )
