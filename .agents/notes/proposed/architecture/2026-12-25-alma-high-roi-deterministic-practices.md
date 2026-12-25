@@ -1,0 +1,25 @@
+# 吸收 Alma 高性价比确定性工程实践提案
+
+Status: proposed
+
+## Context
+
+对照 MIT 协议开源仓库 `yetone/alma` 的实战防呆原语与线上事故复盘，在坚守 BBX 四层单向拓扑（[架构总览](../../../../docs/architecture.md)）、`ScopeAtom` 排他写所有权、100% 确定性失败闭合守卫、`bbx-observer/` 永久只读与事前门禁/事后治理跨仓解耦（[设计哲学](../../../../docs/philosophy.md)）的前提下，筛选出一组零架构破界的高性价比确定性实践与契约化增强，并一并修复交叉核对中发现的本仓现存接缝漂移。所有同时涉及确定性算法与大模型推理的流程，均在本提案中明确拆分固定算法产出、冻结交接结构与大模型语义推理职责。
+
+## Proposal
+
+建议按两批正交工作单元推进，优先落地零跨盒公开契约扩张的确定性加固与现网漂移修复（Batch A），再按收益评估契约化审查增强与仓外治理借鉴（Batch B）：
+
+1. **跨语言黄金向量表与 `[SUBAGENT_LOCK]` 双端正则对齐（Batch A1 · 100% 确定性）**：修复 Python 守卫 `boxes/security_guard/policy.py`（生产方为 `boxes/agy_relay/__init__.py` 与 `boxes/worktree_occ/_delegations.py`）与 Node 面板 `bbx-observer/traces.mjs` 在多空白 `\s+`、带引号 `branch`/`parent` 剥离以及 `protect` 字符类非贪婪右括号边界上的三处现存正则漂移。借鉴 `alma:postmortem/448` 在 `tests/_support/` 下新增共享 `*.cases.json` 黄金输入输出向量表，由 Python `unittest` 与 `scripts/run_node_tests.mjs` 双端共验（后续可延伸覆盖 `boxes/fact_ledger/projection.py` 与 `bbx-observer/projection.mjs` 异常码映射）。
+2. **验测失败日志双端确定性裁剪与主仓只读校验零松散对象微修（Batch A2 · 100% 确定性）**：借鉴 `alma:electron/tools/outputBudget.ts`，在 `boxes/worktree_occ/_verify.py` 完成 `_log_facts()` 原始全量日志扫描（完整保留零测 `VERIFY_VACUOUS` 拦截与报错路径归因）之后，按 UTF-8 码点安全边界截取 `30% Head + [elided bytes/lines] + 70% Tail` 写入 `VerifyResult.output_tail`，让单次回执同时保留首错堆栈与末尾统计以减少额外排障回合。同时借鉴 `alma:postmortem/481`，将 `boxes/worktree_occ/_review.py` 中 `_child_facts` 的 `diff_paths` 零交集判定移至 `git merge-tree --write-tree` 之前，确保 `commit_branch_review` 主仓回退核验零多余松散对象写入。
+3. **`bbx-observer/` 长驻只读进程增量游标、存在集缓存与全量帧去重（Batch A3 · 100% 确定性）**：与短命钩子进程 [事实账本缓存否决记录](../../rejected/architecture/2026-12-23-fact-ledger-index-cache-and-partial-projection.md) 严格划界，仅针对独立长驻 Node 进程实施三项零写接口优化：① 借鉴 `alma:electron/herdr/agy-session.ts`，在 `bbx-observer/reader.mjs` 按 `(root, file, dev, ino, committedOffset, anchor256)` 维护日账本增量行游标，以末个换行符 `committedOffset` 而非文件总长判无新增，兼容 `boxes/fact_ledger/` 崩溃残尾截断后同尺寸追加，并对缓存事件执行 `Object.freeze`、消费侧浅拷贝防原地污染；② 在 `bbx-observer/traces.mjs` 按会话 ID 缓存不可变首行锁解析结果，仅清理 `brain` 目录中已消失的会话键，避免全量清空导致命中率悬崖；③ 在 `bbx-observer/server.mjs` 的 `publish('repos', ...)` 中对比序列化全量帧与 `latest.get('repos')`，字节未变时跳过向存量 SSE 客户端重复广播，同时保留 `latest` 完整快照供新连接即时重放。
+4. **运行器双盲区死循环熔断与无头 AGY 防后台自更新（Batch A4 · 待热池监督器批次合入后接续 · 确定性熔断 → 队长语义处置）**：借鉴 `alma:electron/repeatedToolCall.ts` 与 `alma:electron/runaway-tool-input.ts`，在 `contracts/ports/runner_contract.py` 或 `model-policy.json` 单一入口定义阈值常量，在 `boxes/codex_runner/turn.py` 中对携带非空字符串 `aggregatedOutput`（剥离时间戳噪音、排除 `None` 无回显轮询）且连续相同 `(sid, cwd, command, exit_code=0, norm_output)` 的成功空转命令触发 `turn_loop_breaker`；并将 `item/agentMessage/delta` 监听扩至 `routed` 子代理线程，每累计 `1 KiB` 检查末尾 `16 KiB` 窗口是否存在周期 `p <= 256` 严格循环子串以即时断流。确定性运行器仅输出 `TurnResult(ok=False, reason="turn_loop_breaker")`，由上游队长语义判断改写切片意图或中止升级。另在核实本机 `agy` CLI 识别的环境变量键名后，于 `boxes/agy_relay/__init__.py` 盒内 `_run()` 注入禁用后台自动更新变量；因仅单盒使用，不进入 `contracts/primitives/runtime_env.py`，遵守 `scripts/checks/check_primitives_ssot.py` 双调用方规则。
+5. **树干审查一手计划确定性句柄核销清单与条目合取结算（Batch B1 · 确定性提取/合取 ↔ 模型语义核证严格划界）**：借鉴 `alma:electron/compaction-identifiers.ts` 与 `alma:electron/tools/harnessGrading.ts`，在 `boxes/review_engine/envelope.py` 构造 `trunk_final` 的 `ReviewEnvelope` 时，由纯确定性扫描函数从一手冻结 `plan` 原件提取反引号包裹的路径、符号名、命令参数与测试标识，与 `changed_files` 做集合差生成结构化待核清单并注入 `preflight_checks`；严守 [树干出口三态集中审查](../../implemented/architecture/2026-12-21-trunk-exit-three-mode-review.md) 与 [设计哲学](../../../../docs/philosophy.md)，不向 `contracts/ports/worktree_contract.py` 的 `BranchReviewSnapshot` 回填工兵局部自报 `assumptions` 以免锚定审查器。审查模型仅负责对清单条目逐项执行语义闭环核证与代码锚定，后续可评估在 `boxes/review_engine/report.py` 由确定性代码校验必核项全覆盖并合取结算 `intent_aligned`。
+6. **单调最坏痕迹摩擦链、确定性仓库分区探针与仓外基准考卷（Batch B2 · 确定性统计/盘点 ↔ 仓外治理审阅）**：① 借鉴 `alma:electron/rearview.ts` 的 `✓ → ? → !` 单调只降不升代数，在只读统计或仓外 `Repo Steward` 聚合 `correlation_id` 与 `lease_id` 生命周期时保留中途 `tier_retry`、`approval_red`、`VERIFY_NONZERO_EXIT` 摩擦痕迹，不因重试最终成功而抹平隐性阻力；② 借鉴 `alma:electron/legion/core.ts` 的构建清单与近 30 天 `git log --name-only` 变更密度确定性分区探针，反哺 `/bbx-init` 仓库盘点；③ 借鉴 `alma:eval/frontierharness` 在主仓外建设冻结检查点加独立代理流量计费日志交叉核验的多切片并发基准集。
+
+## Alternatives considered
+
+- **按 `alma:electron/acp-turn-processes.ts` 对共享 `app_pid` 做前后时间差 `descendants(app_pid) - baseline` 收割子进程**：BBX 单个 `codex app-server` 多路复用最多 16 路并发回合，按时间差集合减法会跨切片 `SIGKILL` 误杀并发兄弟回合的在途测试进程，且热池收尾已接入官方 `thread/backgroundTerminals/clean` 协议清场。未来若隔离实测仍出现残留进程组，只准按单回合唯一沙箱令牌（`turn_tmp` 或只读回合唯一环境变量令牌）精准匹配收割。
+- **在 `bbx-observer/` 引入带 `seq` 的 SSE 增量差分协议、扫描宿主无锁 `.system_generated/subagents/*.json` 或将 `agy usage` 并入 `bbx status --probe`**：增量 SSE 帧会破坏 `bbx-observer/server.mjs` 基于 `latest` 的新连接全量快照秒级重放，而 3 行字节相等去重已零复杂度消除空闲期重复推送；分支队长已被 `boxes/security_guard/host_guard.py` 物理禁派非 `bbx-deputy-lead` 宿主子代理，放开无锁子代理读取会击穿 `bbx-observer/reader.mjs` 仓库归属边界；`bbx status --probe` 是 `<15 ms` 纯本地零外网确定性快检，混入代理联网请求会污染退出码与无 AGY 协调场景。
+- **在工兵或验测环境引入 `rtk` 输出改写包装器，或在 `BranchReviewSnapshot` 混入工兵自报 `assumptions`**：`rtk` 前缀包装器违反封闭命令白名单、遮蔽 `git`、`jj`、`rm` 参数级语法树审计并破坏 `boxes/worktree_occ/_verify.py` 零测防线与失败路径归因；将工兵局部上下文生成的概率性 `assumptions` 注入审查快照违背一手证据原则且易误导审查器漏判。
+- **引入面板写接口、工具大模型评估命令风险、门禁钩子失联默认放行、`jsonrepair` 宽容修补或前置 CI 大模型自动写复盘**：分别直接违背 `bbx-observer/` 永久只读、100% 确定性安全守卫、失败闭合、`json_strict` 源头闭合与事前门禁/事后治理跨仓正交解耦铁律，全部拒收。
