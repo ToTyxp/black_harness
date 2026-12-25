@@ -306,6 +306,26 @@ test('only claimed active leases probe a positive host PID without sending a sig
   assert.deepEqual(probe.mock.calls.map(c => c.arguments), [[10, 0], [12, 0], [11, 0]]);
 });
 
+test('lost shared hosts leave projected UNKNOWN rounds open despite matching ledger events', async t => {
+  const { root, repo, branch, save, event, journal, ts } = fixture(t);
+  t.mock.method(process, 'kill', pid => {
+    if (pid === 10) throw Object.assign(new Error(), { code: 'ESRCH' });
+  });
+  const slices = {}, events = [];
+  for (const [slice_id, job_pid] of [['a', 10], ['b', 10], ['live', 12]]) {
+    events.push({ ...event, event_id: slice_id, duration_ms: 1000,
+      metrics: { policy_id: 'guard:rpc_roles.worker.worktree' } });
+    slices[slice_id] = { reservation: {}, claimed: true, lease: { state: 'ACTIVE', job_pid, slice_id },
+      rounds: [{ turn: { preflight_event_id: slice_id } }] };
+  }
+  save(journal, events.map(row => JSON.stringify(row)).join('\n'));
+  save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: branch.instance_id,
+    planned_slices: Object.keys(slices), slices });
+  const { leases, runs: [run] } = await readStatus(repo);
+  assert.deepEqual(leases.map(row => row.state), ['UNKNOWN', 'UNKNOWN', 'ACTIVE']);
+  assert.deepEqual(run.slices.map(row => row.ended_at), [null, null, ts]);
+});
+
 test('a receipt cannot claim a foreign journal through its display path', async t => {
   const { root, dir, save, branch, ts } = fixture(t);
   const other = join(dir, 'other');

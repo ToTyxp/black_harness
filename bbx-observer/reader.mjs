@@ -163,8 +163,8 @@ function summarizeRun(run, updated, turns) {
   const slices = [], worker_rounds = [], leases = [];
   let staged = 0;
   for (const [slice_id, item] of Object.entries(run.slices)) {
-    const lease = item.lease;
-    if (openLease(lease)) leases.push(projectedLease(lease, item));
+    const lease = item.lease && projectedLease(item.lease, item);
+    if (openLease(lease)) leases.push(lease);
     if (item.staged_oid) staged++;
     const rounds = item.rounds.map((row, index) => {
       const turn = row.turn;
