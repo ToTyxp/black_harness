@@ -1,0 +1,259 @@
+"""Exercise installed entry points across both directions of a dirty rollback."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+from assembly._defaults import STABLE_RELEASES
+from assembly.container import build_runtime
+from boxes.codex_runner._stops import record_stop, record_unstarted
+from boxes.codex_runner.home import write_private
+from contracts.primitives.runtime_env import resolve_pool_socket_path
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
+from tests._support.sandbox import reap_sandbox, sandbox_env
+from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
+from tests.assembly.fixtures import git, ledger_rows
+from tests.contracts._occ_test_base import complete
+
+
+class DirtyRollbackTests(RuntimeTestBase):
+    def paths(self, home):
+        self.releases = home / ".gemini-codex-runs/releases"
+        self.plugins = home / ".gemini/config/plugins"
+        self.runtime_dir = self.plugins / "bbx-runtime"
+        for directory in (self.releases, self.plugins):
+            directory.mkdir(parents=True)
+
+    def publish(self, option, sha, *, reject=False):
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts/publish-release.sh"), "--releases-dir", str(self.releases),
+             "--plugins-dir", str(self.plugins), option, sha],
+            cwd=self.tmp, capture_output=True, text=True, timeout=90,
+        )
+        self.assertEqual(proc.returncode, int(reject), proc.stderr)
+        if reject:
+            self.assertIn(f"{sha} is not in STABLE_RELEASES", proc.stderr)
+        else:
+            self.assertEqual((self.releases / "current").resolve(), self.releases / sha)
+            self.assertEqual(self.runtime_dir.resolve(), self.releases / sha / "bbx-runtime")
+
+    def test_refuse_unlisted_before_git_export(self):
+        self.paths(self.home)
+        old = self.releases / "existing"
+        old.mkdir()
+        current = self.releases / "current"
+        current.symlink_to(old.name)
+        unlisted = "a" * 40
+        self.assertNotIn(unlisted, STABLE_RELEASES)
+        self.publish("--rollback", unlisted, reject=True)
+        self.assertEqual(current.readlink(), Path(old.name))
+        self.assertFalse((self.releases / unlisted).exists())
+
+    def cli(self, command, *args, error=False):
+        proc = subprocess.run(
+            [sys.executable, "-B", str(self.runtime_dir / "bin/bbx"), command, str(self.repo), *args],
+            cwd=self.runtime_dir, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode != 0, error, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def local(self, *args):
+        return self._local_bbx(self.runtime, *args)
+
+    def submit_and_wait(self, branch, name, verify):
+        def worker(request, *, request_id=None):
+            (Path(request.cwd) / name).write_text("delivered\n")
+            return complete(request, name)
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
+            return self._submit_wait(str(self.repo), "--branch", branch, "--request-id", name, "--allow", name,
+                                     "--intent", f"Deliver {name}", "--verify-cmd", verify,
+                                     expected_code=int(verify == "false"))
+
+    def interrupted(self, request, *, request_id=None):
+        attempt = request.budget.attempt_id
+        binding = PoolBinding("pool", "thread", "turn", request.lease_id, request.generation)
+        request.on_pool_binding(binding)
+        request.confirm_start(attempt)
+        record_stop(self.cfg, request_id, attempt, binding)
+        return TurnResult(False, 75, reason="pool_unavailable", started_attempt_ids=(attempt,),
+                          stop_unconfirmed=True)
+
+    def seed(self):
+        branch = "feat/done"
+        repo = str(self.repo)
+        self.local("branch", repo, "--branch", branch, "--goal", "Deliver done", "--gate", "true")
+        sha = self.submit_and_wait(branch, "done", "true")["landed_oid"]
+        review_for_merge(self, self.repo, branch, sha)
+        merged = self.local("merge-main", repo, branch, sha)
+        state = self.repo / ".git/bbx"
+        tombstone, = (state / "merges").glob("*.json")
+        self.tombstones = {p: p.read_bytes() for p in (tombstone, tombstone.with_suffix(".history"))}
+        self.merge_args = dict(repo=str(self.repo), branch=branch, verified_sha=sha)
+        self.merge_id = merged["preflight_event_id"]
+
+        self.branch = "feat/open"
+        self.local("branch", repo, "--branch", self.branch, "--goal", "Recover work", "--gate", "true")
+        failed = self.submit_and_wait(self.branch, "failed", "false")
+        self.assertEqual(failed["state"], "ESCALATED")
+        self.failed_run = failed["run_id"]
+        self.args = ("--branch", self.branch, "--request-id", "lost", "--allow", "lost",
+                     "--verify-cmd", "true", "--intent", "Deliver lost")
+        with patch("assembly.bbx_cli.launch_jobs") as launch:
+            result = self.local("submit", repo, *self.args)
+        receipt = launch.call_args.args[-1]
+        self.runtime.occ.handoff_camp(self.repo, receipt, job_pid=os.getpid())
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.interrupted):
+            self.runtime.occ.run_camp(self.repo, receipt)
+        self.ticket, = result["tickets"]
+        run = json.loads((state / "runs" / (result["run_id"] + ".json")).read_bytes())
+        self.assertGreater(run["camp_pid"], 0)
+        self.assertTrue(run["camp_started"])
+        item = run["slices"]["s1"]
+        self.assertIs(item["host_released"], True)
+        lease = item["lease"]
+        self.assertEqual(lease["state"], "UNKNOWN")
+        keys = ("request_id", "attempt_id", "lease_id", "generation", "pool_instance_id", "thread_id", "turn_id")
+        proof = {key: lease[key] for key in keys}
+        self.assertTrue(all(proof.values()))
+        stops = self.cfg / "turn-stops"
+        self.assertIn(proof, [json.loads(p.read_bytes()) for p in stops.glob("*.json")])
+        identity = AttemptIdentity("queued", "unused", "withdrawn", 1)
+        record_unstarted(self.cfg, identity, lease["pool_instance_id"])
+        self.proofs = {p: p.read_bytes() for p in stops.glob("*.json")}
+        refund = self.runtime.runner.recorded_stop(identity.request_id, identity.attempt_id, identity.lease_id,
+                                                   identity.generation, lease["pool_instance_id"], None, None)
+        self.assertTrue(refund.proves_unstarted(identity))
+        observer = dict(socket_path=str(resolve_pool_socket_path(self.cfg)), token="test")
+        write_private(self.cfg / "pool-observer.json", json.dumps(observer).encode())
+        self.assertEqual((self.cfg / "pool-observer.json").stat().st_mode & 0o777, 0o600)
+
+    def test_stable_round_trip(self):
+        self.assertTrue(STABLE_RELEASES)
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        head = git(REPO_ROOT, "rev-parse", "HEAD").stdout.strip()
+        for stable in STABLE_RELEASES:
+            with self.subTest(stable=stable):
+                root = self.tmp / stable
+                root.mkdir()
+                with patch.dict(os.environ, sandbox_env(root), clear=True):
+                    self.paths(root / "home")
+                    self.cfg, self.logs = root / "cfg", root / "logs"
+                    self.runtime = build_runtime(config_dir=self.cfg, log_dir=self.logs)
+                    self.repo = root / "repo"
+                    self.init_repo(self.repo)
+                    try:
+                        self.round_trip(head, stable)
+                    finally:
+                        reap_sandbox(root)
+
+    def round_trip(self, head, stable):
+        self.publish("--target-sha", head)
+        self.seed()
+        self.transcript = self.repo.parent / "transcript.jsonl"
+        self.response(0)
+        self.hooks()
+        self.check_keys(1)
+        events = self.logs / "events"
+        before = {p: p.read_bytes() for p in events.glob(".*.jsonl.keys-v2")}
+        self.assertTrue(before)
+        self.assertFalse((self.releases / stable).exists())
+        self.publish("--rollback", stable)
+        self.recover()
+        self.response(1)
+        rows = ledger_rows(self.logs)
+        self.hooks()
+        self.assertEqual(len(ledger_rows(self.logs)), len(rows) + 1)
+        self.check_keys(2)
+        self.check_index(events, "keys-v1", "ids")
+        for path, data in before.items():
+            self.assertEqual(path.read_bytes(), data)
+
+        stale = self.releases / ("b" * 40)
+        stale.mkdir()
+        self.publish("--target-sha", head)
+        snapshots = {p.name for p in self.releases.iterdir() if p.is_dir() and not p.is_symlink()}
+        self.assertEqual(snapshots, {head, stable})
+        rows = ledger_rows(self.logs)
+        self.hooks()
+        self.assertEqual(ledger_rows(self.logs), rows)
+        self.check_keys(2)
+        self.check_index(events, "keys-v2", "keys")
+        self.collect()
+
+    def check_index(self, events, suffix, domain):
+        for daily in events.glob("*.jsonl"):
+            sidecar = events / f".{daily.name}.{suffix}"
+            checksum, payload = sidecar.read_bytes().split(b"\n", 1)
+            self.assertEqual(checksum.decode(), sha256(payload).hexdigest())
+            index = json.loads(payload)
+            self.assertEqual(index["offset"], daily.stat().st_size)
+            for row in map(json.loads, daily.read_bytes().splitlines()):
+                if "idempotency_key" in row:
+                    self.assertEqual(index[domain][row["idempotency_key"]], row["event_id"])
+
+    def recover(self):
+        status = self.cli("status")
+        self.assertEqual(status["total_runs"], 3)
+        self.assertEqual(status["merges"][0]["verified_sha"], self.merge_args["verified_sha"])
+        leases = {row["lease_id"]: row["state"] for branch in status["branches"] for row in branch["open_leases"]}
+        lease_id = self.ticket["lease_id"]
+        self.assertEqual(leases[lease_id], "UNKNOWN")
+        failed = self.cli("status", self.failed_run)["run"]
+        self.assertEqual(failed["slices"]["s1"]["lease"]["state"], "ESCALATED")
+        aborted = self.cli("abort", "--branch", self.branch, "--lease-id", lease_id)
+        self.assertEqual(aborted["state"], "ABORTED")
+        replay = self.cli("submit", *self.args)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["tickets"], [self.ticket])
+        conflict = self.cli("submit", *self.args[:-1], "Different intent", error=True)
+        self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+
+    def response(self, step):
+        with self.transcript.open("a", encoding="utf-8") as stream:
+            print(json.dumps(dict(type="PLANNER_RESPONSE", step_index=step, created_at="2026-12-15T01:15:07Z")),
+                  file=stream)
+
+    def hook(self, event, **fields):
+        payload = dict(conversationId="rollback-test", cwd=str(self.repo), workspace=str(self.repo),
+                       transcriptPath=str(self.transcript), artifactDirectoryPath=str(self.repo.parent), **fields)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(self.runtime_dir / "runtime/runtime_hook.py"), "--event", event],
+            input=json.dumps(payload), text=True, capture_output=True, timeout=15, cwd=self.runtime_dir,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def hooks(self):
+        self.hook("Stop", lastUserInput="/plan")
+        self.hook("PostToolUse", toolCall=dict(name="bbx-runtime_bbx_bbx_merge_main", args=self.merge_args))
+        error = dict(ok=False, truncated=True, exit_code=19, preflight_event_id=self.merge_id)
+        self.hook("PostToolUse", toolCall=dict(name="bbx-runtime_bbx_bbx_exec", args=dict(repo=str(self.repo))),
+                  toolResult=dict(isError=True, content=[dict(type="text", text=json.dumps(error))]))
+
+    def check_keys(self, count):
+        rows = ledger_rows(self.logs)
+        refs = [r["preflight_event_id"] for r in rows if "preflight_event_id" in r]
+        for prefix in ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_"):
+            self.assertEqual(sum(ref.startswith(prefix) for ref in refs), 1, prefix)
+        keys = [r["idempotency_key"] for r in rows if "idempotency_key" in r]
+        for phase in ("reserve", "finish"):
+            self.assertEqual(keys.count(f"{self.ticket['attempt_id']}:{phase}"), 1)
+        responses = [r["idempotency_key"] for r in rows if r["action"] == "agy_response"]
+        self.assertEqual(len(responses), count)
+        self.assertEqual(len(set(responses)), count)
+
+    def collect(self):
+        ref = "refs/bbx/rollback/orphan"
+        git(self.repo, "update-ref", ref, "HEAD")
+        dry = self.cli("gc")
+        self.assertIn(ref, [r["ref"] for r in dry["refs"] if r["reclaimable"]])
+        git(self.repo, "show-ref", "--verify", ref)
+        self.assertIn(ref, self.cli("gc", "--apply")["removed_refs"])
+        self.assertEqual(git(self.repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode, 1)
+        for path, data in (self.proofs | self.tombstones).items():
+            self.assertEqual(path.read_bytes(), data)
