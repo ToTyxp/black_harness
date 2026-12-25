@@ -1,6 +1,7 @@
 """Multiplex Codex JSON-RPC over one app-server subprocess."""
 
 import asyncio
+from collections import deque
 from itertools import count
 from pathlib import Path
 import time
@@ -52,6 +53,36 @@ def turn_id(params: dict) -> str | None:
 TERMINAL = ("completed", "failed", "interrupted")
 
 
+def _covers_dispatches(exclusions: list[frozenset[str]], terminals: list[str]) -> bool:
+    """Find a distinct eligible terminal for every dispatch by augmenting paths."""
+    if len(terminals) < len(exclusions):
+        return False
+    owner = {}
+
+    def augment(start: int) -> bool:
+        queue = deque([(start, None)])
+        previous = {}
+        while queue:
+            index, incoming = queue.popleft()
+            for tid in terminals:
+                if tid in exclusions[index] or tid in previous:
+                    continue
+                previous[tid] = index, incoming
+                if tid in owner:
+                    queue.append((owner[tid], tid))
+                    continue
+                # Walk back from the free terminal, moving each prior match.
+                free = tid
+                while free is not None:
+                    dispatch, incoming = previous[free]
+                    owner[free] = dispatch
+                    free = incoming
+                return True
+        return False
+
+    return all(augment(start) for start in range(len(exclusions)))
+
+
 class TurnRoute:
     def __init__(self) -> None:
         self.queue = asyncio.Queue()
@@ -60,9 +91,9 @@ class TurnRoute:
         self.completion = asyncio.Event()
         self.children = set()
         self.spawned = set()
-        self.early_terminal = set()
+        self.exclusions: dict[str, list[frozenset[str]]] = {}
         self.dispatches = set()
-        self.pending = {}
+        self.pending = set()
         self.detaching = False
         self.revision = 0
 
@@ -77,15 +108,20 @@ class TurnRoute:
         if item["tool"] == "spawnAgent":
             # rootTurnId can route the initial turn before the spawn item.
             self.spawned.add(sid)
-            if sid in self.early_terminal:
-                self.early_terminal.remove(sid)
-            else:
-                self.pending.setdefault(sid, []).insert(0, set())
+            excluded = frozenset()
         else:
-            running = {tid for thread, tid in self.active if thread == sid}
-            self.pending.setdefault(sid, []).append(running)
+            excluded = frozenset(tid for thread, tid in self.active | self.completed if thread == sid)
+        self.exclusions.setdefault(sid, []).append(excluded)
+        self.pending.add(sid)
+        self._rematch(sid)
         self.revision += 1
         self.completion.set()
+
+    def _rematch(self, sid: str) -> None:
+        if sid in self.pending:
+            terminals = sorted(tid for thread, tid in self.completed if thread == sid)
+            if _covers_dispatches(self.exclusions[sid], terminals):
+                self.pending.remove(sid)
 
     def finished(self, sid: str, tid: str) -> None:
         pair = sid, tid
@@ -93,12 +129,7 @@ class TurnRoute:
             return
         self.active.discard(pair)
         self.completed.add(pair)
-        if (pending := self.pending.get(sid)) and tid not in pending[0]:
-            pending.pop(0)
-            if not pending:
-                del self.pending[sid]
-        elif sid in self.children and sid not in self.spawned:
-            self.early_terminal.add(sid)
+        self._rematch(sid)
         self.completion.set()
 
     def started(self, sid: str, turn: str | None) -> None:

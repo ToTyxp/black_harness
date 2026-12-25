@@ -19,8 +19,8 @@ async def _inspect(turn, sid):
     rows = page.get("data")
     if not isinstance(rows, list):
         return False
-    # A spawned thread starts at this root. Match its turns in dispatch order.
-    for row in reversed(rows):
+    # A spawned thread starts at this root. TurnRoute matches evidence across the whole thread.
+    for row in rows:
         if not isinstance(row, dict) or not isinstance(tid := row.get("id"), str) or not tid:
             return False
         pair = sid, tid

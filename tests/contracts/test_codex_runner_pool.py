@@ -53,6 +53,48 @@ class SupervisorTests(LiveRunnerTestBase):
     def test_spawn_seen_only_in_list_cannot_confirm_queued_input(self):
         self._check_send_input(list_only=True)
 
+    def test_list_rematches_spawn_after_send_input_completes_first(self):
+        start = ContractFakeCodex.start_turn
+
+        def dispatch(server, method, rid, params):
+            start(server, method, rid, params)
+            server.root = self.log("turn/start")[-1]["turnId"]
+            for tool, event, tid in (("spawnAgent", "turn/started", "z-first"),
+                                     ("sendInput", "turn/completed", "a-second")):
+                item = dict(type="collabAgentToolCall", id=tool, tool=tool, receiverThreadIds=["child"])
+                server.notice("item/completed", threadId=params["threadId"], item=item)
+                status = "completed" if event == "turn/completed" else "inProgress"
+                server.notice(event, threadId="child", turn=dict(id=tid, rootTurnId=server.root, status=status))
+
+        def inspect(server, method, rid, params):
+            rows = []
+            if params["threadId"] == "child":
+                rows = [dict(id=tid, rootTurnId=server.root, status="completed")
+                        for tid in ("a-second", "z-first")]
+            server.reply(rid, {"data": rows})
+
+        with (patch.object(ContractFakeCodex, "start_turn", dispatch),
+              patch.object(ContractFakeCodex, "turn_list", inspect)):
+            result = self.runner.run_turn(replace(self.request, multi_agent=True))
+        self.assertTrue(result.ok)
+        self.assertFalse(result.stop_unconfirmed)
+        self.assertEqual({row["threadId"] for row in self.log("thread/unsubscribe")},
+                         {"child", result.session_id})
+        self.assertEqual(self.runner.read_pool_live_status().active_turns, 0)
+
+    def test_queued_inputs_cannot_share_one_new_terminal_or_reuse_known_turns(self):
+        route = TurnRoute()
+        route.dispatched("child", "parent", dict(id="spawn", tool="spawnAgent"))
+        route.finished("child", "old")
+        route.started("child", "running")
+        for item_id in ("one", "two"):
+            route.dispatched("child", "parent", dict(id=item_id, tool="sendInput"))
+        for tid in ("new", "running", "old", "new"):
+            route.finished("child", tid)
+        self.assertIn("child", route.pending)
+        route.finished("child", "another")
+        self.assertFalse(route.pending)
+
     def test_early_child_terminal_counts_only_for_spawn(self):
         app = AppServer()
         route = app.routes["parent"] = TurnRoute()
