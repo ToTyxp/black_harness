@@ -50,11 +50,10 @@ class PortHandoffTests(RuntimeTestBase):
 
     def test_gc_handoffs_and_dry_run_writer_exclusion(self):
         self.assertIs(self.worker["active_cow_paths"], self.runner.active_cow_paths)
-        self.occ.primary_worktree.return_value = self.tmp / "primary"
         self.occ.gc.return_value = {"refs": [], "sealed_instances": ["sealed"]}
         self.runner.gc.return_value = {"turn_tmp": []}
         self.rt.relay.gc.return_value = {"bindings": []}
-        key = sha256(f"{self.tmp.resolve()}/primary\0sealed".encode()).hexdigest()
+        key = sha256(f"{self.tmp.resolve()}\0sealed".encode()).hexdigest()
         with patch("assembly.bbx_cli.occ_writer") as writer:
             result = self._local_bbx(self.rt, "gc", str(self.tmp))
             writer.assert_not_called()

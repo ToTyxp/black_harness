@@ -116,7 +116,7 @@ class RuntimeContainer:
 
     def collect_garbage(self, repo: Path, *, apply: bool = False) -> dict[str, Any]:
         inventory = self.occ.gc(repo, apply=apply)
-        primary = self.occ.primary_worktree(repo)
+        primary = runtime_env.resolve_primary_worktree(repo)
         sealed_keys = tuple(runtime_env.lead_binding_key(primary, identity)
                             for identity in inventory["sealed_instances"])
         return {**inventory, "runner": self.runner.gc(apply=apply),
@@ -363,6 +363,6 @@ def build_runtime(
         log_dir=logs,
         review=ReviewEngine(occ=occ, runner=runner, guard=guard, ledger=ledger,
                             prompts_dir=prompts_dir, record_turn_event=record_codex_turn_event),
-        relay=AgyRelay(cfg, occ.primary_worktree),
+        relay=AgyRelay(cfg),
         hooks_dir=hooks,
     )

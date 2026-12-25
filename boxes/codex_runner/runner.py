@@ -158,9 +158,10 @@ class CodexRunner:
 
     def gc(self, *, apply: bool = False) -> dict:
         root = expand_host_path(self.turn_tmp_root)
+        prefix = sandbox_prefix("turn", self.config_dir)
         candidates = {}
         if not root.is_symlink() and root.is_dir():
-            for path in root.resolve().glob(sandbox_prefix("turn", self.config_dir) + "*"):
+            for path in root.resolve().glob("turn-*"):
                 try:
                     info = path.lstat()
                 except FileNotFoundError:
@@ -172,7 +173,7 @@ class CodexRunner:
         active = {tmp for _, tmp in live or ()}
         reclaimable, retained = [], []
         for path, info in sorted(candidates.items()):
-            if live is None or str(path) in active:
+            if not path.name.startswith(prefix) or live is None or str(path) in active:
                 retained.append(str(path))
                 continue
             if apply:
@@ -403,11 +404,10 @@ class CodexRunner:
     def _resolve_sandbox(self, turn: dict, codex: str) -> TurnSandboxPolicy:
         if self.sandbox_resolver is None:
             raise ValueError("Missing Codex sandbox resolver")
-        token = secrets.token_hex(16)
+        token = sandbox_prefix("turn", self.config_dir).removeprefix("turn-") + secrets.token_hex(16)
         temporary = None
         if get_guard_policy().sandboxes[turn["sandbox"]].private_tmp:
-            temporary = str(expand_host_path(self.turn_tmp_root).resolve() /
-                            (sandbox_prefix("turn", self.config_dir) + token))
+            temporary = str(expand_host_path(self.turn_tmp_root).resolve() / f"turn-{token}")
         request = TurnSandboxRequest(
             role=turn["role"], sandbox=turn["sandbox"], cwd=turn["cwd"], repo=turn["repo"],
             config_dir=str(self.config_dir), graph_dir=turn["graph_dir"], turn_tmp=temporary,

@@ -1,7 +1,7 @@
 """Run a single branch-bound AGY relay through the public CLI."""
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -15,7 +15,7 @@ from uuid import UUID
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, lead_binding_key
+from contracts.primitives.runtime_env import clean_git_env, lead_binding_key, resolve_primary_worktree
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
@@ -188,8 +188,7 @@ def _collect_binding(path: Path, cutoff: float, apply: bool) -> bool:
 
 
 class AgyRelay(LeadPort):
-    def __init__(self, config_dir: Path, primary_worktree: Callable[[Path], Path]):
-        self.primary_worktree = primary_worktree
+    def __init__(self, config_dir: Path):
         self.directory = config_dir / "leads"
 
     def gc(self, *, apply: bool = False, sealed_keys: Sequence[str] = ()) -> dict:
@@ -207,7 +206,7 @@ class AgyRelay(LeadPort):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():
             raise BbxError("lead", "CODEX_BRANCH_REQUIRED", snapshot.target_ref)
         request = {"bbx_relay": action or "start", "tier": tier, "lock": _lock(repo, snapshot)}
-        key = lead_binding_key(self.primary_worktree(repo), snapshot.instance_id)
+        key = lead_binding_key(resolve_primary_worktree(repo), snapshot.instance_id)
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)

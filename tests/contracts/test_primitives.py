@@ -14,13 +14,25 @@ from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
     loads_strict,
 )
-from contracts.primitives.runtime_env import lead_binding_key, sandbox_prefix
+from contracts.primitives.runtime_env import lead_binding_key, resolve_primary_worktree, sandbox_prefix
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from contracts.primitives.source_metrics import collect_hotspot_advisories
 from vocab import BbxError
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_linked_worktree_resolves_relative_git_pointers(self):
+        with TemporaryDirectory() as directory:
+            primary = Path(directory).resolve() / "main repo"
+            linked = primary.parent / "linked"
+            gitdir = primary / ".git/worktrees/linked"
+            gitdir.mkdir(parents=True)
+            (gitdir / "commondir").write_text("../..\n")
+            (linked / "src").mkdir(parents=True)
+            (linked / ".git").write_text("gitdir: ../main repo/.git/worktrees/linked\n")
+            self.assertEqual(resolve_primary_worktree(primary), primary)
+            self.assertEqual(resolve_primary_worktree(linked / "src"), primary)
+
     def test_aliases_share_identity_and_distinct_roots_do_not(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

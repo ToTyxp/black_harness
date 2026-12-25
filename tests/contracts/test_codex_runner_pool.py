@@ -28,7 +28,8 @@ class SupervisorTests(LiveRunnerTestBase):
         unknown = root / "turn-old"
         unknown.mkdir()
         with patch.object(self.runner, "config_dir", self.path / "other"):
-            self.runner.gc(apply=True)
+            result = self.runner.gc(apply=True)
+        self.assertCountEqual(result["retained"], [str(stale.resolve()), str(unknown.resolve())])
         self.assertTrue(stale.exists())
         record = self.config / "turn-stops" / "receipt.json"
         record.parent.mkdir(parents=True)

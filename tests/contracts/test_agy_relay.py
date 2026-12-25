@@ -27,8 +27,8 @@ class DispatchTests(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.repo = Path(temp.name)
-        self.relay = AgyRelay(self.repo, lambda repo: self.repo)
+        self.repo = Path(temp.name).resolve()
+        self.relay = AgyRelay(self.repo)
         self.relay.directory.mkdir()
         self.snapshot = BranchInstanceSnapshot("refs/heads/feat/a", "instance", contract_version=2,
                                                contract=BranchContract(gate="check"), coordinator="codex")
@@ -40,7 +40,7 @@ class DispatchTests(unittest.TestCase):
         return self.relay.dispatch(self.repo, self.snapshot, "flash", conversation=None, action=None)
 
     def test_gc_missing_sidecar_dry_run_and_cold_apply(self):
-        missing = AgyRelay(self.repo / "missing", Path.resolve)
+        missing = AgyRelay(self.repo / "missing")
         missing.gc()
         self.assertFalse(missing.directory.exists())
         self.path.write_text("{}")
@@ -114,8 +114,14 @@ class DispatchTests(unittest.TestCase):
                                                               response="{}")))
 
         proc.stdout = events()
+        gitdir = self.repo / ".git/worktrees/linked"
+        gitdir.mkdir(parents=True)
+        (gitdir / "commondir").write_text("../..\n")
+        linked = self.repo / "linked"
+        linked.mkdir()
+        (linked / ".git").write_text(f"gitdir: {gitdir}\n")
         with self.path.open() as previous, patch.dict(os.environ, GIT_DIR="bad", GIT_WORK_TREE="bad"):
-            reply = self.relay.dispatch(self.repo / "linked", self.snapshot, "flash", conversation=None, action=None)
+            reply = self.relay.dispatch(linked, self.snapshot, "flash", conversation=None, action=None)
             self.assertEqual(reply.recipient, recipient)
         env = popen.call_args.kwargs["env"]
         self.assertFalse(any(key.startswith("GIT_") for key in env))

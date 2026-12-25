@@ -108,6 +108,28 @@ def sandbox_prefix(kind: str, config_dir: Path) -> str:
     return f"{kind}-{sha256(os.fsencode(config_dir.resolve())).hexdigest()}-"
 
 
+def resolve_primary_worktree(repo: Path) -> Path:
+    """Follow Git's worktree pointers without launching a subprocess."""
+    root = repo.resolve()
+    for directory in (root, *root.parents):
+        marker = directory / ".git"
+        if marker.is_dir():
+            return directory
+        if marker.is_file():
+            prefix, _, target = marker.read_text().rstrip("\r\n").partition(": ")
+            if prefix != "gitdir" or not target:
+                raise ValueError(f"Invalid gitfile: {marker}")
+            gitdir = directory / target
+            common = gitdir / "commondir"
+            if not common.is_file():
+                return directory
+            path = common.read_text().rstrip("\r\n")
+            if not path:
+                raise ValueError(f"Empty commondir: {common}")
+            return (gitdir / path).resolve().parent
+    return root
+
+
 def lead_binding_key(primary: Path, instance_id: str) -> str:
     return sha256(f"{primary.resolve()}\0{instance_id}".encode()).hexdigest()
 
