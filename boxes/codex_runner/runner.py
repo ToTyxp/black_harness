@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import shutil
 import stat
 import time
 
@@ -68,6 +69,21 @@ def _valid_live_status(status: dict) -> bool:
     return True
 
 
+def _sandbox_paths(status: dict) -> tuple[tuple[str, str | None], ...] | None:
+    entries = status["active_sandboxes"]
+    if not _valid_live_status(status) or not isinstance(entries, list) or len(entries) < status["active_turns"]:
+        return None
+    paths = []
+    for entry in entries:
+        cwd, tmp = entry["cwd"], entry["turn_tmp"]
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            return None
+        if tmp is not None and (not isinstance(tmp, str) or not os.path.isabs(tmp)):
+            return None
+        paths.append((cwd, tmp))
+    return tuple(paths)
+
+
 def _processes_gone(pids: set[int]) -> bool:
     for pid in pids:
         try:
@@ -112,6 +128,63 @@ class CodexRunner:
         self.seatbelt_denied_paths = seatbelt_denied_paths
         self.sandbox_resolver = sandbox_resolver
         self.turn_tmp_root = turn_tmp_root or resolve_cache_dir("bbx-turn-tmp")
+
+    def _sandbox_liveness(self) -> tuple[tuple[str, str | None], ...] | None:
+        try:
+            status = control(self.transport, self.config_dir, "status")
+            if status["running"] is True:
+                return _sandbox_paths(status)
+            if status["running"] is not False:
+                return None
+            try:
+                fd = self._lock_pool(create=False)
+                if fd is None:
+                    return None
+            except FileNotFoundError:
+                fd = None
+            try:
+                return () if released(self.config_dir) else None
+            except FileNotFoundError:
+                return ()
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            return None
+
+    def active_cow_paths(self) -> tuple[str, ...] | None:
+        live = self._sandbox_liveness()
+        return None if live is None else tuple(sorted({cwd for cwd, _ in live}))
+
+    def gc(self, *, apply: bool = False) -> dict:
+        root = expand_host_path(self.turn_tmp_root)
+        candidates = {}
+        if not root.is_symlink() and root.is_dir():
+            for path in root.resolve().glob("turn-*"):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if path.name != "turn-stops" and stat.S_ISDIR(info.st_mode):
+                    candidates[path] = info
+
+        live = self._sandbox_liveness()
+        active = {tmp for _, tmp in live or ()}
+        reclaimable, retained = [], []
+        for path, info in sorted(candidates.items()):
+            if live is None or str(path) in active:
+                retained.append(str(path))
+                continue
+            if apply:
+                try:
+                    if not os.path.samestat(info, path.lstat()):
+                        retained.append(str(path))
+                        continue
+                    shutil.rmtree(path)
+                except FileNotFoundError:
+                    continue
+            reclaimable.append(str(path))
+        return {"applied": apply, "turn_tmp": reclaimable, "retained": retained}
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
         try:

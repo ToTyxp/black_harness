@@ -110,6 +110,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         self.default_model = None
         self.pool_instance_id = secrets.token_hex(16)
         self.turns: dict[Turn, asyncio.Task] = {}
+        self.pending: set[PendingTurn] = set()
         self._limits = get_pool_policy()
         self._waiting: dict[asyncio.Future, bool] = {}
         self._catalog_waiters: set[asyncio.Future] = set()
@@ -144,6 +145,10 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         if not public:
             pid = self.pid or (self.app.process.pid if self.app.process else os.getpid())
             status.update(self.identity, pool_instance_id=self.pool_instance_id, pid=pid)
+            status["active_sandboxes"] = [
+                {"cwd": item.cwd, "turn_tmp": item.turn_tmp}
+                for item in (*self.pending, *(turn.policy for turn in self.turns))
+            ]
         return status
 
     async def session(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -198,12 +203,15 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 await connection.send({"frame_type": "result", "status": 74, "reason": "lease_busy", "start_unknown": False,
                                        "pool_instance_id": self.pool_instance_id})
                 return
-        pending = PendingTurn(asyncio.get_running_loop().create_future(), identity)
+        policy = turn_request["sandbox_policy"]
+        pending = PendingTurn(asyncio.get_running_loop().create_future(), policy["cwd"], policy["turn_tmp"], identity)
+        self.pending.add(pending)
         if key is not None:
             self.bindings[key] = pending
         try:
             result = await self._run_turn(turn_request, connection, key, pending)
         finally:
+            self.pending.discard(pending)
             if key is not None and self.bindings.get(key) is pending:
                 del self.bindings[key]
         if result is not None:
@@ -240,7 +248,10 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 return result
             self._waiting[ready] = turn_request["sandbox"] == "worktree"
             self._admit_waiters()
-            await asyncio.wait((ready, reader, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
+            if ready.done():
+                await asyncio.sleep(0)  # Let the reader observe EOF even on immediate admission.
+            else:
+                await asyncio.wait((ready, reader, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
             if result := self._pending_result(pending, reader):
                 return result
             turn = self._make_turn(turn_request, connection)
@@ -334,6 +345,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 return turn.result(TEMP_FAILURE_EXIT_CODE, "turn_tmp_unavailable", str(exc))
         task = asyncio.create_task(turn.run())
         self.turns[turn] = task
+        self.pending.remove(pending)
         self._check_pressure()
         if key is not None:
             self.bindings[key] = turn

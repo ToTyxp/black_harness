@@ -23,6 +23,8 @@ class StoppedTurn:
 @dataclass(frozen=True)
 class PendingTurn:
     ready: asyncio.Future
+    cwd: str
+    turn_tmp: str | None
     identity: AttemptIdentity | None = None
     revoked: asyncio.Event = field(default_factory=asyncio.Event)
 

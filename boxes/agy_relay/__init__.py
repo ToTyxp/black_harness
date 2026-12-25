@@ -1,22 +1,25 @@
 """Run a single branch-bound AGY relay through the public CLI."""
 
 from collections import Counter
+from collections.abc import Sequence
 from contextlib import ExitStack
 from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from tempfile import TemporaryFile
-from time import monotonic
+from time import monotonic, time
 from uuid import UUID
 
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
-from contracts.primitives.atomic_io import file_lock, write_json_atomic
+from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.primitives.runtime_env import clean_git_env
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
+from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
 
 
 def _field(value: str) -> str:
@@ -139,9 +142,66 @@ def _read_binding(path: Path) -> dict:
     return binding
 
 
+def _cold_files(cutoff: float, *items: Path) -> tuple[Path, ...]:
+    files = []
+    for item in items:
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
+            return ()
+        files.append(item)
+    return tuple(files)
+
+
+def _collect_binding(path: Path, cutoff: float, apply: bool) -> bool:
+    lock = path.with_suffix(".lock")
+    files = _cold_files(cutoff, path, lock)
+    if not files:
+        return False
+    if not apply:
+        with try_lock_existing(lock) as state:
+            return state != "busy" and files == _cold_files(cutoff, path, lock)
+
+    # A missing sidecar needs an exclusive birth so its own fresh mtime is
+    # distinguishable from a concurrent dispatch's lock.
+    if lock not in files:
+        try:
+            lock.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            return False
+        created = lock.lstat()
+    else:
+        created = None
+    with try_lock_existing(lock) as state:
+        if state != "acquired":
+            return False
+        if created is not None and not os.path.samestat(created, lock.lstat()):
+            return False
+        check = (path,) if created is not None else (path, lock)
+        if files != _cold_files(cutoff, *check):
+            return False
+        if path in files:
+            path.unlink()
+        lock.unlink()
+        return True
+
+
 class AgyRelay(LeadPort):
     def __init__(self, config_dir: Path):
         self.directory = config_dir / "leads"
+
+    def gc(self, *, apply: bool = False, active_keys: Sequence[str] = ()) -> dict:
+        collected = []
+        if not self.directory.is_symlink() and self.directory.is_dir():
+            cutoff = time() - COLD_ARCHIVE_RETENTION_SEC
+            keys = {item.stem for item in self.directory.iterdir()
+                    if re.fullmatch(r"[0-9a-f]{64}(?:\.lock)?", item.name)}
+            for key in sorted(keys.difference(active_keys)):
+                if _collect_binding(self.directory / key, cutoff, apply):
+                    collected.append(key)
+        return {"applied": apply, "bindings": collected}
 
     def dispatch(self, repo, snapshot, tier, *, conversation, action):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():

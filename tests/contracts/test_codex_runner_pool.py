@@ -11,11 +11,49 @@ from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool
 from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import BudgetEnvelope
+from contracts.primitives.atomic_io import file_lock
 from tests.contracts._codex_runner_test_base import ContractFakeCodex, LiveRunnerTestBase
 
 
 class SupervisorTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_gc_requires_both_locks_free_and_preserves_stop_records(self):
+        root = self.runner.turn_tmp_root
+        self.runner.gc()
+        self.assertFalse(root.exists() or self.config.exists())
+        stale = root / "turn-old"
+        stale.mkdir(parents=True)
+        record = self.config / "turn-stops" / "receipt.json"
+        record.parent.mkdir(parents=True)
+        record.write_text("{}")
+        for name in ("app-hold.lock", "pool.lock"):
+            with file_lock(self.config / name):
+                self.assertIsNone(self.runner.active_cow_paths())
+                self.runner.gc(apply=True)
+                self.assertTrue(stale.exists())
+        self.assertEqual(self.runner.active_cow_paths(), ())
+        self.assertEqual(self.runner.gc()["turn_tmp"], [str(stale.resolve())])
+        self.assertTrue(stale.exists())
+        self.runner.gc(apply=True)
+        self.assertFalse(stale.exists())
+        self.assertTrue(record.exists())
+
+    def test_gc_snapshots_directories_before_query_and_rechecks_identity(self):
+        root = self.runner.turn_tmp_root
+        stale = root / "turn-old"
+        stale.mkdir(parents=True)
+        link = root / "turn-link"
+        link.symlink_to(self.repo)
+
+        def replace_candidate():
+            stale.rename(root / "turn-new")
+            stale.mkdir()
+            return ()
+
+        with patch.object(self.runner, "_sandbox_liveness", side_effect=replace_candidate):
+            self.runner.gc(apply=True)
+        self.assertTrue(stale.exists() and (root / "turn-new").exists() and link.is_symlink())
 
     def test_late_receipt_failure_drains_without_killing_sibling(self):
         self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05))
@@ -152,6 +190,7 @@ class SupervisorTests(LiveRunnerTestBase):
         self.enterContext(patch("boxes.codex_runner._supervisor.STALLED_DETACH_TIMEOUT_SEC", 0.25))
         healthy = replace(self.request, prompt="Idle turn", lease_id="healthy", generation=1, timeout_sec=6)
         stuck = replace(self.request, prompt="Unconfirmed interrupt", lease_id="stuck", generation=1,
+                        cwd=str(self.repo), sandbox="worktree", role="worker",
                         budget=BudgetEnvelope(attempt_id="one"), timeout_sec=0.1)
         with ThreadPoolExecutor(max_workers=1) as executor:
             sibling = executor.submit(self.runner.run_turn, healthy)
@@ -160,6 +199,10 @@ class SupervisorTests(LiveRunnerTestBase):
             self.assertTrue(result.stop_unconfirmed)
             self.assertFalse(result.pool_exited or result.can_retry_salvage)
             self.assertEqual(self.runner.read_pool_live_status().active_turns, 2)
+            self.assertIn(str(self.repo.resolve()), self.runner.active_cow_paths())
+            temporary, = self.runner.turn_tmp_root.glob("turn-*")
+            self.runner.gc(apply=True)
+            self.assertTrue(temporary.exists())
             resume = self.runner.run_turn(replace(self.request, session_id=result.session_id))
             self.assertEqual((resume.exit_code, resume.reason), (74, "session_busy"))
             self.assertTrue(self.runner.run_turn(self.request).ok)
@@ -169,6 +212,8 @@ class SupervisorTests(LiveRunnerTestBase):
             self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
             self.assertFalse(sibling.result(2).pool_exited)
         self.wait_idle()
+        self.assertEqual(self.runner.active_cow_paths(), ())
+        self.assertFalse(temporary.exists())
         self.assertTrue(self.runner.recorded_stop("request", "one", "stuck", 1, result.pool_instance_id,
                                                   result.session_id, result.turn_id).confirmed)
         replacement = self.runner.run_turn(self.request)
@@ -180,6 +225,7 @@ class SupervisorTests(LiveRunnerTestBase):
         self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
         self.use_rejection_fixture()
         queued = Event()
+        public_status = {}
         admit = Pool._admit_waiters
         created = []
         make = Pool._make_turn
@@ -187,6 +233,7 @@ class SupervisorTests(LiveRunnerTestBase):
         def observe(pool):
             admit(pool)
             if pool._waiting:
+                public_status.update(pool.status(public=True))
                 pool._record_unsupported_tier("fixed", "ultrafast")
                 queued.set()
 
@@ -201,8 +248,13 @@ class SupervisorTests(LiveRunnerTestBase):
         with ThreadPoolExecutor(max_workers=2) as executor:
             active = executor.submit(self.runner.run_turn, first)
             binding = self.wait_binding("first")
-            waiting = executor.submit(self.runner.run_turn, write)
+            waiting = executor.submit(self.runner.run_turn, replace(write, cwd=str(self.repo)))
             self.assertTrue(queued.wait(2))
+            self.assertNotIn("active_sandboxes", public_status)
+            self.assertEqual(set(self.runner.active_cow_paths()), {str(self.cwd.resolve()), str(self.repo.resolve())})
+            temporary, = self.runner.turn_tmp_root.glob("turn-*")
+            self.runner.gc(apply=True)
+            self.assertTrue(temporary.exists())
             self.assertEqual(len(created), 1)
             self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
             self.assertFalse(active.result(2).pool_exited)

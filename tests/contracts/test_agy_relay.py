@@ -8,15 +8,17 @@ import os
 from pathlib import Path
 from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
+from time import time
 import unittest
 from unittest.mock import call, patch
 from uuid import uuid4
 
 from boxes.agy_relay import AgyRelay, _report
 from contracts.ports.lead_contract import RELAY_AGENT, SQUAD_AGENT
-from contracts.primitives.atomic_io import file_lock
+from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
 from vocab import BbxError
+from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
 
 
 class DispatchTests(unittest.TestCase):
@@ -36,6 +38,44 @@ class DispatchTests(unittest.TestCase):
 
     def dispatch(self):
         return self.relay.dispatch(self.repo, self.snapshot, "flash", conversation=None, action=None)
+
+    def test_gc_missing_sidecar_dry_run_and_cold_apply(self):
+        missing = AgyRelay(self.repo / "missing")
+        missing.gc()
+        self.assertFalse(missing.directory.exists())
+        self.path.write_text("{}")
+        os.utime(self.path, (1, 1))
+        self.assertEqual(self.relay.gc()["bindings"], [self.path.name])
+        self.assertFalse(self.lock.exists())
+        self.assertTrue(self.path.exists())
+        self.relay.gc(apply=True)
+        self.assertFalse(self.path.exists() or self.lock.exists())
+
+    def test_gc_skips_hot_and_active_before_lock_and_rechecks_cold(self):
+        self.path.write_text("{}")
+        self.lock.touch()
+        cold = time() - COLD_ARCHIVE_RETENTION_SEC - 1
+        with patch("boxes.agy_relay.try_lock_existing") as probe:
+            os.utime(self.path, (cold, cold))
+            self.relay.gc(apply=True)
+            os.utime(self.lock, (cold, cold))
+            self.relay.gc(active_keys=[self.path.name])
+            probe.assert_not_called()
+        with file_lock(self.lock):
+            self.assertEqual(self.relay.gc()["bindings"], [])
+            self.relay.gc(apply=True)
+        self.assertTrue(self.lock.exists() and self.path.exists())
+
+        def refresh(lock):
+            self.path.touch()
+            return try_lock_existing(lock)
+
+        with patch("boxes.agy_relay.try_lock_existing", side_effect=refresh):
+            self.relay.gc(apply=True)
+        self.assertTrue(self.lock.exists() and self.path.exists())
+        os.utime(self.path, (cold, cold))
+        self.relay.gc(apply=True)
+        self.assertFalse(self.path.exists() or self.lock.exists())
 
     def test_busy_sidecar_precedes_binding_read(self):
         self.path.write_text('{"x":NaN}')
