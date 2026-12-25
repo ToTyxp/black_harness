@@ -59,12 +59,14 @@ class TurnRoute:
         self.completed = set()
         self.completion = asyncio.Event()
         self.children = set()
+        self.spawned = set()
+        self.early_terminal = set()
         self.dispatches = set()
         self.pending = {}
         self.detaching = False
         self.revision = 0
 
-    def sent_input(self, sid: str, sender: str, item: dict) -> None:
+    def dispatched(self, sid: str, sender: str, item: dict) -> None:
         # Both item notifications describe one dispatch. A turn already running
         # at dispatch cannot discharge the new input when it finishes.
         if isinstance(item_id := item.get("id"), str) and item_id:
@@ -72,7 +74,16 @@ class TurnRoute:
             if key in self.dispatches:
                 return
             self.dispatches.add(key)
-        self.pending.setdefault(sid, []).append({tid for thread, tid in self.active if thread == sid})
+        if item["tool"] == "spawnAgent":
+            # rootTurnId can route the initial turn before the spawn item.
+            self.spawned.add(sid)
+            if sid in self.early_terminal:
+                self.early_terminal.remove(sid)
+            else:
+                self.pending.setdefault(sid, []).insert(0, set())
+        else:
+            running = {tid for thread, tid in self.active if thread == sid}
+            self.pending.setdefault(sid, []).append(running)
         self.revision += 1
         self.completion.set()
 
@@ -86,6 +97,8 @@ class TurnRoute:
             pending.pop(0)
             if not pending:
                 del self.pending[sid]
+        elif sid in self.children and sid not in self.spawned:
+            self.early_terminal.add(sid)
         self.completion.set()
 
     def started(self, sid: str, turn: str | None) -> None:
@@ -219,8 +232,8 @@ class AppServer:
             for child in receivers:
                 if isinstance(child, str) and child and child != sid:
                     self.route_child(child, route)
-                    if item.get("tool") == "sendInput" and child in route.children:
-                        route.sent_input(child, sid, item)
+                    if item.get("tool") in ("spawnAgent", "sendInput") and child in route.children:
+                        route.dispatched(child, sid, item)
 
     def _notify(self, sid, method, params, message):
         turn = params.get("turn")

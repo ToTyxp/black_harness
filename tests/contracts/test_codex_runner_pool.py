@@ -48,6 +48,27 @@ class SupervisorTests(LiveRunnerTestBase):
             self.assertFalse(sibling.result(2).pool_exited)
 
     def test_send_input_needs_a_new_terminal_despite_old_child_history(self):
+        self._check_send_input(list_only=False)
+
+    def test_spawn_seen_only_in_list_cannot_confirm_queued_input(self):
+        self._check_send_input(list_only=True)
+
+    def test_early_child_terminal_counts_only_for_spawn(self):
+        app = AppServer()
+        route = app.routes["parent"] = TurnRoute()
+        app.dispatch({"method": "turn/started", "params": {"threadId": "parent", "turn": {"id": "root"}}})
+        child = dict(threadId="child", turn=dict(id="first", rootTurnId="root", status="completed"))
+        app.dispatch({"method": "turn/completed", "params": child})
+        for tool in ("spawnAgent", "sendInput"):
+            item = dict(type="collabAgentToolCall", id=tool, tool=tool, receiverThreadIds=["child"])
+            app.dispatch({"method": "item/completed", "params": dict(threadId="parent", item=item)})
+        app.dispatch({"method": "turn/completed", "params": child})
+        self.assertIn("child", route.pending)
+        child["turn"] = dict(child["turn"], id="second")
+        app.dispatch({"method": "turn/completed", "params": child})
+        self.assertFalse(route.pending)
+
+    def _check_send_input(self, *, list_only):
         start = ContractFakeCodex.start_turn
         release = Event()
         inspected = Event()
@@ -56,8 +77,13 @@ class SupervisorTests(LiveRunnerTestBase):
             start(server, method, rid, params)
             server.root = self.log("turn/start")[-1]["turnId"]
             item = dict(type="collabAgentToolCall", id="send", tool="sendInput", receiverThreadIds=["child"])
-            server.notice("turn/completed", threadId="child",
-                          turn=dict(id="old", status="completed", rootTurnId=server.root))
+            if list_only:
+                spawn = dict(item, id="spawn", tool="spawnAgent")
+                for event in ("item/started", "item/completed"):
+                    server.notice(event, threadId=params["threadId"], item=spawn)
+            else:
+                server.notice("turn/completed", threadId="child",
+                              turn=dict(id="old", status="completed", rootTurnId=server.root))
             for event in ("item/started", "item/completed"):
                 server.notice(event, threadId=params["threadId"], item=item)
 

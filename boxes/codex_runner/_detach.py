@@ -19,15 +19,17 @@ async def _inspect(turn, sid):
     rows = page.get("data")
     if not isinstance(rows, list):
         return False
-    for row in rows:
+    # A spawned thread starts at this root. Match its turns in dispatch order.
+    for row in reversed(rows):
         if not isinstance(row, dict) or not isinstance(tid := row.get("id"), str) or not tid:
             return False
         pair = sid, tid
         if row.get("status") == "inProgress":
             route.started(sid, tid)
         elif row.get("status") in TERMINAL:
-            if pair in route.active or (sid in route.children and row is rows[0]
-                                        and turn.turn_id and row.get("rootTurnId") == turn.turn_id):
+            current = turn.turn_id and row.get("rootTurnId") == turn.turn_id
+            if pair in route.active or (current and sid in route.children
+                                        and (sid in route.spawned or row is rows[0])):
                 route.finished(sid, tid)
         else:
             return False
