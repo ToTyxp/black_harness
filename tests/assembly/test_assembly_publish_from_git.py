@@ -79,6 +79,20 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             check=check,
         )
 
+    def test_git_export_from_4fdc987(self) -> None:
+        sha = "4fdc987206443e9cb04b24d033eef8faa93dcdc3"
+        probe = git(REPO_ROOT, "cat-file", "-e", sha, check=False)
+        if probe.returncode == 1:
+            self.skipTest(f"Historical Git object {sha} unavailable")
+        probe.check_returncode()
+
+        snapshot = build_release_snapshot(REPO_ROOT, self.tmp / "releases", sha, from_git=True)
+        runtime = snapshot / "bbx-runtime"
+        timeouts = json.loads((runtime / "model-policy.json").read_bytes())["timeouts"]
+        self.assertEqual(timeouts, {"turn_sec": 600.0, "model_catalog_sec": 10.0})
+        server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(timeouts["turn_sec"])[1])
+
     def test_git_export_with_historical_two_key_timeouts(self) -> None:
         source = self.tmp / "two-key-source"
         shutil.copytree(self.release_repo, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
