@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 import hashlib
 import os
@@ -19,9 +19,9 @@ from contracts.ports.ledger_contract import (
 )
 from vocab import BbxError, EventId
 
-from ._index import find_key, refresh_keys
+from ._index import WriteIndex, has_reference
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
-from .storage import append_record, daily_files, events_directory, open_regular, read_records, sync_record_file
+from .storage import append_records, daily_files, events_directory, open_regular, read_records
 
 
 def _digest(value: str) -> str:
@@ -42,14 +42,52 @@ def _records(dir_fd: int) -> Iterator[tuple[str, dict]]:
                 yield name, record
 
 
-def _find_preflight(dir_fd: int, preflight_id: str) -> tuple[str, EventId] | None:
-    for name, record in _records(dir_fd):
-        event_id = record.get("event_id")
-        if isinstance(event_id, str) and event_id and (
-            event_id == preflight_id or record.get("preflight_event_id") == preflight_id
-        ):
-            return name, EventId(event_id)
-    return None
+def _record(event: FactEventInput, action: str, key: str | None) -> tuple[str, dict]:
+    delegation = action.startswith("delegate_")
+    now = datetime.now(timezone.utc)
+    event_id = EventId(f"evt_{now:%Y%m%d}_{uuid4().hex[:12]}")
+    record = {
+        "event_id": event_id,
+        "ts": now.isoformat(),
+        "ts_minute": now.strftime("%Y-%m-%dT%H:%MZ"),
+        "repo_hash": _repo_hash(event.repo or event.workspace),
+        "component": enum_value(event.component, VALID_COMPONENTS, "other"),
+        "action": action,
+        "exit_code": event.exit_code,
+        "duration_ms": max(0, event.duration_ms),
+        "is_anomaly": event.is_anomaly,
+        "anomaly_type": anomaly_code(event.anomaly_type, event.is_anomaly),
+    }
+    if provider := enum_value(event.provider, VALID_PROVIDERS, ""):
+        record["provider"] = provider
+    if event.metrics is not None:
+        record["metrics"] = dict(event.metrics)
+    if delegation:
+        # Delegation scopes and lock headers stay out of the local journal too.
+        record = {
+            **to_outbound_allowlist_record(record),
+            "ts": record["ts"],
+            "is_anomaly": record["anomaly_type"] != "NONE",
+            "local_only": {"workspace_hash": _digest(event.workspace)},
+        }
+    else:
+        record["local_only"] = {
+            "workspace": event.workspace,
+            "repo": event.repo,
+            "conversation_id": event.conversation_id,
+            "transcript_path": event.transcript_path,
+            "raw_diag": event.raw_diag,
+        }
+        if event.preflight_event_id:
+            record["preflight_event_id"] = event.preflight_event_id
+        if event.correlation_id is not None:
+            record["correlation_id"] = event.correlation_id
+        if event.merge_telemetry is not None:
+            record["merge_telemetry"] = dict(event.merge_telemetry)
+    if key is not None:
+        record["idempotency_key"] = key
+    name = f"{now.date().isoformat()}.jsonl"
+    return name, record
 
 
 class FactLedger:
@@ -60,85 +98,54 @@ class FactLedger:
 
     def append_event(self, event: FactEventInput) -> EventId:
         """A keyed phase is acknowledged only after durable persistence."""
+        return self._append((event,), single=True)[0]
+
+    def append_events(self, events: Sequence[FactEventInput]) -> tuple[EventId, ...]:
+        if not events:
+            return ()
+        return self._append(events, single=False)
+
+    def _append(self, events: Sequence[FactEventInput], *, single: bool) -> tuple[EventId, ...]:
+        ids = []
+        records: dict[str, list[dict]] = {}
         try:
-            return self._append(event)
+            with events_directory(self._log_dir, write=True) as dir_fd:
+                index = WriteIndex(dir_fd, single=single)
+                for event in events:
+                    key = event.idempotency_key
+                    if key is not None and (not isinstance(key, str) or not key.strip()):
+                        raise ValueError("Expected a non-empty idempotency key")
+                    action = enum_value(event.action, VALID_ACTIONS, "other_tool")
+                    delegation = action.startswith("delegate_")
+                    if delegation and key is not None:
+                        key = "delegate:" + _digest(key)
+                    ref = None if delegation else event.preflight_event_id
+                    existing = None
+                    if key is not None:
+                        existing = index.find_key(key)
+                    elif ref:
+                        existing = index.find_reference(ref, reservation=action == "turn_preflight")
+                    if existing:
+                        ids.append(existing)
+                        continue
+                    name, record = _record(event, action, key)
+                    records.setdefault(name, []).append(record)
+                    ids.append(record["event_id"])
+                    index.stage(name, record)
+                for name, batch in records.items():
+                    append_records(dir_fd, name, batch)
+                index.publish()
+            return tuple(ids)
         except (OSError, TypeError, ValueError, RecursionError) as exc:
-            if event.idempotency_key is not None or event.action == "turn_preflight":
+            if any(e.idempotency_key is not None or e.action == "turn_preflight" for e in events):
                 raise BbxError("ledger", "LEDGER_WRITE_FAILED") from exc
             raise
-
-    def _append(self, event: FactEventInput) -> EventId:
-        key = event.idempotency_key
-        if key is not None and (not isinstance(key, str) or not key.strip()):
-            raise ValueError("Expected a non-empty idempotency key")
-        action = enum_value(event.action, VALID_ACTIONS, "other_tool")
-        delegation = action.startswith("delegate_")
-        if delegation and key is not None:
-            key = "delegate:" + _digest(key)
-        with events_directory(self._log_dir, write=True) as dir_fd:
-            if key is not None:
-                if existing := find_key(dir_fd, key):
-                    return existing
-            elif not delegation and event.preflight_event_id:
-                if match := _find_preflight(dir_fd, event.preflight_event_id):
-                    name, existing = match
-                    if event.action == "turn_preflight":
-                        sync_record_file(dir_fd, name)
-                    return existing
-
-            now = datetime.now(timezone.utc)
-            event_id = EventId(f"evt_{now:%Y%m%d}_{uuid4().hex[:12]}")
-            record = {
-                "event_id": event_id,
-                "ts": now.isoformat(),
-                "ts_minute": now.strftime("%Y-%m-%dT%H:%MZ"),
-                "repo_hash": _repo_hash(event.repo or event.workspace),
-                "component": enum_value(event.component, VALID_COMPONENTS, "other"),
-                "action": action,
-                "exit_code": event.exit_code,
-                "duration_ms": max(0, event.duration_ms),
-                "is_anomaly": event.is_anomaly,
-                "anomaly_type": anomaly_code(event.anomaly_type, event.is_anomaly),
-            }
-            if provider := enum_value(event.provider, VALID_PROVIDERS, ""):
-                record["provider"] = provider
-            if event.metrics is not None:
-                record["metrics"] = dict(event.metrics)
-            if delegation:
-                # Delegation scopes and lock headers stay out of the local journal too.
-                record = {
-                    **to_outbound_allowlist_record(record),
-                    "ts": record["ts"],
-                    "is_anomaly": record["anomaly_type"] != "NONE",
-                    "local_only": {"workspace_hash": _digest(event.workspace)},
-                }
-            else:
-                record["local_only"] = {
-                    "workspace": event.workspace,
-                    "repo": event.repo,
-                    "conversation_id": event.conversation_id,
-                    "transcript_path": event.transcript_path,
-                    "raw_diag": event.raw_diag,
-                }
-                if event.preflight_event_id:
-                    record["preflight_event_id"] = event.preflight_event_id
-                if event.correlation_id is not None:
-                    record["correlation_id"] = event.correlation_id
-                if event.merge_telemetry is not None:
-                    record["merge_telemetry"] = dict(event.merge_telemetry)
-            if key is not None:
-                record["idempotency_key"] = key
-            name = f"{now.date().isoformat()}.jsonl"
-            append_record(dir_fd, name, record)
-            if key is not None:
-                refresh_keys(dir_fd, name)
-            return event_id
 
     def has_preflight_event(self, preflight_event_id: str) -> bool:
         if not preflight_event_id:
             return False
         with events_directory(self._log_dir) as dir_fd:
-            return dir_fd is not None and _find_preflight(dir_fd, preflight_event_id) is not None
+            return dir_fd is not None and has_reference(dir_fd, preflight_event_id)
 
     def summarize_recent(self, *, workspace: str = "", limit: int = 50) -> LedgerStatsSummary:
         """Summarize retained matching events and return up to limit recent anomalies."""

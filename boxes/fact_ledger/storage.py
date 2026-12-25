@@ -1,6 +1,6 @@
 """Private daily JSONL files, serialized by a lock on the ledger directory."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import date
 import fcntl
@@ -67,7 +67,8 @@ def events_directory(log_dir: Path, *, write: bool = False) -> Iterator[int | No
                 os.mkdir("events", mode=0o700, dir_fd=root_fd)
             except FileExistsError:
                 pass
-            os.fsync(root_fd)
+            else:
+                os.fsync(root_fd)
         try:
             events_fd = stack.enter_context(_directory("events", write=write, dir_fd=root_fd))
         except FileNotFoundError:
@@ -77,7 +78,7 @@ def events_directory(log_dir: Path, *, write: bool = False) -> Iterator[int | No
         yield events_fd
 
 
-def _is_daily_file(name: str) -> bool:
+def is_daily_file(dir_fd: int, name: str) -> bool:
     if not name.endswith(".jsonl"):
         return False
     stem = name.removesuffix(".jsonl")
@@ -85,22 +86,36 @@ def _is_daily_file(name: str) -> bool:
         day = date.fromisoformat(stem)
     except ValueError:
         return False
-    return day.isoformat() == stem
+    if day.isoformat() != stem:
+        return False
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def daily_files(dir_fd: int) -> Iterator[str]:
-    for name in sorted(os.listdir(dir_fd)):
-        if not _is_daily_file(name):
-            continue
-        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+    return _daily_files(dir_fd, reverse=False)
+
+
+def reverse_daily_files(dir_fd: int) -> Iterator[str]:
+    return _daily_files(dir_fd, reverse=True)
+
+
+def _daily_files(dir_fd: int, *, reverse: bool) -> Iterator[str]:
+    for name in sorted(os.listdir(dir_fd), reverse=reverse):
+        if is_daily_file(dir_fd, name):
             yield name
 
 
-def read_records(stream: BinaryIO, *, on_corrupt: Callable[[int], None] | None = None) -> Iterator[dict]:
+def read_records(
+    stream: BinaryIO, *, on_corrupt: Callable[[int], None] | None = None, end: int | None = None,
+) -> Iterator[dict]:
     """Report malformed complete records once per scan, excluding an unfinished tail."""
     corrupt = 0
-    for line in stream:
+    while end is None or stream.tell() < end:
+        line = stream.readline(-1 if end is None else end - stream.tell())
         if not line.endswith(b"\n"):
             break
         try:
@@ -137,8 +152,8 @@ def sync_record_file(dir_fd: int, name: str) -> None:
     os.fsync(dir_fd)
 
 
-def append_record(dir_fd: int, name: str, record: dict) -> None:
-    payload = dumps_bytes_strict(record, separators=(",", ":")) + b"\n"
+def append_records(dir_fd: int, name: str, records: Sequence[dict]) -> None:
+    payload = b"".join(dumps_bytes_strict(record, separators=(",", ":")) + b"\n" for record in records)
     with open_regular(dir_fd, name, os.O_CREAT | os.O_RDWR | os.O_APPEND) as fd:
         _truncate_tail(fd)
         remaining = memoryview(payload)

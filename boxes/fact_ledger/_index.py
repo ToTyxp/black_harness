@@ -1,37 +1,67 @@
-"""Derived daily key snapshots. Only writers holding the ledger lock use these files."""
+"""Disposable daily snapshots derived from complete ledger records."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from hashlib import sha256
 import os
+import re
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict, loads_strict
 from vocab import EventId
 
-from .storage import daily_files, open_regular, read_records, sync_record_file
+from .storage import daily_files, is_daily_file, open_regular, read_records, reverse_daily_files, sync_record_file
 
 
 @dataclass
 class _DailyKeys:
     device: int
     inode: int
+    version: int = 2
     size: int = 0
     modified: int = 0
     changed: int = 0
     offset: int = 0
     anchor: str = ""
-    ids: dict[str, EventId] = field(default_factory=dict)
+    keys: dict[str, EventId] = field(default_factory=dict)
+    refs: dict[str, EventId] = field(default_factory=dict)
+
+    def include(self, record: dict) -> None:
+        key = record.get("idempotency_key")
+        event_id = record.get("event_id")
+        if not isinstance(event_id, str) or not event_id:
+            if isinstance(key, str):
+                raise ValueError("Missing event ID for ledger key")
+            return
+        if isinstance(key, str):
+            self.keys.setdefault(key, EventId(event_id))
+        self.refs.setdefault(event_id, EventId(event_id))
+        ref = record.get("preflight_event_id")
+        if isinstance(ref, str):
+            self.refs.setdefault(ref, EventId(event_id))
 
 
 def _load(dir_fd: int, name: str) -> _DailyKeys | None:
     try:
         with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
             checksum, _, payload = stream.read().partition(b"\n")
-    except FileNotFoundError:
+        if checksum != sha256(payload).hexdigest().encode("ascii"):
+            return None
+        data = loads_strict(payload)
+        index = _DailyKeys(**data)
+        if data.keys() != vars(index).keys() or index.version != 2:
+            return None
+        if any(type(value) is not int for value in (
+            index.version, index.device, index.inode, index.size, index.modified, index.changed, index.offset,
+        )) or not 0 <= index.offset <= index.size or not isinstance(index.anchor, str):
+            return None
+        for domain in (index.keys, index.refs):
+            if not isinstance(domain, dict) or not all(isinstance(v, str) and v for v in domain.values()):
+                return None
+        return index
+    except (OSError, ValueError, TypeError, KeyError):
+        # Atomic replacement can unlink a reader's descriptor before fstat.
         return None
-    if checksum != sha256(payload).hexdigest().encode("ascii"):
-        return None
-    return _DailyKeys(**loads_strict(payload))
 
 
 def _save(dir_fd: int, name: str, index: _DailyKeys) -> None:
@@ -55,44 +85,89 @@ def _anchor(fd: int, offset: int) -> str:
     return sha256(os.pread(fd, length, offset - length)).hexdigest()
 
 
-def refresh_keys(dir_fd: int, name: str) -> dict[str, EventId]:
-    snapshot = f".{name}.keys-v1"
-    index = _load(dir_fd, snapshot)
+def _refresh(dir_fd: int, name: str, index: _DailyKeys | None = None) -> tuple[_DailyKeys, bool]:
+    """Return the current view and whether the snapshot needs publishing."""
+    if index is None:
+        index = _load(dir_fd, f".{name}.keys-v2")
     with open_regular(dir_fd, name) as fd:
         info = os.fstat(fd)
-        if not info.st_size:
-            if index is not None:
-                os.unlink(snapshot, dir_fd=dir_fd)
-            return {}
-        if index and (index.device, index.inode) == (info.st_dev, info.st_ino):
-            if (index.size, index.modified, index.changed) == (info.st_size, info.st_mtime_ns, info.st_ctime_ns):
-                return index.ids
-            # A repaired partial tail may shrink without losing any indexed lines.
-            if info.st_size <= index.offset or _anchor(fd, index.offset) != index.anchor:
-                index = None
-        else:
-            index = None
-        if index is None:
+        stamp = info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        if not index or (index.device, index.inode) != (info.st_dev, info.st_ino):
+            index = _DailyKeys(info.st_dev, info.st_ino)
+        elif (index.size, index.modified, index.changed) == stamp:
+            return index, False
+        elif info.st_size <= index.offset or _anchor(fd, index.offset) != index.anchor:
             index = _DailyKeys(info.st_dev, info.st_ino)
         with os.fdopen(fd, "rb", closefd=False) as stream:
             stream.seek(index.offset)
-            for record in read_records(stream):
-                key = record.get("idempotency_key")
-                if isinstance(key, str):
-                    event_id = record.get("event_id")
-                    if not isinstance(event_id, str) or not event_id:
-                        raise ValueError("Missing event ID for ledger key")
-                    index.ids.setdefault(key, EventId(event_id))
+            for record in read_records(stream, end=info.st_size):
+                index.include(record)
                 index.offset = stream.tell()
         index.anchor = _anchor(fd, index.offset)
-        index.size, index.modified, index.changed = info.st_size, info.st_mtime_ns, info.st_ctime_ns
-    _save(dir_fd, snapshot, index)
-    return index.ids
+        index.size, index.modified, index.changed = stamp
+        return index, True
 
 
-def find_key(dir_fd: int, key: str) -> EventId | None:
-    for name in daily_files(dir_fd):
-        if existing := refresh_keys(dir_fd, name).get(key):
-            sync_record_file(dir_fd, name)
-            return existing
-    return None
+def has_reference(dir_fd: int, ref: str) -> bool:
+    target = None
+    match = re.fullmatch(r"evt_(\d{4})(\d{2})(\d{2})_[0-9a-f]{12}", ref)
+    if match:
+        target = "-".join(match.groups()) + ".jsonl"
+        if is_daily_file(dir_fd, target) and ref in _refresh(dir_fd, target)[0].refs:
+            return True
+    return any(ref in _refresh(dir_fd, name)[0].refs for name in reverse_daily_files(dir_fd) if name != target)
+
+
+class WriteIndex:
+    """Cache each day for one locked append and publish only after the journal sync."""
+
+    def __init__(self, dir_fd: int, *, single: bool) -> None:
+        self.dir_fd = dir_fd
+        self.single = single
+        self.days: dict[str, _DailyKeys] = {}
+        self.dirty: set[str] = set()
+        self.pending = _DailyKeys(0, 0)
+        self.names: tuple[str, ...] | None = None
+
+    def _day(self, name: str) -> _DailyKeys:
+        if name not in self.days:
+            index, changed = _refresh(self.dir_fd, name)
+            self.days[name] = index
+            if changed:
+                self.dirty.add(name)
+        return self.days[name]
+
+    def _names(self, *, reverse: bool) -> Iterator[str]:
+        if self.single:
+            return reverse_daily_files(self.dir_fd) if reverse else daily_files(self.dir_fd)
+        if self.names is None:
+            self.names = tuple(daily_files(self.dir_fd))
+        return reversed(self.names) if reverse else iter(self.names)
+
+    def find_key(self, key: str) -> EventId | None:
+        if key in self.pending.keys:
+            return self.pending.keys[key]
+        for name in self._names(reverse=True):
+            if existing := self._day(name).keys.get(key):
+                if self.single:
+                    sync_record_file(self.dir_fd, name)
+                return existing
+        return None
+
+    def find_reference(self, ref: str, *, reservation: bool) -> EventId | None:
+        for name in self._names(reverse=False):
+            if existing := self._day(name).refs.get(ref):
+                if self.single and reservation:
+                    sync_record_file(self.dir_fd, name)
+                return existing
+        return self.pending.refs.get(ref)
+
+    def stage(self, name: str, record: dict) -> None:
+        self.pending.include(record)
+        if "idempotency_key" in record or "preflight_event_id" in record or record["action"] == "turn_preflight":
+            self.dirty.add(name)
+
+    def publish(self) -> None:
+        for name in self.dirty:
+            index, _ = _refresh(self.dir_fd, name, self.days.get(name))
+            _save(self.dir_fd, f".{name}.keys-v2", index)
