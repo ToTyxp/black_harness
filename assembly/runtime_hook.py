@@ -245,7 +245,7 @@ def _post_tool_result(payload: Mapping[str, Any], subcommand: str) -> tuple[dict
 
 
 def _record_merge_session(rt: RuntimeContainer, event: FactEventInput, verified_sha: str) -> None:
-    key = f"merge_sess_{event.conversation_id}_{verified_sha.strip().lower()[:12]}"
+    key = f"merge_sess_{event.conversation_id}_{verified_sha[:12]}"
     safe_append_event(rt.ledger, replace(event, action="merge_main", preflight_event_id=key))
 
 

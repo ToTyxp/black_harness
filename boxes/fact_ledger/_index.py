@@ -13,6 +13,13 @@ from vocab import EventId
 from .storage import daily_files, is_daily_file, open_regular, read_records, reverse_daily_files, sync_record_file
 
 
+def _reference_key(ref: str) -> str:
+    """Keep the session case-sensitive and fold only the merge commit prefix."""
+    if ref.startswith("merge_sess_") and re.fullmatch(r"merge_sess_.+_[0-9a-fA-F]{12}", ref):
+        return ref[:-12] + ref[-12:].lower()
+    return ref
+
+
 @dataclass
 class _DailyKeys:
     device: int
@@ -38,7 +45,7 @@ class _DailyKeys:
         self.refs.setdefault(event_id, EventId(event_id))
         ref = record.get("preflight_event_id")
         if isinstance(ref, str):
-            self.refs.setdefault(ref, EventId(event_id))
+            self.refs.setdefault(_reference_key(ref), EventId(event_id))
 
 
 def _load(dir_fd: int, name: str) -> _DailyKeys | None:
@@ -58,6 +65,9 @@ def _load(dir_fd: int, name: str) -> _DailyKeys | None:
         for domain in (index.keys, index.refs):
             if not isinstance(domain, dict) or not all(isinstance(v, str) and v for v in domain.values()):
                 return None
+        # Rebuild older snapshots in journal order to preserve the earliest receipt.
+        if any(ref != _reference_key(ref) for ref in index.refs):
+            return None
         return index
     except (OSError, ValueError, TypeError, KeyError):
         # Atomic replacement can unlink a reader's descriptor before fstat.
@@ -109,6 +119,7 @@ def _refresh(dir_fd: int, name: str, index: _DailyKeys | None = None) -> tuple[_
 
 
 def has_reference(dir_fd: int, ref: str) -> bool:
+    ref = _reference_key(ref)
     target = None
     match = re.fullmatch(r"evt_(\d{4})(\d{2})(\d{2})_[0-9a-f]{12}", ref)
     if match:
@@ -155,6 +166,7 @@ class WriteIndex:
         return None
 
     def find_reference(self, ref: str, *, reservation: bool) -> EventId | None:
+        ref = _reference_key(ref)
         for name in self._names(reverse=False):
             if existing := self._day(name).refs.get(ref):
                 if self.single and reservation:

@@ -48,6 +48,31 @@ class FactLedgerIndexTests(unittest.TestCase):
         self.assertEqual(reopened.append_event(followup), ids[0])
         self.assertEqual(reopened.summarize_recent().total_events, 1)
 
+    def test_merge_session_folds_only_sha_in_pending_and_persisted_refs(self):
+        prefix = "merge_sess_Team_A_"
+        raw = prefix + "ABCdef012345"
+        canonical = prefix + "abcdef012345"
+        event = FactEventInput("runtime_hook", "merge_main", 0, preflight_event_id=raw)
+        replay = replace(event, preflight_event_id=canonical)
+        first, second = self.ledger.append_events((event, replay))
+        self.assertEqual(first, second)
+        daily, = self.events.glob("*.jsonl")
+        self.assertEqual(json.loads(daily.read_bytes())["preflight_event_id"], raw)
+        sidecar = self.events / f".{daily.name}.keys-v2"
+        _, payload = sidecar.read_bytes().split(b"\n", 1)
+        self.assertEqual(json.loads(payload)["refs"], {first: first, canonical: first})
+        self.assertTrue(self.ledger.has_preflight_event(raw))
+        self.assertFalse(self.ledger.has_preflight_event(raw.lower()))
+
+        # An older, checksum-valid snapshot may still contain the raw alias.
+        stale = payload.replace(canonical.encode(), raw.encode())
+        sidecar.write_bytes(sha256(stale).hexdigest().encode() + b"\n" + stale)
+        reopened = FactLedger(self.root)
+        self.assertTrue(reopened.has_preflight_event(canonical))
+        self.assertEqual(reopened.append_event(replay), first)
+        self.assertEqual(reopened.append_event(event), first)
+        self.assertNotEqual(reopened.append_event(replace(event, idempotency_key=raw)), first)
+
     def test_phase_key_wins_over_shared_references_and_survives_rotation(self):
         reserve = FactEventInput(
             "codex_runner", "turn_preflight", 0, preflight_event_id="shared",

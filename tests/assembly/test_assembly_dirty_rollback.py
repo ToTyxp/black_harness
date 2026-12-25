@@ -171,6 +171,9 @@ class DirtyRollbackTests(RuntimeTestBase):
         self.assertEqual(len(ledger_rows(self.logs)), len(rows) + 1)
         self.check_keys(2)
         self.check_index(events, "keys-v1", "ids")
+        sha = self.merge_args["verified_sha"]
+        self.merge_hook("stable-first", sha.upper())
+        self.check_merge_sessions(sha)
         for path, data in before.items():
             self.assertEqual(path.read_bytes(), data)
 
@@ -181,8 +184,11 @@ class DirtyRollbackTests(RuntimeTestBase):
         self.assertEqual(snapshots, {head, stable})
         rows = ledger_rows(self.logs)
         self.hooks()
+        self.merge_hook("stable-first", sha.upper())
+        self.merge_hook("stable-first", sha)
         self.assertEqual(ledger_rows(self.logs), rows)
-        self.check_keys(2)
+        self.check_merge_sessions(sha)
+        self.check_keys(2, sessions=2)
         self.check_index(events, "keys-v2", "keys")
         self.collect()
 
@@ -219,8 +225,8 @@ class DirtyRollbackTests(RuntimeTestBase):
             print(json.dumps(dict(type="PLANNER_RESPONSE", step_index=step, created_at="2026-12-15T01:15:07Z")),
                   file=stream)
 
-    def hook(self, event, **fields):
-        payload = dict(conversationId="rollback-test", cwd=str(self.repo), workspace=str(self.repo),
+    def hook(self, event, conversation="rollback-test", **fields):
+        payload = dict(conversationId=conversation, cwd=str(self.repo), workspace=str(self.repo),
                        transcriptPath=str(self.transcript), artifactDirectoryPath=str(self.repo.parent), **fields)
         proc = subprocess.run(
             [sys.executable, "-B", str(self.runtime_dir / "runtime/runtime_hook.py"), "--event", event],
@@ -228,18 +234,29 @@ class DirtyRollbackTests(RuntimeTestBase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def merge_hook(self, conversation, sha):
+        args = dict(self.merge_args, verified_sha=sha)
+        self.hook("PostToolUse", conversation, toolCall=dict(name="bbx-runtime_bbx_bbx_merge_main", args=args))
+
     def hooks(self):
         self.hook("Stop", lastUserInput="/plan")
-        self.hook("PostToolUse", toolCall=dict(name="bbx-runtime_bbx_bbx_merge_main", args=self.merge_args))
+        self.merge_hook("rollback-test", self.merge_args["verified_sha"].upper())
         error = dict(ok=False, truncated=True, exit_code=19, preflight_event_id=self.merge_id)
         self.hook("PostToolUse", toolCall=dict(name="bbx-runtime_bbx_bbx_exec", args=dict(repo=str(self.repo))),
                   toolResult=dict(isError=True, content=[dict(type="text", text=json.dumps(error))]))
 
-    def check_keys(self, count):
+    def check_merge_sessions(self, sha):
+        refs = [row["preflight_event_id"] for row in ledger_rows(self.logs)
+                if row.get("preflight_event_id", "").startswith("merge_sess_")]
+        self.assertCountEqual(refs, [f"merge_sess_{session}_{sha[:12].upper()}"
+                                     for session in ("rollback-test", "stable-first")])
+
+    def check_keys(self, count, sessions=1):
         rows = ledger_rows(self.logs)
         refs = [r["preflight_event_id"] for r in rows if "preflight_event_id" in r]
         for prefix in ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_"):
-            self.assertEqual(sum(ref.startswith(prefix) for ref in refs), 1, prefix)
+            expected = sessions if prefix in ("merge_sess_", "sess_ptr_") else 1
+            self.assertEqual(sum(ref.startswith(prefix) for ref in refs), expected, prefix)
         keys = [r["idempotency_key"] for r in rows if "idempotency_key" in r]
         for phase in ("reserve", "finish"):
             self.assertEqual(keys.count(f"{self.ticket['attempt_id']}:{phase}"), 1)
