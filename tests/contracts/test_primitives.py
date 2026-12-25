@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
-from contracts.primitives.atomic_io import file_lock, write_bytes_atomic, write_json_atomic
+from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_bytes_atomic, write_json_atomic
 from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
     loads_strict,
@@ -213,6 +213,40 @@ class AtomicIoTests(unittest.TestCase):
             write_json_atomic(self.path, [float("inf")])
         self.assertEqual(self.path.read_bytes(), b"old")
         self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_probe_missing_never_creates_parent_or_lock(self):
+        for path in (self.path, self.path / "state.lock"):
+            with try_lock_existing(path) as state:
+                self.assertEqual(state, "missing")
+            self.assertFalse(self.path.exists())
+
+    def test_probe_holds_lock_and_releases_on_caller_error(self):
+        self.path.write_bytes(b"unchanged")
+        with self.assertRaisesRegex(BlockingIOError, "caller"), try_lock_existing(self.path) as state:
+            self.assertEqual(state, "acquired")
+            with try_lock_existing(self.path) as contender:
+                self.assertEqual(contender, "busy")
+            raise BlockingIOError("caller")
+        with file_lock(self.path, blocking=False):
+            with try_lock_existing(self.path) as state:
+                self.assertEqual(state, "busy")
+        self.assertEqual(self.path.read_bytes(), b"unchanged")
+
+    def test_probe_rejects_symlink_fifo_and_replaced_lock(self):
+        self.path.touch()
+        link = self.root / "link"
+        link.symlink_to(self.path)
+        with self.assertRaises(OSError), try_lock_existing(link):
+            self.fail("followed symlink")
+        fifo = self.root / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaisesRegex(ValueError, "regular"), try_lock_existing(fifo):
+            self.fail("accepted FIFO")
+        with patch.object(Path, "lstat", return_value=fifo.lstat()):
+            with self.assertRaisesRegex(ValueError, "replaced"), try_lock_existing(self.path):
+                self.fail("accepted replaced lock")
+        with try_lock_existing(self.path) as state:
+            self.assertEqual(state, "acquired")
 
     def test_sidecar_lock_survives_multiple_data_replacements_and_unlocks(self):
         lock = self.root / "state.lock"

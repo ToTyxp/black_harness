@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional, Protocol, Tuple
+from typing import Any, Mapping, Optional, Protocol, Sequence, Tuple
 
 from vocab import EventId
 
@@ -101,6 +101,10 @@ class FactLedgerPort(Protocol):
     """Owns 0700/0600 events/*.jsonl persistence and path-free outbound allowlist projection."""
 
     def append_event(self, event: FactEventInput) -> EventId: ...
+
+    def append_events(self, events: Sequence[FactEventInput]) -> Tuple[EventId, ...]:
+        """Append idempotently under one lock and return IDs in input order."""
+        ...
 
     def has_preflight_event(self, preflight_event_id: str) -> bool: ...
 

@@ -11,6 +11,7 @@ from contracts.cli.cli_contract import (
 from contracts.primitives.runtime_env import runtime_dirs
 
 DEFAULT_CONFIG_DIR, DEFAULT_LOG_DIR = runtime_dirs({})
+STABLE_RELEASES: tuple[str, ...] = ("4fdc987206443e9cb04b24d033eef8faa93dcdc3",)
 
 HOOK_TIMEOUT_SEC = 10
 CONFIRM_TIMEOUT_SEC = 90

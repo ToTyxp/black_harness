@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import stat
 import tempfile
-from typing import Any
+from typing import Any, Literal
 
 from .json_strict import dumps_bytes_strict
 
@@ -42,17 +42,40 @@ def write_json_atomic(path: Path, obj: Any, *, mode: int = 0o600, sort_keys: boo
     write_bytes_atomic(path, data + b"\n", mode=mode)
 
 
+def _lock_regular(fd: int, path: Path, *, blocking: bool) -> None:
+    opened = os.fstat(fd)
+    if not stat.S_ISREG(opened.st_mode):
+        raise ValueError(f"Expected a regular lock file: {path}")
+    fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+    if not os.path.samestat(opened, path.lstat()):
+        raise ValueError(f"Lock file replaced: {path}")
+
+
 @contextmanager
 def file_lock(path: Path, *, blocking: bool = True) -> Iterator[None]:
     """Lock a dedicated sidecar that stays in place across data file replacements."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode):
-            raise ValueError(f"Expected a regular lock file: {path}")
-        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
-        if not os.path.samestat(opened, path.lstat()):
-            raise ValueError(f"Lock file replaced: {path}")
+        _lock_regular(fd, path, blocking=blocking)
         yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def try_lock_existing(path: Path) -> Iterator[Literal["missing", "acquired", "busy"]]:
+    """Probe without creating a file and hold an acquired lock until context exit."""
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        yield "missing"
+        return
+    try:
+        try:
+            _lock_regular(fd, path, blocking=False)
+        except BlockingIOError:
+            yield "busy"
+        else:
+            yield "acquired"
     finally:
         os.close(fd)

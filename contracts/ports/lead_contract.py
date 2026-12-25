@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import Any, Mapping, Optional, Protocol, Sequence
 
 from .worktree_contract import BranchInstanceSnapshot
 
@@ -28,3 +28,5 @@ class LeadReply:
 class LeadPort(Protocol):
     def dispatch(self, repo: Path, snapshot: BranchInstanceSnapshot, tier: str, *,
                  conversation: Optional[str], action: Optional[str]) -> LeadReply: ...
+
+    def gc(self, *, apply: bool = False, active_keys: Sequence[str] = ()) -> Mapping[str, Any]: ...
