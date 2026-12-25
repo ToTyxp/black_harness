@@ -129,6 +129,8 @@ def _run(target, suite_scratch, extra_env):
                         os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             finally:
+                # Pool daemons and fake AppServers each register a separate session
+                # outside the unittest process group. Reap both before removing scratch.
                 reap_sandbox(task_scratch)
             output.seek(0)
             if code < 0 and not diagnostic:

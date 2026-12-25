@@ -199,7 +199,9 @@ class Crash(unittest.TestCase):
                                         cwd={str(runner.ROOT)!r}, stdout=subprocess.PIPE,
                                         env=dict(os.environ, BBX_CONFIG_DIR=str(config)))
                 app = int(pool.stdout.readline())
-                self.assertEqual(os.getpgid(app), pool.pid)
+                self.assertEqual(os.getsid(pool.pid), pool.pid)
+                self.assertEqual(os.getsid(app), app)
+                self.assertNotEqual(app, pool.pid)
                 print(pool.pid, app, file=record, flush=True)
         os.kill(os.getpid(), signal.SIGKILL)
 """)
@@ -208,7 +210,7 @@ class Crash(unittest.TestCase):
         self.assertIn(f"Test task terminated by signal {signal.SIGKILL}", output)
         task, *sessions = marker.read_text().splitlines()
         self.assertEqual(len(sessions), 2, output)
-        groups = [int(line.split()[0]) for line in sessions]
+        groups = [int(pid) for line in sessions for pid in line.split()]
         try:
             self.assertFalse(Path(task).exists())
             deadline = time.monotonic() + 3
@@ -217,7 +219,7 @@ class Crash(unittest.TestCase):
                 with suppress(ProcessLookupError):
                     while True:
                         os.killpg(group, 0)
-                        self.assertLess(time.monotonic(), deadline, f"Pool group {group} survived SIGKILL")
+                        self.assertLess(time.monotonic(), deadline, f"Detached group {group} survived SIGKILL")
                         time.sleep(0.02)
                 groups.pop()
         finally:
