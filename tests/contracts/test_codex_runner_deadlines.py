@@ -103,7 +103,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
             on_pool_binding=bindings.append, confirm_start=lambda _: cancelled.set(), cancel_check=cancelled.is_set,
         )
         with (patch("boxes.codex_runner.runner._CANCEL_RECEIPT_TIMEOUT_SEC", 0.05),
-              patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.5)):
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.5)):
             result = self.runner.run_turn(request)
             self.assertEqual((result.exit_code, result.reason), (130, "turn_cancelled"), result)
             self.assertIn("Stop unconfirmed", result.detail)
@@ -179,12 +179,13 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
 
     def test_interrupt_ack_without_completion_cannot_confirm_lease(self) -> None:
         request = replace(self.request, prompt="Unconfirmed interrupt", lease_id="job", generation=1, timeout_sec=6)
-        with patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.15), ThreadPoolExecutor(max_workers=1) as executor:
+        with patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.15), ThreadPoolExecutor(max_workers=1) as executor:
             task = executor.submit(self.runner.run_turn, request)
             binding = self.wait_binding("job")
             self.assertFalse(self.runner.interrupt_turn(**binding).confirmed)
             result = task.result(2)
-        self.assertTrue(result.pool_exited and result.start_unknown)
+        self.assertTrue(result.stop_unconfirmed)
+        self.assertFalse(result.pool_exited or result.can_retry_salvage)
         self.assertFalse(self.runner.confirm_turn_stopped(**binding).confirmed)
 
     def test_shared_exit_marks_all_leased_turns_unknown_even_after_start_confirmation(self) -> None:

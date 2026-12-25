@@ -72,6 +72,8 @@ RESPONSES = {
     "thread/start": "v2/ThreadStartResponse",
     "thread/resume": "v2/ThreadResumeResponse",
     "turn/start": "v2/TurnStartResponse",
+    "thread/turns/list": "v2/ThreadTurnsListResponse",
+    "thread/backgroundTerminals/clean": "v2/ThreadBackgroundTerminalsCleanResponse",
     "thread/unsubscribe": "v2/ThreadUnsubscribeResponse",
 }
 
@@ -102,7 +104,9 @@ async def exchange(case: unittest.TestCase, home):
 
     stdin = Mock(write=write, drain=AsyncMock(), is_closing=Mock(return_value=False))
     app = AppServer()
-    with patch("asyncio.create_subprocess_exec", return_value=Mock(stdin=stdin, stdout=stdout)):
+    app.config = home
+    app.instance = "schema"
+    with patch("asyncio.create_subprocess_exec", return_value=Mock(pid=123, stdin=stdin, stdout=stdout)):
         await app.start("codex", home, {})
     try:
         cwd = str(home)
@@ -115,7 +119,7 @@ async def exchange(case: unittest.TestCase, home):
                 "prompt": prompt, "model": "fake", "effort": "medium", "multi_agent": True,
                 "output_schema": {"type": "object"}, "timeout_sec": 5,
             }
-            turn = Turn(app, request, None, None, tier_candidates=("ultrafast",))
+            turn = Turn(app, request, None, tier_candidates=("ultrafast",))
             result = await turn.run()
             if sid is None:
                 case.assertEqual(result["status"], 0, result)
@@ -126,7 +130,7 @@ async def exchange(case: unittest.TestCase, home):
             else:
                 case.assertEqual(result["reason"], "turn_failed", result)
                 case.assertIn("ultrafast", result["detail"])
-            await turn.detach()
+            await asyncio.wait_for(turn.detach(), 2)
         case.assertFalse(pending)
         case.assertTrue(set(RESPONSES.values()) <= {name for name, _ in frames})
         return frames
@@ -143,9 +147,13 @@ def verify_codex_protocol_schemas(case: unittest.TestCase):
             out = home / ("experimental" if flags else "default")
             subprocess.run(["codex", "app-server", "generate-json-schema", "--out", str(out), *flags],
                            check=True, timeout=30)
+            # Background terminal cleanup is an experimental app-server method.
+            exported = [(name, msg) for name, msg in frames if flags or (
+                name != RESPONSES["thread/backgroundTerminals/clean"]
+                and msg.get("method") != "thread/backgroundTerminals/clean")]
             schemas = {name: json.loads((out / f"{name}.json").read_text(encoding="utf-8"))
-                       for name in {name for name, _ in frames}}
-            for name, message in frames:
+                       for name in {name for name, _ in exported}}
+            for name, message in exported:
                 method = message.get("method")
                 with case.subTest(export=out.name, schema=name, method=method):
                     root = schema = schemas[name]

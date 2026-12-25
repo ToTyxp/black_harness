@@ -1,0 +1,94 @@
+"""Encode requests and validate pool results."""
+
+from dataclasses import asdict
+import math
+from pathlib import Path
+
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.ports.runner_contract import TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA, parse_deliverables
+from contracts.primitives.json_strict import loads_strict
+from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
+
+from .wire import valid_lease
+
+
+def _request(req: TurnRequest) -> dict:
+    if req.sandbox not in get_guard_policy().rpc_roles.get(req.role, {}):
+        raise ValueError("Unsupported Codex role and sandbox combination")
+    if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
+        raise ValueError("Invalid Codex session ID")
+    if (req.lease_id is not None or req.generation is not None) and not valid_lease(req.lease_id, req.generation):
+        raise ValueError("Invalid lease ID or generation")
+    model = req.model
+    if req.budget and model is None:
+        model = req.budget.frozen_model
+    policy = resolve_role_turn_policy(
+        req.role,
+        model=model, effort=req.effort, service_tier=req.service_tier,
+    )
+    timeout = req.timeout_sec
+    if (timeout is not None
+            and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0)):
+        raise ValueError("Codex turn timeout must be finite and greater than zero")
+    if not isinstance(req.prompt, str) or (req.instructions is not None and not isinstance(req.instructions, str)):
+        raise ValueError("Codex prompt and instructions must be text")
+    cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
+    if not cwd.is_dir() or not repo.is_dir():
+        raise ValueError("Codex requires working and repository directories")
+    return {
+        "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
+        "role": req.role, "graph_dir": str(Path(req.graph_dir).resolve(strict=True)) if req.graph_dir else None,
+        "model": policy.model,
+        "lease_id": req.lease_id, "generation": req.generation,
+        "effort": policy.effort,
+        "budget": asdict(req.budget) if req.budget is not None else None,
+        "service_tier": policy.service_tier_preference[0] if req.service_tier is not None else None,
+        "instructions": req.instructions, "session_id": req.session_id,
+        "multi_agent": bool(req.multi_agent), "timeout_sec": timeout,
+        "output_schema": dict(req.output_schema) if req.output_schema is not None else None,
+    }
+
+
+def _result(req: TurnRequest, response: dict) -> TurnResult:
+    code = response["status"]
+    if type(code) is not int:
+        raise ValueError("Invalid pool turn status")
+    raw = response.get("final", "")
+    pool_exited = response.get("pool_exited") is True
+    fields = {
+        "session_id": response.get("session_id") or req.session_id,
+        "started_attempt_ids": tuple(response.get("started_attempt_ids", ())),
+        "pool_instance_id": response.get("pool_instance_id"), "turn_id": response.get("turn_id"),
+        "pool_exited": pool_exited, "stop_unconfirmed": response.get("stop_unconfirmed") is True,
+        "start_unknown": pool_exited or (req.budget is not None and response.get("start_unknown") is not False),
+        "raw_text": raw, "metrics": response.get("metrics", {}),
+    }
+    if code or req.output_schema is None:
+        can_retry_salvage = (
+            code in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE)
+            and not fields["stop_unconfirmed"] and response.get("can_retry_salvage", code == TEMP_FAILURE_EXIT_CODE) is True
+        )
+        return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
+                          can_retry_salvage=can_retry_salvage)
+    deliverables = ()
+    try:
+        structured = loads_strict(raw)
+        if req.output_schema == WORKER_RECEIPT_SCHEMA:
+            if isinstance(structured, dict) and structured.keys() == {"state", "summary", "assumptions"}:
+                return TurnResult(False, 70, **fields, phase="receipt", reason="DELIVERABLES_MISSING")
+            if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
+                    or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]
+                    or not isinstance(structured["summary"], str) or not _strings(structured["assumptions"])):
+                raise ValueError("Invalid worker receipt")
+            deliverables = parse_deliverables(structured["deliverables"], allow_empty=structured["state"] != "completed")
+    except ValueError:
+        return TurnResult(False, 70, **fields, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
+    values = structured if isinstance(structured, dict) else {}
+    state, summary, assumptions = (values.get(key) for key in ("state", "summary", "assumptions"))
+    return TurnResult(True, 0, **fields, deliverables=deliverables, worker_state=state if isinstance(state, str) else None,
+                      summary=summary if isinstance(summary, str) else "", assumptions=tuple(assumptions) if _strings(assumptions) else ())
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)

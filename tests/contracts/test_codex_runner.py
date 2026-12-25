@@ -175,6 +175,12 @@ class OfflineRunnerTests(unittest.TestCase):
                         self.assertFalse(confirmed(*unbound))
                 finally:
                     os.close(lock)
+                self.assertFalse(confirmed(*args))  # Missing app-server lock.
+                hold = runner._try_lock("app-hold.lock", create=True)
+                try:
+                    self.assertFalse(confirmed(*args))
+                finally:
+                    os.close(hold)
                 self.assertTrue(confirmed(*args))
                 proof = runner.recorded_stop(*unbound)
                 self.assertTrue(proof.confirmed)
@@ -751,7 +757,9 @@ class RunnerRoutingTests(unittest.IsolatedAsyncioTestCase):
                 return
             elif method == "turn/interrupt":
                 interrupted.add((params["threadId"], params["turnId"]))
-                notice("turn/completed", threadId=params["threadId"], turn={"id": params["turnId"]})
+                notice("turn/completed", threadId=params["threadId"], turn={"id": params["turnId"], "status": "interrupted"})
+            elif method == "thread/turns/list":
+                result = {"data": []}
             elif method == "thread/unsubscribe":
                 unsubscribed.add(params["threadId"])
             app.dispatch({"id": request_id, "result": result})

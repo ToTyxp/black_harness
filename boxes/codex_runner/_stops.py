@@ -49,6 +49,10 @@ def record_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBin
     write_private(path, encode(dict(request_id=request_id, attempt_id=attempt_id, **asdict(binding))))
 
 
+def remove_start(config: Path, identity: AttemptIdentity) -> None:
+    (config / "turn-starts" / _path(config, identity).name).unlink(missing_ok=True)
+
+
 def record_start(config: Path, request_id: str, attempt_id: str, binding: PoolBinding, app_pid: int) -> None:
     identity = AttemptIdentity(request_id, attempt_id, binding.lease_id, binding.generation)
     path = config / "turn-starts" / _path(config, identity).name
@@ -94,8 +98,12 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
             data = _read(path)
             check_exit = False
         except FileNotFoundError:
-            data = _read(start)
-            check_exit = True
+            try:
+                data = _read(start)
+                check_exit = True
+            except FileNotFoundError:
+                data = _read(path)
+                check_exit = False
         if not isinstance(data, dict) or not valid_lease(data.get("lease_id"), data.get("generation")):
             return unknown
         if data.get("not_started") is True:

@@ -102,7 +102,7 @@ class ContractFakeCodex(FakeCodex):
         self.record(method, **params)
         self.reply(request_id)
 
-    unsubscribe = initialize
+    unsubscribe = clean = initialize
 
     def model_list(self, method, request_id, params):
         self.record(method, **params)
@@ -199,7 +199,7 @@ class ContractFakeCodex(FakeCodex):
         if prompt == "Unconfirmed interrupt":
             self.unconfirmed.add(turn)
             return
-        if prompt in ("Idle turn", "Late start", "Interruptible turn"):
+        if prompt in ("Change network", "Change reviewer", "Idle turn", "Late start", "Interruptible turn"):
             return
         if prompt == "Close stream":
             assert self.stdio
@@ -304,11 +304,15 @@ class InProcessAppServer(AppServer):
 
     def __init__(self, log_path):
         super().__init__()
+        self.log_path = log_path
         self.stdout = asyncio.StreamReader(limit=MESSAGE_LIMIT)
         self.fake = ContractFakeCodex(lambda message: self.stdout.feed_data(encode(message)), log_path)
 
+    def replacement(self):
+        return InProcessAppServer(self.log_path)
+
     async def start(self, codex, home, proxy):
-        self.process = SimpleNamespace(stdout=self.stdout)
+        self.process = SimpleNamespace(stdout=self.stdout, pid=os.getpid())
         self.reader = asyncio.create_task(self.read())
         await self.call("initialize", {})
 

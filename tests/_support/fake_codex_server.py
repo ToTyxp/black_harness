@@ -21,6 +21,8 @@ class FakeCodex:
             "model/list": self.model_list,
             "thread/start": self.open_thread,
             "thread/resume": self.open_thread,
+            "thread/turns/list": self.turn_list,
+            "thread/backgroundTerminals/clean": self.clean,
             "thread/unsubscribe": self.unsubscribe,
             "turn/start": self.start_turn,
             "turn/interrupt": self.interrupt,
@@ -56,6 +58,12 @@ class FakeCodex:
         })
 
     def interrupt(self, method, request_id, params):
+        self.reply(request_id)
+
+    def turn_list(self, method, request_id, params):
+        self.reply(request_id, {"data": [], "nextCursor": None})
+
+    def clean(self, method, request_id, params):
         self.reply(request_id)
 
     def unsubscribe(self, method, request_id, params):
@@ -208,6 +216,8 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                 "status": "completed",
                 "receiverThreadIds": [f"{tid}-child"],
             })
+            notice("turn/completed", threadId=f"{tid}-child",
+                   turn={"id": f"{turn_id}-child", "status": "completed", "items": []})
         if "METERED" in prompt_text:
             usage = {"inputTokens": 100, "cachedInputTokens": 75, "outputTokens": 20,
                      "reasoningOutputTokens": 0, "totalTokens": 120}

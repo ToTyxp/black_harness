@@ -142,19 +142,23 @@ class RunnerTurnTests(LiveRunnerTestBase):
             return 0
 
         async def unconfirmed(app):
+            if exited.is_set():
+                return True
             app.process.wait = wait_for_exit
             await close(app)
             return False
 
-        with patch.object(InProcessAppServer, "close", unconfirmed), patch("boxes.codex_runner.turn.DETACH_TIMEOUT_SEC", 0.05):
+        self.enterContext(patch.object(InProcessAppServer, "close", unconfirmed))
+        with patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05):
             result = self.runner.run_turn(replace(self.request, sandbox="cow", prompt="Unconfirmed interrupt",
                                                   timeout_sec=0.1))
-        self.assertTrue(result.pool_exited)
+        self.assertFalse(result.pool_exited)
+        self.assertTrue(result.stop_unconfirmed)
         self.assertFalse(result.can_retry_salvage)
         self.assertTrue(result.metrics["turn_tmp_retained"])
+        self.assertFalse(self.runner.drain_pool(0.1))
         self.assertTrue(waiting.wait(2))
-        self.assertFalse((self.config / "pool-state.json").exists())
-        self.assertFalse((self.config / "pool-observer.json").exists())
+        self.assertTrue(self.runner.read_pool_live_status().stopping)
         self.assertFalse(self.runner.drain_pool(0.1))
         swap = Mock()
         with self.assertRaises(RuntimeError):
@@ -163,7 +167,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.socket_loop.loop.call_soon_threadsafe(exited.set)
         self.assertTrue(self.runner.drain_pool(2))
         tmp = self.log("thread/start")[0]["config"]["shell_environment_policy"]["set"]["TMPDIR"]
-        self.assertTrue(Path(tmp).is_dir())
+        self.assertFalse(Path(tmp).exists())
 
     def test_worker_deliverables(self) -> None:
         req = replace(self.request, sandbox="worktree", role="worker", output_schema=WORKER_RECEIPT_SCHEMA)

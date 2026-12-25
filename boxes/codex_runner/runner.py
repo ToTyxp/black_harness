@@ -1,73 +1,47 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
 from collections.abc import Callable
-from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict
 import fcntl
 import math
 import os
 from pathlib import Path
 import secrets
-import socket
 import stat
-from threading import Thread
 import time
 
 from contracts.policies.guard_policy import get_guard_policy
-from contracts.ports.guard_contract import RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest
-from contracts.policies.model_policy import resolve_role_turn_policy
-from contracts.primitives.json_strict import loads_strict
+from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
+from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import (
     ApprovalHandler, AttemptIdentity, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
-    WORKER_RECEIPT_SCHEMA, parse_deliverables,
 )
 from contracts.primitives.runtime_env import (
     expand_host_path, resolve_cache_dir, resolve_codex_home, runtime_dirs, verify_current_snapshot,
 )
 from vocab.errors import BbxError
-from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
+from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
 from ._defaults import (
-    CANCEL_POLL_SEC, CONTROL_TIMEOUT, DETACH_TIMEOUT_SEC,
+    CANCEL_POLL_SEC, CONTROL_TIMEOUT,
     DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC, STARTUP_TIMEOUT,
 )
+from ._app_hold import reap, released
+from ._client_session import ClientSession, _StartReport, _CancelUnconfirmed
+from ._codec import _request, _result
 from ._stops import read_stop
 from .home import (
     ProxyCheck, checked_bin_paths, executable, native_config_digest, pool_denied_paths,
     private_directory, proxy_digest, proxy_preflight,
 )
 from .transport import (
-    LAUNCH_LOCK, LOCK, PACKAGE_ROOT, LineReader, PoolTransport, TurnCancelled,
+    LAUNCH_LOCK, LOCK, PACKAGE_ROOT, PoolTransport, TurnCancelled,
     UnixPoolTransport, check_cancelled, control, exchange,
 )
-from .wire import APPROVAL_METHODS, approval_payload, encode, turn_frame_type, valid_lease
 
 
-_CANCEL_RECEIPT_TIMEOUT_SEC = DETACH_TIMEOUT_SEC + CONTROL_TIMEOUT
-
-
-@dataclass
-class _StartReport:
-    pending: str | None = None
-    confirmed: list[str] = field(default_factory=list)
-    binding: PoolBinding | None = None
-
-    def interrupted(self, req, exit_code, reason, detail="", *, metrics=None):
-        binding = self.binding
-        return TurnResult(
-            False, exit_code, binding.thread_id if binding else req.session_id, reason=reason, detail=detail,
-            pool_instance_id=binding.pool_instance_id if binding else None,
-            turn_id=binding.turn_id if binding else None,
-            started_attempt_ids=tuple(self.confirmed), start_unknown=self.pending is not None, metrics=metrics or {},
-            can_retry_salvage=reason == "pool_unavailable" and self.pending is None and not self.confirmed,
-        )
-
-
-class _CancelUnconfirmed(Exception):
-    def __init__(self, result: TurnResult) -> None:
-        super().__init__(result.detail)
-        self.result = result
+_TURN_CONTROL_TIMEOUT_SEC = _CANCEL_RECEIPT_TIMEOUT_SEC = DETACH_TIMEOUT_SEC + CONTROL_TIMEOUT
 
 
 def _valid_live_status(status: dict) -> bool:
@@ -183,8 +157,10 @@ class CodexRunner:
         # A transport failure says nothing about the lifetime of the lock holder.
         fd = self._lock_pool(create=False)
         if fd is not None:
-            os.close(fd)
-            return True
+            try:
+                return released(self.config_dir)
+            finally:
+                os.close(fd)
         status = control(self.transport, self.config_dir, "status")
         current = status.get("pool_instance_id")
         return (status.get("running") is True and isinstance(current, str)
@@ -206,7 +182,7 @@ class CodexRunner:
         try:
             request = {"action": action, **asdict(binding), **identity}
             with exchange(self.transport, self.config_dir, request) as (_, stream):
-                data = stream.read(CONTROL_TIMEOUT)
+                data = stream.read(_TURN_CONTROL_TIMEOUT_SEC)
             if data.get("unstarted") is not None:
                 data["unstarted"] = AttemptIdentity(**data["unstarted"])
             result = StopConfirmation(**data)
@@ -272,7 +248,7 @@ class CodexRunner:
             if fd is not None:
                 try:
                     if _processes_gone(observed):
-                        return True
+                        return reap(self.config_dir, deadline)
                 finally:
                     os.close(fd)
             elif (remaining := deadline - time.monotonic()) > 0:
@@ -415,188 +391,12 @@ class CodexRunner:
              policy: TurnSandboxPolicy) -> dict:
         cancel_check = req.cancel_check
         request = {"action": "run", "identity": identity, "turn": turn}
+        if req.budget:
+            starts.pending = req.budget.attempt_id
+        starts.dispatched = True
         with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
-            if req.budget:
-                starts.pending = req.budget.attempt_id
-            while True:
-                try:
-                    message = stream.read(cancel_check=cancel_check)
-                except TurnCancelled:
-                    return _cancel_turn(conn, stream, req, starts, policy)
-                kind = turn_frame_type(message)
-                if kind == "started_attempt":
-                    attempt_id = message["started_attempt_id"]
-                    if not starts.pending or attempt_id != starts.pending:
-                        raise ValueError("Invalid start confirmation")
-                    starts.confirmed.append(attempt_id)
-                    starts.pending = None
-                    if req.lease_id is not None:
-                        raw = message["pool_binding"]
-                        if (not isinstance(raw, dict) or not valid_lease(raw.get("lease_id"), raw.get("generation"))
-                                or (raw["lease_id"], raw["generation"]) != (req.lease_id, req.generation)):
-                            raise ValueError("Mismatched lease in start confirmation")
-                        binding = PoolBinding(**raw)
-                        if not all(isinstance(value, str) and value.strip() for value in (
-                                binding.pool_instance_id, binding.thread_id, binding.turn_id)):
-                            raise ValueError("Invalid pool binding")
-                        starts.binding = binding
-                        if req.on_pool_binding:
-                            req.on_pool_binding(binding)
-                    if req.confirm_start:
-                        req.confirm_start(attempt_id)
-                    continue
-                if kind == "reserve_attempt":
-                    previous = message["reserve_attempt"]
-                    next_id = None
-                    if req.budget and req.reserve_attempt and isinstance(previous, str):
-                        try:
-                            next_id = req.reserve_attempt(previous)
-                        except Exception:
-                            # A failed durable reservation never authorizes another start.
-                            pass
-                    if isinstance(next_id, str):
-                        starts.binding = None
-                        starts.pending = next_id
-                    conn.sendall(encode({
-                        "frame_type": "reserve_attempt", "approval_id": message["approval_id"],
-                        "result": {"attempt_id": next_id if isinstance(next_id, str) else None},
-                    }))
-                    continue
-                if kind == "result":
-                    return message
-                method, params = message["method"], message["params"]
-                if method not in APPROVAL_METHODS or not isinstance(params, dict):
-                    raise ValueError("Invalid approval request from pool")
-                # An approval callback can outlive the turn. Keep reading the connection for timeout or cancellation.
-                if self.approval_handler is None:
-                    self._reply_approval(conn, policy, message)
-                else:
-                    Thread(target=self._reply_approval, args=(conn, policy, message), daemon=True).start()
-
-    def _reply_approval(self, conn: socket.socket, policy: TurnSandboxPolicy, message: dict) -> None:
-        try:
-            conn.sendall(self._approval(policy, message))
-        except OSError:
-            with suppress(OSError):
-                conn.shutdown(socket.SHUT_RDWR)
-
-    def _approval(self, policy: TurnSandboxPolicy, message: dict) -> bytes:
-        method, params = message["method"], message["params"]
-        response = {"frame_type": "approval", "approval_id": message["approval_id"]}
-        rule = "guard:rpc.no_handler"
-        if self.approval_handler is not None:
+            session = ClientSession(conn, self, _CANCEL_RECEIPT_TIMEOUT_SEC)
             try:
-                req = RpcApprovalRequest(
-                    method, params, policy.cwd, policy.repo, policy.sandbox == "readonly", str(self.config_dir),
-                    role=policy.role, sandbox=policy.sandbox, turn_tmp=policy.turn_tmp or "",
-                    graph_dir=policy.graph_dir or "", sandbox_policy=policy,
-                )
-                decision = self.approval_handler(req)
-                return encode({**response, "result": approval_payload(method, params, decision),
-                               "accepted": decision.accept is True, "rule": decision.rule})
-            except Exception:
-                rule = "guard:rpc.callback_error"
-        return encode({**response, "result": approval_payload(method, params), "accepted": False, "rule": rule})
-
-
-def _cancel_turn(conn: socket.socket, stream: LineReader, req: TurnRequest, starts: _StartReport,
-                 policy: TurnSandboxPolicy) -> dict:
-    deadline = time.monotonic() + _CANCEL_RECEIPT_TIMEOUT_SEC
-    try:
-        conn.sendall(encode({"action": "cancel"}))
-        # Skip queued callbacks without granting approvals or reserving another attempt.
-        while (remaining := deadline - time.monotonic()) > 0:
-            reply = stream.read(remaining)
-            if turn_frame_type(reply) == "result":
-                # Completion may race cancellation. Preserve the pool's stop evidence in either case.
-                reply.update(status=130, reason="turn_cancelled", final="")
-                return reply
-        raise TimeoutError("Pool cancellation timed out")
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        retained = policy.turn_tmp and os.path.isdir(policy.turn_tmp)
-        result = starts.interrupted(
-            req, 130, "turn_cancelled", f"Stop unconfirmed: {exc}",
-            metrics={"turn_tmp_retained": True} if retained else {},
-        )
-        raise _CancelUnconfirmed(result) from exc
-
-
-def _request(req: TurnRequest) -> dict:
-    if req.sandbox not in get_guard_policy().rpc_roles.get(req.role, {}):
-        raise ValueError("Unsupported Codex role and sandbox combination")
-    if req.session_id is not None and (not isinstance(req.session_id, str) or not req.session_id):
-        raise ValueError("Invalid Codex session ID")
-    if (req.lease_id is not None or req.generation is not None) and not valid_lease(req.lease_id, req.generation):
-        raise ValueError("Invalid lease ID or generation")
-    model = req.model
-    if req.budget and model is None:
-        model = req.budget.frozen_model
-    policy = resolve_role_turn_policy(
-        req.role,
-        model=model, effort=req.effort, service_tier=req.service_tier,
-    )
-    timeout = req.timeout_sec
-    if (timeout is not None
-            and (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0)):
-        raise ValueError("Codex turn timeout must be finite and greater than zero")
-    if not isinstance(req.prompt, str) or (req.instructions is not None and not isinstance(req.instructions, str)):
-        raise ValueError("Codex prompt and instructions must be text")
-    cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
-    if not cwd.is_dir() or not repo.is_dir():
-        raise ValueError("Codex requires working and repository directories")
-    return {
-        "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
-        "role": req.role, "graph_dir": str(Path(req.graph_dir).resolve(strict=True)) if req.graph_dir else None,
-        "model": policy.model,
-        "lease_id": req.lease_id, "generation": req.generation,
-        "effort": policy.effort,
-        "budget": asdict(req.budget) if req.budget is not None else None,
-        "service_tier": policy.service_tier_preference[0] if req.service_tier is not None else None,
-        "instructions": req.instructions, "session_id": req.session_id,
-        "multi_agent": bool(req.multi_agent), "timeout_sec": timeout,
-        "output_schema": dict(req.output_schema) if req.output_schema is not None else None,
-    }
-
-
-def _result(req: TurnRequest, response: dict) -> TurnResult:
-    code = response["status"]
-    if type(code) is not int:
-        raise ValueError("Invalid pool turn status")
-    raw = response.get("final", "")
-    pool_exited = response.get("pool_exited") is True
-    fields = {
-        "session_id": response.get("session_id") or req.session_id,
-        "started_attempt_ids": tuple(response.get("started_attempt_ids", ())),
-        "pool_instance_id": response.get("pool_instance_id"), "turn_id": response.get("turn_id"),
-        "pool_exited": pool_exited,
-        "start_unknown": pool_exited or (req.budget is not None and response.get("start_unknown") is not False),
-        "raw_text": raw, "metrics": response.get("metrics", {}),
-    }
-    if code or req.output_schema is None:
-        can_retry_salvage = (
-            code in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE)
-            and response.get("can_retry_salvage", code == TEMP_FAILURE_EXIT_CODE) is True
-        )
-        return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
-                          can_retry_salvage=can_retry_salvage)
-    deliverables = ()
-    try:
-        structured = loads_strict(raw)
-        if req.output_schema == WORKER_RECEIPT_SCHEMA:
-            if isinstance(structured, dict) and structured.keys() == {"state", "summary", "assumptions"}:
-                return TurnResult(False, 70, **fields, phase="receipt", reason="DELIVERABLES_MISSING")
-            if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
-                    or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]
-                    or not isinstance(structured["summary"], str) or not _strings(structured["assumptions"])):
-                raise ValueError("Invalid worker receipt")
-            deliverables = parse_deliverables(structured["deliverables"], allow_empty=structured["state"] != "completed")
-    except ValueError:
-        return TurnResult(False, 70, **fields, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
-    values = structured if isinstance(structured, dict) else {}
-    state, summary, assumptions = (values.get(key) for key in ("state", "summary", "assumptions"))
-    return TurnResult(True, 0, **fields, deliverables=deliverables, worker_state=state if isinstance(state, str) else None,
-                      summary=summary if isinstance(summary, str) else "", assumptions=tuple(assumptions) if _strings(assumptions) else ())
-
-
-def _strings(value: object) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+                return session.receive(stream, req, starts, policy)
+            finally:
+                session.close()

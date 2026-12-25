@@ -1,10 +1,11 @@
 """Multiplex Codex JSON-RPC over one app-server subprocess."""
 
 import asyncio
-from contextlib import suppress
 from itertools import count
 from pathlib import Path
+import time
 
+from ._app_hold import hold, publish, reap
 from ._defaults import APP_RPC_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .home import child_environment
 from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, decode, encode
@@ -48,6 +49,9 @@ def turn_id(params: dict) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+TERMINAL = ("completed", "failed", "interrupted")
+
+
 class TurnRoute:
     def __init__(self) -> None:
         self.queue = asyncio.Queue()
@@ -56,11 +60,13 @@ class TurnRoute:
         self.completion = asyncio.Event()
         self.children = set()
         self.detaching = False
+        self.revision = 0
 
     def started(self, sid: str, turn: str | None) -> None:
         pair = (sid, turn)
-        if turn is not None and pair not in self.completed:
+        if turn is not None and pair not in self.completed and pair not in self.active:
             self.active.add(pair)
+            self.revision += 1
 
 
 class AppServer:
@@ -69,16 +75,31 @@ class AppServer:
         self.reader = None
         self.waiting = {}
         self.routes = {}
+        self.roots = {}
+        self.config = None
+        self.instance = None
         self.ids = count(1)
 
+    def replacement(self):
+        return AppServer()
+
     async def start(self, codex: str, home: Path, proxy: dict[str, str]) -> None:
-        self.process = await asyncio.create_subprocess_exec(
-            codex, "--no-daemon", "app-server", "--stdio",
-            "--disable", "system_proxy_fallback", "--disable", "plugins",
-            "--disable", "remote_plugin", "--disable", "apps",
-            cwd=home, env=child_environment(home, proxy), stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MESSAGE_LIMIT,
-        )
+        deadline = time.monotonic() + 2 * PROCESS_SHUTDOWN_TIMEOUT_SEC
+        with hold(self.config, deadline) as fd:
+            (self.config / "app-server.json").unlink(missing_ok=True)
+            self.process = await asyncio.create_subprocess_exec(
+                codex, "--no-daemon", "app-server", "--stdio",
+                "--disable", "system_proxy_fallback", "--disable", "plugins",
+                "--disable", "remote_plugin", "--disable", "apps",
+                start_new_session=True, pass_fds=(fd,),
+                cwd=home, env=child_environment(home, proxy), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MESSAGE_LIMIT,
+            )
+        try:
+            publish(self.config, self.instance, self.process.pid)
+        except OSError:
+            self.process.stdin.close()
+            raise
         self.reader = asyncio.create_task(self.read())
         await self.call("initialize", {
             "clientInfo": {"name": "bbx-runner", "version": "10.0.0"},
@@ -142,13 +163,29 @@ class AppServer:
                 future.set_exception(RpcError("Invalid RPC result"))
             else:
                 if sid is not None and (route := self.routes.get(sid)) is not None:
-                    route.started(sid, turn_id(result))
+                    self._started(route, sid, turn_id(result))
                 future.set_result(result)
             return
         if not isinstance(method, str):
             return
         params = message.get("params")
         sid = thread_id(params) if isinstance(params, dict) else None
+        if sid:
+            self._notify(sid, method, params, message)
+        elif "id" in message:
+            self.respond(message)
+
+    def _started(self, route, sid, tid):
+        if tid and sid not in route.children:
+            self.roots[tid] = route
+        route.started(sid, tid)
+        route.completion.set()
+
+    def _notify(self, sid, method, params, message):
+        turn = params.get("turn")
+        if isinstance(turn, dict) and isinstance(root := turn.get("rootTurnId"), str):
+            if owner := self.roots.get(root):
+                self.route_child(sid, owner)
         if sid and method == "thread/started":
             parent = parent_id(params)
             if sid != parent and (owner := self.routes.get(parent)) is not None:
@@ -169,8 +206,9 @@ class AppServer:
                         if isinstance(child, str) and child and child != sid:
                             self.route_child(child, route)
             if method == "turn/started":
-                route.started(sid, turn_id(params))
-            elif method == "turn/completed" and (completed := turn_id(params)) is not None:
+                self._started(route, sid, turn_id(params))
+            elif (method == "turn/completed" and isinstance(turn, dict)
+                  and turn.get("status") in TERMINAL and (completed := turn_id(params))):
                 pair = (sid, completed)
                 route.active.discard(pair)
                 route.completed.add(pair)
@@ -186,6 +224,7 @@ class AppServer:
         if sid not in self.routes:
             self.routes[sid] = route
             route.children.add(sid)
+            route.completion.set()
 
     async def read(self) -> None:
         try:
@@ -201,17 +240,15 @@ class AppServer:
                 route.queue.put_nowait(None)
 
     async def close(self) -> bool:
-        if self.process is not None and self.process.returncode is None:
-            with suppress(OSError):
-                self.process.terminate()
+        if self.process is not None and self.config:
+            deadline = time.monotonic() + 2 * PROCESS_SHUTDOWN_TIMEOUT_SEC
+            if not await asyncio.to_thread(reap, self.config, deadline, self.instance):
+                return False
             try:
                 await asyncio.wait_for(self.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
             except TimeoutError:
-                with suppress(OSError):
-                    self.process.kill()
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
+                return False
         if self.reader is not None:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
-        return self.process is None or self.process.returncode is not None
+        return True

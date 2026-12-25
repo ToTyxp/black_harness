@@ -14,12 +14,14 @@ from contracts.ports.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, LiveTurnPublic, PoolBinding,
 )
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
-from vocab import BbxError, parse_branch_ref, parse_slice_id, short_branch_name
+from vocab import BbxError, parse_branch_ref, parse_run_id, parse_slice_id, short_branch_name
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
-from ._defaults import DETACH_TIMEOUT_SEC
+from ._settings import DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS as DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
+from ._settings import SandboxMismatch, _check_security, _thread_params
+from ._detach import detach
 from ._turn_usage import TurnUsage
-from .app_server import AppServer, RpcError, RpcRejected, TurnRoute, thread_id, turn_id
+from .app_server import TERMINAL, AppServer, RpcError, RpcRejected, TurnRoute, thread_id, turn_id
 from .model_tiers import (
     normalize_service_tier as normalize_service_tier,
     resolve_service_tier_candidates as resolve_service_tier_candidates,
@@ -29,91 +31,28 @@ from .model_tiers import (
 from .wire import APPROVAL_METHODS
 
 
-DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
-
-
-def _thread_params(request: dict, policy: TurnSandboxPolicy, service_tier: str | None) -> dict:
-    config = {
-        "features": {"multi_agent": policy.sandbox != "worktree" and bool(request.get("multi_agent"))},
-        "default_permissions": policy.profile_name,
-        "permissions": {policy.profile_name: {
-            "filesystem": dict(policy.filesystem), "network": {"enabled": policy.network_access},
-        }},
-        "shell_environment_policy": {"inherit": "core", "set": dict(policy.env_set)},
-    }
-    if request.get("effort"):
-        config["model_reasoning_effort"] = request["effort"]
-    params = {
-        "cwd": policy.cwd,
-        "approvalPolicy": "on-request",
-        "approvalsReviewer": "user",
-        "developerInstructions": request["instructions"] or DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
-    }
-    if policy.sandbox == "readonly":
-        config["project_doc_max_bytes"] = 0
-    if request.get("model"):
-        params["model"] = request["model"]
-    if service_tier:
-        params["serviceTier"] = service_tier
-    params["config"] = config
-    return params
-
-
-class SandboxMismatch(ValueError):
-    """A security mismatch cannot authorize recovery of a draft."""
-
-
-def _check_sandbox(sandbox: object, policy: TurnSandboxPolicy) -> None:
-    if not isinstance(sandbox, dict) or sandbox.get("networkAccess") is not False:
-        raise SandboxMismatch("Codex did not confirm disabled network access")
-    roots = sandbox.get("writableRoots", [])
-    if policy.sandbox == "readonly":
-        if sandbox.get("type") != "readOnly" or roots != []:
-            raise SandboxMismatch("Codex did not confirm a read-only sandbox")
-        return
-    # Codex implies cwd and can list explicitly writable children (e.g. .git) separately.
-    if (sandbox.get("type") != "workspaceWrite" or sandbox.get("excludeSlashTmp") is not True
-            or sandbox.get("excludeTmpdirEnvVar") is not True or not isinstance(roots, list)
-            or not policy.turn_tmp or policy.turn_tmp not in roots
-            or any(not isinstance(root, str) or policy.filesystem.get(root) != "write" for root in roots)):
-        raise SandboxMismatch("Codex workspace sandbox does not match the frozen writable roots")
-
-
-def _check_security(settings: dict, policy: TurnSandboxPolicy, *, opening: bool = False) -> None:
-    for key, expected in (("approvalPolicy", "on-request"), ("approvalsReviewer", "user")):
-        if (opening or key in settings) and settings.get(key) != expected:
-            raise SandboxMismatch(f"Codex did not confirm {key}={expected}")
-    if opening or "activePermissionProfile" in settings:
-        profile = settings.get("activePermissionProfile")
-        if isinstance(profile, dict) and profile.get("extends") is None:
-            profile = profile.get("id")
-        if profile != policy.profile_name:
-            raise SandboxMismatch("Codex activePermissionProfile does not match the frozen turn profile")
-    if "cwd" in settings and settings["cwd"] != policy.cwd:
-        raise SandboxMismatch("Codex thread does not match the requested working directory")
-    if opening or "sandbox" in settings:
-        _check_sandbox(settings.get("sandbox"), policy)
-    if "sandboxPolicy" in settings:
-        _check_sandbox(settings["sandboxPolicy"], policy)
-
-
 class BudgetRejected(ValueError):
     pass
 
 
-def _envelope_ids(role: str, prompt: str) -> tuple[str | None, str | None]:
+def _envelope_ids(role: str, prompt: str) -> dict:
     """Only structured review and worker envelopes supply public identifiers."""
     if role not in ("review", "worker"):
-        return None, None
+        return {}
     try:
         envelope = loads_strict(prompt)
         if not isinstance(envelope, dict):
-            return None, None
+            return {}
         if role == "review":
-            return short_branch_name(parse_branch_ref(envelope.get("branch"))), None
-        return None, parse_slice_id(envelope.get("slice_id"))
+            return {"branch": short_branch_name(parse_branch_ref(envelope.get("branch")))}
+        ids = {"slice_id": parse_slice_id(envelope.get("slice_id"))}
+        for key in ("instance_id", "run_id"):
+            if key in envelope:
+                with suppress(BbxError):
+                    ids[key] = parse_run_id(envelope[key])
+        return ids
     except (StrictJsonError, BbxError):
-        return None, None
+        return {}
 
 
 class Turn:
@@ -122,9 +61,9 @@ class Turn:
         rpc: AppServer,
         request: dict,
         approve,
-        stop_pool,
         default_effort: str | None = None,
         *,
+        before_start=None, finish_attempt=None,
         pool_instance_id: str = "",
         tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
         model_key: str = "",
@@ -139,7 +78,7 @@ class Turn:
                 or self.policy.network_access or self.policy.env_set.get("TMPDIR") != self.policy.turn_tmp):
             raise ValueError("Inconsistent Codex sandbox policy")
         self.is_write = self.policy.sandbox == "worktree"
-        self.branch, self.slice_id = _envelope_ids(self.policy.role, request["prompt"])
+        self.identifiers = _envelope_ids(self.policy.role, request["prompt"])
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
         self.detached = asyncio.Event()
@@ -151,7 +90,9 @@ class Turn:
         self.started_attempt_ids: list[str] = []
         self.previous_turns: set[tuple[str, str]] = set()
         self.approve = approve
-        self.stop_pool = stop_pool
+        self.prepared = None
+        self.before_start = before_start
+        self.finish_attempt = finish_attempt
         self.tier_candidates = tuple(tier_candidates)
         self.model_key = model_key
         self.resolved_model: str | None = None
@@ -231,7 +172,10 @@ class Turn:
         if self.budget and self.attempt_id in self.started_attempt_ids:
             if self.reserve_attempt is None:
                 raise BudgetRejected("No attempt allocator")
-            self.attempt_id = await self.reserve_attempt(self.attempt_id)
+            granted = await self.reserve_attempt(self.attempt_id)
+            if not granted:
+                raise BudgetRejected("No attempt reservation")
+            self.attempt_id = granted
             if self.attempt_id in self.started_attempt_ids:
                 raise BudgetRejected("Attempt reservation reused")
             self._check_budget(params)
@@ -240,6 +184,8 @@ class Turn:
         self.usage.requested_tier = service_tier
         self.previous_turns = self.route.active | self.route.completed
         self.turn_id = None
+        if self.before_start:
+            self.before_start(self)
         # A late start reply can still identify a turn that detach needs to interrupt.
         self.start_call = asyncio.create_task(
             self.rpc.call("turn/start", params, timeout=None)
@@ -282,7 +228,7 @@ class Turn:
         row = {
             "role": self.policy.role, "is_write": self.is_write,
             "repo": self.policy.repo, "repo_name": Path(self.policy.repo).name,
-            "branch": self.branch, "slice_id": self.slice_id,
+            "branch": None, "slice_id": None, **self.identifiers,
             "lease_id": self.request.get("lease_id"), "generation": self.request.get("generation"),
         }
         usage = {"session_id": self.sid, "turn_id": self.turn_id, **self.usage.snapshot()}
@@ -348,10 +294,16 @@ class Turn:
                     self.deltas.clear()
             except RpcRejected as exc:
                 self._record_observed_start()
-                if self.budget and self.route.active:
+                if self.route.active:
                     raise
                 if not should_fallback_service_tier(str(exc), tier, remaining):
                     raise
+            if self.route.active or self.route.children:
+                raise RpcError("Cannot retry with unsettled child activity")
+            if self.finish_attempt and self._observed_ids():
+                if not self.turn_id:
+                    self.turn_id, = self._observed_ids()
+                self.finish_attempt(self)
             self._mark_tier_unsupported(tier)
             self.usage.resolved_tier = None
             candidates = remaining
@@ -433,11 +385,16 @@ class Turn:
             elif matches and method == "turn/started" and isinstance(params.get("turn"), dict):
                 self._check_settings(params["turn"])
             elif matches and method == "turn/completed":
-                completed = params.get("turn")
-                if isinstance(completed, dict) and completed.get("id") == self.turn_id:
-                    self._check_settings(completed)
-                    return self.complete(completed)
+                if outcome := self._completion(params.get("turn")):
+                    return outcome
         raise RpcError("Codex app-server closed its stream")
+
+    def _completion(self, completed) -> dict | None:
+        if (isinstance(completed, dict) and completed.get("id") == self.turn_id
+                and completed.get("status") in TERMINAL):
+            self._check_settings(completed)
+            return self.complete(completed)
+        return None
 
     def _record_item(self, sid: str, params: dict, completed: bool, matches: bool) -> bool:
         item = params.get("item")
@@ -518,56 +475,4 @@ class Turn:
         return self.result(0)
 
     async def detach(self) -> None:
-        self.route.detaching = True
-        while not self.route.queue.empty():
-            message = self.route.queue.get_nowait()
-            if message and "id" in message:
-                with suppress(OSError, ValueError):
-                    self.rpc.respond(message)
-        interrupted = set()
-        start = self.start_call
-        while True:
-            active = self.route.active - interrupted
-            if active:
-                results = await asyncio.gather(*(
-                    self.rpc.call("turn/interrupt", {"threadId": sid, "turnId": turn}, timeout=DETACH_TIMEOUT_SEC)
-                    for sid, turn in active
-                ), return_exceptions=True)
-                if any(isinstance(result, BaseException) for result in results):
-                    self.stop_pool()
-                else:
-                    # Interrupt acknowledgements do not prove parent or child completion.
-                    try:
-                        async with asyncio.timeout(DETACH_TIMEOUT_SEC):
-                            while active & self.route.active and not self.pool_exited:
-                                self.route.completion.clear()
-                                await self.route.completion.wait()
-                    except TimeoutError:
-                        self.stop_pool()
-                interrupted.update(active)
-            elif start is not None and not self._observed_ids():
-                try:
-                    response = await asyncio.wait_for(asyncio.shield(start), DETACH_TIMEOUT_SEC)
-                    if turn_id(response) is None:
-                        self.stop_pool()
-                except TimeoutError:
-                    self.stop_pool()
-                except OSError:
-                    pass
-                start = None
-            else:
-                break
-        self._record_observed_start()
-        if self.start_call and self.turn_id is None:
-            ids = self._observed_ids()
-            if len(ids) == 1:
-                self.turn_id, = ids
-        threads = [sid for sid, route in self.rpc.routes.items() if route is self.route]
-        for sid in threads:
-            del self.rpc.routes[sid]
-        if self.start_call is not None:
-            self.start_call.cancel()
-            await asyncio.gather(self.start_call, return_exceptions=True)
-        await asyncio.gather(*(
-            self.rpc.call("thread/unsubscribe", {"threadId": sid}, timeout=DETACH_TIMEOUT_SEC) for sid in threads
-        ), return_exceptions=True)
+        await detach(self)
