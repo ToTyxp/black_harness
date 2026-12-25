@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from assembly import container
+from assembly._defaults import STABLE_RELEASES
 from contracts.primitives.atomic_io import file_lock
 from tests.assembly._assembly_test_base import REPO_ROOT
 
@@ -23,7 +24,7 @@ class ReleaseCutoverTests(unittest.TestCase):
         self.plugins = root / "plugins"
         self.cfg = root / "cfg"
         self.old = self.releases / ("a" * 40)
-        self.new = self.releases / ("b" * 40)
+        self.new = self.releases / STABLE_RELEASES[0]
         self.old.mkdir(parents=True)
         self.new.mkdir()
         self.plugins.mkdir()
@@ -112,6 +113,9 @@ class ReleaseCutoverTests(unittest.TestCase):
         self.smoke.assert_not_called()
 
     def test_retention_and_readonly_cleanup(self):
+        stable = self.releases / ("b" * 40)
+        stable.mkdir()
+        self.pub.STABLE_RELEASES = (*STABLE_RELEASES, stable.name)
         history = [self.releases / f"{i:064x}" for i in range(9)]
         outside = self.cfg.parent / "outside"
         outside.mkdir(mode=0o555)
@@ -130,7 +134,8 @@ class ReleaseCutoverTests(unittest.TestCase):
             self.assertEqual(self.publish(), 0, self.errors.getvalue())
         self.assertEqual(self.current.resolve(), self.new)
         self.assertTrue(self.old.exists() and alias.is_symlink())
-        self.assertEqual([p for p in history if p.exists()], history[:2] + history[4:])
+        self.assertEqual([p for p in history if p.exists()], history[1:2])
+        self.assertTrue(stable.is_dir())
         self.assertFalse(list(self.releases.glob(".trash-*")))
         self.assertEqual(outside.stat().st_mode & 0o200, 0)
 

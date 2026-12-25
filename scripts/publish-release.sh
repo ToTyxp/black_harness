@@ -21,6 +21,7 @@ REPO_ROOT = Path(sys.argv[1]).resolve()
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from assembly.container import OCC_WRITERS_LOCK, drain_under_launch_lock, resolve_config_dir
 from contracts.primitives.atomic_io import file_lock
@@ -31,7 +32,6 @@ from contracts.primitives.json_strict import dumps_strict, loads_strict
 from vocab import COMMIT_OID_RE, parse_commit_oid
 
 PLUGIN_BUNDLES = ("bbx-runtime", "bbx-conductor")
-UNMOUNTED_PLUGIN_LINKS = ("bbx-observer",)
 
 
 def _canon_dir(raw: Path) -> Path:
@@ -56,7 +56,7 @@ def _capture_host_state(releases_dir: Path, plugins_dir: Path) -> dict[str, Any]
         "current": _read_symlink_or_none(releases_dir / "current"),
         "plugins": {
             name: _read_symlink_or_none(plugins_dir / name)
-            for name in (*PLUGIN_BUNDLES, *UNMOUNTED_PLUGIN_LINKS)
+            for name in PLUGIN_BUNDLES
         },
     }
 
@@ -97,7 +97,7 @@ def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> 
         raise RuntimeError(
             f"{label} snapshot resolves its Codex pool directory to {str(snapshot_cfg_dir)!r}, "
             f"but the publisher selected {str(cfg_dir)!r}. "
-            "Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR to the same directory as the publisher."
+            "Set BBX_CONFIG_DIR to the same directory as the publisher."
         )
 
 
@@ -301,27 +301,18 @@ def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
             raise RuntimeError("BBX MCP handshake smoke check failed")
 
 
-def _retire_snapshots(releases: Path, plugins: Path, snap: Path, prev: dict[str, Any]) -> list[Path]:
-    current = (releases / "current").resolve(strict=True)
-    protected = {current, snap.resolve()}
+def _retire_snapshots(releases: Path, prev: dict[str, Any]) -> list[Path]:
+    protected = {(releases / "current").resolve(strict=True)}
+    protected.update(releases / oid for oid in STABLE_RELEASES)
     if prev["current"] is not None:
         protected.add((releases / prev["current"]).resolve())
-    for name, target in prev["plugins"].items():
-        link = plugins / name
-        if link.is_symlink():
-            protected.add(link.resolve())
-        if target is not None:
-            protected.add((plugins / target).resolve())
 
-    history = [
-        (entry.lstat().st_mtime_ns, entry.name, entry)
-        for entry in releases.iterdir()
-        if COMMIT_OID_RE.fullmatch(entry.name) and entry != current
-        and not entry.is_symlink() and entry.is_dir()
-    ]
     trash = []
-    for _, oid, entry in sorted(history, reverse=True)[5:]:
-        if any(entry == path or entry in path.parents for path in protected):
+    for entry in list(releases.iterdir()):
+        oid = entry.name
+        if not COMMIT_OID_RE.fullmatch(oid) or entry in protected:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
             continue
         try:
             with file_lock(releases / f".build-{oid}.lock", blocking=False):
@@ -353,7 +344,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--releases-dir", type=Path)
     parser.add_argument("--plugins-dir", type=Path)
     parser.add_argument("--config-dir", type=Path)
-    parser.add_argument("--rollback", default="")
+    parser.add_argument("--rollback")
     args = parser.parse_args(argv)
 
     releases_dir = _canon_dir(args.releases_dir or resolve_releases_dir())
@@ -370,8 +361,8 @@ def main(argv: list[str]) -> int:
 def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cfg_dir: Path) -> int:
     current_link = releases_dir / "current"
 
-    mode = "rollback_v10" if args.rollback else "publish"
-    target_sha = args.rollback or args.target_sha
+    mode = "rollback_v10" if args.rollback is not None else "publish"
+    target_sha = args.rollback if args.rollback is not None else args.target_sha
     try:
         if mode == "publish":
             if not target_sha:
@@ -402,7 +393,11 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
             snap_dir = build_release_snapshot(REPO_ROOT, releases_dir, target_sha, from_git=True)
         else:
             oid = str(parse_commit_oid(target_sha, phase="rollback"))
+            if oid not in STABLE_RELEASES:
+                raise RuntimeError(f"Rollback target {oid} is not in STABLE_RELEASES")
             snap_dir = releases_dir / oid
+            if not os.path.lexists(snap_dir):
+                snap_dir = build_release_snapshot(REPO_ROOT, releases_dir, oid, from_git=True)
             validate_release_snapshot(snap_dir, rollback=True)
         _check_snapshot_config_dir(snap_dir, cfg_dir, label="Target")
         if current_link.is_symlink():
@@ -415,10 +410,6 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
         _atomic_symlink(str(snap_dir), current_link)
         for bundle in PLUGIN_BUNDLES:
             _atomic_symlink(str(current_link / bundle), plugins_dir / bundle)
-        for bundle in UNMOUNTED_PLUGIN_LINKS:
-            stale_link = plugins_dir / bundle
-            if stale_link.is_symlink():
-                stale_link.unlink()
 
     def switch() -> None:
         try:
@@ -447,7 +438,7 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
                     raise RuntimeError(f"Smoke failed: {smoke_error}; {reason}: {exc}") from exc
                 raise
             try:
-                trash = _retire_snapshots(releases_dir, plugins_dir, snap_dir, prev_state)
+                trash = _retire_snapshots(releases_dir, prev_state)
             except Exception as exc:
                 print(f"Warning: cannot retire snapshots: {exc}", file=sys.stderr)
                 trash = []

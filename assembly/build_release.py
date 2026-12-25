@@ -327,17 +327,13 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
     for relative in RETIRED_POSTHOC_SNAPSHOT_PATHS:
         if os.path.lexists(root / relative):
             raise ValueError(f"Retired post-hoc release entry: {relative}")
-    # Only rollback accepts the historical sidecar and its runtime contract.
-    entries = tuple(entry.name for entry in root.iterdir())
-    legacy = rollback and "bbx-observer" in entries
-    bundles = (*BUNDLES, "bbx-observer") if legacy else BUNDLES
-    for bundle in bundles:
+    for bundle in BUNDLES:
         bdir = root / bundle
         if bdir.is_symlink() or not bdir.is_dir():
             raise ValueError(f"Missing release bundle directory: {bundle}")
 
-    for name in entries:
-        if name not in bundles:
+    for name in os.listdir(root):
+        if name not in BUNDLES:
             raise ValueError(f"Unexpected release entry: {name}")
 
     for dirpath, dirnames, filenames in os.walk(root):
@@ -352,36 +348,21 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
     guard_path = runtime / GUARD_POLICY_PATH.name
     if not guard_path.is_file():
         raise ValueError(f"Missing release file: {guard_path.relative_to(root)}")
-    guard_contract = runtime / "contracts/ports/guard_contract.py"
-    if not guard_contract.is_file():
-        # Flat contracts have no standalone policy loader. Report incompatible
-        # guard settings before rejecting the unsupported layout.
-        if (runtime / "contracts/guard_contract.py").is_file():
-            load_guard_policy(guard_path)
-        raise ValueError(f"Missing release file: {guard_contract.relative_to(root)}")
     for relative in (
-        "contracts/policies/guard_policy.py",
+        "contracts/ports/guard_contract.py", "contracts/policies/guard_policy.py",
         "contracts/policies/model_policy.py", MODEL_POLICY_PATH.name,
         "contracts/ports/review_contract.py", "contracts/policies/review_policy.py", REVIEW_POLICY_PATH.name,
     ):
         if not (runtime / relative).is_file():
             raise ValueError(f"Missing release file: bbx-runtime/{relative}")
 
-    for bundle in bundles[1:]:
+    for bundle in BUNDLES[1:]:
         if any((root / bundle).rglob("*.py")):
             raise ValueError(f"{bundle} snapshot must contain zero Python files")
     observer_contract = "bbx-runtime/contracts/ports/observer_contract.py"
-    if not legacy and os.path.lexists(root / observer_contract):
+    if os.path.lexists(root / observer_contract):
         raise ValueError(f"Unexpected release file: {observer_contract}")
-    legacy_files = (
-        observer_contract, "bbx-observer/plugin.json",
-        *(f"bbx-observer/sidecars/bbx_observer/{name}" for name in (
-            "sidecar.json", "core.mjs", "main.mjs", "app.js", "styles.css", "index.html",
-            "observer_projection.generated.mjs",
-        )),
-    ) if legacy else ()
     for relative in (
-        *legacy_files,
         "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",

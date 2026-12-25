@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 from unittest.mock import patch
 
+from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT, review_for_merge
@@ -42,7 +43,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                 "--plugins-dir", str(self.plugins_dir),
                 *args,
             ],
-            env=self._env() if env is None else env,
+            env=env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -83,6 +84,28 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             validate_release_snapshot(self.snap_a)
         self.assertIn(relative, str(raised.exception))
 
+    def test_release_and_rollback_reject_extra_bundle(self):
+        self._use_local_snapshot()
+        self.snap_a.chmod(0o755)
+        (self.snap_a / "bbx-observer").mkdir(mode=0o555)
+        self.snap_a.chmod(0o555)
+        for rollback in (False, True):
+            with self.subTest(rollback=rollback), self.assertRaisesRegex(
+                ValueError, "Unexpected release entry: bbx-observer"
+            ):
+                validate_release_snapshot(self.snap_a, rollback=rollback)
+
+    def test_rollback_rejects_unlisted_installed_snapshot_before_drain(self):
+        self._use_local_snapshot()
+        target = self._copy_shared_snapshot("b" * 40)
+        current = self.releases_dir / "current"
+        before = current.lstat()
+        rejected = self._run_publisher("--rollback", target.name)
+        self.assertEqual(rejected.returncode, 1, rejected.stderr)
+        self.assertIn("STABLE_RELEASES", rejected.stderr)
+        self.assertTrue(os.path.samestat(before, current.lstat()))
+        self.assertEqual(list(self.cfg_dir.iterdir()), [])
+
     def test_release_and_rollback_require_runtime_files(self):
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
@@ -108,25 +131,9 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             saved.rename(entry)
             entry.parent.chmod(0o555)
 
-    def _add_legacy_observer(self, target: Path) -> Path:
-        observer = target / "bbx-observer"
-        sidecar = observer / "sidecars/bbx_observer"
-        contract = target / "bbx-runtime/contracts/ports/observer_contract.py"
-        self.assertFalse(contract.exists())
-        target.chmod(0o755)
-        sidecar.mkdir(parents=True)
-        contract.parent.chmod(0o755)
-        for path in (contract, observer / "plugin.json", sidecar / "sidecar.json",
-                     sidecar / "core.mjs", sidecar / "main.mjs", sidecar / "index.html",
-                     sidecar / "app.js", sidecar / "styles.css", sidecar / "observer_projection.generated.mjs"):
-            path.touch(mode=0o444)
-        for directory in (contract.parent, sidecar, sidecar.parent, observer, target):
-            directory.chmod(0o555)
-        return sidecar
-
     def test_resident_mcp_survives_startup_snapshot_collection(self):
         self._use_local_snapshot()
-        target = self._copy_shared_snapshot("b" * 40)
+        target = self._copy_shared_snapshot(STABLE_RELEASES[0])
         runtime = self.plugins_dir / "bbx-runtime"
         with ExitStack() as stack:
             with chdir(runtime):
@@ -137,9 +144,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             current = self.releases_dir / "current"
             current.unlink()
             current.symlink_to(target)
-            for tag in "cdef0":
-                (self.releases_dir / (tag * 40)).mkdir()
-            os.utime(self.snap_a, (1, 1))
             result = self._run_publisher("--rollback", target.name, "--config-dir", str(self.cfg_dir),
                                          env=os.environ.copy())
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -157,39 +161,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             stats = json.loads(response["content"][0]["text"])["ledger_stats"]
             self.assertEqual([row["action"] for row in stats["recent_anomalies"][:2]],
                              ["cli_rejected", "cli_rejected"])
-
-    def test_publish_rolls_back_to_legacy_snapshot_without_mounting_observer(self) -> None:
-        self._use_local_snapshot()
-        target = self._copy_shared_snapshot("b" * 40)
-        self._add_legacy_observer(target)
-        result = self._run_publisher(
-            "--rollback", target.name, "--config-dir", str(self.cfg_dir),
-            env={**os.environ, "HOME": str(self.home), "BBX_CONFIG_DIR": str(self.cfg_dir)},
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(os.readlink(self.releases_dir / "current"), str(target))
-        self.assertFalse(os.path.lexists(self.plugins_dir / "bbx-observer"))
-
-    def test_only_rollback_accepts_complete_legacy_observer_bundle(self):
-        self._use_local_snapshot()
-        self.assertEqual({p.name for p in self.snap_a.iterdir()}, {"bbx-runtime", "bbx-conductor"})
-        validate_release_snapshot(self.snap_a, rollback=True)
-        sidecar = self._add_legacy_observer(self.snap_a)
-        with self.assertRaisesRegex(ValueError, "Unexpected release entry: bbx-observer"):
-            validate_release_snapshot(self.snap_a)
-        validate_release_snapshot(self.snap_a, rollback=True)
-        sidecar.chmod(0o755)
-        script = sidecar / "unexpected.py"
-        script.touch(mode=0o444)
-        sidecar.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "bbx-observer snapshot must contain zero Python files"):
-            validate_release_snapshot(self.snap_a, rollback=True)
-        sidecar.chmod(0o755)
-        script.unlink()
-        (sidecar / "observer_projection.generated.mjs").unlink()
-        sidecar.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "observer_projection.generated.mjs"):
-            validate_release_snapshot(self.snap_a, rollback=True)
 
     def test_release_and_rollback_reject_python_in_conductor(self) -> None:
         self._use_local_snapshot()
@@ -211,7 +182,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
 
     def test_rollback_without_primitives_fails_before_drain_and_switch(self):
         self._use_local_snapshot()
-        target = self._copy_shared_snapshot("b" * 40)
+        target = self._copy_shared_snapshot(STABLE_RELEASES[0])
         contracts = target / "bbx-runtime/contracts"
         contracts.chmod(0o755)
         (contracts / "primitives").chmod(0o755)
@@ -233,7 +204,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
 
     def test_publish_rejects_rollback_to_steward_snapshot(self) -> None:
         self._use_local_snapshot()
-        target = self._copy_shared_snapshot("b" * 40)
+        target = self._copy_shared_snapshot(STABLE_RELEASES[0])
         target.chmod(0o755)
         (target / "bbx-steward").mkdir(mode=0o555)
         target.chmod(0o555)
@@ -245,7 +216,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
 
     def test_publish_rejects_rollback_to_snapshot_before_mcp(self) -> None:
         self._use_local_snapshot()
-        early = self._copy_shared_snapshot("b" * 40)
+        early = self._copy_shared_snapshot(STABLE_RELEASES[0])
         runtime = early / "bbx-runtime"
         runtime.chmod(0o755)
         (runtime / "mcp_config.json").unlink()
@@ -301,68 +272,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         validate_release_snapshot(self.snap_a)
         validate_release_snapshot(self.snap_a, rollback=True)
 
-    def test_only_rollback_accepts_matching_five_mode_snapshot(self) -> None:
-        self._use_local_snapshot()
-        runtime = self.snap_a / "bbx-runtime"
-        loader = runtime / "contracts/policies/review_policy.py"
-        policy = runtime / "review-policy.json"
-        data = json.loads(policy.read_bytes())
-        modes = data["modes"]
-        modes["subbranch"] = dict(llm_required=True, diff_scope="branch_three_dot",
-                                  objective_binding="branch_goal_primary_plan_background")
-        modes["trunk_seam"] = dict(llm_required=True, diff_scope="trunk_direct_and_open_items",
-                                   objective_binding="full_plan_seams")
-
-        def overwrite(path: Path, content: str) -> None:
-            path.chmod(0o644)
-            path.write_text(content, encoding="utf-8")
-            path.chmod(0o444)
-
-        overwrite(policy, json.dumps(data))
-        with self.assertRaisesRegex(ValueError, "review policy modes"):
-            validate_release_snapshot(self.snap_a, rollback=True)
-        source = loader.read_text(encoding="utf-8")
-        overwrite(loader, source.replace('"incremental", "trunk_final"',
-                                         '"subbranch", "incremental", "trunk_seam", "trunk_final"'))
-        validate_release_snapshot(self.snap_a, rollback=True)
-        with self.assertRaisesRegex(ValueError, "review policy modes"):
-            validate_release_snapshot(self.snap_a)
-
-        modes["trunk_seam"]["llm_required"] = "invalid"
-        overwrite(policy, json.dumps(data))
-        with self.assertRaisesRegex(ValueError, "trunk_seam.llm_required"):
-            validate_release_snapshot(self.snap_a, rollback=True)
-        runtime.chmod(0o755)
-        policy.unlink()
-        runtime.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/review-policy.json"):
-            validate_release_snapshot(self.snap_a, rollback=True)
-
-    def test_flat_guard_contract_checks_policy_before_rejecting_layout(self) -> None:
-        self._use_local_snapshot()
-        runtime = self.snap_a / "bbx-runtime"
-        contracts = runtime / "contracts"
-        ports = contracts / "ports"
-        contracts.chmod(0o755)
-        ports.chmod(0o755)
-        (ports / "guard_contract.py").rename(contracts / "guard_contract.py")
-        ports.chmod(0o555)
-        contracts.chmod(0o555)
-        missing = "Missing release file: bbx-runtime/contracts/ports/guard_contract.py"
-        for rollback in (False, True):
-            with self.assertRaisesRegex(ValueError, missing):
-                validate_release_snapshot(self.snap_a, rollback=rollback)
-
-        policy = runtime / "guard-policy.json"
-        data = json.loads(policy.read_bytes())
-        del data["host_roles"]["deputy_bbx"]
-        policy.chmod(0o644)
-        policy.write_text(json.dumps(data), encoding="utf-8")
-        policy.chmod(0o444)
-        for rollback in (False, True):
-            with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
-                validate_release_snapshot(self.snap_a, rollback=rollback)
-
     def test_guard_rollback_rejects_missing_policy(self) -> None:
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
@@ -412,7 +321,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
 
     def test_rollback_rejects_snapshot_without_either_policy_file(self) -> None:
         self._use_local_snapshot()
-        target = self._copy_shared_snapshot("b" * 40)
+        target = self._copy_shared_snapshot(STABLE_RELEASES[0])
         for relative in ("bbx-runtime/contracts/policies/model_policy.py", "bbx-runtime/model-policy.json"):
             entry = target / relative
             entry.parent.chmod(0o755)

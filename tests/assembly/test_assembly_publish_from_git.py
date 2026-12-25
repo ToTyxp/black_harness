@@ -8,11 +8,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from assembly.build_release import _extract_git_commit_tree, build_release_snapshot, validate_release_snapshot
+from assembly._defaults import STABLE_RELEASES
+from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from contracts.cli.cli_contract import derive_mcp_timeouts
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
@@ -33,22 +33,14 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         shutil.copy2(REPO_ROOT / "model-policy.json", cls.release_repo)
         shutil.copy2(REPO_ROOT / "review-policy.json", cls.release_repo)
         shutil.copy2(REPO_ROOT / "guard-policy.json", cls.release_repo)
-        # Exercise the historical config lookup in a commit with the required model policy.
-        runtime_env = cls.release_repo / "contracts/primitives/runtime_env.py"
-        current = runtime_env.read_text(encoding="utf-8")
-        config_lookup = 'source.get("BBX_CONFIG_DIR", "")'
-        if current.count(config_lookup) != 1:
-            raise AssertionError("Expected one config lookup to replace in the rollback fixture")
-        legacy_lookup = 'source.get("CODEX_BLACKBOX_CONFIG_DIR", "")'
-        runtime_env.write_text(current.replace(config_lookup, legacy_lookup), encoding="utf-8")
-        cls.legacy_release = init_repo(cls.release_repo)
-        runtime_env.write_text(current, encoding="utf-8")
         policy_path = cls.release_repo / "model-policy.json"
         original = policy_path.read_bytes()
         policy = json.loads(original)
         policy["timeouts"]["turn_sec"] = 721.25
         policy_path.write_text(json.dumps(policy))
-        cls.first_release = commit(cls.release_repo, "-am", "chore: v10 release 1")
+        cls.first_release = init_repo(cls.release_repo)
+        defaults = cls.release_repo / "assembly/_defaults.py"
+        defaults.write_text(defaults.read_text().replace(STABLE_RELEASES[0], cls.first_release))
         policy_path.write_bytes(original)
         (cls.release_repo / "README.md").write_text("# V10 Release 2\n", encoding="utf-8")
         cls.second_release = commit(cls.release_repo, "-am", "chore: v10 release 2")
@@ -72,7 +64,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                 *args,
             ],
             cwd=self.publish_root,
-            env=self._env({"BBX_CONFIG_DIR": str(self.publish_cfg), **(extra_env or {})}),
+            env={**os.environ, "BBX_CONFIG_DIR": str(self.publish_cfg), **(extra_env or {})},
             capture_output=True,
             text=True,
             timeout=60,
@@ -80,7 +72,9 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         )
 
     def test_git_export_from_4fdc987(self) -> None:
-        sha = "4fdc987206443e9cb04b24d033eef8faa93dcdc3"
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("No Git metadata in source export")
+        sha = STABLE_RELEASES[0]
         probe = git(REPO_ROOT, "cat-file", "-e", sha, check=False)
         if probe.returncode == 1:
             self.skipTest(f"Historical Git object {sha} unavailable")
@@ -178,7 +172,6 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         # Use two distinct V10 commits so --from-git extracts exact Git trees.
         sha_1, sha_2 = self.first_release, self.second_release
 
-        (self.publish_plugins / "bbx-observer").symlink_to(rel_dir / "current/bbx-observer")
         for sha in (sha_1, sha_2):
             res = self._run_publisher(rel_dir, "--target-sha", sha)
             self.assertTrue(json.loads(res.stdout.strip().splitlines()[-1])["ok"])
@@ -188,16 +181,9 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             )
             self.assertFalse((rel_dir / sha / "bbx-runtime/runtime/bbx.py").exists())
 
-        # An earlier MCP snapshot can still contain the retired wrapper.
-        compat_entry = rel_dir / sha_1 / "bbx-runtime/runtime/bbx.py"
-        compat_entry.parent.chmod(0o755)
-        shutil.copy2(rel_dir / sha_1 / "bbx-runtime/bin/bbx", compat_entry)
-        compat_entry.parent.chmod(0o555)
-
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_2))
         for b in ("bbx-runtime", "bbx-conductor"):
             self.assertEqual(os.readlink(self.publish_plugins / b), str(rel_dir / "current" / b))
-        self.assertFalse(os.path.lexists(self.publish_plugins / "bbx-observer"))
 
         # Verify .pool-launch.lock was released before/after smoke check!
         lock_fd = os.open(self.publish_cfg / ".pool-launch.lock", os.O_RDWR)
@@ -210,6 +196,21 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         result = self._run_publisher(rel_dir, "--rollback", sha_1)
         self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
+
+    def test_missing_stable_snapshot_is_exported_only_for_allowed_rollback(self):
+        releases = self.publish_root / "releases"
+        rejected = self._run_publisher(releases, "--rollback", self.second_release, check=False)
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("STABLE_RELEASES", rejected.stderr)
+        self.assertFalse((releases / self.second_release).exists())
+        self.assertFalse((releases / "current").is_symlink())
+        self.assertEqual(list(self.publish_cfg.iterdir()), [])
+
+        self._run_publisher(releases, "--target-sha", self.second_release)
+        result = self._run_publisher(releases, "--rollback", self.first_release)
+        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
+        self.assertEqual((releases / "current").resolve(), releases / self.first_release)
+        self.assertTrue((releases / self.second_release).is_dir())
 
     def test_rollback_rejects_damaged_guard_policy_before_cutover(self) -> None:
         releases = self.publish_root / "releases"
@@ -234,148 +235,6 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                 policy.unlink()
                 policy.parent.chmod(0o555)
 
-    def _build_historical_snapshot(self, rel_dir: Path, sha: str) -> Path:
-        # Export with the historical builder so the snapshot has its original contract.
-        source = self.tmp / sha
-        source.mkdir()
-        _extract_git_commit_tree(REPO_ROOT, sha, source)
-        subprocess.run(
-            [sys.executable, "-B", "-c",
-             "import sys; from pathlib import Path; from assembly.build_release import build_release_snapshot; "
-             "build_release_snapshot(Path.cwd(), Path(sys.argv[1]), sys.argv[2])", str(rel_dir), sha],
-            cwd=source, check=True, timeout=15,
-        )
-        return rel_dir / sha
-
-    def test_rollback_to_11_1_validates_snapshot_guard_policy(self) -> None:
-        sha = "bc45b1d1612cb82a7c67ae48a93244052d74ac59"
-        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
-            self.skipTest("Historical commit unavailable in tree-only checkout")
-        releases = self.publish_root / "releases"
-        snapshot = self._build_historical_snapshot(releases, sha)
-        policy = snapshot / "bbx-runtime/guard-policy.json"
-        data = json.loads(policy.read_bytes())
-        self.assertNotIn("deputy_bbx", data["host_roles"])
-        with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
-            validate_release_snapshot(snapshot, rollback=True)
-        with self.assertRaisesRegex(ValueError, "Unexpected release entry: bbx-observer"):
-            validate_release_snapshot(snapshot)
-
-        del data["host_roles"]["squad_lead_bbx"]
-        policy.chmod(0o644)
-        policy.write_text(json.dumps(data), encoding="utf-8")
-        policy.chmod(0o444)
-        with self.assertRaisesRegex(ValueError, "Invalid guard policy"):
-            validate_release_snapshot(snapshot, rollback=True)
-
-    def _build_pre_guard_snapshot(self, rel_dir: Path, sha: str) -> Path:
-        snapshot = self._build_historical_snapshot(rel_dir, sha)
-        self.assertFalse((snapshot / "bbx-runtime/guard-policy.json").exists())
-        with self.assertRaisesRegex(ValueError, "guard-policy.json"):
-            validate_release_snapshot(snapshot, rollback=True)
-        with self.assertRaisesRegex(ValueError, "Unexpected release entry: bbx-observer"):
-            validate_release_snapshot(snapshot)
-        return snapshot
-
-    def test_rollback_to_pre_guard_snapshot_with_review_policy(self) -> None:
-        sha = "b4a06db3a4cbdb48bd3b3c776a1642a2bc8b1dc5"
-        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
-            self.skipTest("Historical commit unavailable in tree-only checkout")
-        releases = self.publish_root / "releases"
-        snapshot = self._build_pre_guard_snapshot(releases, sha)
-        self.assertTrue((snapshot / "bbx-runtime/review-policy.json").is_file())
-        self._run_publisher(releases, "--target-sha", self.first_release)
-        rejected = self._run_publisher(releases, "--rollback", sha, check=False)
-        self.assertEqual(rejected.returncode, 1)
-        self.assertIn("guard-policy.json", rejected.stderr)
-        self.assertEqual((releases / "current").resolve(), releases / self.first_release)
-
-    def _build_pre_rename_snapshot(self, rel_dir: Path) -> Path:
-        sha = "864d3b2d46d8529e7844b66b6d21247c19cffb6c"
-        if git(REPO_ROOT, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
-            # Tree-only checkouts retain coverage of the historical pool lookup.
-            return build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
-        snapshot = self._build_pre_guard_snapshot(rel_dir, sha)
-        self.assertFalse((snapshot / "bbx-runtime/model-policy.json").exists())
-        self.assertFalse((snapshot / "bbx-runtime/contracts/policies/model_policy.py").exists())
-        return snapshot
-
-    def test_publish_checks_current_pre_rename_snapshot_pool(self) -> None:
-        rel_dir = self.publish_root / "releases"
-        legacy_snapshot = self._build_pre_rename_snapshot(rel_dir)
-        current = rel_dir / "current"
-        current.symlink_to(legacy_snapshot.name, target_is_directory=True)
-        runtime = self.publish_plugins / "bbx-runtime"
-        runtime.symlink_to(current / runtime.name, target_is_directory=True)
-
-        legacy_env = {"CODEX_BLACKBOX_CONFIG_DIR": str(self.publish_cfg)}
-        publish_args = ("--target-sha", self.first_release)
-        default_launch_lock = self.home / ".config/bbx-runtime/.pool-launch.lock"
-        rejected = self._run_publisher(
-            rel_dir, *publish_args, extra_env={**legacy_env, "BBX_CONFIG_DIR": ""}, check=False,
-        )
-        self.assertEqual(rejected.returncode, 1, rejected.stderr)
-        self.assertIn("Current snapshot resolves its Codex pool directory", rejected.stderr)
-        self.assertIn("Set BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR", rejected.stderr)
-        self.assertEqual(os.readlink(current), legacy_snapshot.name)
-        self.assertEqual(os.readlink(runtime), str(current / runtime.name))
-        self.assertFalse(default_launch_lock.exists())
-        self.assertFalse((self.publish_cfg / ".pool-launch.lock").exists())
-
-        published = self._run_publisher(rel_dir, *publish_args, extra_env=legacy_env)
-        self.assertTrue(json.loads(published.stdout)["ok"])
-        self.assertEqual(os.readlink(current), str(rel_dir / self.first_release))
-        self.assertTrue((self.publish_cfg / ".pool-launch.lock").is_file())
-        self.assertFalse(default_launch_lock.exists())
-
-    def test_rollback_preserves_custom_pool_with_legacy_config_lookup(self) -> None:
-        rel_dir = self.publish_root / "releases"
-        legacy_snapshot = build_release_snapshot(self.release_repo, rel_dir, self.legacy_release, from_git=True)
-        self._run_publisher(rel_dir, "--target-sha", self.first_release)
-
-        current = rel_dir / "current"
-        custom_cfg = self.publish_root / "rollback-cfg"
-        rollback_args = ("--rollback", legacy_snapshot.name)
-        new_env = {"BBX_CONFIG_DIR": str(custom_cfg)}
-        for legacy_cfg in ("", str(self.publish_root / "stale-legacy-cfg")):
-            with self.subTest(legacy_cfg=legacy_cfg):
-                rejected = self._run_publisher(
-                    rel_dir, *rollback_args,
-                    extra_env={**new_env, "CODEX_BLACKBOX_CONFIG_DIR": legacy_cfg}, check=False,
-                )
-                self.assertEqual(rejected.returncode, 1, rejected.stderr)
-                self.assertIn("BBX_CONFIG_DIR and CODEX_BLACKBOX_CONFIG_DIR", rejected.stderr)
-                self.assertEqual(os.readlink(current), str(rel_dir / self.first_release))
-                self.assertFalse((custom_cfg / ".pool-launch.lock").exists())
-
-        alias = self.publish_root / "rollback-cfg-alias"
-        alias.symlink_to(custom_cfg)
-        aligned_env = {**new_env, "CODEX_BLACKBOX_CONFIG_DIR": str(alias)}
-        result = self._run_publisher(rel_dir, *rollback_args, "--config-dir", str(custom_cfg), extra_env=aligned_env)
-        self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
-        self.assertEqual(os.readlink(current), str(legacy_snapshot))
-        self.assertTrue((custom_cfg / ".pool-launch.lock").is_file())
-
-        # Pool status succeeds even when the pool is absent, so record the path it tries to read.
-        trace = self.tmp / "pool-state-reads"
-        (self.tmp / "sitecustomize.py").write_text(
-            "import sys\n"
-            "def record(event, args):\n"
-            "    if event == 'open' and str(args[0]).endswith('/pool-state.json'):\n"
-            f"        with open({str(trace)!r}, 'a', encoding='utf-8') as out:\n"
-            "            print(args[0], file=out)\n"
-            "if sys.argv[1:] == ['status', '--pool']:\n"
-            "    sys.addaudithook(record)\n",
-            encoding="utf-8",
-        )
-        subprocess.run(
-            [sys.executable, "-B", str(self.publish_plugins / "bbx-runtime/bin/bbx"), "status", "--pool"],
-            cwd=self.publish_root,
-            env=self._env({**aligned_env, "PYTHONPATH": str(self.tmp)}),
-            check=True, capture_output=True, timeout=15,
-        )
-        self.assertEqual(trace.read_text(encoding="utf-8").splitlines(), [str(custom_cfg / "pool-state.json")])
-
     def test_publish_with_relative_release_dir_rolls_back_on_failed_smoke(self) -> None:
         head_sha = self.first_release
 
@@ -394,8 +253,6 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         runtime = self.publish_plugins / "bbx-runtime"
         runtime.unlink()
         runtime.symlink_to(rel_dir / head_sha / "bbx-runtime")
-        observer = self.publish_plugins / "bbx-observer"
-        observer.symlink_to(rel_dir / head_sha / "bbx-observer")
         previous_plugins = {link.name: os.readlink(link) for link in self.publish_plugins.iterdir()}
         bad_smoke_parent = self.publish_root / "not-a-dir-file"
         bad_smoke_parent.write_text("block mkdir", encoding="utf-8")
