@@ -227,6 +227,16 @@ class Crash(unittest.TestCase):
                 with suppress(ProcessLookupError):
                     os.killpg(group, signal.SIGKILL)
 
+    def test_exited_group_cleanup_preserves_task_result(self):
+        for error in (ProcessLookupError, PermissionError):
+            with (self.subTest(error=error), patch.object(runner, "ROOT", self.root),
+                  patch.object(os, "killpg", side_effect=error) as killpg):
+                code, detail, _ = runner._run("tests.sample.test_c", self.root, {})
+                killpg.assert_called_once()
+                self.assertEqual(code, 0, detail)
+                self.assertIn("OK", detail)
+                self.assertFalse(list(self.root.glob("task-*")))
+
     def test_hard_timeout_kills_the_task_group(self):
         self.write_module("hang", _case("Hang", 1, "import time; time.sleep(30)"))
         with (patch.object(runner, "ROOT", self.root), patch.object(runner, "_TASK_TIMEOUT_SEC", 0.5)):

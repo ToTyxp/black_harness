@@ -125,7 +125,8 @@ def _run(target, suite_scratch, extra_env):
                     code = -signal.SIGKILL
                     diagnostic = f"Timeout after {_TASK_TIMEOUT_SEC}s: {target}\n"
                 finally:
-                    with suppress(ProcessLookupError):
+                    # macOS can report EPERM for a group containing only zombies.
+                    with suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
             finally:
