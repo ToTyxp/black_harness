@@ -2,7 +2,7 @@
   "schema_version": 1,
   "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
   "worker_max_effort": "high",
-  "timeouts": {"turn_sec": 600.0, "model_catalog_sec": 10.0},
+  "timeouts": {"turn_sec": 600.0, "model_catalog_sec": 10.0, "detach_sec": 5.0, "stalled_detach_sec": 30.0},
   "pool": {
     "max_threads": 12,
     "max_depth": 1,

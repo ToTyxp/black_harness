@@ -85,6 +85,13 @@ class DeliverableItem:
     from_path: Optional[str] = None
 
 
+def next_attempt_id(base_id: str, started_count: int) -> str:
+    """Number tier retries from the original opaque budget ID."""
+    if not isinstance(base_id, str) or not base_id.strip() or type(started_count) is not int or started_count < 0:
+        raise ValueError("Invalid attempt identity or count")
+    return base_id if started_count == 0 else f"{base_id}:{started_count + 1}"
+
+
 @dataclass(frozen=True)
 class BudgetEnvelope:
     frozen_model: Optional[str] = None
@@ -254,6 +261,11 @@ class TurnResult:
     pool_instance_id: Optional[str] = None
     turn_id: Optional[str] = None
     pool_exited: bool = False
+    stop_unconfirmed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.stop_unconfirmed and self.can_retry_salvage:
+            object.__setattr__(self, "can_retry_salvage", False)
 
 
 Identifier = Annotated[str, "identifier"]

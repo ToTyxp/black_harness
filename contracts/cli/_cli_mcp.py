@@ -12,7 +12,7 @@ from ._cli_options import (
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
+from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, DETACH_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
 from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 from vocab import DELEGATION_BRANCH_SEP, BbxError
 
@@ -38,7 +38,7 @@ def derive_mcp_timeouts(turn_sec: float, verify_sec: int = VERIFY_TIMEOUT_SEC) -
 
 
 MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC = derive_mcp_timeouts(DEFAULT_TURN_TIMEOUT_SEC)
-MCP_CHILD_TERM_GRACE_SEC = 5.0
+MCP_CHILD_TERM_GRACE_SEC = DETACH_TIMEOUT_SEC + 4.0
 # Workers need time after SIGKILL to reap children and flush cancellation responses.
 MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
 MCP_IO_POLL_SEC = 0.1

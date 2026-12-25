@@ -6,11 +6,40 @@ from unittest import TestCase
 
 from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.ports.review_contract import has_frozen_objective_evidence
+from contracts.ports.runner_contract import TurnResult, next_attempt_id
 from contracts.ports.worktree_contract import (
-    BranchContract, BranchReviewRecord,
+    BranchContract, BranchReviewRecord, CowHandle,
     LeaseTicket, MergeReceipt, SubmitResult, TicketBinding, VerifyResult,
 )
 from vocab import BbxError
+
+
+class WorkerControlTests(TestCase):
+    def test_retry_ids_preserve_opaque_budget_identity(self):
+        self.assertEqual(next_attempt_id("a", 0), "a")
+        self.assertEqual(next_attempt_id("a", 1), "a:2")
+        self.assertEqual(next_attempt_id("run:slice:1:2", 2), "run:slice:1:2:3")
+        for count in (-1, True, 1.5):
+            with self.assertRaises(ValueError):
+                next_attempt_id("a", count)
+
+    def test_unconfirmed_stop_disables_salvage_without_pool_loss(self):
+        for code in (75, 124):
+            result = TurnResult(False, code, can_retry_salvage=True)
+            self.assertFalse(result.stop_unconfirmed)
+            self.assertTrue(result.can_retry_salvage)
+            pending = replace(result, stop_unconfirmed=True)
+            self.assertFalse(pending.can_retry_salvage)
+            self.assertFalse(pending.pool_exited)
+
+    def test_cow_cleanup_requires_explicit_confirmation(self):
+        stopped = []
+        handle = CowHandle(Path("checkout"), lambda: stopped.append(True))
+        with self.assertRaises(FrozenInstanceError):
+            handle.checkout = Path("other")
+        self.assertFalse(stopped)
+        handle.mark_stopped()
+        self.assertEqual(stopped, [True])
 
 
 class ReviewEvidenceTests(TestCase):

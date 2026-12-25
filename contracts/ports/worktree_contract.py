@@ -386,6 +386,14 @@ class BranchReviewSnapshot:
     prior_covered_landings: Tuple[CommitOid, ...] = ()
 
 
+@dataclass(frozen=True)
+class CowHandle:
+    """Keep the checkout isolated until its owner confirms all writers stopped."""
+
+    checkout: Path
+    mark_stopped: Callable[[], None]
+
+
 class WorktreeOccPort(Protocol):
     """Owns .git/bbx/{runs,merges} crash-recoverable OCC state, step clones, and temporary-checkout verify_cmd."""
 
@@ -530,7 +538,7 @@ class WorktreeOccPort(Protocol):
 
     def gc(self, repo: Path, *, apply: bool = False) -> Mapping[str, Any]: ...
 
-    def create_cow_sandbox(self, repo: Path) -> AbstractContextManager[Path]: ...
+    def create_cow_sandbox(self, repo: Path) -> AbstractContextManager[CowHandle]: ...
 
     def open_delegation(
         self,
@@ -604,6 +612,17 @@ class WorktreeOccPort(Protocol):
     ) -> Mapping[str, Any]: ...
 
     def open_leases(self, repo: Path, branch: str) -> Tuple[ScopeLease, ...]: ...
+
+    def handoff_camp(
+        self, repo: Path, receipt: SubmitResult, *, job_pid: Optional[int] = None,
+        failure: Optional[Literal["JOB_HOST_START_FAILED"]] = None,
+    ) -> None:
+        """Atomically claim eligible tickets or settle startup failure without marking workspaces ready."""
+        ...
+
+    def run_camp(self, repo: Path, receipt: SubmitResult) -> None:
+        """Run claimed tickets after GO and record each host release independently."""
+        ...
 
     def run_job(self, repo: Path, *, lease_id: str, generation: int) -> Mapping[str, Any]: ...
 

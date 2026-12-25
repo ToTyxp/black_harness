@@ -87,6 +87,24 @@ class ModelPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_role_effort("unknown", None)
 
+    def test_detach_deadlines(self):
+        data = json.loads(MODEL_POLICY_PATH.read_bytes())
+        path = Path(self.enterContext(TemporaryDirectory())) / "model-policy.json"
+        timeouts = data["timeouts"]
+        for key in ("detach_sec", "stalled_detach_sec"):
+            value = timeouts.pop(key)
+            path.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "timeouts"):
+                load_model_policy(path)
+            timeouts[key] = value
+        timeouts["stalled_detach_sec"] = timeouts["detach_sec"]
+        path.write_text(json.dumps(data))
+        self.assertEqual(load_model_policy(path).timeouts, timeouts)
+        timeouts["detach_sec"] += 1
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "stalled_detach_sec"):
+            load_model_policy(path)
+
     def test_runner_timeouts(self):
         timeouts = load_model_policy().timeouts
         self.assertEqual(DEFAULT_TURN_TIMEOUT_SEC, timeouts["turn_sec"])
@@ -119,7 +137,7 @@ class ModelPolicyTests(unittest.TestCase):
                 (("roles", "worker", "typo"), 1), (("worker_max_effort",), "low"),
                 (("roles", "plan_audit", "effort"), None),
                 (("timeouts",), {}),
-                *((("timeouts", key), bad) for key in ("turn_sec", "model_catalog_sec")
+                *((("timeouts", key), bad) for key in ("turn_sec", "model_catalog_sec", "detach_sec", "stalled_detach_sec")
                   for bad in (0, -1, True, "10", None, float("inf"), float("nan"), 10**400)),
                 (("reasoning_efforts",), ["medium"]), (("service_tiers",), []),
                 (("service_tier_preference",), ["fast", "fast"]),

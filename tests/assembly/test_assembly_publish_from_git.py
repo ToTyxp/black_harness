@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from assembly.build_release import _extract_git_commit_tree, build_release_snapshot, validate_release_snapshot
 from contracts.cli.cli_contract import derive_mcp_timeouts
@@ -77,6 +78,22 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             timeout=60,
             check=check,
         )
+
+    def test_git_export_and_cache_use_only_target_policy_loaders(self):
+        for name in ("load_model_policy", "load_review_policy", "load_guard_policy"):
+            self.enterContext(patch(f"assembly.build_release.{name}", side_effect=AssertionError(name)))
+        args = self.release_repo, self.tmp / "releases", self.first_release
+        snapshot = build_release_snapshot(*args, from_git=True)
+        self.assertEqual(build_release_snapshot(*args, from_git=True), snapshot)
+        validate_release_snapshot(snapshot, rollback=True)
+        policy = snapshot / "bbx-runtime/model-policy.json"
+        data = json.loads(policy.read_bytes())
+        del data["timeouts"]["detach_sec"]
+        policy.chmod(0o644)
+        policy.write_text(json.dumps(data))
+        policy.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "timeouts"):
+            build_release_snapshot(*args, from_git=True)
 
     def test_pinned_policy_determines_reproducible_mcp_config(self):
         configs = []

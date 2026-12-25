@@ -59,12 +59,15 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         raise ValueError("Invalid worker_max_effort")
     worker_efforts = efforts[:efforts.index(cap) + 1]
 
-    check_keys(data["timeouts"], {"turn_sec", "model_catalog_sec"}, "model policy timeouts")
+    timeout_keys = {"turn_sec", "model_catalog_sec", "detach_sec", "stalled_detach_sec"}
+    check_keys(data["timeouts"], timeout_keys, "model policy timeouts")
     timeouts = {}
     for key, value in data["timeouts"].items():
         if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
             raise ValueError(f"Invalid timeouts.{key}: {value!r}")
         timeouts[key] = float(value)
+    if timeouts["detach_sec"] > timeouts["stalled_detach_sec"]:
+        raise ValueError("Expected timeouts.detach_sec <= timeouts.stalled_detach_sec")
 
     raw_pool = check_keys(data["pool"], {f.name for f in fields(PoolConcurrencyPolicy)}, "model policy pool")
     for key, value in raw_pool.items():
@@ -100,6 +103,8 @@ _POLICY = load_model_policy()
 VALID_REASONING_EFFORTS = _POLICY.reasoning_efforts
 VALID_SERVICE_TIERS = _POLICY.service_tiers
 DEFAULT_TURN_TIMEOUT_SEC = _POLICY.timeouts["turn_sec"]
+DETACH_TIMEOUT_SEC = _POLICY.timeouts["detach_sec"]
+STALLED_DETACH_TIMEOUT_SEC = _POLICY.timeouts["stalled_detach_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]
 
 

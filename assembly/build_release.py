@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import dataclass
 import fcntl
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
 from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.primitives.runtime_env import clean_git_env, expand_host_path
-from contracts.primitives.schema import str_tuple
+from contracts.primitives.schema import check_keys, str_tuple
 from vocab import BbxError, parse_commit_oid
 
 BUNDLES = ("bbx-runtime", "bbx-conductor")
@@ -94,9 +95,10 @@ MCP_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.bbx_mcp")
 HOOK_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.runtime_hook")
 
 
-def _runtime_mcp_config(src_root: Path) -> dict:
-    policy = load_model_policy(src_root / MODEL_POLICY_PATH.name)
-    _, host_timeout = derive_mcp_timeouts(policy.timeouts["turn_sec"])
+def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:
+    turn_sec = (_target_policy(src_root).turn_sec if from_git
+                else load_model_policy(src_root / MODEL_POLICY_PATH.name).timeouts["turn_sec"])
+    _, host_timeout = derive_mcp_timeouts(turn_sec)
     return {
         "mcpServers": {
             "bbx": {
@@ -188,7 +190,7 @@ def build_release_snapshot(
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         # ISSUE-4: Never unfreeze or delete an existing snapshot directory; validate & reuse idempotently!
         if os.path.lexists(final_dir):
-            validate_release_snapshot(final_dir)
+            validate_release_snapshot(final_dir, from_git=from_git)
             return final_dir
 
         with ExitStack() as stack:
@@ -228,7 +230,7 @@ def build_release_snapshot(
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Expected regular {name} in {oid}")
                     shutil.copyfile(policy, rt_dir / name)
                 (rt_dir / "mcp_config.json").write_text(
-                    dumps_strict(_runtime_mcp_config(src_root), indent=2) + "\n", encoding="utf-8"
+                    dumps_strict(_runtime_mcp_config(src_root, from_git=from_git), indent=2) + "\n", encoding="utf-8"
                 )
                 _copy_clean_tree(src_root / "vocab", rt_dir / "vocab")
                 _copy_clean_tree(src_root / "contracts", rt_dir / "contracts")
@@ -270,9 +272,9 @@ def build_release_snapshot(
                 _copy_clean_tree(src_root / "boxes" / "conductor", cd_dir)
 
                 _freeze_readonly_recursive(staging_dir, executables)
-                validate_release_snapshot(staging_dir)
+                validate_release_snapshot(staging_dir, from_git=from_git)
                 os.rename(staging_dir, final_dir)
-                validate_release_snapshot(final_dir)
+                validate_release_snapshot(final_dir, from_git=from_git)
                 return final_dir
             except BaseException:
                 if staging_dir.exists():
@@ -284,7 +286,13 @@ def build_release_snapshot(
         os.close(lock_fd)
 
 
-def _rollback_rule_files(runtime: Path) -> set[str]:
+@dataclass(frozen=True)
+class _TargetPolicy:
+    turn_sec: float
+    release_rule_files: tuple[str, ...]
+
+
+def _target_policy(runtime: Path) -> _TargetPolicy:
     # Resolve policy modules and their default paths exclusively from the target runtime.
     script = """
 import sys
@@ -295,19 +303,24 @@ from contracts.policies.review_policy import load_review_policy
 from contracts.primitives.json_strict import dumps_strict
 
 guard = load_guard_policy()
-load_model_policy()
+model = load_model_policy()
 load_review_policy()
-print(dumps_strict(guard.host_confirmation.release_rule_files))
+print(dumps_strict({"turn_sec": model.timeouts["turn_sec"],
+                    "release_rule_files": guard.host_confirmation.release_rule_files}))
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-S", "-c", script], cwd=runtime, capture_output=True, text=True,
     )
     if result.returncode:
-        raise ValueError(f"Rollback policy validation failed: {result.stderr.strip()}")
-    return set(str_tuple(loads_strict(result.stdout), "release_rule_files"))
+        raise ValueError(f"Target policy validation failed: {result.stderr.strip()}")
+    data = check_keys(loads_strict(result.stdout), {"turn_sec", "release_rule_files"}, "target policy")
+    turn_sec = data["turn_sec"]
+    if type(turn_sec) not in (int, float) or not 0 < turn_sec <= sys.float_info.max:
+        raise ValueError("Invalid target policy turn_sec")
+    return _TargetPolicy(float(turn_sec), str_tuple(data["release_rule_files"], "release_rule_files"))
 
 
-def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> None:
+def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from_git: bool = False) -> None:
     root = Path(release_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError(f"Expected a real release directory: {root}")
@@ -401,8 +414,8 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False) -> N
         if not target.is_file() or not (target.stat().st_mode & 0o111):
             raise ValueError(f"Missing or non-executable release entry: {rel_exec}")
 
-    if rollback:
-        expected_rules = _rollback_rule_files(runtime)
+    if rollback or from_git:
+        expected_rules = set(_target_policy(runtime).release_rule_files)
     else:
         expected_rules = set(load_guard_policy(guard_path).host_confirmation.release_rule_files)
         load_model_policy(runtime / MODEL_POLICY_PATH.name)
