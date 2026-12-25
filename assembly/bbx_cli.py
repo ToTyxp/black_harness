@@ -525,7 +525,7 @@ def _merge_payload(receipt: MergeReceipt) -> dict[str, Any]:
 
 def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     started = time.monotonic()
-    res = _merge_payload(rt.occ.merge_main(
+    res = _merge_payload(rt.merge_main(
         args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup), confirm=confirm_merge,
     ))
     evt_id = safe_append_event(
@@ -719,7 +719,7 @@ def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
 
 
 def _handle_gc(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
-    res = dict(rt.occ.gc(args.repo, apply=bool(args.apply)))
+    res = rt.collect_garbage(args.repo, apply=bool(args.apply))
     return {"ok": True, **res}, 0
 
 
@@ -784,7 +784,8 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
                 raise exc.__cause__
             raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
         rt = container if container is not None else build_runtime()
-        with nullcontext() if args.command in ("status", "exec") else occ_writer(rt.config_dir):
+        read_only = args.command in ("status", "exec") or (args.command == "gc" and not args.apply)
+        with nullcontext() if read_only else occ_writer(rt.config_dir):
             with _cancel_on_term(args.command):
                 payload, code = args.handler(rt, args)
         _emit(payload, profile)

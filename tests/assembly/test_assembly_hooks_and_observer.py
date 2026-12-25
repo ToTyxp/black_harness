@@ -176,7 +176,9 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                 self.assertEqual(ledger.has_preflight_event(f"merge_sess_{conversation}_{sha[:12]}"), marked)
                 if marked:
                     before = ledger_rows(self.log_dir)
-                    self._local_hook(rt, "PostToolUse", payload)
+                    with patch.object(rt.ledger, "has_preflight_event", wraps=rt.ledger.has_preflight_event) as lookup:
+                        self._local_hook(rt, "PostToolUse", payload.replace(sha, sha.upper()))
+                        lookup.assert_called_once()
                     self.assertEqual(ledger_rows(self.log_dir), before)
 
         conversations = {

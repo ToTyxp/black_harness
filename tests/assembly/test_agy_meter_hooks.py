@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from assembly.runtime_hook import handle_post_tool_use, handle_stop
 from boxes.fact_ledger import FactLedger
@@ -27,6 +28,25 @@ class AgyMeterHookTests(unittest.TestCase):
                                      SimpleNamespace(ledger=ledger))
                 stats = ledger.summarize_recent()
                 self.assertEqual((stats.total_events, stats.anomaly_count), (1, int(not success)))
+
+    def test_stop_replays_one_materialized_batch_without_pointer_lookups(self):
+        self.path.write_text("".join(json.dumps({
+            "type": "PLANNER_RESPONSE", "step_index": index, "created_at": "2026-12-15T01:15:07Z",
+        }) + "\n" for index in range(2)))
+        ledger = FactLedger(self.path.parent / "ledger")
+        payload = json.dumps({
+            "conversationId": "session-A", "transcriptPath": str(self.path),
+            "workspace": str(self.path.parent), "lastUserInput": "/plan",
+        })
+        with (patch.object(ledger, "append_events", wraps=ledger.append_events) as batch,
+              patch.object(ledger, "has_preflight_event") as lookup):
+            for _ in range(2):
+                handle_stop(payload, SimpleNamespace(ledger=ledger))
+            lookup.assert_not_called()
+            self.assertEqual(batch.call_count, 2)
+            for args, _ in batch.call_args_list:
+                self.assertEqual([event.action for event in args[0]], ["agy_response"] * 2)
+        self.assertEqual(ledger.summarize_recent().total_events, 3)
 
     def test_stop_warns_on_unreadable_transcript_and_keeps_plan_pointer(self):
         self.path.mkdir()

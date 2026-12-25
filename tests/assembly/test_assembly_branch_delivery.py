@@ -136,6 +136,12 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         return receipts
 
     def test_parallel_children_review_sync_merge_and_gc(self) -> None:
+        self._deliver_tree(cleanup=False)
+
+    def test_merge_cleanup_collects_children(self):
+        self._deliver_tree(cleanup=True)
+
+    def _deliver_tree(self, cleanup):
         repo = self.tmp / "plan-tree"
         main_sha = self.init_repo(repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -146,8 +152,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         trunk_wt = Path(self.cli("branch", *trunk_args, "--goal", "Integrate both outputs", "--gate", gate)["child_wt"])
 
         names = {side: f"{trunk}--{side}" for side in ("left", "right")}
-        checkouts = {}
-        branch_args = {}
+        checkouts, branch_args = {}, {}
         for side, branch in names.items():
             args = branch_args[side] = (str(repo), "--branch", branch)
             registration = ("--goal", f"Deliver {side}.txt", "--gate", f"test -s {side}.txt")
@@ -162,7 +167,6 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(rejected["code"], "BASE_BRANCH_IMMUTABLE")
 
         workers_ready = Barrier(2)
-
         def deliver(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             prompt = json.loads(request.prompt)
             [filename] = prompt["scope"]["allowed"]
@@ -183,9 +187,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                     job.result()
         heads = {branch: self.cli("wait", *branch_args[side], "--timeout-sec", "0")["landed_oid"]
                  for side, branch in names.items()}
-        workers = set()
-        graphs = set()
-        journals = set()
+        workers, graphs, journals = set(), set(), set()
         for submitted in results:
             run = self.cli("status", str(repo), submitted["run_id"])["run"]
             worker = Path(run["slices"]["s1"]["wt_real"])
@@ -313,14 +315,15 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             }},
         })
         self.assertEqual(approval["decision"], "force_ask")
-        merged = self.cli("merge-main", str(repo), trunk, final_head, "--cleanup")
+        merged = self.cli("merge-main", str(repo), trunk, final_head, *(["--cleanup"] if cleanup else []))
         self.assertEqual(merged["dest_ref"], "refs/heads/main")
-        self.assertFalse(trunk_wt.exists())
+        self.assertEqual(trunk_wt.exists(), not cleanup)
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final_head)
         self.assertEqual(self.cli("status", str(repo))["branches"], [])
-        collected = self.cli("gc", str(repo), "--apply")
-        self.assertEqual(set(map(Path, collected["removed_clones"])), workers)
-        self.assertEqual(set(map(Path, collected["removed_graphs"])), graphs)
+        if not cleanup:
+            collected = self.cli("gc", str(repo), "--apply")
+            self.assertEqual(set(map(Path, collected["removed_clones"])), workers)
+            self.assertEqual(set(map(Path, collected["removed_graphs"])), graphs)
         self.assertFalse(any(path.exists() for path in workers | graphs | journals))
         actions = [row["action"] for row in ledger_rows(self.log_dir) if row["action"].startswith("merge_")]
         self.assertEqual(actions, ["merge_branch", "merge_branch", "merge_main"])

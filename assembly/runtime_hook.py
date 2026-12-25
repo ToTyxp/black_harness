@@ -17,7 +17,7 @@ if not __package__:
 
 from assembly.container import (
     AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key,
-    record_hook_verdict, safe_append_event,
+    record_hook_verdict, safe_append_event, safe_append_events,
 )
 from boxes.fact_ledger import iter_agy_events
 from contracts.cli.cli_contract import normalize_host_mcp_tool
@@ -245,26 +245,52 @@ def _post_tool_result(payload: Mapping[str, Any], subcommand: str) -> tuple[dict
 
 
 def _record_merge_session(rt: RuntimeContainer, event: FactEventInput, verified_sha: str) -> None:
-    key = f"merge_sess_{event.conversation_id}_{verified_sha[:12]}"
-    if not rt.ledger.has_preflight_event(key):
-        safe_append_event(rt.ledger, replace(event, action="merge_main", preflight_event_id=key))
+    key = f"merge_sess_{event.conversation_id}_{verified_sha.strip().lower()[:12]}"
+    safe_append_event(rt.ledger, replace(event, action="merge_main", preflight_event_id=key))
 
 
 def _record_session_pointer(rt: RuntimeContainer, event: FactEventInput) -> None:
     repo_digest = sha256(event.repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
     key = f"sess_ptr_{event.conversation_id}_{repo_digest}"
-    if not rt.ledger.has_preflight_event(key):
-        safe_append_event(rt.ledger, replace(event, preflight_event_id=key, merge_telemetry=None))
+    safe_append_event(rt.ledger, replace(event, preflight_event_id=key, merge_telemetry=None))
 
 
-def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
+def _post_receipt(rt: RuntimeContainer, payload: Mapping[str, Any], subcommand: str,
+                  repo: str, branch: str, verified_sha: str) -> tuple[bool, int, str, bool]:
+    decoded, failed_exit, has_output = _post_tool_result(payload, subcommand)
+    ok = failed_exit == 0 and decoded.get("ok", True) is True
+    receipt_id = ""
+    if subcommand == "merge-main":
+        if ok and repo and not has_output:
+            candidate = merge_receipt_key(repo, branch, verified_sha)
+            if candidate and rt.ledger.has_preflight_event(candidate):
+                receipt_id = candidate
+        ok = ok and (decoded.get("ok") is True or bool(receipt_id))
+
+    preflight_id = decoded.get("preflight_event_id")
+    preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
+    # A complete explicit failure already identifies the CLI's error event.
+    if not ok and preflight_id and (
+        decoded.get("truncated") or decoded.get("evidence_incomplete") or decoded.get("ok") is not False
+    ):
+        preflight_id = f"post_error_{preflight_id}"
+    reuse = bool(receipt_id) or bool(preflight_id and rt.ledger.has_preflight_event(preflight_id))
+    return ok, failed_exit, preflight_id, reuse
+
+
+def _hook_payload(raw_stdin: str) -> dict[str, Any] | None:
     if not raw_stdin or not raw_stdin.strip():
-        return
+        return None
     try:
         payload = load_json_strict(raw_stdin, phase="hook")
     except BbxError:
-        return
-    if not isinstance(payload, dict):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
+    payload = _hook_payload(raw_stdin)
+    if payload is None:
         return
     ws = _extract_workspace(payload)
     target = _post_tool_target(payload, ws, rt)
@@ -274,28 +300,14 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     if subcommand in {"status", "help"}:
         return
 
-    decoded, failed_exit, has_output = _post_tool_result(payload, subcommand)
-    ok = failed_exit == 0 and decoded.get("ok", True) is True
     canon_ws = _canon_path_if_exists(ws)
     canon_repo = _canon_path_if_exists(repo or ws)
+    ok, failed_exit, preflight_id, reuse = _post_receipt(
+        rt, payload, subcommand, canon_repo if repo else "", branch, verified_sha,
+    )
     merge_tel = None
-    receipt_id = ""
-    if subcommand == "merge-main":
-        if ok and repo and not has_output:
-            candidate = merge_receipt_key(canon_repo, branch, verified_sha)
-            if candidate and rt.ledger.has_preflight_event(candidate):
-                receipt_id = candidate
-        ok = ok and (decoded.get("ok") is True or bool(receipt_id))
-        if ok:
-            merge_tel = {"subcommand": subcommand, "verified_sha": verified_sha}
-
-    preflight_id = decoded.get("preflight_event_id")
-    preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
-    # A complete explicit failure already identifies the CLI's error event.
-    if not ok and preflight_id and (
-        decoded.get("truncated") or decoded.get("evidence_incomplete") or decoded.get("ok") is not False
-    ):
-        preflight_id = f"post_error_{preflight_id}"
+    if ok and subcommand == "merge-main":
+        merge_tel = {"subcommand": subcommand, "verified_sha": verified_sha}
     conv_id = str(payload.get("conversationId") or "").strip()
     transcript_path = str(payload.get("transcriptPath") or "").strip()
     artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
@@ -317,7 +329,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     valid_session = AGY_SESSION_ID_RE.fullmatch(conv_id) is not None
     if subcommand == "merge-main" and ok and verified_sha and valid_session:
         _record_merge_session(rt, event, verified_sha)
-    if preflight_id and rt.ledger.has_preflight_event(preflight_id):
+    if reuse:
         if ok and canon_repo and transcript_path and valid_session:
             _record_session_pointer(rt, event)
         return
@@ -325,13 +337,8 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
 
 
 def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
-    if not raw_stdin or not raw_stdin.strip():
-        return
-    try:
-        payload = load_json_strict(raw_stdin, phase="hook")
-    except BbxError:
-        return
-    if not isinstance(payload, dict):
+    payload = _hook_payload(raw_stdin)
+    if payload is None:
         return
     conv_id = _opt_str(payload, "conversationId").strip()
     if not AGY_SESSION_ID_RE.fullmatch(conv_id):
@@ -352,11 +359,15 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
             ))
 
         try:
-            for event in iter_agy_events(
+            corrupt = []
+            events = list(iter_agy_events(
                 transcript_path, session_id=conv_id, workspace=canon_ws,
-                on_corrupt=lambda count: warn_meter(f"corrupt_records={count}"),
-            ):
-                safe_append_event(rt.ledger, event)
+                on_corrupt=corrupt.append,
+            ))
+            if events and not safe_append_events(rt.ledger, events):
+                warn_meter("batch append failed")
+            if corrupt:
+                warn_meter(f"corrupt_records={sum(corrupt)}")
         except Exception as exc:
             warn_meter(f"failed: {type(exc).__name__}")
     if not canon_ws:
@@ -366,8 +377,6 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
     if not (_PLAN_SLASH_RE.search(last_input) or _has_plan_artifact(artifact_dir)):
         return
     sess_key = f"plan_sess_{conv_id}"
-    if rt.ledger.has_preflight_event(sess_key):
-        return
     safe_append_event(
         rt.ledger,
         FactEventInput(
