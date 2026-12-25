@@ -11,7 +11,7 @@ import subprocess
 import sys
 from threading import Thread
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 from contracts.ports.runner_contract import CancelCheck
 from contracts.primitives.runtime_env import resolve_pool_socket_path
@@ -89,7 +89,7 @@ class LineReader:
 
 @contextmanager
 def exchange(transport: PoolTransport, config: Path, request: dict, timeout: float = CONTROL_TIMEOUT,
-             cancel_check: CancelCheck | None = None):
+             cancel_check: CancelCheck | None = None, *, before_send: Callable[[], None] | None = None):
     check_cancelled(cancel_check)
     deadline = time.monotonic() + timeout
     state = read_state(config)
@@ -98,7 +98,11 @@ def exchange(transport: PoolTransport, config: Path, request: dict, timeout: flo
         conn.settimeout(max(0, deadline - time.monotonic()))
         with selectors.DefaultSelector() as selector:
             stream = LineReader(conn, selector)
-            conn.sendall(encode({**request, "token": state["token"]}))
+            frame = encode({**request, "token": state["token"]})
+            # A failed sendall may already have delivered the request.
+            if before_send is not None:
+                before_send()
+            conn.sendall(frame)
             yield conn, stream
 
 

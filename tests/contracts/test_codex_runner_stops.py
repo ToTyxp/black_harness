@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 from unittest.mock import patch
@@ -66,14 +67,32 @@ class StopTests(LiveRunnerTestBase):
         with patch.object(_stops, "_read", concurrent):
             self.assertTrue(self.runner.recorded_stop("request", attempt, "lease", 1, None, None, None).confirmed)
 
-    def test_exchange_failure_preserves_first_reservation(self):
+    def test_connection_failure_leaves_first_reservation_unused(self):
         starts = _StartReport()
         req = replace(self.request, budget=BudgetEnvelope(attempt_id="a"))
-        with patch("boxes.codex_runner.runner.exchange", side_effect=OSError):
-            with self.assertRaises(OSError):
+        with patch("boxes.codex_runner.transport.read_state", return_value={"token": "token"}), \
+                patch.object(self.runner.transport, "connect", side_effect=ConnectionRefusedError):
+            with self.assertRaises(ConnectionRefusedError):
+                self.runner._run({}, {}, req, starts, None)
+        result = starts.interrupted(req, 75, "pool_unavailable")
+        self.assertFalse(result.start_unknown or result.stop_unconfirmed)
+        self.assertTrue(result.can_retry_salvage)
+
+    def test_send_failure_preserves_first_reservation(self):
+        starts = _StartReport()
+        req = replace(self.request, budget=BudgetEnvelope(attempt_id="a"))
+        client, peer = socket.socketpair()
+        with client, peer, patch("boxes.codex_runner.transport.read_state", return_value={"token": "token"}), \
+                patch.object(self.runner.transport, "connect", return_value=client), \
+                patch.object(socket.socket, "sendall", side_effect=ConnectionResetError):
+            with self.assertRaises(ConnectionResetError):
                 self.runner._run({}, {}, req, starts, None)
         self.assertEqual(starts.pending, "a")
-        self.assertTrue(starts.interrupted(req, 75, "pool_unavailable").stop_unconfirmed)
+        result = starts.interrupted(req, 75, "pool_unavailable")
+        self.assertTrue(result.start_unknown and result.stop_unconfirmed)
+        self.assertFalse(result.can_retry_salvage)
+
+    def test_control_deadline_includes_detach_timeout(self):
         self.assertEqual(_TURN_CONTROL_TIMEOUT_SEC, DETACH_TIMEOUT_SEC + CONTROL_TIMEOUT)
         self.assertEqual(_TURN_CONTROL_TIMEOUT_SEC, _CANCEL_RECEIPT_TIMEOUT_SEC)
 

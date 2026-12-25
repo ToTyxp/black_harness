@@ -389,12 +389,15 @@ class CodexRunner:
 
     def _run(self, turn: dict, identity: dict, req: TurnRequest, starts: _StartReport,
              policy: TurnSandboxPolicy) -> dict:
-        cancel_check = req.cancel_check
         request = {"action": "run", "identity": identity, "turn": turn}
-        if req.budget:
-            starts.pending = req.budget.attempt_id
-        starts.dispatched = True
-        with exchange(self.transport, self.config_dir, request, cancel_check=cancel_check) as (conn, stream):
+
+        def mark_dispatched() -> None:
+            if req.budget:
+                starts.pending = req.budget.attempt_id
+            starts.dispatched = True
+
+        with exchange(self.transport, self.config_dir, request, cancel_check=req.cancel_check,
+                      before_send=mark_dispatched) as (conn, stream):
             session = ClientSession(conn, self, _CANCEL_RECEIPT_TIMEOUT_SEC)
             try:
                 return session.receive(stream, req, starts, policy)
