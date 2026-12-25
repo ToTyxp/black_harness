@@ -116,7 +116,8 @@ class RuntimeContainer:
 
     def collect_garbage(self, repo: Path, *, apply: bool = False) -> dict[str, Any]:
         inventory = self.occ.gc(repo, apply=apply)
-        paths = runtime_env.lead_binding_paths(repo)
+        primary = runtime_env.resolve_primary_worktree(repo)
+        paths = runtime_env.lead_binding_paths(repo, primary)
         sealed_keys = tuple(key for identity in inventory["sealed_instances"]
                             for key in runtime_env.lead_binding_keys(paths, identity))
         return {**inventory, "runner": self.runner.gc(apply=apply),

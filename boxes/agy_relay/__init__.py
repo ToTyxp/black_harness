@@ -15,7 +15,7 @@ from uuid import UUID
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, lead_binding_keys, lead_binding_paths
+from contracts.primitives.runtime_env import clean_git_env, lead_binding_keys, lead_binding_paths, resolve_primary_worktree
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
@@ -209,7 +209,8 @@ class AgyRelay(LeadPort):
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            keys = lead_binding_keys(lead_binding_paths(repo), snapshot.instance_id)
+            primary = resolve_primary_worktree(repo)
+            keys = lead_binding_keys(lead_binding_paths(repo, primary), snapshot.instance_id)
             paths = tuple(self.directory / key for key in keys)
             with ExitStack() as stack:
                 try:

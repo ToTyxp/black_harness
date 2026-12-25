@@ -108,36 +108,37 @@ def sandbox_prefix(kind: str, config_dir: Path) -> str:
     return f"{kind}-{sha256(os.fsencode(config_dir.resolve())).hexdigest()}-"
 
 
-def _worktree_roots(repo: Path) -> tuple[Path, Path]:
-    """Follow Git's worktree pointers without launching a subprocess."""
-    root = repo.resolve()
+def _current_worktree(root: Path) -> Path:
     for directory in (root, *root.parents):
         marker = directory / ".git"
-        if marker.is_dir():
-            return directory, directory
-        if marker.is_file():
-            prefix, _, target = marker.read_text().rstrip("\r\n").partition(": ")
-            if prefix != "gitdir" or not target:
-                raise ValueError(f"Invalid gitfile: {marker}")
-            gitdir = directory / target
-            common = gitdir / "commondir"
-            if not common.is_file():
-                return directory, directory
-            path = common.read_text().rstrip("\r\n")
-            if not path:
-                raise ValueError(f"Empty commondir: {common}")
-            return (gitdir / path).resolve().parent, directory
-    return root, root
+        if marker.is_dir() or marker.is_file():
+            return directory
+    return root
 
 
 def resolve_primary_worktree(repo: Path) -> Path:
-    return _worktree_roots(repo)[0]
+    """Follow Git's worktree pointers without launching a subprocess."""
+    directory = _current_worktree(repo.resolve())
+    marker = directory / ".git"
+    if not marker.is_file():
+        return directory
+    prefix, _, target = marker.read_text().rstrip("\r\n").partition(": ")
+    if prefix != "gitdir" or not target:
+        raise ValueError(f"Invalid gitfile: {marker}")
+    gitdir = directory / target
+    common = gitdir / "commondir"
+    if not common.is_file():
+        return directory
+    path = common.read_text().rstrip("\r\n")
+    if not path:
+        raise ValueError(f"Empty commondir: {common}")
+    return (gitdir / path).resolve().parent
 
 
-def lead_binding_paths(repo: Path) -> tuple[Path, ...]:
+def lead_binding_paths(repo: Path, primary: Path) -> tuple[Path, ...]:
     """Include the exact stable-release operand and verified Git worktree roots."""
-    primary, current = _worktree_roots(repo)
-    paths = {primary, current, repo, repo.resolve()}
+    resolved = repo.resolve()
+    paths = {primary, _current_worktree(resolved), repo, resolved}
     registry = primary / ".git/worktrees"
     if registry.is_dir():
         for entry in registry.iterdir():
@@ -160,12 +161,8 @@ def lead_binding_paths(repo: Path) -> tuple[Path, ...]:
 
 
 def lead_binding_keys(paths: tuple[Path, ...], instance_id: str) -> tuple[str, ...]:
-    return tuple(sorted({lead_binding_key(path, instance_id, raw=True) for path in paths}))
-
-
-def lead_binding_key(primary: Path, instance_id: str, *, raw: bool = False) -> str:
-    path = primary if raw else primary.resolve()
-    return sha256(f"{path}\0{instance_id}".encode()).hexdigest()
+    """Hash each spelling verbatim to preserve stable-release session keys."""
+    return tuple(sorted({sha256(f"{path}\0{instance_id}".encode()).hexdigest() for path in paths}))
 
 
 def resolve_log_dir(env: Mapping[str, str] | None = None) -> Path:
