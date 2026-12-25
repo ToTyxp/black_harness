@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import secrets
 import shutil
@@ -83,11 +84,11 @@ class PoolTurnSupervisor:
                 remove_start(self.config, identity)
             elif stopped and (turn.turn_id or turn.prepared):
                 self._record_stop(turn)
+        finally:
             if turn.request.get("lease_id"):
                 key = turn.request["lease_id"], turn.request["generation"]
                 if self.bindings.get(key) is turn or turn.pool_exited:
-                    del self.bindings[key]
-        finally:
+                    self.bindings.pop(key, None)
             _cleanup_turn_tmp(temporary, stopped, result)
             del self.turns[turn]
             self.last_turn_finished = time.monotonic()
@@ -136,6 +137,11 @@ class PoolTurnSupervisor:
         item = self.detaching.pop(turn)
         try:
             self._settled(turn, item.temporary, True)
+        except OSError:
+            logging.exception("Cannot persist detached stop for attempt %s", turn.attempt_id)
+            if self.phase == "OPEN":
+                self.phase = "DRAINING"
+                self._wake_waiters()
         finally:
             self._release_slot(item.ready)
 

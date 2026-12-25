@@ -48,6 +48,7 @@ def _prompt(run, item, attempt, note, findings):
         background = contract["base_ref"] != g.MAIN_REF and "branch_goal" in prompt_spec
         prompt_spec["plan_role"] = "background_only" if background else "primary"
     payload = {
+        "instance_id": run["instance_id"],
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
         "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
         "spec_version": attempt["spec_version"], **prompt_spec, "findings": findings or "", "note": note,

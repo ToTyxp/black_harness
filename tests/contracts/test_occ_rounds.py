@@ -6,6 +6,21 @@ from tests._support.lease import LeaseKernelBase, spec
 
 
 class DetachedTurnExam(LeaseKernelBase):
+    def test_synchronous_cancellation_parks_only_unconfirmed_turn(self):
+        def worker(request):
+            first = request.budget.attempt_id
+            request.confirm_start(first)
+            return TurnResult(False, 130, reason="turn_cancelled", started_attempt_ids=(first,),
+                              stop_unconfirmed=unconfirmed)
+
+        self.engine = WorktreeOccEngine(worker)
+        self.init(self.engine, "confirmed", "pending")
+        for sid, unconfirmed in (("confirmed", False), ("pending", True)):
+            result = self.engine.run_slice(self.repo, "batch", sid)
+            self.assertEqual(result["turn"]["reason"], "turn_cancelled")
+            leases = self.engine.open_leases(self.repo, "delivery")
+            self.assertEqual([row.state for row in leases], ["UNKNOWN"] if unconfirmed else [])
+
     def test_unconfirmed_stop_keeps_charge_and_skips_salvage_without_parking_peers(self):
         def worker(request):
             return TurnResult(False, 124, session_id="one", pool_instance_id="shared", stop_unconfirmed=True,

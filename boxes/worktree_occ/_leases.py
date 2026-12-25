@@ -67,18 +67,48 @@ def _host_exited(pid):
 
 
 def _refund_unstarted(item, row, proof):
-    # Only the first reservation enters the queue. Tier retries run inside an active slot.
     attempt = latest(item)
-    key = row["attempt_id"]
+    if not attempt or not attempt["attempt_states"] or row["turn_id"] is not None:
+        return False
+    states = attempt["attempt_states"]
+    key = next_attempt_id(row["attempt_id"], len(states) - 1)
     identity = AttemptIdentity(row["request_id"], key, row["lease_id"], row["generation"])
-    if (not proof.proves_unstarted(identity) or not attempt or attempt["dispatch_kind"] != "worker"
+    if (not proof.proves_unstarted(identity) or attempt["dispatch_kind"] != "worker"
             or attempt.get("lease_id") != row["lease_id"] or attempt.get("generation") != row["generation"]
-            or attempt["budget"]["attempt_id"] != key or len(attempt["attempt_states"]) != 1
-            or attempt["attempt_states"].get(key) not in ("authorized", "unknown")):
+            or attempt["budget"]["attempt_id"] != row["attempt_id"]
+            or any(states.get(next_attempt_id(row["attempt_id"], i)) != "started" for i in range(len(states) - 1))
+            or states.get(key) not in ("authorized", "unknown")):
         return False
     attempt["attempt_states"][key] = "unused"
     _budget.update_usage(item, attempt)
     return True
+
+
+def _stop_proof(confirm, row, count):
+    binding = _binding(row)
+    if count > 1:
+        binding["attempt_id"] = next_attempt_id(row["attempt_id"], count - 1)
+        if row["turn_id"] is None:
+            # The preceding tier owns the thread. An unstarted retry has none.
+            binding["thread_id"] = None
+    proof = confirm(binding)
+    if not isinstance(proof, StopConfirmation) or proof.confirmed is not True:
+        return None
+    if row["pool_instance_id"] and row["pool_instance_id"] != proof.pool_instance_id:
+        return None
+    if count > 1 and proof.reason == "not_started":
+        for index in range(count - 1):
+            previous = _binding(row)
+            previous["attempt_id"] = next_attempt_id(row["attempt_id"], index)
+            stopped = confirm(previous)
+            if (not isinstance(stopped, StopConfirmation) or stopped.confirmed is not True
+                    or stopped.reason not in ("stopped", "pool_exited") or stopped.unstarted is not None
+                    or stopped.pool_instance_id != proof.pool_instance_id or not stopped.turn_id
+                    or not stopped.thread_id or stopped.thread_id != row["thread_id"]):
+                return None
+    elif any(row[k] and getattr(proof, k) != row[k] for k in ("thread_id", "turn_id")):
+        return None
+    return proof
 
 
 def _ticket(row):
@@ -282,20 +312,12 @@ class LeaseKernel(WorkerCamp):
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
             leases.save_run(state, run)
-            binding = _binding(row)
-            if attempt and attempt.get("lease_id") == lease_id:
-                # JSON keys are sorted on disk. Reservations use consecutive numeric suffixes.
-                count = len(attempt["attempt_states"])
-                if count > 1:
-                    binding["attempt_id"] = next_attempt_id(row["attempt_id"], count - 1)
+            count = len(attempt["attempt_states"]) if attempt and attempt.get("lease_id") == lease_id else 0
         try:
-            proof = confirm_stopped(dict(binding)) if confirm_stopped else None
+            proof = _stop_proof(confirm_stopped, row, count) if confirm_stopped else None
         except Exception:
             proof = None
-        confirmed = (isinstance(proof, StopConfirmation) and proof.confirmed is True
-                     and all(not row[k] or getattr(proof, k) == row[k]
-                             for k in ("pool_instance_id", "thread_id", "turn_id")))
-        if not confirmed:
+        if proof is None:
             return {"ok": False, **row}
         with state.slice_transaction(run_id, sid):
             run, item, current = _load(state, run_id, sid, lease_id)
@@ -327,15 +349,15 @@ class LeaseKernel(WorkerCamp):
             found = _pending_leases(state, target, instance_id, wanted)
             if wanted - {row.lease_id for row in found}:
                 raise BbxError("lease", "LEASE_NOT_FOUND")
+            # Recheck all losses before an earlier result can mask a dead camp.
+            for index, row in enumerate(found):
+                if row.state == "UNKNOWN":
+                    found[index] = _park_lost(state, row)
             for row in found:
                 if row.state == "SUBMITTED":
                     return _absorb(repo, state, row)
             for row in found:
                 if row.state != "ACTIVE":
-                    if row.state == "UNKNOWN":
-                        row = _park_lost(state, row)
-                        if row is None:
-                            continue
                     if row.state == "ESCALATED":
                         with state.slice_transaction(row.run_id, row.slice_id):
                             run, item, _ = _load(state, row.run_id, row.slice_id, row.lease_id)
@@ -355,9 +377,7 @@ def _park_lost(state, lease):
     with state.policy_lock(), state.run_lock(lease.run_id), ExitStack() as stack:
         run, item, row = _load(state, lease.run_id, lease.slice_id, lease.lease_id)
         current = leases.projected(row)
-        if current.state != "UNKNOWN":
-            return None  # Claim or settlement raced the unlocked scan.
-        if row["state"] != "ACTIVE" or not item.get("claimed"):
+        if current.state != "UNKNOWN" or row["state"] != "ACTIVE" or not item.get("claimed"):
             return current
         for sid, sibling in sorted(run["slices"].items()):
             peer = sibling.get("lease")

@@ -1,5 +1,6 @@
 """Isolation of running, queued and detaching turns in one pool."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
@@ -15,6 +16,68 @@ from tests.contracts._codex_runner_test_base import ContractFakeCodex, LiveRunne
 
 class SupervisorTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_late_receipt_failure_drains_without_killing_sibling(self):
+        self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05))
+        healthy = replace(self.request, prompt="Idle turn", lease_id="healthy", generation=1, timeout_sec=6)
+        late = replace(self.request, lease_id="late", generation=1, budget=BudgetEnvelope(attempt_id="late"))
+        detach = Pool._detach_turn
+        failed = Event()
+
+        async def delay(pool, turn):
+            if turn.attempt_id == "late":
+                await asyncio.sleep(0.15)
+            return await detach(pool, turn)
+
+        def fail(*args):
+            failed.set()
+            raise OSError("receipt unavailable")
+
+        with ThreadPoolExecutor(1) as executor:
+            sibling = executor.submit(self.runner.run_turn, healthy)
+            binding = self.wait_binding("healthy")
+            with (patch.object(Pool, "_detach_turn", delay),
+                  patch("boxes.codex_runner._supervisor.record_stop", fail), self.assertLogs(level="ERROR")):
+                result = self.runner.run_turn(late, request_id="request")
+                self.assertTrue(result.stop_unconfirmed)
+                self.assertTrue(failed.wait(2))
+                self.assertEqual(self.runner.run_turn(self.request).reason, "pool_draining")
+            self.assertTrue(list((self.config / "turn-starts").glob("*.json")))
+            self.assertFalse(sibling.done())
+            self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
+            self.assertFalse(sibling.result(2).pool_exited)
+
+    def test_send_input_needs_a_new_terminal_despite_old_child_history(self):
+        start = ContractFakeCodex.start_turn
+        release = Event()
+        inspected = Event()
+
+        def dispatch(server, method, rid, params):
+            start(server, method, rid, params)
+            server.root = self.log("turn/start")[-1]["turnId"]
+            item = dict(type="collabAgentToolCall", id="send", tool="sendInput", receiverThreadIds=["child"])
+            server.notice("turn/completed", threadId="child",
+                          turn=dict(id="old", status="completed", rootTurnId=server.root))
+            for event in ("item/started", "item/completed"):
+                server.notice(event, threadId=params["threadId"], item=item)
+
+        def inspect(server, method, rid, params):
+            rows = []
+            if params["threadId"] == "child":
+                inspected.set()
+                rows.append(dict(id="new" if release.is_set() else "old", status="completed",
+                                 rootTurnId=server.root))
+            server.reply(rid, {"data": rows})
+
+        self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.15))
+        with (patch.object(ContractFakeCodex, "start_turn", dispatch),
+              patch.object(ContractFakeCodex, "turn_list", inspect)):
+            result = self.runner.run_turn(replace(self.request, multi_agent=True))
+            self.assertTrue(inspected.is_set())
+            self.assertTrue(result.stop_unconfirmed)
+            self.assertFalse(self.log("thread/unsubscribe"))
+            release.set()
+            self.wait_idle()
 
     def test_stalled_turn_retains_session_and_reaps_only_after_sibling_finishes(self):
         self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05))

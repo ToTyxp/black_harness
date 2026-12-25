@@ -15,7 +15,7 @@ async def _inspect(turn, sid):
         })
     except RpcRejected:
         # An unloaded thread may still have an exact terminal notification.
-        return any(thread == sid for thread, _ in route.completed) and not route.active
+        return sid not in route.pending and any(thread == sid for thread, _ in route.completed) and not route.active
     rows = page.get("data")
     if not isinstance(rows, list):
         return False
@@ -28,11 +28,12 @@ async def _inspect(turn, sid):
         elif row.get("status") in TERMINAL:
             if pair in route.active or (sid in route.children and row is rows[0]
                                         and turn.turn_id and row.get("rootTurnId") == turn.turn_id):
-                route.active.discard(pair)
-                route.completed.add(pair)
+                route.finished(sid, tid)
         else:
             return False
-    return sid == turn.sid or any(thread == sid for thread, _ in route.completed | route.active)
+    return sid not in route.pending and (
+        sid == turn.sid or any(thread == sid for thread, _ in route.completed | route.active)
+    )
 
 
 def _resolve_start(turn):
@@ -71,7 +72,7 @@ async def _settle(turn, threads, interrupted):
     calls.extend(_interrupt(turn, pair) for pair in active)
     replies = await asyncio.gather(*calls, return_exceptions=True)
     checks = replies[:len(threads)]
-    if not resolved or route.active or any(check is not True for check in checks):
+    if not resolved or route.active or route.pending or any(check is not True for check in checks):
         return False
     if turn.turn_id and (turn.sid, turn.turn_id) not in route.completed:
         return False

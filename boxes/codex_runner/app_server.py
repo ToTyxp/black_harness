@@ -59,8 +59,34 @@ class TurnRoute:
         self.completed = set()
         self.completion = asyncio.Event()
         self.children = set()
+        self.dispatches = set()
+        self.pending = {}
         self.detaching = False
         self.revision = 0
+
+    def sent_input(self, sid: str, sender: str, item: dict) -> None:
+        # Both item notifications describe one dispatch. A turn already running
+        # at dispatch cannot discharge the new input when it finishes.
+        if isinstance(item_id := item.get("id"), str) and item_id:
+            key = sid, sender, item_id
+            if key in self.dispatches:
+                return
+            self.dispatches.add(key)
+        self.pending.setdefault(sid, []).append({tid for thread, tid in self.active if thread == sid})
+        self.revision += 1
+        self.completion.set()
+
+    def finished(self, sid: str, tid: str) -> None:
+        pair = sid, tid
+        if pair in self.completed:
+            return
+        self.active.discard(pair)
+        self.completed.add(pair)
+        if (pending := self.pending.get(sid)) and tid not in pending[0]:
+            pending.pop(0)
+            if not pending:
+                del self.pending[sid]
+        self.completion.set()
 
     def started(self, sid: str, turn: str | None) -> None:
         pair = (sid, turn)
@@ -181,6 +207,21 @@ class AppServer:
         route.started(sid, tid)
         route.completion.set()
 
+    def _route_item(self, route, sid, item):
+        kind = item.get("type")
+        if kind == "subAgentActivity":
+            receivers = [item.get("agentThreadId")]
+        elif kind == "collabAgentToolCall":
+            receivers = item.get("receiverThreadIds")
+        else:
+            return
+        if isinstance(receivers, list):
+            for child in receivers:
+                if isinstance(child, str) and child and child != sid:
+                    self.route_child(child, route)
+                    if item.get("tool") == "sendInput" and child in route.children:
+                        route.sent_input(child, sid, item)
+
     def _notify(self, sid, method, params, message):
         turn = params.get("turn")
         if isinstance(turn, dict) and isinstance(root := turn.get("rootTurnId"), str):
@@ -194,25 +235,12 @@ class AppServer:
         if route is not None:
             item = params.get("item")
             if method in ("item/started", "item/completed") and isinstance(item, dict):
-                kind = item.get("type")
-                if kind == "subAgentActivity":
-                    receivers = [item.get("agentThreadId")]
-                elif kind == "collabAgentToolCall":
-                    receivers = item.get("receiverThreadIds")
-                else:
-                    receivers = None
-                if isinstance(receivers, list):
-                    for child in receivers:
-                        if isinstance(child, str) and child and child != sid:
-                            self.route_child(child, route)
+                self._route_item(route, sid, item)
             if method == "turn/started":
                 self._started(route, sid, turn_id(params))
             elif (method == "turn/completed" and isinstance(turn, dict)
                   and turn.get("status") in TERMINAL and (completed := turn_id(params))):
-                pair = (sid, completed)
-                route.active.discard(pair)
-                route.completed.add(pair)
-                route.completion.set()
+                route.finished(sid, completed)
             if not route.detaching:
                 route.queue.put_nowait(message)
             elif "id" in message:

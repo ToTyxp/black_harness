@@ -63,6 +63,19 @@ class CampExam(LeaseKernelBase):
         self.assertEqual({sid: item["lease"]["state"] for sid, item in items.items()},
                          {"one": "UNKNOWN", "two": "UNKNOWN", "three": "ABORTED"})
 
+    def test_default_wait_parks_lost_peer_behind_existing_unknown(self):
+        receipt = self.submit("mixed", spec("one"), spec("two"))
+        self.engine.handoff_camp(self.repo, receipt, job_pid=os.getpid())
+        run = self.repo_state.run(receipt.run_id)
+        run["slices"]["one"]["lease"].update(state="UNKNOWN", detail="stop_unconfirmed")
+        self.repo_state.save_run(run)
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.wait()["state"], "UNKNOWN")
+        items = self.repo_state.run(receipt.run_id)["slices"]
+        self.assertEqual(items["one"]["lease"]["detail"], "stop_unconfirmed")
+        self.assertEqual(items["two"]["lease"]["detail"], "JOB_HOST_LOST")
+        self.assertEqual(items["two"]["lease"]["state"], "UNKNOWN")
+
     def test_shared_host_releases_aborted_thread_and_consumes_sibling(self):
         receipt = self.submit("shared", spec("one"), spec("two"))
         key = receipt.tickets[0].lease_id

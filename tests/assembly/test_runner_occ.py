@@ -233,6 +233,43 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         super().setUp()
         OccTestBase.setUp(self)
 
+    def test_retry_disconnect_requires_both_receipts_and_refunds_only_tail(self):
+        self.use_rejection_fixture()
+        with patch("assembly.container.CodexRunner", return_value=self.runner):
+            runtime = build_runtime(config_dir=self.config, log_dir=self.root / "logs")
+
+        def worker(request):
+            def disconnect(previous):
+                request.reserve_attempt(previous)
+                raise KeyboardInterrupt
+
+            return self.runner.run_turn(replace(request, prompt="Fail completed ultrafast",
+                                                reserve_attempt=disconnect), request_id="retry")
+
+        engine = WorktreeOccEngine(worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
+        ticket, = engine.submit(self.repo, branch="delivery", request_id="retry", max_attempts=2,
+                                slices=[dict(slice_id="worker", scope={"allowed": ["src/**"]},
+                                             intent="Edit", verify_cmd="true")]).tickets
+        with self.assertRaises(KeyboardInterrupt):
+            engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        self.wait_idle()
+        first = ticket.attempt_id
+        abort = dict(branch="delivery", lease_id=ticket.lease_id)
+
+        def missing_first(binding):
+            if binding["attempt_id"] == first:
+                return StopConfirmation(False, "binding_unknown")
+            return runtime.confirm_stopped(binding)
+
+        self.assertFalse(engine.abort_lease(self.repo, **abort, confirm_stopped=missing_first)["ok"])
+        self.assertEqual(self.repo_state.run(ticket.run_id)["slices"]["worker"]["attempts_used"], 2)
+        result = engine.abort_lease(self.repo, **abort, confirm_stopped=runtime.confirm_stopped)
+        self.assertEqual(result["state"], "ABORTED")
+        item = self.repo_state.run(ticket.run_id)["slices"]["worker"]
+        self.assertEqual(item["attempts_used"], 1)
+        self.assertEqual(item["rounds"][-1]["attempt_states"], {first: "started", first + ":2": "unused"})
+
     def test_host_lost_after_start_can_abort_after_pool_detach(self) -> None:
         self.check_detached_stop("host_lost")
 
@@ -310,6 +347,8 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         async def expire_first_turn(turn, deadline):
             # The app-server has acknowledged r1 and installed its SIGTERM handler.
             if turn.turn_id == "r1":
+                snapshot = turn.snapshot()
+                self.assertEqual((snapshot["instance_id"], snapshot["run_id"]), (run["instance_id"], "batch"))
                 async with asyncio.timeout(0):
                     return await events(turn, deadline)
             return await events(turn, deadline)
@@ -318,7 +357,7 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
             return self.runner.run_turn(replace(request, timeout_sec=15))
 
         engine = WorktreeOccEngine(worker)
-        self.init(engine, "worker")
+        run = self.init(engine, "worker")
         with patch.object(Turn, "events", expire_first_turn):
             first = engine.run_slice(self.repo, "batch", "worker", auto_stage=True)
         self.assertEqual(first["turn"]["reason"], "turn_timeout", first)
