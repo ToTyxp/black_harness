@@ -108,8 +108,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
 
         def worker(request):
             payload = parsed_prompt(request)
+            self.assertEqual(payload["instance_id"], instance.instance_id)
             self.assertTrue(payload.keys().isdisjoint({
-                "gate", "instance_id", "contract_version", "acceptance", "disambiguation", "intent",
+                "gate", "contract_version", "acceptance", "disambiguation", "intent",
             }), payload)
             prompts.append(payload)
             self.assertIn("resolve all P0/P1 blocking issues", request.instructions)

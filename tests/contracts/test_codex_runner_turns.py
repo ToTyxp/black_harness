@@ -9,10 +9,11 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from boxes.codex_runner.runner import _result
+from boxes.codex_runner.runner import _request, _result
+from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.runner_contract import BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
-from contracts.ports.guard_contract import RpcApprovalDecision
+from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, InProcessAppServer, LiveRunnerTestBase, sandbox_policy, thread_response,
 )
@@ -168,6 +169,17 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.assertTrue(self.runner.drain_pool(2))
         tmp = self.log("thread/start")[0]["config"]["shell_environment_policy"]["set"]["TMPDIR"]
         self.assertFalse(Path(tmp).exists())
+
+    def test_worker_snapshot_exposes_instance_and_run_ids(self) -> None:
+        ids = {"instance_id": "inst_123", "run_id": "repair", "slice_id": "one"}
+        req = replace(self.request, sandbox="worktree", role="worker", prompt=json.dumps(ids))
+        policy = sandbox_policy(TurnSandboxRequest(
+            req.role, req.sandbox, req.cwd, req.repo, profile_name="bbx_turn_test",
+        ))
+        turn = Turn(Mock(), {**_request(req), "sandbox_policy": policy.to_dict()}, Mock())
+        for public in (False, True):
+            snapshot = turn.snapshot(public=public)
+            self.assertEqual({key: snapshot[key] for key in ids}, ids)
 
     def test_worker_deliverables(self) -> None:
         req = replace(self.request, sandbox="worktree", role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
