@@ -79,6 +79,33 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             check=check,
         )
 
+    def test_git_export_with_historical_two_key_timeouts(self) -> None:
+        source = self.tmp / "two-key-source"
+        shutil.copytree(self.release_repo, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        policy = source / "model-policy.json"
+        data = json.loads(policy.read_bytes())
+        data["timeouts"] = {"turn_sec": 600.0, "model_catalog_sec": 10.0}
+        policy.write_text(json.dumps(data), encoding="utf-8")
+
+        # Reproduce the strict timeout contract of 4fdc987 without requiring its Git object.
+        loader = source / "contracts/policies/model_policy.py"
+        current = loader.read_text(encoding="utf-8")
+        historical = current.replace(', "detach_sec", "stalled_detach_sec"', "")
+        historical = historical.replace(
+            '    if timeouts["detach_sec"] > timeouts["stalled_detach_sec"]:\n'
+            '        raise ValueError("Expected timeouts.detach_sec <= timeouts.stalled_detach_sec")\n', "")
+        historical = historical.replace(
+            'DETACH_TIMEOUT_SEC = _POLICY.timeouts["detach_sec"]\n'
+            'STALLED_DETACH_TIMEOUT_SEC = _POLICY.timeouts["stalled_detach_sec"]\n', "")
+        loader.write_text(historical, encoding="utf-8")
+        sha = init_repo(source)
+
+        snapshot = build_release_snapshot(source, self.tmp / "releases", sha, from_git=True)
+        runtime = snapshot / "bbx-runtime"
+        self.assertEqual(json.loads((runtime / policy.name).read_bytes())["timeouts"], data["timeouts"])
+        server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(data["timeouts"]["turn_sec"])[1])
+
     def test_git_export_and_cache_use_only_target_policy_loaders(self):
         for name in ("load_model_policy", "load_review_policy", "load_guard_policy"):
             self.enterContext(patch(f"assembly.build_release.{name}", side_effect=AssertionError(name)))
