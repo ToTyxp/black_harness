@@ -108,6 +108,31 @@ class ReviewEngineExam(TestCase):
         receipt, _ = self.run_review()
         self.assertEqual(receipt["summary"], BLOCKED["problem_summary"])
 
+    @patch("boxes.review_engine.engine.time")
+    def test_turn_event_excludes_preflight_and_sandbox_lifetime(self, clock):
+        clock.monotonic.return_value = 0
+
+        def sandbox(_):
+            self.occ.verify_checkout.assert_called_once()
+            clock.monotonic.return_value = 125
+            return self.occ.create_cow_sandbox.return_value
+
+        def run(_):
+            clock.monotonic.return_value = 132
+            return self.runner.run_turn.return_value
+
+        def record(ledger, repo, turn, started):
+            self.stopped.assert_not_called()
+            self.assertEqual(clock.monotonic() - started, 7)
+            return "turn-event"
+
+        self.occ.create_cow_sandbox.side_effect = sandbox
+        self.runner.run_turn.side_effect = run
+        self.event.side_effect = record
+        receipt, _ = self.run_review()
+        self.assertEqual(receipt["preflight_event_id"], "turn-event")
+        self.stopped.assert_called_once_with()
+
     def test_repair_budget(self):
         path = self.root / "policy.json"
         policy = json.loads(REVIEW_POLICY_PATH.read_bytes())

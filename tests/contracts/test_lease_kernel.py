@@ -6,13 +6,15 @@ from dataclasses import replace
 import os
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import (
     WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _lease_state, _state,
 )
 from boxes.worktree_occ._state import State, file_lock
-from contracts.ports.runner_contract import PoolBinding, StopConfirmation, TurnResult
+from contracts.ports.runner_contract import (
+    AttemptIdentity, PoolBinding, StopConfirmation, TurnResult, runner_authority_for,
+)
 from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
 from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, command, commit_paths, complete
@@ -625,6 +627,91 @@ class DelegatedLeaseExam(LeaseKernelBase):
             row, = review.merged_children
             self.assertEqual(row.verified_sha, result["landed_oid"])
             self.assertEqual(row.changed_files, ("src/one.txt", "src/two.txt"))
+
+
+class LeaseAuthorityExam(LeaseKernelBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(_jj_backend, "require_version"))
+        self.enterContext(patch.object(_jj_backend, "_create_workspace", return_value={}))
+        self.enterContext(patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.repo, self.root)))
+        self.worker = Mock()
+        self.config = self.root / "config"
+        self.engine = WorktreeOccEngine(self.worker, config_dir=self.config / "nested" / "..")
+        self.ticket, = self.submit("stop", spec("one")).tickets
+
+    def test_fence_requires_current_authorization_and_both_host_exits(self):
+        ticket = self.ticket
+        state = self.repo_state
+
+        def interrupt(request):
+            self.snapshot = state.run(ticket.run_id)
+            raise KeyboardInterrupt
+
+        self.worker.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.job(ticket.lease_id)
+        item = self.snapshot["slices"]["one"]
+        attempt = item["rounds"][-1]
+        authority = runner_authority_for(self.config)
+        self.assertEqual(attempt["runner_authority"], authority)
+        self.assertEqual(attempt["attempt_states"], {ticket.attempt_id: "authorized"})
+        attempt["owner_pid"] = item["lease"]["job_pid"] + 1
+        state.save_run(self.snapshot)
+        confirm = Mock(return_value=StopConfirmation(False))
+        for exits in ([None], [ProcessLookupError, PermissionError], [ProcessLookupError, None]):
+            with self.subTest(exits=exits), patch.object(os, "kill", side_effect=exits):
+                self.assertFalse(self.abort(ticket.lease_id, confirm)["ok"])
+                binding, = confirm.call_args.args
+                self.assertEqual(binding["runner_authority"], authority)
+                self.assertIs(binding["host_exited"], False)
+
+        identity = AttemptIdentity(ticket.request_id, ticket.attempt_id, ticket.lease_id, ticket.generation)
+        confirm.return_value = StopConfirmation(True, "not_started", "pool", unstarted=identity)
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertTrue(self.abort(ticket.lease_id, confirm)["ok"])
+        self.assertIs(confirm.call_args.args[0]["host_exited"], True)
+        self.assertEqual(state.run(ticket.run_id)["slices"]["one"]["attempts_used"], 0)
+
+    def test_legacy_or_mismatched_attempt_cannot_authorize_a_fence(self):
+        self.worker.return_value = TurnResult(False, 75, start_unknown=True)
+        self.job(self.ticket.lease_id)
+        state = self.repo_state
+        run = state.run(self.ticket.run_id)
+        attempt = run["slices"]["one"]["rounds"][-1]
+        confirm = Mock(return_value=StopConfirmation(False))
+        for record, field, value in (
+            (attempt, "generation", True), (attempt, "lease_id", "stale"),
+            (attempt["budget"], "attempt_id", "stale"), (attempt, "runner_authority", None),
+        ):
+            with self.subTest(field=field), patch.dict(record), patch.object(os, "kill", side_effect=ProcessLookupError):
+                if value is None:
+                    del record[field]
+                else:
+                    record[field] = value
+                state.save_run(run)
+                confirm.reset_mock()
+                self.assertFalse(self.abort(self.ticket.lease_id, confirm)["ok"])
+                self.assertIsNone(confirm.call_args.args[0].get("runner_authority"))
+
+    def test_open_thread_without_start_keeps_pool_and_allows_unstarted_proof(self):
+        ticket = self.ticket
+        self.worker.return_value = TurnResult(False, 75, session_id="opened", pool_instance_id="pool",
+                                              stop_unconfirmed=True)
+        self.job(ticket.lease_id)
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual((lease.pool_instance_id, lease.thread_id, lease.turn_id), ("pool", None, None))
+        identity = AttemptIdentity(ticket.request_id, ticket.attempt_id, ticket.lease_id, ticket.generation)
+        proof = StopConfirmation(True, "not_started", "pool", unstarted=identity)
+        self.assertTrue(self.abort(ticket.lease_id, lambda _: proof)["ok"])
+        self.assertEqual(self.repo_state.run(ticket.run_id)["slices"]["one"]["attempts_used"], 0)
+
+    def test_reported_start_binds_thread_even_without_turn_id(self):
+        self.worker.return_value = TurnResult(False, 75, session_id="thread", pool_instance_id="pool",
+                                              started_attempt_ids=(self.ticket.attempt_id,), stop_unconfirmed=True)
+        self.job(self.ticket.lease_id)
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual((lease.pool_instance_id, lease.thread_id, lease.turn_id), ("pool", "thread", None))
 
 
 class LeaseRecoveryExam(LeaseKernelBase):

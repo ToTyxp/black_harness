@@ -274,11 +274,9 @@ def result_unknown(turn):
 def finish(item, attempt):
     row = item["lease"]
     turn = attempt["turn"]
-    # A disconnected client echoes the requested resume session even before thread/resume.
-    inherited = (turn["start_unknown"] and turn["pool_instance_id"] is None and turn["turn_id"] is None
-                 and turn["session_id"] == attempt["session_id"])
-    if not inherited:
-        bind(row, turn["pool_instance_id"], turn["session_id"], turn["turn_id"])
+    # Opening or resuming a thread alone does not prove a turn started.
+    started = bool(turn["turn_id"] or turn.get("started_attempt_ids"))
+    bind(row, turn["pool_instance_id"], turn["session_id"] if started else None, turn["turn_id"])
     if result_unknown(turn):
         transition(row, "UNKNOWN", attempt["reason"])
     elif "reservation" not in item:

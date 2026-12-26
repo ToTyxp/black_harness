@@ -17,6 +17,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from contracts.primitives import runtime_env
 from boxes.agy_relay import AgyRelay
 from boxes.codex_runner import CodexRunner
+from boxes.codex_runner._defaults import DRAIN_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from boxes.fact_ledger import FactLedger
 from boxes.review_engine import ReviewEngine
 from boxes.security_guard import SecurityGuard
@@ -25,7 +26,10 @@ from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, Ho
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.lead_contract import LeadPort
 from contracts.ports.review_contract import ReviewPort
-from contracts.ports.runner_contract import CodexRunnerPort, StopConfirmation, TurnResult
+from contracts.ports.runner_contract import (
+    RUNNER_AUTHORITY_PROTOCOL, AttemptIdentity, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnResult,
+    runner_authority_for,
+)
 from contracts.ports.worktree_contract import MergeConfirmation, MergeReceipt, WorkerEvents
 from vocab import HEADS_PREFIX, BbxError, parse_branch_ref, parse_commit_oid
 
@@ -52,7 +56,10 @@ def occ_writer(config_dir: Path):
         os.close(fd)
 
 
-def drain_under_launch_lock(config_dir: Path, swap_fn: Callable[[], None], timeout_sec: float = 15.0) -> None:
+def drain_under_launch_lock(
+    config_dir: Path, swap_fn: Callable[[], None],
+    timeout_sec: float = DRAIN_TIMEOUT_SEC + 2 * PROCESS_SHUTDOWN_TIMEOUT_SEC,
+) -> None:
     """Call after draining OCC writers and before running release smoke checks."""
     runner: CodexRunnerPort = CodexRunner(config_dir=resolve_config_dir(config_dir))
     runner.drain_under_launch_lock(swap_fn, timeout_sec)
@@ -141,14 +148,39 @@ class RuntimeContainer:
                 raw_diag=f"merge cleanup failed: {type(exc).__name__}",
             ))
 
+    def _confirm_absent(
+        self, identity: AttemptIdentity, snapshot: PoolLiveSnapshot, binding: Mapping[str, Any],
+    ) -> StopConfirmation:
+        if not snapshot.reachable:
+            return StopConfirmation(False, "binding_unknown")
+        authority = binding.get("runner_authority")
+        can_fence = (
+            isinstance(authority, Mapping)
+            and type(authority.get("protocol")) is int and authority["protocol"] >= RUNNER_AUTHORITY_PROTOCOL
+            and authority.get("config_dir_sha256") == runner_authority_for(self.config_dir)["config_dir_sha256"]
+        )
+        if not snapshot.running:
+            if can_fence and binding.get("host_exited") is True:
+                return self.runner.fence_offline_unstarted(identity)
+            return StopConfirmation(False, "binding_unknown")
+        pool = snapshot.pool_instance_id
+        if not isinstance(pool, str) or not pool.strip():
+            return StopConfirmation(False, "binding_unknown")
+        # Queued attempts are absent from live_turns. The pool checks the full reservation identity.
+        return self.runner.interrupt_turn(
+            pool_instance_id=pool, lease_id=identity.lease_id, generation=identity.generation,
+            request_id=identity.request_id, attempt_id=identity.attempt_id, allow_unstarted_fence=can_fence,
+        )
+
     def confirm_stopped(self, binding: Mapping[str, Any]) -> StopConfirmation:
-        """Only the bound pool can attest that a leased turn has stopped."""
+        """Prefer recorded evidence. Only the issuing runtime may fence an absent reservation."""
         pool = binding.get("pool_instance_id")
         lease = binding.get("lease_id")
         generation = binding.get("generation")
         request, attempt = binding.get("request_id"), binding.get("attempt_id")
-        if (not all(isinstance(value, str) and value.strip() for value in (request, attempt, lease))
-                or type(generation) is not int or generation < 1):
+        try:
+            identity = AttemptIdentity(request, attempt, lease, generation)
+        except ValueError:
             return StopConfirmation(False, "binding_unknown")
         thread, turn = binding.get("thread_id"), binding.get("turn_id")
         proof = self.runner.recorded_stop(request, attempt, lease, generation, pool, thread, turn)
@@ -159,16 +191,16 @@ class RuntimeContainer:
             matches = [row for row in snapshot.live_turns
                        if row.get("lease_id") == lease and row.get("generation") == generation]
             if not matches and thread is None and turn is None:
-                # Queued attempts have no thread. The pool checks the full reservation identity.
-                pool = snapshot.pool_instance_id
-            elif len(matches) == 1:
-                live = matches[0]
-                pool = live.get("pool_instance_id")
-                if thread not in (None, live.get("session_id")) or turn not in (None, live.get("turn_id")):
-                    return StopConfirmation(False, "binding_mismatch")
-                thread, turn = live.get("session_id"), live.get("turn_id")
-            else:
+                return self._confirm_absent(identity, snapshot, binding)
+            if len(matches) != 1:
                 return StopConfirmation(False, "binding_unknown")
+            live = matches[0]
+            pool = live.get("pool_instance_id")
+            if thread not in (None, live.get("session_id")) or turn not in (None, live.get("turn_id")):
+                return StopConfirmation(False, "binding_mismatch")
+            turn = live.get("turn_id")
+            if turn is not None:
+                thread = live.get("session_id")
         if not isinstance(pool, str) or not pool.strip():
             return StopConfirmation(False, "binding_unknown")
         # interrupt_turn waits for pool-side detach and returns a validated StopConfirmation.

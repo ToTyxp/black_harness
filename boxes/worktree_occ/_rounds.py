@@ -6,7 +6,7 @@ from pathlib import Path
 
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.primitives.json_strict import dumps_strict
-from contracts.ports.runner_contract import TurnResult
+from contracts.ports.runner_contract import TurnResult, runner_authority_for
 from vocab import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
@@ -106,6 +106,7 @@ def _turn_data(turn):
             "deliverables": [{k: v for k, v in asdict(entry).items() if v is not None}
                              for entry in turn.deliverables],
             "pool_instance_id": turn.pool_instance_id, "turn_id": turn.turn_id,
+            "started_attempt_ids": list(turn.started_attempt_ids),
             "stop_unconfirmed": turn.stop_unconfirmed,
             "pool_exited": turn.pool_exited, "start_unknown": turn.start_unknown,
             "reason": turn.reason, "detail": turn.detail,
@@ -122,7 +123,8 @@ def _export_patch(repo, wt, pending):
 
 
 class SliceRounds:
-    def __init__(self, worker_turn, fence, worker_events, bind_lease):
+    def __init__(self, worker_turn, fence, worker_events, bind_lease, config_dir: Path):
+        self.config_dir = config_dir
         self.bind_lease = bind_lease
         self.worker_events = worker_events
         self.worker_turn = worker_turn
@@ -176,6 +178,7 @@ class SliceRounds:
             # A stopped worker's draft stays bound to its original workspace name.
             item["generation"] += 1
         if not reverify:
+            attempt["runner_authority"] = runner_authority_for(self.config_dir)
             policy = _worker_policy(request, run, item)
             snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
             budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts, snapshot.contract)

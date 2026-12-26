@@ -19,8 +19,8 @@ if not __package__:
 
 from assembly.container import RuntimeContainer, build_runtime, occ_writer
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
 from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
+from contracts.ports.runner_contract import JOB_HOST_GO_TIMEOUT_SEC
 from contracts.ports.worktree_contract import SubmitResult
 from vocab import BbxError
 
@@ -74,7 +74,7 @@ def launch_jobs(rt: RuntimeContainer, repo: Path, receipt: SubmitResult) -> str 
 
 def _await_go() -> bool:
     fd = sys.stdin.fileno()
-    ready, _, _ = select.select([fd], [], [], MCP_CALL_TIMEOUT_SEC)
+    ready, _, _ = select.select([fd], [], [], JOB_HOST_GO_TIMEOUT_SEC)
     return bool(ready) and os.read(fd, 3) == b"GO\n"
 
 

@@ -67,31 +67,48 @@ def _host_exited(pid):
     return False
 
 
-def _refund_unstarted(item, row, proof):
-    attempt = latest(item)
-    if not attempt or not attempt["attempt_states"] or row["turn_id"] is not None:
-        return False
+def _unstarted_identity(attempt, row):
+    """Only the current reservation can authorize a fence or receive a refund."""
+    if (not attempt or attempt["dispatch_kind"] != "worker" or row["turn_id"] is not None
+            or attempt.get("lease_id") != row["lease_id"] or type(attempt.get("generation")) is not int
+            or attempt["generation"] != row["generation"] or attempt["budget"]["attempt_id"] != row["attempt_id"]
+            or not attempt["attempt_states"]):
+        return None
     states = attempt["attempt_states"]
     key = next_attempt_id(row["attempt_id"], len(states) - 1)
-    identity = AttemptIdentity(row["request_id"], key, row["lease_id"], row["generation"])
-    if (not proof.proves_unstarted(identity) or attempt["dispatch_kind"] != "worker"
-            or attempt.get("lease_id") != row["lease_id"] or attempt.get("generation") != row["generation"]
-            or attempt["budget"]["attempt_id"] != row["attempt_id"]
-            or any(states.get(next_attempt_id(row["attempt_id"], i)) != "started" for i in range(len(states) - 1))
+    if (any(states.get(next_attempt_id(row["attempt_id"], i)) != "started" for i in range(len(states) - 1))
             or states.get(key) not in ("authorized", "unknown")):
+        return None
+    return AttemptIdentity(row["request_id"], key, row["lease_id"], row["generation"])
+
+
+def _refund_unstarted(item, row, proof):
+    attempt = latest(item)
+    identity = _unstarted_identity(attempt, row)
+    if not identity or not proof.proves_unstarted(identity):
         return False
-    attempt["attempt_states"][key] = "unused"
+    attempt["attempt_states"][identity.attempt_id] = "unused"
     _budget.update_usage(item, attempt)
     return True
 
 
-def _stop_proof(confirm, row, count):
+def _stop_binding(row, attempt):
     binding = _binding(row)
+    count = len(attempt["attempt_states"]) if attempt and attempt.get("lease_id") == row["lease_id"] else 0
     if count > 1:
         binding["attempt_id"] = next_attempt_id(row["attempt_id"], count - 1)
         if row["turn_id"] is None:
             # The preceding tier owns the thread. An unstarted retry has none.
             binding["thread_id"] = None
+    if _unstarted_identity(attempt, row):
+        binding["runner_authority"] = attempt.get("runner_authority")
+        binding["host_exited"] = _host_exited(row["job_pid"]) and (
+            "owner_pid" not in attempt or _host_exited(attempt["owner_pid"])
+        )
+    return binding, count
+
+
+def _stop_proof(confirm, row, binding, count):
     proof = confirm(binding)
     if not isinstance(proof, StopConfirmation) or proof.confirmed is not True:
         return None
@@ -315,9 +332,9 @@ class LeaseKernel(WorkerCamp):
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
             leases.save_run(state, run)
-            count = len(attempt["attempt_states"]) if attempt and attempt.get("lease_id") == lease_id else 0
+            binding, count = _stop_binding(row, attempt)
         try:
-            proof = _stop_proof(confirm_stopped, row, count) if confirm_stopped else None
+            proof = _stop_proof(confirm_stopped, row, binding, count) if confirm_stopped else None
         except Exception:
             proof = None
         if proof is None:

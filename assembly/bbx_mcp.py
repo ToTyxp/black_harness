@@ -39,7 +39,7 @@ from contracts.primitives.json_strict import dumps_strict, load_json_strict, loa
 from contracts.primitives.runtime_env import (
     anchor_runtime_paths, expand_host_path, resolve_releases_dir, resolve_runtime_bin_override,
 )
-from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
+from contracts.primitives.text_budget import HeadTailBytesBuffer, clip_utf8
 from vocab import COMMIT_OID_RE, BbxError
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -138,8 +138,8 @@ def _capture(
     if target.suffix == ".py" or not os.access(target, os.X_OK):
         command = [sys.executable, "-B", str(target)]
     pending = memoryview(payload.encode("utf-8") if payload is not None else b"")
-    stdout, stderr, stderr_tail = bytearray(), bytearray(), bytearray()
-    stderr_size = stderr_lines = 0
+    stdout = bytearray()
+    stderr = HeadTailBytesBuffer(_OUTPUT_LIMIT)
     with subprocess.Popen(
         [*command, *argv],
         stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
@@ -183,17 +183,13 @@ def _capture(
                             key.fileobj.close()
                     else:
                         buffer = key.data
-                        room = _OUTPUT_LIMIT + 1 - len(buffer)
+                        room = _OUTPUT_LIMIT + 1 - len(stdout)
                         chunk = os.read(key.fd, min(room, 65536) if buffer is stdout else 65536)
                         if not chunk:
                             selector.unregister(key.fileobj)
                             continue
                         if buffer is stderr:
-                            stderr_size += len(chunk)
-                            stderr_lines += chunk.count(b"\n")
-                            stderr_tail.extend(chunk)
-                            del stderr_tail[:-_OUTPUT_LIMIT]
-                            stderr.extend(chunk[:_OUTPUT_LIMIT - len(stderr)])
+                            stderr.feed(chunk)
                             continue
                         buffer.extend(chunk)
                         if len(buffer) > _OUTPUT_LIMIT:
@@ -202,13 +198,12 @@ def _capture(
             _stop_child(child)
             raise
 
-    diagnostic = clip_utf8_edges(bytes(stderr), bytes(stderr_tail), stderr_size, stderr_lines, _OUTPUT_LIMIT)
     try:
         output = stdout.decode("utf-8")
     except UnicodeDecodeError:
         # Never parse a receipt repaired with replacement characters.
         output = ""
-    return code, output, diagnostic
+    return code, output, stderr.text()
 
 
 def _limit_text(request_id: str | None = None) -> str:

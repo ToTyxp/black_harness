@@ -126,7 +126,7 @@ class ReviewEngine(ReviewPort):
         self._gate(gate, review.sandbox_cwd)
         return last, raw_prior, plan, session, focus, goal, gate, _digest(plan, require_content=not goal)
 
-    def _run_turn(self, review, envelope, turn_policy, instructions, schema):
+    def _run_turn(self, repo, review, envelope, turn_policy, instructions, schema):
         prompt = dumps_strict(envelope.to_dict(), ensure_ascii=False, indent=2)
         with self.occ.create_cow_sandbox(review.sandbox_cwd) as handle:
             request = TurnRequest(
@@ -134,10 +134,14 @@ class ReviewEngine(ReviewPort):
                 prompt=prompt, model=turn_policy.model, effort=turn_policy.effort, instructions=instructions,
                 output_schema=schema, multi_agent=envelope.multi_agent,
             )
+            turn_started = time.monotonic()
             turn = self.runner.run_turn(request)
-            if turn.can_release_checkout:
-                handle.mark_stopped()
-            return turn
+            try:
+                event = self.record_turn_event(self.ledger, repo, turn, turn_started)
+            finally:
+                if turn.can_release_checkout:
+                    handle.mark_stopped()
+            return turn, event
 
     def run_review(self, request: ReviewRequest) -> ReviewOutcome:
         try:
@@ -152,7 +156,6 @@ class ReviewEngine(ReviewPort):
         self._paths(operands)
         if request.gate is not None:
             self._gate(request.gate, repo)
-        started = time.monotonic()
         with self.occ.open_branch_review(repo, request.branch) as review:
             last, raw_prior, plan, session, focus, goal, gate, digest = self._objective(review, request, operands)
             receipt = {"repo_head_sha": review.head_sha, "instance_id": review.instance_id,
@@ -203,8 +206,7 @@ class ReviewEngine(ReviewPort):
             instructions, schema = self._templates(session)
             envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus,
                                       multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)))
-            turn = self._run_turn(review, envelope, turn_policy, instructions, schema)
-            event = self.record_turn_event(self.ledger, repo, turn, started)
+            turn, event = self._run_turn(repo, review, envelope, turn_policy, instructions, schema)
             receipt.update(ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
                            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
                            preflight_event_id=turn.preflight_event_id or event or None)

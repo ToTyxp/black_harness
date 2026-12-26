@@ -49,8 +49,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         hooks_dir: Optional[Path] = None, *, worker_events: WorkerEvents | None = None,
         validate_verify_command=None, active_cow_paths=None, config_dir: Path | None = None,
     ):
-        self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease)
         self._config_dir = (config_dir or resolve_config_dir()).resolve()
+        self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease, self._config_dir)
         self._active_cow_paths = active_cow_paths
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
