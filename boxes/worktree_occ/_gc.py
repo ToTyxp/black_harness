@@ -4,11 +4,11 @@ from collections import defaultdict
 from contextlib import ExitStack
 import os
 from pathlib import Path
-import shutil
+import stat
 from time import time
 
-from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR
-from contracts.primitives.atomic_io import try_lock_existing
+from contracts.ports.worktree_contract import CONSULT_ARCHIVE_DIR, REVIEW_ARCHIVE_DIR
+from contracts.primitives.atomic_io import rmtree_owned, try_lock_existing
 from contracts.primitives.runtime_env import resolve_cache_dir, resolve_canonical_path, sandbox_prefix
 from vocab import (
     BbxError, CHILD_WORKTREES_DIR, COLD_ARCHIVE_RETENTION_SEC, DELEGATIONS_SUBDIR, DELEGATION_BRANCH_SEP,
@@ -26,7 +26,7 @@ def _dirs(root, pattern="*"):
     return [p for p in root.glob(pattern) if p.is_dir() and p.resolve() == p]
 
 
-def _path(out, kind, path, eligible, apply, remove=shutil.rmtree):
+def _path(out, kind, path, eligible, apply, remove=rmtree_owned):
     out[kind].append({"path": str(path), "reclaimable": eligible})
     if eligible and apply:
         remove(path)
@@ -64,6 +64,22 @@ def _reviews(out, active, apply):
         if cold:
             cold = all(p.lstat().st_mtime <= cutoff for p in path.rglob("*"))
         _path(out, "reviews", path, cold, apply)
+
+
+def _consults(out, apply):
+    root = resolve_cache_dir(CONSULT_ARCHIVE_DIR)
+    if root.is_symlink():
+        return
+    cutoff = time() - COLD_ARCHIVE_RETENTION_SEC
+    for path in root.glob("consult_*"):
+        if not path.name.endswith((".md", ".md.partial")):
+            continue
+        try:
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                _path(out, "consults", path, info.st_mtime <= cutoff, apply, Path.unlink)
+        except FileNotFoundError:
+            continue
 
 
 def _stable(item):
@@ -362,7 +378,7 @@ def _branches(repo, state, out, apply):
 def collect(repo, fence, callback, apply, instance_ids, config_dir):
     repo, state = g.repository(repo)
     kinds = ("clones", "graphs", "refs", "branches", "children", "directories", "locks",
-             "leases", "archives", "cows", "reviews")
+             "leases", "archives", "cows", "reviews", "consults")
     out = {prefix + kind: [] for kind in kinds for prefix in ("", "removed_")}
     out["sealed_instances"] = []
     out["historical_worktrees"] = []
@@ -386,4 +402,5 @@ def collect(repo, fence, callback, apply, instance_ids, config_dir):
         _inventory(repo, state, runs, busy, files, fence, set(instance_ids), out, apply)
     if not instance_ids:
         _cows(out, callback, apply, config_dir)
+        _consults(out, apply)
     return out

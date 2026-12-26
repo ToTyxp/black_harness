@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import secrets
-import shutil
 import stat
 import time
 
@@ -18,6 +17,7 @@ from contracts.ports.runner_contract import (
     ApprovalHandler, AttemptIdentity, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
 )
+from contracts.primitives.atomic_io import rmtree_owned
 from contracts.primitives.runtime_env import (
     expand_host_path, resolve_cache_dir, resolve_canonical_path, resolve_codex_home, runtime_dirs,
     sandbox_prefix, verify_current_snapshot,
@@ -182,7 +182,7 @@ class CodexRunner:
                     if not os.path.samestat(info, path.lstat()):
                         retained.append(str(path))
                         continue
-                    shutil.rmtree(path)
+                    rmtree_owned(path)
                 except FileNotFoundError:
                     continue
             reclaimable.append(str(path))

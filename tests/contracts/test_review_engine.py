@@ -103,6 +103,11 @@ class ReviewEngineExam(TestCase):
         return replace(review, main_base_sha=upstream, merge_base_sha=upstream,
                        zero_overlap_sync_proven=True, **overrides)
 
+    def test_published_summary_comes_from_validated_report(self):
+        self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(BLOCKED), summary="draft")
+        receipt, _ = self.run_review()
+        self.assertEqual(receipt["summary"], BLOCKED["problem_summary"])
+
     def test_repair_budget(self):
         path = self.root / "policy.json"
         policy = json.loads(REVIEW_POLICY_PATH.read_bytes())

@@ -37,7 +37,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 1. **Amdahl 止损**。改动全部落在同一紧耦合模块或函数环内，或仅做单模块微改时，保持 `N=1`。
 2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块交付先在 `Wave 0` 用单片冻结最小共享公开契约。两模块间存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。其余同波同门禁的独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片，可共进退时在单分支内用 `jj` 共址的 `slices[]` 合批派发。需独立发票或首票即触发下游时逐片提交。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波。
 3. **LPT 配平**。按估计耗时配平各批，把最重切片放在 `slices[0]`。
-4. **Reduce 整合**。`bbx_wait` 复核吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正，或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，始终遵守 `protect` 与 §4 的审查修复上限。
+4. **Reduce 整合**。`bbx_wait` 复核吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，薄接线提交后在受管 `child_wt` 复跑冻结的 `gate`，核对当前 `HEAD`。薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正，或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，始终遵守 `protect` 与 §4 的审查修复上限。
 
 多片 MCP 派工传扁平 `slices` 数组，各片填 `slice_id` 和 `scope.allowed`。队长使用 CLI 时用单条命令内联 `--slices` JSON，供宿主检查载荷。
 
@@ -58,7 +58,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ### 动态委派 AGY 副队长与终验前工作窃取
 
-树干或 Plan 子分支有快慢双速或可退租独立子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥的 `allow`、`goal` 和冻结含 `make check-fast` 加聚焦子系统单测的 `gate`。父支不得写入已租出的 `X`。仅用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"`，Prompt 首行原样传回执的 `lock_header`。每次按子块重量选模，常规清晰选 `Model="flash"`，重型或高耦合选 `Model="inherit"`。副队长不得再委派。
+树干或 Plan 子分支有快慢双速或可退租独立子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥的 `allow`、`goal` 和冻结含 仓库快速检查加聚焦子系统单测的 `gate`。父支不得写入已租出的 `X`。仅用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"`，Prompt 首行原样传回执的 `lock_header`。每次按子块重量选模，常规清晰选 `Model="flash"`，重型或高耦合选 `Model="inherit"`。副队长不得再委派。
 
 自有切片全部吸纳后、分支终验前，立即用 `send_message` 询问在途副队长能否用 `shrink` 退租未开工的独立子块。仅在收窄成功后接盘退租部分并行派工，不提前跑总门禁。
 
@@ -72,8 +72,8 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 开审、归档与合入前均须复核零未处置租约。清完全部开放批次后，用只读 Git 确认 `child_wt` 干净，严禁逐行通读源码自审。按冻结的 `base_ref` 分流。
 
-- 委派与子分支（`base_ref != refs/heads/main`）冻结 `make check-fast` 加聚焦单测，通过 `gate` 且 `verified_sha == HEAD` 即交卷，由父支队长或主控调用 `bbx_merge_branch`。子支队长与副队长禁止调用 `bbx_review`。只读 `bbx_exec` 探查不授予合入资格。
-- 树干（`base_ref == refs/heads/main`）合流后调用 `bbx_review`，预检自动运行 `make check`，勿手工重复跑。纯汇总树干由主控调用。
+- 委派与子分支（`base_ref != refs/heads/main`）冻结 仓库快速检查加聚焦单测，通过 `gate` 且 `verified_sha == HEAD` 即交卷，由父支队长或主控调用 `bbx_merge_branch`。子支队长与副队长禁止调用 `bbx_review`。只读 `bbx_exec` 探查不授予合入资格。
+- 树干（`base_ref == refs/heads/main`）合流后调用 `bbx_review`，预检自动运行冻结的仓库总门禁，勿手工重复跑。纯汇总树干由主控调用。
 
 开审默认仅传 `repo`、`branch`（审查范围由快照证据决定，`focus` 不触发全审），运行时绑定 [CODE_REVIEW_SCHEMA.json](../prompts/CODE_REVIEW_SCHEMA.json)，报告只读归档在工作树外。
 

@@ -15,6 +15,7 @@ from typing import Callable, Protocol
 
 from contracts.ports.runner_contract import CancelCheck
 from contracts.primitives.runtime_env import resolve_pool_socket_path
+from contracts.primitives.text_budget import clip_utf8_edges
 
 from ._defaults import CANCEL_POLL_SEC, CONTROL_TIMEOUT, POOL_LOCK_POLL_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .wire import MESSAGE_LIMIT, PoolProtocolError, decode, encode, read_state
@@ -147,6 +148,28 @@ def remove_socket(config: Path, path: Path) -> None:
                 path.parent.rmdir()
 
 
+class HeadTailBytesBuffer:
+    """Drain a startup pipe without retaining an unbounded diagnostic."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.size = self.lines = 0
+
+    def drain(self, stream, deadline):
+        os.set_blocking(stream.fileno(), False)
+        while time.monotonic() < deadline and (chunk := stream.read(65536)):
+            self.size += len(chunk)
+            self.lines += chunk.count(b"\n")
+            self.head.extend(chunk[:self.limit - len(self.head)])
+            self.tail.extend(chunk)
+            del self.tail[:-self.limit]
+
+    def text(self):
+        return clip_utf8_edges(bytes(self.head), bytes(self.tail), self.size, self.lines, self.limit)
+
+
 class UnixPoolTransport:
     def connect(self, config: Path, state: dict, timeout: float) -> socket.socket:
         path = Path(state["socket_path"])
@@ -173,6 +196,7 @@ class UnixPoolTransport:
             cwd=PACKAGE_ROOT, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             start_new_session=True, pass_fds=(lock,),
         )
+        diagnostics = HeadTailBytesBuffer(2048)
         assert process.stdin is not None and process.stderr is not None
         try:
             with process.stdin:
@@ -180,17 +204,18 @@ class UnixPoolTransport:
                     process.stdin.write(encode({"proxy": proxy, "denied_paths": list(denied_paths)}))
             while time.monotonic() < deadline:
                 check_cancelled(cancel_check)
-                if (code := process.poll()) is not None:
-                    detail = process.stderr.read(2048).decode(errors="replace").strip()
+                code = process.poll()
+                diagnostics.drain(process.stderr, min(deadline, time.monotonic() + CANCEL_POLL_SEC))
+                if code is not None:
+                    detail = diagnostics.text().strip()
                     raise OSError(detail or f"Codex pool startup exited with code {code}")
                 interval = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
                 status = control(self, config, "status", min(interval, deadline - time.monotonic()))
                 if status.get("pid") == process.pid:
                     # The daemon flushes startup diagnostics before readiness and keeps stderr open.
-                    with suppress(OSError, ValueError):
-                        os.set_blocking(process.stderr.fileno(), False)
-                        if diagnostics := process.stderr.read():
-                            print(diagnostics.decode(errors="replace"), end="", file=sys.stderr, flush=True)
+                    diagnostics.drain(process.stderr, deadline)
+                    if detail := diagnostics.text():
+                        print(detail, end="", file=sys.stderr, flush=True)
                     Thread(target=process.wait, daemon=True).start()
                     return
                 time.sleep(min(POOL_LOCK_POLL_SEC, max(0, deadline - time.monotonic())))

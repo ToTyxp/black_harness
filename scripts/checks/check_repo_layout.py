@@ -9,6 +9,7 @@ from fnmatch import fnmatchcase
 import json
 import math
 import os
+import re
 from pathlib import Path, PurePosixPath
 import stat
 
@@ -21,7 +22,7 @@ else:
 CONFIG = "repo-layout.json"
 TOP_DIRS = frozenset({
     "docs", "scripts", "tests", "src", "lib", "app", "packages", "public", "config", "assets",
-    ".agents", ".codex", ".github",
+    ".agents", ".codex", ".github", "crates", "benches", "examples", "cmd", "internal", "pkg", "apps",
 })
 TOP_FILES = frozenset({
     "AGENTS.md", "ARCHITECTURE.md", "CHANGELOG.md", "CLAUDE.md", "CODE_OF_CONDUCT.md",
@@ -32,6 +33,7 @@ TOP_FILES = frozenset({
     "Pipfile", "Pipfile.lock", "poetry.lock", "tox.ini", "pytest.ini", "package.json", "package-lock.json",
     "pnpm-lock.yaml", "pnpm-workspace.yaml", "yarn.lock", "tsconfig.json", "jsconfig.json",
     "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "go.work", "go.work.sum", "Gemfile", "Gemfile.lock",
+    "moon.mod.json", "bun.lock", "bun.lockb", "justfile", "biome.json", "turbo.json",
     "CMakeLists.txt", "meson.build", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift",
 })
 TEMP_NAMES = frozenset({"tmp", ".tmp", ".task-tmp"})
@@ -235,12 +237,13 @@ def _ignored_findings(root, config):
         directory = Path(name)
         if any(parent in allowed for parent in directory.parents):
             continue
-        example = next(_escaping_links(root, directory, allowed), None)
+        example = next((link for link in _escaping_links(root, directory, allowed)
+                        if not re.search(r"(?:^|/)\.?venv/bin/python(?:\d+(?:\.\d+)?)?$", link.as_posix())), None)
         if example is not None:
             yield Finding(directory.as_posix(), "ignored-directory-escapes",
                           f"ignored directory contains a symbolic link outside the repository ({example.as_posix()!r})",
-                          "configure package-manager caches outside the working tree and keep dependencies local "
-                          "so review sandboxes can copy them, or explicitly allow the ignored directory in repo-layout.json")
+                          "remove the external link or register the trusted directory in "
+                          "repo-layout.json under allow_ignored_escaping_dirs")
 
 
 def _git_findings(root, config):

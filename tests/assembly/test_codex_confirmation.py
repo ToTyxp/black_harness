@@ -4,7 +4,9 @@ from pathlib import Path
 import subprocess
 from unittest.mock import patch
 
-from assembly.confirmation import confirm_merge
+from assembly._defaults import CONFIRM_TIMEOUT_SEC
+from assembly.confirmation import Confirmation, confirm_merge
+from vocab import BbxError
 from contracts.cli.cli_contract import mcp_args_to_cli_argv
 from contracts.ports.worktree_contract import MergeConfirmation
 from tests.assembly._assembly_test_base import RuntimeTestBase
@@ -17,14 +19,23 @@ class ConfirmationTests(RuntimeTestBase):
         with patch("assembly.confirmation.subprocess.run") as run:
             for code, text, ok in ((1, "approved", False), (0, "denied", False), (0, "", False), (0, "approved\n", True)):
                 run.return_value = subprocess.CompletedProcess([], code, text)
-                self.assertIs(confirm_merge(request), ok)
+                if ok:
+                    self.assertTrue(confirm_merge(request))
+                else:
+                    with self.assertRaises(BbxError) as caught:
+                        confirm_merge(request)
+                    self.assertEqual(caught.exception.details["reason"], "denied" if text == "denied" else "unavailable")
+            self.assertEqual(run.call_args.kwargs["timeout"], CONFIRM_TIMEOUT_SEC + 5)
             argv = run.call_args.args[0]
             self.assertIn(str(request.repo), argv[-2])
             self.assertNotIn("体量提示", argv[-2])
             self.assertNotIn(str(request.repo), argv[2])
             for error in (OSError(), subprocess.TimeoutExpired(argv, 1)):
                 run.side_effect = error
-                self.assertFalse(confirm_merge(request))
+                with self.assertRaises(BbxError) as caught:
+                    confirm_merge(request)
+                self.assertEqual(caught.exception.details["reason"],
+                                 "timeout" if isinstance(error, subprocess.TimeoutExpired) else "unavailable")
 
     def test_mcp_coordinator_and_cli_share_merge_confirmation(self):
         repo = self.tmp / "checkout"
@@ -45,7 +56,7 @@ class ConfirmationTests(RuntimeTestBase):
             self.runtime.occ.commit_branch_review(repo, review, report, frozen_objective_reviewed=True,
                                                   review_mode="trunk_final")
         argv, _ = mcp_args_to_cli_argv("merge-main", dict(branch, verified_sha=review.head_sha))
-        with patch("assembly.confirmation.confirm_operation", side_effect=[False, True]) as ask:
+        with patch("assembly.confirmation.confirm_operation", side_effect=[Confirmation.DENIED, Confirmation.APPROVED]) as ask:
             failed = self._local_bbx(self.runtime, *argv, expected_code=1)
             self.assertEqual(failed["code"], "MERGE_CONFIRMATION_REQUIRED")
             self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), base)

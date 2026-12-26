@@ -180,8 +180,9 @@ class ReviewEngine(ReviewPort):
                     plan_sha256=digest, prior_reviewed_sha=route.prior_sha, review_mode=route.mode.name,
                 )
                 if not route.mode.llm_required:
-                    receipt.update(ok=True, exit_code=0, skipped_llm=True, summary=report["problem_summary"])
-                return ReviewOutcome({**receipt, **asdict(record), "out": str(out) if out else record.out_path}, 0)
+                    receipt.update(ok=True, exit_code=0, skipped_llm=True)
+                return ReviewOutcome({**receipt, **asdict(record), "summary": report["problem_summary"],
+                                      "out": str(out) if out else record.out_path}, 0)
 
             full_suite_verified = checks.details["gate_verified"]["full_suite_verified"]
             route = choose_route(review, policy, digest=digest, frozen=frozen, prior=previous,

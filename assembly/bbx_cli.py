@@ -29,18 +29,22 @@ from assembly.container import (
     record_worker_audit, review_branch, safe_append_event,
 )
 from contracts.cli.cli_contract import (
-    CLI_CONTRACT_VERSION, MCP_CALL_TIMEOUT_SEC, build_bbx_parser, decode_bbx_namespace,
+    CLI_CONTRACT_VERSION, CONSULT_INLINE_TEXT_BYTES, MCP_CALL_TIMEOUT_SEC, MCP_SHUTDOWN_GRACE_SEC,
+    build_bbx_parser, decode_bbx_namespace,
     extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
 from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.primitives.json_strict import load_json_strict, loads_strict
-from contracts.primitives.runtime_env import OutputProfile, clean_git_env, consume_output_profile, expand_host_path
+from contracts.primitives.runtime_env import (
+    OutputProfile, clean_git_env, consume_output_profile, expand_host_path, resolve_cache_dir,
+)
+from contracts.primitives.text_budget import clip_utf8
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.policies.model_policy import RoleTurnPolicy, resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewRequest
 from contracts.ports.runner_contract import PoolLiveSnapshot, TurnRequest, turn_cancel_check
 from contracts.ports.worktree_contract import (
-    BranchContract, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, MergeReceipt,
+    BranchContract, CONSULT_ARCHIVE_DIR, DEFAULT_SLICE_MAX_ATTEMPTS, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, MergeReceipt,
 )
 from vocab import MAIN_REF, BbxError, parse_commit_oid, short_branch_name
 
@@ -360,8 +364,8 @@ def _handle_wait(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
         timeout = float(args.timeout_sec) if args.timeout_sec is not None else DEFAULT_WAIT_TIMEOUT_SEC
     except ValueError:
         timeout = -1
-    # Leave room for verification after wait_any selects a candidate.
-    limit = MCP_CALL_TIMEOUT_SEC - VERIFY_TIMEOUT_SEC
+    materialization_sec = 30
+    limit = MCP_CALL_TIMEOUT_SEC - VERIFY_TIMEOUT_SEC - materialization_sec - MCP_SHUTDOWN_GRACE_SEC
     if not 0 <= timeout < limit:
         raise BbxError("cli", "INVALID_ARGUMENTS", f"--timeout-sec must be in [0, {limit})", exit_code=2)
     started = time.monotonic()
@@ -401,9 +405,9 @@ def _lease_receipt(
     return receipt, code
 
 
-def _turn_policy(role: str, args: Namespace) -> RoleTurnPolicy:
+def _exec_policy(effort: str | None, model: str | None = None) -> RoleTurnPolicy:
     try:
-        return resolve_role_turn_policy(role, model=args.model, effort=args.effort)
+        return resolve_role_turn_policy("exec", model=model, effort=effort)
     except ValueError as exc:
         raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
 
@@ -419,12 +423,14 @@ def _handle_review(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         outcome = rt.review.run_review(request)
     receipt = outcome.to_dict()
     if receipt.get("reason") == "REVIEW_GATE_FAILED":
-        safe_append_event(rt.ledger, FactEventInput(
+        event_id = safe_append_event(rt.ledger, FactEventInput(
             component="bbx_cli", action="verify_failed", exit_code=outcome.exit_code,
             is_anomaly=True, anomaly_type="VERIFY_CMD_FAILED",
             repo=str(request.repo), workspace=str(request.repo), raw_diag=receipt["reason"],
             metrics={"instance_id": receipt["instance_id"], "gate_reason": receipt["gate_result"]["reason"]},
         ))
+        if event_id:
+            receipt["preflight_event_id"] = event_id
     return receipt, outcome.exit_code
 
 
@@ -570,26 +576,61 @@ def _handle_merge_branch(rt: RuntimeContainer, args: Namespace) -> tuple[dict[st
     return {"ok": True, **res}, 0
 
 
+def _read_prompt_file(raw, flag, phase):
+    path = expand_host_path(raw)
+    if not path.is_file():
+        raise BbxError(phase, f"{flag.upper()}_NOT_FOUND", f"Missing --{flag} file: {path}", exit_code=2)
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise BbxError(phase, "INVALID_ARGUMENTS", f"--{flag} must be UTF-8: {path}", exit_code=2) from exc
+
+
+def _prompt(args):
+    if args.prompt_text is None:
+        return _read_prompt_file(args.prompt, "prompt", args.command)
+    return sys.stdin.read() if args.prompt_text == "-" else args.prompt_text
+
+
+def _handle_consult(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    _check_host_paths(rt, "consult", {"repo": str(args.repo), "prompt": args.prompt})
+    policy = _exec_policy(args.effort)
+    request = TurnRequest(
+        cwd=str(args.repo), repo=str(args.repo), prompt=_prompt(args), sandbox="readonly", role="exec",
+        model=policy.model, effort=policy.effort, instructions=None, output_schema=None, session_id=None,
+        multi_agent=bool(args.multi_agent),
+    )
+    started = time.monotonic()
+    head = _repo_head(args.repo)
+    turn = rt.runner.run_turn(request)
+    event = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch="consult")
+    text = turn.raw_text or turn.summary
+    size = len(text.encode("utf-8"))
+    payload = _turn_receipt(turn, event, "readonly", head, _repo_head(args.repo) != head)
+    payload.update(raw_text=clip_utf8(text, CONSULT_INLINE_TEXT_BYTES),
+                   raw_text_truncated=size > CONSULT_INLINE_TEXT_BYTES)
+    if turn.ok or text:
+        date = time.strftime("%Y%m%d", time.gmtime())
+        suffix = ".md" if turn.ok else ".md.partial"
+        path = resolve_cache_dir(CONSULT_ARCHIVE_DIR) / f"consult_{date}_{uuid4().hex}{suffix}"
+        _write_exec_output(path, text)
+        payload["out" if turn.ok else "partial_out"] = str(path)
+        if not turn.ok:
+            payload["partial_output_bytes"] = size
+    return payload, (0 if turn.ok else (turn.exit_code or 1))
+
+
 def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
-    policy = _turn_policy("exec", args)
+    policy = _exec_policy(args.effort, args.model)
     _check_host_paths(rt, "exec", {
         "repo": str(args.repo), "prompt": args.prompt, "instructions": args.instructions,
         "schema": args.schema, "out": args.out,
     })
-    if args.prompt_text is not None:
-        prompt_text = sys.stdin.read() if args.prompt_text == "-" else args.prompt_text
-    else:
-        prompt_path = expand_host_path(args.prompt)
-        if not prompt_path.is_file():
-            raise BbxError("exec", "PROMPT_NOT_FOUND", f"Missing --prompt file: {prompt_path}", exit_code=2)
-        prompt_text = prompt_path.read_text(encoding="utf-8")
+    prompt_text = _prompt(args)
     agy_session_dir = _resolve_agy_session(args.agy_session)
     instructions_text: str | None = None
     if args.instructions:
-        inst_path = expand_host_path(args.instructions)
-        if not inst_path.is_file():
-            raise BbxError("exec", "INSTRUCTIONS_NOT_FOUND", f"Missing --instructions file: {inst_path}", exit_code=2)
-        instructions_text = inst_path.read_text(encoding="utf-8")
+        instructions_text = _read_prompt_file(args.instructions, "instructions", "exec")
     instructions_text = _prepend_agy_session_guidance(instructions_text, agy_session_dir)
     schema_obj: Mapping[str, Any] | None = None
     if args.schema:
@@ -644,28 +685,33 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
         else:
             _write_exec_output(partial_path, output_text)
             partial_out = str(partial_path)
+    payload = _turn_receipt(turn, evt_id, sandbox_mode, repo_head_sha, head_drifted)
+    payload.update(out=out_written, summary=turn.summary, raw_text=turn.raw_text)
+    if not turn.ok:
+        payload["partial_out"] = partial_out
+    return payload, (0 if turn.ok else (turn.exit_code or 1))
+
+
+def _turn_receipt(turn, evt_id, sandbox_mode, repo_head_sha, head_drifted):
     payload: dict[str, Any] = {
         "ok": turn.ok,
         "exit_code": turn.exit_code,
         "sandbox": sandbox_mode,
         "repo_head_sha": None if head_drifted else repo_head_sha,
         "session_id": turn.session_id,
-        "summary": turn.summary,
-        "raw_text": turn.raw_text,
         "reason": turn.reason,
         "detail": turn.detail,
         "metrics": dict(turn.metrics),
         "preflight_event_id": turn.preflight_event_id or evt_id or None,
-        "out": out_written,
+        "out": None,
     }
     if not turn.ok:
-        payload["partial_out"] = partial_out
         for key in ("partial_output_bytes", "idle_for_sec"):
             if key in turn.metrics:
                 payload[key] = turn.metrics[key]
     if head_drifted:
         payload["head_drifted"] = True
-    return payload, (0 if turn.ok else (turn.exit_code or 1))
+    return payload
 
 
 def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
@@ -756,6 +802,7 @@ _HANDLERS = {
     "merge-main": _handle_merge_main,
     "merge-branch": _handle_merge_branch,
     "exec": _handle_exec,
+    "consult": _handle_consult,
     "status": _handle_status,
     "gc": _handle_gc,
 }
@@ -763,7 +810,7 @@ _HANDLERS = {
 
 @contextmanager
 def _cancel_on_term(command):
-    if command not in ("exec", "review", "run", "lead") or threading.current_thread() is not threading.main_thread():
+    if command not in ("exec", "consult", "review", "run", "lead") or threading.current_thread() is not threading.main_thread():
         yield
         return
     cancelled = False
@@ -806,28 +853,30 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
                 raise exc.__cause__
             raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
         rt = container if container is not None else build_runtime()
-        skip_writer = args.command in ("status", "exec", "lead") or (args.command == "gc" and not args.apply)
+        skip_writer = args.command in ("status", "exec", "consult", "lead") or (args.command == "gc" and not args.apply)
         with nullcontext() if skip_writer else occ_writer(rt.config_dir):
             with _cancel_on_term(args.command):
                 payload, code = args.handler(rt, args)
     except BbxError as exc:
+        payload, code = exc.to_payload(), exc.exit_code or 1
         invalid_input = exc.code in {
             "INVALID_SLICES", "INVALID_SLICE", "DUPLICATE_SLICE", "AMBIGUOUS_SPEC",
             "BAD_SLICE_ID", "BAD_RUN_ID", "BAD_BRANCH", "BAD_CHILD_BRANCH", "MAIN_BRANCH_DENY",
             "BAD_BASE_BRANCH", "BAD_BRANCH_CONTRACT", "BAD_COMMIT_OID",
         }
         if args is None or invalid_input or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
-            record_rejection(exc.code, ledger=rt.ledger if rt else None, exit_code=exc.exit_code or 1,
-                             repo=str(getattr(args, "repo", "") or ""), budget=exc.phase == "budget")
-        payload, code = exc.to_payload(), exc.exit_code or 1
+            event_id = record_rejection(exc.code, ledger=rt.ledger if rt else None, exit_code=code,
+                                        repo=str(getattr(args, "repo", "") or ""), budget=exc.phase == "budget")
+            if event_id:
+                payload["preflight_event_id"] = event_id
     except Exception as exc:
         payload = {"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)}
         code = 1
     try:
         _emit(payload, profile)
     except BrokenPipeError:
-        with suppress(BrokenPipeError):
-            sys.stdout.close()
+        with suppress(OSError), open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
         return 141
     return code
 

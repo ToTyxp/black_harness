@@ -1,29 +1,47 @@
 """macOS confirmation adapter. Only the affirmative button is approval."""
 
+from enum import Enum
 import subprocess
 
 from assembly._defaults import CONFIRM_TIMEOUT_SEC
 from contracts.ports.worktree_contract import MergeConfirmation
+from vocab import BbxError
 
 
 _DIALOG = """
 on run argv
-    set reply to display dialog (item 1 of argv) with title "BBX · 操作确认" buttons {"取消", "确认执行"} default button "取消" cancel button "取消" with icon caution giving up after (item 2 of argv as integer)
-    if not (gave up of reply) and (button returned of reply) is "确认执行" then return "approved"
+    try
+        set reply to display dialog (item 1 of argv) with title "BBX · 操作确认" buttons {"取消", "确认执行"} default button "取消" cancel button "取消" with icon caution giving up after (item 2 of argv as integer)
+    on error number -128
+        return "denied"
+    end try
+    if gave up of reply then return "timeout"
+    if (button returned of reply) is "确认执行" then return "approved"
     return "denied"
 end run
 """
 
 
-def confirm_operation(message: str) -> bool:
+class Confirmation(Enum):
+    APPROVED = "approved"
+    DENIED = "denied"
+    TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+
+
+def confirm_operation(message: str) -> Confirmation:
     try:
         response = subprocess.run(
             ["/usr/bin/osascript", "-e", _DIALOG, "--", message, str(CONFIRM_TIMEOUT_SEC)],
-            capture_output=True, text=True, timeout=CONFIRM_TIMEOUT_SEC, check=False,
+            capture_output=True, text=True, timeout=CONFIRM_TIMEOUT_SEC + 5, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return False
-    return response.returncode == 0 and response.stdout.strip() == "approved"
+        if response.returncode == 0:
+            return Confirmation(response.stdout.strip())
+    except subprocess.TimeoutExpired:
+        return Confirmation.TIMEOUT
+    except (OSError, ValueError):
+        return Confirmation.UNAVAILABLE
+    return Confirmation.UNAVAILABLE
 
 
 def confirm_merge(request: MergeConfirmation) -> bool:
@@ -35,4 +53,7 @@ def confirm_merge(request: MergeConfirmation) -> bool:
     )
     if request.hotspot_advisories:
         message += "\n\n体量提示（非阻断）：\n• " + "\n• ".join(request.hotspot_advisories)
-    return confirm_operation(message)
+    decision = confirm_operation(message)
+    if decision is not Confirmation.APPROVED:
+        raise BbxError("merge", "MERGE_CONFIRMATION_REQUIRED", request.branch, details={"reason": decision.value})
+    return True

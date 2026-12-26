@@ -15,6 +15,7 @@
 | 仓库 · [交付](../boxes/worktree_occ/_delivery.py) | `.git/bbx/` 票据、委派与合入证据 | 策略锁、请求身份、主干可达性 | 结清租约，合入写回执 | 待恢复记录保留原绑定 | 仅回收失活租约索引和已结清或无对应批次的空闲零字节批次、切片锁，墓碑永久保留 |
 | 宿主 · [CoW](../boxes/worktree_occ/_clones.py) 与[运行器](../boxes/codex_runner/runner.py) | `bbx-cow-*`、`bbx-turn-tmp/turn-*` | 出生锁与池私有活跃集 | 未派发或确认停止后删除 | 未确认停止时隔离，后台收割仍占用 | 全量巡检复核身份后删除失活目录，停止凭据永久保留 |
 | 宿主 · [热池](../boxes/codex_runner/daemon.py) | 池、线程、应用进程与观测文件 | 池锁、`<config_dir>/app-hold.lock`、池实例和回合绑定 | 排空并收割进程组 | 孤儿进程持锁时保留沙箱 | 进程由运行器收割，`<config_dir>/pool-observer.json` 仅供观测 |
+| 宿主 · [只读咨询](../assembly/bbx_cli.py) | 缓存根下 `bbx-consults/consult_<UTC日期>_<随机串>.md` 与 `.md.partial` | 原子改名发布，以文件修改时间判冷 | 成功保留全文，失败保留已抢救正文 | 跳过在途临时文件、符号链接与热文件 | 全量 GC 仅回收修改距今至少 14 天的归档常规文件，预览不建目录或锁 |
 | 宿主 · [审查归档](../boxes/worktree_occ/) 与[队长通信](../boxes/agy_relay/__init__.py) | `bbx-reviews/inst_*`、配置根下 `<config_dir>/leads/` 绑定 | 当前仓活跃实例、Codex 分支绑定键及绑定锁 | 保留报告和续接信息 | 热项、活跃项或忙锁跳过 | 最新修改距今至少 14 天才可回收，绑定连锁文件一起复核清理，排除会话目录 |
 | 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写同步后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |

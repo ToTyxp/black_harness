@@ -211,8 +211,8 @@ def record_hook_verdict(
 
 
 def record_rejection(code: str, *, ledger: FactLedger | None = None, repo: str = "",
-                     budget: bool = False, exit_code: int = 2) -> None:
-    safe_append_event(
+                     budget: bool = False, exit_code: int = 2) -> str:
+    return safe_append_event(
         ledger if ledger is not None else FactLedger(resolve_log_dir()),
         FactEventInput(
             "bbx_cli", "budget_rejected" if budget else "cli_rejected", exit_code, True,

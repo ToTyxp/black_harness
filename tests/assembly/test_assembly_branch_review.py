@@ -298,6 +298,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual((receipt["repo_head_sha"], receipt["main_base_sha"]), (main, main))
                 self.assertEqual(receipt["instance_id"], branch["instance_id"])
                 [event] = ledger_rows(self.log_dir)[before:]
+                self.assertEqual(receipt["preflight_event_id"], event["event_id"])
                 self.assertEqual((event["action"], event["anomaly_type"], event["exit_code"]),
                                  ("verify_failed", "VERIFY_CMD_FAILED", exit_code))
                 self.assertEqual(event["local_only"]["repo"], str(repo))

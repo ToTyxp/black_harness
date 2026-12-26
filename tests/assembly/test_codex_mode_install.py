@@ -149,6 +149,27 @@ class CodexModeInstallTests(unittest.TestCase):
         self.assertFalse(self.hooks.exists())
         self.assertEqual(self.exclude.read_bytes(), original)
 
+    def test_separate_git_directory_is_not_a_primary_checkout(self):
+        separate = self.root / "separate"
+        git(self.repo, "init", "--separate-git-dir", str(separate))
+        self.run_mode("enable", error="primary")
+        self.assertFalse(self.hooks.exists())
+
+    def test_enable_repairs_stale_pair_and_missing_exclude(self):
+        self.run_mode("enable")
+        original = self.hooks.read_bytes()
+        config = json.loads(original)
+        for rows in config["hooks"].values():
+            item = rows[0]["hooks"][0]
+            item["timeout"] = 1
+            item["command"] = item["command"].replace("/current/", "/previous/")
+        self.hooks.write_text(json.dumps(config))
+        self.exclude.unlink()
+        self.assertTrue(self.run_mode("enable")["changed"])
+        self.assertEqual(self.hooks.read_bytes(), original)
+        self.assertEqual(git(self.repo, "status", "--porcelain").stdout, "")
+        self.assertFalse(self.run_mode("enable")["changed"])
+
     def test_existing_configuration_and_later_additions_survive(self):
         self.hooks.parent.mkdir()
         group = {"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}
@@ -156,6 +177,7 @@ class CodexModeInstallTests(unittest.TestCase):
         self.hooks.write_text(json.dumps(original))
         self.run_mode("enable")
         obj = json.loads(self.hooks.read_bytes())
+        self.assertEqual(git(self.repo, "status", "--porcelain").stdout, "")
         self.assertEqual(obj["hooks"]["PreToolUse"][0], group)
         obj["hooks"]["Stop"] = [group]
         self.hooks.write_text(json.dumps(obj))

@@ -3,11 +3,11 @@
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 from time import monotonic
 
+from contracts.primitives.atomic_io import rmtree_owned
 from vocab import HEADS_PREFIX, JJ_SUBDIR, MIN_JJ_VERSION, BbxError
 
 from . import _git as g, _lease_state as leases, _records
@@ -238,7 +238,7 @@ def rebuild(repo, state, run, item, pending, fence):
 def remove_worker(state, run, item, fence):
     path = validate_worker_directory(state, run, item)
     forget(state, run, item, fence)
-    shutil.rmtree(path)
+    rmtree_owned(path)
 
 
 def collect_graph(state, runs, fence, inventory, *, eligible, apply):
@@ -270,7 +270,7 @@ def collect_graph(state, runs, fence, inventory, *, eligible, apply):
                                 "reclaimable": eligible})
     if apply and eligible:
         if graph.exists():
-            shutil.rmtree(graph)
+            rmtree_owned(graph)
             sync_directory(graph.parent)
         journal.unlink(missing_ok=True)
         sync_directory(journal.parent)

@@ -20,13 +20,13 @@
 | --- | --- |
 | `trunk_final` | 对照父计划原件，无计划时对照冻结的 `branch_goal`，逐项核验树干直提、子支与委派成果、跨支接缝、假设、待办及无人认领项。首次送审、目标变更或复用证据不足均走全审。非空 `focus` 补充现场关注点并阻止跳过模型，不改变比较范围。 |
 | `incremental` | 冻结目标、版本与计划摘要一致，前次受审 SHA 是当前祖先，审查与合流链连续且全审覆盖全部落点时，复核前次问题和 `prior_reviewed_sha..HEAD` 增量。即使落点 SHA 相同，新增合流也须全审。 |
-| `gate_only_skip` | 整树全审与最近裁决均通过且意图对齐，无遗留阻断、新关注点或额外保护，运行时证明本次仅零交集同步 `main` 时才可省去模型。仍须通过 CoW `make check`，沿用待办并记录刷新依据。 |
+| `gate_only_skip` | 整树全审与最近裁决均通过且意图对齐，无遗留阻断、新关注点或额外保护，运行时证明本次仅零交集同步 `main` 时才可省去模型。仍须在 CoW 检出通过冻结的全量门禁，沿用待办并记录刷新依据。 |
 
 ## 3. 状态与不变式
 
 - 仅复用同实例最近归档，禁止越过不利记录挑选历史报告。`PASS` 要求 `issues` 为空，`ISSUES_FOUND` 要求有阻断项。`intent_aligned` 独立判定，假设与待办分别写入 `assumptions` 和 `open_items`。报告不合规报 `INVALID_REVIEW_REPORT`。
-- 开审、归档和合入均须零开放租约。归档时 OCC 复核实例、版本、两端 SHA、计划摘要、审查历史与合流事实，拒绝过期写入。报告按实例与轮次在树外只读归档。仅基准漂移不扣修复轮次，单批与分支累计额度见 `repair_budget`。
-- `lead` 按 `base_ref` 验收。Plan 子支与委派支须核对实例、版本、零租约、工作树洁净、冻结的 `make check-fast` 与聚焦单测绿灯及 `verified_sha == HEAD`。子支合流记录 Git 事实，仍由树干统一审查。
+- 开审、归档和合入均须零开放租约。归档时 OCC 复核实例、版本、两端 SHA、计划摘要、审查历史与合流事实，拒绝过期写入。报告按实例与轮次在树外只读归档。发布回执的 `summary` 取归档报告的 `problem_summary`。仅基准漂移不扣修复轮次，单批与分支累计额度见 `repair_budget`。
+- `lead` 按 `base_ref` 验收。Plan 子支与委派支须核对实例、版本、零租约、工作树洁净、冻结的仓库快速检查与聚焦单测绿灯及 `verified_sha == HEAD`。子支合流记录 Git 事实，仍由树干统一审查。
 - `bbx_status` 按版本、HEAD 和基准判定新鲜度。树干交卷与合入 `main` 须工作树洁净、`FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。`bbx_merge_main` 锁外等待人工确认，锁内复核快进条件。同步用 `git merge --no-edit <base>`，上游触及保护项时交回主控。
 
 ## 4. 策略与门禁归因

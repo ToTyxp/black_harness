@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import select
+import stat
 import subprocess
 import sys
 from typing import Iterator, Sequence, TextIO
@@ -32,7 +33,10 @@ def _open_diag_stderr(log_dir: Path) -> Iterator[tuple[TextIO | int, str | None]
         if log.exists() and log.lstat().st_size >= 1 << 20:
             log.replace(log.with_suffix(".log.1"))
         stream = open(log, "a", encoding="utf-8",
-                      opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, 0o600))
+                      opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600))
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            stream.close()
+            raise OSError("Expected a regular diagnostic log")
     except OSError:
         yield subprocess.DEVNULL, "JOB_HOST_DIAG_UNAVAILABLE"
         return

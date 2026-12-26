@@ -84,12 +84,15 @@ def _repository_status(repo, state):
             current_instance = instances.get(target)
             planned = run["planned_slices"]
             landed = run.get("landed") or run.get("partial_landed") or {}
+            committed_heads = landed.get("slice_heads", {})
             yield (_is_live_run(run, current_instance), mtime_ns, run_id), {
                 "run_id": run_id, "target_ref": target, "branch": short_branch_name(target),
                 "child_wt": run["child_wt"], "base_sha": run["base_sha"],
                 "goal": clip_utf8(run["goal"], STATUS_GOAL_PREVIEW_CHARS),
                 "state": _run_state(run, current_instance),
                 "planned_slices": planned[:STATUS_SLICE_PREVIEW_LIMIT], "total_slices": len(planned),
+                "ready_slices": sum(bool(run["slices"].get(sid, {}).get("staged_oid") or sid in committed_heads)
+                                    for sid in planned),
                 "staged_slices": sum(bool(item.get("staged_oid")) for item in run["slices"].values()),
                 "landed_oid": landed.get("landed_oid"), "merged_verified_sha": run.get("merged_verified_sha"),
             }

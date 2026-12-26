@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+from time import monotonic, sleep
 
 from assembly._defaults import CODEX_GUARD_TIMEOUT_SEC, HOOK_TIMEOUT_SEC
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
@@ -33,12 +34,40 @@ def project_hooks(repo: Path, current: Path) -> dict:
     }
 
 
-def installed(hooks: dict, groups: dict) -> bool:
+def main_checkout(repo: Path, cwd: Path) -> bool:
+    """Only a primary root with its own Git directory can own the project hook."""
+    if not cwd.is_relative_to(repo):
+        return False
+    for directory in (cwd, *cwd.parents):
+        marker = directory / ".git"
+        if os.path.lexists(marker):
+            return directory == repo and marker.is_dir() and not marker.is_symlink()
+    return False
+
+
+def _managed_group(row, expected):
+    # Only the generated path operands and timeout may drift.
+    if expected is None or len(row["hooks"]) != 1:
+        return False
+    item = row["hooks"][0]
+    if {**row, "hooks": expected["hooks"]} != expected or item.keys() != expected["hooks"][0].keys():
+        return False
+    if not isinstance(item["command"], str):
+        return False
+    argv = shlex.split(item["command"])
+    return (item["type"] == "command" and len(argv) == 7 and argv[:2] == ["python3", "-B"]
+            and Path(argv[2]).is_absolute() and argv[2].endswith("/" + ENTRY)
+            and argv[3:6] == shlex.split(expected["hooks"][0]["command"])[3:6]
+            and Path(argv[6]).is_absolute())
+
+
+def _inspect_hooks(hooks: dict, groups: dict, *, repair=False) -> tuple[bool, bool]:
     found = set()
+    repaired = False
     for event, rows in hooks.items():
         if not isinstance(rows, list):
             raise ValueError(f"Invalid hook list: {event}")
-        for row in rows:
+        for index, row in enumerate(rows):
             if not isinstance(row, dict) or not isinstance(row.get("hooks"), list):
                 raise ValueError(f"Invalid hook group: {event}")
             for item in row["hooks"]:
@@ -46,12 +75,17 @@ def installed(hooks: dict, groups: dict) -> bool:
                     raise ValueError(f"Invalid hook entry: {event}")
                 if ENTRY not in str(item.get("command", "")):
                     continue
-                if row != groups.get(event) or event in found:
+                if event in found:
                     raise ValueError(f"Conflicting BBX hook: {event}")
+                if row != groups.get(event):
+                    if not repair or not _managed_group(row, groups.get(event)):
+                        raise ValueError(f"Conflicting BBX hook: {event}")
+                    rows[index] = groups[event]
+                    repaired = True
                 found.add(event)
     if found and found != groups.keys():
         raise ValueError("Incomplete BBX hook pair")
-    return bool(found)
+    return bool(found), repaired
 
 
 def parse_config(raw: bytes | None) -> dict:
@@ -65,17 +99,18 @@ def is_enabled(repo: Path, current: Path) -> bool:
     """Recognize our exact local hook pair without touching Codex's trust records."""
     path = repo / HOOKS
     try:
-        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        if not main_checkout(repo, repo) or path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             return False
         config = parse_config(path.read_bytes())
-        return installed(config.get("hooks", {}), project_hooks(repo, current))
+        enabled, _ = _inspect_hooks(config.get("hooks", {}), project_hooks(repo, current))
+        return enabled
     except (OSError, ValueError):
         return False
 
 
 def _git(repo, *args, optional=False):
     result = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args],
-                            capture_output=True, env=clean_git_env())
+                            capture_output=True, env=clean_git_env(), timeout=HOOK_TIMEOUT_SEC)
     if result.returncode == 1 and optional:
         return None
     if result.returncode:
@@ -125,28 +160,31 @@ def _manage(repo, git_dir, action):
     hooks = config.setdefault("hooks", {})
     current = resolve_releases_dir() / "current"
     groups = project_hooks(repo, current)
-    enabled = installed(hooks, groups)
+    enabled, repaired = _inspect_hooks(hooks, groups, repair=action != "status")
     ready = all(p.is_file() and not p.stat().st_mode & 0o222 for p in (current / ENTRY, current / PROMPT))
     if action == "enable" and not ready:
         raise ValueError(f"Missing read-only Codex release assets in {current}")
-    changed = action != "status" and enabled != (action == "enable")
+    old = ignored or b""
+    toggle = enabled != (action == "enable")
+    changed = action != "status" and (toggle or repaired or (enabled and EXCLUDE not in old))
     if changed:
         if _is_tracked(repo):
             raise ValueError(f"Refusing to modify tracked {HOOKS}")
-        old = ignored or b""
-        if old.count(EXCLUDE) > 1 or (not enabled and EXCLUDE in old):
+        if old.count(EXCLUDE) > 1:
             raise ValueError("Conflicting BBX info/exclude entry")
         enabled = action == "enable"
         for event, group in groups.items():
-            if enabled:
+            if enabled and toggle:
                 hooks.setdefault(event, []).append(group)
-            else:
+            elif not enabled:
                 hooks[event].remove(group)
                 if not hooks[event]:
                     del hooks[event]
-        new = (dumps_strict(config, ensure_ascii=False, indent=2) + "\n").encode()
+        new = raw
+        if toggle or repaired:
+            new = (dumps_strict(config, ensure_ascii=False, indent=2) + "\n").encode()
         updated = ignored
-        if raw is None:
+        if enabled and EXCLUDE not in old:
             updated = old + b"\n" + EXCLUDE if ignored is not None else EXCLUDE
         elif not enabled and EXCLUDE in old:
             if old.startswith(EXCLUDE):
@@ -159,12 +197,12 @@ def _manage(repo, git_dir, action):
                 new = None
         _replace(exclude, ignored, updated)
         try:
-            if raw is None and _git(repo, "check-ignore", "--quiet", "--", HOOKS, optional=True) is None:
+            if enabled and _git(repo, "check-ignore", "--quiet", "--", HOOKS, optional=True) is None:
                 raise ValueError(f"Git ignore rules expose {HOOKS}")
             _replace(path, raw, new)
         except BaseException:
             # Keep newly installed ignore rules while an unexpected hook remains.
-            if raw is not None or _read(path) is None:
+            if _read(path) == raw:
                 _replace(exclude, updated, ignored)
             raise
 
@@ -172,6 +210,18 @@ def _manage(repo, git_dir, action):
         "ok": True, "repo": str(repo), "enabled": enabled, "changed": changed, "release_ready": ready,
         "trust": "Use Codex /hooks to review new or changed project hooks." if enabled else None,
     }
+
+
+def _lock_project(fd):
+    deadline = monotonic() + HOOK_TIMEOUT_SEC
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if monotonic() >= deadline:
+                raise TimeoutError("Timed out locking the Codex project")
+            sleep(0.05)
 
 
 def main():
@@ -183,15 +233,15 @@ def main():
         repo = expand_host_path(args.repo).resolve(strict=True)
         top, actual, common = _git(repo, "rev-parse", "--show-toplevel", "--absolute-git-dir",
                                    "--path-format=absolute", "--git-common-dir").splitlines()
-        if Path(top) != repo or actual != common:
+        if Path(top) != repo or actual != common or Path(actual) != repo / ".git" or not main_checkout(repo, repo):
             raise ValueError("Expected the primary Git checkout root")
-        fd = os.open(common, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(common, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            _lock_project(fd)
             result = _manage(repo, Path(common), args.action)
         finally:
             os.close(fd)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         print(dumps_strict({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
     print(dumps_strict(result, ensure_ascii=False))

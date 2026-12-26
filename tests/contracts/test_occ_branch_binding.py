@@ -154,6 +154,19 @@ class OccBranchBindingExam(OccTestBase):
         self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery", (required[0],)))
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", required))
 
+    def test_ready_slices_count_committed_heads_once_and_ignore_pending(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        state = self.repo_state
+        state.save_run({
+            "run_id": "sample", "target_ref": "refs/heads/feat/example", "child_wt": "", "base_sha": self.base,
+            "goal": "run", "planned_slices": ["one", "two", "three"],
+            "slices": {"one": {"staged_oid": self.base}, "two": {}, "three": {}},
+            "partial_landed": {"slice_heads": {"one": self.base, "two": self.base, "other": self.base}},
+            "pending_landing": {"slice_heads": {"three": self.base}},
+        })
+        row, = engine.status(self.repo)["runs"]
+        self.assertEqual((row["ready_slices"], row["staged_slices"]), (2, 1))
+
     def test_merge_status_only_projects_run_ids(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         merges = self.repo_state.subdir("merges", create=True)
@@ -213,6 +226,7 @@ class OccBranchBindingExam(OccTestBase):
             self.assertLessEqual(len(row["goal"].encode("utf-8")), STATUS_GOAL_PREVIEW_CHARS)
         self.assertEqual(first["planned_slices"], slice_ids[:STATUS_SLICE_PREVIEW_LIMIT])
         self.assertEqual((first["total_slices"], first["staged_slices"]), (len(slice_ids), 2))
+        self.assertEqual(first["ready_slices"], 2)
         self.assertNotIn("manifest", first)
         self.assertNotIn("slices", first)
         self.assertEqual(engine.status(self.repo, "new"), {"run": live})

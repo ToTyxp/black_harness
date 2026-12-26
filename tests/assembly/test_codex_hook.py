@@ -7,6 +7,7 @@ import subprocess
 from unittest.mock import patch
 
 from assembly import codex_hook
+from assembly.confirmation import Confirmation
 from assembly.codex_project import ENTRY, project_hooks
 from tests.assembly._assembly_test_base import AssemblyTestBase
 from tests.assembly.fixtures import ledger_rows
@@ -75,15 +76,15 @@ class CodexProjectHookTests(AssemblyTestBase):
             "hook_event_name": "PreToolUse", "session_id": "codex-session", "cwd": str(self.project),
             "tool_name": "Bash", "tool_input": {"command": "git push"},
         }
-        for approved in (False, True):
-            with patch("assembly.confirmation.confirm_operation", return_value=approved) as confirm:
+        for decision in Confirmation:
+            with patch("assembly.confirmation.confirm_operation", return_value=decision) as confirm:
                 result = codex_hook._handle("PreToolUse", self.project, payload)
             rule = "guard:host.confirm_command"
             self.assertIn(rule, confirm.call_args.args[0])
             row = ledger_rows(self.log_dir)[-1]
             self.assertEqual(row["action"], "pre_tool_force_ask")
             self.assertIn(rule, row["local_only"]["raw_diag"])
-            if approved:
+            if decision is Confirmation.APPROVED:
                 self.assertEqual(result, {})
             else:
                 self.assertIn(rule, result["hookSpecificOutput"]["permissionDecisionReason"])
@@ -92,6 +93,10 @@ class CodexProjectHookTests(AssemblyTestBase):
         policy = self.snap_a / "bbx-runtime/model-policy.json"
         policy.chmod(0o600)
         policy.write_text("{", encoding="utf-8")
+        proc = subprocess.run([self.hook_bin, "--event", "PreToolUse"], input=b"{}", capture_output=True,
+                              timeout=15, check=True)
+        self.assertTrue(proc.stdout.isascii())
+        self.assertEqual(json.loads(proc.stdout)["decision"], "deny")
         result = self.invoke("PreToolUse", tool_name="Bash", tool_input={"command": "git status"})
         output = result["hookSpecificOutput"]
         self.assertEqual(output["hookEventName"], "PreToolUse")

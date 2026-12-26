@@ -33,6 +33,7 @@ from contracts.cli.cli_contract import (
     mcp_args_to_cli_argv,
     subcommand_from_mcp_tool,
 )
+from contracts.policies.model_policy import get_pool_policy
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
 from contracts.primitives.runtime_env import (
     anchor_runtime_paths, expand_host_path, resolve_releases_dir, resolve_runtime_bin_override,
@@ -41,6 +42,8 @@ from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
 from vocab import COMMIT_OID_RE, BbxError
 
 _ROOT = Path(__file__).resolve().parents[1]
+_FRAME_LIMIT = _OUTPUT_LIMIT
+_MAX_CALLS = get_pool_policy().max_active_turns
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
@@ -249,13 +252,21 @@ def _rpc_error(code: int, message: str, request_id: Any = None) -> dict[str, Any
     return _response(request_id, error={"code": code, "message": message})
 
 
+def _rejected(code: str, message: str) -> dict:
+    payload = {"ok": False, "code": code, "error": message}
+    if event_id := record_rejection(code):
+        payload["preflight_event_id"] = event_id
+    return _tool_result(dumps_strict(payload), failed=True)
+
+
 class _Bridge:
     def __init__(self) -> None:
         self._write_lock = Lock()
         self._slot_lock = Lock()
         self._active: dict[tuple[type, Any], Event] = {}
         self._workers: set[Thread] = set()
-        self._versions: dict[Path, str | None] = {}
+        self._versions: dict[Path, str] = {}
+        self.stopping = Event()
         self._protocol_version = _PROTOCOL_VERSIONS[0]
 
     def _send(self, response: dict[str, Any] | list[dict[str, Any]] | None) -> None:
@@ -263,8 +274,13 @@ class _Bridge:
             return
         line = dumps_strict(response)
         with self._write_lock:
-            sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+            if self.stopping.is_set():
+                return
+            try:
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+            except OSError:
+                self.stopping.set()
 
     def _runtime_version(self, target: Path, cancelled: Event, deadline: float) -> str | None:
         with self._slot_lock:
@@ -281,6 +297,8 @@ class _Bridge:
                 version = status.get("contract_version") if isinstance(status, dict) else None
             except (ValueError, RecursionError):
                 pass
+        if not isinstance(version, str) or not version.strip():
+            return None
         with self._slot_lock:
             return self._versions.setdefault(target, version)
 
@@ -296,15 +314,14 @@ class _Bridge:
                 raise ValueError("BBX tool arguments must be an object")
             argv, payload = mcp_args_to_cli_argv(subcommand, arguments)
         except ValueError as exc:
-            record_rejection("INVALID_ARGUMENTS")
-            return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
+            return _rejected("INVALID_ARGUMENTS", str(exc))
         request_id = arguments.get("request_id")
         try:
             target = _runtime_bin()
             version = self._runtime_version(target, cancelled, deadline)
             if version != CLI_CONTRACT_VERSION:
-                raise ValueError(
-                    f"BBX snapshot contract version changed (bridge {CLI_CONTRACT_VERSION}, "
+                return _rejected(
+                    "MCP_CONTRACT_MISMATCH", f"BBX snapshot contract version changed (bridge {CLI_CONTRACT_VERSION}, "
                     f"runtime {version or 'unknown'}). Reconnect MCP to refresh schemas."
                 )
             code, stdout, stderr = _capture(target, argv, payload, cancelled, deadline)
@@ -373,6 +390,8 @@ class _Bridge:
             with self._slot_lock:
                 if key in self._active:
                     error = "A BBX tool call is already active for this request ID"
+                elif len(self._workers) >= _MAX_CALLS:
+                    error = "Too many concurrent BBX tool calls"
                 else:
                     cancelled = Event()
                     worker = Thread(target=self._run_call, args=(key, params, cancelled, respond), daemon=True)
@@ -386,7 +405,7 @@ class _Bridge:
                         error = str(exc)
                     else:
                         return
-            respond(_response(request_id, result=_tool_result(error, failed=True)))
+            respond(_response(request_id, result=_rejected("MCP_CALL_REJECTED", error)))
         else:
             respond(_rpc_error(-32601, "Method not found", request_id))
 
@@ -457,13 +476,50 @@ def _receive_line(bridge: _Bridge, line: bytearray) -> None:
     try:
         message = load_json_strict(line.decode("utf-8"), phase="mcp")
     except BbxError as exc:
-        record_rejection(exc.code)
-        bridge._send(_rpc_error(-32700, f"Parse error ({exc.code})"))
+        _frame_error(bridge, exc.code, f"Parse error ({exc.code})")
         return
     except UnicodeDecodeError:
-        bridge._send(_rpc_error(-32700, "Parse error"))
+        _frame_error(bridge, "INVALID_UTF8", "Parse error")
         return
     bridge.receive(message)
+
+
+def _frame_error(bridge, code, message):
+    response = _rpc_error(-32700, message)
+    if event_id := record_rejection(code):
+        response["error"]["data"] = {"preflight_event_id": event_id}
+    bridge._send(response)
+
+
+def _serve(bridge):
+    pending = bytearray()
+    draining = False
+    while not bridge.stopping.is_set():
+        ready = select.select([0], [], [], MCP_IO_POLL_SEC)[0]
+        # Only unread kernel bytes survive execv, even when the pipe is idle.
+        if not pending and not draining:
+            _try_handover(bridge)
+        if not ready:
+            continue
+        chunk = os.read(0, 4096)
+        if not chunk:
+            if pending:
+                _receive_line(bridge, pending)
+            return
+        while chunk and not bridge.stopping.is_set():
+            part, newline, chunk = chunk.partition(b"\n")
+            if not draining:
+                if len(pending) + len(part) > _FRAME_LIMIT:
+                    pending.clear()
+                    draining = True
+                    _frame_error(bridge, "MCP_FRAME_TOO_LARGE", "MCP input frame exceeds the byte limit")
+                else:
+                    pending.extend(part)
+                    if newline:
+                        _receive_line(bridge, pending)
+                        pending.clear()
+            if newline:
+                draining = False
 
 
 def main() -> int:
@@ -476,22 +532,10 @@ def main() -> int:
         os.chdir(_ROOT.parent.parent)
     bridge = _Bridge()
     bridge._protocol_version = args.protocol_version
-    pending_buf = bytearray()
-    while True:
-        select.select([0], [], [])
-        # Only unread kernel bytes survive execv.
-        if not pending_buf:
-            _try_handover(bridge)
-        chunk = os.read(0, 65536)
-        if not chunk:
-            if pending_buf:
-                _receive_line(bridge, pending_buf)
-            break
-        pending_buf.extend(chunk)
-        while (nl := pending_buf.find(b"\n")) >= 0:
-            _receive_line(bridge, pending_buf[:nl])
-            del pending_buf[:nl + 1]
-    bridge.finish()
+    try:
+        _serve(bridge)
+    finally:
+        bridge.finish()
     return 0
 
 

@@ -92,7 +92,13 @@ if __name__ == "__main__":
 """
 
 MCP_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.bbx_mcp")
-HOOK_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.runtime_hook")
+HOOK_WRAPPER = CLI_WRAPPER.replace("from assembly.bbx_cli import main", """try:
+    from assembly.runtime_hook import main
+except Exception:
+    if sys.argv[1:] not in (["--event", "PreToolUse"], ["--event=PreToolUse"]):
+        raise
+    print('{"decision":"deny","reason":"HOOK_FAIL_CLOSED: runtime import failed"}')
+    raise SystemExit(0)""")
 
 
 def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:

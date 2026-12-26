@@ -20,7 +20,7 @@ from tests.contracts._occ_test_base import OccTestBase
 class OccVerifierExam(OccTestBase):
     def test_verify_runs_committed_tree_in_writable_ephemeral_checkout(self):
         frozen = (
-            'test ! -e .git && test -f base.txt '
+            'test -d .git && git diff --exit-code HEAD && test -f base.txt '
             '&& printf cache > local-cache.tmp '
             '&& printf scratch > "$TMPDIR/check" '
             '&& test "$HOME" = "$TMPDIR"'

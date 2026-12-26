@@ -12,7 +12,7 @@ BBX（BlackBox Execution）是一个**面向多 Agent 协同交互的专用 Harn
 - **`bbx-conductor`** 是零 Python 的编排规则包，提供主控规程、分支队长 `bbx-squad-lead`、副队长 `bbx-deputy-lead`、`/bbx-plan-max` 只读核验技能与审查模板。AGY 用原生 `Proceed` 确认计划，合入 `main` 时逐次请求人工确认。
 - **`bbx-observer/`** 是仓库顶层独立的只读 Node.js 前端。它直接读取本机事件、分支记录和热池状态，在同一时间轴展示多仓任务，按需查看会话轨迹。只查热池可用 `bbx status --pool`。
 
-[CLI 契约](contracts/cli/cli_contract.py) 定义 17 个子命令，其中 14 个投影为 MCP 工具，包括 10 个核心工具与 4 个恢复工具。`lead`、`recast` 和 `gc` 仅支持 CLI。
+[CLI 契约](contracts/cli/cli_contract.py) 定义 18 个子命令，其中 15 个投影为 MCP 工具，包括 11 个核心工具与 4 个恢复工具。`lead`、`recast` 和 `gc` 仅支持 CLI。
 
 ## 在 Codex 项目中启用 BBX
 
@@ -47,6 +47,7 @@ Agent 先读 [AGENTS.md](AGENTS.md) 和[架构总览](docs/architecture.md)，�
 | `abort` | `<repo>` | `--branch <value>` (required), `--lease-id <value>` (required), `--reason <value>` (default ``) |
 | `review` | `<repo>` | `--branch <value>` (required), `--focus <value>`, `--gate <value>`, `--plan <path>`, `--prior-review <path>`, `--protect <value>`, `--out <path>`, `--agy-session <value>`, `--effort <low\|medium\|high\|xhigh\|max>` (default `high`), `--model <value>`, `--multi-agent` or `--no-multi-agent` |
 | `exec` | `<repo>` | `--instructions <path>`, `--schema <path>`, `--out <path>`, `--sandbox <readonly\|cow>` (default `readonly`), `--effort <low\|medium\|high\|xhigh\|max>`, `--model <value>`, `--session <value>`, `--agy-session <value>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |
+| `consult` | `<repo>` | `--effort <low\|medium\|high\|xhigh\|max>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `merge-branch` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats` |

@@ -130,7 +130,7 @@ class ConductorTests(unittest.TestCase):
                     if command == "exec":
                         exec_modes.add((options["--sandbox"], options.get("--instructions", "").split("/")[-1]))
                         self.assertNotIn("--schema", options)
-        self.assertEqual(len(examples), 17)
+        self.assertEqual(len(examples), 18)
         self.assertEqual(delegate_actions, {"open", "shrink", "escalate", "takeover", "abort"})
         self.assertEqual(examples, set(BBX_SUBCOMMANDS))
         self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
@@ -147,7 +147,7 @@ class ConductorTests(unittest.TestCase):
         workflows = self._read("rules/WORKFLOWS.md")
         rows = re.findall(r"^\| .*? \| `(bbx_\w+)` \| `bbx ([\w-]+)` \|$", workflows, re.M)
         self.assertCountEqual(rows, [(mcp_tool_name(name), name) for name in MCP_EXPOSED_SUBCOMMANDS])
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 15)
 
         squad = self._read("agents/bbx-squad-lead.md")
         self.assertNotIn("```json", squad)
@@ -177,6 +177,7 @@ class ConductorTests(unittest.TestCase):
             "wait": wait,
             "abort": abort,
             "review": review,
+            "consult": {"repo": repo, "prompt_text": "Check the public API", "multi_agent": True},
             "exec": {"repo": repo, "sandbox": "readonly", "prompt_text": "Inspect the public contract",
                      "multi_agent": True},
             "merge-main": {**review, "verified_sha": "a" * 40, "cleanup": True},

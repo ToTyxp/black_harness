@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 import sys
 
@@ -24,17 +23,6 @@ def _deny(reason: str) -> dict:
     }}
 
 
-def _main_checkout(repo: Path, cwd: Path) -> bool:
-    """A project hook can also be loaded from a linked, nested or isolated checkout."""
-    if not cwd.is_relative_to(repo):
-        return False
-    for directory in (cwd, *cwd.parents):
-        marker = directory / ".git"
-        if os.path.lexists(marker):
-            return directory == repo and marker.is_dir() and not marker.is_symlink()
-    return False
-
-
 def _child_session(payload: dict, config: Path) -> bool:
     from contracts.primitives.runtime_env import resolve_codex_home
 
@@ -45,7 +33,7 @@ def _child_session(payload: dict, config: Path) -> bool:
 
 
 def _handle(event: str, repo: Path, payload: dict) -> dict:
-    from assembly.codex_project import ENTRY, PROMPT, is_enabled
+    from assembly.codex_project import ENTRY, PROMPT, is_enabled, main_checkout
     from assembly.container import build_runtime, record_hook_verdict
     from contracts.ports.guard_contract import HostToolRequest
 
@@ -58,7 +46,9 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
     if not cwd.is_absolute() or not repo.is_absolute():
         raise ValueError("Invalid Codex project path")
     cwd, repo = cwd.resolve(strict=True), repo.resolve(strict=True)
-    if not _main_checkout(repo, cwd):
+    if cwd.is_relative_to(repo) and not main_checkout(repo, repo):
+        raise ValueError("Expected the primary Git checkout root")
+    if not main_checkout(repo, cwd):
         return {}
     if (_CURRENT / ENTRY).resolve(strict=True) != _ENTRY or not is_enabled(repo, _CURRENT):
         raise ValueError("Codex hook registration is missing or stale")
@@ -88,12 +78,13 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
         runtime.ledger, req, verdict, provider="codex", fallback="BBX could not verify this tool.",
     )
     if verdict.action in {"ask", "force_ask"}:
-        from assembly.confirmation import confirm_operation
+        from assembly.confirmation import Confirmation, confirm_operation
 
         detail = operands["command"] if name == "Bash" else name
-        if confirm_operation(f"{repo}\n{reason}\n{detail}") is True:
+        decision = confirm_operation(f"{repo}\n{reason}\n{detail}")
+        if decision is Confirmation.APPROVED:
             return {}
-        return _deny(f"BBX did not receive confirmation. {reason}")
+        return _deny(f"BBX confirmation {decision.value}. {reason}")
     return _deny(reason)
 
 

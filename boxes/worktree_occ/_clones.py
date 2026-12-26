@@ -2,9 +2,9 @@
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
+import logging
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -57,7 +57,7 @@ def _clone_objects(repo, base, destination):
         copied = subprocess.run(["/bin/cp", "-cR", str(objects), str(destination / ".git")], capture_output=True)
         if copied.returncode == 0 and not g.git(destination, "cat-file", "-e", f"{base}^{{commit}}", check=False).returncode:
             return
-        shutil.rmtree(destination / ".git")
+        atomic_io.rmtree_owned(destination / ".git")
     g.git(repo, "clone", "--quiet", "--no-hardlinks", "--no-local", "--no-checkout", "--template=",
           "--", str(repo), str(destination))
     if g.git(destination, "cat-file", "-e", f"{base}^{{commit}}", check=False).returncode:
@@ -107,7 +107,7 @@ def _checkout(repo, head_sha, base_sha, base_ref, scratch):
         if not stopped and closed:
             with atomic_io.try_lock_existing(scratch / ".cow.lock") as status:
                 if status == "acquired" and os.path.samestat(identity, scratch.lstat()):
-                    shutil.rmtree(scratch)
+                    atomic_io.rmtree_owned(scratch)
         stopped = True
 
     checkout = scratch / "work"
@@ -128,11 +128,14 @@ def _checkout(repo, head_sha, base_sha, base_ref, scratch):
                              str(repo), main, check=False).returncode == 0):
                 g.git(checkout, "update-ref", g.MAIN_REF, main)
     except BaseException:
-        shutil.rmtree(scratch)
+        atomic_io.rmtree_owned(scratch)
         raise
     try:
         yield CowHandle(checkout, mark_stopped)
     finally:
         closed = True
         if stopped:
-            shutil.rmtree(scratch)
+            try:
+                atomic_io.rmtree_owned(scratch)
+            except OSError as exc:
+                logging.warning("CoW cleanup failed for %s: %s", scratch, exc)

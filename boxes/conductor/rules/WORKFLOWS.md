@@ -5,7 +5,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 
 # BBX 派工与合流手册
 
-除下表 14 个 MCP 工具，CLI 另有 `lead`、`recast`、`gc`，共 17 个子命令。示例入口可替换为 `BBX_RUNTIME_BIN` 指向的可执行文件。MCP 仓库与文件参数用宿主绝对路径。`--out` 禁止写入 `child_wt`，`bbx_exec` 的提示词与 Schema 文件须在 `child_wt` 和切片工作树外。
+除下表 15 个 MCP 工具，CLI 另有 `lead`、`recast`、`gc`，共 18 个子命令。示例入口可替换为 `BBX_RUNTIME_BIN` 指向的可执行文件。MCP 仓库与文件参数用宿主绝对路径。`--out` 禁止写入 `child_wt`，`bbx_exec` 的提示词与 Schema 文件须在 `child_wt` 和切片工作树外。
 
 | 用途 | MCP 工具 | CLI 等价入口 |
 | --- | --- | --- |
@@ -15,6 +15,7 @@ description: BBX 隔离编队、确定性分支快照、异常恢复、验测交
 | 核心 · 有界等待与吸纳 | `bbx_wait` | `bbx wait` |
 | 核心 · 显式中止或核验解封 | `bbx_abort` | `bbx abort` |
 | 核心 · 树干出口审查 | `bbx_review` | `bbx review` |
+| 核心 · 无锁宿主子代理只读咨询 | `bbx_consult` | `bbx consult` |
 | 核心 · 探路核验与沙箱快验 | `bbx_exec` | `bbx exec` |
 | 核心 · 合回主干 | `bbx_merge_main` | `bbx merge-main` |
 | 核心 · 合回冻结父分支（主控合 Plan 子支，主队长合直属委派支） | `bbx_merge_branch` | `bbx merge-branch` |
@@ -40,7 +41,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 按[队长规程](../agents/bbx-squad-lead.md#动态委派-agy-副队长与终验前工作窃取)处理委派、退租和接管。`open` 传父支，可附 `read_pins` 与额外 `protect`，其余动作传返回的 `child_branch`。副队长仅可 `shrink` 或 `escalate`。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action open --branch feat/example --deputy-id search --allow src/search.py,src/index.py --goal "完善搜索与索引" --gate "make check-fast && python3 -B -m unittest tests.test_search"
+~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action open --branch feat/example --deputy-id search --allow src/search.py,src/index.py --goal "完善搜索与索引" --gate "<child_gate>"
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action shrink --branch feat/example--dep-search --allow src/search.py
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action escalate --branch feat/example--dep-search --reason "依赖越界"
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx delegate <repo> --action takeover --branch feat/example--dep-search --draft-sha <frozen_draft_sha>
@@ -86,11 +87,13 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 
 ## `bbx_review` 树干出口审查与 `bbx_exec` 探路排障
 
-- 广域摸底用 `bbx_exec` 的 `readonly` 和 `multi_agent=true`，薄接线或解冲突后可在 `child_wt` 用 `cow` 隔离快验。探查不授予合入资格。计划核验见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
-- 开审、归档与合入前均须复核零未处置租约。仅 `base_ref == refs/heads/main` 的树干可送审。全案合流后树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。审查范围由快照证据决定，`focus` 仅传现场关注点，不改变比较基准。预检执行总门禁 `make check`，审查须对照计划或目标覆盖未审子支、委派和跨支接缝。报告只读归档在工作树外。
+- 仅无锁宿主子代理可用 `bbx_consult` 只读咨询，传入仓库、问题、可选推理档位和并行开关。超过 16 KiB 时回执仅含首尾，按需用 `read_file` 分段读取 `out` 指向的完整归档。
+- 广域摸底用 `bbx_exec` 的 `readonly` 和 `multi_agent=true`，薄接线或解冲突后可在 `child_wt` 用 `cow` 隔离快验。薄接线提交后须在受管检出运行冻结的 `gate` 并核对提交。探查不授予合入资格。计划核验见 [bbx-plan-max](../skills/bbx-plan-max/SKILL.md)。
+- 开审、归档与合入前均须复核零未处置租约。仅 `base_ref == refs/heads/main` 的树干可送审。全案合流后树干队长调用 `bbx_review(repo, branch)`，纯汇总树干由主控调用。审查范围由快照证据决定，`focus` 仅传现场关注点，不改变比较基准。预检执行冻结的仓库总门禁，审查须对照计划或目标覆盖未审子支、委派和跨支接缝。报告只读归档在工作树外。
 - `reviewed_sha` 只取回执的 `repo_head_sha`。仅基准漂移时重新取证并复验，已用轮次继续计入。`ISSUES_FOUND` 时按最新 `prior_review` 派工修复，吸纳后复审。窗口用尽、打转、越界或缺证时交回实证，按各主控规程裁决续批。
 
 ```text
+~/.gemini/config/plugins/bbx-runtime/bin/bbx consult <repo> --prompt-text "核对公开接口与调用方" --multi-agent
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx review <repo> --branch feat/<slug>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <repo> --sandbox readonly --multi-agent --agy-session <cid> --prompt-text "<discovery_question>" --out <discovery_out>
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx exec <child_wt> --sandbox cow --agy-session <cid> --prompt-text "<diagnostic_check>"
@@ -104,7 +107,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 
 ## `bbx_merge_branch` 树内合流与 `bbx_merge_main` 主干交付
 
-- 委派与 Plan 子支冻结 `make check-fast` 加聚焦单测，通过 `gate`、工作树干净且 `verified_sha == HEAD` 即交卷。主控合 Plan 子支，主队长合直属委派支，均用 `bbx_merge_branch` 顺次合回冻结父支，无需人工确认。
+- 委派与 Plan 子支冻结 仓库快速检查加聚焦单测，通过 `gate`、工作树干净且 `verified_sha == HEAD` 即交卷。主控合 Plan 子支，主队长合直属委派支，均用 `bbx_merge_branch` 顺次合回冻结父支，无需人工确认。
 - 可快进或分叉后改动文件零交集时直接合回。`MERGE_OVERLAP_REQUIRES_SYNC` 时交原队长在 `child_wt` 同步 `base_ref` 并重验。`MERGE_CONFLICT` 时先解冲突，上游触及 `protect` 交主控处理。
 - 主控在已检出的 `feat/*` 上用 `git merge --no-edit <ref>`。守卫配置检查通过时，显式提交消息、最终生效的 `--ff-only` 或 `--no-commit` 也可免确认。解冲突并暂存后用 `env GIT_EDITOR=: git merge --continue`，直接 `git merge --continue` 会触发确认。
 - 树干合入前确认工作树干净、`FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。同回合正文先按下方模板呈报，再用 `bbx_merge_main` 提交完整 `verified_sha` 触发人工确认。两种合入均可用 `--cleanup`，合入主干时自清树干与已合子支的干净底稿。收尾用 `bbx gc <repo>` 巡检。

@@ -157,7 +157,7 @@ class OccTestBase(unittest.TestCase):
 
     def verify_output(self, checkout, writable, frozen, log):
         self.assertTrue((checkout / "base.txt").is_file())
-        self.assertFalse((checkout / ".git").exists())
+        self.assertTrue((checkout / ".git").is_dir())
         self.assertTrue(writable.is_dir())
         self.assertEqual(frozen, DEFAULT_VERIFY_CMD)
         log.write(b"verified candidate\n")

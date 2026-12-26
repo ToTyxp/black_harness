@@ -7,7 +7,7 @@ from time import time
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _git
-from contracts.ports.worktree_contract import BranchContract
+from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.primitives.runtime_env import resolve_canonical_path
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -19,6 +19,29 @@ class OccGcExam(OccTestBase):
         super().setUp()
         self.engine = WorktreeOccEngine(self.edit_worker)
         self.cache = self.home / ".cache"
+
+    def test_consults_only_collect_cold_published_files(self):
+        root = self.cache / CONSULT_ARCHIVE_DIR
+        self.assertEqual(self.engine.gc(self.repo)["consults"], [])
+        self.assertFalse(root.exists())
+        root.mkdir(parents=True)
+        cold = time() - COLD_ARCHIVE_RETENTION_SEC - 1
+        final = root / "consult_20240101_abcd.md"
+        partial = root / "consult_20240101_0123.md.partial"
+        pending = root / ".bbx-out-inflight"
+        hot = root / "consult_20240101_ab12.md"
+        link = root / "consult_20240101_1234.md"
+        link.symlink_to(final)
+        hot.touch()
+        for path in (final, partial, pending):
+            path.touch()
+            os.utime(path, (cold, cold))
+        preview = self.engine.gc(self.repo)
+        self.assertEqual(len(preview["consults"]), 3)
+        self.assertTrue(final.is_file())
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertCountEqual(result["removed_consults"], [str(final), str(partial)])
+        self.assertCountEqual(root.iterdir(), [hot, pending, link])
 
     def test_preview_never_creates_or_holds_repository_locks_during_git(self):
         state = self.repo_state
@@ -192,6 +215,10 @@ class OccGcExam(OccTestBase):
         engine = WorktreeOccEngine(self.edit_worker, active_cow_paths=lambda: active)
         with engine.create_cow_sandbox(self.repo) as handle:
             path = handle.checkout.parent
+            module = handle.checkout / "go-mod"
+            module.mkdir()
+            (module / "source.go").touch()
+            module.chmod(0o555)
             with try_lock_existing(path / ".cow.lock") as status:
                 self.assertEqual(status, "busy")
             active = ()

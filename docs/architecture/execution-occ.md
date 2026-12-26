@@ -29,7 +29,7 @@
 
 1. `bbx_wait` 用 `wait_any` 限时等任一未处置租约，可用 `lease_ids` 限定范围。默认时限见 `worktree_contract.py` 的 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
 2. OCC 冻结尖端与读集，核验摘要、工作区绑定、候选 OID、提交身份和范围，用 `git merge-tree` 构造合并候选。
-3. 锁外在干净检出执行 `verify_cmd`。通过后重新加锁，复核实例、代次、租约、切片规约、当前保护、读集和尖端，CAS 吸纳到 `child_wt` 并释放租约。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验已有候选。
+3. 锁外在独立临时检出执行 `verify_cmd`。私有 `.git` 仅含候选提交及其树和文件对象，分离的 `HEAD` 与索引锚定候选。门禁结束后复核跟踪文件、索引与引用，允许未跟踪的构建产物。只有成功日志明确报告零测试且没有执行测试的正证据才判空测。通过后重新加锁，复核实例、代次、租约、切片规约、当前保护、读集和尖端，CAS 吸纳到 `child_wt` 并释放租约。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验已有候选。
 
 ## 3. 状态与不变式
 

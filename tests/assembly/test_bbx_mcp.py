@@ -24,6 +24,41 @@ CHILD_CLEANUP_TIMEOUT_SEC = bbx_mcp.MCP_CHILD_TERM_GRACE_SEC + 2
 
 
 class BridgeShutdownTests(unittest.TestCase):
+    def test_overlong_frame_drains_to_next_line_before_dispatch(self):
+        bridge = bbx_mcp._Bridge()
+        chunks = [b"x" * 70, b'{}\n{"jsonrpc":"2.0","method":"ping","id":7}\n', b""]
+        with (patch.object(bbx_mcp, "_FRAME_LIMIT", 64),
+              patch.object(bbx_mcp.select, "select"),
+              patch.object(bbx_mcp.os, "read", side_effect=chunks),
+              patch.object(bbx_mcp, "record_rejection", return_value="event"),
+              patch.object(bridge, "_send") as send):
+            bbx_mcp._serve(bridge)
+        error, ping = send.call_args_list
+        self.assertEqual(error.args[0]["error"]["data"]["preflight_event_id"], "event")
+        self.assertEqual(ping.args[0]["id"], 7)
+
+    def test_unknown_version_is_not_cached_and_broken_output_stops_reader(self):
+        bridge = bbx_mcp._Bridge()
+        with (patch.object(bbx_mcp, "_read_contract_version", return_value=None),
+              patch.object(bbx_mcp, "_capture", side_effect=[(1, "{}", ""), (0, '{"contract_version":"v"}', "")])):
+            self.assertIsNone(bridge._runtime_version(BRIDGE, Event(), 10))
+            self.assertEqual(bridge._runtime_version(BRIDGE, Event(), 10), "v")
+        with patch.object(bbx_mcp.sys, "stdout") as stream:
+            stream.write.side_effect = BrokenPipeError
+            bridge._send({"id": 1})
+        self.assertTrue(bridge.stopping.is_set())
+
+    def test_full_worker_set_rejects_before_start(self):
+        bridge = bbx_mcp._Bridge()
+        bridge._workers.add(Mock())
+        with (patch.object(bbx_mcp, "_MAX_CALLS", 1), patch.object(bridge, "_send") as send,
+              patch.object(bbx_mcp, "record_rejection", return_value="event")):
+            bridge.receive({"jsonrpc": "2.0", "id": 2, "method": "tools/call"})
+        result = send.call_args.args[0]["result"]
+        self.assertTrue(result["isError"])
+        self.assertEqual(json.loads(result["content"][0]["text"])["preflight_event_id"], "event")
+        self.assertFalse(bridge._active)
+
     def test_worker_joins_share_one_grace_deadline(self):
         bridge = bbx_mcp._Bridge()
         now = 100.0
@@ -79,7 +114,7 @@ class StdioMcpTests(unittest.TestCase):
         scratch = TemporaryDirectory(prefix="bbx-mcp-")
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name).resolve()
-        self.env = {**os.environ, "BBX_TEST_MARKERS": str(self.root)}
+        self.env = {**os.environ, "BBX_TEST_MARKERS": str(self.root), "BBX_LOG_DIR": str(self.root / "logs")}
         self.releases = self.root / "custom-releases"
         self.runtime_env = {**self.env, "BBX_RUNTIME_BIN": str(self.default_runtime)}
 
@@ -140,9 +175,9 @@ class StdioMcpTests(unittest.TestCase):
             })
             listed = session.receive()
             self.assertEqual(listed["id"], 2)
-            self.assertEqual(len(listed["result"]["tools"]), 14)
+            self.assertEqual(len(listed["result"]["tools"]), 15)
             self.assertEqual({tool["name"] for tool in listed["result"]["tools"]}, {
-                "bbx_branch", "bbx_delegate", "bbx_submit", "bbx_wait", "bbx_abort", "bbx_review", "bbx_exec", "bbx_merge_main", "bbx_status",
+                "bbx_branch", "bbx_delegate", "bbx_submit", "bbx_wait", "bbx_abort", "bbx_review", "bbx_exec", "bbx_consult", "bbx_merge_main", "bbx_status",
                 "bbx_merge_branch", "bbx_run", "bbx_land_batch", "bbx_update_spec", "bbx_reverify",
             })
             repo = str(self.root / "repo 'with quotes'")
@@ -155,6 +190,9 @@ class StdioMcpTests(unittest.TestCase):
                         "stdin": "", "snapshot": str(self.default_runtime)}
             self.assertEqual(text, json.dumps(expected) + "\n")
 
+            session.call("bbx_consult", 5, repo=repo, prompt_text=prompt)
+            data = json.loads(session.receive()["result"]["content"][0]["text"])
+            self.assertEqual(data["argv"], ["consult", f"--prompt-text={prompt}", "--", repo])
             large = "中" * 70_000
             session.call("bbx_exec", 4, repo=repo, prompt_text=large, sandbox="cow")
             response = session.receive()

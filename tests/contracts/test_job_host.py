@@ -1,6 +1,6 @@
 """Detached host launch, lease routing and raw CLI decoding at the OCC boundary."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import StringIO
 import json
@@ -14,11 +14,12 @@ from unittest.mock import create_autospec, patch
 
 from assembly import bbx_cli, bbx_job_host, container
 from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
-from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
+from contracts.cli.cli_contract import CONSULT_INLINE_TEXT_BYTES, MCP_CALL_TIMEOUT_SEC
+from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.guard_contract import RpcApprovalDecision
 from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import (
-    DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
+    CONSULT_ARCHIVE_DIR, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
 )
 from tests._support.fixtures import init_repo, ledger_rows
 from tests._support.runtime import RuntimeTestBase
@@ -76,6 +77,51 @@ class JobHostTests(RuntimeTestBase):
             for key, generation, sid in (("l1", 2, "one"), ("l2", 1, "two"))
         )
 
+    def test_consult_pins_exec_policy_and_archives_each_answer(self):
+        self.init_repo(self.repo)
+        self.enterContext(chdir(self.repo))
+        args = ("consult", str(self.repo), "--prompt-text", "check", "--multi-agent")
+        short = "x" * CONSULT_INLINE_TEXT_BYTES
+        long = "头" + short + "尾"
+        turns = [TurnResult(True, 0, raw_text=text) for text in (short, long)]
+        turns.append(TurnResult(False, 124, raw_text="稿", metrics={"idle_for_sec": 4}))
+        with patch.object(self.rt.runner, "run_turn", side_effect=turns) as run:
+            first = self._local_bbx(self.rt, *args)
+            second = self._local_bbx(self.rt, *args)
+            partial = self._local_bbx(self.rt, *args, expected_code=124)
+        req = run.call_args.args[0]
+        policy = resolve_role_turn_policy("exec")
+        self.assertEqual((req.sandbox, req.role, req.model, req.effort, req.multi_agent),
+                         ("readonly", "exec", policy.model, policy.effort, True))
+        self.assertEqual((req.instructions, req.output_schema, req.session_id), (None, None, None))
+        self.assertEqual(first["raw_text"], short)
+        self.assertFalse(first["raw_text_truncated"])
+        self.assertTrue(second["raw_text_truncated"])
+        self.assertRegex(second["raw_text"], r"(?s)^头.*elided.*尾$")
+        self.assertLessEqual(len(second["raw_text"].encode()), CONSULT_INLINE_TEXT_BYTES)
+        self.assertNotEqual(first["out"], second["out"])
+        path = Path(second["out"])
+        self.assertEqual(path.parent, self.home / ".cache" / CONSULT_ARCHIVE_DIR)
+        self.assertRegex(path.name, r"^consult_\d{8}_[0-9a-f]+\.md$")
+        self.assertEqual(path.read_text(), long)
+        self.assertTrue(partial["partial_out"].endswith(".md.partial"))
+        self.assertEqual(Path(partial["partial_out"]).read_text(), "稿")
+        self.assertEqual((partial["partial_output_bytes"], partial["idle_for_sec"]), (3, 4))
+
+    def test_bad_prompt_encoding_is_an_audited_input_error(self):
+        self.enterContext(chdir(self.repo))
+        prompt = self.tmp / "prompt"
+        prompt.write_bytes(b"\xff")
+        for command in ("exec", "consult"):
+            receipt = self._local_bbx(self.rt, command, str(self.repo), "--prompt", str(prompt), expected_code=2)
+            self.assertIn("UTF-8", receipt["error"])
+            self.assertTrue(receipt["preflight_event_id"])
+
+    def test_diag_fifo_cannot_block_launch(self):
+        os.mkfifo(self.log_dir / "job-host.stderr.log")
+        with bbx_job_host._open_diag_stderr(self.log_dir) as (stream, warning):
+            self.assertEqual((stream, warning), (subprocess.DEVNULL, "JOB_HOST_DIAG_UNAVAILABLE"))
+
     def test_exec_failure_preserves_final_and_success_retires_partial(self):
         self.init_repo(self.repo)
         out = self.tmp / "result"
@@ -113,13 +159,14 @@ class JobHostTests(RuntimeTestBase):
         self.occ.submit.assert_not_called()
         self.occ.update_spec.assert_not_called()
 
-    def test_broken_pipe_closes_stdout_without_reemitting_error(self):
-        with patch.object(sys, "stdout") as stream:
+    def test_broken_pipe_redirects_stdout_without_reemitting_error(self):
+        with patch.object(sys, "stdout") as stream, patch.object(os, "dup2") as redirect:
             stream.flush.side_effect = BrokenPipeError
-            stream.close.side_effect = BrokenPipeError
+            stream.fileno.return_value = 1
             self.assertEqual(bbx_cli.main(["invalid"], container=self.rt), 141)
             stream.write.assert_called_once()
-            stream.close.assert_called_once()
+            redirect.assert_called_once()
+            self.assertEqual(redirect.call_args.args[1], 1)
 
     def test_fresh_batch_launches_detached_once_and_replay_returns_tickets(self):
         slices = [

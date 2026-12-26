@@ -28,7 +28,7 @@ from boxes.codex_runner.home import (
     proxy_preflight,
 )
 from boxes.codex_runner.runner import _StartReport, _request, _result
-from boxes.codex_runner.transport import LineReader, UnixPoolTransport, check_cancelled, new_socket_path, remove_socket
+from boxes.codex_runner.transport import HeadTailBytesBuffer, LineReader, UnixPoolTransport, check_cancelled, new_socket_path, remove_socket
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
@@ -43,6 +43,16 @@ from tests.contracts._codex_runner_test_base import (
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_startup_diagnostics_keep_both_edges(self):
+        reader, writer = os.pipe()
+        diagnostics = HeadTailBytesBuffer(256)
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb", buffering=0) as source:
+            for chunk in (b"begin\n", b"x" * 4096, b"\nend"):
+                source.write(chunk)
+                diagnostics.drain(stream, float("inf"))
+        self.assertRegex(diagnostics.text(), r"(?s)^begin.*elided.*end$")
+        self.assertLessEqual(len(diagnostics.text().encode()), 256)
+
     def test_gc_retains_live_turn_under_cache_case_alias(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         cache = root / "Cache"
@@ -57,6 +67,8 @@ class OfflineRunnerTests(unittest.TestCase):
         stale = live.with_name(prefix + "stale")
         live.mkdir(parents=True)
         stale.mkdir()
+        (stale / "source.go").touch()
+        stale.chmod(0o555)
         with patch.object(runner, "_sandbox_liveness", return_value=((str(root), str(live)),)):
             runner.gc(apply=True)
         self.assertTrue(live.is_dir())
