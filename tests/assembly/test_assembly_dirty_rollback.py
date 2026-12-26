@@ -142,6 +142,12 @@ class DirtyRollbackTests(RuntimeTestBase):
         self.assertEqual((self.cfg / "pool-observer.json").stat().st_mode & 0o777, 0o600)
 
     def test_linked_lead_round_trip(self):
+        self._linked_lead_round_trip(case_alias=False)
+
+    def test_linked_lead_case_alias_round_trip(self):
+        self._linked_lead_round_trip(case_alias=True)
+
+    def _linked_lead_round_trip(self, *, case_alias):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -175,8 +181,10 @@ print(json.dumps(dict(event="result", result=result)))
                     snapshot = self.local("branch", str(primary), "--branch", branch, "--goal", "Lead",
                                           "--gate", "true", "--coordinator", "codex")
                     self.repo = Path(snapshot["child_wt"])
-                    alternate = self.repo.with_name(self.repo.name.swapcase())
-                    if alternate.exists() and alternate.samefile(self.repo):
+                    if case_alias:
+                        alternate = self.repo.with_name(self.repo.name.swapcase())
+                        if alternate == self.repo or not alternate.exists() or not alternate.samefile(self.repo):
+                            self.skipTest("Linked worktree has no case alias")
                         self.repo = alternate
                     args = ("--branch", branch, "--tier", "flash")
                     os.environ["SESSION"], os.environ["RECIPIENT"] = str(uuid4()), str(uuid4())
@@ -187,9 +195,13 @@ print(json.dumps(dict(event="result", result=result)))
 
                     if old_first:
                         self.assertEqual(self.cli("lead", *args, error=True)["code"], "LEAD_BLOCKED")
-                        self.assertEqual(current(self.repo), "LEAD_ALREADY_BOUND")
+                        if case_alias:
+                            self.assertEqual(current(self.repo), "LEAD_ALREADY_BOUND")
+                        else:
+                            self.assertEqual(current(primary), "LEAD_ALREADY_BOUND")
                         self.assertEqual(current(self.repo, *resume), "LEAD_BLOCKED")
-                        self.assertEqual(current(primary), "LEAD_ALREADY_BOUND")
+                        if case_alias:
+                            self.assertEqual(current(primary), "LEAD_ALREADY_BOUND")
                     else:
                         self.assertEqual(current(self.repo), "LEAD_BLOCKED")
                     self.assertEqual(self.cli("lead", *args, *resume, error=True)["code"], "LEAD_BLOCKED")
