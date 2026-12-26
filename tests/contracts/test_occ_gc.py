@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _jj_backend
 from boxes.worktree_occ._state import write_json
-from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR
+from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR, STATUS_RUNS_LIMIT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.primitives.runtime_env import resolve_canonical_path
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -345,6 +345,41 @@ class OccGcExam(OccTestBase):
         self.assertEqual(result["removed_graphs"], [str(graph)])
         self.assertFalse(journal.exists())
         self.assertFalse(legacy.exists())
+
+    def test_cleaned_unbound_run_archives_after_repository_rename(self):
+        run = self.init(self.engine, "one")
+        self.run_and_stage(self.engine, "one")
+        landed = self.engine.land_batch(self.repo, "batch")
+        self.approve_delivery(self.engine)
+        receipt = self.engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
+        cleaned = self.engine.gc(self.repo, apply=True, instance_ids=[receipt.instance_id])
+        self.assertTrue(cleaned["removed_clones"] and cleaned["removed_graphs"])
+        state = self.repo_state
+        self.assertFalse(Path(run["child_wt"]).exists())
+        (state.root / "workspace_id").unlink()
+        (state.workspace_root / ".bbx-workspace.json").unlink()
+        hot = state.subdir("runs") / "batch.json"
+        original = hot.read_bytes()
+        os.utime(hot, ns=(1, 1))
+        for number in range(STATUS_RUNS_LIMIT):
+            state.save_run(dict(state.run("batch"), run_id=f"recent{number}", slices={}, planned_slices=[]))
+        copy = shutil.copytree(self.repo, self.root / "copy")
+        residue = state.workspace_root / "batch/.recast-old"
+        residue.mkdir(parents=True)
+        denied = self.engine.gc(copy, apply=True)
+        self.assertTrue(denied["warnings"])
+        self.assertTrue(residue.exists())
+        self.assertTrue((copy / ".git/bbx/runs/batch.json").exists())
+        residue.rmdir()
+        self.repo = self.repo.rename(self.root / "renamed")
+        cold = self.repo_state.archive("runs") / hot.name
+        for apply in (False, True):
+            result = self.engine.gc(self.repo, apply=apply)
+            self.assertFalse(result["warnings"])
+            self.assertEqual(cold.exists(), apply)
+            self.assertFalse(any(state.workspace_root in Path(path).parents or Path(path) == state.workspace_root
+                                 for path in result["removed_directories"]))
+        self.assertEqual(cold.read_bytes(), original)
 
     def test_unbound_legacy_gc_distinguishes_copy_from_rename(self):
         with (patch.object(_jj_backend, "require_version"),

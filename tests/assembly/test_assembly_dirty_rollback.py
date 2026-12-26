@@ -297,6 +297,14 @@ print(json.dumps(dict(event="result", result=result)))
         self.assertEqual(json.loads(name.read_bytes()), {"run_id": run_id})
         archived = self.local("status", repo, run_id)["run"]
         self.assertEqual(archived["slices"][ticket["slice_id"]]["lease"]["state"], "ABORTED")
+        if (REPO_ROOT / ".git").exists():
+            self.paths(self.home)
+            for stable in STABLE_RELEASES:
+                self.publish("--rollback", stable)
+                self.assertEqual(self.cli("status", run_id)["run"], archived)
+                self.assertEqual(self.cli("submit", *args)["tickets"], [ticket])
+                self.assertEqual(self.cli("submit", *args[:-1], "Changed", error=True)["code"], "REQUEST_CONFLICT")
+                self.assertFalse(self.cli("gc")["children"])
         self.local("branch", repo, "--branch", branch, "--goal", "Next", "--gate", "true")
         replay = self.local("submit", repo, *args)
         self.assertTrue(replay["replayed"])

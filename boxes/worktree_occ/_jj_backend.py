@@ -13,6 +13,7 @@ from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import HEADS_PREFIX, JJ_SUBDIR, MIN_JJ_VERSION, BbxError
 
 from . import _git as g, _lease_state as leases, _records
+from ._git import worker_path
 from ._state import directory, read_json, sync_directory, write_json
 
 
@@ -33,10 +34,6 @@ def require_version():
     if not match or tuple(map(int, match.groups())) < MIN_JJ_VERSION:
         minimum = ".".join(map(str, MIN_JJ_VERSION))
         raise BbxError("worktree", "JJ_VERSION_UNSUPPORTED", f"Expected jj >= {minimum}, found {version!r}")
-
-
-def worker_path(state, run_id, sid):
-    return state.workspace_root / run_id / f"wt-{sid}"
 
 
 def physical_workspace_generation(item):

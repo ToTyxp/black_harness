@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import os
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -117,6 +118,16 @@ def for_parent(state, target):
     return tuple(lease for lease in effective_delegations(state) if lease.parent_branch == branch)
 
 
+def archived_binding(path, archive):
+    # Only the exact snapshot sealed by GC may be skipped. Atomic replacement
+    # (including branch name reuse by a rollback writer) invalidates the link.
+    try:
+        sealed = archive.lstat()
+        return stat.S_ISREG(sealed.st_mode) and os.path.samestat(sealed, path.lstat())
+    except FileNotFoundError:
+        return False
+
+
 def _deputy_bindings(state, target):
     # A retained sealed parent has no live deputies. Older stores can have
     # a live binding whose lease is only available by point lookup.
@@ -124,9 +135,13 @@ def _deputy_bindings(state, target):
         return
     if not read_instance(state, instance_path(state, target), unsealed_only=True):
         return
+    archive = state.archive(DELEGATION_BRANCHES_SUBDIR)
     pattern = target + DELEGATION_BRANCH_SEP + "*"
     for ref in g.line(state.common, "for-each-ref", "--format=%(refname)", "--", pattern).splitlines():
-        child = read_instance(state, instance_path(state, ref), unsealed_only=True)
+        path = instance_path(state, ref)
+        if archived_binding(path, archive / path.name):
+            continue
+        child = read_instance(state, path, unsealed_only=True)
         if child and child.lease:
             yield child.lease
 

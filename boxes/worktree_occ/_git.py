@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 from io import BytesIO
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import re
@@ -15,7 +15,8 @@ from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
 from contracts.primitives.source_metrics import hotspot_paths
 from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path
 from vocab import (
-    CHILD_WORKTREES_DIR, DELEGATION_WORKTREES_DIR, MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid,
+    CHILD_WORKTREES_DIR, DELEGATION_WORKTREES_DIR, MAIN_REF, RUN_LOCKS_SUBDIR, BbxError, WORKTREE_ROOT_PREFIX,
+    is_ordinary_branch, parse_commit_oid, parse_run_id, parse_slice_id,
 )
 from vocab.protocol import WORKSPACE_BINDING_FILE, WORKSPACE_ID_FILE
 
@@ -140,6 +141,54 @@ def _workspace_id(common):
         raise BbxError("state", "BAD_STATE_RECORD", str(path)) from exc
 
 
+def child_path(state, target):
+    root = state.workspace_root / CHILD_WORKTREES_DIR
+    if not is_ordinary_branch(target):
+        root /= DELEGATION_WORKTREES_DIR
+    key = sha256(os.fsencode(target)).hexdigest()[:16]
+    stem = target.rsplit("/", 1)[-1][:48]
+    return root / f"{stem}-{key}"
+
+
+def worker_path(state, run_id, sid):
+    return state.workspace_root / run_id / f"wt-{sid}"
+
+
+def _relocate_worker(previous, state, rid, sid, item):
+    old = worker_path(previous, rid, sid)
+    if item["slice_id"] != sid or item["wt_real"] != str(old):
+        raise BbxError("state", "WORKER_PATH_DENY", item["wt_real"])
+    new = worker_path(state, rid, sid)
+    item["wt_real"] = str(new)
+    for pending in (item.get("pending_rebase"), item.get("pending_recast")):
+        if pending and pending["archive"] and Path(pending["archive"]).parent == old.parent:
+            pending["archive"] = str(new.parent / Path(pending["archive"]).name)
+
+
+def _relocate_runs(state, old_common):
+    previous = State(state.common, Path(old_common).parent.parent / state.workspace_root.name)
+    if previous.workspace_root == state.workspace_root:
+        return
+    # Only rebase exact managed paths. Other hashes require separate ownership proof.
+    for mtime, run in state.iter_runs_with_mtime():
+        rid = parse_run_id(run["run_id"])
+        target = run["target_ref"]
+        if run["child_wt"] != str(child_path(previous, target)):
+            continue
+        with state.run_lock(rid), ExitStack() as locks:
+            for sid in sorted(run["slices"]):
+                locks.enter_context(state.slice_lock(rid, parse_slice_id(sid)))
+            if run != state.run(rid):
+                raise BbxError("state", "RUN_CHANGED", rid)
+            run["child_wt"] = str(child_path(state, target))
+            for sid, item in run["slices"].items():
+                _relocate_worker(previous, state, rid, sid, item)
+            # Relocation neither promotes archived runs nor changes the recent window.
+            path = state.record_path(RUN_LOCKS_SUBDIR, rid)
+            write_json(path, run)
+            os.utime(path, ns=(path.stat().st_atime_ns, mtime), follow_symlinks=False)
+
+
 def _repair_worktrees(repo, state):
     children = directory(state.workspace_root / CHILD_WORKTREES_DIR)
     for parent in (children, directory(children / DELEGATION_WORKTREES_DIR)):
@@ -229,6 +278,7 @@ def ensure_workspace_identity(repo, state):
             check_workspace_binding(state, key)
     elif record != expected:
         _repair_worktrees(repo, state)
+        _relocate_runs(state, record["common_git"])
         write_json(path, expected)
 
 

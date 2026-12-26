@@ -257,12 +257,74 @@ class ArchivedLeaseExam(LeaseKernelBase):
             self.assertEqual(sealed.active_delegation_scopes, ())
             self.assertLess(decode.call_count, STATUS_RUNS_LIMIT)
         self.assertEqual(_records.lookup(state, child + "1999").state, "ABSORBED")
-        # Reusing the parent name leaves its old deputy ref and checkout intact.
-        with patch.object(_records, "read_delegation", wraps=_records.read_delegation) as read:
-            self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Next"), reset=True)
+
+    def test_reopened_parent_skips_retained_deputy_snapshots(self):
+        retained = []
+        for number in range(6):
+            opened = self.engine.open_delegation(self.repo, branch="delivery", deputy_id=f"old{number}",
+                                                 goal="Old", gate=DEFAULT_VERIFY_CMD, allow=["src/**"])
+            self.engine.merge_branch(self.repo, opened["child_branch"], self.base)
+            retained.append(opened)
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base)
+        self.engine.gc(self.repo, apply=True)
+        state = self.repo_state
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Next"), reset=True)
+        self.engine.open_delegation(self.repo, branch="delivery", deputy_id="new", goal="New",
+                                    gate=DEFAULT_VERIFY_CMD, allow=["live/**"])
+        for old in retained:
+            child = _records.child_ref(old["child_branch"])
+            self.assertEqual(_git.ref_oid(self.repo, child), self.base)
+            self.assertTrue(Path(old["child_wt"]).is_dir())
+            self.assertEqual(_records.lookup(state, child).state, "ABSORBED")
+        with patch.object(json, "loads", wraps=json.loads) as decode:
             reopened = self.engine.resolve_child_worktree(self.repo, "delivery")
-            self.assertEqual(reopened.active_delegation_scopes, ())
-            self.assertNotIn(opened["delegation_id"], [call.args[1] for call in read.call_args_list])
+            self.assertEqual(reopened.active_delegation_scopes, (("live/**",),))
+            self.assertLessEqual(decode.call_count, 6)
+        # An atomic replacement cannot inherit the previous snapshot's seal.
+        path = _records.instance_path(state, child)
+        archived = state.archive("delegation_branches") / path.name
+        self.assertTrue(path.samefile(archived))
+        write_json(path, read_json(path))
+        self.assertFalse(_records.archived_binding(path, archived))
+        self.engine.gc(self.repo, apply=True)
+        self.assertTrue(path.samefile(archived))
+
+    def test_move_with_submitted_workers_and_interrupted_landing(self):
+        retired, = self.submit("retired", spec("retired")).tickets
+        self.abort(retired.lease_id)
+        state = self.repo_state
+        hot = state.subdir("runs") / f"{retired.run_id}.json"
+        cold = hot.rename(state.archive("runs", create=True) / hot.name)
+        archived_at = cold.stat().st_mtime_ns
+        first, second = self.submit("move", spec("one"), spec("two")).tickets
+        for ticket in (first, second):
+            self.job(ticket.lease_id)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.wait(first.lease_id)
+        old = self.root
+        moved = old.rename(old.with_name(old.name + "-moved"))
+        self.addCleanup(moved.rename, old)
+        self.repo = moved / self.repo.name
+        state = self.repo_state
+        path = state.subdir("runs") / f"{first.run_id}.json"
+        before = path.read_bytes()
+        self.engine.status(self.repo)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+        self.assertEqual(self.wait(second.lease_id)["state"], "ABSORBED")
+        run = state.run(first.run_id)
+        child = moved / self.child.relative_to(old)
+        self.assertEqual(run["child_wt"], str(child))
+        archived = state.archive("runs") / cold.name
+        self.assertEqual(archived.stat().st_mtime_ns, archived_at)
+        self.assertEqual(read_json(archived)["child_wt"], str(child))
+        self.assertFalse((path.parent / cold.name).exists())
+        for sid, item in run["slices"].items():
+            self.assertEqual((child / f"src/{sid}.txt").read_text(), f"{sid}\n")
+            worker = jj.inspect_worker(state, run, item, None)
+            self.assertEqual(str(worker), item["wt_real"])
+        self.assertFalse(self.engine.gc(self.repo)["warnings"])
 
     @patch.object(jj, "require_version")
     def test_gc_archives_sealed_requests_outside_the_hot_window(self, _version):

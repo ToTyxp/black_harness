@@ -3,7 +3,6 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict
-from hashlib import sha256
 import os
 from uuid import uuid4
 
@@ -12,11 +11,12 @@ from contracts.ports.worktree_contract import (
 )
 from contracts.primitives.path_rules import repo_path
 from vocab import (
-    BbxError, CHILD_WORKTREES_DIR, DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, INSTANCES_SUBDIR,
+    BbxError, CHILD_WORKTREES_DIR, DELEGATION_BRANCHES_SUBDIR, INSTANCES_SUBDIR,
     is_ordinary_branch, short_branch_name,
 )
 
 from . import _git as g, _records
+from ._git import child_path
 from ._records import _DELEGATION_FIELDS, instance_path as _instance_path
 from ._state import directory, read_json, scan, sync_directory, write_json
 
@@ -233,15 +233,6 @@ def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=No
                                    child_wt=str(child_path(state, snapshot.target_ref)))
     path = _instance_path(state, snapshot.target_ref, create=True)
     write_json(path, record)
-
-
-def child_path(state, target):
-    root = state.workspace_root / CHILD_WORKTREES_DIR
-    if not is_ordinary_branch(target):
-        root /= DELEGATION_WORKTREES_DIR
-    key = sha256(os.fsencode(target)).hexdigest()[:16]
-    stem = target.rsplit("/", 1)[-1][:48]
-    return root / f"{stem}-{key}"
 
 
 def registered_child(repo, state, target):

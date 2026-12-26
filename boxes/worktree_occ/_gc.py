@@ -16,7 +16,7 @@ from vocab import (
     DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, LEASES_SUBDIR, MERGES_SUBDIR, POLICY_LOCK_FILE,
     DELEGATIONS_SUBDIR, RUN_LOCKS_SUBDIR, WORKTREE_ROOT_PREFIX, SLICE_LOCKS_SUBDIR, parse_run_id, parse_slice_id,
 )
-from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR
+from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR, WORKSPACE_BINDING_FILE
 
 from . import _candidate_tree, _delegations, _journals, _landing, _snapshots, _git as g
 from . import _jj_backend as jj, _lease_state as leases, _records
@@ -243,25 +243,40 @@ def _imported_heads(item):
     return heads
 
 
-def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, legacy=False):
+def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, legacy=False, owned=True):
     rid = parse_run_id(run["run_id"])
     identity = run["instance_id"]
     stable = eligible and not run["pending_landing"] and all(map(_stable, run["slices"].values()))
     merged_run = merge is not None and rid in merge["run_ids"]
-    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply, legacy)
+    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply and owned, legacy)
     if clean is None:
         stable = False
         clean = {}
     cleared = stable and len(clean) == len(run["slices"])
+    # A missing legacy workspace can settle a run, but cannot authorize ref deletion.
+    disposable = stable and owned
     for sid, item in run["slices"].items():
-        disposed = stable and (sid in clean or (merged_run and _disposed(run, sid, merge)))
+        disposed = disposable and (sid in clean or (merged_run and _disposed(run, sid, merge)))
         owners[g.staged_ref(rid, sid)] = identity, (item["staged_oid"],), disposed
         owners[g.imported_ref(rid, sid)] = identity, _imported_heads(item), disposed
-    owners[_landing.prepared_ref(run)] = identity, (_landing.prepared_oid(run),), stable and (cleared or bool(merge))
-    if cleared and merged_run:
+    owners[_landing.prepared_ref(run)] = identity, (_landing.prepared_oid(run),), disposable and (cleared or bool(merge))
+    if owned and cleared and merged_run:
         for path in _dirs(state.workspace_root / rid, ".recast-*"):
             _path(out, "archives", path, True, apply)
     return cleared
+
+
+def _legacy_absent(state, legacy, run, child):
+    """Absence permits accounting only. Never add this root to the deletion inventory."""
+    rid = parse_run_id(run["run_id"])
+    for path in (legacy.workspace_root / WORKSPACE_BINDING_FILE, child, jj._graph(legacy, run),
+                 jj._graph(state, run), jj._journal(state, run), state.workspace_root / rid):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return not any(scan(directory(legacy.workspace_root / rid)))
 
 
 def _batch_state(state, run, batches):
@@ -273,15 +288,18 @@ def _batch_state(state, run, batches):
             raise BbxError("gc", "WORKER_PATH_DENY", str(raw))
         roots.add(resolve_canonical_path(root))
     if not roots or roots == {state.workspace_root}:
-        return state
+        return state, True
     root = next(iter(roots))
     key = root.name.removeprefix(WORKTREE_ROOT_PREFIX)
     if (len(roots) != 1 or root.parent != state.workspace_root.parent or key == root.name
             or not re.fullmatch("[0-9a-f]{16}", key)):
         raise BbxError("gc", "WORKER_PATH_DENY", str(root))
     legacy = next((local for local in batches if local.workspace_root == root), State(state.common, root))
-    g.check_workspace_binding(legacy, key, legacy_child=_snapshots.child_path(legacy, run["target_ref"]))
-    return legacy
+    child = _snapshots.child_path(legacy, run["target_ref"])
+    if _legacy_absent(state, legacy, run, child):
+        return legacy, False
+    g.check_workspace_binding(legacy, key, legacy_child=child)
+    return legacy, True
 
 
 def _collect_graphs(batches, runs, fence, out, eligible, apply):
@@ -481,16 +499,38 @@ def _archive_run(state, run):
         _move_cold(state, RUN_LOCKS_SUBDIR, rid)
 
 
-def _archive(state, eligible, sealed, delegations):
+def _archive_bindings(state, snapshots, settled):
+    # Retain the canonical name for rollback readers and their GC. A hard link
+    # pins the immutable version without introducing another snapshot writer.
+    root = state.subdir(DELEGATION_BRANCHES_SUBDIR)
+    archive = state.archive(DELEGATION_BRANCHES_SUBDIR)
+    for path in scan(archive, "*.json"):
+        if not _records.archived_binding(root / path.name, path):
+            path.unlink()
+            sync_directory(archive)
+    for snapshot in snapshots:
+        if snapshot.merged_verified_sha and snapshot.contract.delegation_id in settled:
+            source = _records.instance_path(state, snapshot.target_ref)
+            dest = state.archive(DELEGATION_BRANCHES_SUBDIR, create=True) / source.name
+            if not _records.archived_binding(source, dest):
+                os.link(source, dest, follow_symlinks=False)
+                sync_directory(dest.parent)
+
+
+def _archive(state, eligible, sealed, delegations, snapshots):
     hot = sorted(state.iter_records_with_mtime(RUN_LOCKS_SUBDIR),
                  key=lambda row: (row[0], row[1]["run_id"]), reverse=True)
     for _, run in hot[STATUS_RUNS_LIMIT:]:
         if run["instance_id"] in eligible:
             _archive_run(state, run)
+    settled = set()
     for lease in delegations:
-        if (lease.state != "ACTIVE" and lease.parent_instance_id in sealed and lease.child_instance_id in sealed
-                and _records.delegation_path(state, lease.delegation_id).parent == state.subdir(DELEGATIONS_SUBDIR)):
+        if lease.state == "ACTIVE" or lease.parent_instance_id not in sealed or lease.child_instance_id not in sealed:
+            continue
+        if _records.delegation_path(state, lease.delegation_id).parent == state.subdir(DELEGATIONS_SUBDIR):
             _move_cold(state, DELEGATIONS_SUBDIR, lease.delegation_id)
+        settled.add(lease.delegation_id)
+    _archive_bindings(state, snapshots, settled)
 
 
 def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
@@ -519,12 +559,14 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
         groups[key].append(run)
         eligible = key not in active
         try:
-            local = _batch_state(state, run, batches)
-            batches.setdefault(local, {})[run["run_id"]] = key
+            local, owned = _batch_state(state, run, batches)
+            if owned:
+                batches.setdefault(local, {})[run["run_id"]] = key
         except (OSError, ValueError, BbxError) as exc:
             out["warnings"].append({"run_id": run["run_id"], "detail": str(exc)})
-            local, eligible = state, False
-        if _batch(repo, local, run, fence, out, eligible, merged.get(key), apply, owners, legacy=local is not state):
+            local, eligible, owned = state, False, False
+        if _batch(repo, local, run, fence, out, eligible, merged.get(key), apply, owners,
+                  legacy=local is not state, owned=owned):
             settled.add(run["run_id"])
     cleared = {key for key, group in groups.items() if all(r["run_id"] in settled for r in group)}
     changed = _graphs(repo, state, groups, cleared, before, fence, out, apply, batches)
@@ -547,7 +589,7 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
         retained = {owners[row["ref"]][0] for row in out["refs"]
                     if row["ref"] in owners and not row["reclaimable"]}
         sealed = set(out["sealed_instances"])
-        _archive(state, cleared.intersection(sealed) - retained, sealed, delegations)
+        _archive(state, cleared.intersection(sealed) - retained, sealed, delegations, snapshots)
     _residue(state, runs, settled, files, selected, active, out, apply)
 
 
