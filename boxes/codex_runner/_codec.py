@@ -8,6 +8,7 @@ from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.runner_contract import TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA, parse_deliverables
 from contracts.primitives.json_strict import loads_strict
+from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from .wire import valid_lease
@@ -33,12 +34,13 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Codex turn timeout must be finite and greater than zero")
     if not isinstance(req.prompt, str) or (req.instructions is not None and not isinstance(req.instructions, str)):
         raise ValueError("Codex prompt and instructions must be text")
-    cwd, repo = Path(req.cwd).resolve(strict=True), Path(req.repo).resolve(strict=True)
+    cwd, repo = resolve_canonical_path(req.cwd), resolve_canonical_path(req.repo)
     if not cwd.is_dir() or not repo.is_dir():
         raise ValueError("Codex requires working and repository directories")
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
-        "role": req.role, "graph_dir": str(Path(req.graph_dir).resolve(strict=True)) if req.graph_dir else None,
+        "role": req.role,
+        "graph_dir": str(resolve_canonical_path(Path(req.graph_dir).resolve(strict=True))) if req.graph_dir else None,
         "model": policy.model,
         "lease_id": req.lease_id, "generation": req.generation,
         "effort": policy.effort,

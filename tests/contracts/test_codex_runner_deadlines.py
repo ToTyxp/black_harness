@@ -1,5 +1,6 @@
 """Runner deadlines and retryable app-server interruption contracts."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
@@ -10,13 +11,49 @@ from unittest.mock import patch
 from boxes.codex_runner._admission import budget_deadline_expired
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.turn import Turn
-from contracts.policies.model_policy import get_pool_policy
+from contracts.policies.model_policy import EffortTurnTimeout, get_pool_policy
 from contracts.ports.guard_contract import RpcApprovalDecision
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
 class RunnerDeadlineTests(LiveRunnerTestBase):
+    def test_partial_output_and_effort_deadlines(self):
+        with (patch("boxes.codex_runner.turn.resolve_turn_timeouts", return_value=EffortTurnTimeout(.2, .6)) as limits,
+              patch("boxes.codex_runner.turn.IDLE_TIMEOUT_SEC", 1),
+              patch("boxes.codex_runner.turn.OVERTIME_IDLE_TIMEOUT_SEC", .4)):
+            for prompt, minimum, maximum in (("Idle turn", .2, .35), ("Partial", .4, .7)):
+                result = self.runner.run_turn(replace(self.request, prompt=prompt, effort="high", timeout_sec=None))
+                self.assertEqual((result.exit_code, result.reason), (124, "turn_timeout"))
+                self.assertGreaterEqual(result.metrics["elapsed_sec"], minimum)
+                self.assertLess(result.metrics["elapsed_sec"], maximum)
+            limits.assert_called_with("exec", "high")
+            self.assertEqual(result.raw_text, "你好!")
+            self.assertEqual(result.metrics["partial_output_bytes"], 7)
+            self.assertGreaterEqual(result.metrics["idle_for_sec"], .39)
+
+    def test_workspace_progress_extends_only_to_hard_limit(self):
+        async def edit_then_stall(turn):
+            (self.cwd / "edited").write_text("progress")
+            await asyncio.Event().wait()
+
+        with (patch.object(Turn, "_run_with_tiers", edit_then_stall),
+              patch("boxes.codex_runner.turn.resolve_turn_timeouts", return_value=EffortTurnTimeout(.1, .3)),
+              patch("boxes.codex_runner.turn.IDLE_TIMEOUT_SEC", 1),
+              patch("boxes.codex_runner.turn.OVERTIME_IDLE_TIMEOUT_SEC", .5)):
+            result = self.runner.run_turn(replace(self.request, sandbox="cow"))
+        self.assertEqual(result.exit_code, 124)
+        self.assertGreaterEqual(result.metrics["elapsed_sec"], .29)
+        self.assertLess(result.metrics["elapsed_sec"], .5)
+
+    def test_idle_does_not_override_explicit_timeout(self):
+        with patch("boxes.codex_runner.turn.IDLE_TIMEOUT_SEC", .15):
+            idle = self.runner.run_turn(replace(self.request, prompt="Idle turn"))
+            self.assertEqual(idle.exit_code, 124)
+            self.assertLess(idle.metrics["elapsed_sec"], .3)
+            fixed = self.runner.run_turn(replace(self.request, prompt="Idle turn", timeout_sec=.3))
+            self.assertGreaterEqual(fixed.metrics["elapsed_sec"], .29)
+
     def test_deadline_boundary_and_invalid_values(self):
         self.assertFalse(budget_deadline_expired(None))
         self.assertFalse(budget_deadline_expired(BudgetEnvelope()))
@@ -140,7 +177,9 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         self.assertEqual({entry["turnId"] for entry in self.log("turn/interrupt")}, {entry["turnId"] for entry in starts})
 
     def test_deadline_and_app_server_eof_are_reported_during_a_blocked_approval(self) -> None:
+        self.enterContext(patch("boxes.codex_runner.turn.IDLE_TIMEOUT_SEC", .2))
         for prompt, timeout, status, reason in (
+            ("Hold approval", None, 124, "turn_timeout"),
             ("Hold approval", 0.25, 124, "turn_timeout"),
             ("Close during approval", 2, 75, "app_server_error"),
         ):
@@ -159,6 +198,8 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
                         self.assertTrue(ready.wait(5))
                         result = task.result(1)
                         self.assertEqual((result.ok, result.exit_code, result.reason), (False, status, reason))
+                        self.assertEqual(result.raw_text, "draft")
+                        self.assertEqual(result.metrics["partial_output_bytes"], 5)
                     finally:
                         release.set()
                 self.wait_idle(runner)

@@ -223,6 +223,10 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
                      "reasoningOutputTokens": 0, "totalTokens": 120}
             notice("thread/tokenUsage/updated", threadId=tid, turnId=turn_id, tokenUsage={"last": usage, "total": usage})
         item_completed({"type": "agentMessage", "id": "msg-1", "text": out_text})
+        if "SCHEMA_ITEMS" in prompt_text:
+            item_completed({"type": "fileChange", "id": "edit", "status": "completed",
+                            "changes": [{"path": "example", "kind": {"type": "update"}, "diff": "+line"}]})
+            item_completed({"type": "agentMessage", "id": "side", "text": "background", "delivery": "async"})
         complete("completed")
     except Exception as exc:
         complete("failed", str(exc))

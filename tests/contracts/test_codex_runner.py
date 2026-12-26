@@ -421,7 +421,10 @@ class OfflineRunnerTests(unittest.TestCase):
             local_bin.parent.mkdir(parents=True)
             local_bin.symlink_to(pkg_bin)
             config = root / "runtime"
-            with patch.dict(os.environ, {"CODEX_HOME": str(source)}):
+            skill = root / ".agents/skills/example/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.touch()
+            with patch.dict(os.environ, {"CODEX_HOME": str(source), "HOME": str(root)}):
                 policy = sandbox_policy(TurnSandboxRequest(
                     "exec", "readonly", str(root), str(root), codex_home=str(source), config_dir=str(config),
                 ))
@@ -433,6 +436,9 @@ class OfflineRunnerTests(unittest.TestCase):
                 )
             settings = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
             self.assertEqual(settings["default_permissions"], "bbx_readonly")
+            self.assertEqual(settings["skills"]["config"], [{"path": str(skill), "enabled": False}])
+            self.assertEqual(settings["features"], dict.fromkeys(
+                ("system_proxy_fallback", "plugins", "remote_plugin", "apps"), False))
             self.assertEqual(settings["shell_environment_policy"]["set"]["GIT_OPTIONAL_LOCKS"], "0")
             self.assertEqual(settings["agents"], {"max_threads": 12, "max_depth": 1})
             self.assertIsNone(inherited_effort(home))
@@ -470,7 +476,7 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.started = asyncio.Queue()
         self.release = {}
 
-        async def execute(turn, deadline):
+        async def execute(turn):
             name = turn.request["prompt"]
             self.started.put_nowait(name)
             await self.release[name].wait()
@@ -934,7 +940,7 @@ class RunnerPoolTests(LiveRunnerTestBase):
 
         start, = self.log("start")
         self.assertIn("app-server", start["argv"])
-        self.assertIn("system_proxy_fallback", start["argv"])
+        self.assertNotIn("--disable", start["argv"])
         home = self.config / "codex-home"
         self.assertEqual((start["home"], start["cwd"]), (str(home), str(home)))
         if self.auth_readable:

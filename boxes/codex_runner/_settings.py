@@ -1,6 +1,9 @@
 """Frozen app-server thread parameters and sandbox checks."""
 
+from pathlib import Path
+
 from contracts.ports.guard_contract import TurnSandboxPolicy
+from contracts.primitives.runtime_env import resolve_canonical_path
 
 
 DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report the outcome accurately."
@@ -48,8 +51,11 @@ def _check_sandbox(sandbox: object, policy: TurnSandboxPolicy) -> None:
     # Codex implies cwd and can list explicitly writable children (e.g. .git) separately.
     if (sandbox.get("type") != "workspaceWrite" or sandbox.get("excludeSlashTmp") is not True
             or sandbox.get("excludeTmpdirEnvVar") is not True or not isinstance(roots, list)
-            or not policy.turn_tmp or policy.turn_tmp not in roots
-            or any(not isinstance(root, str) or policy.filesystem.get(root) != "write" for root in roots)):
+            or not policy.turn_tmp or any(not isinstance(root, str) or not Path(root).is_absolute() for root in roots)):
+        raise SandboxMismatch("Invalid Codex workspace sandbox")
+    actual = {resolve_canonical_path(root) for root in roots}
+    allowed = {resolve_canonical_path(root) for root, mode in policy.filesystem.items() if mode == "write"}
+    if resolve_canonical_path(policy.turn_tmp) not in actual or not actual <= allowed:
         raise SandboxMismatch("Codex workspace sandbox does not match the frozen writable roots")
 
 
@@ -63,7 +69,10 @@ def _check_security(settings: dict, policy: TurnSandboxPolicy, *, opening: bool 
             profile = profile.get("id")
         if profile != policy.profile_name:
             raise SandboxMismatch("Codex activePermissionProfile does not match the frozen turn profile")
-    if "cwd" in settings and settings["cwd"] != policy.cwd:
+    if "cwd" in settings and (
+        not isinstance(settings["cwd"], str) or not Path(settings["cwd"]).is_absolute()
+        or resolve_canonical_path(settings["cwd"]) != resolve_canonical_path(policy.cwd)
+    ):
         raise SandboxMismatch("Codex thread does not match the requested working directory")
     if opening or "sandbox" in settings:
         _check_sandbox(settings.get("sandbox"), policy)

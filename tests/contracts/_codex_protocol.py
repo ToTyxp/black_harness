@@ -112,7 +112,7 @@ async def exchange(case: unittest.TestCase, home):
         cwd = str(home)
         policy = sandbox_policy(TurnSandboxRequest("exec", "readonly", cwd, cwd, profile_name="bbx_schema"))
         sid = None
-        for prompt in ("METERED", "TIER_RETRY"):
+        for prompt in ("METERED SCHEMA_ITEMS", "TIER_RETRY"):
             request = {
                 "role": "exec", "sandbox": "readonly", "cwd": cwd, "repo": cwd,
                 "sandbox_policy": policy.to_dict(), "session_id": sid, "instructions": "",
@@ -124,6 +124,7 @@ async def exchange(case: unittest.TestCase, home):
             if sid is None:
                 case.assertEqual(result["status"], 0, result)
                 case.assertEqual(result["final"], "READONLY_EXEC_OK")
+                case.assertEqual(result["metrics"]["last_tool_kind"], "fileChange")
                 case.assertEqual(result["metrics"]["input_tokens"], 100)
                 case.assertEqual(result["metrics"]["subagent_spawns"], 1)
                 sid = result["session_id"]

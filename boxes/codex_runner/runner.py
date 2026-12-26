@@ -19,7 +19,8 @@ from contracts.ports.runner_contract import (
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
 )
 from contracts.primitives.runtime_env import (
-    expand_host_path, resolve_cache_dir, resolve_codex_home, runtime_dirs, sandbox_prefix, verify_current_snapshot,
+    expand_host_path, resolve_cache_dir, resolve_canonical_path, resolve_codex_home, runtime_dirs,
+    sandbox_prefix, verify_current_snapshot,
 )
 from vocab.errors import BbxError
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
@@ -407,7 +408,7 @@ class CodexRunner:
         token = sandbox_prefix("turn", self.config_dir).removeprefix("turn-") + secrets.token_hex(16)
         temporary = None
         if get_guard_policy().sandboxes[turn["sandbox"]].private_tmp:
-            temporary = str(expand_host_path(self.turn_tmp_root).resolve() / f"turn-{token}")
+            temporary = str(resolve_canonical_path(self.turn_tmp_root) / f"turn-{token}")
         request = TurnSandboxRequest(
             role=turn["role"], sandbox=turn["sandbox"], cwd=turn["cwd"], repo=turn["repo"],
             config_dir=str(self.config_dir), graph_dir=turn["graph_dir"], turn_tmp=temporary,

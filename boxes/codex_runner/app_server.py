@@ -50,7 +50,7 @@ def turn_id(params: dict) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-TERMINAL = ("completed", "failed", "interrupted")
+TERMINAL = ("completed", "failed", "interrupted", "turn_aborted")
 
 
 def _covers_dispatches(exclusions: list[frozenset[str]], terminals: list[str]) -> bool:
@@ -159,8 +159,6 @@ class AppServer:
             (self.config / "app-server.json").unlink(missing_ok=True)
             self.process = await asyncio.create_subprocess_exec(
                 codex, "--no-daemon", "app-server", "--stdio",
-                "--disable", "system_proxy_fallback", "--disable", "plugins",
-                "--disable", "remote_plugin", "--disable", "apps",
                 start_new_session=True, pass_fds=(fd,),
                 cwd=home, env=child_environment(home, proxy), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MESSAGE_LIMIT,

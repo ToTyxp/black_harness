@@ -5,11 +5,15 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import asdict
 import math
+import os
 from pathlib import Path
 import time
 
 from contracts.ports.guard_contract import TurnSandboxPolicy
-from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, DEFAULT_TURN_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
+from contracts.policies.model_policy import (
+    DEFAULT_SERVICE_TIER_PREFERENCE, IDLE_TIMEOUT_SEC, OVERTIME_IDLE_TIMEOUT_SEC,
+    WORKER_REASONING_EFFORTS, resolve_turn_timeouts,
+)
 from contracts.ports.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, LiveTurnPublic, PoolBinding,
 )
@@ -29,6 +33,24 @@ from .model_tiers import (
     was_service_tier_silently_dropped as was_service_tier_silently_dropped,
 )
 from .wire import APPROVAL_METHODS
+
+
+_TAIL_BYTES = 16384
+_MAX_PERIOD = 256
+_MAX_IDENTICAL_SUCCESSES = 8
+
+
+def _fingerprint(cwd: str) -> dict | None:
+    """Sample top-level entries without following links or walking the tree."""
+    try:
+        sample = {}
+        with os.scandir(cwd) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                sample[entry.name] = (info.st_mtime_ns, info.st_size)
+        return sample
+    except OSError:
+        return None
 
 
 class BudgetRejected(ValueError):
@@ -110,10 +132,16 @@ class Turn:
             sandbox=request.get("sandbox"),
             policy_id=self.policy.policy_id,
         )
-        self.command_failures = self.approval_denials = 0
-        self.last_failed_command = None
-        self.completed_commands = set()
-        self.deltas = {}
+        self.command_repeats = self.approval_denials = 0
+        self.last_command = None
+        self.last_liveness = self.usage.started
+        self.progress = False
+        self.idle_limit = None
+        self.soft_deadline = None
+        self.message_meta = {}
+        self.tail = bytearray()
+        self.completed_steps = set()
+        self.deltas: list[tuple[str, str]] = []
         self.final = ""
 
     def _mark_tier_unsupported(self, tier: str | None) -> None:
@@ -166,7 +194,7 @@ class Turn:
         self._check_effort(effort)
         params["effort"] = effort
 
-    async def _start_and_run_turn(self, service_tier: str | None, deadline: float) -> dict:
+    async def _start_and_run_turn(self, service_tier: str | None) -> dict:
         params = self._turn_start_params(service_tier)
         self._check_budget(params)
         if self.budget and self.attempt_id in self.started_attempt_ids:
@@ -179,7 +207,7 @@ class Turn:
             if self.attempt_id in self.started_attempt_ids:
                 raise BudgetRejected("Attempt reservation reused")
             self._check_budget(params)
-        if time.monotonic() >= deadline:
+        if self._expired():
             raise TimeoutError
         self.usage.requested_tier = service_tier
         self.previous_turns = self.route.active | self.route.completed
@@ -208,7 +236,7 @@ class Turn:
         self._check_settings(response)
         if isinstance(response.get("turn"), dict):
             self._check_settings(response["turn"])
-        return await self.events(deadline)
+        return await self.events()
 
     def _observed_ids(self) -> set[str]:
         observed = (self.route.active | self.route.completed) - self.previous_turns
@@ -238,25 +266,78 @@ class Turn:
         return {**row, "pool_instance_id": self.pool_instance_id, **usage}
 
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
+        final = self.final
+        metrics = self.usage.snapshot()
+        if status:
+            if not final:
+                final = "".join(text for key, text in self.deltas if self._eligible(key))
+            metrics["partial_output_bytes"] = len(final.encode())
+            metrics["idle_for_sec"] = max(0.0, time.monotonic() - self.last_liveness)
         return {
             "status": status, "reason": reason, "detail": detail, "session_id": self.sid,
             "pool_instance_id": self.pool_instance_id, "turn_id": self.turn_id, "pool_exited": self.pool_exited,
             "started_attempt_ids": self.started_attempt_ids,
             "start_unknown": self.start_unknown,
-            "final": self.final, "metrics": self.usage.snapshot(),
+            "final": final, "metrics": metrics,
         }
 
+    def _heartbeat(self, *, progress: bool = True) -> None:
+        self.progress |= progress
+        self.last_liveness = time.monotonic()
+        if self.idle_limit is not None:
+            self._arm_timeout()
+
+    def _arm_timeout(self) -> None:
+        self.deadline = min(self.hard_deadline, self.last_liveness + self.idle_limit)
+        self.timer.reschedule(asyncio.get_running_loop().time() + self.deadline - time.monotonic())
+
+    def _expired(self) -> bool:
+        # A busy queue can drain synchronously without yielding to scheduled timers.
+        if self.soft_deadline is not None and time.monotonic() >= self.soft_deadline:
+            self._soft_boundary()
+        return time.monotonic() >= self.deadline
+
+    def _soft_boundary(self) -> None:
+        if self.soft_deadline is None or self.timer.expired() or time.monotonic() >= self.deadline:
+            return
+        self.soft_deadline = None
+        if not self.progress and self.baseline is not None:
+            current = _fingerprint(self.policy.cwd)
+            if current is not None and current != self.baseline:
+                self._heartbeat()
+        self.baseline = None
+        if self.progress:
+            self.idle_limit = OVERTIME_IDLE_TIMEOUT_SEC
+            self._arm_timeout()
+        else:
+            self.deadline = time.monotonic()
+            self.timer.reschedule(asyncio.get_running_loop().time())
+
     async def run(self) -> dict:
-        self.usage.started = time.monotonic()
+        self.last_liveness = self.usage.started = time.monotonic()
         timeout_sec = self.request.get("timeout_sec")
-        if timeout_sec is None:
-            timeout_sec = DEFAULT_TURN_TIMEOUT_SEC
-        deadline = self.usage.started + timeout_sec
         if self.sid and self.rpc.routes.setdefault(self.sid, self.route) is not self.route:
             return self.result(74, "session_busy")
+        boundary = None
         try:
-            async with asyncio.timeout(deadline - time.monotonic()):
-                return await self._run_with_tiers(deadline)
+            if timeout_sec is None:
+                limits = resolve_turn_timeouts(self.policy.role, self.request.get("effort"))
+                timeout_sec = limits.max_sec
+                self.idle_limit = IDLE_TIMEOUT_SEC
+            self.deadline = self.hard_deadline = self.usage.started + timeout_sec
+            async with asyncio.timeout(self.deadline - time.monotonic()) as self.timer:
+                if self.idle_limit is not None:
+                    self._arm_timeout()
+                    self.soft_deadline = self.usage.started + limits.soft_sec
+                    self.baseline = _fingerprint(self.policy.cwd) if self.policy.sandbox != "readonly" else None
+                    boundary = asyncio.get_running_loop().call_later(
+                        self.soft_deadline - time.monotonic(), self._soft_boundary,
+                    )
+                try:
+                    return await self._run_with_tiers()
+                finally:
+                    if boundary:
+                        boundary.cancel()
         except BudgetRejected as exc:
             return self.result(64, "budget_rejected", str(exc))
         except SandboxMismatch as exc:
@@ -268,7 +349,7 @@ class Turn:
         except (KeyError, TypeError, ValueError) as exc:
             return self.result(TEMP_FAILURE_EXIT_CODE, "app_server_protocol_error", str(exc))
 
-    async def _run_with_tiers(self, deadline: float) -> dict:
+    async def _run_with_tiers(self) -> dict:
         candidates = self.tier_candidates
         thread_open = False
         while True:
@@ -282,7 +363,7 @@ class Turn:
                     thread_open = True
                     dropped = was_service_tier_silently_dropped(response, tier, remaining)
                 if not dropped:
-                    outcome = await self._start_and_run_turn(tier, deadline)
+                    outcome = await self._start_and_run_turn(tier)
                     if not (
                         outcome["status"] != 0
                         and outcome["reason"] == "turn_failed"
@@ -292,6 +373,8 @@ class Turn:
                     ):
                         return outcome
                     self.deltas.clear()
+                    self.message_meta.clear()
+                    self.tail.clear()
             except RpcRejected as exc:
                 self._record_observed_start()
                 if self.route.active:
@@ -349,9 +432,9 @@ class Turn:
         self._check_settings(thread)
         return response
 
-    async def events(self, deadline: float) -> dict:
+    async def events(self) -> dict:
         while (message := await self.route.queue.get()) is not None:
-            if time.monotonic() >= deadline:
+            if self._expired():
                 self.route.queue.put_nowait(message)
                 raise TimeoutError
             method, params = message["method"], message["params"]
@@ -360,17 +443,27 @@ class Turn:
             routed = matches or sid != self.sid
             if "id" in message:
                 if routed and method in APPROVAL_METHODS:
-                    if await self.handle_approval(message, params, deadline):
+                    if await self.handle_approval(message, params):
                         return self.result(1, "turn_loop_breaker")
                 else:
                     self.rpc.respond(message)
+            elif method.startswith("item/") and params.get("delivery") == "async":
+                continue
             elif method == "thread/tokenUsage/updated" and routed:
                 if isinstance(usage := params.get("tokenUsage"), dict):
                     self.usage.update(sid, usage)
             elif matches and method == "item/agentMessage/delta":
                 item_id, delta = params.get("itemId"), params.get("delta")
-                if isinstance(item_id, str) and isinstance(delta, str):
-                    self.deltas.setdefault(item_id, []).append(delta)
+                if isinstance(item_id, str) and isinstance(delta, str) and delta and self._eligible(item_id):
+                    self.deltas.append((item_id, delta))
+                    self.tail.extend(delta.encode())
+                    if len(self.tail) >= _TAIL_BYTES:
+                        del self.tail[:-_TAIL_BYTES]
+                        # A shift matching the first n-256 bytes is a candidate period.
+                        period = self.tail.find(self.tail[:-_MAX_PERIOD], 1)
+                        if period > 0 and self.tail[period:] == self.tail[:-period]:
+                            return self.result(1, "turn_loop_breaker")
+                    self._heartbeat()
             elif routed and method in ("item/started", "item/completed"):
                 if self._record_item(sid, params, method == "item/completed", matches):
                     return self.result(1, "turn_loop_breaker")
@@ -400,20 +493,32 @@ class Turn:
         item = params.get("item")
         if not isinstance(item, dict):
             return False
+        if matches and not completed and item.get("type") == "agentMessage":
+            self._remember_message(item)
+        steps = len(self.usage.steps)
         self.usage.record_step(sid, params, item)
+        item_id = item.get("id")
+        advanced = len(self.usage.steps) > steps
+        if completed and isinstance(item_id, str) and (sid, item_id) in self.usage.steps:
+            if (sid, item_id) in self.completed_steps:
+                return False
+            self.completed_steps.add((sid, item_id))
+            advanced = True
+        if advanced and item.get("status") != "declined":
+            self._heartbeat()
         if not completed:
             return False
         if matches:
             self.record_message(item)
-        return self.command_failed_repeatedly(sid, item)
+        return self.command_repeated(sid, item)
 
-    async def handle_approval(self, message: dict, params: dict, deadline: float) -> bool:
+    async def handle_approval(self, message: dict, params: dict) -> bool:
         approval = asyncio.create_task(self.approve(message["method"], params))
         try:
             await asyncio.wait((approval, self.rpc.reader), return_when=asyncio.FIRST_COMPLETED)
             if self.rpc.reader.done():
                 raise RpcError("Codex app-server closed its stream")
-            if time.monotonic() >= deadline:
+            if self._expired():
                 raise TimeoutError
             payload, accepted, rule = approval.result()
         except (asyncio.CancelledError, TimeoutError):
@@ -427,6 +532,7 @@ class Turn:
         self.rpc.respond(message, payload)
         await self.rpc.drain()
         if accepted:
+            self._heartbeat(progress=False)
             self.usage.approval_green += 1
             self.approval_denials = 0
         else:
@@ -434,42 +540,50 @@ class Turn:
             self.approval_denials += 1
         return self.approval_denials >= MAX_CONSECUTIVE_APPROVAL_DENIALS
 
-    def command_failed_repeatedly(self, sid: str, item: dict) -> bool:
+    def command_repeated(self, sid: str, item: dict) -> bool:
         if item.get("type") != "commandExecution":
             return False
-        item_id = item.get("id")
-        if isinstance(item_id, str):
-            pair = (sid, item_id)
-            if pair in self.completed_commands:
-                return False
-            self.completed_commands.add(pair)
         exit_code = item.get("exitCode")
         failed = item.get("status") == "failed" or (type(exit_code) is int and exit_code != 0)
         command = item.get("command")
-        signature = (sid, item.get("cwd"), command) if failed and isinstance(command, str) and command else None
-        if signature is None:
-            self.command_failures = 0
-        elif signature == self.last_failed_command:
-            self.command_failures += 1
-        else:
-            self.command_failures = 1
-        self.last_failed_command = signature
-        return self.command_failures >= MAX_CONSECUTIVE_CMD_FAILURES
+        output = item.get("aggregatedOutput")
+        success = type(exit_code) is int and exit_code == 0 and isinstance(output, str) and bool(output)
+        signature = None
+        if isinstance(command, str) and command and (failed or success):
+            signature = (sid, item.get("cwd"), command, None if failed else output)
+        self.command_repeats = self.command_repeats + 1 if signature and signature == self.last_command else 1
+        self.last_command = signature
+        return self.command_repeats >= (MAX_CONSECUTIVE_CMD_FAILURES if failed else _MAX_IDENTICAL_SUCCESSES)
+
+    def _remember_message(self, item: dict) -> None:
+        key = item.get("id")
+        if isinstance(key, str):
+            phase, delivery = self.message_meta.get(key, (None, None))
+            self.message_meta[key] = (item.get("phase") or phase, item.get("delivery") or delivery)
+
+    def _eligible(self, key: str) -> bool:
+        phase, delivery = self.message_meta.get(key, (None, None))
+        return phase != "commentary" and delivery != "async"
 
     def record_message(self, item) -> None:
-        if not isinstance(item, dict) or item.get("type") != "agentMessage" or item.get("phase") == "commentary":
+        if not isinstance(item, dict) or item.get("type") != "agentMessage":
             return
+        self._remember_message(item)
         text, item_id = item.get("text"), item.get("id")
+        if not isinstance(item_id, str) or not self._eligible(item_id):
+            return
         if isinstance(text, str) and text:
             self.final = text
-        elif isinstance(item_id, str) and item_id in self.deltas:
-            self.final = "".join(self.deltas[item_id])
+        elif streamed := "".join(text for key, text in self.deltas if key == item_id):
+            self.final = streamed
 
     def complete(self, turn: dict) -> dict:
         items = turn.get("items")
         if isinstance(items, list):
             for item in items:
                 self.record_message(item)
+        if turn.get("status") in ("interrupted", "turn_aborted"):
+            return self.result(130, "turn_interrupted")
         if turn.get("status") != "completed":
             return self.result(1, "turn_failed", str(turn.get("error") or turn.get("status"))[:500])
         return self.result(0)

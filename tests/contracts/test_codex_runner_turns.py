@@ -77,6 +77,21 @@ class RunnerTurnTests(LiveRunnerTestBase):
             self.assertEqual(result.metrics["last_denial_rule"], rule)
             self.assertEqual(self.log("approval")[-1]["result"], {"permissions": {}, "scope": "turn"})
 
+    def test_resume_accepts_canonical_aliases_for_cwd_and_writable_roots(self):
+        alias = self.path / "alias"
+        alias.symlink_to(self.path, target_is_directory=True)
+
+        def response(params, sid):
+            settings = thread_response(params, sid)
+            settings["thread"]["cwd"] = str(alias / self.cwd.relative_to(self.path))
+            roots = settings["sandbox"]["writableRoots"]
+            roots[:] = [str(alias / Path(root).relative_to(self.path)) for root in roots]
+            return settings
+
+        with patch("tests.contracts._codex_runner_test_base.thread_response", response):
+            result = self.runner.run_turn(replace(self.request, sandbox="cow", session_id="resume"))
+        self.assertTrue(result.ok, result)
+
     def test_open_rejects_security_drift_before_turn_start(self) -> None:
         cases = (
             ("readonly", lambda r: r.pop("approvalPolicy")),
@@ -267,6 +282,25 @@ class RunnerTurnTests(LiveRunnerTestBase):
                 self.assertTrue(result.ok, result)
         self.assertEqual([entry["config"]["features"] for entry in self.log("thread/start")],
                          [{"multi_agent": enabled} for enabled in (True, False, True, False, False)])
+
+    def test_stream_breaker_and_partial_interruptions(self):
+        for status in ("interrupted", "turn_aborted"):
+            result = self.runner.run_turn(replace(self.request, prompt=status, timeout_sec=2))
+            self.assertEqual((result.exit_code, result.reason, result.raw_text), (130, "turn_interrupted", "你好!"))
+        result = self.runner.run_turn(replace(self.request, prompt="Periodic", timeout_sec=2))
+        self.assertEqual((result.exit_code, result.reason), (1, "turn_loop_breaker"))
+
+    def test_success_breaker_requires_eight_identical_nonempty_outputs(self):
+        request = _request(self.request)
+        policy = sandbox_policy(TurnSandboxRequest(
+            "exec", "readonly", request["cwd"], request["repo"], profile_name="bbx_test",
+        ))
+        turn = Turn(Mock(), dict(request, sandbox_policy=policy.to_dict()), None)
+        outputs = [""] * 9 + ["a"] * 7 + ["b"] * 8
+        for index, output in enumerate(outputs):
+            item = {"type": "commandExecution", "command": "pwd", "id": str(index),
+                    "exitCode": 0, "aggregatedOutput": output}
+            self.assertEqual(turn.command_repeated("sid", item), index == len(outputs) - 1)
 
     def test_command_loop_breaker_counts_distinct_completions_and_resets_on_other_commands(self) -> None:
         result = self.runner.run_turn(replace(self.request, prompt="Command breaker", timeout_sec=2))

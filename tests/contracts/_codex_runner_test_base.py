@@ -204,6 +204,18 @@ class ContractFakeCodex(FakeCodex):
         if prompt == "Close stream":
             assert self.stdio
             sys.exit(0)
+        if prompt in ("Partial", "interrupted", "turn_aborted", "Periodic"):
+            for key, meta in (("note", {"phase": "commentary"}), ("side", {"delivery": "async"})):
+                self.notice("item/started", threadId=sid, turnId=turn,
+                            item={"id": key, "type": "agentMessage", "text": "", **meta})
+            for key, text in (("a", "你"), ("note", "hidden"), ("b", "好"), ("side", "hidden"), ("a", "!")):
+                self.notice("item/agentMessage/delta", threadId=sid, turnId=turn, itemId=key, delta=text)
+            if prompt == "Periodic":
+                for _ in range(2):
+                    self.notice("item/agentMessage/delta", threadId=sid, turnId=turn, itemId="a", delta="ab" * 4096)
+            elif prompt != "Partial":
+                self.notice("turn/completed", threadId=sid, turn={"id": turn, "status": prompt, "items": []})
+            return
         if prompt == "Command breaker":
             commands = [("pwd", 1)] * 3 + [("ls", 1)] + [("pwd", 1)] * 3 + [("pwd", 0)] + [("pwd", 1)] * 4
             for command, exit_code in commands:
@@ -246,6 +258,7 @@ class ContractFakeCodex(FakeCodex):
         if prompt == "Approval breaker":
             selected += (APPROVALS[0], APPROVALS[2])
         if prompt in ("Hold approval", "Close during approval"):
+            self.notice("item/agentMessage/delta", threadId=sid, turnId=turn, itemId="draft", delta="draft")
             selected = APPROVALS[:1]
         for approval in selected:
             key = f"approval-{next(self.ids)}"

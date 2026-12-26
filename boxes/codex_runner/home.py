@@ -290,6 +290,11 @@ def prepare_home(
         f"max_depth = {pool.max_depth}",
         "[analytics]",
         "enabled = false",
+        "[features]",
+        "system_proxy_fallback = false",
+        "plugins = false",
+        "remote_plugin = false",
+        "apps = false",
         "[skills.bundled]",
         "enabled = false",
         "[shell_environment_policy]",
@@ -303,6 +308,10 @@ def prepare_home(
     lines.append('":root" = "read"')
     for path in sorted(denied_set):
         lines.append(f'{dumps_strict(path, ensure_ascii=False)} = "none"')
+    for root in (expand_host_path("~/.agents/skills"), home / "skills"):
+        for skill in sorted(root.rglob("SKILL.md")):
+            if skill.is_file():
+                lines.extend(["[[skills.config]]", f"path = {_toml_value(str(skill))}", "enabled = false"])
     write_private(home / "config.toml", ("\n".join(lines) + "\n").encode("utf-8"))
     _prune_degraded_models_cache(home, inherited_model(home))
     return home
