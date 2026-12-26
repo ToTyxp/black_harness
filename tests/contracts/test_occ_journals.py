@@ -84,17 +84,55 @@ class ArchivedLeaseExam(LeaseKernelBase):
         cold.mkdir(parents=True)
         name = receipt.run_id + ".json"
         (state.root / "runs" / name).rename(cold / name)
+        index = state.subdir("leases") / f"{receipt.run_id}+one.json"
+        index.unlink()
         key = sha256(b"Repeat").hexdigest()
         write_json(state.subdir("requests", create=True) / f"{key}.json", run["request"])
         self.assertEqual(self.engine.status(self.repo, receipt.run_id)["run"]["run_id"], receipt.run_id)
         self.assertEqual(self.submit("Repeat", spec("one")), replace(receipt, replayed=True))
         self.check_error("REQUEST_CONFLICT", self.submit, "Repeat", spec("other"))
         self.assertFalse((state.root / "runs" / name).exists())
+        self.assertFalse(index.exists())
         self.assertTrue(state.run_name_taken(receipt.run_id.upper()))
         names = state.archive("run-names")
         names.mkdir()
         write_json(names / "reserved.json", {"run_id": "Reserved"})
         self.check_error("RUN_ID_CASE_CONFLICT", self.init, self.engine, "other", run_id="RESERVED")
+
+    @patch.object(jj, "require_version")
+    def test_archived_worker_holds_scope_until_hot_abort(self, _version):
+        ticket, = self.submit("first", spec("one")).tickets
+        state = self.repo_state
+        hot = state.subdir("runs") / f"{ticket.run_id}.json"
+        cold = state.archive("runs") / hot.name
+        cold.parent.mkdir(parents=True)
+        hot.rename(cold)
+        original = cold.read_bytes()
+        index = state.subdir("leases") / f"{ticket.run_id}+one.json"
+
+        self.check_error("SCOPE_CONFLICT", self.submit, "second", spec("one"))
+        self.check_error("OPEN_LEASES", self.engine.merge_main, self.repo, "delivery", self.base)
+        self.assertEqual(self.wait(ticket.lease_id)["pending"], [ticket.lease_id])
+        binding = self.engine.resolve_child_worktree(self.repo, "delivery")
+        self.assertEqual(binding.active_worker_scopes, (("src/one.txt",),))
+        status = self.engine.status(self.repo)
+        self.assertEqual(status["total_runs"], 1)
+        lease, = status["branches"][0]["open_leases"]
+        self.assertEqual(lease["lease_id"], ticket.lease_id)
+        self.engine.gc(self.repo, apply=True)
+        self.assertTrue(index.exists())
+        self.assertTrue(hot.with_suffix(".lock").exists())
+        self.assertFalse(hot.exists())
+
+        self.assertEqual(self.abort(ticket.lease_id)["state"], "ABORTED")
+        self.assertEqual(cold.read_bytes(), original)
+        os.utime(hot, ns=(1, 1))
+        self.assertEqual(state.run(ticket.run_id)["slices"]["one"]["lease"]["state"], "ABORTED")
+        status = self.engine.status(self.repo)
+        self.assertEqual(status["total_runs"], 1)
+        self.assertEqual(status["branches"][0]["open_leases"], [])
+        self.assertEqual(self.engine.resolve_child_worktree(self.repo, "delivery").active_worker_scopes, ())
+        self.assertFalse(self.submit("second", spec("one")).replayed)
 
     def test_bracket_scope_is_readable_only_on_existing_delegation(self):
         options = dict(branch="delivery", deputy_id="api", goal="API", gate=DEFAULT_VERIFY_CMD)

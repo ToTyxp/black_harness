@@ -18,7 +18,7 @@ from vocab import (
 )
 
 from ._spec import validate_contract
-from ._state import read_json, scan
+from ._state import read_json
 
 
 _DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
@@ -108,10 +108,7 @@ def read_delegation(state, key):
 
 
 def effective_delegations(state):
-    """Resolve each ID once so a hot transition supersedes its archived lease."""
-    roots = state.subdir(DELEGATIONS_SUBDIR), state.archive(DELEGATIONS_SUBDIR)
-    keys = {path.stem for root in roots for path in scan(root, "*.json")}
-    return tuple(read_delegation(state, key) for key in sorted(keys))
+    return tuple(read_delegation(state, key) for key in state.effective_keys(DELEGATIONS_SUBDIR))
 
 
 def for_parent(state, target):

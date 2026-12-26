@@ -13,7 +13,7 @@ from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopCo
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
-from vocab import REQUESTS_SUBDIR, BbxError, parse_run_id, short_branch_name
+from vocab import REQUESTS_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, short_branch_name
 
 from . import _budget, _journals, _landing, _snapshots, _git as g, _jj_backend as jj, _lease_state as leases
 from ._status import wait_summary
@@ -230,7 +230,8 @@ class LeaseKernel(WorkerCamp):
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="submit")
         with _journals.branch_policy(repo, state, target, run_id=run_id):
             _records.require_active_branch(state, target)
-            for other in leases.runs(state):
+            # Only hot runs can repair lease projections. Archived requests replay static receipts.
+            for other in state.records(RUN_LOCKS_SUBDIR):
                 prior = other.get("request")
                 if prior and prior["request_id"] == request_id:
                     if prior["sha256"] != fingerprint:

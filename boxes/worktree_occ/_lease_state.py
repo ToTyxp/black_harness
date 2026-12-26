@@ -13,7 +13,7 @@ from uuid import uuid4
 from contracts.primitives.json_strict import dumps_bytes_strict
 from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
-from vocab import LEASES_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
+from vocab import LEASES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
 from . import _records, _state
 
@@ -136,7 +136,7 @@ def open_in_run(run):
 
 
 def runs(state):
-    return state.records(RUN_LOCKS_SUBDIR)
+    return [run for _, run in state.iter_runs_with_mtime()]
 
 
 def open_for(state, target):

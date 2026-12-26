@@ -144,6 +144,11 @@ class State:
     def archive(self, name):
         return directory(self.subdir(ARCHIVE_SUBDIR) / name)
 
+    def effective_keys(self, name):
+        """Resolve each key through record_path so a hot transition wins regardless of mtime."""
+        roots = self.subdir(name), self.archive(name)
+        return sorted({path.stem for root in roots for path in scan(root, "*.json")})
+
     def record_path(self, name, key):
         hot = self.subdir(name) / f"{key}.json"
         try:
@@ -162,13 +167,21 @@ class State:
             return True
         return read_json(self.archive(RUN_NAMES_SUBDIR) / f"{key}.json") is not None
 
-    def run(self, run_id, *, required=True):
-        result = read_json(self.record_path(RUN_LOCKS_SUBDIR, run_id))
-        if result is not None and result.get("run_id") != run_id:
+    def _run_with_mtime(self, run_id, *, required=True):
+        snapshot = read_json_with_mtime(self.record_path(RUN_LOCKS_SUBDIR, run_id))
+        if snapshot is not None and snapshot[1].get("run_id") != run_id:
             raise BbxError("state", "RUN_ID_CASE_CONFLICT", run_id)
-        if required and result is None:
+        if required and snapshot is None:
             raise BbxError("state", "RUN_NOT_FOUND", run_id)
-        return result
+        return snapshot
+
+    def run(self, run_id, *, required=True):
+        snapshot = self._run_with_mtime(run_id, required=required)
+        return snapshot[1] if snapshot is not None else None
+
+    def iter_runs_with_mtime(self):
+        for run_id in self.effective_keys(RUN_LOCKS_SUBDIR):
+            yield self._run_with_mtime(run_id)
 
     def save_run(self, run) -> None:
         write_json(self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run['run_id']}.json", run)

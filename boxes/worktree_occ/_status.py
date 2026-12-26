@@ -7,7 +7,7 @@ from contracts.ports.worktree_contract import (
     DelegationState, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
 )
 from contracts.primitives.text_budget import clip_utf8
-from vocab import MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_branch_name
+from vocab import MERGES_SUBDIR, short_branch_name
 
 from . import _snapshots, _git as g, _lease_state, _records, _review
 
@@ -74,7 +74,7 @@ def _repository_status(repo, state):
 
     def run_summaries():
         nonlocal total_runs
-        for mtime_ns, run in state.iter_records_with_mtime(RUN_LOCKS_SUBDIR):
+        for mtime_ns, run in state.iter_runs_with_mtime():
             total_runs += 1
             run_id, target = run["run_id"], run["target_ref"]
             for lease in _lease_state.open_in_run(run):
