@@ -89,21 +89,26 @@ function projectedLease(lease) {
   return { ...lease, state: 'UNKNOWN' };
 }
 
-function verification(row, item, bound) {
+function verification(row, item, bound, landing) {
   const lease = item.lease;
   const generation = item.generation ?? lease?.generation;
   if (generation != null && row.generation != null && generation !== row.generation) return null;
-  if (lease && row.lease_id && !bound) return null;
-  // A leased worker only audits the candidate. A failed merged-tree check is recorded on its lease.
-  if (bound && lease.state === 'ESCALATED' && /^VERIFY_[A-Z0-9_]+$/.test(lease.detail)) {
+  if (!bound) return lease && row.lease_id ? null : row.verify;
+  if (lease.state === 'ESCALATED' && /^VERIFY_[A-Z0-9_]+$/.test(lease.detail)) {
     return { ok: false, reason: lease.detail };
+  }
+  // Slice heads accumulate, but the merged-tree check belongs only to the publishing lease.
+  if (lease.state === 'ABSORBED' && landing?.lease_id === lease.lease_id && landing.landed_oid &&
+      landing.slice_heads?.[lease.slice_id] === landing.landed_oid && landing.verify?.ok === true) {
+    return landing.verify;
   }
   return row.verify;
 }
 
 function summarizeRun(run, updated, turns) {
   const slices = [], worker_rounds = [], leases = [];
-  const committed = new Set(Object.keys((run.landed ?? run.partial_landed)?.slice_heads ?? {}));
+  const landing = run.landed ?? run.partial_landed;
+  const committed = new Set(Object.keys(landing?.slice_heads ?? {}));
   const ready = run.planned_slices.filter(id => run.slices[id]?.staged_oid || committed.has(id)).length;
   let staged = 0;
   for (const [slice_id, item] of Object.entries(run.slices)) {
@@ -115,7 +120,7 @@ function summarizeRun(run, updated, turns) {
       const metrics = turn?.metrics ?? {};
       const bound = lease && row.lease_id && row.lease_id === lease.lease_id && row.generation > 0 &&
         row.generation === lease.generation && lease.run_id === run.run_id && lease.slice_id === slice_id;
-      const verify = verification(row, item, bound);
+      const verify = verification(row, item, bound, landing);
       const session_id = turn?.session_id || row.session_id || (bound && lease.thread_id) || null;
       const attempt = metrics.authorized_attempt_ids?.at(-1) ?? row.budget?.attempt_id;
       const event = turns.byId.get(turn?.preflight_event_id) ?? turns.byAttempt.get(attempt);

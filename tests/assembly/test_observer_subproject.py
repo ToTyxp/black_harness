@@ -92,7 +92,10 @@ class ObserverSubprojectTests(RuntimeTestBase):
         review, = current["reviews"]
         self.assertTrue(review["started_at"] and review["ended_at"])
         self.assertTrue(any(name == branch and kind == "review" and end for name, kind, _, end in workers))
-        self.assertEqual(status["runs"][0]["slices"][0]["tier_retries"], 1)
+        ready, = status["runs"][0]["slices"]
+        self.assertEqual(ready["tier_retries"], 1)
+        self.assertIs(ready["verify_ok"], True)
+        self.assertIsNone(ready["verify_reason"])
         self.assertEqual(sum(e["action"] == "tier_retry" for e in status["events"]), 1)
         self._local_bbx(self.runtime, "merge-main", str(repo), branch, tip, "--cleanup")
         active = (str(repo), "--branch", "feat/active")

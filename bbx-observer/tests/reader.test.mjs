@@ -602,6 +602,56 @@ test('review detail only accepts trusted archives and the read-only pending publ
   await assert.rejects(get(), /UNSAFE_PATH/);
 });
 
+test('a committed verification belongs only to the absorbed lease and its current generation', async t => {
+  const { repo, root, save } = fixture(t);
+  const lease = { run_id: 'r', slice_id: 's', lease_id: 'l', generation: 2, state: 'ABSORBED' };
+  const row = { lease_id: 'l', generation: 2, pinned_oid: 'source', turn: { exit_code: 0 } };
+  const item = { generation: 2, lease, rounds: [row] };
+  const receipt = { lease_id: 'l', landed_oid: 'merged', slice_heads: { s: 'merged' },
+    verify: { ok: true, reason: '', output_tail: 'private-output' } };
+  async function latest(landed) {
+    save(join(root, 'runs/r.json'), { instance_id: 'current', run_id: 'r', planned_slices: ['s'],
+      slices: { s: item }, landed });
+    const [run] = (await readStatus(repo)).runs;
+    assert.doesNotMatch(JSON.stringify(run), /private-output/);
+    const [slice] = run.slices;
+    return [slice.verify_ok, slice.verify_reason];
+  }
+  assert.deepEqual(await latest(receipt), [true, null]);
+  assert.deepEqual(await latest({ ...receipt, lease_id: 'other' }), [null, null]);
+  assert.deepEqual(await latest({ ...receipt, slice_heads: {} }), [null, null]);
+  assert.deepEqual(await latest({ ...receipt, landed_oid: 'other' }), [null, null]);
+  assert.deepEqual(await latest({ ...receipt, verify: undefined }), [null, null]);
+  lease.state = 'SUBMITTED';
+  assert.deepEqual(await latest(receipt), [null, null]);
+  lease.state = 'ABSORBED';
+  item.generation++;
+  assert.deepEqual(await latest(receipt), [null, null]);
+  lease.generation++;
+  assert.deepEqual(await latest(receipt), [null, null]);
+});
+
+test('partial and final receipts carry one verification despite cumulative slice heads', async t => {
+  const { repo, root, save } = fixture(t);
+  function slice(slice_id) {
+    const row = { lease_id: 'lease-' + slice_id, generation: 1 };
+    return { generation: 1, lease: { ...row, run_id: 'r', slice_id, state: 'ABSORBED' }, rounds: [row] };
+  }
+  const slices = { a: slice('a'), b: slice('b') };
+  const partial = { lease_id: 'lease-a', landed_oid: 'first', slice_heads: { a: 'first' }, verify: { ok: true } };
+  const final = { lease_id: 'lease-b', landed_oid: 'second', slice_heads: { a: 'first', b: 'second' }, verify: { ok: true } };
+  async function snapshot(receipts) {
+    save(join(root, 'runs/r.json'), { instance_id: 'current', run_id: 'r', planned_slices: ['a', 'b'], slices, ...receipts });
+    const [run] = (await readStatus(repo)).runs;
+    return run.slices.map(s => [s.absorbed, s.verify_ok]);
+  }
+  slices.b.lease.state = 'SUBMITTED';
+  assert.deepEqual(await snapshot({ partial_landed: partial, pending_landing: final }), [[true, true], [false, null]]);
+  slices.b.lease.state = 'ABSORBED';
+  assert.deepEqual(await snapshot({ pending_landing: final }), [[false, null], [false, null]]);
+  assert.deepEqual(await snapshot({ landed: final }), [[true, null], [true, true]]);
+});
+
 test('only matching lease generations provide merged-tree verification evidence', async t => {
   const { repo, root, save } = fixture(t);
   const path = join(root, 'runs/r.json');
