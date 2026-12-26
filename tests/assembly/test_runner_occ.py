@@ -13,13 +13,13 @@ from unittest.mock import patch
 
 from assembly.container import build_runtime
 from boxes.codex_runner.daemon import Pool
-from boxes.codex_runner.transport import LineReader
+from boxes.codex_runner.transport import LineReader, control
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import encode
 from boxes.worktree_occ import WorktreeOccEngine, _jj_backend
 from boxes.worktree_occ._state import State
 from contracts.policies.model_policy import get_pool_policy
-from contracts.ports.runner_contract import BudgetEnvelope, StopConfirmation, TurnResult
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from tests._support.fake_codex_server import FakeCodex
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase, thread_response
@@ -128,8 +128,8 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
     def item(self):
         return self.repo_state.run(self.ticket.run_id)["slices"]["worker"]
 
-    def abort(self):
-        return self.occ.abort_lease(self.repo, branch="delivery", lease_id=self.ticket.lease_id,
+    def abort(self, lease_id=None):
+        return self.occ.abort_lease(self.repo, branch="delivery", lease_id=lease_id or self.ticket.lease_id,
                                     confirm_stopped=self.runtime.confirm_stopped)
 
     def assert_refunded(self):
@@ -223,10 +223,45 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
             self.assertEqual(self.item()["attempts_used"], 1)
         self.assert_refunded()
 
-    def test_lost_queued_resume_refunds_only_the_new_reservation(self):
+    def _finish_first_round(self):
         previous = TurnResult(False, 1, session_id="prior", started_attempt_ids=(self.ticket.attempt_id,))
         with patch.object(self.runner, "run_turn", return_value=previous):
             self.occ.run_job(self.repo, lease_id=self.ticket.lease_id, generation=self.ticket.generation)
+
+    def test_stop_without_withdrawal_receipt_refunds_only_queued_resume_after_host_exit(self):
+        self._finish_first_round()
+        job = self.executor.submit(self.occ.run_slice, self.repo, self.ticket.run_id, "worker",
+                                   continue_turn=True, expect_round=1)
+        self.assertTrue(self.queued.wait(5))
+        with (patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")) as write,
+              self.assertLogs(level="ERROR")):
+            self.assertTrue(control(self.transport, self.config, "stop")["stopping"])
+            job.result(5)
+            self.release_slot()
+            self.assertTrue(self.runner.drain_pool(5))
+            self.assertGreaterEqual(write.call_count, 2)  # Withdrawal and the final flush both fail.
+        item = self.item()
+        row = item["lease"]
+        self.assertEqual(row["state"], "UNKNOWN")
+        self.assertEqual((row["pool_instance_id"], row["thread_id"], row["turn_id"]), (None, None, None))
+        self.assertEqual(item["rounds"][-1]["turn"]["reason"], "pool_draining")
+        self.assertEqual(item["rounds"][-1]["attempt_states"], {row["attempt_id"]: "unknown"})
+        self.assertFalse(self.log("thread/resume"))
+        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+
+        self.assertEqual(self.abort(row["lease_id"])["state"], "UNKNOWN")
+        self.assertEqual(self.item()["attempts_used"], 2)
+        with patch("boxes.worktree_occ._leases._host_exited", return_value=True):
+            self.assertEqual(self.abort(row["lease_id"])["state"], "ABORTED")
+        identity = AttemptIdentity(row["request_id"], row["attempt_id"], row["lease_id"], row["generation"])
+        self.assertTrue(self.runtime.confirm_stopped(row).proves_unstarted(identity))
+        item = self.item()
+        self.assertEqual(item["attempts_used"], 1)
+        self.assertEqual(item["rounds"][0]["attempt_states"], {self.ticket.attempt_id: "started"})
+        self.assertEqual(item["rounds"][1]["attempt_states"], {row["attempt_id"]: "unused"})
+
+    def test_lost_queued_resume_refunds_only_the_new_reservation(self):
+        self._finish_first_round()
         result = self.disconnect(ConnectionError, resume=True)
         self.assertEqual(result["session_id"], "prior")
         self.assertEqual(self.item()["attempts_used"], 2)
@@ -234,9 +269,7 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
         self.assertTrue(self.runner.drain_pool(5))
         lease = self.item()["lease"]
         self.assertIsNone(lease["thread_id"])
-        aborted = self.occ.abort_lease(self.repo, branch="delivery", lease_id=lease["lease_id"],
-                                       confirm_stopped=self.runtime.confirm_stopped)
-        self.assertEqual(aborted["state"], "ABORTED")
+        self.assertEqual(self.abort(lease["lease_id"])["state"], "ABORTED")
         self.assertEqual(self.item()["attempts_used"], 1)
         self.assertFalse(self.log("thread/resume"))
 

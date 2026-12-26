@@ -118,8 +118,7 @@ class PoolTurnSupervisor:
             logging.exception("Cannot persist detaching attempt %s", turn.attempt_id)
             self._begin_draining()
             if result is not None:
-                # Without durable evidence a client must remain eligible for the authorized absence fence.
-                result.update(pool_instance_id=None, start_unknown=True)
+                entry.mark_unconfirmed(self.config, result)
 
     async def _finalize_turn_execution(self, turn, task, replies, key, temporary, result, ready):
         deadline = time.monotonic() + DETACH_TIMEOUT_SEC

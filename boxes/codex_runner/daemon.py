@@ -223,8 +223,8 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             if key is not None and self.bindings.get(key) is pending:
                 del self.bindings[key]
         if result is not None:
-            if isinstance(self.bindings.get(key), UnstartedTurn):
-                result.update(start_unknown=True, stop_unconfirmed=True, can_retry_salvage=False)
+            if isinstance(entry := self.bindings.get(key), UnstartedTurn):
+                entry.mark_unconfirmed(self.config, result)
             await connection.send({"frame_type": "result", **result})
 
     async def _run_turn(

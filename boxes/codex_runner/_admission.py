@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import math
+from pathlib import Path
 import time
 
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
@@ -28,6 +29,17 @@ class UnstartedTurn:
 
     identity: AttemptIdentity
     pool_instance_id: str
+
+    def mark_unconfirmed(self, config: Path, result: dict) -> None:
+        result.update(start_unknown=True, stop_unconfirmed=True, can_retry_salvage=False)
+        # A failed write may follow an atomic rename or leave a provisional start.
+        # Keep the issuing pool on the in-memory fence even when OCC must check absence.
+        try:
+            if has_record(config, self.identity):
+                return
+        except OSError:
+            logging.exception("Cannot check evidence for attempt %s", self.identity.attempt_id)
+        result["pool_instance_id"] = None
 
 
 @dataclass(frozen=True)
