@@ -194,6 +194,7 @@ class OccRecoveryExam(OccTestBase):
         prompt = parsed_prompt(requests[1])
         self.assertEqual(prompt["expected_head_sha"], head)
         self.assertEqual(json.loads(prompt["findings"]), {
+            "worker_state": "completed", "summary": "",
             "round_id": "r1", "reason": "ROUND_INTERRUPTED", "head_sha": head,
         })
 
@@ -264,7 +265,7 @@ class OccWorkRetryExam(OccTestBase):
                 self.edit(request)
                 (wt / scratch).touch()
                 return TurnResult(False, 124, reason="turn_timeout", session_id="timeout-session",
-                                  can_retry_salvage=True)
+                                  can_retry_salvage=True, summary="Draft saved")
             (wt / scratch).unlink()
             return complete(request)
 
@@ -285,7 +286,9 @@ class OccWorkRetryExam(OccTestBase):
         self.assertEqual(result["session_id"], "timeout-session")
         self.assertNotEqual(result["staged_oid"], first["head_sha"])
         self.assertEqual(json.loads(resumed["findings"]), {
-            "round_id": "r1", "reason": "turn_timeout", "head_sha": first["head_sha"], "dirty_paths": [scratch, "src/timeout.txt"],
+            "worker_state": None, "summary": "Draft saved",
+            "round_id": "r1", "reason": "turn_timeout", "head_sha": first["head_sha"],
+            "dirty_paths": [scratch, "src/timeout.txt"],
         })
         self.assertEqual((Path(run["child_wt"]) / "src/timeout.txt").read_text(), "timeout\n")
 

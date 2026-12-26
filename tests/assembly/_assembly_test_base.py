@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
+from dataclasses import replace
 from functools import cached_property
 from io import StringIO
 import json
@@ -146,6 +147,7 @@ ISSUES = TurnResult(True, 0, raw_text=json.dumps({
     "issues": [{"severity": "P1", "title": "Missing output", "location": "feature.txt", "fix": "Add output"}],
     "assumptions": [], "open_items": [],
 }))
+ALIGNED_ISSUES = replace(ISSUES, raw_text=json.dumps({**json.loads(ISSUES.raw_text), "intent_aligned": True}))
 
 
 def review_for_merge(case: RuntimeTestBase, repo: Path, branch: str, verified_sha: str) -> dict:

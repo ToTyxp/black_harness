@@ -8,7 +8,7 @@ import subprocess
 from unittest.mock import patch
 
 from contracts.ports.runner_contract import DeliverableItem, TurnRequest, TurnResult
-from tests.assembly._assembly_test_base import ISSUES, PASS, RuntimeTestBase
+from tests.assembly._assembly_test_base import ALIGNED_ISSUES, PASS, RuntimeTestBase
 from tests.assembly.fixtures import commit, git
 
 
@@ -218,16 +218,23 @@ class OccScenarios(RuntimeTestBase):
             self.assertEqual(git(self.repo, "rev-parse", "main").stdout.strip(), base)
 
         reject(head)
-        for turn, aligned in ((ISSUES, True), (PASS, False), (PASS, True)):
-            report = {**json.loads(turn.raw_text), "intent_aligned": aligned}
-            with self.subTest(verdict=report["verdict"], aligned=aligned):
-                result = TurnResult(True, 0, raw_text=json.dumps(report))
-                with patch.object(self.runtime.runner, "run_turn", return_value=result):
-                    review = self.cli("review", "--branch", branch)
-                self.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
-                                 (report["verdict"], aligned, head))
-                if report["verdict"] != "PASS" or not aligned:
-                    reject(head)
+        with patch.object(self.runtime.runner, "run_turn", return_value=ALIGNED_ISSUES):
+            blocked = self.cli("review", "--branch", branch)
+        self.assertEqual((blocked["verdict"], blocked["intent_aligned"], blocked["reviewed_sha"]),
+                         ("ISSUES_FOUND", True, head))
+        reject(head)
+
+        invalid = TurnResult(True, 0, raw_text=json.dumps({**json.loads(PASS.raw_text), "intent_aligned": False}))
+        with patch.object(self.runtime.runner, "run_turn", return_value=invalid):
+            denied = self.cli("review", "--branch", branch, expected_code=1)
+        self.assertEqual(denied["code"], "INVALID_REVIEW_REPORT")
+        reject(head)
+
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
+            review = self.cli("review", "--branch", branch)
+        self.assertEqual((review["verdict"], review["intent_aligned"], review["reviewed_sha"]),
+                         ("PASS", True, head))
+        self.assertEqual(review["round"], blocked["round"] + 1)
         advanced = self.add_file(checkout, "extra")
         reject(head, "CHILD_SHA_MISMATCH")
         reject(advanced)

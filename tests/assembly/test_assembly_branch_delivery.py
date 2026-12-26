@@ -77,9 +77,9 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
             self.assertEqual((second["verdict"], second["round"], second["repo_head_sha"]), ("PASS", 2, fixed["landed_oid"]))
             self.assertEqual(payloads[2]["prior_review"], str(report))
             self.assertEqual(payloads[3]["scope"]["prior_review"], str(report))
-            self.assertEqual(second["review_mode"], "incremental")
-            self.assertEqual(second["prior_reviewed_sha"], first["reviewed_sha"])
-            self.assertEqual(payloads[3]["scope"]["diff_range"], f"{first['reviewed_sha']}..{fixed['landed_oid']}")
+            self.assertEqual(second["review_mode"], "trunk_final")
+            self.assertIsNone(second["prior_reviewed_sha"])
+            self.assertEqual(payloads[3]["scope"]["diff_range"], f"{base}...{fixed['landed_oid']}")
 
             (repo / "upstream.txt").write_text("upstream\n", encoding="utf-8")
             git(repo, "add", "upstream.txt")

@@ -98,13 +98,18 @@ class TrunkReviewScenarios(_HandoffBase):
         self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
 
         tip = change(trunk, "docs.md")
-        fixed = self.review("incremental")
-        self.assertEqual(fixed["scope"]["changed_files"], ["docs.md"])
+        fixed = self.review("trunk_final")
+        self.assertEqual(fixed["scope"]["changed_files"], ["docs.md", "feature.txt", "tests.txt"])
+        self.assertEqual(fixed["scope"]["merged_children"], scope["merged_children"])
+        self.assertEqual(fixed["scope"]["trunk_direct_commit_files"], ["docs.md"])
         upstream = change(self.repo, "upstream.txt")
         git(trunk, "merge", "--no-edit", "main")
-        refresh = self.review("incremental")
+        with patch.object(self.runtime.runner, "run_turn") as model:
+            refresh = self.cli("review", "--branch", TRUNK)
+        model.assert_not_called()
+        self.assertEqual(refresh["review_mode"], "gate_only_skip")
         self.assertTrue(refresh["preflight_checks"]["gate_verified"]["full_suite_verified"])
-        self.assertEqual((refresh["scope"]["prior_reviewed_sha"], refresh["main_base_sha"]), (tip, upstream))
+        self.assertEqual((refresh["prior_reviewed_sha"], refresh["main_base_sha"]), (tip, upstream))
         self.assertEqual(self.trunk_status(), "FRESH")
 
     def test_hi_s1_historical_seam_and_derived_delta_require_trunk_final(self):

@@ -37,7 +37,7 @@ class ConfirmationTests(RuntimeTestBase):
         (child / "assembly").mkdir()
         (child / "assembly/large.py").write_text("# line\n" * 501)
         (child / "assembly/complex.py").write_text("def check(x):\n" + "    if x: return\n" * 30)
-        expected = ["assembly/complex.py (31 lines, max CC=31 in check)", "assembly/large.py (501 lines)"]
+        expected = ["assembly/complex.py (31 lines [new], max CC=31 in check)", "assembly/large.py (501 lines [new])"]
         git(child, "add", "assembly")
         git(child, "commit", "-m", "Add a file")
         with self.runtime.occ.open_branch_review(repo, "feat/a") as review:

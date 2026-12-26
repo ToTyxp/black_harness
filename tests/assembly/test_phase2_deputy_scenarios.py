@@ -13,7 +13,7 @@ from assembly.runtime_hook import handle_pre_tool_use
 from boxes.worktree_occ import _verify
 from contracts.cli.cli_contract import mcp_args_to_cli_argv
 from contracts.ports.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
-from tests.assembly._assembly_test_base import ISSUES, PASS, RuntimeTestBase
+from tests.assembly._assembly_test_base import ALIGNED_ISSUES, PASS, RuntimeTestBase
 from tests.assembly.fixtures import change, git
 from vocab import BbxError
 
@@ -543,7 +543,7 @@ class DeputyScenarios(RuntimeTestBase):
         shrunk = self.delegate("shrink", child, "--allow", "src/ui")
         self.assertEqual(shrunk["write_scope"], ["src/ui"])
         draft = change(Path(deputy["child_wt"]), "src/ui")
-        with patch.object(self.runtime.runner, "run_turn", side_effect=(ISSUES, ISSUES, PASS)) as model:
+        with patch.object(self.runtime.runner, "run_turn", side_effect=(ALIGNED_ISSUES, ALIGNED_ISSUES, PASS)) as model:
             self.cli("merge-branch", child, draft)
             denied = self._local_bbx(self.runtime, "review", str(self.repo), "--branch", sub, expected_code=2)
             self.assertEqual(denied["code"], "SUBBRANCH_REVIEW_DISALLOWED")
