@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
 from .worktree_contract import BranchInstanceSnapshot
 
@@ -27,7 +27,10 @@ class LeadReply:
 
 class LeadPort(Protocol):
     def dispatch(self, repo: Path, snapshot: BranchInstanceSnapshot, tier: str, *,
-                 conversation: Optional[str], action: Optional[str]) -> LeadReply: ...
+                 conversation: Optional[str], action: Optional[str],
+                 on_bound: Optional[Callable[[], None]] = None) -> LeadReply:
+        """Call on_bound once after all binding copies are persisted, before awaiting the report."""
+        ...
 
     def gc(self, *, apply: bool = False, sealed_keys: Sequence[str] = (),
            primary_keys: Sequence[str] = ()) -> Mapping[str, Any]: ...

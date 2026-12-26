@@ -281,7 +281,7 @@ class AgyRelay(LeadPort):
                     collected.append(key)
         return {"applied": apply, "bindings": collected}
 
-    def dispatch(self, repo, snapshot, tier, *, conversation, action):
+    def dispatch(self, repo, snapshot, tier, *, conversation, action, on_bound=None):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():
             raise BbxError("lead", "CODEX_BRANCH_REQUIRED", snapshot.target_ref)
         request = {"bbx_relay": action or "start", "tier": tier, "lock": _lock(repo, snapshot)}
@@ -322,6 +322,8 @@ class AgyRelay(LeadPort):
                     record = dict(binding, primary_key=primary_key, binding_keys=sorted(history))
                     for path in paths:
                         write_json_atomic(path, record)
+                    if on_bound is not None:
+                        on_bound()
 
                 return _run(repo, request, conversation, bind)
         except BbxError as exc:

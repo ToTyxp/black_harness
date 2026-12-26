@@ -48,6 +48,24 @@ class PortHandoffTests(RuntimeTestBase):
         self.worker = occ.call_args.kwargs
         self.runner_args = runner.call_args.kwargs
 
+    def test_lead_writer_covers_binding_and_unwinds_on_failure(self):
+        self.guard.validate_bbx_paths.return_value = None
+        for bound in (False, True):
+            with self.subTest(bound=bound), patch("assembly.bbx_cli.occ_writer") as writer:
+                def dispatch(repo, snapshot, tier, *, conversation, action, on_bound):
+                    writer.return_value.__enter__.assert_called_once()
+                    writer.return_value.__exit__.assert_not_called()
+                    if bound:
+                        on_bound()
+                        writer.return_value.__exit__.assert_called_once()
+                    raise BbxError("lead", "AGY_FAILED")
+
+                self.rt.relay.dispatch.side_effect = dispatch
+                result = self._local_bbx(self.rt, "lead", str(self.tmp), "--branch", "feat/topic",
+                                         "--tier", "flash", expected_code=1)
+                self.assertEqual(result["code"], "AGY_FAILED")
+                writer.return_value.__exit__.assert_called_once()
+
     def test_gc_handoffs_and_dry_run_writer_exclusion(self):
         self.assertIs(self.worker["active_cow_paths"], self.runner.active_cow_paths)
         removed = self.tmp / "removed"

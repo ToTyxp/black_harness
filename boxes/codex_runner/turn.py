@@ -236,7 +236,7 @@ class Turn:
         self._check_settings(response)
         if isinstance(response.get("turn"), dict):
             self._check_settings(response["turn"])
-        return await self.events()
+        return await self.events(self.hard_deadline)
 
     def _observed_ids(self) -> set[str]:
         observed = (self.route.active | self.route.completed) - self.previous_turns
@@ -432,7 +432,8 @@ class Turn:
         self._check_settings(thread)
         return response
 
-    async def events(self) -> dict:
+    async def events(self, deadline: float | None = None) -> dict:
+        # Expose the fixed ceiling to wrappers. The run timer tracks the moving idle deadline.
         while (message := await self.route.queue.get()) is not None:
             if self._expired():
                 self.route.queue.put_nowait(message)

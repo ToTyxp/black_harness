@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 import math
 import os
@@ -670,9 +670,11 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
 
 def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     _check_host_paths(rt, "lead", {"repo": str(args.repo)})
-    with occ_writer(rt.config_dir):
+    with ExitStack() as writer:
+        writer.enter_context(occ_writer(rt.config_dir))
         snapshot = rt.occ.active_branch(args.repo, args.branch)
-    reply = rt.relay.dispatch(args.repo, snapshot, args.tier, conversation=args.conversation, action=args.action)
+        reply = rt.relay.dispatch(args.repo, snapshot, args.tier, conversation=args.conversation,
+                                  action=args.action, on_bound=writer.close)
     branch = short_branch_name(snapshot.target_ref)
     metadata = {
         "branch": branch, "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,

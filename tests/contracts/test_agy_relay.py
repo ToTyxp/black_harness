@@ -182,6 +182,14 @@ class DispatchTests(unittest.TestCase):
         proc = popen.return_value
         proc.wait.return_value = 0
 
+        notifications = []
+
+        def on_bound():
+            record = json.loads(self.path.read_text())
+            for key in record["binding_keys"]:
+                self.assertEqual(json.loads((self.relay.directory / key).read_text()), record)
+            notifications.append(record["recipient"])
+
         def events():
             inode = self.lock.stat().st_ino
             request = json.loads(popen.call_args.args[0][-1])
@@ -190,6 +198,7 @@ class DispatchTests(unittest.TestCase):
             step = dict(state="DONE", conversation_id=session, tool_name="invoke_subagent",
                         subagent_info=dict(subagents=[lead]))
             yield json.dumps(dict(event="step_update", step_update=step))
+            self.assertEqual(notifications, [recipient])
             self.assertEqual(self.lock.stat().st_ino, inode)
             self.assertEqual(previous.read(), old)
             keys = sorted(sha256(f"{p}\0instance".encode()).hexdigest() for p in (self.repo, linked, alias))
@@ -212,7 +221,9 @@ class DispatchTests(unittest.TestCase):
         alias = self.repo / "alias"
         alias.symlink_to(linked)
         with stream, self.path.open() as previous, patch.dict(os.environ, GIT_DIR="bad", GIT_WORK_TREE="bad"):
-            reply = self.relay.dispatch(alias, self.snapshot, "flash", conversation=None, action=None)
+            reply = self.relay.dispatch(alias, self.snapshot, "flash", conversation=None, action=None,
+                                        on_bound=on_bound)
+            self.assertEqual(notifications, [recipient])
             self.assertEqual(reply.recipient, recipient)
             for operand in (linked, alias):
                 mirror = self.relay.directory / sha256(f"{operand}\0instance".encode()).hexdigest()
