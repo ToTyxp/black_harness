@@ -300,8 +300,8 @@ def save_delegation(state, lease):
 def finish_merge(state, record):
     """Complete the same transition on a CAS retry or a recovered journal."""
     key = record["delegation_id"]
-    lease = _records.decode(_state.read_json(_records.delegation_path(state, key)))
-    if (lease.delegation_id != key or lease.generation != record["delegation_generation"]
+    lease = _records.read_delegation(state, key)
+    if (lease.generation != record["delegation_generation"]
             or lease.child_instance_id != record["instance_id"]
             or lease.parent_instance_id != record["parent_instance_id"]):
         raise BbxError("delegate", "DELEGATION_MISMATCH", key)

@@ -167,11 +167,18 @@ class OccGcExam(OccTestBase):
 
     def test_taken_over_draft_is_disposed_while_parent_is_active(self):
         ref, branch, tip = self._escalated_draft()
+        state = self.repo_state
+        hot = state.subdir("delegations") / f"{ref.split('/')[-1]}.json"
+        cold = state.archive("delegations") / hot.name
+        cold.parent.mkdir(parents=True)
+        hot.rename(cold)
+        self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
         self.engine.takeover_delegation(self.repo, branch=branch, draft_sha=tip)
         result = self.engine.gc(self.repo, apply=True)
         self.assertIn(ref, result["removed_refs"])
         self.assertEqual(next(r["bucket"] for r in result["refs"] if r["ref"] == ref), "disposed")
-        self.assertTrue(self.repo_state.records("delegations"))
+        self.assertTrue(hot.exists())
+        self.assertTrue(cold.exists())
 
     def test_escalated_draft_lives_until_parent_retires(self):
         ref, _, _ = self._escalated_draft()

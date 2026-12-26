@@ -109,8 +109,23 @@ class ArchivedLeaseExam(LeaseKernelBase):
         write_json(cold, {**read_json(hot), "write_scope": scope})
         target = _records.child_ref("delivery--dep-api")
         self.assertEqual(_records.lookup(state, target).write_scope, ("app/**",))
+        self.assertEqual(self.engine.list_delegations(self.repo, "delivery"), (_records.lookup(state, target),))
         hot.unlink()
         self.assertEqual(_records.lookup(state, target).write_scope, tuple(scope))
+        self.assertEqual(self.engine.list_delegations(self.repo, "delivery"), (_records.lookup(state, target),))
+        parent = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == "feat/delivery")
+        summary, = parent["delegations"]
+        self.assertEqual((summary["state"], summary["write_scope"]), ("ACTIVE", tuple(scope)))
+        with patch.object(jj, "require_version"):
+            self.check_error("SCOPE_CONFLICT", self.submit, "overlap", spec("other", "app/**"))
+        self.check_error("SCOPE_CONFLICT", self.engine.open_delegation, self.repo, branch="delivery",
+                         deputy_id="other", allow=["app/**"], goal="Other", gate=DEFAULT_VERIFY_CMD)
+        self.check_error("OPEN_LEASES", self.engine.merge_main, self.repo, "delivery", self.base)
+        self.engine.abort_delegation(self.repo, branch=opened["child_branch"])
+        revoked, = self.engine.list_delegations(self.repo, "delivery")
+        self.assertEqual(revoked.state, "ABORTED")
+        self.assertEqual(read_json(cold)["state"], "ACTIVE")
+        self.assertEqual(self.engine.resolve_child_worktree(self.repo, "delivery").active_delegation_scopes, ())
 
     @patch.object(jj, "require_version")
     def test_creation_reloads_siblings_and_retires_cancelled_workspace(self, _version):

@@ -274,6 +274,14 @@ print(json.dumps(dict(event="result", result=result)))
             if expected == "deny":
                 self.assertIn("deputy.outside_allow", verdict["reason"])
 
+        lead = f'[SUBAGENT_LOCK role=squad_lead branch={branch} repo="{repo}"]'
+        target = Path(parent["child_wt"]) / "app/[locale]/page.tsx"
+        payload = dict(workspace=repo, cwd=repo, lastUserInput=lead,
+                       toolCall=dict(name="edit_file", args=dict(TargetFile=str(target))))
+        verdict = handle_pre_tool_use(json.dumps(payload), self.runtime)
+        self.assertEqual(verdict["decision"], "deny", verdict)
+        self.assertIn("host.branch_protect", verdict["reason"])
+
         dry = self.local("gc", repo)
         self.assertFalse(dry["warnings"])
         self.assertTrue(set(map(str, locks)) <= {row["path"] for row in dry["locks"] if row["reclaimable"]})

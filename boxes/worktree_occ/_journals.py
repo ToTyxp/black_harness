@@ -9,7 +9,7 @@ from contracts.ports.worktree_contract import (
 )
 from contracts.primitives.path_rules import scope_patterns
 from vocab import (
-    BbxError, DELEGATIONS_SUBDIR, DELEGATION_BRANCHES_SUBDIR, DELEGATION_BRANCH_SEP, MERGES_SUBDIR,
+    BbxError, DELEGATION_BRANCHES_SUBDIR, DELEGATION_BRANCH_SEP, MERGES_SUBDIR,
     is_ordinary_branch, parse_run_id,
 )
 
@@ -34,14 +34,19 @@ def _unsealed_branch(repo, state, target, *, check_pending=True):
     return snapshot
 
 
+def check_active_branch(repo, state, target):
+    """Validate without reacquiring policy_lock once pending merges are accounted for."""
+    snapshot = _unsealed_branch(repo, state, target, check_pending=False)
+    _records.require_active_branch(state, target)
+    if not g.ref_oid(repo, target) or registered_child(repo, state, target) is None:
+        raise BbxError("child", "CHILD_WORKTREE_REQUIRED", target)
+    return snapshot
+
+
 def active_branch(repo, state, target):
     pending = any(scan(state.subdir(MERGES_SUBDIR), ".*.pending"))
     with branch_policy(repo, state, target) if pending else nullcontext():
-        snapshot = _unsealed_branch(repo, state, target, check_pending=False)
-        _records.require_active_branch(state, target)
-        if not g.ref_oid(repo, target) or registered_child(repo, state, target) is None:
-            raise BbxError("child", "CHILD_WORKTREE_REQUIRED", target)
-        return snapshot
+        return check_active_branch(repo, state, target)
 
 
 def _resolve_coordinator(state, previous, base, requested, reset):
@@ -327,10 +332,8 @@ def collect_branch_snapshots(repo, state, inventory, *, apply, pending_targets=(
                     recover_open(repo, state, path)
                 except (BbxError, OSError) as exc:
                     inventory.setdefault("warnings", []).append({"path": str(path), "detail": str(exc)})
-        if state.subdir(DELEGATIONS_SUBDIR).exists():
-            with state.policy_lock():
-                for record in state.records(DELEGATIONS_SUBDIR):
-                    _records.decode(record)
+        with state.policy_lock():
+            _records.effective_delegations(state)
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref

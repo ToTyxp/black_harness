@@ -11,7 +11,7 @@ from contracts.ports.worktree_contract import CONSULT_ARCHIVE_DIR, REVIEW_ARCHIV
 from contracts.primitives.atomic_io import rmtree_owned, try_lock_existing
 from contracts.primitives.runtime_env import resolve_cache_dir, resolve_canonical_path, sandbox_prefix
 from vocab import (
-    BbxError, CHILD_WORKTREES_DIR, COLD_ARCHIVE_RETENTION_SEC, DELEGATIONS_SUBDIR, DELEGATION_BRANCH_SEP,
+    BbxError, CHILD_WORKTREES_DIR, COLD_ARCHIVE_RETENTION_SEC, DELEGATION_BRANCH_SEP,
     DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, LEASES_SUBDIR, MERGES_SUBDIR, POLICY_LOCK_FILE,
     RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, parse_run_id, parse_slice_id,
 )
@@ -149,7 +149,7 @@ def _ownership(repo, state, runs, busy):
     targets.update(g.line(repo, "for-each-ref", "--format=%(refname)", "refs/heads/").splitlines())
     active.update(s.instance_id for s in snapshots if s.instance_id not in merged and s.target_ref in targets)
     active.update(run["instance_id"] for run in runs if _protected(run, busy, merged, targets))
-    delegations = [_records.decode(r) for r in state.records(DELEGATIONS_SUBDIR)]
+    delegations = _records.effective_delegations(state)
     for lease in delegations:
         if lease.state == "ACTIVE":
             active.update((lease.parent_instance_id, lease.child_instance_id))

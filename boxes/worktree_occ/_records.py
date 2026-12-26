@@ -18,7 +18,7 @@ from vocab import (
 )
 
 from ._spec import validate_contract
-from ._state import read_json
+from ._state import read_json, scan
 
 
 _DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
@@ -97,9 +97,26 @@ def delegation_path(state, key, *, create=False):
     return state.record_path(DELEGATIONS_SUBDIR, key)
 
 
+def read_delegation(state, key):
+    record = read_json(delegation_path(state, key))
+    if record is None:
+        raise BbxError("delegate", "DELEGATION_NOT_FOUND", key)
+    lease = decode(record)
+    if lease.delegation_id != key:
+        raise BbxError("delegate", "DELEGATION_MISMATCH", key)
+    return lease
+
+
+def effective_delegations(state):
+    """Resolve each ID once so a hot transition supersedes its archived lease."""
+    roots = state.subdir(DELEGATIONS_SUBDIR), state.archive(DELEGATIONS_SUBDIR)
+    keys = {path.stem for root in roots for path in scan(root, "*.json")}
+    return tuple(read_delegation(state, key) for key in sorted(keys))
+
+
 def for_parent(state, target):
     branch = short_branch_name(target)
-    return tuple(decode(record) for record in state.records(DELEGATIONS_SUBDIR) if record["parent_branch"] == branch)
+    return tuple(lease for lease in effective_delegations(state) if lease.parent_branch == branch)
 
 
 def active_scopes(state, target, exclude=None):
@@ -108,12 +125,8 @@ def active_scopes(state, target, exclude=None):
 
 
 def _bound_lease(state, target, identity, contract):
-    key = _delegation_id(identity)
-    record = read_json(delegation_path(state, key))
-    if not record:
-        raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
-    lease = decode(record)
-    if (not is_ordinary_branch(lease.parent_branch) or lease.delegation_id != key or lease.child_instance_id != identity
+    lease = read_delegation(state, _delegation_id(identity))
+    if (not is_ordinary_branch(lease.parent_branch) or lease.child_instance_id != identity
             or HEADS_PREFIX + lease.child_branch != target
             or HEADS_PREFIX + lease.parent_branch != contract.base_ref
             or not lease.child_branch.startswith(lease.parent_branch + DELEGATION_BRANCH_SEP)

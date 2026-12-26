@@ -78,7 +78,7 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(status["feat/plan--one"]["base_sha"], parent_head)
         self.assertEqual(status["feat/plan--one"]["review_status"], "UNREVIEWED")
 
-    def test_merge_recovery_updates_parent_then_main_and_gc(self):
+    def landed_child(self):
         child = self.add_child("plan--one")
         receipt = self.engine.submit(
             self.repo, branch="plan--one", request_id="leaf", run_id="child-run", default_verify_cmd="test -f base.txt",
@@ -89,7 +89,33 @@ class OccPlanTreeExam(OccTestBase):
         self.engine.run_job(self.repo, lease_id=key, generation=ticket.generation)
         result = self.engine.wait_any(self.repo, branch="plan--one", lease_ids=[key], timeout_sec=0)
         self.assertEqual(result["state"], "ABSORBED", result)
-        verified = result["landed_oid"]
+        return child, result["landed_oid"]
+
+    def test_delegation_recovers_included_child_while_unrelated_merge_is_pending(self):
+        _, verified = self.landed_child()
+        self.engine.branch_configure(self.repo, "other", self.parent_contract)
+        self.engine.branch_configure(self.repo, "other--two", replace(self.child_contract, base_ref="feat/other"))
+        other_tip = self.change(self.checkout("other--two"), "other.txt")
+        with self.interrupt_after_checkout(self.checkout("other")), self.assertRaises(KeyboardInterrupt):
+            self.engine.merge_branch(self.repo, "other--two", other_tip)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.engine.merge_branch(self.repo, "plan--one", verified)
+
+        state = self.repo_state
+        records = state.subdir("merges")
+        included = records / f".{verified}.pending"
+        unrelated = records / f".{other_tip}.pending"
+        self.assertEqual(json.loads(included.read_bytes())["run_ids"], ["child-run"])
+        before = unrelated.read_bytes()
+        opened = self.engine.open_delegation(self.repo, branch="plan", deputy_id="docs", allow=["docs/**"],
+                                             goal="Document plan", gate="true")
+        self.assertEqual(opened["base_sha"], verified)
+        self.assertEqual(state.run("child-run")["merged_verified_sha"], verified)
+        self.assertFalse(included.exists())
+        self.assertEqual(unrelated.read_bytes(), before)
+
+    def test_merge_recovery_updates_parent_then_main_and_gc(self):
+        child, verified = self.landed_child()
         worker = Path(self.engine.status(self.repo, "child-run")["run"]["slices"]["leaf"]["wt_real"])
         with self.assertRaises(BbxError) as wrong_route:
             self.engine.merge_main(self.repo, "plan--one", verified)

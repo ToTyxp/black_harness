@@ -15,7 +15,7 @@ from vocab import MERGES_SUBDIR, BbxError, DELEGATION_BRANCH_SEP, is_ordinary_br
 from . import _budget, _journals, _records, _snapshots, _git as g, _lease_state as leases, _state
 from ._candidate_tree import check_changed_links
 from ._records import (
-    _CHILD_INSTANCE_PREFIX, _delegation_id, covers_delegation_scope, decode, delegation_path, for_parent,
+    _CHILD_INSTANCE_PREFIX, _delegation_id, covers_delegation_scope, for_parent,
     lookup, require_active_branch,
 )
 from ._spec import validate_contract
@@ -126,7 +126,7 @@ class Delegations:
         if self._validate_verify_command and (reason := self._validate_verify_command(gate, str(repo))):
             raise BbxError("delegate", "VERIFY_CMD_DISALLOWED", reason)
         with _journals.branch_policy(repo, state, target):
-            parent = _journals.active_branch(repo, state, target)
+            parent = _journals.check_active_branch(repo, state, target)
             protect = _patterns(protect, "INVALID_SCOPE")
             if any("," in pattern for pattern in (*parent.contract.protect, *protect)):
                 raise BbxError("delegate", "INVALID_LOCK_VALUE", "Comma in protect pattern")
@@ -169,7 +169,7 @@ class Delegations:
         target = _records.child_ref(branch)
         scope = _patterns(allow, "SCOPE_SHRINK_DENIED")
         with _journals.branch_policy(repo, state, target):
-            _journals.active_branch(repo, state, target)
+            _journals.check_active_branch(repo, state, target)
             lease = require_active_branch(state, target)
             if not lease:
                 raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
@@ -218,7 +218,7 @@ class Delegations:
                 if exc.code not in ("LEASE_MISMATCH", "LEASE_NOT_FOUND"):
                     raise
         with _journals.branch_policy(repo, state, target):
-            current = decode(_state.read_json(delegation_path(state, lease.delegation_id)))
+            current = _records.read_delegation(state, lease.delegation_id)
             if current.state == "ABSORBED":
                 return {"ok": True, **asdict(current)}
             if current != require_active_branch(state, target):

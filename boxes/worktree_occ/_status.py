@@ -7,7 +7,7 @@ from contracts.ports.worktree_contract import (
     DelegationState, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
 )
 from contracts.primitives.text_budget import clip_utf8
-from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_branch_name
+from vocab import MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_branch_name
 
 from . import _snapshots, _git as g, _lease_state, _records, _review
 
@@ -115,8 +115,7 @@ def _repository_status(repo, state):
     merges = [row for _, row in nlargest(STATUS_RUNS_LIMIT, merge_summaries(), key=lambda entry: entry[0])]
     branches = []
     delegations = {}
-    for record in state.records(DELEGATIONS_SUBDIR):
-        lease = _records.decode(record)
+    for lease in _records.effective_delegations(state):
         children = leases.get(_records.child_ref(lease.child_branch), ())
         delegations.setdefault(lease.parent_instance_id, []).append(asdict(_delegation_summary(
             lease, [row["state"] for row in children if row["instance_id"] == lease.child_instance_id],
