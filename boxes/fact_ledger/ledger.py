@@ -20,7 +20,7 @@ from contracts.ports.ledger_contract import (
 from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import BbxError, EventId
 
-from ._index import SYNTHETIC_REF_PREFIXES, WriteIndex, _reference_key, has_reference
+from ._index import WriteIndex, _reference_key, has_reference
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
 from .storage import append_record, append_records, daily_files, events_directory, open_regular, read_records
 
@@ -125,12 +125,8 @@ class FactLedger:
                     if key is not None:
                         key = _reference_key(key)
                         existing = index.find_key(key)
-                        if not existing and key.startswith(SYNTHETIC_REF_PREFIXES):
-                            existing = index.find_reference(key, reservation=True)
                     elif ref:
-                        existing = index.find_reference(ref, reservation=action == "turn_preflight")
-                        if not existing and ref.startswith(SYNTHETIC_REF_PREFIXES):
-                            existing = index.find_key(_reference_key(ref))
+                        existing = index.find_reference(_reference_key(ref), reservation=action == "turn_preflight")
                     if existing:
                         ids.append(existing)
                         continue

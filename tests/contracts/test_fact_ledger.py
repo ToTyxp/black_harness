@@ -17,6 +17,14 @@ from vocab import BbxError
 
 
 class FactLedgerTests(unittest.TestCase):
+    SYNTHETIC_PAIRS = (
+        ("merge_cli_digest", "merge_cli_digest"),
+        ("merge_sess_Team_A_AbCdEf012345", "merge_sess_Team_A_abcdef012345"),
+        ("sess_ptr_Team_hash", "sess_ptr_Team_hash"),
+        ("plan_sess_Team", "plan_sess_Team"),
+        ("post_error_evt", "post_error_evt"),
+    )
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -27,13 +35,7 @@ class FactLedgerTests(unittest.TestCase):
     def test_synthetic_replays_bridge_both_domains_without_rewriting_history(self):
         self.events.mkdir(parents=True)
         daily = self.events / "2001-01-01.jsonl"
-        pairs = (
-            ("merge_cli_digest", "merge_cli_digest"),
-            ("merge_sess_Team_A_AbCdEf012345", "merge_sess_Team_A_abcdef012345"),
-            ("sess_ptr_Team_hash", "sess_ptr_Team_hash"),
-            ("plan_sess_Team", "plan_sess_Team"),
-            ("post_error_evt", "post_error_evt"),
-        )
+        pairs = self.SYNTHETIC_PAIRS
         for field in ("preflight_event_id", "idempotency_key"):
             rows = [{"event_id": f"{field}-{i}", field: ref if field == "preflight_event_id" else key}
                     for i, (ref, key) in enumerate(pairs)]
@@ -52,6 +54,31 @@ class FactLedgerTests(unittest.TestCase):
             self.assertFalse(self.ledger.has_preflight_event("merge_sess_team_a_abcdef012345"))
             self.assertEqual(daily.read_bytes(), before)
             self.assertEqual(self.ledger.summarize_recent().total_events, len(rows))
+
+    def test_synthetic_replays_return_first_receipt_in_journal_order(self):
+        for ref, key in self.SYNTHETIC_PAIRS:
+            legacy = {"preflight_event_id": ref}
+            keyed = {"idempotency_key": key}
+            dual = legacy | keyed
+            batch = tuple(FactEventInput("runtime_hook", "probe", 0, **fields)
+                          for fields in (legacy, keyed, dual))
+            histories = ((legacy, dual), (keyed, legacy), (legacy, keyed), (keyed, dual))
+            for i, (early, late) in enumerate(histories):
+                for day in ("01", "02"):
+                    with self.subTest(key=key, early=early, late=late, day=day):
+                        root = self.root / key / str(i) / day
+                        events = root / "events"
+                        events.mkdir(parents=True)
+                        first = events / "2001-01-01.jsonl"
+                        second = events / f"2001-01-{day}.jsonl"
+                        first.write_text(json.dumps({"event_id": "z-first", **early}) + "\n")
+                        with second.open("a") as stream:
+                            stream.write(json.dumps({"event_id": "a-later", **late}) + "\n")
+                        before = {path: path.read_bytes() for path in (first, second)}
+                        expected = ("z-first",) * 3
+                        self.assertEqual(FactLedger(root).append_events(batch), expected)
+                        self.assertEqual(tuple(FactLedger(root).append_event(e) for e in batch), expected)
+                        self.assertEqual({p: p.read_bytes() for p in events.glob("*.jsonl")}, before)
 
     def test_pending_synthetic_aliases_preserve_session_case_and_ordinary_key_isolation(self):
         raw = "merge_sess_Team_A_ABCDEF123456"

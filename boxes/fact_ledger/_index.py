@@ -36,6 +36,18 @@ class _DailyKeys:
     keys: dict[str, EventId] = field(default_factory=dict)
     refs: dict[str, EventId] = field(default_factory=dict)
 
+    def _remember(self, token: str, event_id: EventId, *, keyed: bool = False) -> None:
+        domain, other = (self.keys, self.refs) if keyed else (self.refs, self.keys)
+        # Both synthetic domains retain the first receipt seen in journal order.
+        if token.startswith(SYNTHETIC_REF_PREFIXES) and token in other:
+            event_id = other[token]
+        domain.setdefault(token, event_id)
+
+    def reference(self, ref: str) -> EventId | None:
+        if ref.startswith(SYNTHETIC_REF_PREFIXES) and ref in self.keys:
+            return self.keys[ref]
+        return self.refs.get(ref)
+
     def include(self, record: dict) -> None:
         key = record.get("idempotency_key")
         event_id = record.get("event_id")
@@ -44,11 +56,11 @@ class _DailyKeys:
                 raise ValueError("Missing event ID for ledger key")
             return
         if isinstance(key, str):
-            self.keys.setdefault(_reference_key(key), EventId(event_id))
-        self.refs.setdefault(event_id, EventId(event_id))
+            self._remember(_reference_key(key), EventId(event_id), keyed=True)
+        self._remember(event_id, EventId(event_id))
         ref = record.get("preflight_event_id")
         if isinstance(ref, str):
-            self.refs.setdefault(_reference_key(ref), EventId(event_id))
+            self._remember(_reference_key(ref), EventId(event_id))
 
 
 def _load(dir_fd: int, name: str) -> _DailyKeys | None:
@@ -71,6 +83,10 @@ def _load(dir_fd: int, name: str) -> _DailyKeys | None:
             # Rebuild older snapshots in journal order to preserve the earliest receipt.
             if any(ref != _reference_key(ref) for ref in domain):
                 return None
+        # A split receipt carries no ordering information. Rebuild it from JSONL.
+        if any(key.startswith(SYNTHETIC_REF_PREFIXES) and key in index.refs and index.refs[key] != receipt
+               for key, receipt in index.keys.items()):
+            return None
         return index
     except (OSError, ValueError, TypeError, KeyError):
         # Atomic replacement can unlink a reader's descriptor before fstat.
@@ -129,11 +145,10 @@ def has_reference(dir_fd: int, ref: str) -> bool:
         target = "-".join(match.groups()) + ".jsonl"
         if is_daily_file(dir_fd, target) and ref in _refresh(dir_fd, target)[0].refs:
             return True
-    synthetic = ref.startswith(SYNTHETIC_REF_PREFIXES)
     for name in reverse_daily_files(dir_fd):
         if name != target:
             day, _ = _refresh(dir_fd, name)
-            if ref in day.refs or (synthetic and ref in day.keys):
+            if day.reference(ref):
                 return True
     return False
 
@@ -166,6 +181,8 @@ class WriteIndex:
         return reversed(self.names) if reverse else iter(self.names)
 
     def find_key(self, key: str) -> EventId | None:
+        if key.startswith(SYNTHETIC_REF_PREFIXES):
+            return self.find_reference(key, reservation=True)
         if key in self.pending.keys:
             return self.pending.keys[key]
         for name in self._names(reverse=True):
@@ -175,13 +192,13 @@ class WriteIndex:
         return None
 
     def find_reference(self, ref: str, *, reservation: bool) -> EventId | None:
-        ref = _reference_key(ref)
         for name in self._names(reverse=False):
-            if existing := self._day(name).refs.get(ref):
-                if not self.single or reservation:
+            day = self._day(name)
+            if existing := day.reference(ref):
+                if not self.single or reservation or ref not in day.refs:
                     self.replayed.add(name)
                 return existing
-        return self.pending.refs.get(ref)
+        return self.pending.reference(ref)
 
     def stage(self, name: str, record: dict) -> None:
         self.pending.include(record)

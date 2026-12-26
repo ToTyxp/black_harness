@@ -76,6 +76,25 @@ class FactLedgerIndexTests(unittest.TestCase):
                          first)
         self.assertEqual(reopened.summarize_recent().total_events, 1)
 
+    def test_conflicting_synthetic_receipts_in_valid_snapshot_rebuild_in_line_order(self):
+        self.events.mkdir(parents=True)
+        daily = self.events / "2001-01-01.jsonl"
+        daily.write_bytes(
+            b'{"event_id":"first","preflight_event_id":"plan_sess_A"}\n'
+            b'{"event_id":"later","idempotency_key":"plan_sess_A","preflight_event_id":"plan_sess_A"}\n'
+        )
+        event = FactEventInput("runtime_hook", "probe", 0, idempotency_key="plan_sess_A")
+        self.assertEqual(self.ledger.append_event(event), "first")
+        sidecar = self.events / f".{daily.name}.keys-v2"
+        index = json.loads(sidecar.read_bytes().split(b"\n", 1)[1])
+        index["keys"]["plan_sess_A"] = "later"
+        payload = json.dumps(index).encode()
+        sidecar.write_bytes(sha256(payload).hexdigest().encode() + b"\n" + payload)
+
+        self.assertEqual(FactLedger(self.root).append_event(event), "first")
+        with patch.object(os, "replace", side_effect=AssertionError("republished clean snapshot")):
+            self.assertEqual(FactLedger(self.root).append_event(event), "first")
+
     def test_phase_key_wins_over_shared_references_and_survives_rotation(self):
         reserve = FactEventInput(
             "codex_runner", "turn_preflight", 0, preflight_event_id="shared",
