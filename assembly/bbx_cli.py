@@ -673,7 +673,7 @@ def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     with ExitStack() as writer:
         writer.enter_context(occ_writer(rt.config_dir))
         snapshot = rt.occ.active_branch(args.repo, args.branch)
-        reply = rt.relay.dispatch(args.repo, snapshot, args.tier, conversation=args.conversation,
+        reply = rt.relay.dispatch(args.lead_repo, snapshot, args.tier, conversation=args.conversation,
                                   action=args.action, on_bound=writer.close)
     branch = short_branch_name(snapshot.target_ref)
     metadata = {
@@ -763,14 +763,19 @@ _HANDLERS = {
 
 @contextmanager
 def _cancel_on_term(command):
-    if command not in ("exec", "review", "run") or threading.current_thread() is not threading.main_thread():
+    if command not in ("exec", "review", "run", "lead") or threading.current_thread() is not threading.main_thread():
         yield
         return
     cancelled = False
 
     def cancel(signum, frame):
         nonlocal cancelled
+        if cancelled:
+            return
         cancelled = True
+        if command == "lead":
+            # Unwind through relay cleanup while the binding locks are held.
+            raise SystemExit(128 + signum)
 
     previous = signal.signal(signal.SIGTERM, cancel)
     token = turn_cancel_check.set(lambda: cancelled)

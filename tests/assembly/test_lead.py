@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import signal
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -54,6 +55,27 @@ emit(event="result", result=dict(conversation_id=session, status={status!r}, res
 
     def dispatch(self, *extra, expected=1):
         return self._local_bbx(self.runtime, "lead", *self.args, "--tier", "flash", *extra, expected_code=expected)
+
+    def test_sigterm_reaps_relay_and_restores_handler(self):
+        pidfile = self.tmp / "agy.pid"
+        self.path.write_text(f"""#!/usr/bin/env python3
+import os, signal, time
+from pathlib import Path
+Path({str(pidfile)!r}).write_text(str(os.getpid()))
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(10)
+""")
+        def unexpected_term(signum, frame):
+            self.fail("lead did not intercept SIGTERM")
+
+        previous = signal.signal(signal.SIGTERM, unexpected_term)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with self.assertRaises(SystemExit) as stopped:
+            self.dispatch()
+        self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+        self.assertIs(signal.getsignal(signal.SIGTERM), unexpected_term)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(int(pidfile.read_text()), 0)
 
     def test_missing_review_rejects_fabricated_pass_and_binds_one_lead(self):
         self.assertEqual(self.dispatch()["code"], "NEW_REVIEW_REQUIRED")

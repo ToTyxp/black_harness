@@ -54,6 +54,16 @@ class CliContractTests(unittest.TestCase):
         handlers = dict.fromkeys(BBX_SUBCOMMANDS, lambda _: None)
         self.parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test")
 
+    def test_lead_preserves_stable_operand_before_canonicalization(self):
+        handlers = dict.fromkeys(BBX_SUBCOMMANDS, lambda _: None)
+        parser = build_bbx_parser(ArgumentParser, handlers, description="BBX test", resolve_repo=False)
+        parsed = parser.parse_args(["lead", "PROJECT", "--branch", "feat/test", "--tier", "flash"])
+        canonical = Path("project").resolve()
+        with patch("contracts.cli._cli_options.resolve_canonical_path", return_value=canonical):
+            decoded = decode_bbx_namespace(parsed)
+        self.assertEqual(decoded.repo, canonical)
+        self.assertEqual(decoded.lead_repo, Path("PROJECT").resolve())
+
     def test_consolidated_subcommands(self):
         self.assertEqual(CLI_CONTRACT_VERSION, "13.0")
         self.assertEqual(set(BBX_SUBCOMMANDS), {

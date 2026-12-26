@@ -175,6 +175,9 @@ print(json.dumps(dict(event="result", result=result)))
                     snapshot = self.local("branch", str(primary), "--branch", branch, "--goal", "Lead",
                                           "--gate", "true", "--coordinator", "codex")
                     self.repo = Path(snapshot["child_wt"])
+                    alternate = self.repo.with_name(self.repo.name.swapcase())
+                    if alternate.exists() and alternate.samefile(self.repo):
+                        self.repo = alternate
                     args = ("--branch", branch, "--tier", "flash")
                     os.environ["SESSION"], os.environ["RECIPIENT"] = str(uuid4()), str(uuid4())
                     resume = ("--conversation", os.environ["SESSION"], "--action", "sync")
@@ -184,8 +187,9 @@ print(json.dumps(dict(event="result", result=result)))
 
                     if old_first:
                         self.assertEqual(self.cli("lead", *args, error=True)["code"], "LEAD_BLOCKED")
-                        self.assertEqual(current(primary), "LEAD_ALREADY_BOUND")
+                        self.assertEqual(current(self.repo), "LEAD_ALREADY_BOUND")
                         self.assertEqual(current(self.repo, *resume), "LEAD_BLOCKED")
+                        self.assertEqual(current(primary), "LEAD_ALREADY_BOUND")
                     else:
                         self.assertEqual(current(self.repo), "LEAD_BLOCKED")
                     self.assertEqual(self.cli("lead", *args, *resume, error=True)["code"], "LEAD_BLOCKED")

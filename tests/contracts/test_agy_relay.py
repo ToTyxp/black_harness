@@ -150,6 +150,35 @@ class DispatchTests(unittest.TestCase):
             self.dispatch()
         self.assertEqual(busy.exception.code, "LEAD_BUSY")
 
+    @patch("boxes.agy_relay._run")
+    def test_stable_case_spelling_round_trip(self, run):
+        operand = self.repo.with_name(self.repo.name.upper())
+        stable = self.relay.directory / sha256(f"{operand.resolve()}\0instance".encode()).hexdigest()
+        session, recipient = str(uuid4()), str(uuid4())
+        binding = dict(conversation=session, recipient=recipient, tier="flash", contract_version=2)
+
+        def contact(repo, request, conversation, bind):
+            self.assertEqual(repo, self.repo)
+            if conversation:
+                self.assertEqual(request["recipient"], recipient)
+            bind(session, recipient)
+
+        run.side_effect = contact
+        with patch("boxes.agy_relay.resolve_canonical_path", return_value=self.repo):
+            for stable_first in (True, False):
+                with self.subTest(stable_first=stable_first):
+                    if stable_first:
+                        stable.write_text(json.dumps(binding))
+                    self.relay.dispatch(operand, self.snapshot, "flash",
+                                        conversation=session if stable_first else None,
+                                        action="sync" if stable_first else None)
+                    record = json.loads(stable.read_text())
+                    self.assertEqual(record, json.loads(self.path.read_text()))
+                    self.assertEqual(record["primary_key"], self.path.name)
+                    self.assertEqual({key: record[key] for key in binding}, binding)
+                    stable.unlink()
+                    self.path.unlink()
+
     @patch("boxes.agy_relay.subprocess.Popen")
     def test_raw_alias_lock_and_conflict_prevent_dispatch(self, popen):
         alias = self.repo / "alias"

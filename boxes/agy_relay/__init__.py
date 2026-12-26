@@ -18,7 +18,9 @@ from contracts.policies.model_policy import LEAD_WALL_TIMEOUT_SEC
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, lead_binding_keys, lead_binding_paths, resolve_primary_worktree
+from contracts.primitives.runtime_env import (
+    clean_git_env, lead_binding_keys, lead_binding_paths, resolve_canonical_path, resolve_primary_worktree,
+)
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
@@ -284,12 +286,15 @@ class AgyRelay(LeadPort):
     def dispatch(self, repo, snapshot, tier, *, conversation, action, on_bound=None):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():
             raise BbxError("lead", "CODEX_BRANCH_REQUIRED", snapshot.target_ref)
+        operand = repo
+        repo = resolve_canonical_path(operand)
         request = {"bbx_relay": action or "start", "tier": tier, "lock": _lock(repo, snapshot)}
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             primary = resolve_primary_worktree(repo)
-            keys = lead_binding_keys(lead_binding_paths(repo, primary), snapshot.instance_id)
+            paths_to_bind = (*lead_binding_paths(repo, primary), operand, operand.resolve())
+            keys = lead_binding_keys(paths_to_bind, snapshot.instance_id)
             primary_key, = lead_binding_keys((primary,), snapshot.instance_id)
             history = set(keys)
             paths = tuple(self.directory / key for key in keys)
