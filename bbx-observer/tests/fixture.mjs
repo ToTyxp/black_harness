@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 
 export function fixture(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'obs-')));
-  for (const [key, value] of Object.entries({ HOME: dir, BBX_CONFIG_DIR: dir, BBX_LOG_DIR: join(dir, 'logs') })) {
+  for (const [key, value] of Object.entries({ HOME: dir, BBX_CONFIG_DIR: dir, BBX_CACHE_DIR: dir, BBX_LOG_DIR: join(dir, 'logs') })) {
     const original = process.env[key];
     process.env[key] = value;
     t.after(() => {

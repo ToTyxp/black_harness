@@ -238,10 +238,10 @@ function renderAlerts() {
   function render(alert) {
     const { repo, lead, worker, event, code, reason, at } = alert;
     const id = event ? JSON.stringify(['event', repo.ref.repo, event.event_id ?? event, code, alert.session_id])
-      : worker?.id ?? lead.id;
-    if (event) nodes.set(id, alert);
+      : worker?.id ?? lead?.id ?? JSON.stringify([repo.ref.repo, code]);
+    if (event || !lead) nodes.set(id, alert);
     return `<button data-select="${escape(id)}" data-at="${at ?? ''}" class="${alerts.active.includes(alert) ? 'danger' : ''}">
-      <b>${escape(repo.ref.repo_name)} · ${escape(worker?.title ?? lead?.title ?? event.action)}</b>
+      <b>${escape(repo.ref.repo_name)} · ${escape(worker?.title ?? lead?.title ?? event?.action ?? '控制状态')}</b>
       <small>${fmt(at)} · ${code} · ${escape(reason)}</small></button>`;
   }
   byId('count').textContent = alerts.active.length + ' 项';
@@ -258,7 +258,7 @@ function leadSummary(lead) {
       ${kinds[w.kind]} · ${escape(w.title)}${w.live ? ' · 运行中' : ''}</button>`).join('');
     return `<div><p>${escape(title)}</p><div class="line">${chips}</div></div>`;
   }
-  const waves = lead.runs.map(run => group(`Wave · ${run.run_id} · ${run.goal}（${run.staged_slices}/${run.total_slices}）`,
+  const waves = lead.runs.map(run => group(`Wave · ${run.run_id} · ${run.goal}（${run.ready_slices}/${run.total_slices}）`,
     lead.workers.filter(w => w.run === run)));
   const others = lead.workers.filter(w => !w.run);
   if (others.length) waves.push(group('读工兵、审查与未绑定批次的回合', others));
@@ -273,6 +273,7 @@ function workerSummary(worker, now) {
   const metrics = [
     ['类型', kinds[kind]], ['时间', span(worker)], ['耗时', duration], ['轮次', data.round],
     ['子线程', live?.subagent_spawns ?? data.subagent_spawns], ['退出码', data.exit_code], ['围栏通过', data.fence_ok],
+    ['验测通过', data.verify_ok], ['验测原因', data.verify_reason],
     ['账本事件', data.event_id], ['审批拒绝', data.approval_red], ['拦截规则', data.denial_rules?.join(' · ') || null],
     ['含假设', data.has_assumptions == null ? null : data.has_assumptions ? '是' : '否'],
     ['缓存命中', data.cache_hit_rate == null ? null : (100 * data.cache_hit_rate).toFixed(1) + '%'],
@@ -291,6 +292,10 @@ function summary(now) {
   }
   const { repo, lead, worker, event } = node;
   const crumb = `<span class="sub">L1 · ${escape(repo.ref.repo_name)}</span>`;
+  if (!event && !lead) {
+    byId('summary').innerHTML = crumb + '<h3>' + escape(node.reason) + '</h3>';
+    return;
+  }
   if (event) {
     byId('summary').innerHTML = `${crumb}<h3>${escape(node.reason)}</h3>
       <div class="stats">${stat('账本事件', event.event_id)}${stat('来源', event.component)}${stat('会话', node.session_id)}
@@ -340,7 +345,7 @@ function details() {
       if (!signal.aborted) box.textContent = '无法读取详情，请检查本地连接。';
     }
   }
-  if (node.event) {
+  if (node.event || !lead) {
     if (node.session_id) load('codex:' + node.session_id);
     return;
   }
@@ -508,8 +513,13 @@ for (const el of [timeline, byId('mini')]) {
 const stream = new EventSource('/api/stream');
 stream.onopen = () => { byId('connection').textContent = '只读 · 实时'; };
 stream.onerror = () => { byId('connection').textContent = '只读 · 连接中断，正在重连'; };
-stream.addEventListener('pool', event => { poolFrame = JSON.parse(event.data); refresh(); });
-stream.addEventListener('repos', event => { repoFrame = JSON.parse(event.data); refresh(); });
+stream.addEventListener('pool', event => { poolFrame = JSON.parse(event.data); refreshVisible(); });
+stream.addEventListener('repos', event => { repoFrame = JSON.parse(event.data); refreshVisible(); });
 window.addEventListener('resize', () => drawTimeline(Date.now()));
 refresh();
-setInterval(() => { if (!drag) drawTimeline(Date.now()); }, 1000);
+function refreshVisible() {
+  if (!document.hidden) refresh();
+}
+document.addEventListener('visibilitychange', refreshVisible);
+setInterval(refreshVisible, 60 * 1000);
+setInterval(() => { if (!document.hidden && !drag) drawTimeline(Date.now()); }, 1000);

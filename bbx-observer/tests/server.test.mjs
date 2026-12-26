@@ -48,6 +48,10 @@ test('loopback, GET and discovery restrictions, shared polling, lazy detail and 
     while (!first.body.includes('event: repos') || !first.body.includes('event: pool')) await once(first, 'message');
     assert.doesNotMatch(first.body, /secret|error/);
     assert.equal(request('/api/stream').body, first.body);
+    const idle = first.body;
+    await ticks.get(POOL_INTERVAL_MS)();
+    await ticks.get(REPO_INTERVAL_MS)();
+    assert.equal(first.body, idle);
 
     assert.match(first['Content-Security-Policy'], /frame-ancestors 'none'/);
     assert.equal(request('/api/stream', 'GET', { 'sec-fetch-site': 'same-site' }).code, 403);
@@ -61,6 +65,7 @@ test('loopback, GET and discovery restrictions, shared polling, lazy detail and 
     save(journal, '');
     await ticks.get(REPO_INTERVAL_MS)();
     assert.match(request('/api/stream').body, /UNKNOWN/);
+    assert.notEqual(first.body, idle);
 
     const cleared = t.mock.method(globalThis, 'clearInterval', interval => ticks.delete(interval));
     const close = t.mock.method(server, 'close', () => assert.equal(ticks.size, 0));

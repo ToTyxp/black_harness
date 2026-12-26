@@ -1,13 +1,15 @@
-import { createHash } from 'node:crypto';
-import { basename, dirname, join, resolve } from 'node:path';
+import { checkoutPaths, childPath, repository, workspaceRoots } from './repository.mjs';
+import { readJournal, readPolicies } from './journal.mjs';
+import { basename, join } from 'node:path';
 import { HISTORY } from './public/timeline.mjs';
-import { decode, inspect, names, QueryError, read, readPool, roots } from './source.mjs';
+import { decode, inspect, names, QueryError, read, readPool } from './source.mjs';
 import {
-  goalSummary, ObserverBranch, ObserverDelegation, ObserverMerge, ObserverRun, ObserverReadTurn, ObserverEvent,
+  goalSummary, ObserverBranch, ObserverDelegation, ObserverMerge, ObserverRun, ObserverLease,
   mergeHistoryFields, projectObserverStatus,
 } from './projection.mjs';
 import { bindLeads, traceDetail, reviewDetail } from './traces.mjs';
 
+export { readJournal };
 export { publicError, readPool } from './source.mjs';
 export function validDetail(key) {
   if (typeof key !== 'string' || key.includes('..')) return false;
@@ -19,76 +21,9 @@ export function validDetail(key) {
     && !/^slice:children\//i.test(key) && !/\.lock(\/|$)/.test(key);
 }
 
-const hash = text => createHash('sha256').update(text).digest('hex');
 const short = target => target.replace(/^refs\/heads\//, '');
 const openLease = lease => ['ACTIVE', 'SUBMITTED', 'UNKNOWN'].includes(lease?.state);
 const iso = value => new Date(value).toISOString();
-const readPolicies = new Set(['guard:rpc_roles.exec.readonly', 'guard:rpc_roles.exec.cow']);
-
-async function repository(repo) {
-  if (typeof repo !== 'string' || !repo.startsWith('/') || repo !== resolve(repo) || repo.includes('\0')) {
-    throw new QueryError('INVALID_REPO');
-  }
-  const root = join(repo, '.git/bbx');
-  for (const path of [repo, dirname(root), root]) {
-    if (!(await inspect(path)).isDirectory()) throw new QueryError('INVALID_REPO');
-  }
-  return root;
-}
-
-export async function readJournal(now = Date.now()) {
-  const journal = { events: [], corrupt: 0 };
-  for (const date of [now - 86400000, now]) {
-    const path = resolve(roots().logs, 'events', iso(date).slice(0, 10) + '.jsonl');
-    let bytes;
-    try {
-      ({ bytes } = await read(path, { limit: 64 * 1024 * 1024 }));
-    } catch (error) {
-      if (error.code === 'ENOENT') continue;
-      throw error;
-    }
-    let offset = 0;
-    for (let end; (end = bytes.indexOf(10, offset)) >= 0; offset = end + 1) {
-      try {
-        const event = decode(bytes.subarray(offset, end));
-        if (typeof event?.event_id !== 'string' || !Number.isFinite(Date.parse(event.ts)) ||
-            typeof event.action !== 'string') throw new QueryError('INVALID_EVENT');
-        const local = event.local_only;
-        const repo = local?.repo || local?.workspace;
-        if (typeof repo !== 'string' || !repo.startsWith('/')) continue;
-        const metrics = event.metrics ?? {};
-        const gate = event.action === 'review_gate_failed' || metrics.reason === 'REVIEW_GATE_FAILED' ||
-          local.raw_diag === 'REVIEW_GATE_FAILED' || event.anomaly_type === 'REVIEW_GATE_FAILED';
-        const retry = event.action === 'turn_failed' && event.anomaly_type === 'TURN_EXEC_ERROR' &&
-          local.raw_diag === 'tier_retry';
-        const label = metrics.branch || local.branch || null;
-        const entry = {
-          repo, workspace: local.workspace || repo, ts: event.ts, component: event.component,
-          action: gate ? 'review_gate_failed' : retry ? 'tier_retry' : event.action, event_id: event.event_id,
-          exit_code: event.exit_code ?? null, is_anomaly: event.is_anomaly,
-          anomaly_type: event.action === 'verify_failed' && local.raw_diag === 'GIT_FENCE_DENY'
-            ? 'GIT_FENCE_DENY' : event.anomaly_type,
-          correlation_id: event.correlation_id, preflight_event_id: event.preflight_event_id,
-          lease_id: metrics.lease_id ?? event.correlation_id,
-          instance_ref: metrics.instance_id ?? local.instance_id ?? (gate ? event.correlation_id : null),
-          session_ref: local.conversation_id ? hash(local.conversation_id) : null,
-          session_id: metrics.session_id || local.session_id || null,
-          branch: label === 'exec:readonly' || label === 'exec:cow' ? null : label,
-          approval_red: metrics.approval_red ?? 0, denial_rules: metrics.denial_rules ?? [],
-          subagent_spawns: metrics.subagent_spawns ?? 0, policy_id: metrics.policy_id,
-          duration_ms: event.duration_ms,
-        };
-        const projected = ObserverEvent(entry);
-        if (!projected?.event_id || !projected.ts ||
-            (readPolicies.has(entry.policy_id) && !ObserverReadTurn(entry))) throw new QueryError('INVALID_EVENT');
-        journal.events.push(entry);
-      } catch {
-        journal.corrupt++;
-      }
-    }
-  }
-  return journal;
-}
 
 export async function readRepos(now = Date.now(), journal) {
   journal ??= await readJournal(now);
@@ -96,22 +31,18 @@ export async function readRepos(now = Date.now(), journal) {
   for (const { repo, ts } of journal.events) {
     if (!latest.has(repo) || Date.parse(ts) > Date.parse(latest.get(repo))) latest.set(repo, ts);
   }
-  const refs = [];
+  const refs = new Map();
   for (const [repo, updated_at] of latest) {
     try {
-      await repository(repo);
-      refs.push({ repo, repo_name: basename(repo), updated_at });
+      const { primary } = await repository(repo);
+      if (!refs.has(primary) || Date.parse(updated_at) > Date.parse(refs.get(primary).updated_at)) {
+        refs.set(primary, { repo: primary, repo_name: basename(primary), updated_at });
+      }
     } catch (error) {
       if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
     }
   }
-  return refs.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
-}
-
-function childPath(repo, target) {
-  const root = '.bbx-worktrees-' + hash(join(repo, '.git')).slice(0, 16);
-  return join(dirname(repo), root, 'children', target.toLowerCase().includes('--dep-') ? 'delegations' : '',
-    basename(target).slice(0, 48) + '-' + hash(target).slice(0, 16));
+  return [...refs.values()].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
 }
 
 function reviews(row) {
@@ -144,9 +75,8 @@ function indexTurns(events) {
   return { byId, byAttempt, audits };
 }
 
-function projectedLease(lease, item) {
-  // Before claim the PID belongs to the submitter.
-  if (lease.state !== 'ACTIVE' || (item && 'reservation' in item && !item.claimed)) return lease;
+function projectedLease(lease) {
+  if (lease.state !== 'ACTIVE') return lease;
   if (Number.isInteger(lease.job_pid) && lease.job_pid > 0 && lease.job_pid <= 0x7fffffff) {
     try {
       process.kill(lease.job_pid, 0);
@@ -159,11 +89,25 @@ function projectedLease(lease, item) {
   return { ...lease, state: 'UNKNOWN' };
 }
 
+function verification(row, item, bound) {
+  const lease = item.lease;
+  const generation = item.generation ?? lease?.generation;
+  if (generation != null && row.generation != null && generation !== row.generation) return null;
+  if (lease && row.lease_id && !bound) return null;
+  // A leased worker only audits the candidate. A failed merged-tree check is recorded on its lease.
+  if (bound && lease.state === 'ESCALATED' && /^VERIFY_[A-Z0-9_]+$/.test(lease.detail)) {
+    return { ok: false, reason: lease.detail };
+  }
+  return row.verify;
+}
+
 function summarizeRun(run, updated, turns) {
   const slices = [], worker_rounds = [], leases = [];
+  const committed = new Set(Object.keys((run.landed ?? run.partial_landed)?.slice_heads ?? {}));
+  const ready = run.planned_slices.filter(id => run.slices[id]?.staged_oid || committed.has(id)).length;
   let staged = 0;
   for (const [slice_id, item] of Object.entries(run.slices)) {
-    const lease = item.lease && projectedLease(item.lease, item);
+    const lease = item.lease && projectedLease(item.lease);
     if (openLease(lease)) leases.push(lease);
     if (item.staged_oid) staged++;
     const rounds = item.rounds.map((row, index) => {
@@ -171,6 +115,7 @@ function summarizeRun(run, updated, turns) {
       const metrics = turn?.metrics ?? {};
       const bound = lease && row.lease_id && row.lease_id === lease.lease_id && row.generation > 0 &&
         row.generation === lease.generation && lease.run_id === run.run_id && lease.slice_id === slice_id;
+      const verify = verification(row, item, bound);
       const session_id = turn?.session_id || row.session_id || (bound && lease.thread_id) || null;
       const attempt = metrics.authorized_attempt_ids?.at(-1) ?? row.budget?.attempt_id;
       const event = turns.byId.get(turn?.preflight_event_id) ?? turns.byAttempt.get(attempt);
@@ -182,34 +127,40 @@ function summarizeRun(run, updated, turns) {
       const unknown = lease?.state === 'UNKNOWN';
       const started_at = row.started_at ?? eventStart;
       const ended_at = row.ended_at ?? (unknown ? null : event?.ts ?? null);
+      const loop = [row.reason, turn?.reason, event?.anomaly_type].some(reason =>
+        reason === 'turn_loop_breaker' || reason === 'TURN_LOOP_BREAKER');
       const result = {
         slice_id, round: index + 1, session_id, started_at, ended_at,
-        exit_code: turn?.exit_code ?? null, fence_ok: row.fence_ok ?? null,
+        exit_code: turn?.exit_code ?? null,
+        fence_ok: turn?.exit_code === 130 && !row.pinned_oid ? null : row.fence_ok ?? null,
+        verify_ok: verify?.ok ?? null, verify_reason: verify?.reason || null,
         event_id: event?.event_id ?? turn?.preflight_event_id ?? null, audit_event_ids: audits.map(e => e.event_id),
         approval_red: metrics.approval_red ?? event?.approval_red ?? 0,
         denial_rules: metrics.denial_rules ?? event?.denial_rules ?? [], subagent_spawns: metrics.subagent_spawns ?? 0,
         has_assumptions: !!turn?.assumptions?.length, cache_hit_rate: metrics.cache_hit_rate ?? null,
         compaction_count: metrics.compaction_count ?? 0, tier_retries: Math.max(0, (metrics.authorized_attempt_ids?.length ?? 0) - 1),
-        anomaly_type: audit || row.reason === 'GIT_FENCE_DENY' ? 'GIT_FENCE_DENY' : null,
+        anomaly_type: audit || row.reason === 'GIT_FENCE_DENY' ? 'GIT_FENCE_DENY' :
+          loop ? 'TURN_LOOP_BREAKER' : null,
       };
       worker_rounds.push(result);
       return audit ? { ...result, event_id: audit.event_id } : result;
     });
-    slices.push(rounds.at(-1) ?? { slice_id, round: 0, session_id: lease?.thread_id || item.session_id || null });
+    const latest = rounds.at(-1) ?? { slice_id, round: 0, session_id: lease?.thread_id || item.session_id || null };
+    slices.push({ ...latest, absorbed: committed.has(slice_id) });
   }
   for (const lease of run.publication_leases ?? []) {
     if (openLease(lease)) leases.push(projectedLease(lease));
   }
   const summary = ObserverRun({
     ...run, instance_ref: run.instance_id, updated_at: run.ended_at ?? updated.toISOString(),
-    goal: goalSummary(run.goal ?? ''), total_slices: run.planned_slices.length, staged_slices: staged,
-    last_event: run.landed ? 'batch_landed' : 'run_active', slices, worker_rounds,
+    goal: goalSummary(run.goal ?? ''), total_slices: run.planned_slices.length, staged_slices: staged, ready_slices: ready,
+    last_event: run.landed ? 'batch_landed' : run.partial_landed ? 'batch_partial_landed' : 'run_active', slices, worker_rounds,
   });
   if (!summary) throw new QueryError('INVALID_RUN');
   return { summary, leases };
 }
 
-function phases(branch, runs, children) {
+function phases(branch, runs, children, row) {
   const rows = [];
   function add(kind, start, end) {
     if (start) rows.push({ kind, started_at: start, ended_at: end ?? null });
@@ -221,24 +172,27 @@ function phases(branch, runs, children) {
   }
   for (const child of children) add('wait_child', child.created_at, child.merged_at);
   for (const review of branch.reviews) add('review', review.started_at, review.ended_at);
-  const last = branch.reviews.at(-1);
-  if (last?.verdict === 'PASS' && last.intent_aligned) add('wait_user', last.ended_at, branch.merged_at);
+  const last = row.reviews?.at(-1);
+  if (last?.verdict === 'PASS' && last.intent_aligned &&
+      (branch.merged_at || (Number.isSafeInteger(row.contract_version) && last.contract_version === row.contract_version))) {
+    add('wait_user', branch.reviews.at(-1).ended_at, branch.merged_at);
+  }
   add('merge', branch.merged_at, branch.merged_at);
   rows.sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
   if (branch.created_at) rows.unshift({ kind: 'plan', started_at: branch.created_at, ended_at: rows[0]?.started_at ?? null });
   return rows;
 }
 
-async function gitRefs(repo) {
+async function gitRefs(common) {
   try {
-    await inspect(join(repo, '.git/HEAD'));
+    await inspect(join(common, 'HEAD'));
   } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
   const packed = new Set();
   try {
-    const text = (await read(join(repo, '.git/packed-refs'))).bytes.toString('utf8');
+    const text = (await read(join(common, 'packed-refs'))).bytes.toString('utf8');
     for (const line of text.split('\n')) {
       if (!line || line.startsWith('#') || line.startsWith('^')) continue;
       const [, ref] = line.split(' ');
@@ -251,7 +205,7 @@ async function gitRefs(repo) {
     if (typeof targetRef !== 'string' || !targetRef.startsWith('refs/') || targetRef.includes('..')) return false;
     if (packed.has(targetRef)) return true;
     try {
-      return (await inspect(join(repo, '.git', targetRef))).isFile();
+      return (await inspect(join(common, targetRef))).isFile();
     } catch (error) {
       if (error.code === 'ENOENT') return false;
       throw error;
@@ -260,22 +214,42 @@ async function gitRefs(repo) {
 }
 
 async function collect(repo, now, journal, detail) {
-  const root = await repository(repo);
-  const refExists = await gitRefs(repo);
+  const checkout = await repository(repo);
+  const { root, common } = checkout;
+  const checkouts = await checkoutPaths(checkout, repo, journal.events);
+  const workspaces = await workspaceRoots(checkout, checkouts);
+  const refExists = await gitRefs(common);
+  function eventPaths(targets) {
+    const paths = new Set(checkouts);
+    for (const target of targets) {
+      for (const workspace of workspaces) paths.add(childPath(workspace, target));
+    }
+    return paths;
+  }
   const status = { branches: [], merges: [], runs: [], leases: [], delegations: [], events: [], read_turns: [],
     corrupt_branches: 0, corrupt_merges: 0, corrupt_runs: 0, corrupt_delegations: 0, corrupt_events: journal.corrupt };
   const instances = new Map(), receipts = new Map(), versions = new Map();
+  const damaged = new Set();
   async function scan(folder, field, visit) {
-    const dir = join(root, folder);
-    for (const name of await names(dir)) {
-      if (!name.endsWith('.json')) continue;
+    const files = new Map();
+    const folders = ['runs', 'delegations'].includes(folder) ? [folder, 'archive/' + folder] : [folder];
+    for (const source of folders) {
+      const dir = join(root, source);
+      for (const name of await names(dir)) {
+        if (!name.endsWith('.json') || files.has(name)) continue;
+        if (folder === 'leases' && !damaged.has(name.split('+', 1)[0])) continue;
+        files.set(name, join(dir, name));
+      }
+    }
+    for (const [name, path] of files) {
       try {
-        const { bytes, updated } = await read(join(dir, name));
+        const { bytes, updated } = await read(path, folder === 'runs' ? { limit: 64 * 1024 * 1024 } : {});
         const row = decode(bytes);
         if (!row || typeof row !== 'object' || Array.isArray(row)) throw new QueryError('INVALID_RECORD');
         await visit(row, updated, name);
       } catch {
         status['corrupt_' + field]++;
+        if (folder === 'runs') damaged.add(name.slice(0, -5));
       }
     }
   }
@@ -307,7 +281,7 @@ async function collect(repo, now, journal, detail) {
     status.merges.push(merge);
     if (!instances.has(row.instance_id)) instances.set(row.instance_id, row);
   });
-  const livePaths = new Set([repo, ...[...instances.values()].map(row => childPath(repo, row.target_ref))]);
+  const livePaths = eventPaths([...instances.values()].map(row => row.target_ref));
   const events = journal.events.filter(e => livePaths.has(e.repo) && Date.parse(e.ts) >= now - HISTORY);
   const turns = indexTurns(events);
   const scannedRuns = [];
@@ -316,8 +290,22 @@ async function collect(repo, now, journal, detail) {
     if (name !== run.run_id + '.json') throw new QueryError('INVALID_RUN');
     const { summary, leases } = summarizeRun(run, updated, turns);
     if (leases.length && typeof run.instance_id === 'string') openInstances.add(run.instance_id);
-    scannedRuns.push({ run, summary, leases });
+    const slice_id = detail?.key.startsWith('slice:' + run.run_id + '/') ? detail.key.split('/')[1] : null;
+    const slice = slice_id && Object.hasOwn(run.slices, slice_id) ? run.slices[slice_id] : null;
+    scannedRuns.push({ summary, leases, slice });
   });
+  if (damaged.size) {
+    await scan('leases', 'runs', (row, updated, name) => {
+      const lease = ObserverLease(row);
+      if (!lease?.lease_id || !lease.generation || !lease.branch || !lease.slice_id || !damaged.has(lease.run_id) ||
+          !openLease(lease) ||
+          name !== lease.run_id + '+' + lease.slice_id + '.json') throw new QueryError('INVALID_LEASE');
+      status.leases.push(lease);
+      for (const [id, instance] of instances) {
+        if (short(instance.target_ref) === short(lease.branch)) openInstances.add(id);
+      }
+    });
+  }
   const deleted = new Set();
   if (refExists) {
     for (const [id, row] of instances) {
@@ -329,45 +317,21 @@ async function collect(repo, now, journal, detail) {
   }
   for (const [id, row] of instances) {
     const receipt = receipts.get(id);
-    const branch = ObserverBranch({
+    status.branches.push({
       branch: short(row.target_ref), instance_ref: id, coordinator: row.coordinator ?? 'agy',
       base_ref: row.contract?.base_ref ?? receipt?.base_ref ?? receipt?.dest_ref ?? 'refs/heads/main',
-      child_wt: row.gate_evidence?.child_wt ?? receipt?.child_wt ?? childPath(repo, row.target_ref),
+      child_wt: row.gate_evidence?.child_wt ?? receipt?.child_wt ?? childPath(workspaces[0], row.target_ref),
       created_at: row.gate_evidence?.created_at ?? receipt?.created_at ?? null, merged_at: receipt?.merged_at ?? null,
       delegation_id: row.contract?.delegation_id ?? receipt?.delegation_id ?? null, reviews: reviews(row),
       merged_children: (row.merged_children ?? []).map(child => child.child_ref),
     });
-    if (!branch) { status.corrupt_branches++; continue; }
     versions.set(id, row.contract_version);
-    status.branches.push(branch);
-    for (const review of row.reviews ?? []) {
-      if (detail?.key === 'review:' + id + '/' + review.round) detail.review = review;
-    }
   }
-  // A persisted display path cannot grant access to another repository's journal.
-  const paths = new Set([repo, ...status.branches.map(b => childPath(repo, 'refs/heads/' + b.branch))]);
-  if (detail?.key.startsWith('codex:')) detail.paths = paths;
-  for (const event of events) {
-    if (!paths.has(event.repo) || (event.instance_ref && deleted.has(event.instance_ref))) continue;
-    if (event.action === 'review_gate_failed' && !event.instance_ref && event.branch) {
-      const matches = status.branches.filter(b => b.branch === short(event.branch) &&
-        (!b.created_at || Date.parse(b.created_at) <= Date.parse(event.ts)) &&
-        (!b.merged_at || Date.parse(b.merged_at) >= Date.parse(event.ts)));
-      if (matches.length === 1) event.instance_ref = matches[0].instance_ref;
-    }
-    if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'verify_failed', 'pre_tool_deny'].includes(event.action)) {
-      status.events.push(event);
-    }
-    if (readPolicies.has(event.policy_id) && ['turn_complete', 'turn_failed'].includes(event.action)) status.read_turns.push(event);
-  }
-  for (const { run, summary, leases } of scannedRuns) {
+  for (const { summary, leases, slice } of scannedRuns) {
     if (deleted.has(summary.instance_ref)) continue;
     status.runs.push(summary);
     status.leases.push(...leases);
-    if (detail?.key.startsWith('slice:' + run.run_id + '/')) {
-      const slice_id = detail.key.split('/')[1];
-      if (Object.hasOwn(run.slices, slice_id)) detail.slice = run.slices[slice_id];
-    }
+    if (slice) detail.slice = slice;
   }
   await scan('delegations', 'delegations', (row, updated) => {
     if (row.state !== 'ACTIVE' && (deleted.has(row.child_instance_id) || deleted.has(row.parent_instance_id))) return;
@@ -381,18 +345,42 @@ async function collect(repo, now, journal, detail) {
     status.delegations.push(d);
     const branch = status.branches.find(b => b.instance_ref === d.child_instance_ref);
     if (branch) {
-      branch.parent_branch = d.parent_branch;
+      branch.parent_branch = row.parent_branch;
       branch.delegation_id = d.delegation_id;
     }
   });
+  status.branches = status.branches.map(ObserverBranch).filter(branch => {
+    if (!branch) status.corrupt_branches++;
+    return branch;
+  });
+  // A persisted display path cannot grant access to another repository's journal.
+  const paths = eventPaths(status.branches.map(b => 'refs/heads/' + b.branch));
+  if (detail?.key.startsWith('codex:')) detail.paths = paths;
+  for (let event of events) {
+    if (!paths.has(event.repo) || (event.instance_ref && deleted.has(event.instance_ref))) continue;
+    if (event.action === 'review_gate_failed' && !event.instance_ref && event.branch) {
+      const matches = status.branches.filter(b => b.branch === short(event.branch) &&
+        (!b.created_at || Date.parse(b.created_at) <= Date.parse(event.ts)) &&
+        (!b.merged_at || Date.parse(b.merged_at) >= Date.parse(event.ts)));
+      if (matches.length === 1) event = { ...event, instance_ref: matches[0].instance_ref };
+    }
+    if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'verify_failed', 'pre_tool_deny'].includes(event.action)) {
+      status.events.push(event);
+    }
+    if (readPolicies.has(event.policy_id) && ['turn_complete', 'turn_failed'].includes(event.action)) status.read_turns.push(event);
+  }
   for (const branch of status.branches) {
     const runs = status.runs.filter(run => run.instance_ref === branch.instance_ref);
     const children = status.branches.filter(child => short(child.base_ref) === branch.branch &&
       (!branch.created_at || Date.parse(child.created_at) >= Date.parse(branch.created_at)) &&
       (!branch.merged_at || Date.parse(child.created_at) <= Date.parse(branch.merged_at)));
-    branch.phases = phases(branch, runs, children);
+    const row = instances.get(branch.instance_ref);
+    branch.phases = phases(branch, runs, children, row);
+    for (const review of row.reviews ?? []) {
+      if (detail?.key === 'review:' + branch.instance_ref + '/' + review.round) detail.review = review;
+    }
   }
-  if (!detail || detail.key.startsWith('agy:')) await bindLeads(repo, status, versions, now, journal);
+  if (!detail || detail.key.startsWith('agy:')) await bindLeads(checkouts, status, versions, now, journal);
   return projectObserverStatus(status);
 }
 

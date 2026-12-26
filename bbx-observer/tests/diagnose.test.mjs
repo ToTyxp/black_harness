@@ -140,7 +140,7 @@ test('one timeout per repo preserves the clickable read turn despite an incident
   assert.equal(active[1].event, timeout);
   const sparse = projectObserverStatus({ runs: [], merges: [],
     events: [{ exit_code: TURN_TIMEOUT_EXIT_CODE }, { exit_code: TURN_TIMEOUT_EXIT_CODE }] });
-  assert.equal(check([], sparse.events).active.length, 2);
+  assert.deepEqual(check([], sparse.events).active, []);
 });
 
 test('a ledger loop breaker explains the failed fence on the same write turn', () => {
@@ -302,4 +302,25 @@ test('an archived issues verdict closes the prior gate failure for that instance
   const gate = { action: 'review_gate_failed', event_id: 'gate', ts: '2026-01-01T00:00:01Z', instance_ref: branch.instance_ref };
   const active = snapshotAlerts({ branches: [{ ...branch, reviews: [review] }], events: [gate] });
   assert.deepEqual(active.map(a => [a.code, a.reason]), [['UNRESOLVED_BLOCK', 'REVIEW_ISSUES_FOUND']]);
+});
+
+test('staging is progress, absorption resolves only the committed slice', () => {
+  const run = { ...batch, total_slices: 2, ready_slices: 2, staged_slices: 2, slices: [
+    { slice_id: 'a', round: 1, exit_code: 1, absorbed: true },
+    { slice_id: 'b', round: 1, exit_code: 0, verify_ok: false, verify_reason: 'VERIFY_TIMEOUT' },
+  ] };
+  const alerts = snapshotAlerts({ runs: [run] });
+  assert.deepEqual(alerts.map(a => [a.code, a.reason, a.worker.title]), [['HARD_EXEC_FAIL', 'VERIFY_TIMEOUT', 'b']]);
+  run.last_event = 'batch_landed';
+  assert.deepEqual(snapshotAlerts({ runs: [run] }), []);
+});
+
+test('dependency waits and unrelated exit codes do not imply lost hosts or timed out turns', () => {
+  const leases = [{ run_id: 'r', slice_id: 's', state: 'UNKNOWN', detail: 'DEPENDENCY_WAIT' }];
+  assert.deepEqual(snapshotAlerts({ leases }), []);
+  const events = ['verify_failed', 'cli_rejected', 'turn_complete', 'turn_failed'].map(action => ({
+    action, event_id: action, exit_code: TURN_TIMEOUT_EXIT_CODE, ts: stamp,
+  }));
+  events.push({ ...events.at(-1), event_id: 'loop', anomaly_type: 'TURN_LOOP_BREAKER' });
+  assert.deepEqual(snapshotAlerts({ events }).map(a => a.reason), ['TURN_TIMEOUT (124)', 'TURN_LOOP_BREAKER']);
 });

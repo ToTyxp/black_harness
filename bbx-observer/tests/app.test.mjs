@@ -45,13 +45,14 @@ async function mount(t) {
   globalThis.EventSource = class {
     addEventListener(name, fn) { stream[name] = fn; }
   };
-  t.mock.method(globalThis, 'setInterval', () => {});
+  const ticks = new Map();
+  t.mock.method(globalThis, 'setInterval', (fn, delay) => ticks.set(delay, fn));
   t.mock.method(globalThis, 'fetch', async url => {
     requests.push(Object.fromEntries(new URL(url, 'http://localhost').searchParams));
     return { ok: true, json: async () => ({ report: '{"verdict":"PASS","intent_aligned":true}' }) };
   });
   await import('../public/app.js?' + encodeURIComponent(t.name));
-  return { elements, listeners, stream, requests };
+  return { elements, listeners, stream, requests, ticks };
 }
 
 test('granted read slots include reviews and precede live turn registration', async t => {
@@ -227,7 +228,7 @@ test('gate events, a historical denial and their lead open independent details',
   const branch = { branch: 'ui', instance_ref: 'live', agy_lead_session_id: 'owner', base_ref: 'main', child_wt: '/wt' };
   const events = ['gate1', 'gate2'].map(event_id => ({ event_id, action: 'review_gate_failed', instance_ref: 'live', ts }));
   events.push({ event_id: 'retry', ts, action: 'turn_complete' });
-  const run = { run_id: 'batch', instance_ref: 'live', target_ref: 'ui', updated_at: ts,
+  const run = { run_id: 'batch', ready_slices: 2, staged_slices: 1, total_slices: 3, goal: 'g', instance_ref: 'live', target_ref: 'ui', updated_at: ts,
     slices: [{ slice_id: 'one', round: 4, session_id: 'fresh', event_id: 'final', ended_at: ts, exit_code: 0 }],
     worker_rounds: ['timeout', 'retry', 'final'].map((event_id, i) => ({ event_id, slice_id: 'one',
       round: [1, 2, 4][i], session_id: i === 2 ? 'fresh' : 'first', approval_red: 2 - i, audit_event_ids: [] })) };
@@ -244,6 +245,31 @@ test('gate events, a historical denial and their lead open independent details',
   for (const event of events) assert.equal(summaries.filter(html => html.includes(event.event_id)).length, 1);
   assert.deepEqual(requests, [{ repo: ref.repo, key: 'codex:first' }]);
   const lead = elements.get('timeline').innerHTML.match(/data-select="([^"]+)">\s*<title>树干 ui/);
-  assert.match(click(lead[1]), /Wave · batch/);
+  assert.match(click(lead[1]), /Wave · batch · g（2\/3）/);
   assert.deepEqual(requests.at(-1), { repo: ref.repo, key: 'agy:owner' });
+});
+
+test('hidden documents pause redraw and refresh on return, control alerts need no lead or detail lookup', async t => {
+  const { elements, stream, listeners, requests, ticks } = await mount(t);
+  const ref = { repo: '/src', repo_name: 'src', updated_at: new Date().toISOString() };
+  const status = { branches: [], merges: [], events: [], runs: [], corrupt_runs: 2 };
+  const timeline = elements.get('timeline');
+  timeline.innerHTML = 'unchanged';
+  document.hidden = true;
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  ticks.get(1000)();
+  ticks.get(60000)();
+  assert.equal(timeline.innerHTML, 'unchanged');
+  document.hidden = false;
+  listeners.visibilitychange();
+  assert.notEqual(timeline.innerHTML, 'unchanged');
+  const alerts = elements.get('alerts').innerHTML;
+  assert.match(alerts, /CONTROL_STATE_INCOMPLETE/);
+  const select = alerts.match(/data-select="([^"]+)"/)[1].replaceAll('&quot;', '"');
+  listeners.click({ target: { closest: () => ({ dataset: { select } }) } });
+  assert.match(elements.get('summary').innerHTML, /无法读取批次记录 × 2/);
+  assert.deepEqual(requests, []);
+  timeline.innerHTML = 'pending';
+  ticks.get(60000)();
+  assert.notEqual(timeline.innerHTML, 'pending');
 });

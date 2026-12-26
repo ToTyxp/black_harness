@@ -3,8 +3,6 @@ import { SECURITY_DENY_THRESHOLD } from '../config.mjs';
 const security = new Set(['GIT_FENCE_DENY', 'SUBAGENT_GUARD_DENY', 'guard:rpc.escalation_denied']);
 const failures = new Set(['TURN_EXEC_ERROR', 'TURN_TIMEOUT', 'TURN_LOOP_BREAKER', 'REVIEW_GATE_FAILED']);
 const sliceKey = (run, slice) => run && slice ? run + '/' + slice : null;
-const absorbed = run => run.last_event === 'batch_landed' ||
-  (run.total_slices > 0 && run.staged_slices === run.total_slices);
 
 function execution(data, event) {
   const anomaly = event?.anomaly_type === 'NONE' ? null : event?.anomaly_type;
@@ -21,7 +19,9 @@ function execution(data, event) {
   let failure;
   if (exit != null && (reason === 'TURN_TIMEOUT' || data?.anomaly_type === 'TURN_TIMEOUT')) {
     failure = `TURN_TIMEOUT (${exit})`;
-  } else if (failures.has(reason)) failure = reason;
+  } else if (data?.anomaly_type === 'TURN_LOOP_BREAKER') failure = data.anomaly_type;
+  else if (failures.has(reason)) failure = reason;
+  else if (data?.verify_ok === false) failure = data.verify_reason || 'verify_ok = false';
   else if (fence === false) failure = 'fence_ok = false';
   else if (failedAudit || (failedTurn && exit !== 130)) failure = reason || '退出码 ' + exit;
   // A prior approval refusal alone does not explain an unrelated failure.
@@ -92,7 +92,8 @@ function executions(repo, unknown, active) {
   for (const { node, result, slice, round, session } of turns) {
     const { worker, lead } = node;
     const { failure, blocked } = result;
-    const resolved = worker && (lead.merged || (slice && (absorbed(worker.run) || round < latest.get(slice))));
+    const resolved = worker && (lead.merged || (slice && (worker.run.last_event === 'batch_landed' ||
+      worker.data.absorbed === true || round < latest.get(slice))));
     // Only a known session can accumulate hits across turns. Its latest denial links the alert.
     const total = sessions.get(session);
     const count = total ? (total.node === node ? total.count : 0) : result.count;
@@ -115,6 +116,10 @@ export function diagnose(repos) {
   const active = [];
   const closed = [];
   for (const repo of repos) {
+    if (repo.corrupt_runs > 0) {
+      active.push({ code: 'CONTROL_STATE_INCOMPLETE', reason: '无法读取批次记录 × ' + repo.corrupt_runs,
+        repo, at: repo.last });
+    }
     const unknown = new Set();
     for (const lead of repo.leads) {
       function add(code, reason, worker, resolved = false) {
@@ -124,7 +129,7 @@ export function diagnose(repos) {
       const leases = lead.leases.filter(l => l.state === 'UNKNOWN');
       for (const lease of leases) {
         const key = sliceKey(lease.run_id, lease.slice_id);
-        if (unknown.has(key)) continue;
+        if (lease.detail === 'DEPENDENCY_WAIT' || unknown.has(key)) continue;
         unknown.add(key);
         const worker = lead.workers.find(w => w.run?.run_id === lease.run_id && w.data.slice_id === lease.slice_id);
         add('LEASE_UNKNOWN', `${key} · 宿主失联，禁止重派`, worker);
@@ -139,10 +144,6 @@ export function diagnose(repos) {
       }
       const reviews = lead.workers.filter(w => w.kind === 'review' && w.data.verdict)
         .sort((a, b) => b.data.round - a.data.round);
-      for (const run of lead.runs) {
-        if (!lead.merged && !absorbed(run) && failures.has(run.last_event) &&
-            !lead.workers.some(w => w.run?.run_id === run.run_id)) add('HARD_EXEC_FAIL', run.last_event);
-      }
       for (const worker of reviews) {
         const { verdict, intent_aligned } = worker.data;
         if (verdict === 'ISSUES_FOUND' || intent_aligned === false) {

@@ -48,6 +48,7 @@ export function startObserver(port = 0) {
   function publish(name, data) {
     if (closing) return;
     const message = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+    if (latest.get(name) === message && (name === 'repos' || data.pool?.live_turns.length === 0)) return;
     latest.set(name, message);
     for (const client of clients) {
       if (client.writableNeedDrain) client.destroy();
@@ -59,7 +60,7 @@ export function startObserver(port = 0) {
     try {
       const pool = await readPool();
       liveTurns = pool.live_turns;
-      publish('pool', { pool, at: Date.now() });
+      publish('pool', liveTurns.length ? { pool, at: Date.now() } : { pool });
     } catch (error) {
       liveTurns = [];
       publish('pool', { error: publicError(error) });

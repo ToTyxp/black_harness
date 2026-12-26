@@ -346,12 +346,12 @@ function group({ ref, status }, turns, at, now) {
   }
   const visible = new Map([...leads].filter(([, lead]) =>
     lead.open || lead.live || (lead.last > 0 && now - lead.last <= HISTORY)));
-  if (!visible.size && now - last <= HISTORY) {
+  if (!visible.size && (status.corrupt_runs || now - last <= HISTORY)) {
     const main = owner(null);
     main.last = last;
     visible.set(main.id, main);
   }
-  return { ref, leads: orderLeads(visible), events: status.events, last, hidden: leads.size - visible.size };
+  return { ref, leads: orderLeads(visible), events: status.events, corrupt_runs: status.corrupt_runs, last, hidden: leads.size - visible.size };
 }
 
 export function sessions(snapshots, pool, at, now) {

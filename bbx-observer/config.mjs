@@ -12,6 +12,7 @@ export function runtimeDirs(home, env = process.env) {
   }
   return {
     config: directory(env.BBX_CONFIG_DIR, '~/.config/bbx-runtime'),
+    cache: directory(env.BBX_CACHE_DIR?.trim() || env.XDG_CACHE_HOME, '~/.cache'),
     logs: directory(env.BBX_LOG_DIR, '~/.gemini-codex-runs/logs'),
     brain: home + '/.gemini/antigravity/brain',
   };

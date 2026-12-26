@@ -5,13 +5,41 @@ import { Duplex } from 'node:stream';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
+import { authenticate } from '../lock.mjs';
 import { QueryError, requestStatus } from '../source.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readDetail, readPool, readRepos, readStatus, validDetail } from '../reader.mjs';
+import { readJournal, readDetail, readPool, readRepos, readStatus, validDetail } from '../reader.mjs';
 import { sessions } from '../public/timeline.mjs';
 import { diagnose } from '../public/diagnose.mjs';
 import { fixture } from './fixture.mjs';
+
+test('shared lock authentication vectors', async () => {
+  const path = new URL('../../tests/_support/subagent_lock.cases.json', import.meta.url);
+  for (const { name, records, expected } of JSON.parse(await fs.readFile(path, 'utf8'))) {
+    assert.deepEqual(authenticate(records), expected, name);
+  }
+});
+
+// Model the short runtime socket even when the sandbox TMPDIR exceeds sun_path.
+function mockEndpoint(t, dir) {
+  const root = '/tmp/bbx-runner-observer-' + process.pid;
+  const endpoint = join(root, 'pool.sock');
+  const { lstat, realpath } = fs;
+  t.mock.method(fs, 'lstat', async path => {
+    const stat = await lstat(path === root ? dir : path === endpoint ? join(dir, 'pool.sock') : path);
+    if (path === endpoint) stat.isSocket = () => true;
+    return stat;
+  });
+  t.mock.method(fs, 'realpath', async path => path === root || path === endpoint
+    ? (process.platform === 'darwin' ? '/private' : '') + path : realpath(path));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  return endpoint;
+}
 
 test('private socket receives only status, rejects malformed and oversized responses', async () => {
   const live = { role: 'worker', sandbox: 'worktree', is_write: true, branch: 'feat/ui', slice_id: 's', repo_name: 'repo' };
@@ -43,8 +71,8 @@ test('live detail checks the current pool session and exact repo or derived chil
   mkdirSync(join(other, '.git/bbx'), { recursive: true });
   const child = (await readStatus(repo)).branches[0].child_wt;
   save(join(root, 'instances/ui.json'), { ...branch, gate_evidence: { ...branch.gate_evidence, child_wt: other } });
-  const endpoint = join(dir, 'pool.sock');
-  save(endpoint, '');
+  const endpoint = mockEndpoint(t, dir);
+  save(join(dir, 'pool.sock'), '');
   save(join(dir, 'pool-observer.json'), { socket_path: endpoint, token: 'private' });
   const pool = { running: true, max_active_turns: 16, max_active_write_turns: 12, active_write_turns: 0,
     active_read_turns: 3, queued_write_turns: 0, queued_read_turns: 0, live_turns: [
@@ -56,12 +84,6 @@ test('live detail checks the current pool session and exact repo or derived chil
     save(join(dir, 'codex-home/sessions/2026/12/21/rollout-2026-12-21T12-00-00-' + session_id + '.jsonl'),
       { type: 'event_msg', payload: { type: 'agent_message', message: session_id } });
   }
-  const lstat = fs.lstat;
-  t.mock.method(fs, 'lstat', async path => {
-    const stat = await lstat(path);
-    if (path === endpoint) stat.isSocket = () => true;
-    return stat;
-  });
   t.mock.method(net, 'createConnection', () => new Duplex({
     read() {},
     write(data, encoding, done) {
@@ -71,10 +93,6 @@ test('live detail checks the current pool session and exact repo or derived chil
     },
   }));
   syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
   for (const id of ['first', 'reviewing']) {
     assert.equal((await readDetail(repo, 'codex:' + id)).steps[0].summary, id);
     await assert.rejects(readDetail(other, 'codex:' + id), /INVALID_DETAIL/);
@@ -87,16 +105,10 @@ test('live detail checks the current pool session and exact repo or derived chil
 test('only observer credentials are opened and stale sockets are offline', async t => {
   const { dir, save } = fixture(t);
   const offline = { running: false, live_turns: [] };
-  const endpoint = join(dir, 'pool.sock');
+  const endpoint = mockEndpoint(t, dir);
   const path = join(dir, 'pool-observer.json');
   save(join(dir, 'pool-state.json'), { socket_path: endpoint, token: 'control' });
   const opened = t.mock.method(fs, 'open');
-  const lstat = fs.lstat;
-  t.mock.method(fs, 'lstat', async name => {
-    const stat = await lstat(name);
-    if (name === endpoint) stat.isSocket = () => true;
-    return stat;
-  });
   let code;
   t.mock.method(net, 'createConnection', () => new Duplex({
     read() { this.destroy(code === 'QUERY_TIMEOUT' ? new QueryError(code) : Object.assign(new Error(), { code })); },
@@ -106,10 +118,6 @@ test('only observer credentials are opened and stale sockets are offline', async
     },
   }));
   syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
   assert.deepEqual(await readPool(), offline);
   assert.equal(opened.mock.callCount(), 0);
   save(path, '{');
@@ -118,7 +126,7 @@ test('only observer credentials are opened and stale sockets are offline', async
   assert.deepEqual(await readPool(), offline);
   save(path, { socket_path: endpoint, token: 'observer' });
   assert.deepEqual(await readPool(), offline);
-  save(endpoint, '');
+  save(join(dir, 'pool.sock'), '');
   for (code of ['ECONNREFUSED', 'ENOENT']) assert.deepEqual(await readPool(), offline);
   code = 'QUERY_TIMEOUT';
   await assert.rejects(readPool(), new QueryError(code));
@@ -140,7 +148,7 @@ test('default runtime trusts the HOME link only', async t => {
   await assert.rejects(readPool(), /UNSAFE_PATH/);
   process.env.BBX_CONFIG_DIR = dir;
   symlinkSync(join(dir, 'missing'), join(dir, 'pool.sock'));
-  save(join(dir, 'pool-observer.json'), { socket_path: join(dir, 'pool.sock'), token: 'observer' });
+  save(join(dir, 'pool-observer.json'), { socket_path: mockEndpoint(t, dir), token: 'observer' });
   await assert.rejects(readPool(), /UNSAFE_PATH/);
 });
 
@@ -287,7 +295,7 @@ test('foreign instance evidence cannot date a branch or its reviews', async t =>
   assert.equal(row.reviews[0].ended_at, null);
 });
 
-test('only claimed active leases probe a positive host PID without sending a signal', async t => {
+test('all active leases probe a positive host PID without sending a signal', async t => {
   const { root, repo, branch, save } = fixture(t);
   const probe = t.mock.method(process, 'kill', pid => {
     if (pid === 10) throw Object.assign(new Error(), { code: 'ESRCH' });
@@ -302,8 +310,8 @@ test('only claimed active leases probe a positive host PID without sending a sig
   save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: branch.instance_id,
     planned_slices: Object.keys(slices), slices });
   const { leases } = await readStatus(repo);
-  assert.deepEqual(leases.map(l => l.state), ['ACTIVE', 'UNKNOWN', 'ACTIVE', 'ACTIVE', 'UNKNOWN', 'SUBMITTED']);
-  assert.deepEqual(probe.mock.calls.map(c => c.arguments), [[10, 0], [12, 0], [11, 0]]);
+  assert.deepEqual(leases.map(l => l.state), ['UNKNOWN', 'UNKNOWN', 'ACTIVE', 'ACTIVE', 'UNKNOWN', 'SUBMITTED']);
+  assert.deepEqual(probe.mock.calls.map(c => c.arguments), [[10, 0], [10, 0], [12, 0], [11, 0]]);
 });
 
 test('lost shared hosts leave projected UNKNOWN rounds open despite matching ledger events', async t => {
@@ -359,6 +367,10 @@ test('deputy header binds by repo, branch, parent and delegation without exposin
   const path = join(dir, '.gemini/antigravity/brain/dep/.system_generated/logs/transcript.jsonl');
   save(path, { type: 'SYSTEM_MESSAGE', created_at: ts, content: '<SYSTEM_MESSAGE>\n[Message] sender=p content=' +
     '[SUBAGENT_LOCK role=deputy branch=' + child + ' parent=feat/ui delegation=d gen=1 repo="' + repo + '" protect=secret]' });
+  const stale = await fs.readFile(path, 'utf8');
+  save(path, stale.trim().replace('gen=1', 'gen=2'));
+  await assert.rejects(readDetail(repo, 'agy:dep'), /INVALID_DETAIL/);
+  save(path, stale.trim());
   const { branches } = await readStatus(repo);
   assert.equal(branches.find(b => b.instance_ref === 'deputy').agy_lead_session_id, 'dep');
   assert.doesNotMatch(JSON.stringify(await readDetail(repo, 'agy:dep')), /SUBAGENT_LOCK|secret/);
@@ -392,4 +404,239 @@ test('backfills round intervals from matched ledger events, ignores legacy merge
   assert.equal(s1.started_at, startIso);
   assert.equal(s1.ended_at, ts);
   assert.equal(s2.ended_at, null);
+});
+
+test('linked checkouts share discovery, journal, workspaces and relay bindings only with reciprocal registration', async t => {
+  const { repo, root, dir, save, journal, event, ts } = fixture(t);
+  const linked = join(dir, 'external');
+  const entry = join(repo, '.git/worktrees/linked');
+  save(join(linked, '.git'), 'gitdir: ' + entry);
+  save(join(entry, 'commondir'), '../..');
+  save(join(entry, 'gitdir'), join(linked, '.git'));
+  save(journal, { ...event, local_only: { repo: linked } });
+  const key = createHash('sha256').update(linked + '\0current').digest('hex');
+  save(join(dir, 'leads', key), { contract_version: 1, recipient: 'linked' });
+  assert.deepEqual(await readRepos(), [{ repo, repo_name: 'repo', updated_at: ts }]);
+  const primary = await readStatus(repo);
+  assert.equal(primary.events.length, 1);
+  assert.equal(primary.branches[0].agy_lead_session_id, 'linked');
+  assert.deepEqual(await readStatus(linked), primary);
+  save(join(root, 'workspace_id'), 'a1b2c3d4');
+  assert.ok((await readStatus(linked)).branches[0].child_wt.startsWith(join(dir, '.bbx-worktrees-a1b2c3d4/children/')));
+  save(join(root, 'workspace_id'), '../escape');
+  await assert.rejects(readStatus(repo), /INVALID_REPO/);
+  await fs.unlink(join(root, 'workspace_id'));
+  save(join(entry, 'gitdir'), join(repo, '.git'));
+  await assert.rejects(readStatus(linked));
+  assert.deepEqual(await readRepos(), []);
+  assert.deepEqual((await readStatus(repo)).events, []);
+});
+
+test('Darwin recovers APFS spelling and historical workspace hashes without accepting arbitrary symlinks',
+  { skip: process.platform !== 'darwin' }, async t => {
+    const { repo, dir, event, journal, save } = fixture(t);
+    const alias = join(dir, 'REPO');
+    if (!(await fs.stat(alias).catch(() => null))) return t.skip('case-sensitive filesystem');
+    const child = (await readStatus(repo)).branches[0].child_wt;
+    const hash = createHash('sha256').update(join(alias, '.git')).digest('hex').slice(0, 16);
+    const oldChild = child.replace(/\.bbx-worktrees-\w+/, '.bbx-worktrees-' + hash);
+    save(journal, [alias, repo, child, oldChild].map((repo, i) =>
+      JSON.stringify({ ...event, event_id: 'id' + i, local_only: { repo } })).join('\n'));
+    assert.deepEqual((await readRepos()).map(ref => ref.repo), [repo]);
+    assert.equal((await readStatus(alias)).branches[0].child_wt, child);
+    assert.equal((await readStatus(repo)).events.length, 4);
+  });
+
+test('archive fallbacks never shadow current rows and invalid parents affect only their own branch', async t => {
+  const { repo, root, save, branch } = fixture(t);
+  const run = { run_id: 'r', instance_id: 'current', planned_slices: [], slices: {}, goal: 'old' };
+  const child = 'feat/ui--dep-d';
+  const delegation = { state: 'ACTIVE', generation: 1, delegation_id: 'd', parent_branch: 'feat/ui',
+    child_branch: child, child_instance_id: 'dep', parent_instance_id: branch.instance_id };
+  save(join(root, 'delegation_branches/d.json'), { ...branch, target_ref: 'refs/heads/' + child, instance_id: 'dep' });
+  save(join(root, 'archive/runs/r.json'), run);
+  save(join(root, 'archive/delegations/d.json'), delegation);
+  const archived = await readStatus(repo);
+  assert.equal(archived.runs[0].goal, 'old');
+  assert.equal(archived.delegations.length, 1);
+  save(join(root, 'runs/r.json'), { ...run, goal: 'live' });
+  save(join(root, 'delegations/d.json'), { ...delegation, parent_branch: '../invalid' });
+  const current = await readStatus(repo);
+  assert.deepEqual(current.runs.map(row => row.goal), ['live']);
+  assert.equal(current.delegations.length, 1);
+  assert.equal(current.corrupt_branches, 1);
+  assert.deepEqual(current.branches.map(b => b.branch), ['feat/ui']);
+});
+
+test('large valid runs, damaged runs and lease indexes remain independent', async t => {
+  const { repo, root, save } = fixture(t);
+  save(join(root, 'runs/large.json'), { run_id: 'large', instance_id: 'current', slices: {}, planned_slices: [], log: 'x'.repeat(17 * 1024 * 1024) });
+  save(join(root, 'runs/bad.json'), '{');
+  const huge = join(root, 'runs/huge.json');
+  save(huge, '');
+  await fs.truncate(huge, 64 * 1024 * 1024 + 1);
+  for (const run_id of ['large', 'bad', 'huge', 'missing']) {
+    save(join(root, 'leases', run_id + '+s.json'), { run_id, slice_id: 's', lease_id: 'l', state: 'ACTIVE',
+      generation: 1, branch: 'feat/ui', private: 'secret' });
+  }
+  const status = await readStatus(repo);
+  assert.equal(status.corrupt_runs, 2);
+  assert.deepEqual(status.runs.map(row => row.run_id), ['large']);
+  assert.deepEqual(status.leases.map(l => l.run_id).sort(), ['bad', 'huge']);
+  assert.ok(status.leases.every(l => l.state === 'ACTIVE' && !('private' in l)));
+  const now = Date.now();
+  const model = sessions([{ ref: (await readRepos())[0], status }], null, now, now);
+  assert.deepEqual(diagnose(model.repos).active.map(a => a.code), ['CONTROL_STATE_INCOMPLETE']);
+});
+
+test('ready progress, committed absorption and current verification are independent', async t => {
+  const { repo, root, save, branch, ts } = fixture(t);
+  const failed = { turn: { exit_code: 0 }, verify: { ok: false, reason: 'VERIFY_NONZERO_EXIT', output: 'secret' } };
+  const cancel = { turn: { exit_code: 130 }, fence_ok: false };
+  const slices = {
+    a: { rounds: [failed] }, b: { staged_oid: 'b', rounds: [failed] },
+    c: { rounds: [failed, cancel] }, d: { rounds: [{ ...cancel, pinned_oid: 'p' }] },
+    e: { rounds: [{ turn: { reason: 'turn_loop_breaker', exit_code: 124 } }] },
+  };
+  save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: 'current', slices, planned_slices: Object.keys(slices),
+    partial_landed: { slice_heads: { a: 'a' } }, pending_landing: { slice_heads: { c: 'c' } } });
+  const review = { verdict: 'PASS', intent_aligned: true, reviewed_sha: 'abc', round: 1, contract_version: 1, out_path: 'r' };
+  const row = { ...branch, reviews: [review], gate_evidence: { ...branch.gate_evidence, review_times: { r: { ended_at: ts } } } };
+  save(join(root, 'instances/ui.json'), row);
+  const status = await readStatus(repo);
+  const [run] = status.runs;
+  assert.equal(run.ready_slices, 2);
+  assert.equal(run.staged_slices, 1);
+  assert.deepEqual(run.slices.map(s => s.absorbed), [true, false, false, false, false]);
+  assert.deepEqual(run.slices.map(s => s.verify_ok), [false, false, null, null, null]);
+  assert.equal(run.slices[2].fence_ok, null);
+  assert.equal(run.slices[3].fence_ok, false);
+  assert.doesNotMatch(JSON.stringify(run), /secret/);
+  const now = Date.now();
+  const model = sessions([{ ref: (await readRepos())[0], status }], null, now, now);
+  const active = diagnose(model.repos).active;
+  assert.ok(active.every(a => a.code === 'HARD_EXEC_FAIL'));
+  assert.deepEqual(active.map(a => a.reason).sort(), ['TURN_LOOP_BREAKER', 'VERIFY_NONZERO_EXIT', 'fence_ok = false']);
+  assert.ok(status.branches[0].phases.some(p => p.kind === 'wait_user'));
+  save(join(root, 'instances/ui.json'), { ...row, contract_version: 2 });
+  assert.ok(!(await readStatus(repo)).branches[0].phases.some(p => p.kind === 'wait_user'));
+});
+
+test('journal resumes closed records, isolates derived references and rescans replacements at the cursor', async t => {
+  const { repo, journal, event, save, ts } = fixture(t);
+  const now = Date.parse(ts);
+  const gate = JSON.stringify({ ...event, action: 'review_gate_failed', metrics: { branch: 'feat/ui', denial_rules: ['rule'] } });
+  save(journal, gate + '\n{');
+  const first = await readJournal(now);
+  assert.equal(first.corrupt, 1);
+  assert.ok(Object.isFrozen(first.events[0]) && Object.isFrozen(first.events[0].denial_rules));
+  assert.equal((await readStatus(repo, now, first)).events[0].instance_ref, 'current');
+  assert.equal(first.events[0].instance_ref, null);
+  await fs.appendFile(journal, JSON.stringify({ ...event, event_id: 'next' }));
+  assert.deepEqual(await readJournal(now), { events: first.events, corrupt: 1 });
+  await fs.appendFile(journal, '\n');
+  const next = await readJournal(now);
+  assert.equal(next.events[0], first.events[0]);
+  assert.deepEqual(next.events.map(e => e.event_id), ['e', 'next']);
+  assert.equal(next.corrupt, 1);
+  save(journal, [1, 2, 3].map(i => JSON.stringify({ ...event, event_id: 'other' + i })).join('\n'));
+  assert.deepEqual((await readJournal(now)).events.map(e => e.event_id), ['other1', 'other2', 'other3']);
+  save(journal, event);
+  const reset = await readJournal(now);
+  assert.equal(reset.corrupt, 0);
+  assert.equal(reset.events.length, 1);
+  assert.equal((await readJournal(now + 86400000)).events[0], reset.events[0]);
+  assert.deepEqual(await readJournal(now + 2 * 86400000), { events: [], corrupt: 0 });
+  assert.notEqual((await readJournal(now)).events[0], reset.events[0]);
+});
+
+test('in-flight transcript prelude is provisional and detail retains both closed windows', async t => {
+  const { repo, dir, save, ts } = fixture(t);
+  const path = join(dir, '.gemini/antigravity/brain/lead/.system_generated/logs/transcript.jsonl');
+  const row = content => JSON.stringify({ type: 'USER_INPUT', created_at: ts, content });
+  save(path, row('prepare'));
+  const lock = row('[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo="' + repo + '"]');
+  await fs.appendFile(path, lock);
+  assert.equal((await readStatus(repo)).branches[0].agy_lead_session_id, undefined);
+  await fs.appendFile(path, '\n');
+  assert.equal((await readStatus(repo)).branches[0].agy_lead_session_id, 'lead');
+  await fs.appendFile(path, row('x'.repeat(1024 * 1024)) + '\n' + row('last') + '\n' + row('unfinished'));
+  const detail = await readDetail(repo, 'agy:lead');
+  assert.equal(detail.truncated, true);
+  assert.deepEqual(detail.steps.map(s => s.summary), ['prepare', '队长会话绑定', '中间记录已省略', 'last']);
+  save(path, row('prepare') + '\n' + JSON.stringify({ type: 'PLANNER_RESPONSE' }) + '\n' + lock);
+  await assert.rejects(readDetail(repo, 'agy:lead'), /INVALID_DETAIL/);
+});
+
+test('review detail only accepts trusted archives and the read-only pending publication link', async t => {
+  const { repo, root, dir, save, branch } = fixture(t);
+  const report = { verdict: 'PASS', intent_aligned: true };
+  function reference(out_path) {
+    save(out_path, report);
+    save(join(root, 'instances/ui.json'), { ...branch, reviews: [{ ...report, round: 1, reviewed_sha: 'abc', out_path }] });
+    return () => readDetail(repo, 'review:current/1');
+  }
+  const suffix = 'bbx-reviews/current/r1.json';
+  await assert.rejects(reference(join(dir, 'foreign', suffix))(), /INVALID_DETAIL/);
+  const base = join(dir, '.gemini/antigravity/brain/session/scratch');
+  const path = join(base, suffix);
+  const get = reference(path);
+  const pending = join(base, 'bbx-reviews/current/.r1.json.pending');
+  await fs.link(path, pending);
+  await assert.rejects(get(), /UNSAFE_PATH/);
+  chmodSync(path, 0o400);
+  assert.deepEqual(JSON.parse((await get()).report), report);
+  await fs.rename(pending, pending + '.other');
+  save(pending, report);
+  chmodSync(pending, 0o400);
+  await assert.rejects(get(), /UNSAFE_PATH/);
+});
+
+test('only matching lease generations provide merged-tree verification evidence', async t => {
+  const { repo, root, save } = fixture(t);
+  const path = join(root, 'runs/r.json');
+  const lease = { run_id: 'r', slice_id: 's', lease_id: 'l', generation: 3, state: 'ESCALATED', detail: 'VERIFY_TIMEOUT' };
+  const row = { lease_id: 'l', generation: 3, turn: { exit_code: 0 } };
+  const item = { generation: 3, lease, rounds: [row] };
+  async function latest() {
+    save(path, { instance_id: 'current', run_id: 'r', planned_slices: ['s'], slices: { s: item } });
+    const [slice] = (await readStatus(repo)).runs[0].slices;
+    return [slice.verify_ok, slice.verify_reason];
+  }
+  assert.deepEqual(await latest(), [false, 'VERIFY_TIMEOUT']);
+  lease.generation++;
+  assert.deepEqual(await latest(), [null, null]);
+  row.verify = { ok: false, reason: 'VERIFY_NONZERO_EXIT' };
+  item.generation++;
+  assert.deepEqual(await latest(), [null, null]);
+  row.generation++;
+  lease.state = 'SUBMITTED';
+  assert.deepEqual(await latest(), [false, 'VERIFY_NONZERO_EXIT']);
+});
+
+test('rollout lookup reuses verified paths but reads fresh content and invalidates missing files', async t => {
+  const { repo, dir, save } = fixture(t);
+  const base = join(dir, 'codex-home/sessions/2026/12');
+  const file = 'rollout-2026-12-21T12-00-00-thread.jsonl';
+  const path = join(base, '21', file);
+  const row = message => ({ type: 'event_msg', payload: { type: 'agent_message', message } });
+  const reads = t.mock.method(fs, 'readdir');
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const scans = () => reads.mock.calls.filter(c => c.arguments[0].includes('codex-home/sessions')).length;
+  const load = async () => (await readDetail(repo, 'codex:thread')).steps[0].summary;
+  save(path, row('first'));
+  assert.equal(await load(), 'first');
+  const initial = scans();
+  assert.ok(initial > 0);
+  save(path, row('second'));
+  assert.equal(await load(), 'second');
+  assert.equal(scans(), initial);
+  await fs.unlink(path);
+  save(join(base, '22', file), row('relocated'));
+  assert.equal(await load(), 'relocated');
+  assert.ok(scans() > initial);
 });

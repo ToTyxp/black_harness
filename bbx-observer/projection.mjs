@@ -10,7 +10,7 @@ const checked = project => value => {
   return result;
 };
 const sessionRef = checked(scalar(value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)));
-const branch = scalar(value => typeof value === 'string'
+export const branch = scalar(value => typeof value === 'string'
   && !/^(?:HEAD$|refs\/)/.test(value.replace(/^refs\/heads\//, ''))
   && !value.includes('..') && !value.endsWith('.')
   && value.split('/').every(part => /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(part) && !part.endsWith('.lock')));
@@ -96,13 +96,16 @@ const ObserverSliceSummary = record({
   session_id: nullable(identifier),
   exit_code: nullable(signedInt),
   fence_ok: nullable(boolean),
+  absorbed: boolean,
+  verify_ok: nullable(boolean),
+  verify_reason: nullable(identifier),
   approval_red: count,
   denial_rules: sequence(ruleId),
   subagent_spawns: count,
   has_assumptions: boolean,
   cache_hit_rate: nullable(ratio),
   compaction_count: count,
-  anomaly_type: nullable(oneOf(["GIT_FENCE_DENY", "TURN_TIMEOUT"])),
+  anomaly_type: nullable(oneOf(["GIT_FENCE_DENY", "TURN_TIMEOUT", "TURN_LOOP_BREAKER"])),
   tier_retries: count,
   event_id: nullable(identifier),
 }, ["slice_id", "round"]);
@@ -173,6 +176,7 @@ const ObserverRun = record({
   run_id: identifier,
   goal: shortText,
   staged_slices: count,
+  ready_slices: count,
   total_slices: count,
   last_event: identifier,
   updated_at: timestamp,
@@ -182,7 +186,8 @@ const ObserverRun = record({
   worker_rounds: sequence(ObserverWorkerRound),
 }, ["run_id", "goal", "staged_slices", "total_slices", "last_event", "updated_at"]);
 
-const ObserverLease = record({
+export const ObserverLease = record({
+  detail: oneOf(["DEPENDENCY_WAIT"]),
   lease_id: identifier,
   state: oneOf(["ACTIVE", "SUBMITTED", "UNKNOWN"]),
   branch: branch,
@@ -296,7 +301,8 @@ export function projectObserverStatus(input) {
     }
   }
   for (const event of ledger.events) {
-    if (event.exit_code === TURN_TIMEOUT_EXIT_CODE && event.action !== 'review_gate_failed') {
+    if (event.exit_code === TURN_TIMEOUT_EXIT_CODE && event.action === 'turn_failed' &&
+        (!event.anomaly_type || ['NONE', 'TURN_EXEC_ERROR'].includes(event.anomaly_type))) {
       event.anomaly_type = 'TURN_TIMEOUT';
     }
   }
