@@ -18,14 +18,16 @@ from .defaults import TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES
 from .policy import normalize_protected_globs, path_forms
 
 
-_LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
-_LOCK = re.compile(
+_QUOTED = re.compile(r"""(?:"[^"\r\n]+"|'[^'\r\n]+')""")
+_LOCK_PATH = rf"""(?:{_QUOTED.pattern}|[^\s\]"']+)"""
+_LOCK_PREFIX = re.compile(
     r"\[SUBAGENT_LOCK\s+role=(?P<role>squad_lead|deputy)"
     rf"\s+branch=(?P<branch>{_LOCK_PATH})"
     rf"(?:\s+parent=(?P<parent>{_LOCK_PATH})\s+delegation=(?P<delegation>[^\s\]]+)\s+gen=(?P<gen>[1-9][0-9]*))?"
     rf"\s+repo=(?P<repo>{_LOCK_PATH})"
-    r"""(?:\s+protect=(?P<protect>"[^"\r\n]+"|'[^'\r\n]+'|[^\s"'<>]+))?\](?=\s|<|$)"""
+    r"(?P<protect>\s+protect=)?"
 )
+_LOCK_END = re.compile(r"\](?=\s|<|$)")
 _HOST_SYSTEM_PREAMBLE = (
     "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
     "It is provided by the system as important information to pay attention to."
@@ -40,24 +42,39 @@ def _lock_path(value: str) -> str:
     return value[1:-1] if value.startswith(("'", '"')) else value
 
 
-def _lock_protect(raw: str | None) -> tuple[str, ...]:
-    if not raw:
-        return ()
-    if not raw.startswith(("'", '"')):
-        depth = 0
-        for char in raw:
-            if char == "[":
-                depth += 1
-            elif char == "]":
-                depth -= 1
-                if depth < 0:
-                    raise ValueError("Unbalanced protection pattern")
-        if depth:
-            raise ValueError("Unbalanced protection pattern")
-    return normalize_protected_globs(_lock_path(raw).split(","))
+def _unquoted_protect_end(text: str, start: int) -> int:
+    depth = 0
+    for pos in range(start, len(text)):
+        char = text[pos]
+        if char.isspace() or char in "\"'":
+            break
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            if depth == 0:
+                return pos
+            depth -= 1
+    raise ValueError("Unterminated protection pattern")
+
+
+def _lock_protect(match: re.Match[str]) -> tuple[str, ...]:
+    text, pos = match.string, match.end()
+    value = None
+    if match["protect"]:
+        if quoted := _QUOTED.match(text, pos):
+            value = _lock_path(quoted[0])
+            pos = quoted.end()
+        else:
+            start = pos
+            pos = _unquoted_protect_end(text, start)
+            value = text[start:pos]
+    if not _LOCK_END.match(text, pos):
+        raise ValueError("Invalid lock terminator")
+    return () if value is None else normalize_protected_globs(value.split(","))
 
 
 def _parse_lock(match: re.Match[str]) -> SubagentLock:
+    protect = _lock_protect(match)
     branch = short_branch_name(parse_branch_ref(_lock_path(match["branch"])))
     repo = _lock_path(match["repo"])
     if (
@@ -65,7 +82,6 @@ def _parse_lock(match: re.Match[str]) -> SubagentLock:
         or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
     ):
         raise ValueError("Invalid branch lock")
-    protect = _lock_protect(match["protect"])
     if match["role"] == "squad_lead":
         if match["parent"] or not is_ordinary_branch(branch):
             raise ValueError("Squad leads cannot hold delegation locks")
@@ -84,7 +100,7 @@ def _parse_lock(match: re.Match[str]) -> SubagentLock:
 
 
 def _parse_lock_identity(text: str) -> SessionIdentity:
-    match = _LOCK.match(text)
+    match = _LOCK_PREFIX.match(text)
     if match:
         try:
             return SessionIdentity("locked", _parse_lock(match))

@@ -226,7 +226,8 @@ async function collect(repo, now, journal, detail) {
     }
     return paths;
   }
-  const status = { branches: [], merges: [], runs: [], leases: [], delegations: [], events: [], read_turns: [],
+  const status = { checkout_paths: [...checkouts].sort(),
+    branches: [], merges: [], runs: [], leases: [], delegations: [], events: [], read_turns: [],
     corrupt_branches: 0, corrupt_merges: 0, corrupt_runs: 0, corrupt_delegations: 0, corrupt_events: journal.corrupt };
   const instances = new Map(), receipts = new Map(), versions = new Map();
   const damaged = new Set();

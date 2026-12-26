@@ -215,6 +215,7 @@ const ObserverDelegation = record({
 });
 
 const ObserverWorktreeStatus = record({
+  checkout_paths: statusRows(localPath),
   runs: statusRows(ObserverRun),
   merges: statusRows(ObserverMerge),
   leases: rows(ObserverLease),

@@ -10,7 +10,7 @@ import { QueryError, requestStatus } from '../source.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readJournal, readDetail, readPool, readRepos, readStatus, validDetail } from '../reader.mjs';
-import { sessions } from '../public/timeline.mjs';
+import { sessions, turnRepository } from '../public/timeline.mjs';
 import { diagnose } from '../public/diagnose.mjs';
 import { fixture } from './fixture.mjs';
 
@@ -413,14 +413,22 @@ test('linked checkouts share discovery, journal, workspaces and relay bindings o
   save(join(linked, '.git'), 'gitdir: ' + entry);
   save(join(entry, 'commondir'), '../..');
   save(join(entry, 'gitdir'), join(linked, '.git'));
-  save(journal, { ...event, local_only: { repo: linked } });
+  save(journal, { ...event, local_only: { repo: linked }, metrics: { policy_id: 'guard:rpc_roles.exec.readonly' } });
   const key = createHash('sha256').update(linked + '\0current').digest('hex');
   save(join(dir, 'leads', key), { contract_version: 1, recipient: 'linked' });
-  assert.deepEqual(await readRepos(), [{ repo, repo_name: 'repo', updated_at: ts }]);
+  const ref = { repo, repo_name: 'repo', updated_at: ts };
+  assert.deepEqual(await readRepos(), [ref]);
   const primary = await readStatus(repo);
   assert.equal(primary.events.length, 1);
   assert.equal(primary.branches[0].agy_lead_session_id, 'linked');
   assert.deepEqual(await readStatus(linked), primary);
+  const turn = { role: 'exec', sandbox: 'readonly', repo: linked, elapsed_sec: 1 };
+  const now = Date.parse(ts);
+  const snapshots = JSON.parse(JSON.stringify([{ ref, status: primary }]));
+  const { repos } = sessions(snapshots, { live_turns: [turn] }, now, now);
+  const main = repos[0].leads.find(lead => !lead.name);
+  assert.equal(main.workers.find(worker => worker.live)?.live, turn);
+  assert.equal(main.workers.find(worker => !worker.live)?.data.workspace, linked);
   save(join(root, 'workspace_id'), 'a1b2c3d4');
   assert.ok((await readStatus(linked)).branches[0].child_wt.startsWith(join(dir, '.bbx-worktrees-a1b2c3d4/children/')));
   save(join(root, 'workspace_id'), '../escape');
@@ -429,7 +437,9 @@ test('linked checkouts share discovery, journal, workspaces and relay bindings o
   save(join(entry, 'gitdir'), join(repo, '.git'));
   await assert.rejects(readStatus(linked));
   assert.deepEqual(await readRepos(), []);
-  assert.deepEqual((await readStatus(repo)).events, []);
+  const unlinked = await readStatus(repo);
+  assert.deepEqual(unlinked.events, []);
+  assert.equal(turnRepository([{ ref, status: unlinked }], turn), null);
 });
 
 test('Darwin recovers APFS spelling and historical workspace hashes without accepting arbitrary symlinks',

@@ -28,6 +28,55 @@
     "expected": {"kind":"locked","lock":{"role":"squad_lead","repo":"/repo","branch":"feat/topic","protect":["app/[[...slug]]/page.tsx"],"parent_branch":"","delegation_id":"","generation":0}}
   },
   {
+    "name": "deputy-unquoted-angle-bracket",
+    "records": [
+      {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=deputy branch=feat/plan--dep-ui parent=feat/plan delegation=lease-1 gen=1 repo=/repo protect=src/api,src/a>b]\nDeliver UI"}
+    ],
+    "expected": {"kind":"locked","lock":{"role":"deputy","repo":"/repo","branch":"feat/plan--dep-ui","protect":["src/api","src/a>b"],"parent_branch":"feat/plan","delegation_id":"lease-1","generation":1}}
+  },
+  {
+    "name": "nested-protect-before-adjacent-markup",
+    "records": [
+      {"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>[Message] sender=parent content=[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=app/a<b/[[...slug]]]<task>[docs]</task></SYSTEM_MESSAGE>"}
+    ],
+    "expected": {"kind":"locked","lock":{"role":"squad_lead","repo":"/repo","branch":"feat/topic","protect":["app/a<b/[[...slug]]"],"parent_branch":"","delegation_id":"","generation":0}}
+  },
+  {
+    "name": "unquoted-protect-rejects-next-line-character",
+    "records": [
+      {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=docs/a\u0085b]"}
+    ],
+    "expected": {"kind":"untrusted","lock":null}
+  },
+  {
+    "name": "protect-preserves-bom-and-ends-before-next-line",
+    "records": [
+      {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=docs/a>\ufeff]\u0085Review"}
+    ],
+    "expected": {"kind":"locked","lock":{"role":"squad_lead","repo":"/repo","branch":"feat/topic","protect":["docs/a>\ufeff"],"parent_branch":"","delegation_id":"","generation":0}}
+  },
+  {
+    "name": "protect-missing-lock-terminator",
+    "records": [
+      {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=app/[[...slug]]"}
+    ],
+    "expected": {"kind":"untrusted","lock":null}
+  },
+  {
+    "name": "protect-extra-closing-bracket",
+    "records": [
+      {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=app/[id]]]"}
+    ],
+    "expected": {"kind":"untrusted","lock":null}
+  },
+  {
+    "name": "protect-invalid-suffix-before-later-bracket",
+    "records": [
+      {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=app/a>b]extra]"}
+    ],
+    "expected": {"kind":"untrusted","lock":null}
+  },
+  {
     "name": "escaped-opening-bracket",
     "records": [
       {"type":"USER_INPUT","content":"[SUBAGENT_LOCK role=squad_lead branch=feat/topic repo=/repo protect=pages/[[]id].*]"}

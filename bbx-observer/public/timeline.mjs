@@ -88,9 +88,10 @@ function matchesLease(lease, turn) {
 }
 
 export function turnRepository(snapshots, turn) {
+  const matches = path => path === turn.repo || path === turn.workspace;
   const paths = snapshots.filter(({ ref, status }) =>
-    ref.repo === turn.repo || ref.repo === turn.workspace || status?.branches?.some(branch =>
-      branch.child_wt === turn.workspace || branch.child_wt === turn.repo));
+    matches(ref.repo) || status?.checkout_paths?.some(matches) ||
+    status?.branches?.some(branch => matches(branch.child_wt)));
   if (paths.length) return paths.length === 1 ? paths[0].ref.repo : null;
   const leased = snapshots.filter(s => s.status?.leases?.some(lease => matchesLease(lease, turn)));
   if (leased.length) return leased.length === 1 ? leased[0].ref.repo : null;

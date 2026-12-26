@@ -8,6 +8,9 @@ const envelope = /<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender=\S+/;
 const operand = /"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+/y;
 const untrusted = { kind: 'untrusted', lock: null };
 const unquote = value => /^['"]/.test(value) ? value.slice(1, -1) : value;
+// Match Python str.isspace() for protection fields and the lock terminator.
+const lockSpace = /[\p{White_Space}\x1c-\x1f]/u;
+
 function fold(value) {
   // Full folds can expand a single code point. Cherokee folds to uppercase.
   let result = '';
@@ -27,7 +30,10 @@ function patterns(value) {
   let budget = 65536;
   for (const raw of values) {
     if ([...raw].length > 4096) return;
-    const pattern = raw.trim().replace(/\/+$/, '/**');
+    let start = 0, end = raw.length;
+    while (start < end && lockSpace.test(raw[start])) start++;
+    while (end > start && lockSpace.test(raw[end - 1])) end--;
+    const pattern = raw.slice(start, end).replace(/\/+$/, '/**');
     const normalized = fold(pattern);
     budget -= Math.max([...pattern].length, [...normalized].length);
     if (budget < 0 || [...pattern].length > 4096 ||
@@ -36,6 +42,20 @@ function patterns(value) {
     result.add(pattern.includes('[') ? pattern : normalized);
   }
   return [...result];
+}
+
+function unquotedProtectEnd(body, start) {
+  let depth = 0;
+  for (let pos = start; pos < body.length; pos++) {
+    const ch = body[pos];
+    if (lockSpace.test(ch) || ch === '"' || ch === "'") break;
+    if (ch === '[') depth++;
+    else if (ch === ']') {
+      if (depth === 0) return pos;
+      depth--;
+    }
+  }
+  return -1;
 }
 
 function parseLock(body) {
@@ -82,21 +102,14 @@ function parseLock(body) {
     if (quoted) protect = patterns(unquote(quoted[0]));
     else {
       const start = pos;
-      let depth = 0;
-      for (; pos < body.length; pos++) {
-        const ch = body[pos];
-        if (/[\s'"]/.test(ch)) return;
-        if (ch === '[') depth++;
-        if (ch === ']') {
-          if (depth === 0) break;
-          depth--;
-        }
-      }
+      pos = unquotedProtectEnd(body, start);
+      if (pos < 0) return;
       protect = patterns(body.slice(start, pos));
     }
     if (!protect) return;
   }
-  if (!take(/\](?=\s|<|$)/y)) return;
+  if (!take(/\]/y)) return;
+  if (pos < body.length && body[pos] !== '<' && !lockSpace.test(body[pos])) return;
   return { role, branch: name, repo, parent_branch, delegation_id, generation, protect };
 }
 

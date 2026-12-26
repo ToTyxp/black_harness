@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { projectObserverStatus } from '../projection.mjs';
 import { diagnose } from '../public/diagnose.mjs';
-import { HISTORY, MIN, WINDOW, jump, layout, pan, position, repositoryRows, sessions, viewport } from '../public/timeline.mjs';
+import {
+  HISTORY, MIN, WINDOW, jump, layout, pan, position, repositoryRows, sessions, turnRepository, viewport,
+} from '../public/timeline.mjs';
 
 const now = Date.parse('2026-01-01T00:03:00Z');
 const iso = (age = 0) => new Date(now - age * MIN).toISOString();
@@ -349,6 +351,17 @@ test('live child worktrees take precedence over directory names and ambiguous re
   assert.deepEqual(second.leads[0].workers.map(w => w.live), [turns[2]]);
   const foreign = { role: 'review', repo: '/foreign/src', repo_name: 'src' };
   assert.equal(sessions([a], { live_turns: [foreign] }, now, now).repos[0].leads[0].workers.length, 0);
+});
+
+test('live reads require a unique exact checkout path across repositories', () => {
+  const a = snapshot({ checkout_paths: ['/src', '/external/topic'] });
+  const b = snapshot({ checkout_paths: ['/other', '/other/topic'], branches: [] });
+  b.ref.repo = '/other';
+  const turn = { role: 'exec', sandbox: 'readonly', repo_name: 'topic' };
+  assert.equal(turnRepository([a, b], { ...turn, repo: '/external/topic' }), '/src');
+  assert.equal(turnRepository([a, b], { ...turn, workspace: '/other/topic' }), '/other');
+  assert.equal(turnRepository([a, b], { ...turn, repo: '/external/topic/sub' }), null);
+  assert.equal(turnRepository([a, b], { ...turn, repo: '/external/topic', workspace: '/other' }), null);
 });
 
 test('live writes join by exact lease generation or run and slice, keeping ambiguous turns separate', () => {
