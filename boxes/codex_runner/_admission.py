@@ -10,7 +10,7 @@ from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding, StopConfirmation
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
-from ._stops import has_record, read_stop, record_unstarted
+from ._stops import has_record, read_stop, record_unstarted, remove_start
 from .turn import Turn
 from .wire import valid_lease
 
@@ -20,6 +20,14 @@ class StoppedTurn:
     binding: PoolBinding
     request_id: str | None
     attempt_id: str | None
+
+
+@dataclass(frozen=True)
+class UnstartedTurn:
+    """A replay fence until the issuing pool's receipt is durable."""
+
+    identity: AttemptIdentity
+    pool_instance_id: str
 
 
 @dataclass(frozen=True)
@@ -92,21 +100,29 @@ class PoolAdmission:
         if self._app_shutdown is None:
             self._app_shutdown = asyncio.create_task(self.app.close())
 
+    def _persist_unstarted(self, entry: UnstartedTurn) -> StopConfirmation:
+        identity = entry.identity
+        key = identity.lease_id, identity.generation
+        retry = self.bindings.get(key) is entry
+        self.bindings[key] = entry
+        try:
+            proof = record_unstarted(self.config, identity, entry.pool_instance_id)
+            remove_start(self.config, identity)
+        except OSError:
+            logging.exception("Cannot persist unstarted attempt %s", identity.attempt_id)
+            if not retry:
+                self._begin_draining()
+            return StopConfirmation(False, "stop_unconfirmed")
+        del self.bindings[key]
+        return proof
+
     def _withdraw(self, pending: PendingTurn, reason="turn_cancelled") -> StopConfirmation:
         # A grant may already be ready while its owner is still waiting to resume.
-        # Fence both paths before writing evidence, even if the write fails.
-        pending.revoked.set_result(reason)
-        identity = pending.identity
+        pending.revoked.set_result((reason, self.pool_instance_id))
         try:
-            if identity is None:
+            if pending.identity is None:
                 return StopConfirmation(False, "binding_unknown")
-            return record_unstarted(self.config, identity, self.pool_instance_id)
-        except OSError:
-            # Keep the reservation across session cleanup and app replacement. It cannot prove a refund.
-            self.bindings[identity.lease_id, identity.generation] = identity
-            self._begin_draining()
-            logging.exception("Cannot persist pending withdrawal for attempt %s", identity.attempt_id)
-            return StopConfirmation(False, "stop_unconfirmed")
+            return self._persist_unstarted(UnstartedTurn(pending.identity, self.pool_instance_id))
         finally:
             self._release_slot(pending.ready)
 
@@ -120,80 +136,94 @@ class PoolAdmission:
                 self._withdraw(pending, "app_server_error")
             else:
                 return None
-        reason = pending.revoked.result()
+        reason, pool = pending.revoked.result()
         return dict(status=130 if reason == "turn_cancelled" else TEMP_FAILURE_EXIT_CODE,
-                    reason=reason, started_attempt_ids=[], pool_instance_id=self.pool_instance_id,
+                    reason=reason, started_attempt_ids=[], pool_instance_id=pool,
                     start_unknown=False)
 
-    def _interrupt_pending(self, request: dict, entry: PendingTurn) -> StopConfirmation:
-        if (request["action"] != "interrupt" or not entry.identity or entry.withdrawn
-                or request.get("thread_id") is not None or request.get("turn_id") is not None
-                or request.get("request_id") != entry.identity.request_id
-                or request.get("attempt_id") != entry.identity.attempt_id):
-            return StopConfirmation(False, "binding_mismatch")
-        return self._withdraw(entry)
-
     async def _turn_control(self, request: dict) -> StopConfirmation:
-        lease, generation = request.get("lease_id"), request.get("generation")
-        pool = request.get("pool_instance_id")
-        interrupt = request["action"] == "interrupt"
-        supplied = request.get("request_id"), request.get("attempt_id")
-        unbound = request.get("thread_id") is None and request.get("turn_id") is None
+        key = request.get("lease_id"), request.get("generation")
         mismatch = StopConfirmation(False, "binding_mismatch")
-        unknown = StopConfirmation(False, "binding_unknown")
-        if not valid_lease(lease, generation):
+        if not valid_lease(*key):
             return mismatch
-        key = (lease, generation)
         identity = None
         if "request_id" in request or "attempt_id" in request:
             try:
-                identity = AttemptIdentity(*supplied, *key)
+                identity = AttemptIdentity(request.get("request_id"), request.get("attempt_id"), *key)
             except ValueError:
                 return mismatch
-        if pool is None and not (interrupt and identity and unbound):
-            return mismatch
         entry = self.bindings.get(key)
+        unbound = request.get("thread_id") is None and request.get("turn_id") is None
+        can_withdraw = request["action"] == "interrupt" and identity is not None and unbound
+        pool = request.get("pool_instance_id")
+        if pool is None and (not can_withdraw or isinstance(entry, StoppedTurn)):
+            return mismatch
+        if isinstance(entry, (Turn, StoppedTurn)):
+            return await self._control_bound(request, entry, identity, can_withdraw)
+        expected = entry.pool_instance_id if isinstance(entry, UnstartedTurn) else self.pool_instance_id
+        if pool not in (None, expected) or not can_withdraw:
+            return mismatch
+        return self._control_unstarted(entry, identity, request.get("allow_unstarted_fence") is True)
+
+    def _control_unstarted(
+        self, entry: PendingTurn | UnstartedTurn | None, identity: AttemptIdentity, allow_fence: bool,
+    ) -> StopConfirmation:
+        # No await between checking admission and fencing a late dispatch.
+        if entry is None:
+            if not allow_fence or has_record(self.config, identity):
+                return StopConfirmation(False, "binding_unknown")
+            return self._persist_unstarted(UnstartedTurn(identity, self.pool_instance_id))
+        if entry.identity != identity:
+            return StopConfirmation(False, "binding_mismatch")
+        if isinstance(entry, UnstartedTurn):
+            return self._persist_unstarted(entry)
+        if entry.withdrawn:
+            return StopConfirmation(False, "binding_mismatch")
+        return self._withdraw(entry)
+
+    async def _control_bound(
+        self, request: dict, entry: Turn | StoppedTurn, identity: AttemptIdentity | None, can_withdraw: bool,
+    ) -> StopConfirmation:
         if isinstance(entry, StoppedTurn):
-            binding = entry.binding
-            if pool != binding.pool_instance_id or identity and supplied != (entry.request_id, entry.attempt_id):
-                return mismatch
-        elif pool not in (None, self.pool_instance_id):
-            return mismatch
-        elif isinstance(entry, PendingTurn):
-            return self._interrupt_pending(request, entry)
-        elif isinstance(entry, Turn):
-            binding = entry.binding()
-            if identity and supplied != (entry.request.get("request_id"), entry.attempt_id):
-                return mismatch
+            binding, request_id = entry.binding, entry.request_id
         else:
-            # No await between checking admission and fencing a late dispatch.
-            if (entry is None and interrupt and identity and unbound and request.get("allow_unstarted_fence") is True
-                    and not has_record(self.config, identity)):
-                return record_unstarted(self.config, identity, self.pool_instance_id)
-            return unknown
-        if (request.get("thread_id") not in (None, binding.thread_id)
-                or request.get("turn_id") not in (None, binding.turn_id)):
-            return mismatch
-        if isinstance(entry, Turn) and interrupt:
-            if not binding.turn_id and not (identity and unbound):
-                return unknown
-            task = self.turns[entry]
-            if not task.cancelling():
-                task.cancel()
-            try:
-                await asyncio.wait_for(entry.final_settled.wait(), DETACH_TIMEOUT_SEC)
-            except TimeoutError:
-                return StopConfirmation(False, "stop_unconfirmed")
-            binding = entry.binding()
-            if identity and (not binding.turn_id or key not in self.bindings):
-                expected = binding if binding.turn_id else PoolBinding(
-                    binding.pool_instance_id, lease_id=lease, generation=generation,
-                )
-                return read_stop(self.config, *supplied, expected, lambda _: False)
+            binding, request_id = entry.binding(), entry.request.get("request_id")
+        if (request.get("pool_instance_id") not in (None, binding.pool_instance_id)
+                or request.get("thread_id") not in (None, binding.thread_id)
+                or request.get("turn_id") not in (None, binding.turn_id)
+                or identity and (identity.request_id, identity.attempt_id) != (request_id, entry.attempt_id)):
+            return StopConfirmation(False, "binding_mismatch")
+        if isinstance(entry, Turn) and request["action"] == "interrupt":
+            if not binding.turn_id and not can_withdraw:
+                return StopConfirmation(False, "binding_unknown")
+            return await self._interrupt_bound(entry, identity)
+        return self._confirm_bound(binding, identity)
+
+    async def _interrupt_bound(self, turn: Turn, identity: AttemptIdentity | None) -> StopConfirmation:
+        task = self.turns[turn]
+        if not task.cancelling():
+            task.cancel()
+        try:
+            await asyncio.wait_for(turn.final_settled.wait(), DETACH_TIMEOUT_SEC)
+        except TimeoutError:
+            return StopConfirmation(False, "stop_unconfirmed")
+        binding = turn.binding()
+        key = binding.lease_id, binding.generation
+        if isinstance(self.bindings.get(key), UnstartedTurn):
+            return StopConfirmation(False, "stop_unconfirmed")
+        if identity and (not binding.turn_id or key not in self.bindings):
+            expected = binding if binding.turn_id else PoolBinding(
+                binding.pool_instance_id, lease_id=binding.lease_id, generation=binding.generation,
+            )
+            return read_stop(self.config, identity.request_id, identity.attempt_id, expected, lambda _: False)
+        return self._confirm_bound(binding, identity)
+
+    def _confirm_bound(self, binding: PoolBinding, identity: AttemptIdentity | None) -> StopConfirmation:
         if not binding.thread_id or not binding.turn_id:
-            return unknown
-        receipt = self.bindings.get(key)
+            return StopConfirmation(False, "binding_unknown")
+        receipt = self.bindings.get((binding.lease_id, binding.generation))
         confirmed = (isinstance(receipt, StoppedTurn) and receipt.binding == binding
-                     and (not identity or supplied == (receipt.request_id, receipt.attempt_id)))
+                     and (not identity or (identity.request_id, identity.attempt_id) ==
+                          (receipt.request_id, receipt.attempt_id)))
         return StopConfirmation(confirmed, "stopped" if confirmed else "stop_unconfirmed",
                                 binding.pool_instance_id, binding.thread_id, binding.turn_id)

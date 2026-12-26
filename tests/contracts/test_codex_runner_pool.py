@@ -10,8 +10,9 @@ from unittest.mock import patch
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.transport import control
+from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import get_pool_policy
-from contracts.ports.runner_contract import BudgetEnvelope
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope
 from contracts.primitives.atomic_io import file_lock
 from contracts.primitives.runtime_env import sandbox_prefix
 from tests.contracts._codex_runner_test_base import ContractFakeCodex, LiveRunnerTestBase
@@ -104,10 +105,29 @@ class SupervisorTests(LiveRunnerTestBase):
             self.assertFalse(result.started_attempt_ids)
             self.assertEqual(self.runner.run_turn(queued, request_id="request").reason, "lease_busy")
             self._check_replacement(executor, sibling, binding)
-        self.assertFalse(self.runner.interrupt_turn(**interrupt).confirmed)
-        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        proof = self.runner.recorded_stop("request", "one", "queued", 1, binding["pool_instance_id"], None, None)
+        self.assertTrue(proof.proves_unstarted(AttemptIdentity("request", "one", "queued", 1)))
+        self.assertEqual(proof.pool_instance_id, result.pool_instance_id)
         self.assertEqual(self.runner.run_turn(queued, request_id="request").reason, "lease_busy")
         self.assertEqual(len(self.log("turn/start")), 2)
+
+    def test_immediate_prestart_receipt_failure_disables_salvage_and_blocks_replay(self):
+        request = replace(self.request, lease_id="lease", generation=1, budget=BudgetEnvelope(attempt_id="one"))
+        with (patch.object(Turn, "_start_and_run_turn", side_effect=TimeoutError),
+              patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")),
+              self.assertLogs(level="ERROR")):
+            result = self.runner.run_turn(request, request_id="request")
+            self.assertTrue(result.start_unknown and result.stop_unconfirmed)
+            self.assertFalse(result.can_retry_salvage or result.started_attempt_ids)
+            self._wait_phase("OPEN")
+            self.assertEqual(self.runner.run_turn(request, request_id="request").reason, "lease_busy")
+        identity = AttemptIdentity("request", "one", "lease", 1)
+        proof = self.runner.interrupt_turn(pool_instance_id=result.pool_instance_id, lease_id="lease",
+                                           generation=1, request_id="request", attempt_id="one")
+        self.assertTrue(proof.proves_unstarted(identity))
+        self.assertEqual(proof.pool_instance_id, result.pool_instance_id)
+        self.assertEqual(self.runner.run_turn(request, request_id="request").reason, "lease_busy")
+        self.assertFalse(self.log("turn/start"))
 
     def test_late_receipt_failure_drains_without_killing_sibling(self):
         self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05))

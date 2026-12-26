@@ -39,6 +39,16 @@ def _unstarted_record(identity: AttemptIdentity, pool: str) -> dict:
 
 def record_unstarted(config: Path, identity: AttemptIdentity, pool: str) -> StopConfirmation:
     path = _path(config, identity)
+    # A retry may follow an atomic rename or encounter a conflicting start.
+    if _present(path):
+        binding = PoolBinding(pool, lease_id=identity.lease_id, generation=identity.generation)
+        proof = read_stop(config, identity.request_id, identity.attempt_id, binding, lambda _: False)
+        if not proof.proves_unstarted(identity):
+            raise OSError("Conflicting stop receipt")
+        sync_directory(path.parent)
+        return proof
+    if not _compatible_start(config / "turn-starts" / path.name, identity, pool):
+        raise OSError("Conflicting start receipt")
     private_directory(path.parent)
     write_private(path, encode(_unstarted_record(identity, pool)))
     return StopConfirmation(True, "not_started", pool, unstarted=identity)
@@ -96,6 +106,17 @@ def _start_binding(path: Path) -> tuple[AttemptIdentity, PoolBinding]:
                (binding.pool_instance_id, binding.thread_id, binding.turn_id)):
         raise ValueError("Incomplete start")
     return identity, binding
+
+
+def _compatible_start(path: Path, identity: AttemptIdentity, pool: str) -> bool:
+    try:
+        other, provisional = _start_binding(path)
+    except FileNotFoundError:
+        return True
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (other == identity and provisional.pool_instance_id == pool
+            and provisional.turn_id.startswith("pending-"))
 
 
 def covered_starts(config: Path, *, apply: bool) -> list[str]:
@@ -157,12 +178,7 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
                     or binding.thread_id is not None or binding.turn_id is not None
                     or data != _unstarted_record(identity, pool) or check_exit):
                 return unknown
-            try:
-                other, provisional = _start_binding(start)
-            except FileNotFoundError:
-                return StopConfirmation(True, "not_started", pool, unstarted=identity)
-            if (other != identity or provisional.pool_instance_id != pool
-                    or not provisional.turn_id.startswith("pending-")):
+            if not _compatible_start(start, identity, pool):
                 return unknown
             return StopConfirmation(True, "not_started", pool, unstarted=identity)
     except (OSError, ValueError, TypeError, KeyError):

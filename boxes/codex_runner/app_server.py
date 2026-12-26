@@ -21,6 +21,10 @@ class RpcError(ConnectionError):
     pass
 
 
+class RpcOversized(RpcError):
+    """The response envelope is valid but the result is unavailable."""
+
+
 class RpcRejected(RpcError):
     def __init__(self, error: object) -> None:
         self.error = error
@@ -224,26 +228,34 @@ class AppServer:
             response["error"] = {"code": -32601, "message": "Unsupported app-server request"}
         self.send(response)
 
+    def _response(self, request_id, message: dict) -> None:
+        pending = self.waiting.get(request_id) if type(request_id) is int else None
+        if pending is None:
+            return
+        future, sid = pending
+        if future.done():
+            return
+        result = message.get("result")
+        if "error" in message:
+            if "result" in message or message["error"] is None:
+                future.set_exception(RpcError("Ambiguous RPC response"))
+            else:
+                future.set_exception(RpcRejected(message["error"]))
+            return
+        if isinstance(result, dict) and sid is not None and (route := self.routes.get(sid)) is not None:
+            # Even a projected result can identify a start that detach must interrupt.
+            self._started(route, sid, turn_id(result))
+        if message.get("_oversized"):
+            future.set_exception(RpcOversized("Oversized app-server response"))
+        elif isinstance(result, dict):
+            future.set_result(result)
+        else:
+            future.set_exception(RpcError("Invalid RPC result"))
+
     def dispatch(self, message: dict) -> None:
         method, request_id = message.get("method"), message.get("id")
         if method is None:
-            pending = self.waiting.get(request_id) if type(request_id) is int else None
-            if pending is None:
-                return
-            future, sid = pending
-            if future.done():
-                return
-            result = message.get("result")
-            if message.get("_oversized"):
-                future.set_exception(RpcError("Oversized app-server response"))
-            elif "error" in message:
-                future.set_exception(RpcRejected(message.get("error")))
-            elif not isinstance(result, dict):
-                future.set_exception(RpcError("Invalid RPC result"))
-            else:
-                if sid is not None and (route := self.routes.get(sid)) is not None:
-                    self._started(route, sid, turn_id(result))
-                future.set_result(result)
+            self._response(request_id, message)
             return
         if not isinstance(method, str):
             return

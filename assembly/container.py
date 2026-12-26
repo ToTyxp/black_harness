@@ -16,8 +16,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from contracts.primitives import runtime_env
 from boxes.agy_relay import AgyRelay
-from boxes.codex_runner import CodexRunner
-from boxes.codex_runner._defaults import DRAIN_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
+from boxes.codex_runner import DRAIN_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC, CodexRunner
 from boxes.fact_ledger import FactLedger
 from boxes.review_engine import ReviewEngine
 from boxes.security_guard import SecurityGuard
@@ -166,9 +165,9 @@ class RuntimeContainer:
         pool = snapshot.pool_instance_id
         if not isinstance(pool, str) or not pool.strip():
             return StopConfirmation(False, "binding_unknown")
-        # Queued attempts are absent from live_turns. The pool checks the full reservation identity.
+        # A queued withdrawal may belong to an older pool. Only its full attempt identity is known here.
         return self.runner.interrupt_turn(
-            pool_instance_id=pool, lease_id=identity.lease_id, generation=identity.generation,
+            pool_instance_id=None, lease_id=identity.lease_id, generation=identity.generation,
             request_id=identity.request_id, attempt_id=identity.attempt_id, allow_unstarted_fence=can_fence,
         )
 

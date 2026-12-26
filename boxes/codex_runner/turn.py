@@ -451,59 +451,79 @@ class Turn:
             sid = thread_id(params)
             matches = sid == self.sid and params.get("turnId") in (None, self.turn_id)
             routed = matches or sid != self.sid
-            if method == "turn/completed" and (tid := turn_id(params)):
+            if "id" in message or (message.get("_oversized") and method in APPROVAL_METHODS):
+                if await self._handle_request(message, routed):
+                    return self.result(1, "turn_loop_breaker")
+            elif routed or method == "turn/completed":
+                if outcome := self._notification(sid, method, params, matches, message.get("_oversized")):
+                    return outcome
+        raise RpcError("Codex app-server closed its stream")
+
+    async def _handle_request(self, message: dict, routed: bool) -> bool:
+        if message.get("_oversized") and message["method"] in APPROVAL_METHODS:
+            # The reader already declined the request before queueing it.
+            return self._deny("guard:rpc.oversized_request")
+        if routed and message["method"] in APPROVAL_METHODS:
+            return await self.handle_approval(message, message["params"])
+        self.rpc.respond(message)
+        return False
+
+    def _notification(self, sid, method, params, matches, oversized) -> dict | None:
+        if method.startswith("item/"):
+            if self._item_event(sid, method, params, matches, oversized):
+                return self.result(1, "turn_loop_breaker")
+        elif method == "thread/tokenUsage/updated":
+            if isinstance(usage := params.get("tokenUsage"), dict):
+                self.usage.update(sid, usage)
+        elif method == "thread/settings/updated":
+            settings = params.get("threadSettings", params)
+            if not isinstance(settings, dict):
+                raise SandboxMismatch("Invalid Codex thread settings")
+            if matches:
+                self._apply_thread_settings(settings)
+            else:
+                self._check_settings(settings)
+        elif matches and method == "turn/started" and isinstance(params.get("turn"), dict):
+            self._check_settings(params["turn"])
+        elif method == "turn/completed":
+            if tid := turn_id(params):
                 for key in tuple(self.file_changes):
                     if key[:2] == (sid, tid):
                         del self.file_changes[key]
-            if routed and method in ("item/started", "item/completed", "item/fileChange/patchUpdated"):
-                self._snapshot_changes(sid, method, params, message.get("_oversized"))
-            if (message.get("_oversized") and routed and method in ("item/started", "item/completed")
-                    and isinstance(params.get("item"), dict) and params["item"].get("type") == "commandExecution"):
-                self.last_command = None
-                self.command_repeats = 0
-            if message.get("_oversized") and method in APPROVAL_METHODS:
-                if self._deny("guard:rpc.oversized_request"):
-                    return self.result(1, "turn_loop_breaker")
-            elif "id" in message:
-                if routed and method in APPROVAL_METHODS:
-                    if await self.handle_approval(message, params):
-                        return self.result(1, "turn_loop_breaker")
-                else:
-                    self.rpc.respond(message)
-            elif method.startswith("item/") and params.get("delivery") == "async":
-                continue
-            elif method == "thread/tokenUsage/updated" and routed:
-                if isinstance(usage := params.get("tokenUsage"), dict):
-                    self.usage.update(sid, usage)
-            elif matches and method == "item/agentMessage/delta":
-                item_id, delta = params.get("itemId"), params.get("delta")
-                if isinstance(item_id, str) and isinstance(delta, str) and delta and self._eligible(item_id):
-                    self.deltas.append((item_id, delta))
-                    self.tail.extend(delta.encode())
-                    if len(self.tail) >= _TAIL_BYTES:
-                        del self.tail[:-_TAIL_BYTES]
-                        # A shift matching the first n-256 bytes is a candidate period.
-                        period = self.tail.find(self.tail[:-_MAX_PERIOD], 1)
-                        if period > 0 and self.tail[period:] == self.tail[:-period]:
-                            return self.result(1, "turn_loop_breaker")
-                    self._heartbeat()
-            elif routed and method in ("item/started", "item/completed"):
-                if self._record_item(sid, params, method == "item/completed", matches):
-                    return self.result(1, "turn_loop_breaker")
-            elif routed and method == "thread/settings/updated":
-                settings = params.get("threadSettings", params)
-                if not isinstance(settings, dict):
-                    raise SandboxMismatch("Invalid Codex thread settings")
-                if matches:
-                    self._apply_thread_settings(settings)
-                else:
-                    self._check_settings(settings)
-            elif matches and method == "turn/started" and isinstance(params.get("turn"), dict):
-                self._check_settings(params["turn"])
-            elif matches and method == "turn/completed":
-                if outcome := self._completion(params.get("turn")):
-                    return outcome
-        raise RpcError("Codex app-server closed its stream")
+            if matches:
+                return self._completion(params.get("turn"))
+        return None
+
+    def _item_event(self, sid, method, params, matches, oversized) -> bool:
+        if method in ("item/started", "item/completed", "item/fileChange/patchUpdated"):
+            self._snapshot_changes(sid, method, params, oversized)
+        item = params.get("item")
+        if (oversized and method in ("item/started", "item/completed")
+                and isinstance(item, dict) and item.get("type") == "commandExecution"):
+            self.last_command = None
+            self.command_repeats = 0
+        if params.get("delivery") == "async":
+            return False
+        if matches and method == "item/agentMessage/delta":
+            return self._record_delta(params)
+        if method in ("item/started", "item/completed"):
+            return self._record_item(sid, params, method == "item/completed", matches)
+        return False
+
+    def _record_delta(self, params: dict) -> bool:
+        item_id, delta = params.get("itemId"), params.get("delta")
+        if not (isinstance(item_id, str) and isinstance(delta, str) and delta and self._eligible(item_id)):
+            return False
+        self.deltas.append((item_id, delta))
+        self.tail.extend(delta.encode())
+        if len(self.tail) >= _TAIL_BYTES:
+            del self.tail[:-_TAIL_BYTES]
+            # A shift matching the first n-256 bytes is a candidate period.
+            period = self.tail.find(self.tail[:-_MAX_PERIOD], 1)
+            if period > 0 and self.tail[period:] == self.tail[:-period]:
+                return True
+        self._heartbeat()
+        return False
 
     def _completion(self, completed) -> dict | None:
         if (isinstance(completed, dict) and completed.get("id") == self.turn_id

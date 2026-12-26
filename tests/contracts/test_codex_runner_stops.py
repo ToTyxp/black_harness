@@ -22,6 +22,19 @@ from tests.contracts._codex_runner_test_base import LiveRunnerTestBase, thread_r
 class StopTests(LiveRunnerTestBase):
     subprocess_app_server = False
 
+    def test_unstarted_recovery_does_not_replace_conflicting_evidence(self):
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        binding = PoolBinding("pool", "thread", "real", "lease", 1)
+        _stops.record_start(self.config, "req", "attempt", binding, os.getpid())
+        with self.assertRaises(OSError):
+            _stops.record_unstarted(self.config, identity, "pool")
+        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        _stops.record_stop(self.config, "req", "attempt", binding)
+        with self.assertRaises(OSError):
+            _stops.record_unstarted(self.config, identity, "pool")
+        proof = self.runner.recorded_stop("req", "attempt", "lease", 1, "pool", "thread", "real")
+        self.assertEqual((proof.confirmed, proof.reason), (True, "stopped"))
+
     def test_confirmed_stop_removes_readonly_module_cache(self):
         created = []
 

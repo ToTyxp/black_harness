@@ -4,7 +4,7 @@ import asyncio
 from contextlib import suppress
 
 from ._defaults import CANCEL_POLL_SEC
-from .app_server import TERMINAL, RpcRejected, turn_id
+from .app_server import TERMINAL, RpcOversized, RpcRejected, turn_id
 
 
 async def _inspect(turn, sid):
@@ -13,8 +13,8 @@ async def _inspect(turn, sid):
         page = await turn.rpc.call("thread/turns/list", {
             "threadId": sid, "itemsView": "notLoaded", "sortDirection": "desc",
         })
-    except RpcRejected:
-        # An unloaded thread may still have an exact terminal notification.
+    except (RpcRejected, RpcOversized):
+        # Without a usable page only terminal notifications can discharge the route.
         return sid not in route.pending and any(thread == sid for thread, _ in route.completed) and not route.active
     rows = page.get("data")
     if not isinstance(rows, list):

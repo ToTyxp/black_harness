@@ -152,16 +152,27 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
 
     def test_failed_withdrawal_receipt_never_reopens_the_slot_to_the_cancelled_worker(self):
         job = self.dispatch()
+        replacement = Event()
+        start = Pool._start_app
+
+        async def observe(pool):
+            await start(pool)
+            replacement.set()
+
         with (patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")),
+              patch.object(Pool, "_start_app", observe),
               self.assertLogs(level="ERROR")):
             self.assertEqual(self.abort()["state"], "UNKNOWN")
-        self.release_slot()
-        with self.assertRaises(BbxError):
-            job.result(5)
-        self.assertEqual(self.abort()["state"], "UNKNOWN")
-        self.assertEqual(self.item()["attempts_used"], 1)
-        self.assertEqual(len(self.log("thread/start")), 1)
-        self.assertEqual(len(self.log("turn/start")), 1)
+            self.release_slot()
+            with self.assertRaises(BbxError):
+                job.result(5)
+            self.assertTrue(replacement.wait(5))
+            self.assertEqual(self.abort()["state"], "UNKNOWN")
+            self.assertEqual(self.item()["attempts_used"], 1)
+            self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        self.assert_refunded()
+        receipt, = (self.config / "turn-stops").glob("*.json")
+        self.assertEqual(json.loads(receipt.read_bytes())["pool_instance_id"], self.blocker["pool_instance_id"])
 
     def disconnect(self, error, *, resume=False):
         read = LineReader.read

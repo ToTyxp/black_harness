@@ -17,7 +17,7 @@ from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, next_attempt_id
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
-from ._admission import PendingTurn, PoolAdmission, StoppedTurn, budget_deadline_expired
+from ._admission import PendingTurn, PoolAdmission, StoppedTurn, UnstartedTurn, budget_deadline_expired
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from ._diagnostics import DAEMON_LOG, RollingLog
 from ._stops import has_record, record_start
@@ -114,8 +114,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         self._waiting: dict[asyncio.Future, bool] = {}
         self._catalog_waiters: set[asyncio.Future] = set()
         self._slots: dict[asyncio.Future, bool] = {}
-        # A bare identity fences a failed withdrawal without retaining the pending session.
-        self.bindings: dict[tuple[str, int], PendingTurn | Turn | StoppedTurn | AttemptIdentity] = {}
+        self.bindings: dict[tuple[str, int], PendingTurn | Turn | StoppedTurn | UnstartedTurn] = {}
         self.recent = {}
         self.token = secrets.token_urlsafe(32)
         self.observer_token = secrets.token_urlsafe(32)
@@ -224,8 +223,8 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             if key is not None and self.bindings.get(key) is pending:
                 del self.bindings[key]
         if result is not None:
-            if identity is not None and self.bindings.get(key) is identity:
-                result.update(start_unknown=True, stop_unconfirmed=True)
+            if isinstance(self.bindings.get(key), UnstartedTurn):
+                result.update(start_unknown=True, stop_unconfirmed=True, can_retry_salvage=False)
             await connection.send({"frame_type": "result", **result})
 
     async def _run_turn(
@@ -420,6 +419,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                         await asyncio.wait_for(self.changed.wait(), POOL_IDLE_POLL_SEC)
         finally:
             self.stop()
+            self._forget_persisted_stops()
             self._set_observer(None)
             try:
                 state_path.unlink(missing_ok=True)

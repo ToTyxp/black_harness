@@ -183,7 +183,7 @@ class PortHandoffTests(RuntimeTestBase):
                 self.runner.interrupt_turn.reset_mock()
                 self.rt.confirm_stopped(row)
                 self.runner.interrupt_turn.assert_called_once_with(
-                    **binding, pool_instance_id="pool", allow_unstarted_fence=stamp == authority,
+                    **binding, pool_instance_id=None, allow_unstarted_fence=stamp == authority,
                 )
                 self.runner.read_pool_live_status.return_value = PoolLiveSnapshot(False)
                 self.assertFalse(self.rt.confirm_stopped(dict(row, host_exited=False)).confirmed)

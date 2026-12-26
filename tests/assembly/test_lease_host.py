@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,7 +18,9 @@ from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.transport import LAUNCH_LOCK, LOCK
 from boxes.codex_runner.turn import Turn
 from boxes.worktree_occ import WorktreeOccEngine, _jj_backend, _state
-from contracts.ports.runner_contract import JOB_HOST_GO_TIMEOUT_SEC, AttemptIdentity, TurnResult, runner_authority_for
+from contracts.ports.runner_contract import (
+    JOB_HOST_GO_TIMEOUT_SEC, AttemptIdentity, BudgetEnvelope, TurnResult, runner_authority_for,
+)
 from contracts.primitives.atomic_io import file_lock
 from tests._support.lease import LeaseKernelBase, crash_before_connect, spec
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
@@ -228,7 +231,43 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
     def test_slow_detach_after_resume_refunds_only_second_round(self):
         self._check_slow_detach(resume=True)
 
-    def _check_slow_detach(self, *, resume):
+    def test_slow_detach_write_failure_retains_original_pool_until_refund(self):
+        self._check_slow_detach(resume=False, fail_write=True)
+        receipt, = (self.config / "turn-stops").glob("*.json")
+        row = self.item()["lease"]
+        identity = AttemptIdentity(row["request_id"], row["attempt_id"], row["lease_id"], row["generation"])
+        self.assertEqual(json.loads(receipt.read_bytes()), {
+            **asdict(identity), "pool_instance_id": row["pool_instance_id"], "not_started": True,
+        })
+
+    def _check_failed_abort(self, row):
+        replacement = Event()
+        start = Pool._start_app
+
+        async def observe(pool):
+            await start(pool)
+            replacement.set()
+
+        with (patch.object(Pool, "_start_app", observe),
+              patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")),
+              self.assertLogs(level="ERROR")):
+            self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "UNKNOWN")
+            self.assertTrue(replacement.wait(5))
+            current = self.runner.read_pool_live_status().pool_instance_id
+            self.assertNotEqual(current, row["pool_instance_id"])
+            self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "UNKNOWN")
+            self.assertEqual(self.item()["attempts_used"], 1)
+            self.assertFalse(list((self.config / "turn-starts").glob("*.json")))
+            self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        for key, wrong in (("pool_instance_id", current), ("attempt_id", "wrong"), ("request_id", "wrong"),
+                           ("generation", True), ("thread_id", "wrong"), ("turn_id", "wrong")):
+            self.assertFalse(self.runtime.confirm_stopped({**row, key: wrong}).confirmed, key)
+        replay = replace(self.request, lease_id=row["lease_id"], generation=row["generation"],
+                         budget=BudgetEnvelope(attempt_id=row["attempt_id"]))
+        self.assertEqual(self.runner.run_turn(replay, request_id=row["request_id"]).reason, "lease_busy")
+        self.assertFalse(self.log("turn/start"))
+
+    def _check_slow_detach(self, *, resume, fail_write=False):
         ticket = self.ticket
         if resume:
             previous = TurnResult(False, 1, session_id="prior", started_attempt_ids=(ticket.attempt_id,))
@@ -268,6 +307,8 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
                 self.assertEqual(row["pool_instance_id"], turn["pool_instance_id"])
                 self.assertEqual(item["attempts_used"], 2 if resume else 1)
                 self.assertFalse(release.is_set())
+                if fail_write:
+                    self._check_failed_abort(row)
                 self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "ABORTED")
                 self.assertTrue(release.is_set())
             finally:

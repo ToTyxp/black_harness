@@ -12,9 +12,9 @@ from contracts.ports.runner_contract import AttemptIdentity
 from contracts.primitives.atomic_io import rmtree_owned
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
-from ._admission import StoppedTurn
+from ._admission import StoppedTurn, UnstartedTurn
 from ._defaults import POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
-from ._stops import read_stop, record_stop, record_unstarted, remove_start
+from ._stops import read_stop, record_stop, remove_start
 from .turn import Turn
 
 
@@ -80,8 +80,7 @@ class PoolTurnSupervisor:
                     and turn.request.get("request_id") and turn.request.get("lease_id")):
                 identity = AttemptIdentity(turn.request["request_id"], turn.attempt_id,
                                            turn.request["lease_id"], turn.request["generation"])
-                record_unstarted(self.config, identity, turn.pool_instance_id)
-                remove_start(self.config, identity)
+                self._persist_unstarted(UnstartedTurn(identity, turn.pool_instance_id))
             elif stopped and (turn.turn_id or turn.prepared):
                 self._record_stop(turn)
         except OSError:
@@ -90,7 +89,8 @@ class PoolTurnSupervisor:
         finally:
             if turn.request.get("lease_id"):
                 key = turn.request["lease_id"], turn.request["generation"]
-                if self.bindings.get(key) is turn or turn.pool_exited:
+                entry = self.bindings.get(key)
+                if entry is turn or (turn.pool_exited and isinstance(entry, StoppedTurn)):
                     self.bindings.pop(key, None)
             _cleanup_turn_tmp(temporary, stopped, result)
             del self.turns[turn]
@@ -196,6 +196,9 @@ class PoolTurnSupervisor:
 
     def _forget_persisted_stops(self):
         for key, entry in tuple(self.bindings.items()):
+            if isinstance(entry, UnstartedTurn):
+                self._persist_unstarted(entry)
+                continue
             if not isinstance(entry, StoppedTurn):
                 continue
             if (not entry.request_id or not entry.attempt_id

@@ -16,7 +16,7 @@ from boxes.codex_runner.wire import MESSAGE_LIMIT, PoolProtocolError, encode
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
-from contracts.ports.runner_contract import BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, InProcessAppServer, LiveRunnerTestBase, sandbox_policy, thread_response,
@@ -86,6 +86,34 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
             await self.turn.events()
         self.assertNotIn(("s", "t"), self.turn.route.completed)
 
+    async def test_oversized_start_result_preserves_interrupt_target_without_accepting_payload(self):
+        self.app.send.side_effect = lambda request: self.app.dispatch({
+            "id": request["id"], "result": {"turn": {"id": "late"}}, "_oversized": True,
+        })
+        with self.assertRaisesRegex(RpcError, "Oversized"):
+            await self.app.call("turn/start", {"threadId": "s"})
+        self.assertIn(("s", "late"), self.turn.route.active)
+        self.assertIs(self.app.roots["late"], self.turn.route)
+
+    async def test_oversized_list_cannot_replace_an_exact_terminal(self):
+        inspected = asyncio.Event()
+
+        def reply(request):
+            oversized = request["method"] == "thread/turns/list"
+            if oversized:
+                inspected.set()
+            self.app.dispatch(dict(id=request["id"], result={}, _oversized=oversized))
+
+        self.app.send.side_effect = reply
+        self.turn.route.finished("s", "old")
+        cleanup = asyncio.create_task(self.turn.detach())
+        await asyncio.wait_for(inspected.wait(), 1)
+        self.assertIn(("s", "t"), self.turn.route.active)
+        self.assertFalse(cleanup.done())
+        self.app.dispatch(dict(method="turn/completed", params=dict(threadId="s", turn=dict(id="t", status="failed"))))
+        await asyncio.wait_for(cleanup, 1)
+        self.assertFalse(self.app.routes)
+
     async def test_pathless_approval_uses_only_latest_matching_valid_snapshot(self):
         def change(path):
             return dict(path=path, kind=dict(type="update", move_path="target"), diff="private")
@@ -137,6 +165,44 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
 
 class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_oversized_rejection_and_terminal_list_detach_on_the_same_pool(self):
+        send = InProcessAppServer.send
+
+        def oversized(app, message):
+            method = message.get("method")
+            if method != target:
+                return send(app, message)
+            app.stdout.feed_data(b'{"id":%d,' % message["id"])
+            if method == "turn/start":
+                app.stdout.feed_data(b'"error":{"code":-32602,"message":"')
+            else:
+                app.stdout.feed_data(b'"result":{"data":[],"body":"')
+            app.stdout.feed_data(b"x" * MESSAGE_LIMIT)
+            app.stdout.feed_data(b'"}}\n')
+
+        request = replace(self.request, lease_id="lease", generation=1, budget=BudgetEnvelope(attempt_id="a"))
+        target = "turn/start"
+        with patch.object(InProcessAppServer, "send", oversized):
+            failed = self.runner.run_turn(request, request_id="request")
+            self.assertEqual(failed.reason, "app_server_error")
+            self.assertIn("-32602", failed.detail)
+            self.assertFalse(failed.start_unknown or failed.stop_unconfirmed or failed.started_attempt_ids)
+            pool = failed.pool_instance_id
+            proof = self.runner.recorded_stop("request", "a", "lease", 1, pool, None, None)
+            self.assertTrue(proof.proves_unstarted(AttemptIdentity("request", "a", "lease", 1)))
+            self.assertFalse(list((self.config / "turn-starts").glob("*.json")))
+            target = "thread/turns/list"
+            completed = self.runner.run_turn(replace(request, generation=2), request_id="request")
+            self.assertTrue(completed.ok, completed)
+            self.assertFalse(completed.stop_unconfirmed)
+            self.assertEqual(completed.pool_instance_id, pool)
+            self.assertTrue(self.runner.recorded_stop("request", "a", "lease", 2, pool,
+                                                      completed.session_id, completed.turn_id).confirmed)
+        for method in ("thread/backgroundTerminals/clean", "thread/unsubscribe"):
+            self.assertEqual([row["threadId"] for row in self.log(method)], [failed.session_id, completed.session_id])
+        self.assertEqual(self.runner.run_turn(self.request).pool_instance_id, pool)
+        self.assertEqual(len(self.log("initialize")), 1)
 
     def test_failure_diagnostics_preserve_both_ends(self):
         error = "头" + "中" * 500 + "尾"
