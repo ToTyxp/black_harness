@@ -158,6 +158,18 @@ def _check_fingerprint(request, request_id, fingerprint):
         raise BbxError("lease", "REQUEST_CONFLICT", request_id)
 
 
+def _publish_submit(state, run, result, *, indexed=False):
+    """The durable run grants launch authority even if a projection cannot be written."""
+    warning = leases.project_leases(state, run) if result.replayed else leases.save_run(state, run)
+    if not indexed:
+        try:
+            state.index_request(run["request"])
+        except OSError as exc:
+            failure = f"REQUEST_INDEX_WRITE_FAILED:{type(exc).__name__}"
+            warning = f"{warning} {failure}" if warning else failure
+    return replace(result, lease_index_warning=warning)
+
+
 def _replay_request(state, target, request_id, fingerprint):
     indexed = read_json(state.request_path(request_id))
     if indexed is not None:
@@ -176,10 +188,10 @@ def _replay_request(state, target, request_id, fingerprint):
         return None
     _check_fingerprint(run["request"], request_id, fingerprint)
     _records.require_active_branch(state, target, run=run)
-    if hot is not None and indexed is None:
-        state.index_request(run["request"])
-    warning = leases.project_leases(state, hot) if hot is not None else None
-    return _replay_receipt(run, request_id, warning)
+    receipt = _replay_receipt(run, request_id, None)
+    if hot is None:
+        return receipt
+    return _publish_submit(state, hot, receipt, indexed=indexed is not None)
 
 
 def _register(engine, repo, state, run, inputs, request_id, model, effort, maximum):
@@ -282,10 +294,7 @@ class LeaseKernel(WorkerCamp):
             receipt = {"ok": result.ok, "request_id": request_id, "run_id": run_id,
                        "tickets": [asdict(ticket) for ticket in tickets]}
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
-            warning = leases.save_run(state, run)
-            state.index_request(run["request"])
-
-        return replace(result, lease_index_warning=warning)
+            return _publish_submit(state, run, result)
 
     def open_leases(self, repo, branch):
         _, state = g.repository(repo)

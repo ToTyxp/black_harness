@@ -116,12 +116,16 @@ def worktrees(repo):
                                 os.fsdecode(fields.get(b"branch", b"")), b"locked" in fields)
 
 
+def _path_workspace_id(common):
+    return sha256(os.fsencode(common)).hexdigest()[:16]
+
+
 def _workspace_id(common):
     path = directory(common / "bbx") / WORKSPACE_ID_FILE
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return sha256(os.fsencode(common)).hexdigest()[:16]
+        return _path_workspace_id(common)
     except OSError as exc:
         raise BbxError("state", "BAD_STATE_RECORD", str(path)) from exc
     try:
@@ -149,7 +153,7 @@ def _repair_worktrees(repo, state):
                 git(graph, "worktree", "repair")
 
 
-def check_workspace_binding(state, key):
+def check_workspace_binding(state, key, *, legacy_child=None):
     path = directory(state.workspace_root) / WORKSPACE_BINDING_FILE
     info = state.common.stat()
     expected = dict(version=1, workspace_id=key, common_git=str(state.common),
@@ -161,7 +165,38 @@ def check_workspace_binding(state, key):
                 or record != {**expected, "common_git": old}
                 or old != str(state.common) and Path(old).exists() and not state.common.samefile(old)):
             raise BbxError("state", "WORKSPACE_ROOT_CONFLICT", str(path))
+    elif key != _path_workspace_id(state.common):
+        if legacy_child is not None:
+            _check_renamed_workspace(state, key, legacy_child)
+        elif any(scan(state.workspace_root)):
+            # An identifier copied before binding cannot claim an occupied root.
+            raise BbxError("state", "WORKSPACE_ROOT_CONFLICT", str(path))
     return path, record, expected
+
+
+def _check_renamed_workspace(state, key, child):
+    """An unbound root needs evidence outside the copyable OCC records."""
+    # A rename leaves the child's absolute pointer stale, but the reciprocal
+    # registration moves with the common directory. A live old owner vetoes GC.
+    pointer = child / ".git"
+    if child.resolve() != child or not pointer.is_file() or pointer.is_symlink():
+        raise BbxError("gc", "WORKSPACE_ROOT_CONFLICT", str(child))
+    prefix, _, value = os.fsdecode(pointer.read_bytes()).removesuffix("\n").partition(": ")
+    admin = Path(value)
+    old = admin.parent.parent
+    if (prefix != "gitdir" or not admin.is_absolute() or admin.name == ".." or admin.parent.name != "worktrees"
+            or old.name != ".git" or old.parent.parent != state.workspace_root.parent
+            or old.resolve() != old or _path_workspace_id(old) != key):
+        raise BbxError("gc", "WORKSPACE_ROOT_CONFLICT", str(pointer))
+    try:
+        old.lstat()
+    except FileNotFoundError:
+        local = directory(directory(state.common / "worktrees") / admin.name)
+        backlink = local / "gitdir"
+        if (backlink.is_file() and not backlink.is_symlink()
+                and resolve_canonical_path(os.fsdecode(backlink.read_bytes()).removesuffix("\n")) == pointer):
+            return
+    raise BbxError("gc", "WORKSPACE_ROOT_CONFLICT", str(old))
 
 
 def _publish_once(path, writer, value):
@@ -199,7 +234,9 @@ def ensure_workspace_identity(repo, state):
 
 class _RepositoryState(State):
     def __init__(self, common, primary):
-        super().__init__(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{_workspace_id(common)}")
+        key = _workspace_id(common)
+        super().__init__(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{key}")
+        check_workspace_binding(self, key)
         self.primary = primary
 
     @contextmanager

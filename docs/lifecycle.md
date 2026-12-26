@@ -24,18 +24,18 @@
 | 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写重放按命中日文件补刷后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |
 
-**工作树归属**。写事务持策略锁双向绑定 `.git/bbx/workspace_id` 与 `<workspace_root>/.bbx-workspace.json`。同盘搬家核对设备和 inode 后刷新公共 Git 路径并执行 `git worktree repair`。拷贝仓冲突停止，只读查询不建文件。
+**工作树归属**。只读核验 `.git/bbx/workspace_id` 与 `<workspace_root>/.bbx-workspace.json`，拷贝冲突即拒绝。写事务持策略锁复核并绑定。同盘搬家核对设备和 inode，执行 `git worktree repair` 并更新路径。
 
-**永久保留边界**。仓库保留 `.git/bbx/.policy.lock`、`.git/bbx/merges/*.json`、`.git/bbx/merges/*.history` 及待恢复的 `.git/bbx/merges/.*.pending`。`.git/bbx/jobs/` 预留作业。提交按请求摘要写 `.git/bbx/requests/<sha256>.json` 防重放。全量 GC 将封存、结清且在最近 20 批之外的 `.git/bbx/runs/` 记录移入 `.git/bbx/archive/runs/`，先补票据和 `.git/bbx/archive/run-names/` 名称索引。父子均封存的已结委派从 `.git/bbx/delegations/` 移入 `.git/bbx/archive/delegations/`。配置根下 `turn-stops/*.json` 保留停止与未启动证明。
+**永久保留边界**。仓库保留 `.git/bbx/.policy.lock`、`.git/bbx/merges/*.json`、`.git/bbx/merges/*.history` 及待恢复的 `.git/bbx/merges/.*.pending`。`.git/bbx/jobs/` 预留作业。全量 GC 先补 `.git/bbx/requests/<sha256>.json` 票据与 `.git/bbx/archive/run-names/` 名称索引，再将最近 20 批外封存结清的 `.git/bbx/runs/` 记录移入 `.git/bbx/archive/runs/`。父子均封存的已结委派从 `.git/bbx/delegations/` 移入 `.git/bbx/archive/delegations/`。配置根下 `turn-stops/*.json` 保留停止与未启动证明。
 
 ## 合入与收尾巡检
 
-1. `bbx merge-main <repo> <branch> <verified_sha> --cleanup` 成功后，[总装](../assembly/container.py)按回执实例定向清理，按主干可达的子支回执 `parent_instance_id` 纳入已合入子支，封存后重放同样适用。稳定且干净的废批可回收克隆，`.recast-*` 归档仅随回执列明的稳定批次回收。清理异常记诊断，合入回执仍有效。
-2. 收尾用 `bbx gc <repo>` 干跑。仓库和配置根零 `O_CREAT`，在策略锁内逐个非阻塞探测并立即释放批次、切片与实例图锁，执行 Git 或 jj 检查前释锁。核对 `warnings`、`refs`、`orphan_ref_buckets`、`runner` 与 `relay`，忙锁导致的跳过不能当作零残留。
+1. `bbx merge-main <repo> <branch> <verified_sha> --cleanup` 成功后，[总装](../assembly/container.py)按回执实例清理，凭主干可达回执的 `parent_instance_id` 纳入子支，支持封存后重放。稳定且干净的废批可回收克隆，`.recast-*` 归档仅随回执列明的稳定批次回收。清理异常记诊断，合入回执仍有效。
+2. 收尾用 `bbx gc <repo>` 干跑。仓库和配置根零 `O_CREAT`，在策略锁内逐个非阻塞探测并立即释放批次、切片与实例图锁，执行 Git 或 jj 检查前释锁。核对 `warnings`、`refs`、`orphan_ref_buckets`、`runner` 与 `relay`，忙锁跳过仍可能有残留。
 3. [回收器](../boxes/worktree_occ/_gc.py)枚举 `refs/bbx/**`。活跃归属、符号引用、未接管且父支活跃的升级草稿归 `active`，已处置且对象匹配归 `disposed`。无主提交按分支或标签是否可达分入 `orphan_reachable` 或 `orphan_unreachable`。后两桶仅全量巡检可收，删除不可达引用前核实无需救回提交。
 4. 人工确认（`force_ask`）后执行 `bbx gc <repo> --apply`。重新盘点，导入引用核对当前头或重铸记录中来源为 `imported_ref` 的旧头，按实际对象 ID 条件删引用，清理失效登记、干净无锁孤立子树、已结清的重建残留和空目录。核对实际删除清单并再次干跑。
 
-**跨哈希旧根清收**。依次核验批次 `wt_real` 规范路径指向同级非软链旧根、根绑定无冲突、批次与切片及实例和代次匹配、克隆与 `branch_jj` 的 Git 和 jj 双向指针、`expected_op_id`、终态与处置证明、候选树干净无越界。任一步失败保留整批。各根克隆全清才撤图，最后撤图登记并删除空目录。
+**跨哈希旧根清收**。依次核验批次 `wt_real` 规范路径指向同级非软链旧根、根归属、批次与切片及实例和代次匹配、克隆与 `branch_jj` 的 Git 和 jj 双向指针、`expected_op_id`、终态与处置证明、候选树干净无越界。无绑定的异址旧根须核对子树指针、原路径摘要、原仓消失及本仓反向登记。任一步失败保留整批。各根克隆全清才撤图，最后撤图登记并删除空目录。
 
 **队长绑定**。按规范主工作树路径和实例 ID 锁定单键，确认联系后原子写入会话与 `primary_key`。历史镜像须证明主键属于本仓封存实例，且 `binding_keys` 同含主键与文件名。持锁复核归属与冷期后删除。
 

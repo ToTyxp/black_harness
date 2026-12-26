@@ -279,11 +279,8 @@ def _batch_state(state, run, batches):
     if (len(roots) != 1 or root.parent != state.workspace_root.parent or key == root.name
             or not re.fullmatch("[0-9a-f]{16}", key)):
         raise BbxError("gc", "WORKER_PATH_DENY", str(root))
-    for local in batches:
-        if local.workspace_root == root:
-            return local
-    legacy = State(state.common, root)
-    g.check_workspace_binding(legacy, key)
+    legacy = next((local for local in batches if local.workspace_root == root), State(state.common, root))
+    g.check_workspace_binding(legacy, key, legacy_child=_snapshots.child_path(legacy, run["target_ref"]))
     return legacy
 
 

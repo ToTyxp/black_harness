@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from hashlib import sha256
+import json
 import os
 import shutil
 from pathlib import Path
@@ -48,9 +49,24 @@ class StateExam(OccTestBase):
         self.assertEqual((state.root / "workspace_id").read_text().strip(), key)
         self.assertEqual(read_json(binding)["workspace_id"], key)
         copy = shutil.copytree(self.repo, self.root / "copy")
+        paths = set(copy.rglob("*"))
+        self.assertIsNone(engine.resolve_child_worktree(copy, "delivery"))
+        for read in (engine.status, engine.gc, lambda repo: engine.active_branch(repo, "delivery")):
+            with self.assertRaises(BbxError) as conflict:
+                read(copy)
+            self.assertEqual(conflict.exception.code, "WORKSPACE_ROOT_CONFLICT")
+        self.assertEqual(set(copy.rglob("*")), paths)
         with self.assertRaises(BbxError) as conflict:
             engine.branch_configure(copy, "delivery", contract)
         self.assertEqual(conflict.exception.code, "WORKSPACE_ROOT_CONFLICT")
+        owner = read_json(binding)
+        binding.unlink()
+        self.assertIsNone(engine.resolve_child_worktree(copy, "delivery"))
+        with self.assertRaises(BbxError) as incomplete:
+            engine.gc(copy, apply=True)
+        self.assertEqual(incomplete.exception.code, "WORKSPACE_ROOT_CONFLICT")
+        self.assertFalse(binding.exists())
+        write_json(binding, owner)
         self.repo = self.repo.rename(self.root / "renamed")
         engine.branch_configure(self.repo, "delivery", contract)
         self.assertEqual(self.repo_state.workspace_root, state.workspace_root)
@@ -109,6 +125,24 @@ class StateExam(OccTestBase):
 
 
 class ArchivedLeaseExam(LeaseKernelBase):
+    @patch.object(jj, "require_version")
+    def test_committed_request_survives_unwritable_indexes_and_replays_once(self, _version):
+        state = self.repo_state
+        index = state.request_path("retry")
+        with (patch.object(type(state), "index_request", side_effect=PermissionError),
+              patch.object(_lease_state, "_write_lease_index", side_effect=OSError)):
+            first = self.submit("retry", spec("one"))
+            self.assertFalse(first.replayed)
+            self.assertEqual(first.lease_index_warning, "OSError REQUEST_INDEX_WRITE_FAILED:PermissionError")
+            self.assertFalse(index.exists())
+            self.assertEqual(self.submit("retry", spec("one")), replace(first, replayed=True))
+            self.check_error("REQUEST_CONFLICT", self.submit, "retry", spec("other"))
+        self.assertEqual(self.submit("retry", spec("one")), replace(first, replayed=True, lease_index_warning=None))
+        request = state.run(first.run_id)["request"]
+        self.assertEqual(read_json(index), request)
+        self.check_error("REQUEST_CONFLICT", state.index_request, {**request, "sha256": "0" * 64})
+        self.assertEqual(read_json(index), request)
+
     @patch.object(jj, "require_version")
     def test_archived_request_replays_without_resurrecting_run(self, _version):
         receipt = self.submit("Repeat", spec("one"))
@@ -188,6 +222,47 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertFalse(path.exists())
         self.assertEqual(read_json(state.archive("delegations") / path.name)["state"], "ABSORBED")
         self.assertEqual(self.engine.list_delegations(self.repo, "delivery")[0].state, "ABSORBED")
+        binding = self.engine.resolve_child_worktree(self.repo, opened["child_branch"])
+        self.assertTrue(binding.registered)
+        self.assertEqual(binding.delegation_state, "ABSORBED")
+
+    def test_active_scopes_skip_retained_sealed_deputies(self):
+        opened = self.engine.open_delegation(self.repo, branch="delivery", deputy_id="old", goal="Old",
+                                             gate=DEFAULT_VERIFY_CMD, allow=["src/**"])
+        self.engine.merge_branch(self.repo, opened["child_branch"], self.base)
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base)
+        self.engine.gc(self.repo, apply=True)
+        state = self.repo_state
+        cold = state.archive("delegations")
+        lease = read_json(cold / (opened["delegation_id"] + ".json"))
+        child = _records.child_ref(opened["child_branch"])
+        snapshot = read_json(_records.instance_path(state, child))
+        self.assertTrue(Path(opened["child_wt"]).is_dir())
+        for number in range(2000):
+            ref = f"{child}{number}"
+            identity = f"inst_dep_{number:032x}"
+            key = _records._delegation_id(identity)
+            _records.instance_path(state, ref).write_text(json.dumps(dict(
+                snapshot, target_ref=ref, instance_id=identity)))
+            (cold / f"{key}.json").write_text(json.dumps(dict(
+                lease, child_branch=ref.removeprefix("refs/heads/"), child_instance_id=identity, delegation_id=key)))
+        self.engine.branch_configure(self.repo, "live", BranchContract(goal="Live"))
+        self.engine.open_delegation(self.repo, branch="live", deputy_id="new", goal="New",
+                                    gate=DEFAULT_VERIFY_CMD, allow=["live/**"])
+        with patch.object(json, "loads", wraps=json.loads) as decode:
+            live = self.engine.resolve_child_worktree(self.repo, "live")
+            self.assertEqual(live.active_delegation_scopes, (("live/**",),))
+            sealed = self.engine.resolve_child_worktree(self.repo, "delivery")
+            self.assertEqual(sealed.active_delegation_scopes, ())
+            self.assertLess(decode.call_count, STATUS_RUNS_LIMIT)
+        self.assertEqual(_records.lookup(state, child + "1999").state, "ABSORBED")
+        # Reusing the parent name leaves its old deputy ref and checkout intact.
+        with patch.object(_records, "read_delegation", wraps=_records.read_delegation) as read:
+            self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Next"), reset=True)
+            reopened = self.engine.resolve_child_worktree(self.repo, "delivery")
+            self.assertEqual(reopened.active_delegation_scopes, ())
+            self.assertNotIn(opened["delegation_id"], [call.args[1] for call in read.call_args_list])
 
     @patch.object(jj, "require_version")
     def test_gc_archives_sealed_requests_outside_the_hot_window(self, _version):

@@ -298,11 +298,14 @@ class OccGcExam(OccTestBase):
         self.assertTrue(fresh.exists())
 
     def test_legacy_gc_checks_binding_operation_and_entire_batch_before_removal(self):
+        legacy = self.repo_state.workspace_root
+        state_root = self.repo_state.root
+        state_root.mkdir()
+        (state_root / "workspace_id").write_text("Moved_repo-123456")
         with (patch.object(_jj_backend, "require_version"),
               patch.object(_jj_backend, "_create_workspace", return_value={})):
             run = self.init(self.engine, "first", "second")
         state = self.repo_state
-        legacy = self.root / ".bbx-worktrees-0123456789abcdef"
         graph = legacy / ".branches" / run["instance_id"] / "branch_jj"
         graph.mkdir(parents=True)
         journal = state.subdir("jj", create=True) / f"{run['instance_id']}.json"
@@ -342,6 +345,46 @@ class OccGcExam(OccTestBase):
         self.assertEqual(result["removed_graphs"], [str(graph)])
         self.assertFalse(journal.exists())
         self.assertFalse(legacy.exists())
+
+    def test_unbound_legacy_gc_distinguishes_copy_from_rename(self):
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            run = self.init(self.engine, "one")
+        state = self.repo_state
+        worker = Path(run["slices"]["one"]["wt_real"])
+        worker.mkdir(parents=True)
+        graph = state.workspace_root / ".branches" / run["instance_id"] / "branch_jj"
+        graph.mkdir(parents=True)
+        command(graph, "init", "--quiet", "--template=")
+        journal = state.subdir("jj", create=True) / f"{run['instance_id']}.json"
+        write_json(journal, {"expected_op_id": "owned"})
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base)
+        (state.root / "workspace_id").unlink()
+        (state.workspace_root / ".bbx-workspace.json").unlink()
+        copy = shutil.copytree(self.repo, self.root / "copy")
+        with (patch.object(_jj_backend, "inspect_worker", return_value=worker),
+              patch.object(_jj_backend, "_operation", return_value="owned"),
+              patch.object(_gc._candidate_tree, "reclaimable", return_value=True),
+              patch.object(_jj_backend, "remove_worker", side_effect=lambda *_: worker.rmdir()),
+              patch.object(_jj_backend, "_check_store"),
+              patch.object(_jj_backend, "_workspace_names", return_value={"default"})):
+            for apply in (False, True):
+                denied = self.engine.gc(copy, apply=apply)
+                self.assertTrue(denied["warnings"])
+                self.assertTrue(worker.exists() and graph.exists() and journal.exists())
+                self.assertTrue((copy / ".git/bbx/jj" / journal.name).exists())
+            self.repo = self.repo.rename(self.root / "renamed")
+            backlink, = (self.repo / ".git/worktrees").glob("*/gitdir")
+            original = backlink.read_bytes()
+            backlink.write_text(str(self.home / ".git"))
+            self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
+            self.assertTrue(worker.exists() and graph.exists())
+            backlink.write_bytes(original)
+            result = self.engine.gc(self.repo, apply=True)
+        self.assertEqual(result["removed_clones"], [str(worker)])
+        self.assertEqual(result["removed_graphs"], [str(graph)])
+        self.assertFalse((self.repo / ".git/bbx/jj" / journal.name).exists())
 
     def test_worker_path_error_vetoes_whole_batch(self):
         with (patch.object(_jj_backend, "require_version"),

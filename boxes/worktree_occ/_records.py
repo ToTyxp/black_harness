@@ -17,6 +17,7 @@ from vocab import (
     parse_branch_ref, parse_slice_id, short_branch_name,
 )
 
+from . import _git as g
 from ._spec import validate_contract
 from ._state import read_json, scan
 
@@ -116,13 +117,26 @@ def for_parent(state, target):
     return tuple(lease for lease in effective_delegations(state) if lease.parent_branch == branch)
 
 
-def active_scopes(state, target, exclude=None):
-    branch = short_branch_name(target)
-    leases = {}
-    for path in scan(state.subdir(DELEGATION_BRANCHES_SUBDIR), "*.json"):
-        child = read_instance(state, path)
+def _deputy_bindings(state, target):
+    # A retained sealed parent has no live deputies. Older stores can have
+    # a live binding whose lease is only available by point lookup.
+    if not state.subdir(DELEGATION_BRANCHES_SUBDIR).exists():
+        return
+    if not read_instance(state, instance_path(state, target), unsealed_only=True):
+        return
+    pattern = target + DELEGATION_BRANCH_SEP + "*"
+    for ref in g.line(state.common, "for-each-ref", "--format=%(refname)", "--", pattern).splitlines():
+        child = read_instance(state, instance_path(state, ref), unsealed_only=True)
         if child and child.lease:
-            leases[child.lease.delegation_id] = child.lease
+            yield child.lease
+
+
+def active_scopes(state, target, exclude=None):
+    if not is_ordinary_branch(target):
+        return ()
+    branch = short_branch_name(target)
+    leases = {lease.delegation_id: lease for lease in _deputy_bindings(state, target)}
+    # The lease is published before the child and survives lost Git refs.
     for path in scan(state.subdir(DELEGATIONS_SUBDIR), "*.json"):
         if path.stem not in leases:
             leases[path.stem] = read_delegation(state, path.stem)
@@ -192,10 +206,10 @@ def require_active_branch(state, target, *, run=None, scope=None):
     return lease
 
 
-def read_instance(state, path) -> InstanceRecord | None:
+def read_instance(state, path, *, unsealed_only=False) -> InstanceRecord | None:
     """Read identity, contract and lease without evaluating review evidence or calling Git."""
     record = read_json(path)
-    if record is None:
+    if record is None or unsealed_only and record.get("merged_verified_sha"):
         return None
     try:
         target = child_ref(record["target_ref"])

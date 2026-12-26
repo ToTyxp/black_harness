@@ -27,6 +27,8 @@
 
 **墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 对退役字段按固定白名单校验类型并在读取时剥离。未知键或错型仍拒收。永久合入记录可跨越任意多次换代，不能随稳定版退出删除这条读取路径，也不能把历史审查提升为当前授信。
 
+**提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
+
 **账本按版本隔离索引**。[索引器](../boxes/fact_ledger/_index.py)独占 `.keys-v2`，不读写或删除 `.keys-v1`。显式幂等键归 `keys`，事件 ID 和 `preflight_event_id` 归 `refs`。普通键与同名引用独立，引用按文件顺序取首条、跨日取最早回执。无锁查询遇并发替换或校验失败时从权威 JSONL 在内存补扫，不建锁不写盘。
 
 **五类合成键**。合入回执 `merge_cli_*`、合入会话 `merge_sess_*`、会话指针 `sess_ptr_*`、计划会话 `plan_sess_*`、工具异常 `post_error_*` 只写 `idempotency_key`。合入会话保留会话标识大小写，提交前 12 位统一小写。真实事件关联仍用 `preflight_event_id`。
@@ -44,7 +46,7 @@
 
 运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback`。[tests/assembly/test_assembly_dirty_rollback.py](../tests/assembly/test_assembly_dirty_rollback.py) 遍历稳定名单，每次往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
 
-- **队长续接**。按规范主工作树路径和实例 ID 锁定单一绑定。关联工作树与大小写别名共用主键，任一版本首发后另一版须续接同一会话和队长，同一契约版本下拒绝重复首发和会话或层级冲突。
+- **队长续接**。按规范主工作树路径和实例 ID 锁定单一绑定。主工作树改名会改变绑定键，旧会话不自动迁移。关联工作树与大小写别名共用主键，任一版本首发后另一版须续接同一会话和队长，同一契约版本下拒绝重复首发和会话或层级冲突。
 - **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类合成键及 `.keys-v2` 索引。
 - **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。回放钩子仅新增一条响应，核验 `.keys-v2` 与日账本一致。
 - **HEAD 接回**。验证稳定版双写的合成键仍命中原回执，再次回放零重复。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。

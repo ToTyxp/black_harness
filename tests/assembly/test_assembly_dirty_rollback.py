@@ -315,6 +315,17 @@ print(json.dumps(dict(event="result", result=result)))
         before = binding.read_bytes()
         copy = self.tmp / "copy"
         subprocess.run(["cp", "-R", repo, copy], check=True)
+        with patch.object(self.runtime.relay, "dispatch") as dispatch:
+            denied = self._local_bbx(self.runtime, "lead", str(copy), "--branch", "feat/move",
+                                     "--tier", "flash", expected_code=1)
+            self.assertEqual(denied["code"], "WORKSPACE_ROOT_CONFLICT")
+            dispatch.assert_not_called()
+        for checkout, decision in ((repo, "allow"), (copy, "deny")):
+            lead = f'[SUBAGENT_LOCK role=squad_lead branch=feat/move repo="{checkout}"]'
+            payload = dict(workspace=str(checkout), cwd=str(checkout), lastUserInput=lead,
+                           toolCall=dict(name="edit_file", args=dict(TargetFile=str(child / "example.txt"))))
+            verdict = handle_pre_tool_use(json.dumps(payload), self.runtime)
+            self.assertEqual(verdict["decision"], decision, verdict)
         denied = self._local_bbx(self.runtime, "branch", str(copy), *args, expected_code=1)
         self.assertEqual(denied["code"], "WORKSPACE_ROOT_CONFLICT")
         self.assertEqual(binding.read_bytes(), before)
@@ -325,6 +336,40 @@ print(json.dumps(dict(event="result", result=result)))
         common = git(child, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
         self.assertEqual(Path(common), moved / ".git")
         self.assertEqual(git(moved, "config", "core.repositoryformatversion").stdout.strip(), "0")
+
+    def test_request_index_failure_preserves_one_host_launch(self):
+        repo = self.tmp / "project"
+        self.init_repo(repo)
+        self.local("branch", str(repo), "--branch", "feat/index", "--goal", "Ticket", "--gate", "true")
+        args = ("submit", str(repo), "--branch", "feat/index", "--request-id", "once", "--allow", "file",
+                "--verify-cmd", "true", "--intent", "Write")
+        state = repo / ".git/bbx"
+        index = state / "requests" / (sha256(b"once").hexdigest() + ".json")
+        index.parent.mkdir()
+        with (patch("boxes.worktree_occ._jj_backend.require_version"),
+              patch("assembly.bbx_job_host.subprocess") as host):
+            host.Popen.return_value.pid = os.getpid()
+            index.parent.chmod(0o500)
+            try:
+                first = self.local(*args)
+                replay = self.local(*args)
+                self.assertFalse(index.exists())
+                conflict = self._local_bbx(self.runtime, *args[:-1], "Changed", expected_code=1)
+                self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+            finally:
+                index.parent.chmod(0o700)
+            recovered = self.local(*args)
+            host.Popen.assert_called_once()
+            host.Popen.return_value.stdin.write.assert_called_once_with(b"GO\n")
+        self.assertFalse(first["replayed"])
+        self.assertIn("REQUEST_INDEX_WRITE_FAILED", first["lease_index_warning"])
+        self.assertEqual(replay["lease_index_warning"], first["lease_index_warning"])
+        self.assertIsNone(recovered["lease_index_warning"])
+        for result in (replay, recovered):
+            self.assertTrue(result["replayed"])
+            self.assertEqual(result["tickets"], first["tickets"])
+        run = json.loads((state / "runs" / (first["run_id"] + ".json")).read_bytes())
+        self.assertEqual(json.loads(index.read_bytes()), run["request"])
 
     def test_gc_proves_legacy_worker_ownership_before_removing_graph(self):
         self.repo = self.tmp / "project"
