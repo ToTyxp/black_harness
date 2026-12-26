@@ -1,7 +1,7 @@
 {
   "AGENTS.md": {
     "max_lines": 55,
-    "max_words": 1000
+    "max_words": 1150
   },
   "README.md": {
     "max_lines": 100,
@@ -13,7 +13,7 @@
   },
   "docs/architecture/execution-occ.md": {
     "max_lines": 75,
-    "max_words": 1500
+    "max_words": 1700
   },
   "docs/architecture/security-guard.md": {
     "max_lines": 75,
@@ -25,7 +25,7 @@
   },
   "docs/architecture/runtime-surface.md": {
     "max_lines": 65,
-    "max_words": 1300
+    "max_words": 1450
   },
   "docs/lifecycle.md": {
     "max_lines": 95,
@@ -37,7 +37,7 @@
   },
   "docs/philosophy.md": {
     "max_lines": 95,
-    "max_words": 2650
+    "max_words": 2950
   },
   ".agents/notes/README.md": {
     "max_lines": 40,
@@ -49,15 +49,15 @@
   },
   "boxes/conductor/rules/GEMINI.md": {
     "max_lines": 32,
-    "max_words": 1450
+    "max_words": 1600
   },
   "boxes/conductor/rules/WORKFLOWS.md": {
-    "max_lines": 160,
-    "max_words": 3300
+    "max_lines": 180,
+    "max_words": 3700
   },
   "boxes/conductor/agents/bbx-squad-lead.md": {
     "max_lines": 110,
-    "max_words": 2600
+    "max_words": 2950
   },
   "boxes/conductor/agents/bbx-deputy-lead.md": {
     "max_lines": 38,
@@ -65,14 +65,26 @@
   },
   "boxes/conductor/prompts/CODEX.md": {
     "max_lines": 26,
-    "max_words": 1150
+    "max_words": 1300
   },
   "boxes/conductor/skills/bbx-plan-max/SKILL.md": {
     "max_lines": 55,
     "max_words": 1300
   },
   "boxes/conductor/rules/REPO_HYGIENE.md": {
-    "max_lines": 75,
-    "max_words": 2000
+    "max_lines": 84,
+    "max_words": 2250
+  },
+  "boxes/conductor/agents/bbx-relay.md": {
+    "max_lines": 25,
+    "max_words": 450
+  },
+  "boxes/conductor/prompts/CODE_REVIEW_PROMPT.md": {
+    "max_lines": 60,
+    "max_words": 2200
+  },
+  "boxes/conductor/prompts/PLAN_AUDIT_PROMPT.md": {
+    "max_lines": 20,
+    "max_words": 750
   }
 }

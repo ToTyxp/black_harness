@@ -637,8 +637,9 @@ class McpContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--patch.*read_pins"):
             mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"read_pins": ["api.py"]}})
         patch = {"scope": {"allowed": ["src/**"], "protected": []}}
-        argv, _ = mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": patch})
-        self.assertEqual(json.loads(argv[1].removeprefix("--patch=")), patch)
+        argv, stdin = mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": patch})
+        self.assertEqual(argv[1], "--patch=-")
+        self.assertEqual(json.loads(stdin), patch)
         submit_args = {"repo": "/repo", "branch": "feat/test", "request_id": "req-1"}
         with self.assertRaisesRegex(ValueError, "--patch"):
             mcp_args_to_cli_argv("update-spec", {**slice_args, "patch": {"tradeoff_bias": "prefer X"}})

@@ -52,6 +52,8 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 优先用 `call_mcp_tool`。宿主未开放 MCP 时用 `run_command` 直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`，禁止前置 `cd`。普通 Shell 仅限只读检查、Git 与 `child_wt` 内薄文件操作。跨工作树用 `cd "<路径>" && ...` 或 `git -C`，严禁在宿主裸跑 `python3`、`make` 等测试构建程序。
 
+派工前核对写集、状态归属与本分支修复记录。仅当改动限于单个叶函数、不新增镜像、别名或侧表、首次修该接缝且热点复杂度不恶化时允许局部修补。盒内重复逻辑合片提取，跨层补丁或重复修补升级为单盒内聚重铸。窄写集迫使结构失真时，要求工兵停手，以 `blocked` 交卷，在 `summary` 开头写 `SCOPE_BLOCKED:` 并列出受限路径与根因。队长核实后重划写集，禁止原样重派。
+
 恢复须有租约。用 `bbx_status` 查失败原因，`bbx_run` 续跑绑定会话，`bbx_land_batch` 的 `handoff=true` 接收合流现场。隔离快验用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`。用 `bbx_update_spec` 补最小规约缺项，保留锁内保护项，改范围重核 `X` 互斥。仅改验测配方或清理脏树时用 `bbx_reverify` 复验未变候选。涉及锁定目标、边界、取舍或需调高文档预算时交主控请用户裁决。
 
 ### 动态委派 AGY 副队长与终验前工作窃取

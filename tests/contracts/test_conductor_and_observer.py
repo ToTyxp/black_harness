@@ -64,6 +64,11 @@ class ConductorTests(unittest.TestCase):
             self.assertIn("WORKFLOWS.md", error)
 
     def test_declarative_plugin_has_current_assets_only(self):
+        budgets = json.loads((ROOT / "doc-budgets.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            {p.relative_to(ROOT).as_posix() for p in CONDUCTOR.rglob("*.md")},
+            {path for path in budgets if path.startswith("boxes/conductor/")},
+        )
         manifest = json.loads(self._read("plugin.json"))
         self.assertEqual(manifest["name"], "bbx-conductor")
         self.assertEqual(list(CONDUCTOR.rglob("*.py")), [])
@@ -186,7 +191,11 @@ class ConductorTests(unittest.TestCase):
         for command, arguments in examples.items():
             with self.subTest(tool=mcp_tool_name(command)):
                 argv, stdin = mcp_args_to_cli_argv(command, arguments)
-                self.assertIsNone(stdin)
+                if command == "update-spec":
+                    self.assertIn("--patch=-", argv)
+                    self.assertEqual(json.loads(stdin), arguments["patch"])
+                else:
+                    self.assertIsNone(stdin)
                 self.assertEqual(argv[0], command)
                 options, positionals = parse_bbx_subcommand_args(command, argv[1:])
                 self.assertIsNotNone(options)

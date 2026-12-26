@@ -39,7 +39,7 @@
           },
           "fix": {
             "type": "string",
-            "description": "Minimal in-scope fix without speculative refactoring."
+            "description": "Match the remedy to the root cause. Recommend a local leaf fix, extraction within the same box, or escalation to a cohesive redesign of the owning box."
           }
         }
       }
