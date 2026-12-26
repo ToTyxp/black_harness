@@ -171,10 +171,10 @@ class CodexRunner:
                     candidates[path] = info
 
         live = self._sandbox_liveness()
-        active = {tmp for _, tmp in live or ()}
+        active = {resolve_canonical_path(tmp) for _, tmp in live or () if tmp is not None}
         reclaimable, retained = [], []
         for path, info in sorted(candidates.items()):
-            if not path.name.startswith(prefix) or live is None or str(path) in active:
+            if not path.name.startswith(prefix) or live is None or resolve_canonical_path(path) in active:
                 retained.append(str(path))
                 continue
             if apply:

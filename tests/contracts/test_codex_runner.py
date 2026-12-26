@@ -36,12 +36,32 @@ from contracts.policies.model_policy import VALID_REASONING_EFFORTS, get_pool_po
 from contracts.ports.runner_contract import (
     AttemptIdentity, BudgetEnvelope, PoolBinding, PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA,
 )
+from contracts.primitives.runtime_env import resolve_canonical_path, sandbox_prefix
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase, sandbox_policy, thread_response,
 )
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_gc_retains_live_turn_under_cache_case_alias(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        cache = root / "Cache"
+        cache.mkdir()
+        alias = root / "cache"
+        if not alias.exists() or resolve_canonical_path(alias) != cache:
+            self.skipTest("requires case-insensitive storage with canonical spelling")
+        with patch.dict(os.environ, BBX_CACHE_DIR=str(alias)):
+            runner = CodexRunner(config_dir=root)
+        prefix = sandbox_prefix("turn", root)
+        live = cache / "bbx-turn-tmp" / (prefix + "live")
+        stale = live.with_name(prefix + "stale")
+        live.mkdir(parents=True)
+        stale.mkdir()
+        with patch.object(runner, "_sandbox_liveness", return_value=((str(root), str(live)),)):
+            runner.gc(apply=True)
+        self.assertTrue(live.is_dir())
+        self.assertFalse(stale.exists())
+
     def test_launch_timeout_reaps_group_with_bounded_waits(self):
         process = Mock(pid=123, stdin=io.BytesIO(), stderr=io.BytesIO())
         process.wait.side_effect = [subprocess.TimeoutExpired("daemon", 1), -9]

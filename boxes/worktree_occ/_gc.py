@@ -9,7 +9,7 @@ from time import time
 
 from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR
 from contracts.primitives.atomic_io import try_lock_existing
-from contracts.primitives.runtime_env import resolve_cache_dir, sandbox_prefix
+from contracts.primitives.runtime_env import resolve_cache_dir, resolve_canonical_path, sandbox_prefix
 from vocab import (
     BbxError, CHILD_WORKTREES_DIR, COLD_ARCHIVE_RETENTION_SEC, DELEGATIONS_SUBDIR, DELEGATION_BRANCH_SEP,
     DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, LEASES_SUBDIR, MERGES_SUBDIR, POLICY_LOCK_FILE,
@@ -47,10 +47,13 @@ def _cows(out, callback, apply, config_dir):
                     unlocked[path] = entry
             except (OSError, ValueError) as exc:
                 out["warnings"].append({"path": str(path), "detail": str(exc)})
-        active = callback() if callback and unlocked else None
+        live = callback() if callback and unlocked else None
+        active = None if live is None else {resolve_canonical_path(cwd) for cwd in live}
         for path in candidates:
-            safe = (active is not None and path in unlocked and str(path / "work") not in active
-                    and str(path) not in active and path.exists() and os.path.samestat(unlocked[path], path.lstat()))
+            safe = (active is not None and path in unlocked
+                    and resolve_canonical_path(path / "work") not in active
+                    and resolve_canonical_path(path) not in active
+                    and path.exists() and os.path.samestat(unlocked[path], path.lstat()))
             _path(out, "cows", path, safe, apply)
 
 

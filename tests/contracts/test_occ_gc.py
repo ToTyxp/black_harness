@@ -9,6 +9,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine, _git
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
+from contracts.primitives.runtime_env import resolve_canonical_path
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import COLD_ARCHIVE_RETENTION_SEC, POLICY_LOCK_FILE
 
@@ -168,6 +169,23 @@ class OccGcExam(OccTestBase):
         self.assertFalse((slices / "gone__one.lock").exists())
         self.assertFalse(stale.exists())
         self.assertTrue((state.root / POLICY_LOCK_FILE).exists())
+
+    def test_gc_retains_unlocked_live_cow_under_cache_case_alias(self):
+        self.cache.mkdir(exist_ok=True)
+        alias = self.home / ".Cache"
+        if not alias.exists() or resolve_canonical_path(alias) != self.cache:
+            self.skipTest("requires case-insensitive storage with canonical spelling")
+        engine = WorktreeOccEngine(self.edit_worker, active_cow_paths=lambda: active)
+        with engine.create_cow_sandbox(self.repo) as handle:
+            checkout = handle.checkout
+        with patch.dict(os.environ, BBX_CACHE_DIR=str(alias)):
+            for active in ((str(checkout),), (str(checkout.parent),)):
+                engine.gc(self.repo, apply=True)
+                self.assertTrue(checkout.is_dir())
+            active = ()
+            engine.gc(self.repo, apply=True)
+            self.assertFalse(checkout.parent.exists())
+        handle.mark_stopped()
 
     def test_cow_lock_precedes_visibility_and_pool_snapshot(self):
         active = None
