@@ -263,7 +263,12 @@ def _check_branch_bbx(
         ):
             return f"BBX {subcommand} must retain all protected branch globs."
     if subcommand in {"exec", "review"} and "out" in args:
-        return _exec_out_denial(args["out"], lock, status, req, cwd, protected, allow_child=subcommand == "exec")
+        for operand, write in extract_mcp_host_path_access(subcommand, args):
+            if write and (reason := _exec_out_denial(
+                operand, lock, status, req, cwd, protected, allow_child=subcommand == "exec",
+            )):
+                return reason
+        return ""
     if subcommand in _BRANCH_RUN_COMMANDS or subcommand == "status" and args.get("run_id"):
         try:
             run_id = parse_run_id(args.get("run_id"))

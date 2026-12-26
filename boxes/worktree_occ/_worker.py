@@ -1,6 +1,5 @@
 """Worker prompt, authorization and runner callbacks."""
 
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC
 from contracts.primitives.json_strict import dumps_strict
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
@@ -85,7 +84,7 @@ def dispatch(rounds, repo, state, run, item, attempt):
             prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
             sandbox="worktree", role="worker", model=budget.frozen_model, effort=attempt["effort"],
             instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
-            session_id=attempt["session_id"], budget=budget, timeout_sec=DEFAULT_TURN_TIMEOUT_SEC,
+            session_id=attempt["session_id"], budget=budget, timeout_sec=None,
             lease_id=attempt["lease_id"], generation=attempt["generation"],
             reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
         )

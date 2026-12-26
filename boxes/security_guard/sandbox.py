@@ -8,7 +8,7 @@ from pathlib import Path
 from contracts.policies.guard_policy import SandboxAccess, get_guard_policy
 from contracts.primitives.path_rules import fold
 from contracts.primitives.runtime_env import (
-    resolve_codex_bin, resolve_config_dir, resolve_host_home, resolve_log_dir, resolve_plugins_dir,
+    resolve_canonical_path, resolve_codex_bin, resolve_config_dir, resolve_host_home, resolve_log_dir, resolve_plugins_dir,
     resolve_releases_dir, resolve_runtime_bin_override, resolve_smoke_tmpdir,
 )
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
@@ -19,7 +19,7 @@ from .policy import RUNS_ROOT, expand_path, path_forms, within, worker_readonly_
 def _directory(raw: str | None, name: str) -> str:
     if not isinstance(raw, str) or not os.path.isabs(raw) or "\0" in raw:
         raise ValueError(f"{name} requires an absolute directory")
-    path = os.path.realpath(raw)
+    path = str(resolve_canonical_path(raw))
     if path == os.sep:
         raise ValueError(f"{name} cannot be the filesystem root")
     return path
@@ -94,7 +94,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
                     str(config) if config else None, req.codex_bin,
                     cwd, repo, graph, "/tmp", "/private/tmp")
         shared = os.environ.get("TMPDIR")
-        if (shared and tmp == os.path.realpath(shared)) or any(
+        if (shared and tmp == str(resolve_canonical_path(shared))) or any(
             root and _overlap(req.turn_tmp, root) for root in reserved
         ):
             raise ValueError("turn_tmp overlaps a protected or shared directory")

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 import math
 import os
@@ -315,6 +315,7 @@ def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     agy_session_dir = _session_from_plan(plan, args.agy_session)
     batch_protect = args.protect or []
     slices = _submit_slices(args)
+    _check_host_paths(rt, "submit", {"slices": slices})
     _check_verifiers(rt, "submit", args.repo, {"verify_cmd": args.verify_cmd, "slices": slices})
     for item in slices:
         spec = item.get("spec", item)
@@ -325,7 +326,6 @@ def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         if not isinstance(protected, list) or any(not isinstance(glob, str) for glob in protected):
             raise BbxError("spec", "BAD_SLICE_SPEC", "Expected a scope with a protected path array")
         spec["scope"] = {**scope, "protected": list(dict.fromkeys([*protected, *batch_protect]))}
-        _check_host_paths(rt, "submit", {key: spec.get(key) for key in ("plan", "prior_review")})
         for key, value in (("plan", plan), ("prior_review", prior)):
             if raw := spec.get(key):
                 spec[key] = _source_file(raw, "--" + key.replace("_", "-"), "submit")
@@ -482,8 +482,7 @@ def _handle_update_spec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str
         patch = _read_stdin_json(phase="update-spec")
         if error := validate_bbx_decoded_options("update-spec", {"--patch": patch}):
             raise BbxError("cli", "INVALID_ARGUMENTS", error, exit_code=2)
-    _check_host_paths(rt, "update-spec", {"repo": str(args.repo)})
-    _check_host_paths(rt, "submit", {key: patch.get(key) for key in ("plan", "prior_review")})
+    _check_host_paths(rt, "update-spec", {"repo": str(args.repo), "patch": patch})
     _check_verifiers(rt, "update-spec", args.repo, {"patch": patch})
     for key in ("plan", "prior_review"):
         if isinstance(raw := patch.get(key), str) and raw:
@@ -630,11 +629,21 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch=f"exec:{sandbox_mode}")
     output_text = turn.raw_text or turn.summary
     out_written: str | None = None
-    if args.out and turn.ok:
+    partial_out = None
+    if args.out and (turn.ok or output_text):
         out_path = expand_host_path(args.out)
-        _check_host_paths(rt, "exec", {"out": str(out_path)})
-        _write_exec_output(out_path, output_text)
-        out_written = str(out_path)
+        partial_path = expand_host_path(f"{args.out}.partial")
+        _check_host_paths(rt, "exec", {"out": args.out})
+        if turn.ok:
+            _write_exec_output(out_path, output_text)
+            try:
+                partial_path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise BbxError("exec", "OUTPUT_WRITE_FAILED", f"{partial_path}: {exc}") from exc
+            out_written = str(out_path)
+        else:
+            _write_exec_output(partial_path, output_text)
+            partial_out = str(partial_path)
     payload: dict[str, Any] = {
         "ok": turn.ok,
         "exit_code": turn.exit_code,
@@ -649,6 +658,11 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
         "preflight_event_id": turn.preflight_event_id or evt_id or None,
         "out": out_written,
     }
+    if not turn.ok:
+        payload["partial_out"] = partial_out
+        for key in ("partial_output_bytes", "idle_for_sec"):
+            if key in turn.metrics:
+                payload[key] = turn.metrics[key]
     if head_drifted:
         payload["head_drifted"] = True
     return payload, (0 if turn.ok else (turn.exit_code or 1))
@@ -656,7 +670,8 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
 
 def _handle_lead(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
     _check_host_paths(rt, "lead", {"repo": str(args.repo)})
-    snapshot = rt.occ.active_branch(args.repo, args.branch)
+    with occ_writer(rt.config_dir):
+        snapshot = rt.occ.active_branch(args.repo, args.branch)
     reply = rt.relay.dispatch(args.repo, snapshot, args.tier, conversation=args.conversation, action=args.action)
     branch = short_branch_name(snapshot.target_ref)
     metadata = {
@@ -784,12 +799,10 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
                 raise exc.__cause__
             raise BbxError("cli", "INVALID_ARGUMENTS", str(exc), exit_code=2) from exc
         rt = container if container is not None else build_runtime()
-        read_only = args.command in ("status", "exec") or (args.command == "gc" and not args.apply)
-        with nullcontext() if read_only else occ_writer(rt.config_dir):
+        skip_writer = args.command in ("status", "exec", "lead") or (args.command == "gc" and not args.apply)
+        with nullcontext() if skip_writer else occ_writer(rt.config_dir):
             with _cancel_on_term(args.command):
                 payload, code = args.handler(rt, args)
-        _emit(payload, profile)
-        return code
     except BbxError as exc:
         invalid_input = exc.code in {
             "INVALID_SLICES", "INVALID_SLICE", "DUPLICATE_SLICE", "AMBIGUOUS_SPEC",
@@ -799,11 +812,17 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         if args is None or invalid_input or exc.exit_code == 2 or exc.phase in ("budget", "spec", "cli"):
             record_rejection(exc.code, ledger=rt.ledger if rt else None, exit_code=exc.exit_code or 1,
                              repo=str(getattr(args, "repo", "") or ""), budget=exc.phase == "budget")
-        _emit(exc.to_payload(), profile)
-        return exc.exit_code or 1
+        payload, code = exc.to_payload(), exc.exit_code or 1
     except Exception as exc:
-        _emit({"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)}, profile)
-        return 1
+        payload = {"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)}
+        code = 1
+    try:
+        _emit(payload, profile)
+    except BrokenPipeError:
+        with suppress(BrokenPipeError):
+            sys.stdout.close()
+        return 141
+    return code
 
 
 if __name__ == "__main__":

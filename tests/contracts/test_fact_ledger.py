@@ -267,6 +267,7 @@ class FactLedgerTests(unittest.TestCase):
                 "auto_healed_slices": 0, "loop_breakers_tripped": 1, "parallel_speedup_ratio": 1.25,
             }),
             ("codex_runner", "turn_failed", "TURN_TIMEOUT", {
+                "partial_output_bytes": 42, "idle_for_sec": 1.5,
                 "step_count": 4, "elapsed_sec": 2.5, "effort": "xhigh", "last_tool_kind": "commandExecution",
             }),
             ("codex_runner", "turn_failed", "TURN_LOOP_BREAKER", {
@@ -300,9 +301,9 @@ class FactLedgerTests(unittest.TestCase):
     def test_swarm_metrics_reject_invalid_values(self):
         counters = (
             "step_count", "batch_wall_ms", "critical_path_ms", "coordinator_wakeups",
-            "auto_healed_slices", "loop_breakers_tripped",
+            "auto_healed_slices", "loop_breakers_tripped", "partial_output_bytes",
         )
-        measurements = ("elapsed_sec", "parallel_speedup_ratio")
+        measurements = ("idle_for_sec", "elapsed_sec", "parallel_speedup_ratio")
         path = "/private/workspace/tool"
         for invalid in (float("nan"), float("inf"), float("-inf"), True, -1, 2**63, path):
             with self.subTest(invalid=invalid):

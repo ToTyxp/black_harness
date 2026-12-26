@@ -9,6 +9,7 @@ import threading
 from contracts.primitives import atomic_io
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import load_strict
+from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError
 
 
@@ -67,7 +68,7 @@ def _reentrant_file_lock(path):
     held = getattr(_held, "paths", None)
     if held is None:
         held = _held.paths = set()
-    key = (os.getpid(), path)
+    key = (os.getpid(), resolve_canonical_path(path.parent) / path.name)
     if key in held:
         yield
         return

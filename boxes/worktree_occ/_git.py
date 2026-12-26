@@ -8,7 +8,7 @@ import subprocess
 from typing import NamedTuple
 
 from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
-from contracts.primitives.runtime_env import clean_git_env
+from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path
 from vocab import MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
 from ._state import State
@@ -98,13 +98,13 @@ def worktrees(repo):
     for record in records:
         fields = {key: value for key, _, value in (field.partition(b" ") for field in record.split(b"\0"))}
         if b"worktree" in fields:
-            yield WorktreeEntry(Path(os.fsdecode(fields[b"worktree"])).resolve(),
+            yield WorktreeEntry(resolve_canonical_path(os.fsdecode(fields[b"worktree"])),
                                 os.fsdecode(fields.get(b"branch", b"")), b"locked" in fields)
 
 
 def repository(repo):
-    repo = Path(repo).resolve()
-    common = Path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    repo = resolve_canonical_path(repo)
+    common = resolve_canonical_path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     primary = next(worktrees(repo)).path
     suffix = sha256(os.fsencode(common)).hexdigest()[:16]
     return primary, State(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{suffix}")

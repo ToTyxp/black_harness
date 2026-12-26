@@ -776,6 +776,7 @@ class BranchBbxTests(_SecurityGuardTestCase):
         scratch.mkdir()
         sibling = self.child.parent / "sibling"
         sibling.mkdir()
+        (self.child / "report.partial").symlink_to(self.child / "docs/report")
         (self.child / "linked-docs").symlink_to(self.child / "docs")
         (self.child / "root-alias").symlink_to(self.child, target_is_directory=True)
         (self.root / "temp").mkdir()
@@ -785,6 +786,7 @@ class BranchBbxTests(_SecurityGuardTestCase):
         for out, action in (
             (self.child, "deny"),
             (self.child / "root-alias", "deny"),
+            (self.child / "report", "deny"),
             (self.child / "root-alias/out.json", "allow"),
             (self.child / "out.json", "allow"),
             (self.root / "temp/out.json", "allow"),

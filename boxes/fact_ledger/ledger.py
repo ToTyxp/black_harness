@@ -17,6 +17,7 @@ from contracts.ports.ledger_contract import (
     VALID_COMPONENTS,
     VALID_PROVIDERS,
 )
+from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import BbxError, EventId
 
 from ._index import WriteIndex, has_reference
@@ -31,7 +32,7 @@ def _digest(value: str) -> str:
 def _repo_hash(repo: str) -> str:
     if not repo:
         return "unknown"
-    target = os.path.realpath(repo) if os.path.exists(repo) else repo
+    target = str(resolve_canonical_path(repo))
     return "repo_" + _digest(target)[:12]
 
 

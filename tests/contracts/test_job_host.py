@@ -10,10 +10,10 @@ import subprocess
 import sys
 from unittest.mock import create_autospec, patch
 
-from assembly import bbx_job_host, container
+from assembly import bbx_cli, bbx_job_host, container
 from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
 from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
-from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation
+from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
 )
@@ -36,6 +36,51 @@ class JobHostTests(RuntimeTestBase):
                         TicketBinding("req", key, generation, "inst", "run", sid, sid))
             for key, generation, sid in (("l1", 2, "one"), ("l2", 1, "two"))
         )
+
+    def test_exec_failure_preserves_final_and_success_retires_partial(self):
+        self.init_repo(self.repo)
+        out = self.tmp / "result"
+        partial = self.tmp / "result.partial"
+        out.write_text("previous")
+        args = ("exec", str(self.repo), "--prompt-text", "inspect", "--out", str(out))
+        metrics = {"partial_output_bytes": 3, "idle_for_sec": 6.5}
+        turns = [
+            TurnResult(False, 124, session_id="resume", raw_text="稿", reason="turn_timeout", metrics=metrics),
+            TurnResult(True, 0, raw_text="final"),
+        ]
+        with patch.object(self.rt.runner, "run_turn", side_effect=turns):
+            failed = self._local_bbx(self.rt, *args, expected_code=124)
+            self.assertIsNone(failed["out"])
+            self.assertEqual(failed["partial_out"], str(partial))
+            self.assertEqual(failed["session_id"], "resume")
+            for key, value in metrics.items():
+                self.assertEqual(failed[key], value)
+            self.assertEqual(partial.read_text(), "稿")
+            self.assertEqual(out.read_text(), "previous")
+            self.assertEqual(self._local_bbx(self.rt, *args)["out"], str(out))
+            self.assertEqual(out.read_text(), "final")
+            self.assertFalse(partial.exists())
+
+    def test_nested_references_are_guarded_before_submit_or_update(self):
+        denied = str(self.home / ".netrc")
+        slices = [{"slice_id": "one", "plan": denied, "spec": {"scope": {"allowed": ["src/**"]}}}]
+        for args in (
+            (*self.submit, "--verify-cmd=true", "--slices", json.dumps(slices)),
+            ("update-spec", str(self.repo), "run", "one", "--patch", json.dumps({"prior_review": denied})),
+        ):
+            with self.subTest(command=args[0]):
+                receipt = self._local_bbx(self.rt, *args, expected_code=2)
+                self.assertEqual(receipt["code"], "HOST_PATH_DISALLOWED")
+        self.occ.submit.assert_not_called()
+        self.occ.update_spec.assert_not_called()
+
+    def test_broken_pipe_closes_stdout_without_reemitting_error(self):
+        with patch.object(sys, "stdout") as stream:
+            stream.flush.side_effect = BrokenPipeError
+            stream.close.side_effect = BrokenPipeError
+            self.assertEqual(bbx_cli.main(["invalid"], container=self.rt), 141)
+            stream.write.assert_called_once()
+            stream.close.assert_called_once()
 
     def test_fresh_batch_launches_detached_once_and_replay_returns_tickets(self):
         slices = [

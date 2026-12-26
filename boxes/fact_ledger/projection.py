@@ -14,12 +14,13 @@ _COUNTERS = (
     "input_tokens", "output_tokens", "cached_input_tokens", "compaction_count",
     "subagent_spawns", "approval_green", "approval_red",
     "step_count", "batch_wall_ms", "critical_path_ms", "coordinator_wakeups",
-    "auto_healed_slices", "loop_breakers_tripped",
+    "auto_healed_slices", "loop_breakers_tripped", "partial_output_bytes",
 )
 _MEASUREMENTS = {
     "tok_per_sec": _MAX_INT,
     "cache_hit_rate": 1,
     "elapsed_sec": _MAX_INT,
+    "idle_for_sec": _MAX_INT,
     "parallel_speedup_ratio": _MAX_INT,
 }
 _TIERS = frozenset(VALID_SERVICE_TIERS)

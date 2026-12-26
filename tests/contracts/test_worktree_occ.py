@@ -14,7 +14,7 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _jj_backend, _delivery, _git
 from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
 from contracts.policies.guard_policy import get_guard_policy
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, resolve_role_turn_policy
+from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, StopConfirmation, TurnRequest, TurnResult
 from contracts.ports.worktree_contract import RUN_LOCKS_SUBDIR, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
@@ -445,7 +445,7 @@ class WorktreeOccExam(OccTestBase):
         for call in calls:
             self.assertEqual(call.model, defaults.model)
             self.assertEqual(call.budget.frozen_model, defaults.model)
-            self.assertEqual(call.timeout_sec, DEFAULT_TURN_TIMEOUT_SEC)
+            self.assertIsNone(call.timeout_sec)
         for bad in ("xhigh", "max"):
             with self.subTest(bad=bad), self.assertRaises(BbxError) as caught:
                 engine.run_slice(self.repo, "batch", "cap", effort=bad)
