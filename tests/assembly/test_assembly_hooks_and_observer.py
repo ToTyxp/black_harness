@@ -140,6 +140,38 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         output.write_text(" " * MCP_OUTPUT_LIMIT_BYTES + '{"ok":true}')
         check(1)
 
+    def test_post_tool_mcp_reads_current_session_overflow(self) -> None:
+        root = self.home / ".gemini" / "antigravity" / "brain" / "current"
+        output = root / ".system_generated" / "steps" / "42" / "output.txt"
+        output.parent.mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}))
+        arguments = {"repo": str(self.tmp), "branch": "feat/probe", "lease_ids": ["probe"]}
+        lazy = {"name": "call_mcp_tool", "args": {
+            "ServerName": "bbx", "ToolName": "bbx_wait", "Arguments": json.dumps(arguments),
+        }}
+        eager = {"name": "bbx-runtime_bbx_bbx_wait", "args": arguments}
+        notice = f"Full output saved to {output}"
+        content = {"content": [{"type": "text", "text": notice}]}
+        for call, result, conversation, receipt, expected in (
+            (lazy, notice, "current", {"ok": True}, 0),
+            (eager, content, "current", {"ok": True}, 0),
+            (lazy, {**content, "isError": True}, "current", {"ok": True}, 1),
+            (eager, content, "other", {"ok": True}, 1),
+            (lazy, notice, "current", {"ok": False, "exit_code": 19}, 19),
+            (eager, content, "current", {}, 1),
+        ):
+            with self.subTest(call=call["name"], conversation=conversation, receipt=receipt, result=result):
+                output.write_text(json.dumps(receipt), encoding="utf-8")
+                payload = json.dumps({
+                    "conversationId": conversation, "artifactDirectoryPath": str(root),
+                    "toolCall": call, "toolResult": result,
+                })
+                before = len(ledger_rows(self.log_dir))
+                self.assertEqual(hook_main(["--event", "PostToolUse"], stdin_text=payload, container=self.runtime), 0)
+                event, = ledger_rows(self.log_dir)[before:]
+                self.assertEqual(event["exit_code"], expected)
+                self.assertEqual(event["is_anomaly"], bool(expected))
+
     def test_post_tool_wait_uses_only_the_final_receipt(self) -> None:
         command = join(["bbx", "wait", str(self.tmp), "--branch", "feat/probe",
                         "--lease-ids", "probe"])

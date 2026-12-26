@@ -267,7 +267,7 @@ def _post_tool_result(payload: Mapping[str, Any], artifact_dir: str, conv_id: st
                                and isinstance(item.get("text"), str))
 
     decoded, wrapper_exit = decode_bbx_result_json(raw_output)
-    if decoded is None and isinstance(raw_output, str) and payload["toolCall"]["name"] == "run_command":
+    if decoded is None and isinstance(raw_output, str):
         decoded, file_exit = _overflow_receipt(raw_output, artifact_dir, conv_id)
         wrapper_exit = wrapper_exit or file_exit
     if decoded is None:
