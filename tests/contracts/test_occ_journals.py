@@ -79,20 +79,34 @@ class ArchivedLeaseExam(LeaseKernelBase):
     def test_archived_request_replays_without_resurrecting_run(self, _version):
         receipt = self.submit("Repeat", spec("one"))
         state = self.repo_state
+        hot = state.subdir("runs") / f"{receipt.run_id}.json"
+        cold = state.archive("runs") / hot.name
+        cold.parent.mkdir(parents=True)
+        hot.rename(cold)
+        original = cold.read_bytes()
+        projection = state.subdir("leases") / f"{receipt.run_id}+one.json"
+        projection.unlink()
+
+        with self.subTest("no request index"):
+            self.assertEqual(self.submit("Repeat", spec("one")), replace(receipt, replayed=True))
+        with self.subTest("disjoint scope without request index"):
+            self.check_error("REQUEST_CONFLICT", self.submit, "Repeat", spec("other"))
+        self.assertFalse(state.records("runs"))
+        self.assertEqual(cold.read_bytes(), original)
+        self.assertFalse(projection.exists())
+        self.assertFalse(state.subdir("requests").exists())
+        self.assertEqual(self.engine.status(self.repo, receipt.run_id)["run"]["run_id"], receipt.run_id)
+
+        # A run-backed replay checks the full batch. An independent index takes precedence.
         run = state.run(receipt.run_id)
-        cold = state.archive("runs")
-        cold.mkdir(parents=True)
-        name = receipt.run_id + ".json"
-        (state.root / "runs" / name).rename(cold / name)
-        index = state.subdir("leases") / f"{receipt.run_id}+one.json"
-        index.unlink()
+        write_json(cold, {**run, "planned_slices": ["one", "missing"]})
+        self.check_error("INVALID_JOB_RECEIPT", self.submit, "Repeat", spec("one"))
         key = sha256(b"Repeat").hexdigest()
         write_json(state.subdir("requests", create=True) / f"{key}.json", run["request"])
-        self.assertEqual(self.engine.status(self.repo, receipt.run_id)["run"]["run_id"], receipt.run_id)
         self.assertEqual(self.submit("Repeat", spec("one")), replace(receipt, replayed=True))
         self.check_error("REQUEST_CONFLICT", self.submit, "Repeat", spec("other"))
-        self.assertFalse((state.root / "runs" / name).exists())
-        self.assertFalse(index.exists())
+        self.assertFalse(hot.exists())
+        self.assertFalse(projection.exists())
         self.assertTrue(state.run_name_taken(receipt.run_id.upper()))
         names = state.archive("run-names")
         names.mkdir()
@@ -132,6 +146,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertEqual(status["total_runs"], 1)
         self.assertEqual(status["branches"][0]["open_leases"], [])
         self.assertEqual(self.engine.resolve_child_worktree(self.repo, "delivery").active_worker_scopes, ())
+        cold.write_bytes(b"superseded")
         self.assertFalse(self.submit("second", spec("one")).replayed)
 
     def test_bracket_scope_is_readable_only_on_existing_delegation(self):

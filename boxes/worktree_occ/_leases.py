@@ -147,6 +147,35 @@ def _locate(state, lease_id, target=None):
     raise BbxError("lease", "LEASE_NOT_FOUND", str(lease_id))
 
 
+def _request_run(runs, request_id):
+    for run in runs:
+        if (request := run.get("request")) and request["request_id"] == request_id:
+            return run
+    return None
+
+
+def _check_fingerprint(request, request_id, fingerprint):
+    if request.get("sha256") != fingerprint:
+        raise BbxError("lease", "REQUEST_CONFLICT", request_id)
+
+
+def _replay_request(state, target, request_id, fingerprint):
+    hot = _request_run(state.records(RUN_LOCKS_SUBDIR), request_id)
+    if hot is None:
+        key = sha256(request_id.encode()).hexdigest()
+        indexed = read_json(state.subdir(REQUESTS_SUBDIR) / f"{key}.json")
+        if indexed is not None:
+            _check_fingerprint(indexed, request_id, fingerprint)
+            return _static_receipt(indexed, request_id, target)
+    run = hot or _request_run(state.iter_archived_runs(), request_id)
+    if run is None:
+        return None
+    _check_fingerprint(run["request"], request_id, fingerprint)
+    _records.require_active_branch(state, target, run=run)
+    warning = leases.project_leases(state, hot) if hot is not None else None
+    return _replay_receipt(run, request_id, warning)
+
+
 def _register(engine, repo, state, run, inputs, request_id, model, effort, maximum):
     snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
     contract = snapshot.contract
@@ -230,21 +259,8 @@ class LeaseKernel(WorkerCamp):
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="submit")
         with _journals.branch_policy(repo, state, target, run_id=run_id):
             _records.require_active_branch(state, target)
-            # Only hot runs can repair lease projections. Archived requests replay static receipts.
-            for other in state.records(RUN_LOCKS_SUBDIR):
-                prior = other.get("request")
-                if prior and prior["request_id"] == request_id:
-                    if prior["sha256"] != fingerprint:
-                        raise BbxError("lease", "REQUEST_CONFLICT", request_id)
-                    _records.require_active_branch(state, target, run=other)
-                    warning = leases.project_leases(state, other)
-                    return _replay_receipt(other, request_id, warning)
-            key = sha256(request_id.encode()).hexdigest()
-            prior = read_json(state.subdir(REQUESTS_SUBDIR) / f"{key}.json")
-            if prior is not None:
-                if prior.get("sha256") != fingerprint:
-                    raise BbxError("lease", "REQUEST_CONFLICT", request_id)
-                return _static_receipt(prior, request_id, target)
+            if replay := _replay_request(state, target, request_id, fingerprint):
+                return replay
             maximum = 1 if max_attempts is None else max_attempts
             if type(maximum) is not int or maximum < 1:
                 raise BbxError("lease", "INVALID_MAX_ATTEMPTS")

@@ -1,4 +1,4 @@
-"""Three-tier Git OCC lifecycle, 3-level <common_git>/bbx/ concurrency locks, and CoW sandbox contract."""
+"""Git OCC lifecycle, four-level locking and CoW sandbox contract."""
 
 from __future__ import annotations
 
@@ -15,9 +15,13 @@ from vocab import (
 from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
-# Unidirectional three-tier lock hierarchy under <common_git>/bbx/ (resolved via git rev-parse --git-common-dir):
-# 1. POLICY_LOCK_FILE -> 2. RUN_LOCKS_SUBDIR/<run_id>.lock -> 3. SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock
-# All physical flocks are held only for millisecond metadata transitions and released before LLM/verify_cmd execution.
+# Lock order under <common_git>/bbx/ is policy_lock -> run_lock -> slice_lock -> instance_jj_lock.
+# Paths follow POLICY_LOCK_FILE -> RUN_LOCKS_SUBDIR/<run_id>.lock ->
+# SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock -> JJ_LOCKS_SUBDIR/<instance_id>.lock.
+# Normal workspace creation holds the first three locks to check ownership, only the last two
+# to create the workspace, then the first three to revalidate and publish. Each phase releases
+# all locks. Manual recovery and rebuild hold all four during graph writes. Model calls and
+# verify_cmd run outside all four locks.
 DEFAULT_WAIT_TIMEOUT_SEC = 540.0
 DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
 LeaseState = Literal[
