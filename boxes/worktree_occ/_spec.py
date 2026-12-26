@@ -44,7 +44,7 @@ def spec(raw):
         if not isinstance(scope, Mapping) or scope.keys() - {"allowed", "protected"}:
             raise ValueError("Scope uses allowed and protected path arrays")
         normalized = {"scope": {key: scope_patterns(scope.get(key, ())) for key in ("allowed", "protected")}}
-        compile_scope(normalized["scope"]["allowed"])
+        compile_scope(normalized["scope"]["allowed"], allow_brackets=False)
         for key in ("intent", "verify_cmd", "goal"):
             value = raw.get(key, "")
             if not isinstance(value, str):

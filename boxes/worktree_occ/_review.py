@@ -7,15 +7,19 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import stat
 
 from contracts.ports.review_contract import has_frozen_objective_evidence
-from contracts.ports.worktree_contract import REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck
+from contracts.ports.worktree_contract import (
+    REVIEW_ARCHIVE_DIR, BranchReviewRecord, BranchReviewSnapshot, ReviewDiffCheck,
+)
 from contracts.primitives.runtime_env import resolve_cache_dir
 from vocab import short_branch_name, BbxError
 
 from . import _git as g, _lease_state as leases
 from ._clones import cow_sandbox_at
-from ._delivery import _branch_runs, branch_policy, load_branch_snapshot, registered_child, save_branch_snapshot
+from ._snapshots import load_branch_snapshot, registered_child, save_branch_snapshot
+from ._journals import _branch_runs, branch_policy
 from ._records import utc_now
 from ._state import directory, sync_directory, write_json
 
@@ -76,22 +80,26 @@ def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
         parents = g.line(repo, "rev-list", "--parents", "-n", "1", head_sha).split()
         if parents != [head_sha, old_head, base_sha]:
             return False
-        merged = g.git(repo, "merge-tree", "--write-tree", "--no-messages",
-                       old_head, base_sha, check=False)
-        if merged.returncode or merged.stdout != g.output(repo, "rev-parse", f"{head_sha}^{{tree}}"):
-            return False
+    prior_base = _unique_merge_base(repo, old_base, old_head)
+    current_base = _unique_merge_base(repo, base_sha, head_sha)
+    if not prior_base or not current_base or not _unique_merge_base(repo, old_head, base_sha):
+        return False
 
     # Treat a rename as a deletion and an addition so both paths enter the comparison.
     raw = (*_REVIEW_PATH_DIFF, "--raw", "--no-abbrev")
-    prior_diff = g.output(repo, *raw, f"{old_base}...{old_head}", "--")
+    prior_diff = g.output(repo, *raw, prior_base, old_head, "--")
     # With rename detection off, raw output alternates metadata and a single path.
     branch_files = prior_diff.split(b"\0")[1::2]
     base_files = g.output(repo, *_REVIEW_PATH_DIFF, "--name-only", f"{old_base}..{base_sha}", "--")
     if not set(branch_files).isdisjoint(base_files.split(b"\0")[:-1]):
         return False
 
+    merged = g.merge_tree(repo, old_head, base_sha)
+    if merged.returncode or (head_sha != old_head and
+                             merged.stdout != g.output(repo, "rev-parse", f"{head_sha}^{{tree}}")):
+        return False
     # A new merge base can change the reviewed delta even when the merge is clean.
-    return prior_diff == g.output(repo, *raw, f"{base_sha}...{head_sha}", "--")
+    return prior_diff == g.output(repo, *raw, current_base, head_sha, "--")
 
 
 def _has_direct_runs(repo, state, snapshot, head_sha):
@@ -123,15 +131,18 @@ def _child_facts(repo, row):
     before, after, source = row.parent_before, row.parent_after, row.verified_sha
     if not g.ancestor(repo, before, after) or not g.ancestor(repo, source, after):
         return row, False
-    files = g.diff_paths(repo, f"{before}...{source}")
+    base = _unique_merge_base(repo, before, source)
+    if not base:
+        return row, False
+    files = g.diff_paths(repo, base, source)
     parents = ()
     if source != after:
         parents = tuple(g.line(repo, "show", "-s", "--format=%P", after).split())
         if parents != (before, source):
             return row, False
-        if not set(files).isdisjoint(g.diff_paths(repo, f"{source}...{before}")):
+        if not set(files).isdisjoint(g.diff_paths(repo, base, before)):
             return row, False
-        merged = g.git(repo, "merge-tree", "--write-tree", "--no-messages", before, source, check=False)
+        merged = g.merge_tree(repo, before, source)
         if merged.returncode or merged.stdout != g.output(repo, "rev-parse", f"{after}^{{tree}}"):
             return row, False
     valid = (not row.merge_parents or row.merge_parents == parents) and (
@@ -180,13 +191,14 @@ def _interval_paths(repo, base, start, end):
         commit, first, *others = line.split()
         upstream = [parent for parent in others if g.ancestor(repo, parent, base)]
         if len(others) == 1 and upstream:
-            common = g.line(repo, "merge-base", first, upstream[0])
-            if _is_zero_overlap_sync(repo, common, first, upstream[0], commit):
+            common = _unique_merge_base(repo, first, upstream[0])
+            if common and _is_zero_overlap_sync(repo, common, first, upstream[0], commit):
                 continue
         paths.update(g.diff_paths(repo, first, commit))
         # A manual resolution can discard upstream changes without changing the first parent.
         for parent in upstream:
-            paths.update(g.diff_paths(repo, f"{first}...{parent}"))
+            common = _unique_merge_base(repo, first, parent)
+            paths.update(g.diff_paths(repo, common or first, parent))
     return paths
 
 
@@ -203,6 +215,7 @@ def open_branch_review(repo, state, target):
         child_wt = registered_child(repo, state, target)
         if snapshot is None or child_wt is None:
             raise BbxError("review", "CHILD_WORKTREE_REQUIRED", target)
+        _recover_review_links(snapshot)
         if snapshot.contract.delegation_id:
             raise BbxError("review", "DELEGATION_REVIEW_DENIED", target)
         if snapshot.contract.base_ref != g.MAIN_REF:
@@ -255,6 +268,23 @@ def open_branch_review(repo, state, target):
 
 def _review_staging_path(archive):
     return archive.with_name(f".{archive.name}.pending")
+
+
+def _recover_review_links(snapshot):
+    for review in snapshot.reviews:
+        archive = Path(review.out_path)
+        if (archive.name != f"r{review.round}.json" or archive.parent.name != snapshot.instance_id
+                or archive.parent.parent.name != REVIEW_ARCHIVE_DIR or archive.parent.resolve() != archive.parent):
+            continue
+        pending = _review_staging_path(archive)
+        try:
+            staged = pending.lstat()
+            committed = archive.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(staged.st_mode) and staged.st_nlink == 2 and os.path.samestat(staged, committed):
+            pending.unlink()
+            sync_directory(archive.parent)
 
 
 def _discard_review_staging(archive, *, committed):
@@ -328,8 +358,7 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
             archives.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         directory(archives, create=True)
         directory(archive_dir, create=True)
-        if snapshot.reviews:
-            _discard_review_staging(Path(snapshot.reviews[-1].out_path), committed=True)
+        _recover_review_links(snapshot)
         _discard_review_staging(archive, committed=False)
         staged = _review_staging_path(archive)
         try:

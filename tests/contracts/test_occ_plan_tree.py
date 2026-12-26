@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _delivery, _git, _jj_backend, _lease_state, _merge, _records
+from boxes.worktree_occ import WorktreeOccEngine, _snapshots, _git, _jj_backend, _lease_state, _merge, _records
 from boxes.worktree_occ._state import file_lock, write_json
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -199,7 +199,7 @@ class OccPlanTreeExam(OccTestBase):
     def test_historical_child_pass_cannot_replace_gate(self):
         child = self.add_child("leaf")
         tip = self.change(child, "feature.txt")
-        path = _delivery._instance_path(self.repo_state, "refs/heads/feat/leaf")
+        path = _snapshots._instance_path(self.repo_state, "refs/heads/feat/leaf")
         data = json.loads(path.read_bytes())
         data["reviews"] = [dict(round=1, contract_version=1, reviewed_sha=tip, main_base_sha=self.base,
                                 diff_stat="", out_path="old.json", verdict="PASS", intent_aligned=True,
@@ -232,6 +232,49 @@ class OccPlanTreeExam(OccTestBase):
             self.assertTrue(facts.merged_children_chain_valid)
             self.assertNotEqual(facts.merged_children[-1].parent_after, two)
             self.assertEqual(facts.prior_covered_landings, (one,))
+
+    def test_gc_retains_pending_merge_until_parent_moves(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "leaf.txt")
+        self.change(self.parent, "parent.txt")
+        orphan = self.add_child("unrelated")
+        command(self.repo, "worktree", "remove", str(orphan))
+        command(self.repo, "branch", "-D", "feat/unrelated")
+        with self.interrupt_after_checkout(self.parent), self.assertRaises(KeyboardInterrupt):
+            self.engine.merge_branch(self.repo, "leaf", tip)
+        records = self.repo_state.subdir("merges")
+        pending = records / f".{tip}.pending"
+        ref = f"refs/bbx/v10/pending-merges/{tip}"
+        after = json.loads(pending.read_bytes())["main_after"]
+        collected = self.engine.gc(self.repo, apply=True)
+        self.assertIn("refs/heads/feat/unrelated", collected["removed_branches"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), after)
+        command(self.parent, "read-tree", "--reset", "-u", "HEAD")
+        self.change(self.parent, "new.txt")
+        self.engine.gc(self.repo)
+        self.assertTrue(pending.exists())
+        self.engine.gc(self.repo, apply=True)
+        self.assertFalse(pending.exists())
+        self.assertFalse((records / f"{tip}.history").exists())
+        self.assertIsNone(_git.ref_oid(self.repo, ref))
+
+    def test_diverged_gate_rejects_composite_even_with_cached_child(self):
+        child = self.add_child("leaf")
+        tip = self.change(child, "leaf.txt")
+        snapshot = self.engine.active_branch(self.repo, "leaf")
+        _snapshots.save_branch_snapshot(self.repo_state, replace(
+            snapshot, gate_verified_sha=tip, gate_verified_contract_version=snapshot.contract_version))
+        parent = self.change(self.parent, "parent.txt")
+
+        def reject(checkout, writable, frozen, log):
+            self.assertTrue((checkout / "leaf.txt").exists())
+            self.assertTrue((checkout / "parent.txt").exists())
+            return 1
+
+        with self.verifier(side_effect=reject), self.assertRaises(BbxError) as error:
+            self.engine.merge_branch(self.repo, "leaf", tip)
+        self.assertEqual(error.exception.code, "CHILD_GATE_FAILED")
+        self.assertEqual(_git.head(self.parent), parent)
 
     def test_disjoint_merge_gates_diverged_tip(self):
         first = self.add_child("one")
@@ -473,15 +516,18 @@ class OccPlanTreeExam(OccTestBase):
             self.engine.merge_branch(self.repo, "two", two)
         self.assertEqual(mismatch.exception.code, "MERGE_RECORD_CONFLICT")
         write_json(pending, journal)
+        self.assertEqual(_git.ref_oid(self.repo, f"refs/bbx/v10/pending-merges/{two}"), after)
         with (patch.object(_merge, "_merge_commit", side_effect=AssertionError("reconstructed merge")),
-              self.verifier(side_effect=AssertionError("repeated gate"))):
+              self.verifier(return_value=0) as gate):
             with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
                 self.engine.merge_branch(self.repo, "two", two)
+            gate.assert_called_once()
             self.assertEqual(_git.head(self.parent), after)
             self.assertEqual(_git.line(self.repo, "show", "-s", "--format=%P", after), f"{before} {two}")
             receipt = self.engine.merge_branch(self.repo, "two", two)
             self.assertEqual(receipt, self.engine.merge_branch(self.repo, "two", two))
         self.assertFalse(pending.exists())
+        self.assertIsNone(_git.ref_oid(self.repo, f"refs/bbx/v10/pending-merges/{two}"))
         self.assertEqual(receipt.main_after, after)
         self.assertEqual(receipt.verified_sha, two)
         self.assertEqual(receipt.merged_child.merge_parents, (before, two))
@@ -545,7 +591,7 @@ class OccPlanTreeExam(OccTestBase):
             self.engine.merge_branch(self.repo, "leaf", tip)
         active = self.engine.active_branch(self.repo, "leaf")
         self.assertEqual((active.gate_verified_sha, active.gate_verified_contract_version), (tip, 1))
-        path = _delivery._instance_path(self.repo_state, active.target_ref)
+        path = _snapshots._instance_path(self.repo_state, active.target_ref)
         data = json.loads(path.read_bytes())
         self.assertNotIn("gate_verified_sha", data)
         self.assertNotIn("gate_verified_contract_version", data)
@@ -592,7 +638,7 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(saved["merged_child"], journal["merged_child"])
         self.assertEqual(receipt.parent_instance_id, retired["parent_instance_id"])
         write_json(path, {**saved, "merged_child": legacy})
-        instance = _delivery._instance_path(self.repo_state, self.parent_ref)
+        instance = _snapshots._instance_path(self.repo_state, self.parent_ref)
         data = json.loads(instance.read_bytes())
         data["merged_children"] = [legacy]
         del data["child_evidence"]
@@ -621,7 +667,7 @@ class OccPlanTreeExam(OccTestBase):
         child = self.add_child("leaf")
         tip = self.change(child, "leaf.txt")
         self.engine.merge_branch(self.repo, "leaf", tip)
-        path = _delivery._instance_path(self.repo_state, self.parent_ref)
+        path = _snapshots._instance_path(self.repo_state, self.parent_ref)
         data = json.loads(path.read_bytes())
         [row] = data["merged_children"]
         self.assertEqual(set(row), {"child_ref", "instance_id", "verified_sha", "parent_before", "parent_after"})
@@ -662,7 +708,7 @@ class OccPlanTreeExam(OccTestBase):
 
 
 def _interrupt_open(repo, stage):
-    owner, name = (_delivery, "save_branch_snapshot") if stage == "instance" else (_lease_state, "save_delegation")
+    owner, name = (_snapshots, "save_branch_snapshot") if stage == "instance" else (_lease_state, "save_delegation")
     save = getattr(owner, name)
 
     def interrupt(state, record):
@@ -724,7 +770,7 @@ class DelegationExam(OccTestBase):
         binding = self.binding(child)
         children = self.repo_state.workspace_root / CHILD_WORKTREES_DIR
         self.assertEqual(self.parent.parent, children)
-        key = sha256(_delivery.child_ref(child).encode()).hexdigest()[:16]
+        key = sha256(_records.child_ref(child).encode()).hexdigest()[:16]
         self.assertEqual(binding.child_wt, children / DELEGATION_WORKTREES_DIR / f"plan--dep-one-{key}")
         self.assertEqual(opened["child_wt"], str(binding.child_wt))
         self.assertEqual(binding.delegation_id, lease.delegation_id)
@@ -784,7 +830,7 @@ class DelegationExam(OccTestBase):
                 self.delegate(protect=() if inherited else patterns)
             self.assertEqual(denied.exception.code, "INVALID_LOCK_VALUE")
             self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
-            self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref("plan--dep-one")))
+            self.assertIsNone(_git.ref_oid(self.repo, _records.child_ref("plan--dep-one")))
             self.assertFalse(list(self.repo_state.subdir("instances").glob("*.pending")))
             self.assertFalse(list(self.repo_state.subdir("delegation_branches").glob("*.pending")))
 
@@ -812,7 +858,7 @@ class DelegationExam(OccTestBase):
             if stage == "checkout":
                 self.engine.gc(self.repo, apply=True)
                 self.assertFalse(pending.exists())
-                self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref(branch)))
+                self.assertIsNone(_git.ref_oid(self.repo, _records.child_ref(branch)))
                 self.assertEqual(self.engine.list_delegations(self.repo, "plan"), ())
                 self.assertEqual(self.repo_state.records("runs"), [])
         opened = self.delegate()
@@ -839,7 +885,7 @@ class DelegationExam(OccTestBase):
         command(self.repo, "branch", "-D", child)
         self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [])
         self.engine.abort_delegation(self.repo, branch=child)
-        self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [_delivery.child_ref(child)])
+        self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_branches"], [_records.child_ref(child)])
         self.assertEqual(self.repo_state.records("delegation_branches"), [])
         self.assertTrue(self.binding("plan").registered)
 
@@ -871,7 +917,7 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError) as redirected:
             self.delegate()
         self.assertEqual(redirected.exception.code, "BAD_STATE_PATH")
-        self.assertIsNone(_git.ref_oid(self.repo, _delivery.child_ref("plan--dep-one")))
+        self.assertIsNone(_git.ref_oid(self.repo, _records.child_ref("plan--dep-one")))
 
     def test_dirty_delegated_checkout_blocks_cow(self):
         child = self.delegate()["child_branch"]
@@ -914,7 +960,7 @@ class DelegationExam(OccTestBase):
         tip = self.change(child, "src/a")
         self.engine.abort_delegation(self.repo, branch=child)
         state = self.repo_state
-        instance = _delivery._instance_path(state, _delivery.child_ref(child))
+        instance = _snapshots._instance_path(state, _records.child_ref(child))
         snapshot = json.loads(instance.read_bytes())
         write_json(instance, {**snapshot, "instance_id": "inst_legacy"})
         self.assertIsNone(self.binding(child))
@@ -1049,7 +1095,7 @@ class DelegationExam(OccTestBase):
         state = self.repo_state
 
         def corrupt_scope(*_):
-            lease = _records.lookup(state, _delivery.child_ref(sibling))
+            lease = _records.lookup(state, _records.child_ref(sibling))
             _lease_state.save_delegation(state, replace(lease, write_scope=("SRC/**",)))
             return 0
 

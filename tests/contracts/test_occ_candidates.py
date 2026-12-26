@@ -3,7 +3,7 @@
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _delivery, _git, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _landing, _git, _jj_backend
 from contracts.ports.runner_contract import DeliverableItem, TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
@@ -29,7 +29,7 @@ class OccCandidateExam(OccTestBase):
         (src / "other").touch()
         commit_paths(self.repo, "Independent change", "src/other")
         parent = _git.head(self.repo)
-        replayed = _delivery._replay(self.repo, parent, base, tip, scope)
+        replayed = _landing._replay(self.repo, parent, base, tip, scope)
         self.assertEqual(sorted(_git.diff_paths(self.repo, parent, replayed)), paths)
 
         (src / "current").unlink()
@@ -37,7 +37,7 @@ class OccCandidateExam(OccTestBase):
         commit_paths(self.repo, "Redirect existing link", "src/current")
         self.assertEqual(_candidate_tree.audit(self.repo, run, item, attempt)["touched_paths"], paths)
         with self.assertRaises(BbxError) as denied:
-            _delivery._replay(self.repo, _git.head(self.repo), base, tip, scope)
+            _landing._replay(self.repo, _git.head(self.repo), base, tip, scope)
         self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
         self.assertIn("Protected path: src/protected.txt", denied.exception.message)
 

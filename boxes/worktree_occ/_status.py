@@ -9,7 +9,7 @@ from contracts.ports.worktree_contract import (
 from contracts.primitives.text_budget import clip_utf8
 from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_branch_name
 
-from . import _delivery as delivery, _git as g, _lease_state, _records, _review
+from . import _snapshots, _git as g, _lease_state, _records, _review
 
 
 def wait_summary(run, item, lease):
@@ -101,7 +101,7 @@ def _repository_status(repo, state):
         nonlocal total_merges
         for mtime_ns, row in state.iter_records_with_mtime(MERGES_SUBDIR):
             if "merged_child" in row:
-                delivery.receipt_child(row)
+                _snapshots.receipt_child(row)
             total_merges += 1
             rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
             yield rank, {
@@ -117,12 +117,12 @@ def _repository_status(repo, state):
     delegations = {}
     for record in state.records(DELEGATIONS_SUBDIR):
         lease = _records.decode(record)
-        children = leases.get(delivery.child_ref(lease.child_branch), ())
+        children = leases.get(_records.child_ref(lease.child_branch), ())
         delegations.setdefault(lease.parent_instance_id, []).append(asdict(_delegation_summary(
             lease, [row["state"] for row in children if row["instance_id"] == lease.child_instance_id],
         )))
     main = g.ref_oid(repo, g.MAIN_REF)
-    for snapshot in delivery.branch_snapshots(state):
+    for snapshot in _snapshots.branch_snapshots(state):
         target = snapshot.target_ref
         if snapshot.merged_verified_sha or (head := g.ref_oid(repo, target)) is None:
             continue

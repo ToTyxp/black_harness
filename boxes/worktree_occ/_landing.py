@@ -1,0 +1,357 @@
+"""Replay staged candidates and publish with a checked reference transaction."""
+
+from dataclasses import asdict
+import os
+from pathlib import Path
+
+from contracts.primitives.path_rules import fold
+from vocab import BbxError
+
+from . import _git as g, _lease_state as leases, _records, _verify
+from ._candidate_tree import audit, changes, check_tree
+from ._spec import staged_round
+from .hooks.rules import check_changes
+from ._snapshots import load_branch_snapshot, read_pins, registered_child
+
+
+def _check_instance(state, target, expected):
+    _records.require_active_branch(state, target)
+    snapshot = load_branch_snapshot(state, target)
+    if snapshot is None or snapshot.instance_id != expected:
+        raise BbxError("land", "BRANCH_INSTANCE_MISMATCH", target)
+    if snapshot.merged_verified_sha:
+        raise BbxError("land", "RUN_CLOSED", target)
+    return snapshot
+
+
+def _path_group(used, paths):
+    files = {fold(path): path for path in paths}
+    dirs = {fold(str(parent)): str(parent) for path in paths
+            for parent in Path(path).parents if parent != Path(".")}
+    for key, path in files.items():
+        if key in used and used[key][0] == "directory":
+            raise BbxError("land", "BATCH_CONFLICT", f"{path} overlaps {used[key][1]}")
+    for key, path in dirs.items():
+        if key in used and used[key] != ("directory", path):
+            raise BbxError("land", "BATCH_CONFLICT", f"{path} overlaps {used[key][1]}")
+    used.update((key, ("directory", path)) for key, path in dirs.items())
+    used.update((key, ("file", path)) for key, path in files.items())
+
+
+def _replay(repo, tip, parent, commit, scope):
+    """Replay an audited linear candidate. Only a merge creates a new tree to audit."""
+    if tip == parent:
+        return commit
+    merged = g.merge_tree(repo, f"--merge-base={parent}", tip, commit, replay=True)
+    if merged.returncode == 1:
+        raise BbxError("land", "BATCH_CONFLICT", os.fsdecode(merged.stderr).strip() or
+                       f"Replay of {commit} conflicts with {tip}")
+    if merged.returncode:
+        raise BbxError("git", "GIT_FAILED", os.fsdecode(merged.stderr).strip() or "merge-tree",
+                       exit_code=merged.returncode)
+    tree = os.fsdecode(merged.stdout).splitlines()[0]
+    try:
+        check_changes(changes(repo, tip, tree), scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs),
+                      tree_oid=tree)
+        check_tree(repo, tree)
+    except ValueError as exc:
+        raise BbxError("land", "GIT_FENCE_DENY", str(exc)) from exc
+    raw = g.output(repo, "cat-file", "commit", commit)
+    headers, _, message = raw.partition(b"\n\n")
+    fields = dict(row.split(b" ", 1) for row in headers.splitlines() if not row.startswith(b" "))
+    author, ident = fields[b"author"].rsplit(b" <", 1)
+    email, date = ident.rsplit(b"> ", 1)
+    env = {"GIT_AUTHOR_NAME": os.fsdecode(author), "GIT_AUTHOR_EMAIL": os.fsdecode(email),
+           "GIT_AUTHOR_DATE": os.fsdecode(date), "GIT_COMMITTER_NAME": g.IDENTITY_CONFIG["user.name"],
+           "GIT_COMMITTER_EMAIL": g.IDENTITY_CONFIG["user.email"],
+           "GIT_COMMITTER_DATE": os.fsdecode(fields[b"committer"].rsplit(b"> ", 1)[1])}
+    encoding = os.fsdecode(fields.get(b"encoding", b"UTF-8"))
+    return g.line(repo, "-c", f"i18n.commitEncoding={encoding}", "commit-tree",
+                  "--no-gpg-sign", tree, "-p", tip, input=message, env=env)
+
+
+def _staged_attempt(run, sid):
+    item = run["slices"][sid]
+    if item.get("lease", {}).get("state") == "ABSORBED":
+        return item["rounds"][-1]
+    try:
+        return staged_round(item)
+    except StopIteration as exc:
+        raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid) from exc
+
+
+def _shared_commands(shared, path_commands):
+    return {cmd for path in shared for cmd in path_commands.get(fold(path), ())}
+
+
+def _shared_failure(repo, tip, commands):
+    for cmd in sorted(commands):
+        result = _verify.verify(repo, tip, cmd)
+        if not result.ok:
+            return {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": asdict(result)}
+    return None
+
+
+def _prepare(repo, run, current, *, handoff):
+    replay_shared = set()
+    while True:
+        prepared, discovered = _prepare_pass(repo, run, current, handoff=handoff, replay_shared=replay_shared)
+        if prepared is not None:
+            return prepared
+        replay_shared.update(discovered)
+
+
+def _candidate(repo, run, sid, tip):
+    pinned = run["slices"][sid]["staged_oid"]
+    ref = g.staged_ref(run["run_id"], sid)
+    if g.ref_oid(repo, ref) != pinned:
+        raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
+    attempt = _staged_attempt(run, sid)
+    item = run["slices"][sid]
+    if (attempt.get("pinned_oid") != pinned or attempt.get("full_commits") != [pinned]
+            or attempt.get("base_sha") != item["base_sha"] or not attempt.get("ok")):
+        raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
+    if recovery := item.get("recovery"):
+        read_pins(repo, tip, recovery["read_pins"])
+    paths = set(audit(repo, run, item, attempt)["touched_paths"])
+    scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
+    return ref, pinned, item, paths, scope, cmd
+
+
+def _replay_candidate(repo, tip, used, item, paths, pinned, scope):
+    candidate_paths = dict(used)
+    _path_group(candidate_paths, paths)
+    return _replay(repo, tip, item["base_sha"], pinned, scope), candidate_paths
+
+
+def _check_shared(repo, candidate, paths, path_commands, cmd, replay_shared):
+    overlapping = {path for path in paths if fold(path) in path_commands}
+    if not replay_shared:
+        return overlapping, None, None
+    # Text conflicts can hide shared paths until the next replay.
+    discovered = {fold(path) for path in overlapping} - replay_shared
+    if discovered:
+        return overlapping, discovered, None
+    commands = _shared_commands(replay_shared, path_commands)
+    if replay_shared.intersection(map(fold, paths)):
+        commands.add(cmd)
+    return overlapping, None, _shared_failure(repo, candidate, commands)
+
+
+def _prepare_pass(repo, run, current, *, handoff, replay_shared):
+    base = run["base_sha"]
+    prior = run.get("partial_landed") or {}
+    if not g.ancestor(repo, prior.get("landed_oid", base), current):
+        raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
+    heads = dict(prior.get("slice_heads", {}))
+    commit_map = list(prior.get("commit_map", []))
+    pending = [sid for sid in run["planned_slices"] if sid not in heads and (
+        not run["slices"][sid]["staged_oid"] or run["slices"][sid].get("pending_rebase")
+    )]
+    if pending and not handoff:
+        raise BbxError("land", "SLICES_NOT_STAGED", ", ".join(pending))
+    used, path_commands, checks, conflicts, diagnostics = {}, {}, [], [], {}
+    shared = set(prior.get("shared_paths_merged", []))
+    if base != current:
+        _path_group(used, {path for path, _, _ in changes(repo, base, current)})
+    for row in commit_map:
+        cmd = _staged_attempt(run, row["slice_id"])["spec"]["verify_cmd"]
+        source = row["source_oid"]
+        for path, _, _ in changes(repo, source + "^", source):
+            path_commands.setdefault(fold(path), set()).add(cmd)
+    tip = current
+    for sid in run["planned_slices"]:
+        if sid in heads or sid in pending:
+            continue
+        ref, pinned, item, paths, scope, cmd = _candidate(repo, run, sid, tip)
+        try:
+            candidate, candidate_paths = _replay_candidate(repo, tip, used, item, paths, pinned, scope)
+        except BbxError as exc:
+            if not handoff or exc.code != "BATCH_CONFLICT":
+                raise
+            conflicts.append(sid)
+            continue
+        overlapping, discovered, failure = _check_shared(repo, candidate, paths, path_commands, cmd, replay_shared)
+        if discovered:
+            return None, discovered
+        if failure:
+            conflicts.append(sid)
+            diagnostics[sid] = failure
+            continue
+        # Publish the mapping only after all shared checks pass.
+        tip, used = candidate, candidate_paths
+        heads[sid] = tip
+        commit_map.append({"slice_id": sid, "source_oid": pinned, "landed_oid": candidate})
+        checks.append([ref, pinned])
+        shared.update(overlapping)
+        for path in paths:
+            path_commands.setdefault(fold(path), set()).add(cmd)
+    partial = bool(pending or conflicts)
+    advanced = tip != current
+    if advanced and "request" in run:
+        commands = {_staged_attempt(run, sid)["spec"]["verify_cmd"] for sid in heads
+                    if sid not in prior.get("slice_heads", {})}
+        if failure := _shared_failure(repo, tip, commands):
+            result = failure["verify"]
+            raise BbxError("land", result["reason"], result["output_tail"])
+    elif advanced and shared and not replay_shared:
+        if failure := _shared_failure(repo, tip, _shared_commands(shared, path_commands)):
+            if handoff:
+                return None, {fold(path) for path in shared}
+            result = failure["verify"]
+            raise BbxError("land", failure["code"], f"{result['command']}: {result['reason']}\n{result['output_tail']}")
+    return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,
+            "mode": "handoff" if handoff else "full", "commit_map": commit_map, "slice_heads": heads,
+            "shared_paths_merged": sorted(shared), "partial": partial, "advanced": advanced,
+            "pending_slices": pending, "conflicted_slices": conflicts, "staged_checks": checks,
+            **({"conflict_diagnostics": diagnostics} if diagnostics else {})}, None
+
+
+def prepared_ref(run):
+    return f"{g.REF_ROOT}/prepared/{run['run_id']}"
+
+
+def prepared_oid(run):
+    last = run["landed"] or run.get("partial_landed") or {}
+    return run.get("prepared_oid") or last.get("landed_oid")
+
+
+def _clear_prepared(repo, run):
+    ref, oid = prepared_ref(run), prepared_oid(run)
+    if oid and g.ref_oid(repo, ref) == oid:
+        g.git(repo, "update-ref", "--no-deref", "-d", ref, oid)
+
+
+def reconcile_landing(repo, state, run):
+    """Return true for a published WAL entry. Cancel only a provably unpublished checkout."""
+    pending = run["pending_landing"]
+    target, landed = run["target_ref"], pending["landed_oid"]
+    prior = (run.get("partial_landed") or {}).get("landed_oid")
+    anchor = g.ref_oid(repo, prepared_ref(run))
+    if (pending["target_ref"] != target or run["prepared_oid"] != landed
+            or anchor not in (None, landed, prior)):
+        raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
+    checkout = registered_child(repo, state, target)
+    if not checkout or str(checkout) != run["child_wt"]:
+        raise BbxError("lease", "WORKTREE_MISMATCH", target)
+    tip = g.ref_oid(repo, target)
+    if not tip or not g.ancestor(repo, pending["current_tip"], tip):
+        raise BbxError("lease", "BRANCH_CAS_FAILED", target)
+    if anchor and anchor == prior and prior != landed:
+        g.git(repo, "update-ref", "--no-deref", "-d", prepared_ref(run), prior)
+    if g.ancestor(repo, landed, tip):
+        g.needs_checkout_update(checkout, target, tip, tip, recovering=False)
+        return True
+    g.restore_checkout(repo, checkout, target, tip, landed if tip == pending["current_tip"] else tip)
+    _clear_prepared(repo, run)
+    run["pending_landing"] = None
+    run.pop("prepared_oid")
+    run.pop("publication_leases", None)
+    leases.save_run(state, run)
+    return False
+
+
+def _finish_landing(repo, state, run, prepared):
+    if prepared.get("partial"):
+        run["partial_landed"] = prepared
+    else:
+        run.update(landed=prepared, partial_landed=None)
+    run["pending_landing"] = None
+    run.pop("prepared_oid", None)
+    run.pop("publication_leases", None)
+    leases.save_run(state, run)
+    _clear_prepared(repo, run)
+
+
+def _check_landing_protection(repo, run, prepared, protect):
+    if not protect:
+        return
+    prior_count = len((run.get("partial_landed") or {}).get("commit_map", ()))
+    for row in prepared["commit_map"][prior_count:]:
+        for oid in dict.fromkeys((row["source_oid"], row["landed_oid"])):
+            try:
+                check_changes(changes(repo, oid + "^", oid), {"allowed": ("**",), "protected": protect},
+                              lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=oid)
+            except ValueError as exc:
+                raise BbxError("land", "GIT_FENCE_DENY",
+                               f"{exc}. Redispatch slice {row['slice_id']} with current protection.") from exc
+
+
+def land(repo, state, run_id, *, handoff=False):
+    for _ in range(3):
+        with state.policy_lock(), state.run_lock(run_id):
+            run = state.run(run_id)
+            _records.require_active_branch(state, run["target_ref"], run=run)
+            leases.require_manual_publication(run)
+            if run["landed"] is not None:
+                _clear_prepared(repo, run)
+                return run["landed"]
+            if run.get("merged_verified_sha"):
+                raise BbxError("land", "RUN_CLOSED", run_id)
+            leases.check_publication(state, run)
+            target = run["target_ref"]
+            prepared = run["pending_landing"]
+            if prepared:
+                handoff = prepared.get("mode") == "handoff"
+                if "request" in run:
+                    if reconcile_landing(repo, state, run):
+                        _finish_landing(repo, state, run, prepared)
+                        return prepared
+                    prepared = None
+            snapshot = _check_instance(state, target, run["instance_id"])
+            if "request" in run and snapshot.contract_version != run["contract_version"]:
+                raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", run_id)
+            protect = snapshot.contract.protect
+            current = g.ref_oid(repo, target)
+            if current is None:
+                raise BbxError("land", "TARGET_BRANCH_MISSING", target)
+            if prepared and g.ancestor(repo, prepared["landed_oid"], current):
+                _finish_landing(repo, state, run, prepared)
+                return prepared
+
+        # Replay and shared verify commands consume a snapshot without holding any locks.
+        recovering = prepared is not None and prepared["current_tip"] == current
+        if not recovering:
+            prepared = _prepare(repo, run, current, handoff=handoff)
+        _check_landing_protection(repo, run, prepared, protect)
+
+        def record():
+            _clear_prepared(repo, run)
+            run["publication_leases"] = [asdict(row) for sid, row in reservations.items()
+                                         if sid in prepared["slice_heads"]]
+            run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
+            leases.save_run(state, run)
+            g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
+
+        try:
+            with state.policy_lock(), state.run_lock(run_id):
+                # Never replace concurrent staging, recovery or another landing with the old snapshot.
+                if state.run(run_id) != run:
+                    continue
+                reservations = leases.check_publication(state, run)
+                latest = _check_instance(state, target, run["instance_id"])
+                if latest.contract.protect != protect or latest.contract_version != snapshot.contract_version:
+                    continue
+                if g.ref_oid(repo, target) != current:
+                    raise BbxError("land", "BRANCH_CAS_FAILED", target)
+                if prepared["landed_oid"] is None:
+                    if run["pending_landing"] is not None:
+                        _clear_prepared(repo, run)
+                        run.pop("prepared_oid", None)
+                        run["pending_landing"] = None
+                        run.pop("publication_leases", None)
+                        leases.save_run(state, run)
+                    _clear_prepared(repo, run)
+                    return prepared
+                checks = prepared.get("staged_checks")
+                if checks is None:
+                    checks = [(g.staged_ref(run_id, sid), item["staged_oid"])
+                              for sid, item in run["slices"].items()]
+                g.advance(repo, target, current, prepared["landed_oid"], verify=checks, recovering=recovering,
+                          record=None if recovering else record)
+                _finish_landing(repo, state, run, prepared)
+                return prepared
+        except BbxError as exc:
+            if exc.code != "BRANCH_CAS_FAILED" or g.ref_oid(repo, target) == current:
+                raise
+    raise BbxError("land", "BRANCH_CAS_FAILED", target)

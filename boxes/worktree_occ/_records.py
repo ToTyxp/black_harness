@@ -91,7 +91,10 @@ def decode(record):
 
 
 def delegation_path(state, key, *, create=False):
-    return state.subdir(DELEGATIONS_SUBDIR, create=create) / f"{parse_slice_id(key)}.json"
+    key = parse_slice_id(key)
+    if create:
+        return state.subdir(DELEGATIONS_SUBDIR, create=True) / f"{key}.json"
+    return state.record_path(DELEGATIONS_SUBDIR, key)
 
 
 def for_parent(state, target):

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git, _records
+from boxes.worktree_occ import _snapshots, _git, _records
 from boxes.worktree_occ._state import State, write_json
 from contracts.ports.worktree_contract import (
     STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT, BranchContract,
@@ -44,9 +44,9 @@ class OccBranchBindingExam(OccTestBase):
         target = child.target_ref
         branch = target.removeprefix("refs/heads/")
         state = self.repo_state
-        path = _delivery._instance_path(state, target)
+        path = _snapshots._instance_path(state, target)
         write_json(path, {"target_ref": target, "instance_id": child.instance_id})
-        legacy = _delivery.load_branch_snapshot(state, target)
+        legacy = _snapshots.load_branch_snapshot(state, target)
         self.assertFalse(legacy.contract.configured)
         self.assertEqual(legacy.contract_version, 1)
         with engine.open_branch_review(self.repo, "delivery") as review:
@@ -67,13 +67,13 @@ class OccBranchBindingExam(OccTestBase):
 
         with patch.object(State, "policy_lock", restore_ref_before_lock):
             self.assertEqual(engine.gc(self.repo, apply=True)["removed_branches"], [])
-        self.assertEqual(_delivery.load_branch_snapshot(state, target), legacy)
+        self.assertEqual(_snapshots.load_branch_snapshot(state, target), legacy)
         command(self.repo, "branch", "-D", branch)
 
         @contextmanager
         def replace_snapshot_before_lock(locked_state):
             with original_lock(locked_state):
-                _delivery.save_branch_snapshot(state, replace(legacy, instance_id="inst_replacement"))
+                _snapshots.save_branch_snapshot(state, replace(legacy, instance_id="inst_replacement"))
                 yield
 
         with patch.object(State, "policy_lock", replace_snapshot_before_lock):
@@ -84,12 +84,12 @@ class OccBranchBindingExam(OccTestBase):
     def test_child_ref_prefixes_slugs_and_rejects_non_feature_refs(self):
         for branch in ("delivery", "feat/delivery", "refs/heads/feat/delivery"):
             with self.subTest(branch=branch):
-                self.assertEqual(_delivery.child_ref(branch), "refs/heads/feat/delivery")
+                self.assertEqual(_records.child_ref(branch), "refs/heads/feat/delivery")
         for branch, code in (("main", "MAIN_BRANCH_DENY"), ("MAIN", "MAIN_BRANCH_DENY"),
                              ("refs/heads/main", "MAIN_BRANCH_DENY"), ("HEAD", "BAD_BRANCH"),
                              ("bugfix/x", "BAD_CHILD_BRANCH"), ("refs/heads/delivery", "BAD_CHILD_BRANCH")):
             with self.subTest(branch=branch), self.assertRaises(BbxError) as err:
-                _delivery.child_ref(branch)
+                _records.child_ref(branch)
             self.assertEqual(err.exception.code, code)
 
     def test_resolve_child_worktree_requires_the_managed_registration(self):

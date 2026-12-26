@@ -5,6 +5,8 @@ from io import BytesIO
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 from typing import NamedTuple
 
@@ -12,8 +14,9 @@ from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
 from contracts.primitives.source_metrics import hotspot_paths
 from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path
 from vocab import MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
+from vocab.protocol import WORKSPACE_ID_FILE
 
-from ._state import State
+from ._state import State, directory
 
 REF_ROOT = "refs/bbx/v10"
 _WORKER_PATHS = (".", ":(top,exclude).task-tmp", ":(top,exclude).jj")
@@ -88,6 +91,12 @@ def ancestor(repo, older, newer):
     return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
 
+def merge_tree(repo, *args, replay=False):
+    config = ("-c", "merge.renormalize=false") if replay else ()
+    return git(repo, *config, "-c", "diff.algorithm=histogram", "merge-tree", "--write-tree", "--no-messages",
+               *args, check=False)
+
+
 def diff_paths(repo, *revisions):
     """Count a rename at both endpoints, including paths with embedded newlines."""
     names = output(repo, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
@@ -104,11 +113,31 @@ def worktrees(repo):
                                 os.fsdecode(fields.get(b"branch", b"")), b"locked" in fields)
 
 
+def _workspace_id(common):
+    path = directory(common / "bbx") / WORKSPACE_ID_FILE
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return sha256(os.fsencode(common)).hexdigest()[:16]
+    except OSError as exc:
+        raise BbxError("state", "BAD_STATE_RECORD", str(path)) from exc
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("Expected regular workspace identifier")
+            value = stream.read(66).removesuffix(b"\n")
+            if not re.fullmatch(rb"[A-Za-z0-9_-]{16,64}", value):
+                raise ValueError("Invalid workspace identifier")
+            return value.decode("ascii")
+    except (OSError, ValueError) as exc:
+        raise BbxError("state", "BAD_STATE_RECORD", str(path)) from exc
+
+
 def repository(repo):
     repo = resolve_canonical_path(repo)
     common = resolve_canonical_path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     primary = next(worktrees(repo)).path
-    suffix = sha256(os.fsencode(common)).hexdigest()[:16]
+    suffix = _workspace_id(common)
     return primary, State(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{suffix}")
 
 

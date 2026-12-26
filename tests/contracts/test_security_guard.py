@@ -1184,7 +1184,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             (["src/ui.py", "src2/a"], "outside_allow"), (["**"], "outside_allow"),
             (["test_*.py"], "outside_allow"), ([], "outside_allow"),
             (["src/FROZEN.py"], "protect"), (["src/locked.py"], "protect"),
-            (["src/ui/**"], None),
+            (["src/[locale]/**"], "outside_allow"), (["src/ui/**"], None),
         ):
             batch = [
                 {"slice_id": "one", "scope": {"allowed": ["src/ui.py"]}},

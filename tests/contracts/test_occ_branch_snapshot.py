@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git, _jj_backend
+from boxes.worktree_occ import _journals, _landing, _records, _snapshots, _git, _jj_backend
 from boxes.worktree_occ._state import State, file_lock, write_json
 from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete
@@ -41,7 +41,7 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(frozen.max_parallel, 2)
         engine.merge_branch(self.repo, "leaf", self.base)
         for snapshot in (parent, child):
-            path = _delivery._instance_path(state, snapshot.target_ref)
+            path = _snapshots._instance_path(state, snapshot.target_ref)
             stored = LegacyContract(**json.loads(path.read_bytes())["contract"])
             self.assertEqual(stored.base_ref, snapshot.contract.base_ref)
             self.assertEqual(stored.goal, frozen.goal)
@@ -100,7 +100,7 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(engine.open_leases(self.repo, "plan"), ())
         status = engine.status(self.repo)
         self.assertEqual((status["total_runs"], status["runs"]), (0, []))
-        self.assertEqual(_delivery._branch_runs(self.repo_state, parent.target_ref), {})
+        self.assertEqual(_journals._branch_runs(self.repo_state, parent.target_ref), {})
         rows = {row["branch"]: row for row in status["branches"]}
         self.assertEqual(rows[child]["delegation_state"], "ACTIVE")
         self.assertNotIn("delegation_id", rows["feat/plan"])
@@ -214,13 +214,13 @@ class OccBranchSnapshotExam(OccTestBase):
         parent = engine.branch_configure(self.repo, "plan", BranchContract())
         state = self.repo_state
         for branch in ("feat/plan--dep-update", "feat/plan--DEP-other"):
-            target = _delivery.child_ref(branch)
+            target = _records.child_ref(branch)
             command(self.repo, "branch", branch, parent.target_ref)
-            path = state.subdir("instances") / _delivery._instance_path(state, target).name
+            path = state.subdir("instances") / _snapshots._instance_path(state, target).name
             record = {"target_ref": target, "instance_id": "inst_legacy", "contract_version": 2,
                       "contract": {"base_ref": parent.target_ref, "goal": "Update", "gate": "true"}}
             write_json(path, record)
-            self.assertIsNone(_delivery.load_branch_snapshot(state, target))
+            self.assertIsNone(_snapshots.load_branch_snapshot(state, target))
             with self.assertRaises(BbxError) as damaged:
                 engine.status(self.repo)
             self.assertEqual(damaged.exception.code, "BAD_BRANCH_SNAPSHOT")
@@ -297,7 +297,7 @@ class OccBranchSnapshotExam(OccTestBase):
 
         stack = []
         acquisitions = set()
-        ranks = {"policy_lock": 0, "run_lock": 1, "slice_lock": 2}
+        ranks = {"policy_lock": 0, "run_lock": 1, "slice_lock": 2, "instance_jj_lock": 3}
 
         def trace(name):
             original = getattr(State, name)
@@ -318,7 +318,10 @@ class OccBranchSnapshotExam(OccTestBase):
         create_workspace = _jj_backend._create_workspace
 
         def create_locked(*args, **kwargs):
-            self.assertEqual(stack, ["policy_lock", "run_lock", "slice_lock"])
+            expected = ["slice_lock", "instance_jj_lock"]
+            if args[3]["generation"] > 1:
+                expected = ["policy_lock", "run_lock", *expected]
+            self.assertEqual(stack, expected)
             return create_workspace(*args, **kwargs)
 
         def assert_unlocked():
@@ -344,10 +347,12 @@ class OccBranchSnapshotExam(OccTestBase):
         with (patch.object(State, "policy_lock", trace("policy_lock")),
               patch.object(State, "run_lock", trace("run_lock")),
               patch.object(State, "slice_lock", trace("slice_lock")),
+              patch.object(State, "instance_jj_lock", trace("instance_jj_lock")),
               patch.object(_jj_backend, "_create_workspace", side_effect=create_locked),
               self.verifier(side_effect=verify) as checks):
             self.init(engine, "one")
-            self.assertIn(("policy_lock", "run_lock"), acquisitions)
+            self.assertIn(("slice_lock", "instance_jj_lock"), acquisitions)
+            self.assertIn(("policy_lock", "run_lock", "slice_lock"), acquisitions)
             acquisitions.clear()
             engine.update_spec(self.repo, "batch", "one", patch={"intent": "Edit one"})
             engine.recast_slice(self.repo, "batch", "one")
@@ -432,7 +437,7 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(run["slices"]["late"]["spec"]["contract_version"], original.contract_version)
         self.run_and_stage(engine, "late")
         updated = replace(contract, protect=("src/late.txt",))
-        prepare = _delivery._prepare
+        prepare = _landing._prepare
 
         def upsert_during_prepare(*args, **kwargs):
             snapshot = engine.branch_configure(self.repo, "delivery", updated)
@@ -440,7 +445,7 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertEqual(snapshot.contract_version, 2)
             return prepare(*args, **kwargs)
 
-        with (patch.object(_delivery, "_prepare", side_effect=upsert_during_prepare),
+        with (patch.object(_landing, "_prepare", side_effect=upsert_during_prepare),
               self.assertRaises(BbxError) as rejected):
             engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")

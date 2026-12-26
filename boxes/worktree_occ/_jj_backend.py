@@ -1,5 +1,6 @@
 """Branch-local colocated jj graphs and generation-bound draft workspaces."""
 
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import re
@@ -121,15 +122,32 @@ def _operation(graph):
     return _jj(graph, "--ignore-working-copy", "op", "log", "--no-graph", "-n1", "-T", "id")
 
 
-def _require_operation(graph, journal):
-    # All graph writers hold policy_lock. Reject changes made outside that lock.
-    expected_op_id = (read_json(journal) or {}).get("expected_op_id")
-    if not expected_op_id or _operation(graph) != expected_op_id:
+def _require_operation(graph, journal, *, recover=True):
+    record = read_json(journal) or {}
+    expected = record.get("expected_op_id")
+    pending = record.get("pending_op")
+    current = _operation(graph)
+    if not expected or not current:
         raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
+    if pending is None and current == expected:
+        return current
+    if (not isinstance(pending, dict) or pending.get("parent_op_id") != expected
+            or not isinstance(pending.get("args"), list) or not pending["args"]
+            or not all(isinstance(arg, str) for arg in pending["args"])):
+        raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
+    if current != expected:
+        chain = _jj(graph, "--ignore-working-copy", "op", "log", "--no-graph", "-n2",
+                    "-T", 'id ++ "\\n"').splitlines()
+        if chain != [current, expected]:
+            raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
+    if recover:
+        write_json(journal, {"expected_op_id": current})
+    return current
 
 
 def _mutate(graph, journal, *args):
-    _require_operation(graph, journal)
+    before = _require_operation(graph, journal)
+    write_json(journal, {"expected_op_id": before, "pending_op": {"parent_op_id": before, "args": list(args)}})
     _jj(graph, *args)
     write_json(journal, {"expected_op_id": _operation(graph)})
 
@@ -138,25 +156,69 @@ def _journal(state, run, *, create=False):
     return state.subdir(JJ_SUBDIR, create=create) / f"{run['instance_id']}.json"
 
 
+def _owns_creation(run, item, expected):
+    if run.get("merged_verified_sha") or item["generation"] != expected["generation"]:
+        return False
+    if "request" not in run:
+        return True
+    row = item.get("lease")
+    if (not row or row["state"] != "ACTIVE" or row["generation"] != item["generation"]
+            or row["lease_id"] != expected["lease"]["lease_id"]
+            or not item.get("claimed") or row["job_pid"] != os.getpid()):
+        return False
+    leases.require_owner(run, item, expected["lease"]["lease_id"])
+    return True
+
+
 def create_worker(repo, state, run, item, fence, *, rebuilding=False):
     started = monotonic()
     if rebuilding:
-        # Rebuild holds the slice transaction across forget and add.
+        # Rebuild already owns the complete transaction, including the graph lock.
         return _create_workspace(repo, state, run, item, fence, started, 0)
     run_id, sid = run["run_id"], item["slice_id"]
+    identity = run["instance_id"]
     with state.slice_transaction(run_id, sid, blocking=True):
-        lock_ms = (monotonic() - started) * 1000
         current = state.run(run_id)
-        if _records.instance(state, current["target_ref"]) != current["instance_id"]:
+        if current["instance_id"] != identity or _records.instance(state, current["target_ref"]) != identity:
             raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", current["target_ref"])
         draft = current["slices"][sid]
-        return prepare_worker(repo, state, current, draft, fence, started, lock_ms)
+        if not _owns_creation(current, draft, item):
+            return None
+        if draft["ready"]:
+            return draft["workspace_timing"]
+        # The durable not-ready record binds this creation to its generation.
+        _records.require_active_branch(state, current["target_ref"], run=current)
+
+    with state.slice_lock(run_id, sid, blocking=True), state.instance_jj_lock(identity):
+        # Cancellation can win the gap between transactions.
+        latest = state.run(run_id)
+        candidate = latest["slices"][sid]
+        if latest["instance_id"] != identity or not _owns_creation(latest, candidate, draft):
+            return None
+        if candidate["ready"]:
+            return candidate["workspace_timing"]
+        timing = _create_workspace(repo, state, current, draft, fence, started, (monotonic() - started) * 1000)
+
+    with state.slice_transaction(run_id, sid, blocking=True):
+        latest = state.run(run_id)
+        candidate = latest["slices"][sid]
+        if (latest["instance_id"] != identity or not _owns_creation(latest, candidate, draft)
+                or _records.instance(state, current["target_ref"]) != identity):
+            # Never remove a replacement which has already claimed the same path.
+            if not candidate["ready"]:
+                remove_worker(state, current, draft, fence)
+            return None
+        if not candidate["ready"]:
+            candidate.update(ready=True, workspace_timing=timing)
+            leases.save_run(state, latest)
+        return candidate["workspace_timing"]
 
 
-def prepare_worker(repo, state, run, item, fence, started=None, lock_ms=0):
-    """Caller holds the slice transaction for both creation and readiness publication."""
+def prepare_worker(repo, state, run, item, fence):
+    """Manual escalation recovery already holds the slice transaction."""
     if not item["ready"]:
-        timing = _create_workspace(repo, state, run, item, fence, started if started is not None else monotonic(), lock_ms)
+        with state.instance_jj_lock(run["instance_id"]):
+            timing = _create_workspace(repo, state, run, item, fence, monotonic(), 0)
         item.update(ready=True, workspace_timing=timing)
         leases.save_run(state, run)
     return item["workspace_timing"]
@@ -204,10 +266,10 @@ def _workspace_names(graph):
     return set(_jj(graph, "--ignore-working-copy", "workspace", "list", "-T", 'name ++ "\\n"').splitlines())
 
 
-def forget(state, run, item, fence):
+def _forget(state, run, item, fence):
     graph = _graph(state, run)
     name = workspace_name(run, item)
-    # Rebuild and collection both hold the slice transaction.
+    # All callers hold the graph lock.
     _check_store(graph, fence)
     if name in _workspace_names(graph):
         _mutate(graph, _journal(state, run), "--ignore-working-copy", "workspace", "forget", name)
@@ -216,17 +278,22 @@ def forget(state, run, item, fence):
 def rebuild(repo, state, run, item, pending, fence):
     """Archive the previous draft once, including undeclared files, before changing generation."""
     require_version()
+    with state.instance_jj_lock(run["instance_id"]):
+        return _rebuild(repo, state, run, item, pending, fence)
+
+
+def _rebuild(repo, state, run, item, pending, fence):
     path = validate_worker_directory(state, run, item)
     if pending["archive"]:
         archive = Path(pending["archive"])
         if archive.parent != path.parent or not archive.name.startswith(".recast-"):
             raise BbxError("recast", "WORKER_PATH_DENY", str(archive))
         if not directory(archive).exists():
-            forget(state, run, item, fence)
+            _forget(state, run, item, fence)
             path.rename(archive)
             sync_directory(path.parent)
     else:
-        forget(state, run, item, fence)
+        _forget(state, run, item, fence)
     replacement = {**item, "generation": item["generation"] + 1,
                    "base_sha": pending.get("target_tip", item["base_sha"])}
     replacement["workspace_generation"] = replacement["generation"]
@@ -237,12 +304,12 @@ def rebuild(repo, state, run, item, pending, fence):
 
 def remove_worker(state, run, item, fence):
     path = validate_worker_directory(state, run, item)
-    forget(state, run, item, fence)
-    rmtree_owned(path)
+    with state.instance_jj_lock(run["instance_id"]):
+        _forget(state, run, item, fence)
+        rmtree_owned(path)
 
 
 def collect_graph(state, runs, fence, inventory, *, eligible, apply):
-    """Collect the shared store and its operation journal while holding policy_lock."""
     owner = runs[0]
     identity = owner["instance_id"]
     if not identity or Path(identity).name != identity or identity in (".", ".."):
@@ -253,9 +320,16 @@ def collect_graph(state, runs, fence, inventory, *, eligible, apply):
         raise BbxError("gc", "WORKER_PATH_DENY", str(graph))
     if not directory(graph).exists() and not journal.exists():
         return
+    lock = state.instance_jj_lock(identity) if eligible and apply else nullcontext()
+    with lock:
+        _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply)
+
+
+def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply):
+    identity = runs[0]["instance_id"]
     if eligible and graph.exists():
         _check_store(graph, fence)
-        _require_operation(graph, journal)
+        _require_operation(graph, journal, recover=apply)
         paths = {graph}
         names = {"default"}
         for run in runs:

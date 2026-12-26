@@ -9,7 +9,7 @@ from contracts.primitives.json_strict import dumps_strict
 from contracts.ports.runner_contract import TurnResult, runner_authority_for
 from vocab import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE, BbxError
 
-from . import _budget, _candidate_tree as candidate, _delivery, _jj_backend as jj, _git as g, _verify
+from . import _budget, _candidate_tree as candidate, _landing, _jj_backend as jj, _git as g, _verify
 from . import _stage, _worker, _records, _lease_state as leases
 from ._spec import item_for, latest, missing_spec, require_open, slice_base
 from ._state import State, directory, write_bytes_atomic
@@ -180,7 +180,7 @@ class SliceRounds:
         if not reverify:
             attempt["runner_authority"] = runner_authority_for(self.config_dir)
             policy = _worker_policy(request, run, item)
-            snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+            snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
             budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts, snapshot.contract)
             if request.lease_id:
                 row = leases.require_owner(run, item, request.lease_id)
@@ -386,7 +386,7 @@ class SliceRounds:
                 else:
                     if not reverify and not item["ready"] and item.get("lease", {}).get("state") == "ESCALATED":
                         leases.require_owner(run, item, item["lease"]["lease_id"], "ESCALATED")
-                        _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+                        _landing._check_instance(state, run["target_ref"], run["instance_id"])
                         jj.prepare_worker(repo, state, run, item, self.fence)
                     leases.prepare_manual(run, item)
             item = item_for(run, sid)

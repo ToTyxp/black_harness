@@ -227,7 +227,10 @@ def check_publication(state, run):
             raise BbxError("lease", "LEASE_REQUIRED", sid)
         scope = attempt["spec"]["scope"]["allowed"]
         _records.require_active_branch(state, run["target_ref"], run=run, scope=scope)
-        check_scope(scope, occupied)
+        compiled = check_scope(scope, occupied)
+        # Recovered tickets retain exclusive ownership. Ordinary batches support shared replay.
+        if "recovery" in item:
+            occupied.append(compiled)
         reservations[sid] = ScopeLease(
             attempt["lease_id"], run["run_id"], short_branch_name(run["target_ref"]),
             run["instance_id"], run["run_id"], sid, item["generation"], "SUBMITTED", tuple(scope),

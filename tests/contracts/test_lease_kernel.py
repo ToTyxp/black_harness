@@ -9,7 +9,7 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import (
-    WorktreeOccEngine, _budget, _candidate_tree, _delivery, _git, _jj_backend, _lease_state, _state,
+    WorktreeOccEngine, _budget, _candidate_tree, _landing, _git, _jj_backend, _lease_state, _state,
 )
 from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import (
@@ -1091,13 +1091,13 @@ class LeaseRecoveryExam(LeaseKernelBase):
         original = self.job(key)
         (self.child / "base.txt").write_text("target\n")
         commit_paths(self.child, "Concurrent change", "base.txt")
-        replay = _delivery._replay
+        replay = _landing._replay
 
         def advance_before_replay(*args):
             command(self.child, "commit", "--allow-empty", "-m", "New tip")
             return replay(*args)
 
-        with patch.object(_delivery, "_replay", side_effect=advance_before_replay):
+        with patch.object(_landing, "_replay", side_effect=advance_before_replay):
             self.check_error("BRANCH_CAS_FAILED", self.wait, key)
         self.assertEqual(self.engine.open_leases(self.repo, "delivery")[0].state, "SUBMITTED")
         conflict = self.wait(key)

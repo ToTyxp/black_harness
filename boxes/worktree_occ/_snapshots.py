@@ -1,0 +1,337 @@
+"""Branch snapshot storage and managed child worktrees."""
+
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import asdict
+from hashlib import sha256
+import os
+from uuid import uuid4
+
+from contracts.ports.worktree_contract import (
+    DEFAULT_COORDINATOR, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, MergedChildRecord, ReadPin,
+)
+from contracts.primitives.path_rules import repo_path
+from vocab import (
+    BbxError, CHILD_WORKTREES_DIR, DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, INSTANCES_SUBDIR,
+    is_ordinary_branch, short_branch_name,
+)
+
+from . import _git as g, _records
+from ._records import _DELEGATION_FIELDS, instance_path as _instance_path
+from ._state import directory, read_json, scan, sync_directory, write_json
+
+
+_REVIEW_EVIDENCE_FIELDS = (
+    "gate_only_refresh", "frozen_objective_reviewed", "plan_sha256", "base_ref",
+    "prior_reviewed_sha", "review_mode", "merged_child_count",
+)
+_REVIEW_BINDING = ("reviewed_sha", "main_base_sha", "contract_version")
+_CHILD_EVIDENCE_FIELDS = ("changed_files", "merge_parents")
+_RETIRED_REVIEW_EVIDENCE_FIELDS = {
+    "parent_instance_id": (str, type(None)),
+    "parent_contract_version": (int, type(None)),
+    "parent_plan_sha256": (str, type(None)),
+}
+_RETIRED_MERGED_CHILD_FIELDS = {
+    **_RETIRED_REVIEW_EVIDENCE_FIELDS,
+    "review_passed": (bool,),
+    "review_out_path": (str, type(None)),
+}
+
+
+def _strip_retired(row, retired):
+    row = {**row}
+    for key, types in retired.items():
+        if key in row and type(row.pop(key)) not in types:
+            raise TypeError(key)
+    return row
+
+
+def _evidence_index(index, size, retired, allowed):
+    if not isinstance(index, dict):
+        return {}
+    for key, entry in index.items():
+        if isinstance(entry, dict):
+            entry = _strip_retired(entry, retired)
+            if entry.keys() - allowed:
+                raise ValueError("Unknown evidence field")
+            index[key] = entry
+    return index if len(index) == size else {}
+
+
+def read_pins(repo, tip, inputs):
+    if not isinstance(inputs, (list, tuple)):
+        raise BbxError("lease", "INVALID_READ_PIN")
+    pins = []
+    for entry in inputs:
+        try:
+            if isinstance(entry, str):
+                entry = ReadPin(entry)
+            elif isinstance(entry, Mapping):
+                entry = ReadPin(**entry)
+            if not isinstance(entry, ReadPin) or not isinstance(entry.blob_oid, str):
+                raise ValueError("Expected a path or read pin")
+            path = repo_path(entry.path)
+        except (TypeError, ValueError) as exc:
+            raise BbxError("lease", "INVALID_READ_PIN", str(exc)) from exc
+        data = g.output(repo, "--literal-pathspecs", "ls-tree", "-z", tip, "--", path)
+        metadata, _, name = data.partition(b"\t")
+        if name != os.fsencode(path) + b"\0" or b" blob " not in metadata:
+            raise BbxError("lease", "API_PIN_DRIFT", path)
+        oid = metadata.split()[2].decode()
+        if entry.blob_oid and entry.blob_oid != oid:
+            raise BbxError("lease", "API_PIN_DRIFT", path)
+        pins.append(ReadPin(path, oid))
+    return pins
+
+
+def diff_summary(repo, base_sha, head_sha):
+    if base_sha == head_sha:
+        return {"changed_files": [], "diff_stat": ""}
+    names = g.output(repo, "diff", "--no-ext-diff", "--name-only", "-z", base_sha, head_sha, "--")
+    stat = g.line(repo, "diff", "--no-ext-diff", "--stat", base_sha, head_sha, "--")
+    return {"changed_files": [os.fsdecode(path) for path in names.removesuffix(b"\0").split(b"\0") if path],
+            "diff_stat": stat}
+
+
+def _indexed_children(rows):
+    # Keep unique SHA pairs stable. Multiple instances can publish the same tip.
+    pairs = [f"{row['verified_sha']}:{row['parent_after']}" for row in rows]
+    counts = Counter(pairs)
+    for pair, row in zip(pairs, rows):
+        key = f"{pair}:{row['instance_id']}" if counts[pair] > 1 else pair
+        yield key, row
+
+
+def _merged_child(row):
+    row = _strip_retired(row, _RETIRED_MERGED_CHILD_FIELDS)
+    return MergedChildRecord(**{**row, "changed_files": tuple(row.get("changed_files", ())),
+                                "merge_parents": tuple(row.get("merge_parents", ()))})
+
+
+def receipt_child(record):
+    try:
+        return _merged_child(record["merged_child"])
+    except (TypeError, ValueError) as exc:
+        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(record.get("target_ref"))) from exc
+
+
+def _read_merge(path):
+    record = read_json(path)
+    if record and "merged_child" in record:
+        # Recovery can publish this journal directly as a durable receipt.
+        record["merged_child"] = asdict(receipt_child(record))
+    return record
+
+
+def _read_children(record):
+    rows = record.get("merged_children", ())
+    index = _evidence_index(record.get("child_evidence"), len(rows), _RETIRED_MERGED_CHILD_FIELDS,
+                            ("instance_id", "parent_before", *_CHILD_EVIDENCE_FIELDS))
+    for child_key, row in _indexed_children(rows):
+        entry = index.get(child_key)
+        if (isinstance(entry, dict) and entry.get("instance_id") == row["instance_id"]
+                and entry.get("parent_before") == row["parent_before"]
+                and all(isinstance(entry.get(key), list) and all(isinstance(v, str) for v in entry[key])
+                        for key in _CHILD_EVIDENCE_FIELDS)):
+            row = {**row, **{field: entry.get(field) for field in _CHILD_EVIDENCE_FIELDS}}
+        yield _merged_child(row)
+
+
+def _read_branch_snapshot(state, path):
+    data = _records.read_instance(state, path)
+    if data is None:
+        return None
+    record, restored, _ = data
+    try:
+        target, identity = record["target_ref"], record["instance_id"]
+        coordinator = record.get("coordinator", DEFAULT_COORDINATOR)
+        version = record.get("contract_version", 1)
+        rows = record.get("reviews", ())
+        review_evidence = _evidence_index(record.get("review_evidence"), len(rows),
+                                          _RETIRED_REVIEW_EVIDENCE_FIELDS,
+                                          (*_REVIEW_BINDING, *_REVIEW_EVIDENCE_FIELDS))
+        reviews = []
+        for review in rows:
+            evidence = review_evidence.get(str(review["round"]), {})
+            # Older writers know only the round index. Never attach new fields without the SHA binding.
+            if (not isinstance(evidence, dict)
+                    or (any(key in evidence for key in (*_REVIEW_BINDING, "review_mode", "prior_reviewed_sha",
+                                                       "merged_child_count"))
+                        and any(evidence.get(key) != review[key] for key in _REVIEW_BINDING))):
+                evidence = {}
+            count = evidence.get("merged_child_count", 0)
+            if type(count) is not int or not 0 <= count <= len(record.get("merged_children", ())):
+                evidence = {**evidence, "merged_child_count": 0}
+            # Accept snapshots that carry evidence inline until they are rewritten.
+            reviews.append(BranchReviewRecord(**{
+                **_strip_retired(review, _RETIRED_REVIEW_EVIDENCE_FIELDS),
+                **{field: evidence[field] for field in _REVIEW_EVIDENCE_FIELDS if field in evidence},
+            }))
+        gate = record.get("gate_evidence")
+        gate_sha = None
+        if (isinstance(gate, dict) and gate.get("instance_id") == identity and gate.get("gate") == restored.gate
+                and type(gate.get("contract_version")) is int and gate["contract_version"] == version
+                and gate.get("verified_sha") and gate["verified_sha"] == g.ref_oid(state.common, target)):
+            gate_sha = gate["verified_sha"]
+        return BranchInstanceSnapshot(
+            target, identity, version, restored, tuple(reviews),
+            record.get("merged_verified_sha"),
+            tuple(_read_children(record)), coordinator=coordinator,
+            gate_verified_sha=gate_sha, gate_verified_contract_version=version if gate_sha else None,
+        )
+    except (AttributeError, BbxError, KeyError, TypeError, ValueError) as exc:
+        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(path)) from exc
+
+
+def load_branch_snapshot(state, target):
+    return _read_branch_snapshot(state, _instance_path(state, target))
+
+
+def branch_snapshots(state):
+    for name in (INSTANCES_SUBDIR, DELEGATION_BRANCHES_SUBDIR):
+        for path in sorted(scan(state.subdir(name), "*.json")):
+            if snapshot := _read_branch_snapshot(state, path):
+                yield snapshot
+
+
+def stored_contract(contract):
+    # The delegation lease is the sole authority for the current write scope.
+    record = asdict(contract)
+    for key in _DELEGATION_FIELDS:
+        del record[key]
+    return record
+
+
+def _instance_times(state, snapshot):
+    previous = read_json(_instance_path(state, snapshot.target_ref))
+    if previous and previous["instance_id"] == snapshot.instance_id:
+        gate = previous.get("gate_evidence")
+        if isinstance(gate, dict) and gate.get("instance_id") == snapshot.instance_id:
+            return {key: gate[key] for key in ("created_at", "ended_at", "review_times") if key in gate}
+        return {}
+    return {"created_at": _records.utc_now()}
+
+
+def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None):
+    record = asdict(snapshot)
+    record["contract"] = stored_contract(snapshot.contract)
+    # Older readers unpack review rows directly and ignore extra snapshot keys.
+    record["review_evidence"] = {
+        str(review["round"]): {**{key: review[key] for key in _REVIEW_BINDING},
+                               **{field: review.pop(field) for field in _REVIEW_EVIDENCE_FIELDS}}
+        for review in record["reviews"]
+    }
+    record["child_evidence"] = {
+        key: {"instance_id": row["instance_id"], "parent_before": row["parent_before"],
+              **{field: row.pop(field) for field in _CHILD_EVIDENCE_FIELDS}}
+        for key, row in _indexed_children(record["merged_children"])
+    }
+    gate_sha = record.pop("gate_verified_sha")
+    gate_version = record.pop("gate_verified_contract_version")
+    record["gate_evidence"] = {
+        "instance_id": snapshot.instance_id, "gate": snapshot.contract.gate,
+        "verified_sha": gate_sha, "contract_version": gate_version,
+    } if gate_sha else {}
+    # Keep the fixed snapshot and review row shapes readable across rollback.
+    times = _instance_times(state, snapshot)
+    if review_started_at is not None:
+        times.setdefault("review_times", {})[snapshot.reviews[-1].out_path] = {
+            "started_at": review_started_at, "ended_at": _records.utc_now(),
+        }
+    if ended_at is not None:
+        times["ended_at"] = ended_at
+    record["gate_evidence"].update(times, instance_id=snapshot.instance_id,
+                                   child_wt=str(child_path(state, snapshot.target_ref)))
+    path = _instance_path(state, snapshot.target_ref, create=True)
+    write_json(path, record)
+
+
+def child_path(state, target):
+    root = state.workspace_root / CHILD_WORKTREES_DIR
+    if not is_ordinary_branch(target):
+        root /= DELEGATION_WORKTREES_DIR
+    key = sha256(os.fsencode(target)).hexdigest()[:16]
+    stem = target.rsplit("/", 1)[-1][:48]
+    return root / f"{stem}-{key}"
+
+
+def registered_child(repo, state, target):
+    path = child_path(state, target)
+    if (path.is_dir() and path.resolve() == path
+            and [entry.path for entry in g.worktrees(repo) if entry.branch == target] == [path]):
+        return path
+    return None
+
+
+def prepare_child_worktree(repo, state, target, base, *, delegated=False):
+    """Prepare the checkout under branch_policy, without publishing an instance."""
+    short = short_branch_name(target)
+    current = g.ref_oid(repo, target)
+    if delegated and current:
+        raise BbxError("delegate", "DELEGATION_EXISTS", target)
+    if not is_ordinary_branch(target) and not delegated:
+        _records.require_active_branch(state, target)
+        if not current:
+            raise BbxError("child", "TARGET_BRANCH_MISSING", target)
+    path = child_path(state, target)
+    directories = [entry.path for entry in g.worktrees(repo) if entry.branch == target]
+    if directories and (directories != [path] or not path.is_dir() or path.resolve() != path):
+        raise BbxError("child", "CHILD_PATH_OCCUPIED", target)
+    if directories and current is None:
+        raise BbxError("child", "TARGET_BRANCH_MISSING", target)
+    if not directories:
+        directory(state.workspace_root, create=True)
+        if not is_ordinary_branch(target):
+            directory(state.workspace_root / CHILD_WORKTREES_DIR, create=True)
+        directory(path.parent, create=True)
+        if os.path.lexists(path):
+            raise BbxError("child", "CHILD_PATH_OCCUPIED", str(path))
+        if current is None:
+            if _records.active_scopes(state, target):
+                raise BbxError("child", "OPEN_LEASES", target)
+            _delete_branch_snapshot(state, target)
+            g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), base)
+        else:
+            g.git(repo, "worktree", "add", "--quiet", "--", str(path), short)
+        current = g.ref_oid(repo, target)
+    return str(path), short, current
+
+
+def child(repo, state, target, *, initial_contract=BranchContract(), coordinator=DEFAULT_COORDINATOR):
+    """Open the child while the caller holds branch_policy."""
+    path, short, current = prepare_child_worktree(repo, state, target, initial_contract.base_ref)
+    snapshot = load_branch_snapshot(state, target)
+    if snapshot is None:
+        snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract,
+                                          coordinator=coordinator)
+        save_branch_snapshot(state, snapshot)
+    return path, short, current, snapshot
+
+
+def _clean_child_checkout(repo, state, target, tip):
+    checkouts = [entry for entry in g.worktrees(repo) if entry.branch == target]
+    if checkouts:
+        expected = child_path(state, target)
+        entry = checkouts[0]
+        if len(checkouts) == 1 and entry.path == expected and not expected.is_symlink():
+            if entry.locked:
+                raise BbxError("merge", "CHILD_WORKTREE_LOCKED", str(entry.path))
+            if g.clean(expected, expected=tip):
+                return expected
+        raise BbxError("merge", "DIRTY_CHILD_WORKTREE", str(entry.path))
+    return None
+
+
+def _cleanup_child(repo, state, target, tip):
+    if path := _clean_child_checkout(repo, state, target, tip):
+        g.git(repo, "worktree", "remove", "--", str(path))
+    g.git(repo, "update-ref", "--no-deref", "-d", target, tip)
+    _delete_branch_snapshot(state, target)
+
+
+def _delete_branch_snapshot(state, target):
+    path = _instance_path(state, target)
+    if path.exists():
+        path.unlink()
+        sync_directory(path.parent)

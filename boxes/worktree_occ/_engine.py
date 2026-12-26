@@ -13,9 +13,9 @@ from contracts.ports.worktree_contract import (
     BranchContract, BranchInstanceSnapshot, BranchReviewRecord, GitFenceCallable,
     MergeReceipt, VerifyResult, WorkerEvents, WorkerTurnCallable,
 )
-from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id, parse_slice_id
+from vocab import BbxError, parse_run_id, parse_slice_id
 
-from . import _clones as clones, _delivery as delivery, _git as g, _merge, _review, _verify
+from . import _clones as clones, _journals, _landing, _snapshots, _git as g, _merge, _review, _verify
 from . import _budget, _gc, _delegations, _jj_backend as jj
 from . import _lease_state as leases, _records
 from ._leases import LeaseKernel
@@ -60,14 +60,14 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
                          base_specified: bool | None = None, coordinator: str | None = None):
         repo, state = g.repository(repo)
-        return delivery.branch_configure(repo, state, delivery.child_ref(branch), contract,
+        return _journals.branch_configure(repo, state, _records.child_ref(branch), contract,
                                          reset=reset, base_specified=base_specified, coordinator=coordinator)
 
     primary_worktree = staticmethod(resolve_primary_worktree)
 
     def active_branch(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
-        return delivery.active_branch(repo, state, delivery.child_ref(branch))
+        return _journals.active_branch(repo, state, _records.child_ref(branch))
 
     def verified_delivery(self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str) -> BranchReviewRecord | None:
         repo, state = g.repository(repo)
@@ -75,7 +75,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
 
     def open_branch_review(self, repo: Path, branch: str):
         repo, state = g.repository(repo)
-        manager = _review.open_branch_review(repo, state, delivery.child_ref(branch))
+        manager = _review.open_branch_review(repo, state, _records.child_ref(branch))
         return clones.configured_sandbox(manager, self._config_dir)
 
     def verify_checkout(self, checkout: Path, command: str) -> VerifyResult:
@@ -95,10 +95,10 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = g.repository(repo)
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="batch-init")
-        target = delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         manifest = _manifest(repo, slices, run_id)
         jj.require_version()
-        with delivery.branch_policy(repo, state, target, run_id=run_id):
+        with _journals.branch_policy(repo, state, target, run_id=run_id):
             _records.require_active_branch(state, target)
             run = state.run(run_id, required=False)
             if run is None:
@@ -130,9 +130,9 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         return _batch_receipt(state, state.run(run_id))
 
     def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
-        if any(other["run_id"].casefold() == run_id.casefold() for other in state.records(RUN_LOCKS_SUBDIR)):
+        if state.run_name_taken(run_id):
             raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
-        child_wt, _, base, snapshot = delivery.child(repo, state, target)
+        child_wt, _, base, snapshot = _snapshots.child(repo, state, target)
         delegation = _records.require_active_branch(state, target)
         if snapshot.merged_verified_sha:
             raise BbxError("batch-init", "BRANCH_INSTANCE_SEALED", target)
@@ -141,7 +141,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             "run_id": run_id, "target_ref": target, "goal": snapshot.contract.goal or goal,
             "requested_goal": goal, "base_sha": base, "instance_id": snapshot.instance_id,
             "contract_version": snapshot.contract_version,
-            "branch_contract": delivery.stored_contract(snapshot.contract),
+            "branch_contract": _snapshots.stored_contract(snapshot.contract),
             "child_wt": child_wt, "planned_slices": list(manifest), "manifest": manifest, "slices": {},
             "pending_landing": None, "landed": None, "partial_landed": None,
         }
@@ -213,7 +213,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                     if not allowed:
                         raise BbxError("spec", "SPEC_INCOMPLETE", "scope")
                     row["write_scope"] = allowed
-            snapshot = delivery.load_branch_snapshot(state, run["target_ref"])
+            snapshot = _snapshots.load_branch_snapshot(state, run["target_ref"])
             if snapshot is not None and snapshot.instance_id == run["instance_id"]:
                 required = protection_keys(snapshot.contract.protect)
                 if not _covers_protection(value, required):
@@ -264,7 +264,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def land_batch(self, repo: Path, run_id: str, *, handoff=False):
         run_id = parse_run_id(run_id, phase="land")
         repo, state = g.repository(repo)
-        return {"run_id": run_id, **delivery.land(repo, state, run_id, handoff=handoff)}
+        return {"run_id": run_id, **_landing.land(repo, state, run_id, handoff=handoff)}
 
     def takeover_delegation(self, repo, *, branch, draft_sha):
         repo, state = g.repository(repo)
@@ -293,10 +293,10 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]:
         try:
             repo, state = g.repository(repo)
-            target = delivery.child_ref(branch)
-            expected = delivery.child_path(state, target)
-            snapshot = delivery.load_branch_snapshot(state, target)
-            registered = snapshot is not None and delivery.registered_child(repo, state, target) is not None
+            target = _records.child_ref(branch)
+            expected = _snapshots.child_path(state, target)
+            snapshot = _snapshots.load_branch_snapshot(state, target)
+            registered = snapshot is not None and _snapshots.registered_child(repo, state, target) is not None
             lease = _records.for_child(state, snapshot) if snapshot and snapshot.contract.delegation_id else None
             return BranchWorktreeStatus(child_wt=expected, registered=registered,
                                         protect=snapshot.contract.protect if snapshot else (),
@@ -318,7 +318,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         try:
             run_id = parse_run_id(run_id, phase="worktree")
             _, state = g.repository(repo)
-            target = delivery.child_ref(branch)
+            target = _records.child_ref(branch)
             identity = _records.instance(state, target)
             run = state.run(run_id)
             if (identity is None

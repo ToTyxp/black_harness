@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _landing, _git
 from boxes.worktree_occ._state import file_lock
 from boxes.worktree_occ.hooks.rules import BLOB_LIMIT
 from contracts.policies.guard_policy import get_guard_policy
@@ -58,7 +58,7 @@ class OccHandoffExam(OccTestBase):
         self.assertFalse(zero["advanced"])
         self.assertEqual(zero["pending_slices"], ["later"])
         self.assertIsNone(state.run("batch")["pending_landing"])
-        self.assertIsNone(_git.ref_oid(self.repo, _delivery.prepared_ref(run)))
+        self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
         self.run_and_stage(engine, "later")
         with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
             engine.land_batch(self.repo, "batch", handoff=True)

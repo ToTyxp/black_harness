@@ -139,7 +139,7 @@ def _submit_denial(
         if not (deputy or occupied or "slices" in args or "allow" in args):
             return None
         for patterns in _submit_scopes(args):
-            scope = compile_scope(patterns)
+            scope = compile_scope(patterns, allow_brackets=False)
             if not scope or deputy and not scope_contains(allowed, scope):
                 return _host_denial("Cannot verify slice writes within the available scope.", outside)
             # A broad lease can contain protected files. Explicit protected targets remain forbidden.
@@ -279,7 +279,7 @@ def _check_branch_bbx(
         if not any(path_forms(absolute(repo, cwd, protected.home)) == path_forms(root) for root in allowed_repos):
             return "BBX repository argument differs from the branch lock."
     if subcommand == "delegate" and lock.role == "deputy" and args["action"] == "shrink":
-        if not strict_shrink(compile_scope(args["allow"]), compile_scope(status.allowed_scope)):
+        if not strict_shrink(compile_scope(args["allow"], allow_brackets=False), compile_scope(status.allowed_scope)):
             return "Delegation shrink must narrow the active write scope."
     if subcommand in _LEASE_COMMANDS or subcommand == "review":
         branch = args["branch"]

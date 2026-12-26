@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _landing, _git
 from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
@@ -22,9 +22,9 @@ class OccDeliveryMergeExam(OccTestBase):
         other = _git.head(self.repo)
         for source, landed in ((link, other), (other, link)):
             prepared = {"commit_map": [{"source_oid": source, "landed_oid": landed, "slice_id": "one"}]}
-            _delivery._check_landing_protection(self.repo, {}, prepared, ("docs/**",))
+            _landing._check_landing_protection(self.repo, {}, prepared, ("docs/**",))
             with self.assertRaises(BbxError) as denied:
-                _delivery._check_landing_protection(self.repo, {}, prepared, ("SRC/PROTECTED.txt",))
+                _landing._check_landing_protection(self.repo, {}, prepared, ("SRC/PROTECTED.txt",))
             self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
             self.assertIn("protected.txt", str(denied.exception))
 
@@ -34,7 +34,7 @@ class OccDeliveryMergeExam(OccTestBase):
         tip = _git.head(self.repo)
         prepared = {"commit_map": [{"source_oid": tip, "landed_oid": tip, "slice_id": "one"}]}
         with self.assertRaises(BbxError) as denied:
-            _delivery._check_landing_protection(self.repo, {}, prepared, ("src/?.py",))
+            _landing._check_landing_protection(self.repo, {}, prepared, ("src/?.py",))
         self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
 
     def test_main_advisories_only_cover_changed_sources_and_stay_in_memory(self):

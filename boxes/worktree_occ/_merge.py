@@ -15,13 +15,18 @@ from vocab import MERGES_SUBDIR, HEADS_PREFIX, BbxError, parse_commit_oid, parse
 
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
-from ._delivery import (
-    _branch_runs, _clean_child_checkout, _finish_landing, _finish_merge, _included_pending_merges,
-    _instance_times, _merge_owner, _read_merge, _unsealed_branch, child_path, child_ref,
-    load_branch_snapshot, read_pins, registered_child, save_branch_snapshot,
+from ._snapshots import (
+    _clean_child_checkout, _instance_times, _read_merge, child_path, load_branch_snapshot, read_pins,
+    registered_child, save_branch_snapshot,
 )
-from ._review import _aligned_review, _plan_sha256, review_status
-from ._state import write_json
+from ._journals import (
+    _branch_runs, _check_composite, _finish_merge, _included_pending_merges, _merge_owner,
+    _unsealed_branch, discard_stale, pending_merge_ref,
+)
+from ._landing import _finish_landing
+from ._records import child_ref
+from ._review import _aligned_review, _unique_merge_base, _plan_sha256, review_status
+from ._state import scan, write_json
 from .hooks.rules import check_path
 
 
@@ -80,6 +85,10 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
             records = state.subdir(MERGES_SUBDIR, create=True)
             paths = _merge_records(records, target, snapshot.instance_id if snapshot else None,
                                    verified, g.ref_oid(repo, target))
+            if pending_record := paths[3]:
+                destination = pending_record.get("dest_ref", g.MAIN_REF)
+                if discard_stale(repo, paths[1], pending_record, g.ref_oid(repo, destination)):
+                    paths = (*paths[:3], None)
             prior = paths[2] or paths[3] or {}
             dest = snapshot.contract.base_ref if snapshot else prior.get("dest_ref", g.MAIN_REF)
             delegation = None
@@ -130,7 +139,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
         if isinstance(result, _ChildGate):
             started = monotonic()
             checked = _verify.verify_at(result.checkout, result.child.contract.gate,
-                                        result.landing or verified, dest, result.current)
+                                        result.landing, dest, result.current)
             if not checked.ok:
                 raise BbxError("merge", "CHILD_GATE_FAILED", checked.output_tail or checked.reason,
                                details={"gate_result": asdict(checked)})
@@ -152,7 +161,7 @@ def _merge_records(records, target, identity, verified, tip):
         # A cleanup retry has only the target and SHA to locate its most recent receipt.
         history = [
             (candidate.stat().st_mtime_ns, candidate, record)
-            for candidate in records.glob(f"{verified}*.json")
+            for candidate in scan(records, f"{verified}*.json")
             if (record := _read_merge(candidate)) and record["target_ref"] == target
             and record["verified_sha"] == verified
         ]
@@ -238,15 +247,15 @@ def _protect(paths, patterns):
 
 def _child_delta(repo, request, patterns, delegation):
     current, verified, parent = request.current, request.verified, request.parent
+    base = _unique_merge_base(repo, current, verified)
     if delegation:
-        base = delegation.base_sha
         if (delegation.parent_instance_id != parent.instance_id
                 or delegation.parent_contract_version != parent.contract_version
-                or g.line(repo, "merge-base", "--all", current, verified) != base):
+                or base != delegation.base_sha):
             raise BbxError("merge", "DELEGATION_MISMATCH", request.child.target_ref)
         read_pins(repo, current, delegation.read_pins)
-    else:
-        base = g.line(repo, "merge-base", current, verified)
+    elif not base:
+        raise BbxError("merge", "MERGE_OVERLAP_REQUIRES_SYNC", request.child.target_ref)
     files = g.diff_paths(repo, base, verified)
     if delegation:
         paths = _delegations.touched(repo, base, verified, files)
@@ -264,7 +273,7 @@ def _child_delta(repo, request, patterns, delegation):
 
 
 def _merge_commit(repo, current, verified, target, patterns):
-    merged = g.git(repo, "merge-tree", "--write-tree", "--no-messages", current, verified, check=False)
+    merged = g.merge_tree(repo, current, verified)
     if merged.returncode == 1:
         raise BbxError("merge", "MERGE_CONFLICT", target)
     if merged.returncode:
@@ -301,25 +310,18 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
     started = monotonic()
     patterns = tuple(dict.fromkeys((*parent.contract.protect, *child.contract.protect)))
     files, fast_forward = _child_delta(repo, request, patterns, delegation)
-    cached = child.gate_verified_sha == verified and child.gate_verified_contract_version == child.contract_version
-    if not delegation and not cached and gated is None:
-        return request
-    if gated is not None and not delegation:
-        save_branch_snapshot(state, replace(child, gate_verified_sha=verified,
-                                            gate_verified_contract_version=child.contract_version))
-    if pending:
-        after = pending["main_after"]
-        if fast_forward:
-            matches_source = after == verified
-        else:
-            matches_source = g.line(repo, "show", "-s", "--format=%P", after).split() == [current, verified]
-        if not matches_source:
+    if fast_forward:
+        after = verified
+        if pending and pending["main_after"] != after:
             raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+    elif pending or gated:
+        after = pending["main_after"] if pending else gated.landing
+        _check_composite(repo, current, verified, after)
         _protect(g.diff_paths(repo, current, after), patterns)
-    elif gated and gated.landing:
-        after = gated.landing
     else:
-        after = verified if fast_forward else _merge_commit(repo, current, verified, child.target_ref, patterns)
+        after = _merge_commit(repo, current, verified, child.target_ref, patterns)
+    if gated and gated.landing != after:
+        raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
     scope = {"allowed": delegation.write_scope if delegation else ("**",), "protected": patterns}
     try:
         check_changed_links(repo, current, after, scope)
@@ -327,10 +329,14 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
         raise BbxError("merge", "GIT_FENCE_DENY", str(exc)) from exc
     if delegation:
         _audit_paths(g.diff_paths(repo, current, after), patterns, delegation)
-        if not takeover and gated is None:
-            return replace(request, landing=after)
-        if gated and gated.landing != after:
-            raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
+    cacheable = fast_forward and not delegation
+    cached = (cacheable and child.gate_verified_sha == verified
+              and child.gate_verified_contract_version == child.contract_version)
+    if not takeover and not cached and gated is None:
+        return replace(request, landing=after)
+    if gated and cacheable:
+        save_branch_snapshot(state, replace(child, gate_verified_sha=verified,
+                                            gate_verified_contract_version=child.contract_version))
     row = MergedChildRecord(
         child.target_ref, child.instance_id, verified, current, after,
         changed_files=files, merge_parents=() if fast_forward else (current, verified),
@@ -450,6 +456,8 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
     def prepare_merge():
         # Rollback readers unpack both journal and receipt directly into MergeReceipt.
         # History is visible only with a published receipt for the same owner.
+        if after != verified:
+            g.publish_ref(repo, pending_merge_ref(path), after)
         write_json(path.with_suffix(".history"), history)
         write_json(pending_path, {**record, "cleanup": cleanup})
 

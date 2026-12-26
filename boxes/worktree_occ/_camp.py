@@ -10,23 +10,31 @@ from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
 from vocab import BbxError, parse_run_id, short_branch_name
 
-from . import _budget, _delivery, _git as g, _jj_backend as jj, _lease_state as leases, _records
+from . import _budget, _landing, _git as g, _jj_backend as jj, _lease_state as leases, _records
 from ._rounds import RoundRequest
 from ._spec import latest
 
 
-def _replay_receipt(run, request_id, warning):
+def _static_receipt(request, request_id, target, warning=None):
     try:
-        receipt = run["request"]["receipt"]
+        receipt = request["receipt"]
         tickets = tuple(LeaseTicket(**{**row, "binding": TicketBinding(**row["binding"])})
                         for row in receipt["tickets"])
         result = SubmitResult(**{**receipt, "tickets": tickets}, replayed=True, lease_index_warning=warning)
     except (KeyError, TypeError) as exc:
         raise BbxError("submit", "INVALID_JOB_RECEIPT") from exc
-    if (result.request_id != request_id or result.run_id != run["run_id"]
+    if (result.request_id != request_id or request.get("request_id") != request_id
+            or any(ticket.branch != short_branch_name(target) for ticket in tickets)):
+        raise BbxError("submit", "INVALID_JOB_RECEIPT")
+    return result
+
+
+def _replay_receipt(run, request_id, warning):
+    result = _static_receipt(run["request"], request_id, run["target_ref"], warning)
+    tickets = result.tickets
+    if (result.run_id != run["run_id"]
             or [ticket.slice_id for ticket in tickets] != run["planned_slices"]
-            or any(ticket.instance_id != run["instance_id"] or ticket.branch != short_branch_name(run["target_ref"])
-                   for ticket in tickets)):
+            or any(ticket.instance_id != run["instance_id"] for ticket in tickets)):
         raise BbxError("submit", "INVALID_JOB_RECEIPT")
     return result
 
@@ -40,7 +48,7 @@ def _camp_transaction(state, receipt, *, job_pid=None, failure=None, start=False
         if _replay_receipt(run, receipt.request_id, None).tickets != receipt.tickets:
             raise BbxError("submit", "INVALID_JOB_RECEIPT")
         if not failure:
-            _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+            _landing._check_instance(state, run["target_ref"], run["instance_id"])
             _records.require_active_branch(state, run["target_ref"], run=run)
         if run.get("camp_started") or start and run.get("camp_pid") != os.getpid():
             raise BbxError("lease", "LEASE_MISMATCH", key)
@@ -136,7 +144,8 @@ class WorkerCamp:
         error = "JOB_INTERRUPTED"
         started = monotonic()
         try:
-            jj.create_worker(repo, state, run, item, self._fence)
+            if jj.create_worker(repo, state, run, item, self._fence) is None:
+                return state.run(run_id)["slices"][sid]["lease"]
             result = self._rounds.run(RoundRequest(
                 repo, state, run_id, sid, lease_id=lease_id, model=budget["frozen_model"],
                 effort=item["reserved_effort"], max_attempts=budget["max_attempts"],

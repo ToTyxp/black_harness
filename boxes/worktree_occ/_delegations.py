@@ -12,7 +12,7 @@ from contracts.ports.worktree_contract import (
 from contracts.primitives.path_rules import compile_scope, scope_patterns, strict_shrink
 from vocab import MERGES_SUBDIR, BbxError, DELEGATION_BRANCH_SEP, is_ordinary_branch, short_branch_name
 
-from . import _budget, _delivery, _git as g, _lease_state as leases, _state
+from . import _budget, _journals, _records, _snapshots, _git as g, _lease_state as leases, _state
 from ._candidate_tree import check_changed_links
 from ._records import (
     _CHILD_INSTANCE_PREFIX, _delegation_id, covers_delegation_scope, decode, delegation_path, for_parent,
@@ -35,7 +35,7 @@ def draft_ref(lease):
 
 def _cancel_unpublished(repo, state, lease):
     # branch_policy has already completed every journal whose CAS won.
-    for path in state.subdir(MERGES_SUBDIR).glob(".*.pending"):
+    for path in _state.scan(state.subdir(MERGES_SUBDIR), ".*.pending"):
         record = _state.read_json(path)
         if not record or record.get("delegation_id") != lease.delegation_id:
             continue
@@ -44,8 +44,7 @@ def _cancel_unpublished(repo, state, lease):
         if tip == record["main_before"]:
             checkout = g.checkout_for_update(repo, dest, required=True)
             g.restore_checkout(repo, checkout, dest, tip, record["main_after"])
-        path.unlink()
-        _state.sync_directory(path.parent)
+        _journals.discard_pending(repo, path, record)
 
 
 def _dirty(checkout, tip):
@@ -102,22 +101,22 @@ def _contract(parent, key, scope, protect, goal, gate, **limits):
 class Delegations:
     def list_delegations(self, repo, branch):
         _, state = g.repository(repo)
-        return for_parent(state, _delivery.child_ref(branch))
+        return for_parent(state, _records.child_ref(branch))
 
     def open_delegation(self, repo, *, branch, deputy_id, allow, goal, gate, read_pins=(), protect=(),
                         max_attempts=None, max_parallel=None, deadline_ts=None, max_effort=None):
         repo, state = g.repository(repo)
-        target = _delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         if not is_ordinary_branch(target):
             raise BbxError("delegate", "DELEGATION_DEPTH_EXCEEDED", target)
         branch = short_branch_name(target)
         if (not isinstance(deputy_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy_id)
                 or not is_ordinary_branch(deputy_id)):
             raise BbxError("delegate", "BAD_DEPUTY_ID")
-        child = _delivery.child_ref(f"{branch}{DELEGATION_BRANCH_SEP}{deputy_id}")
+        child = _records.child_ref(f"{branch}{DELEGATION_BRANCH_SEP}{deputy_id}")
         scope = _patterns(allow, "INVALID_SCOPE")
         try:
-            compile_scope(scope)
+            compile_scope(scope, allow_brackets=False)
         except ValueError as exc:
             raise BbxError("delegate", "INVALID_SCOPE", str(exc)) from exc
         if not scope or not isinstance(goal, str) or not goal.strip():
@@ -126,14 +125,14 @@ class Delegations:
             raise BbxError("delegate", "VERIFY_CMD_DISALLOWED")
         if self._validate_verify_command and (reason := self._validate_verify_command(gate, str(repo))):
             raise BbxError("delegate", "VERIFY_CMD_DISALLOWED", reason)
-        with _delivery.branch_policy(repo, state, target):
-            parent = _delivery.active_branch(repo, state, target)
+        with _journals.branch_policy(repo, state, target):
+            parent = _journals.active_branch(repo, state, target)
             protect = _patterns(protect, "INVALID_SCOPE")
             if any("," in pattern for pattern in (*parent.contract.protect, *protect)):
                 raise BbxError("delegate", "INVALID_LOCK_VALUE", "Comma in protect pattern")
-            pending = _delivery._instance_path(state, child, create=True).with_suffix(".pending")
-            _delivery.recover_open(repo, state, pending)
-            if g.ref_oid(repo, child) or _delivery.load_branch_snapshot(state, child):
+            pending = _snapshots._instance_path(state, child, create=True).with_suffix(".pending")
+            _journals.recover_open(repo, state, pending)
+            if g.ref_oid(repo, child) or _snapshots.load_branch_snapshot(state, child):
                 raise BbxError("delegate", "DELEGATION_EXISTS", child)
             leases.check_scope(scope, leases.occupied_scopes(state, target))
             identity = f"{_CHILD_INSTANCE_PREFIX}{uuid4().hex}"
@@ -142,7 +141,7 @@ class Delegations:
                                  max_attempts=max_attempts, max_parallel=max_parallel, deadline_ts=deadline_ts,
                                  max_effort=max_effort)
             tip = g.ref_oid(repo, target)
-            pins = tuple(_delivery.read_pins(repo, tip, read_pins))
+            pins = tuple(_snapshots.read_pins(repo, tip, read_pins))
             short = short_branch_name(child)
             header = (f"[SUBAGENT_LOCK role=deputy branch={short} parent={branch} delegation={key} gen=1"
                       f" repo={_lock_value(str(repo))}")
@@ -156,33 +155,33 @@ class Delegations:
             # Readers require both records. Publish the instance last, after its lease is durable.
             _state.write_json(pending, asdict(lease))
             try:
-                wt, _, base = _delivery.prepare_child_worktree(repo, state, child, tip, delegated=True)
+                wt, _, base = _snapshots.prepare_child_worktree(repo, state, child, tip, delegated=True)
                 if base != tip or g.ref_oid(repo, target) != tip:
                     raise BbxError("delegate", "BRANCH_CAS_FAILED", target)
                 leases.save_delegation(state, lease)
-                _delivery.save_branch_snapshot(state, snapshot)
+                _snapshots.save_branch_snapshot(state, snapshot)
             finally:
-                _delivery.recover_open(repo, state, pending)
+                _journals.recover_open(repo, state, pending)
             return {"ok": True, **asdict(lease), "child_wt": wt, "lock_header": header + "]"}
 
     def shrink_delegation(self, repo, *, branch, allow):
         repo, state = g.repository(repo)
-        target = _delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         scope = _patterns(allow, "SCOPE_SHRINK_DENIED")
-        with _delivery.branch_policy(repo, state, target):
-            _delivery.active_branch(repo, state, target)
+        with _journals.branch_policy(repo, state, target):
+            _journals.active_branch(repo, state, target)
             lease = require_active_branch(state, target)
             if not lease:
                 raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
             try:
-                narrower = strict_shrink(compile_scope(scope), compile_scope(lease.write_scope))
+                narrower = strict_shrink(compile_scope(scope, allow_brackets=False), compile_scope(lease.write_scope))
             except ValueError as exc:
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", str(exc)) from exc
             if (not narrower
                     or any(not covers_delegation_scope(row.write_scope, scope) for row in leases.open_for(state, target))):
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", target)
             tip = g.ref_oid(repo, target)
-            dirty = _dirty(_delivery.child_path(state, target), tip)
+            dirty = _dirty(_snapshots.child_path(state, target), tip)
             try:
                 files = g.diff_paths(repo, lease.base_sha, tip)
                 for path in touched(repo, lease.base_sha, tip, files).union(dirty):
@@ -204,7 +203,7 @@ class Delegations:
 
     def _revoke(self, repo, branch, outcome, reason, confirm_stopped):
         repo, state = g.repository(repo)
-        target = _delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         with state.policy_lock():
             lease = lookup(state, target)
             if lease.state == "ABSORBED":
@@ -218,7 +217,7 @@ class Delegations:
             except BbxError as exc:
                 if exc.code not in ("LEASE_MISMATCH", "LEASE_NOT_FOUND"):
                     raise
-        with _delivery.branch_policy(repo, state, target):
+        with _journals.branch_policy(repo, state, target):
             current = decode(_state.read_json(delegation_path(state, lease.delegation_id)))
             if current.state == "ABSORBED":
                 return {"ok": True, **asdict(current)}
@@ -232,7 +231,7 @@ class Delegations:
             _cancel_unpublished(repo, state, current)
             draft, dirty = None, ()
             if outcome == "ESCALATED":
-                checkout = _delivery.registered_child(repo, state, target)
+                checkout = _snapshots.registered_child(repo, state, target)
                 if checkout is None:
                     raise BbxError("delegate", "CHILD_WORKTREE_REQUIRED", target)
                 tip = g.head(checkout)

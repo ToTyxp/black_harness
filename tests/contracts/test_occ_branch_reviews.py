@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git, _review
+from boxes.worktree_occ import _snapshots, _git, _review
 from boxes.worktree_occ._state import write_json
 from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, BranchContract, MergedChildRecord
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
@@ -23,13 +23,14 @@ class OccBranchReviewArchiveExam(OccTestBase):
         row = MergedChildRecord("refs/heads/child", "child", "source", "before", "after")
         with (patch.object(_git, "ancestor", return_value=True),
               patch.object(_git, "line", return_value="before source"),
+              patch.object(_review, "_unique_merge_base", return_value="base"),
               patch.object(_git, "diff_paths", side_effect=[("a",), ("a",), ("a",), ("a/b",)]),
               patch.object(_git, "git") as merge):
             self.assertEqual(_review._child_facts(self.repo, row), (row, False))
             merge.assert_not_called()
             merge.return_value.returncode = 1
             self.assertEqual(_review._child_facts(self.repo, row), (row, False))
-            merge.assert_called_once_with(self.repo, "merge-tree", "--write-tree", "--no-messages",
+            merge.assert_called_once_with(self.repo, "-c", "diff.algorithm=histogram", "merge-tree", "--write-tree", "--no-messages",
                                           "before", "source", check=False)
 
     def test_review_reads_changed_regular_sources_from_base(self):
@@ -93,7 +94,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
         self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
         plan.write_bytes(b"Review delivery")
         self.assertEqual(engine.active_branch(self.repo, "delivery").reviews[-1], second)
-        path = _delivery._instance_path(self.repo_state, snapshot.target_ref)
+        path = _snapshots._instance_path(self.repo_state, snapshot.target_ref)
         data = json.loads(path.read_bytes())
         self.assertNotIn("review_mode", data["reviews"][-1])
         self.assertNotIn("prior_reviewed_sha", data["reviews"][-1])
@@ -320,7 +321,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
                                  prior_reviewed_sha=root.reviewed_sha, merged_child_count=len(children))
                 delta = replace(middle, round=3, review_mode="incremental", gate_only_refresh=False,
                                 prior_reviewed_sha=tip)
-                _delivery.save_branch_snapshot(self.repo_state, replace(
+                _snapshots.save_branch_snapshot(self.repo_state, replace(
                     snapshot, reviews=(root, middle, delta), merged_children=children,
                 ))
                 self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
@@ -514,7 +515,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
         self.assertIs(branch["latest_review"]["gate_only_refresh"], True)
 
         state = self.repo_state
-        snapshot_path = _delivery._instance_path(state, review.target_ref)
+        snapshot_path = _snapshots._instance_path(state, review.target_ref)
         snapshot_data = json.loads(snapshot_path.read_bytes())
         # The rollback reader ignores extra snapshot keys and unpacks each review row.
         LegacyReview = namedtuple("LegacyReview", (
@@ -539,7 +540,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
     def test_git_sync_proof_is_independent_of_frozen_objective_evidence(self):
         engine, _, _ = self._reviewed_branch()
         state = self.repo_state
-        snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
+        snapshot_path = _snapshots._instance_path(state, "refs/heads/feat/delivery")
         snapshot_data = json.loads(snapshot_path.read_bytes())
         del snapshot_data["review_evidence"]
         write_json(snapshot_path, snapshot_data)
@@ -554,16 +555,16 @@ class OccBranchReviewRefreshExam(OccTestBase):
         _, _, first = self._reviewed_branch()
         state = self.repo_state
         target = "refs/heads/feat/delivery"
-        snapshot_path = _delivery._instance_path(state, target)
+        snapshot_path = _snapshots._instance_path(state, target)
         snapshot_data = json.loads(snapshot_path.read_bytes())
         snapshot_data["reviews"][0].update(snapshot_data.pop("review_evidence")[str(first.round)])
         write_json(snapshot_path, snapshot_data)
 
-        snapshot = _delivery.load_branch_snapshot(state, target)
+        snapshot = _snapshots.load_branch_snapshot(state, target)
         self.assertEqual(snapshot.reviews, (first,))
-        _delivery.save_branch_snapshot(state, snapshot)
+        _snapshots.save_branch_snapshot(state, snapshot)
         self.assertNotIn("frozen_objective_reviewed", json.loads(snapshot_path.read_bytes())["reviews"][0])
-        self.assertEqual(_delivery.load_branch_snapshot(state, target), snapshot)
+        self.assertEqual(_snapshots.load_branch_snapshot(state, target), snapshot)
 
     def test_archive_rejects_rebinding_a_refresh_or_stale_semantic_evidence(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -610,7 +611,7 @@ class OccBranchReviewRefreshExam(OccTestBase):
                 self.assertEqual(error.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
 
         state = self.repo_state
-        snapshot_path = _delivery._instance_path(state, "refs/heads/feat/delivery")
+        snapshot_path = _snapshots._instance_path(state, "refs/heads/feat/delivery")
         snapshot_data = json.loads(snapshot_path.read_bytes())
         del snapshot_data["review_evidence"][str(record.round)]["plan_sha256"]
         write_json(snapshot_path, snapshot_data)

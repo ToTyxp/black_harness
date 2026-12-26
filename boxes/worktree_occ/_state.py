@@ -1,6 +1,7 @@
 """Atomic OCC snapshots and kernel locks shared by linked Git worktrees."""
 
 from contextlib import ExitStack, contextmanager
+from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import stat
@@ -11,9 +12,11 @@ from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import load_strict
 from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError
+from vocab.protocol import ARCHIVE_SUBDIR, JJ_LOCKS_SUBDIR, RUN_NAMES_SUBDIR
 
 
 _held = threading.local()
+_POLICY, _RUN, _SLICE, _GRAPH = range(4)
 
 
 def directory(path: Path, *, create=False):
@@ -50,6 +53,8 @@ def read_json_with_mtime(path):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise BbxError("state", "BAD_STATE_RECORD", f"{path}: {exc}") from exc
     try:
         with os.fdopen(fd, "rb") as stream:
             opened = os.fstat(stream.fileno())
@@ -63,21 +68,45 @@ def read_json_with_mtime(path):
         raise BbxError("state", "BAD_STATE_RECORD", f"{path}: {exc}") from exc
 
 
+def scan(root, pattern="*", *, recursive=False):
+    """Enumerate authoritative records without treating read errors as absence."""
+    try:
+        try:
+            entries = os.scandir(root)
+        except FileNotFoundError:
+            return
+        children = []
+        with entries:
+            for entry in entries:
+                if recursive and entry.is_dir(follow_symlinks=False):
+                    children.append(Path(entry.path))
+                if fnmatchcase(entry.name, pattern):
+                    yield Path(entry.path)
+        for child in children:
+            yield from scan(child, pattern, recursive=True)
+    except OSError as exc:
+        raise BbxError("state", "BAD_STATE_RECORD", f"{root}: {exc}") from exc
+
+
 @contextmanager
-def _reentrant_file_lock(path):
+def _ordered_lock(path, rank, *, blocking=True):
     held = getattr(_held, "paths", None)
     if held is None:
-        held = _held.paths = set()
+        held = _held.paths = {}
     key = (os.getpid(), resolve_canonical_path(path.parent) / path.name)
+    if any(pid == key[0] and level > rank for (pid, _), level in held.items()):
+        raise BbxError("lock", "LOCK_ORDER_VIOLATION", str(path))
     if key in held:
+        if rank == _SLICE:
+            raise BbxError("lock", "SLICE_LOCK_BUSY", str(path))
         yield
         return
-    with file_lock(path):
-        held.add(key)
+    with file_lock(path, blocking=blocking):
+        held[key] = rank
         try:
             yield
         finally:
-            held.remove(key)
+            del held[key]
 
 
 class State:
@@ -90,23 +119,51 @@ class State:
         return directory(directory(self.root, create=create) / name, create=create)
 
     def policy_lock(self):
-        return _reentrant_file_lock(directory(self.root, create=True) / POLICY_LOCK_FILE)
+        return _ordered_lock(directory(self.root, create=True) / POLICY_LOCK_FILE, _POLICY)
 
     def run_lock(self, run_id):
         path = self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run_id}.lock"
-        return _reentrant_file_lock(path)
+        return _ordered_lock(path, _RUN)
 
     def slice_lock(self, run_id, slice_id, *, blocking=False):
         path = self.subdir(SLICE_LOCKS_SUBDIR, create=True) / f"{run_id}__{slice_id}.lock"
-        return file_lock(path, blocking=blocking)
+        return _ordered_lock(path, _SLICE, blocking=blocking)
+
+    def instance_jj_lock(self, instance_id):
+        if (not isinstance(instance_id, str) or Path(instance_id).name != instance_id
+                or instance_id in ("", ".", "..") or "\0" in instance_id):
+            raise BbxError("state", "BAD_BRANCH_SNAPSHOT", instance_id)
+        path = self.subdir(JJ_LOCKS_SUBDIR, create=True) / f"{instance_id}.lock"
+        return _ordered_lock(path, _GRAPH)
 
     @contextmanager
     def slice_transaction(self, run_id, slice_id, *, blocking=False):
         with self.policy_lock(), self.run_lock(run_id), self.slice_lock(run_id, slice_id, blocking=blocking):
             yield
 
+    def archive(self, name):
+        return directory(self.subdir(ARCHIVE_SUBDIR) / name)
+
+    def record_path(self, name, key):
+        hot = self.subdir(name) / f"{key}.json"
+        try:
+            hot.lstat()
+        except FileNotFoundError:
+            return self.archive(name) / hot.name
+        except OSError as exc:
+            raise BbxError("state", "BAD_STATE_RECORD", str(hot)) from exc
+        return hot
+
+    def run_name_taken(self, run_id):
+        key = run_id.casefold()
+        if any(row["run_id"].casefold() == key for row in self.records(RUN_LOCKS_SUBDIR)):
+            return True
+        if any(path.stem.casefold() == key for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json")):
+            return True
+        return read_json(self.archive(RUN_NAMES_SUBDIR) / f"{key}.json") is not None
+
     def run(self, run_id, *, required=True):
-        result = read_json(self.subdir(RUN_LOCKS_SUBDIR) / f"{run_id}.json")
+        result = read_json(self.record_path(RUN_LOCKS_SUBDIR, run_id))
         if result is not None and result.get("run_id") != run_id:
             raise BbxError("state", "RUN_ID_CASE_CONFLICT", run_id)
         if required and result is None:
@@ -117,15 +174,10 @@ class State:
         write_json(self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run['run_id']}.json", run)
 
     def records(self, name):
-        return [record for path in sorted(self.subdir(name).glob("*.json"))
+        return [record for path in sorted(scan(self.subdir(name), "*.json"))
                 if (record := read_json(path)) is not None]
 
     def iter_records_with_mtime(self, name):
-        try:
-            entries = os.scandir(self.subdir(name))
-        except FileNotFoundError:
-            return
-        with entries:
-            for entry in entries:
-                if entry.name.endswith(".json") and (snapshot := read_json_with_mtime(entry.path)) is not None:
-                    yield snapshot
+        for path in scan(self.subdir(name), "*.json"):
+            if (snapshot := read_json_with_mtime(path)) is not None:
+                yield snapshot

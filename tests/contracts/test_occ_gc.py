@@ -1,12 +1,13 @@
 """OCC garbage collection against real Git refs, locks and host caches."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
 from time import time
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _git
+from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _jj_backend
 from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.primitives.runtime_env import resolve_canonical_path
@@ -112,9 +113,14 @@ class OccGcExam(OccTestBase):
         state = self.repo_state
         archive = state.workspace_root / "batch/.recast-old"
         archive.mkdir()
-        with state.slice_lock("batch", "one"):
-            busy = self.engine.gc(self.repo, apply=True, instance_ids=[run["instance_id"]])
+        # GC probes a slice held by another thread, with its own policy-first lock order.
+        with ThreadPoolExecutor(max_workers=1) as pool, state.slice_lock("batch", "one"):
+            busy = pool.submit(self.engine.gc, self.repo, apply=True, instance_ids=[run["instance_id"]]).result()
+            self.assertFalse(busy["warnings"])
             self.assertFalse(busy["removed_clones"])
+            self.assertFalse(busy["removed_refs"])
+            self.assertFalse(busy["removed_graphs"])
+            self.assertFalse(busy["removed_locks"])
             self.assertTrue(archive.exists())
         result = self.engine.gc(self.repo, apply=True, instance_ids=[run["instance_id"]])
         self.assertFalse(archive.parent.exists())
@@ -249,11 +255,72 @@ class OccGcExam(OccTestBase):
         self.assertFalse(staging.exists())
         self.assertTrue(fresh.exists())
 
+    def test_stopped_attempt_and_cancelled_unbuilt_workspace_are_stable(self):
+        item = {"ready": False, "rounds": [], "lease": {"state": "ABORTED"}}
+        self.assertTrue(_gc._stable(item))
+        attempt = {"state": "started", "owner_pid": 123, "ended_at": "stopped"}
+        item.update(ready=True, rounds=[attempt])
+        self.assertFalse(_gc._stable(item))
+        del attempt["owner_pid"]
+        self.assertTrue(_gc._stable(item))
+        item["lease"]["state"] = "UNKNOWN"
+        self.assertFalse(_gc._stable(item))
+
+    def test_sharded_and_graph_locks_and_cold_probes(self):
+        root = self.repo_state.root
+        paths = [root / name for name in ("locks/runs/aa/gone.lock", "locks/slices/bb/gone__x.lock",
+                                          "jj-locks/inst_gone.lock")]
+        for path in paths:
+            path.parent.mkdir(parents=True)
+            path.touch()
+        probes = self.cache / "bbx-guard"
+        cold = probes / "bbx-merge-probe-stale"
+        cold.mkdir(parents=True)
+        os.utime(cold, (1, 1))
+        fresh = probes / "bbx-merge-probe-fresh"
+        fresh.mkdir()
+        before = set(root.rglob("*"))
+        self.engine.gc(self.repo)
+        self.assertEqual(before, set(root.rglob("*")))
+        self.assertTrue(cold.exists())
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertEqual(set(result["removed_locks"]), set(map(str, paths)))
+        self.assertEqual(result["removed_probes"], [str(cold)])
+        self.assertTrue(fresh.exists())
+
+    def test_worker_path_error_vetoes_whole_batch(self):
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            run = self.init(self.engine, "first", "second")
+        state = self.repo_state
+        archive = state.workspace_root / "batch/.recast-first"
+        archive.mkdir(parents=True)
+        item = run["slices"]["first"]
+        item["staged_oid"] = self.base
+        Path(item["wt_real"]).mkdir()
+        run["slices"]["second"]["wt_real"] = str(self.root)
+        state.save_run(run)
+        owners = {}
+        out = dict(clones=[], warnings=[], archives=[], removed_archives=[], removed_clones=[])
+        merge = {"run_ids": ["batch"], "slice_dispositions": {"batch": {
+            "first": "engine_landed", "second": "engine_landed"}}}
+        with (patch.object(_jj_backend, "inspect_worker"), patch.object(_gc._candidate_tree, "reclaimable",
+                                                                      return_value=True),
+              patch.object(_jj_backend, "remove_worker") as remove):
+            self.assertFalse(_gc._batch(self.repo, state, run, None, out, True, merge, True, owners))
+            remove.assert_not_called()
+        self.assertIn("WORKER_PATH_DENY", out["warnings"][0]["detail"])
+        self.assertTrue(archive.exists())
+        self.assertTrue(all(not disposed for _, _, disposed in owners.values()))
+
     def test_review_age_and_active_instance(self):
         branch = self.engine.branch_configure(self.repo, "plan", BranchContract())
         root = self.cache / "bbx-reviews"
         old = time() - COLD_ARCHIVE_RETENTION_SEC - 10
-        for name in (branch.instance_id, "inst_cold", "inst_recent"):
+        sealed = self.engine.branch_configure(self.repo, "sealed", BranchContract())
+        self.approve_delivery(self.engine, "sealed")
+        self.engine.merge_main(self.repo, "sealed", self.base)
+        for name in (branch.instance_id, sealed.instance_id, "inst_cold", "inst_recent"):
             path = root / name
             path.mkdir(parents=True)
             (path / "review").touch()
@@ -263,7 +330,7 @@ class OccGcExam(OccTestBase):
         self.engine.gc(self.repo, apply=True, instance_ids=[branch.instance_id])
         self.assertTrue((root / "inst_cold").exists())
         self.engine.gc(self.repo, apply=True)
-        self.assertEqual({p.name for p in root.iterdir()}, {branch.instance_id, "inst_recent"})
+        self.assertEqual({p.name for p in root.iterdir()}, {branch.instance_id, "inst_recent", "inst_cold"})
 
     def test_clean_and_missing_child_worktrees(self):
         children = self.repo_state.workspace_root / "children"

@@ -1,7 +1,7 @@
 """Reverse inventory of OCC resources. Only the apply pass mutates owned paths."""
 
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
 import stat
@@ -15,15 +15,16 @@ from vocab import (
     DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, LEASES_SUBDIR, MERGES_SUBDIR, POLICY_LOCK_FILE,
     RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, parse_run_id, parse_slice_id,
 )
+from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR
 
-from . import _candidate_tree, _delegations, _delivery as delivery, _git as g
+from . import _candidate_tree, _delegations, _journals, _landing, _snapshots, _git as g
 from . import _jj_backend as jj, _lease_state as leases, _records
 from ._spec import latest
-from ._state import directory, read_json
+from ._state import directory, read_json, scan
 
 
 def _dirs(root, pattern="*"):
-    return [p for p in root.glob(pattern) if p.is_dir() and p.resolve() == p]
+    return [p for p in scan(root, pattern) if p.is_dir() and p.resolve() == p]
 
 
 def _path(out, kind, path, eligible, apply, remove=rmtree_owned):
@@ -57,13 +58,21 @@ def _cows(out, callback, apply, config_dir):
             _path(out, "cows", path, safe, apply)
 
 
-def _reviews(out, active, apply):
+def _reviews(out, sealed_instances, apply):
     cutoff = time() - COLD_ARCHIVE_RETENTION_SEC
     for path in _dirs(resolve_cache_dir(REVIEW_ARCHIVE_DIR), "inst_*"):
-        cold = path.name not in active and path.stat().st_mtime <= cutoff
+        cold = path.name in sealed_instances and path.stat().st_mtime <= cutoff
         if cold:
-            cold = all(p.lstat().st_mtime <= cutoff for p in path.rglob("*"))
+            cold = all(p.lstat().st_mtime <= cutoff for p in scan(path, recursive=True))
         _path(out, "reviews", path, cold, apply)
+
+
+def _probes(out, apply):
+    cutoff = time() - 3600
+    for path in _dirs(resolve_cache_dir("bbx-guard"), "bbx-merge-probe-*"):
+        cold = path.stat().st_mtime <= cutoff and all(
+            entry.lstat().st_mtime <= cutoff for entry in scan(path, recursive=True))
+        _path(out, "probes", path, cold, apply)
 
 
 def _consults(out, apply):
@@ -71,7 +80,7 @@ def _consults(out, apply):
     if root.is_symlink():
         return
     cutoff = time() - COLD_ARCHIVE_RETENTION_SEC
-    for path in root.glob("consult_*"):
+    for path in scan(root, "consult_*"):
         if not path.name.endswith((".md", ".md.partial")):
             continue
         try:
@@ -83,39 +92,59 @@ def _consults(out, apply):
 
 
 def _stable(item):
-    return (item["ready"] and (latest(item) or {}).get("state") != "started"
+    attempt = latest(item) or {}
+    lease = item.get("lease", {}).get("state")
+    stopped = lease == "ABORTED" and "owner_pid" not in attempt and bool(attempt.get("ended_at"))
+    released = lease in ("ABORTED", "ESCALATED", "ABSORBED") and (not attempt or stopped)
+    return ((item["ready"] or released) and (attempt.get("state") != "started" or stopped)
             and not any(item.get(key) for key in ("pending_stage", "pending_rebase", "pending_recast")))
 
 
 def _locks(state, runs):
-    bindings = {f"{run['run_id']}__{sid}": run["run_id"] for run in runs for sid in run["slices"]}
+    bindings = defaultdict(set)
+    graph_runs = defaultdict(set)
+    for run in runs:
+        rid = run["run_id"]
+        graph_runs[run["instance_id"]].add(rid)
+        for sid in run["slices"]:
+            bindings[f"{rid}__{sid}"].add(rid)
     # A held slice can outlive the policy transaction that started it.
     busy = set()
     files = []
-    for name in (RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR):
-        for path in sorted(state.subdir(name).glob("*.lock")):
-            run_id = path.stem if name == RUN_LOCKS_SUBDIR else bindings.get(path.stem, path.stem.partition("__")[0])
-            if run_id in busy:
-                continue
+    names = (RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR)
+    roots = [(name, state.subdir(name), False) for name in (*names, JJ_LOCKS_SUBDIR)]
+    roots.extend((name, directory(state.subdir(LOCKS_SUBDIR) / name), True) for name in names)
+    for name, root, recursive in roots:
+        for path in sorted(scan(root, "*.lock", recursive=recursive)):
+            if name == JJ_LOCKS_SUBDIR:
+                ids = graph_runs[path.stem]
+            elif name == RUN_LOCKS_SUBDIR:
+                ids = {path.stem}
+            else:
+                ids = bindings.get(path.stem, {path.stem.partition("__")[0]})
             with try_lock_existing(path) as status:
                 if status == "busy":
-                    busy.add(run_id)
+                    busy.update(ids)
                 elif status == "acquired" and path.lstat().st_size == 0:
-                    files.append((run_id, path))
-    return busy, [(rid, path) for rid, path in files if rid not in busy]
+                    files.append((ids, path))
+    return busy, [(ids, path) for ids, path in files if ids.isdisjoint(busy)]
 
 
 def _pending(state):
-    return {r["instance_id"] for p in state.subdir(MERGES_SUBDIR).glob(".*.pending") if (r := read_json(p))}
+    return {r["instance_id"] for p in scan(state.subdir(MERGES_SUBDIR), ".*.pending") if (r := read_json(p))}
 
 
 def _ownership(repo, state, runs, busy):
     main = g.ref_oid(repo, g.MAIN_REF)
     receipts = {r["instance_id"]: r for r in state.records(MERGES_SUBDIR)}
-    merged = {key: r for key, r in receipts.items() if main and g.ancestor(repo, r["main_after"], main)}
+    if main and len(receipts) > 3:
+        reachable = set(g.line(repo, "rev-list", main, "--").splitlines())
+        merged = {key: r for key, r in receipts.items() if r["main_after"] in reachable}
+    else:
+        merged = {key: r for key, r in receipts.items() if main and g.ancestor(repo, r["main_after"], main)}
     active = set(receipts) - merged.keys()
     active.update(_pending(state))
-    snapshots = list(delivery.branch_snapshots(state))
+    snapshots = list(_snapshots.branch_snapshots(state))
     targets = {w.branch for w in g.worktrees(repo)}
     targets.update(g.line(repo, "for-each-ref", "--format=%(refname)", "refs/heads/").splitlines())
     active.update(s.instance_id for s in snapshots if s.instance_id not in merged and s.target_ref in targets)
@@ -146,23 +175,47 @@ def _disposed(run, sid, merge):
     return bool(run["landed"] and sid in run["landed"]["slice_heads"])
 
 
-def _worker(repo, state, run, item, fence, out, eligible, apply):
+def _worker(repo, state, run, item, fence, out, eligible, locks):
     wt = jj.validate_worker_directory(state, run, item)
     if not wt.exists():
-        return eligible
-    with ExitStack() as locks:
-        if eligible and apply:
-            rid, sid = parse_run_id(run["run_id"]), parse_slice_id(item["slice_id"])
-            locks.enter_context(state.run_lock(rid))
-            locks.enter_context(state.slice_lock(rid, sid))
-            if state.run(rid) != run:
-                raise BbxError("gc", "RUN_CHANGED", rid)
-        clean = eligible and _candidate_tree.reclaimable(repo, jj.inspect_worker(state, run, item, fence), item)
-        if clean and apply:
-            jj.remove_worker(state, run, item, fence)
+        return eligible, None
+    if eligible and locks is not None:
+        sid = parse_slice_id(item["slice_id"])
+        locks.enter_context(state.slice_lock(run["run_id"], sid))
+    clean = eligible and _candidate_tree.reclaimable(repo, jj.inspect_worker(state, run, item, fence), item)
     out["clones"].append({"wt_real": str(wt), "reclaimable": clean})
-    if clean and apply:
-        out["removed_clones"].append(str(wt))
+    return clean, wt
+
+
+def _inspect_batch(repo, state, run, fence, out, stable, merge, apply):
+    clean = {}
+    start = len(out["clones"])
+    rid = run["run_id"]
+    with ExitStack() as locks:
+        try:
+            remove = apply and stable and any(
+                jj.worker_path(state, rid, parse_slice_id(sid)).exists() for sid in run["slices"])
+            if remove:
+                locks.enter_context(state.run_lock(rid))
+                if state.run(rid) != run:
+                    raise BbxError("gc", "RUN_CHANGED", rid)
+            for sid, item in run["slices"].items():
+                eligible = stable and _disposed(run, sid, merge)
+                safe, wt = _worker(repo, state, run, item, fence, out, eligible, locks if remove else None)
+                if safe:
+                    clean[sid] = wt
+            # Keep the inspected workspaces locked through the entire batch decision.
+            if remove:
+                for sid, wt in clean.items():
+                    if wt is not None:
+                        jj.remove_worker(state, run, run["slices"][sid], fence)
+                        out["removed_clones"].append(str(wt))
+        except (OSError, ValueError, BbxError) as exc:
+            detail = f"{exc.code}: {exc}" if isinstance(exc, BbxError) else str(exc)
+            out["warnings"].append({"run_id": rid, "detail": detail})
+            for row in out["clones"][start:]:
+                row["reclaimable"] = False
+            return None
     return clean
 
 
@@ -178,19 +231,16 @@ def _batch(repo, state, run, fence, out, eligible, merge, apply, owners):
     identity = run["instance_id"]
     stable = eligible and not run["pending_landing"] and all(map(_stable, run["slices"].values()))
     merged_run = merge is not None and rid in merge["run_ids"]
-    cleared = stable
+    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply)
+    if clean is None:
+        stable = False
+        clean = {}
+    cleared = stable and len(clean) == len(run["slices"])
     for sid, item in run["slices"].items():
-        ready = stable and _disposed(run, sid, merge)
-        try:
-            clean = _worker(repo, state, run, item, fence, out, ready, apply)
-        except (OSError, ValueError, BbxError) as exc:
-            out["warnings"].append({"slice_id": sid, "detail": str(exc)})
-            clean = False
-        cleared &= clean
-        disposed = clean or (ready and merged_run)
+        disposed = stable and (sid in clean or (merged_run and _disposed(run, sid, merge)))
         owners[g.staged_ref(rid, sid)] = identity, (item["staged_oid"],), disposed
         owners[g.imported_ref(rid, sid)] = identity, _imported_heads(item), disposed
-    owners[delivery.prepared_ref(run)] = identity, (delivery.prepared_oid(run),), stable and (cleared or bool(merge))
+    owners[_landing.prepared_ref(run)] = identity, (_landing.prepared_oid(run),), stable and (cleared or bool(merge))
     if stable and merged_run:
         for path in _dirs(state.workspace_root / rid, ".recast-*"):
             _path(out, "archives", path, True, apply)
@@ -256,7 +306,7 @@ def _unbound_deputies(repo, snapshots, active):
 def _children(repo, state, snapshots, deputies, out, apply):
     root = state.workspace_root / CHILD_WORKTREES_DIR
     parents = (root, root / DELEGATION_WORKTREES_DIR)
-    reserved = {delivery.child_path(state, s.target_ref) for s in snapshots}
+    reserved = {_snapshots.child_path(state, s.target_ref) for s in snapshots}
     for entry in g.worktrees(repo):
         path = entry.path
         if entry.branch in deputies or path.parent not in parents or path in reserved or path == repo or entry.locked:
@@ -274,8 +324,9 @@ def _children(repo, state, snapshots, deputies, out, apply):
 
 def _residue(state, runs, settled, files, selected, active, out, apply):
     known = {run["run_id"] for run in runs}
-    for rid, path in files:
-        if rid in settled or (not selected and rid not in known):
+    for ids, path in files:
+        if (ids and ids <= settled) or (not selected and ids.isdisjoint(known) and
+                                        (path.parent.name != JJ_LOCKS_SUBDIR or path.stem not in active)):
             with try_lock_existing(path) as status:
                 if status == "acquired" and path.lstat().st_size == 0:
                     _path(out, "locks", path, True, apply, Path.unlink)
@@ -285,7 +336,7 @@ def _residue(state, runs, settled, files, selected, active, out, apply):
 
 def _indexes(state, runs, settled, selected, out, apply):
     live = {f"{row.run_id}+{row.slice_id}.json" for run in runs for row in leases.open_in_run(run)}
-    for path in state.subdir(LEASES_SUBDIR).glob("*.json"):
+    for path in scan(state.subdir(LEASES_SUBDIR), "*.json"):
         if path.name not in live and (not selected or path.name.partition("+")[0] in settled):
             _path(out, "leases", path, path.is_file() and not path.is_symlink(), apply, Path.unlink)
 
@@ -307,7 +358,11 @@ def _orphan_graphs(state, known, active, fence, out, apply):
             continue
         graph = path / "branch_jj"
         if graph.is_dir() and not graph.is_symlink() and not any(graph.iterdir()):
-            _path(out, "directories", graph, True, apply, Path.rmdir)
+            if apply:
+                with state.instance_jj_lock(path.name):
+                    _path(out, "directories", graph, True, apply, Path.rmdir)
+            else:
+                _path(out, "directories", graph, True, apply, Path.rmdir)
         # Even without run records, require the journal and verify no linked workspaces remain.
         owner = {"instance_id": path.name, "slices": {}}
         try:
@@ -332,6 +387,11 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
         parents = selected.intersection(merged)
         selected.update(key for key, row in merged.items() if row.get("parent_instance_id") in parents)
     owners = {}
+    for pending in scan(state.subdir(MERGES_SUBDIR), ".*.pending"):
+        record = read_json(pending)
+        if record:
+            path = _journals.receipt_path(pending)
+            owners[_journals.pending_merge_ref(path)] = record["instance_id"], (record["main_after"],), False
     for lease in delegations:
         keep = (lease.state == "ACTIVE" or lease.state == "ESCALATED" and not lease.takeover_oid
                 and lease.parent_instance_id in active)
@@ -353,32 +413,39 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
     if not selected:
         out["sealed_instances"] = sorted(merged.keys() - active - changed)
         # Relay mirrors span branches, including checkouts already removed by cleanup.
-        history = {str(delivery.child_path(state, row["target_ref"])) for row in merged.values()}
+        history = {str(_snapshots.child_path(state, row["target_ref"])) for row in merged.values()}
         history.update(run["child_wt"] for run in runs)
         out["historical_worktrees"] = sorted(history)
         _orphan_graphs(state, groups, active, fence, out, apply)
         _children(repo, state, snapshots, deputies, out, apply)
-        _reviews(out, active, apply)
+        _reviews(out, set(out["sealed_instances"]), apply)
     _residue(state, runs, settled, files, selected, active, out, apply)
 
 
 def _branches(repo, state, out, apply):
     # Leave interrupted merges and published delegation leases to their recovery owners.
-    if _pending(state):
-        return
+    pending_targets = set()
+    pending = list(scan(state.subdir(MERGES_SUBDIR), ".*.pending"))
+    with state.policy_lock() if apply and pending else nullcontext():
+        for path in pending:
+            if record := read_json(path):
+                dest = record.get("dest_ref", g.MAIN_REF)
+                if apply and _journals.discard_stale(repo, path, record, g.ref_oid(repo, dest)):
+                    continue
+                pending_targets.update((record["target_ref"], dest))
     if apply:
-        for path in state.subdir(DELEGATION_BRANCHES_SUBDIR).glob("*.pending"):
+        for path in scan(state.subdir(DELEGATION_BRANCHES_SUBDIR), "*.pending"):
             row = read_json(path)
             if row and _records.delegation_path(state, row["delegation_id"]).exists():
                 out["warnings"].append({"path": str(path), "detail": "Pending delegation registration"})
                 return
-    delivery.collect_branch_snapshots(repo, state, out, apply=apply)
+    _journals.collect_branch_snapshots(repo, state, out, apply=apply, pending_targets=pending_targets)
 
 
 def collect(repo, fence, callback, apply, instance_ids, config_dir):
     repo, state = g.repository(repo)
     kinds = ("clones", "graphs", "refs", "branches", "children", "directories", "locks",
-             "leases", "archives", "cows", "reviews", "consults")
+             "leases", "archives", "cows", "reviews", "consults", "probes")
     out = {prefix + kind: [] for kind in kinds for prefix in ("", "removed_")}
     out["sealed_instances"] = []
     out["historical_worktrees"] = []
@@ -403,4 +470,5 @@ def collect(repo, fence, callback, apply, instance_ids, config_dir):
     if not instance_ids:
         _cows(out, callback, apply, config_dir)
         _consults(out, apply)
+        _probes(out, apply)
     return out

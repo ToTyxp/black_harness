@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, replace
+from hashlib import sha256
 import math
 import os
 from time import monotonic, sleep
@@ -12,12 +13,13 @@ from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopCo
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
-from vocab import BbxError, parse_run_id, short_branch_name
+from vocab import REQUESTS_SUBDIR, BbxError, parse_run_id, short_branch_name
 
-from . import _budget, _delivery, _git as g, _jj_backend as jj, _lease_state as leases
+from . import _budget, _journals, _landing, _snapshots, _git as g, _jj_backend as jj, _lease_state as leases
 from ._status import wait_summary
 from ._absorb import _absorb, _load, _recover_landing
-from ._camp import WorkerCamp, _replay_receipt
+from ._camp import WorkerCamp, _replay_receipt, _static_receipt
+from ._state import read_json
 from . import _records
 from ._rounds import RoundRequest, _stop_attempt, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
@@ -146,7 +148,7 @@ def _locate(state, lease_id, target=None):
 
 
 def _register(engine, repo, state, run, inputs, request_id, model, effort, maximum):
-    snapshot = _delivery._check_instance(state, run["target_ref"], run["instance_id"])
+    snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
     contract = snapshot.contract
     if _budget.parallel_limit_reached(state, run, len(inputs)):
         raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
@@ -158,7 +160,7 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
             raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
         scope = item["spec"]["scope"]["allowed"]
         occupied.append(leases.check_scope(scope, occupied))
-        pins = _delivery.read_pins(repo, run["base_sha"], inputs[sid])
+        pins = _snapshots.read_pins(repo, run["base_sha"], inputs[sid])
         request = RoundRequest(repo, state, run["run_id"], sid, model=model, effort=effort)
         policy = _worker_policy(request, run, item)
         _budget.check_budget(contract, policy.model, policy.effort, maximum)
@@ -217,7 +219,7 @@ class LeaseKernel(WorkerCamp):
     def submit(self, repo, *, branch, request_id, slices, run_id=None, model=None, effort=None,
                max_attempts=None, default_verify_cmd=None, agy_session_dir=None) -> SubmitResult:
         repo, state = g.repository(repo)
-        target = _delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         if not isinstance(request_id, str) or not request_id.strip():
             raise BbxError("lease", "BAD_REQUEST_ID")
         try:
@@ -226,7 +228,7 @@ class LeaseKernel(WorkerCamp):
         except (TypeError, ValueError) as exc:
             raise BbxError("lease", "INVALID_REQUEST", str(exc)) from exc
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="submit")
-        with _delivery.branch_policy(repo, state, target, run_id=run_id):
+        with _journals.branch_policy(repo, state, target, run_id=run_id):
             _records.require_active_branch(state, target)
             for other in leases.runs(state):
                 prior = other.get("request")
@@ -236,6 +238,12 @@ class LeaseKernel(WorkerCamp):
                     _records.require_active_branch(state, target, run=other)
                     warning = leases.project_leases(state, other)
                     return _replay_receipt(other, request_id, warning)
+            key = sha256(request_id.encode()).hexdigest()
+            prior = read_json(state.subdir(REQUESTS_SUBDIR) / f"{key}.json")
+            if prior is not None:
+                if prior.get("sha256") != fingerprint:
+                    raise BbxError("lease", "REQUEST_CONFLICT", request_id)
+                return _static_receipt(prior, request_id, target)
             maximum = 1 if max_attempts is None else max_attempts
             if type(maximum) is not int or maximum < 1:
                 raise BbxError("lease", "INVALID_MAX_ATTEMPTS")
@@ -257,7 +265,7 @@ class LeaseKernel(WorkerCamp):
 
     def open_leases(self, repo, branch):
         _, state = g.repository(repo)
-        return leases.open_for(state, _delivery.child_ref(branch))
+        return leases.open_for(state, _records.child_ref(branch))
 
     def run_job(self, repo, *, lease_id, generation):
         """Claim once, before creating the workspace or authorizing a turn."""
@@ -311,7 +319,7 @@ class LeaseKernel(WorkerCamp):
 
     def abort_lease(self, repo, *, branch, lease_id, reason="", confirm_stopped=None):
         repo, state = g.repository(repo)
-        target = _delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         run_id, sid = _locate(state, lease_id, target)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, lease_id)
@@ -355,7 +363,7 @@ class LeaseKernel(WorkerCamp):
 
     def wait_any(self, repo, *, branch, lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC):
         repo, state = g.repository(repo)
-        target = _delivery.child_ref(branch)
+        target = _records.child_ref(branch)
         if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or timeout_sec < 0:
             raise BbxError("lease", "BAD_WAIT_TIMEOUT")
         if not isinstance(lease_ids, (tuple, list)) or not all(isinstance(key, str) for key in lease_ids):

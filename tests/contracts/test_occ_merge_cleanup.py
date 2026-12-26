@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _delivery, _git, _jj_backend
+from boxes.worktree_occ import _journals, _landing, _snapshots, _git, _jj_backend
 from boxes.worktree_occ._state import write_json
 from contracts.ports.worktree_contract import BranchContract, DelegationLease, MergeReceipt
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -21,7 +21,7 @@ class OccMergeCleanupExam(OccTestBase):
         record = json.loads(path.read_bytes())
         MergeReceipt(**{**record, "merge_record": str(path), "run_ids": tuple(record["run_ids"])})
         history = json.loads(path.with_suffix(".history").read_bytes())
-        self.assertEqual(_delivery._merge_owner(history), _delivery._merge_owner(record))
+        self.assertEqual(_journals._merge_owner(history), _journals._merge_owner(record))
         return history
 
     def assert_utc_order(self, *timestamps):
@@ -86,7 +86,7 @@ class OccMergeCleanupExam(OccTestBase):
                                                                           base_ref=parent.target_ref))
             child = engine.resolve_child_worktree(self.repo, branch).child_wt
             snapshot = engine.active_branch(self.repo, branch)
-            path = _delivery._instance_path(state, snapshot.target_ref)
+            path = _snapshots._instance_path(state, snapshot.target_ref)
             created = json.loads(path.read_bytes())["gate_evidence"]["created_at"]
             receipt = engine.merge_branch(self.repo, branch, self.base, cleanup=True)
             self.assertFalse(path.exists())
@@ -177,7 +177,7 @@ class OccMergeCleanupExam(OccTestBase):
             MergeReceipt(**{**old_record, "merge_record": str(pending), "run_ids": tuple(old_record["run_ids"])})
             write_json(pending, old_record)
             self.assertEqual(engine.branch_configure(self.repo, "delivery", contract).instance_id, first.instance_id)
-            sealed = _delivery.load_branch_snapshot(state, first.target_ref)
+            sealed = _snapshots.load_branch_snapshot(state, first.target_ref)
             self.assertEqual(sealed.merged_verified_sha, verified)
             self.assertEqual(list(state.subdir("merges").glob(".*.pending")), [])
             self.assertTrue(child.is_dir())
@@ -207,7 +207,7 @@ class OccMergeCleanupExam(OccTestBase):
         third_receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         self.assertEqual(third_receipt.instance_id, third.instance_id)
         self.assertFalse(child.exists())
-        self.assertIsNone(_delivery.load_branch_snapshot(state, third.target_ref))
+        self.assertIsNone(_snapshots.load_branch_snapshot(state, third.target_ref))
 
     def test_registered_branches_sharing_a_verified_sha_have_independent_receipts(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -313,7 +313,7 @@ class OccMergeCleanupExam(OccTestBase):
                 "commit", "--allow-empty", "-m", "Move detached HEAD")
         landed = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [])
-        keep = _delivery.prepared_ref(run)
+        keep = _landing.prepared_ref(run)
         _git.publish_ref(self.repo, keep, landed["landed_oid"])
         child = Path(run["child_wt"])
         (child / "src/resolved.txt").write_text("Coordinator resolution\n")
