@@ -138,10 +138,10 @@ time.sleep(10)
             self._local_bbx(self.runtime, "merge-main", str(self.repo), "feat/topic", self.sha, "--cleanup")
         self.assertFalse(self.child.exists())
         directory = self.runtime.config_dir / "leads"
-        keys = sorted(sha256(f"{p}\0{self.snapshot['instance_id']}".encode()).hexdigest()
-                      for p in (self.repo, self.child))
-        files = {directory / (key + suffix) for key in keys for suffix in ("", ".lock")}
+        key = sha256(f"{self.repo}\0{self.snapshot['instance_id']}".encode()).hexdigest()
+        files = {directory / key, directory / (key + ".lock")}
         self.assertEqual(set(directory.iterdir()), files)
+        self.assertEqual(json.loads((directory / key).read_text())["primary_key"], key)
 
         def collect(*args):
             return self._local_bbx(self.runtime, "gc", str(self.repo), *args)["relay"]["bindings"]
@@ -149,9 +149,9 @@ time.sleep(10)
         self.assertEqual(collect("--apply"), [])
         for path in files:
             os.utime(path, (1, 1))
-        self.assertEqual(collect(), keys)
+        self.assertEqual(collect(), [key])
         self.assertEqual(set(directory.iterdir()), files)
-        self.assertEqual(collect("--apply"), keys)
+        self.assertEqual(collect("--apply"), [key])
         self.assertEqual(list(directory.iterdir()), [])
 
     def test_wrong_lock_rejected_before_session_binding(self):
