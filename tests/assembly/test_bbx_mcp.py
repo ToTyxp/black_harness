@@ -442,6 +442,59 @@ class StdioMcpTests(unittest.TestCase):
             )
         return entry
 
+    def test_handover_preserves_batch_protocol_and_pipelined_frames(self):
+        env = self.env.copy()
+        env.pop("BBX_RUNTIME_BIN", None)
+        initial, legacy, current = (fake_runtime(self.releases, tag) for tag in "abc")
+        entry = self._install_bridge(initial)
+        old = legacy.parents[1] / "assembly/bbx_mcp.py"
+        old.parent.mkdir()
+        old.write_text("raise SystemExit('no protocol handover')\n")
+        new = self._install_bridge(current)
+        marker = self.root / "started"
+        new.write_text(new.read_text().replace(
+            "    args = parser.parse_args()", f"    Path({str(marker)!r}).touch()\n    args = parser.parse_args()",
+        ))
+        self.use_snapshot(initial)
+        with mcp_session(entry, env) as session:
+            session.send("initialize", request_id=1, protocolVersion="2025-03-26")
+            self.assertEqual(session.receive()["result"]["protocolVersion"], "2025-03-26")
+            self.use_snapshot(legacy)
+            session.send("ping", request_id=2)
+            self.assertEqual(session.receive()["id"], 2)
+            self.use_snapshot(current)
+            frames = [[{"jsonrpc": "2.0", "id": i, "method": "ping"}] for i in range(3, 6)]
+            session.proc.stdin.write("".join(json.dumps(frame) + "\n" for frame in frames))
+            session.proc.stdin.flush()
+            self.assertEqual([session.receive()[0]["id"] for _ in frames], [3, 4, 5])
+            self.assertTrue(marker.is_file())
+
+    def test_handover_waits_for_response_workers_and_tolerates_exec_failure(self):
+        initial, current = (fake_runtime(self.releases, tag) for tag in "ab")
+        self._install_bridge(current)
+        self.use_snapshot(current)
+        bridge = bbx_mcp._Bridge()
+        with (patch.object(bbx_mcp, "_ROOT", initial.parents[1]),
+              patch.object(bbx_mcp, "resolve_runtime_bin_override", return_value=None),
+              patch.object(bbx_mcp.os, "execv", side_effect=OSError) as execute):
+            bridge._workers.add(Mock())
+            bbx_mcp._try_handover(bridge)
+            execute.assert_not_called()
+            bridge._workers.clear()
+            bbx_mcp._try_handover(bridge)
+            execute.assert_called_once()
+
+    def test_partial_frame_defers_handover_until_next_read_boundary(self):
+        chunks = [b'{"jsonrpc":"2.0",', b'"method":"ping","id":1}\n', b'']
+        with (patch.object(bbx_mcp.sys, "argv", ["bbx-mcp"]),
+              patch.object(bbx_mcp.select, "select"),
+              patch.object(bbx_mcp.os, "read", side_effect=chunks),
+              patch.object(bbx_mcp, "_try_handover") as handover,
+              patch.object(bbx_mcp._Bridge, "_send") as send):
+            self.assertEqual(bbx_mcp.main(), 0)
+        self.assertEqual(handover.call_count, 2)
+        send.assert_called_once_with({"jsonrpc": "2.0", "id": 1, "result": {}})
+
     def test_installed_bridge_anchors_relative_overrides_and_follows_bin_symlink(self):
         initial = fake_runtime(self.releases, "a")
         entry = self._install_bridge(initial)

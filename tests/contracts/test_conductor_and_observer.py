@@ -148,7 +148,9 @@ class ConductorTests(unittest.TestCase):
         self.assertNotIn("```json", squad)
         for field in ("request_id", "allow", "read_pins", "verify_cmd", "lease_ids", "lease_id", "reason"):
             self.assertIn(f"`{field}`", squad)
-        self.assertIn(f"`timeout_sec` 默认 {DEFAULT_WAIT_TIMEOUT_SEC:g} 秒", squad)
+        for guide in (squad, workflows):
+            self.assertIn(f"`timeout_sec` 默认 {DEFAULT_WAIT_TIMEOUT_SEC:g} 秒", guide)
+        self.assertIn(f"--timeout-sec {DEFAULT_WAIT_TIMEOUT_SEC:g}", workflows)
         self.assertIn("开审默认仅传 `repo`、`branch`", squad)
         self.assertRegex(squad, r"`UNKNOWN`[^。]*禁止[^。]*重派")
         for field in ("intent", "focus"):

@@ -8,7 +8,7 @@ BBX（BlackBox Execution）是一个**面向多 Agent 协同交互的专用 Harn
 
 ## 核心能力
 
-- **`bbx-runtime`** 提供无头 CLI、Stdio MCP 桥、宿主钩子和追加事实账本。队长可异步派工、等待或中止作业，在隔离检出中验测与审查。`bbx exec` 支持只读探路与副本排障，`bbx status --probe` 检查运行时。
+- **`bbx-runtime`** 提供无头 CLI、Stdio MCP 桥、宿主钩子和追加事实账本。队长可异步派工、等待或中止作业，在隔离检出中验测与审查。`bbx exec` 支持只读探路与副本排障，`bbx status --probe` 检查运行时。常驻 MCP 桥可在空闲时[热切到同契约快照](docs/architecture/runtime-surface.md)，宿主超时配置变更需重连。
 - **`bbx-conductor`** 是零 Python 的编排规则包，提供主控规程、分支队长 `bbx-squad-lead`、副队长 `bbx-deputy-lead`、`/bbx-plan-max` 只读核验技能与审查模板。AGY 用原生 `Proceed` 确认计划，合入 `main` 时逐次请求人工确认。
 - **`bbx-observer/`** 是仓库顶层独立的只读 Node.js 前端。它直接读取本机事件、分支记录和热池状态，在同一时间轴展示多仓任务，按需查看会话轨迹。只查热池可用 `bbx status --pool`。
 

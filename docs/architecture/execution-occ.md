@@ -42,6 +42,6 @@
 
 ## 4. 策略与门禁归因
 
-- [model-policy.json](../../model-policy.json) 由 `model_policy` 按角色与模型目录解析，查线程设置核验。所有分支与委派共享单热池，`pool` 的 `max_active_turns` 与 `max_active_write_turns` 分别限总槽和写槽，`max_threads` 与 `max_depth` 限单回合子代理线程数与深度。写槽满时审查和探路可用剩余总槽。排队取消不扣工兵次数，准入后才计 `timeouts.turn_sec`。
+- [model-policy.json](../../model-policy.json) 由 `model_policy` 按角色与模型目录解析，查线程设置核验。所有分支与委派共享单热池，`pool` 的 `max_active_turns` 与 `max_active_write_turns` 分别限总槽和写槽，`max_threads` 与 `max_depth` 限单回合子代理线程数与深度。写槽满时审查和探路可用剩余总槽。排队取消不扣工兵次数，准入后按档执行活性超时。
 - `detach_sec` 内未确认停止仅封存本租约，后台清理占槽。滞留达 `stalled_detach_sec` 或槽满则暂停准入，健康回合结束后回收进程组。CoW 仅在未派发或确认停止时用 `mark_stopped()` 删除。
 - 静检见 `check_model_policy.py` 与 `check_handoff_contracts.py`。契约测试见 [队长通信](../../tests/contracts/test_agy_relay.py)、[运行器](../../tests/contracts/test_codex_runner_turns.py)、[租约](../../tests/contracts/test_lease_kernel.py) 与 [候选](../../tests/contracts/test_occ_candidates.py)。

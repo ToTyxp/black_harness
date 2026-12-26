@@ -76,11 +76,11 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 
 ## `bbx_wait` 吸纳与 `bbx_abort` 中止
 
-- `bbx_wait` 按分支执行 `wait_any`，可用 `lease_ids` 限定票据。`timeout_sec` 默认 240 秒，超时继续等，禁止据此中止或重派。收齐本波再从同支新 HEAD 派下一波，中途禁止 `merge-main`。读集漂移（`API_PIN_DRIFT`）、脏树（`DIRTY_WORKTREE`）或分支头失配时禁止强行覆盖。
+- `bbx_wait` 按分支执行 `wait_any`，可用 `lease_ids` 限定票据。`timeout_sec` 默认 540 秒，超时继续等，禁止据此中止或重派。收齐本波再从同支新 HEAD 派下一波，中途禁止 `merge-main`。读集漂移（`API_PIN_DRIFT`）、脏树（`DIRTY_WORKTREE`）或分支头失配时禁止强行覆盖。
 - `bbx_abort` 指定单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，禁止重派或复用工作区。须取得池端停止确认或核验外部 `binding` 实证才能解封，进程退出不能证明工兵已停。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx wait <repo> --branch feat/<slug> --lease-ids '["<lease_id>"]' --timeout-sec 240
+~/.gemini/config/plugins/bbx-runtime/bin/bbx wait <repo> --branch feat/<slug> --lease-ids '["<lease_id>"]' --timeout-sec 540
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx abort <repo> --branch feat/<slug> --lease-id <lease_id> --reason "<reason>"
 ```
 

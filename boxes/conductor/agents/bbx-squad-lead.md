@@ -28,7 +28,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 `bbx_submit` 从快照继承 `plan` 或 `goal`、`protect`、主控会话目录与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 与聚焦的 `verify_cmd`（已锁定既有回归用例时直接复用同一完整测试标识）。单片用 `allow` 声明排他写范围 `X`，按需用 `read_pins` 固定读集，`context_refs` 只传仓库相对路径。重试必须同号原参，异参报 `REQUEST_CONFLICT`。
 
-单批至多 12 片。每条目标分支只设一名 `bbx_wait` 吸纳者。保存完整 `bbx_submit` 回执，断连后凭原票继续等。`bbx_wait` 传 `repo`、`branch`，可用 `lease_ids` 限定票据，`timeout_sec` 默认 240 秒。超时继续等，直到本波全部处置。
+单批至多 12 片。每条目标分支只设一名 `bbx_wait` 吸纳者。保存完整 `bbx_submit` 回执，断连后凭原票继续等。`bbx_wait` 传 `repo`、`branch`，可用 `lease_ids` 限定票据，`timeout_sec` 默认 540 秒。超时继续等，直到本波全部处置。
 
 显式中止或核验解封时用 `bbx_abort` 传 `repo`、`branch` 与票据中的单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，池端停止确认或外部 `binding` 核验通过前禁止释锁、重派或复用工作区。
 

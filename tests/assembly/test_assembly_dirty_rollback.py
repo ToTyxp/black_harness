@@ -13,6 +13,7 @@ from assembly._defaults import STABLE_RELEASES
 from assembly.container import build_runtime
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
+from contracts.cli.cli_contract import derive_mcp_timeouts
 from contracts.primitives.runtime_env import resolve_pool_socket_path
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
 from tests._support.sandbox import reap_sandbox, sandbox_env
@@ -41,6 +42,13 @@ class DirtyRollbackTests(RuntimeTestBase):
         else:
             self.assertEqual((self.releases / "current").resolve(), self.releases / sha)
             self.assertEqual(self.runtime_dir.resolve(), self.releases / sha / "bbx-runtime")
+            policy = json.loads((self.runtime_dir / "model-policy.json").read_bytes())
+            if sha in STABLE_RELEASES:
+                turn = policy["timeouts"]["turn_sec"]
+            else:
+                turn = max(tier["max_sec"] for tier in policy["effort_turn_timeouts"].values())
+            config = json.loads((self.runtime_dir / "mcp_config.json").read_bytes())
+            self.assertEqual(config["mcpServers"]["bbx"]["timeoutSeconds"], derive_mcp_timeouts(turn)[1])
 
     def test_refuse_unlisted_before_git_export(self):
         self.paths(self.home)

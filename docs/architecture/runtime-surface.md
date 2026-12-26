@@ -14,7 +14,7 @@
 
 ### 命令与回执
 
-1. 除 `lead`、`recast`、`gc` 外，[CLI 子命令](../../README.md) 均投影为 MCP 工具。桥将工具参数转换为 CLI 参数和载荷，调用前比对目标快照的 `CLI_CONTRACT_VERSION`。版本未知或不匹配时拒绝调用，重连刷新 Schema。
+1. 除 `lead`、`recast`、`gc` 外，[CLI 子命令](../../README.md) 均投影为 MCP 工具。桥将工具参数转换为 CLI 参数和载荷，调用前比对目标快照的 `CLI_CONTRACT_VERSION`。版本未知或不匹配时拒绝调用，重连刷新 Schema。已安装的 `bbx-mcp` 未指定 `BBX_RUNTIME_BIN` 时，在无在途调用和待发响应的帧边界热切到同契约且支持接续的当前桥，保留协商协议。回滚到不支持接续的快照时原桥继续转发。宿主重连后才采用快照中 mcp_config.json 的新 `timeoutSeconds`。
 2. CLI 输出完整严格 JSON。MCP 生产者按 [receipt_contract.py](../../contracts/cli/receipt_contract.py) 的 `MCP_OUTPUT_LIMIT_BYTES` 控制整个 UTF-8 帧，含换行。提交票据共享字段由 `SubmitResult`、`LeaseTicket` 与 `TicketBinding` 推导，消费端还原并校验身份，禁止手抄投影字段。
 3. 裁决、票据或完整 `request_id` 等证据装不下时，生产者返回 `ok=False`、`evidence_incomplete=True`。桥整包拒绝超限帧，禁止截断已编码的 JSON 或把预览当完整证据。
 

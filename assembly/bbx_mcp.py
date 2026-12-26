@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 from functools import partial
 import os
 from pathlib import Path
+import select
 import selectors
 import signal
 import subprocess
@@ -41,18 +43,31 @@ _ROOT = Path(__file__).resolve().parents[1]
 _PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
+def _is_installed_runtime(root: Path) -> bool:
+    releases = root.parent.parent
+    return root.name == "bbx-runtime" and (
+        releases.name == "releases"
+        or COMMIT_OID_RE.fullmatch(root.parent.name) is not None
+        or (releases / "current").is_symlink()
+    )
+
+
+def _supports_bridge_handover(entry: Path) -> bool:
+    return any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "add_argument"
+        and any(isinstance(arg, ast.Constant) and arg.value == "--protocol-version" for arg in node.args)
+        for node in ast.walk(ast.parse(entry.read_bytes()))
+    )
+
+
 def _runtime_bin() -> Path:
     if override := resolve_runtime_bin_override():
         candidate = expand_host_path(override)
     else:
         root = _ROOT
         releases = root.parent.parent
-        installed = root.name == "bbx-runtime" and (
-            releases.name == "releases"
-            or COMMIT_OID_RE.fullmatch(root.parent.name)
-            or (releases / "current").is_symlink()
-        )
-        if installed:
+        if _is_installed_runtime(root):
             candidate = releases / "current" / "bbx-runtime" / "bin" / "bbx"
         else:
             current = resolve_releases_dir() / "current" / "bbx-runtime" / "bin" / "bbx"
@@ -404,23 +419,67 @@ class _Bridge:
             worker.join(timeout=max(0, deadline - monotonic()))
 
 
+def _try_handover(bridge: _Bridge) -> None:
+    try:
+        if not _is_installed_runtime(_ROOT) or resolve_runtime_bin_override():
+            return
+        with bridge._slot_lock, bridge._write_lock:
+            if bridge._active or bridge._workers:
+                return
+            target = _runtime_bin()
+            entry = (target.parent.parent / "assembly" / "bbx_mcp.py").resolve()
+            if (not entry.is_file() or entry == Path(__file__).resolve()
+                    or _read_contract_version(target) != CLI_CONTRACT_VERSION
+                    or not _supports_bridge_handover(entry)):
+                return
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.execv(sys.executable, [
+                sys.executable, "-B", "-u", str(entry), f"--protocol-version={bridge._protocol_version}",
+            ])
+    except (OSError, SyntaxError, ValueError):
+        # A release can disappear during cutover. Keep serving on the open pipes.
+        return
+
+
+def _receive_line(bridge: _Bridge, line: bytearray) -> None:
+    try:
+        message = load_json_strict(line.decode("utf-8"), phase="mcp")
+    except BbxError as exc:
+        record_rejection(exc.code)
+        bridge._send(_rpc_error(-32700, f"Parse error ({exc.code})"))
+        return
+    except UnicodeDecodeError:
+        bridge._send(_rpc_error(-32700, "Parse error"))
+        return
+    bridge.receive(message)
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--protocol-version", choices=_PROTOCOL_VERSIONS, default=_PROTOCOL_VERSIONS[0])
+    args = parser.parse_args()
     # The plugin starts inside its runtime, which release GC can remove.
     if _ROOT.name == "bbx-runtime" and Path.cwd().is_relative_to(_ROOT.parent):
         anchor_runtime_paths(os.environ)
         os.chdir(_ROOT.parent.parent)
     bridge = _Bridge()
-    for line in sys.stdin.buffer:
-        try:
-            message = load_json_strict(line.decode("utf-8"), phase="mcp")
-        except BbxError as exc:
-            record_rejection(exc.code)
-            bridge._send(_rpc_error(-32700, f"Parse error ({exc.code})"))
-            continue
-        except UnicodeDecodeError:
-            bridge._send(_rpc_error(-32700, "Parse error"))
-            continue
-        bridge.receive(message)
+    bridge._protocol_version = args.protocol_version
+    pending_buf = bytearray()
+    while True:
+        select.select([0], [], [])
+        # Only unread kernel bytes survive execv.
+        if not pending_buf:
+            _try_handover(bridge)
+        chunk = os.read(0, 65536)
+        if not chunk:
+            if pending_buf:
+                _receive_line(bridge, pending_buf)
+            break
+        pending_buf.extend(chunk)
+        while (nl := pending_buf.find(b"\n")) >= 0:
+            _receive_line(bridge, pending_buf[:nl])
+            del pending_buf[:nl + 1]
     bridge.finish()
     return 0
 

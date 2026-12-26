@@ -36,7 +36,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         policy_path = cls.release_repo / "model-policy.json"
         original = policy_path.read_bytes()
         policy = json.loads(original)
-        policy["timeouts"]["turn_sec"] = 721.25
+        policy["effort_turn_timeouts"]["max"]["max_sec"] = 2721.25
         policy_path.write_text(json.dumps(policy))
         cls.first_release = init_repo(cls.release_repo)
         defaults = cls.release_repo / "assembly/_defaults.py"
@@ -92,20 +92,24 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         shutil.copytree(self.release_repo, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
         policy = source / "model-policy.json"
         data = json.loads(policy.read_bytes())
+        del data["effort_turn_timeouts"]
         data["timeouts"] = {"turn_sec": 600.0, "model_catalog_sec": 10.0}
         policy.write_text(json.dumps(data), encoding="utf-8")
 
         # Reproduce the strict timeout contract of 4fdc987 without requiring its Git object.
         loader = source / "contracts/policies/model_policy.py"
-        current = loader.read_text(encoding="utf-8")
-        historical = current.replace(', "detach_sec", "stalled_detach_sec"', "")
-        historical = historical.replace(
-            '    if timeouts["detach_sec"] > timeouts["stalled_detach_sec"]:\n'
-            '        raise ValueError("Expected timeouts.detach_sec <= timeouts.stalled_detach_sec")\n', "")
-        historical = historical.replace(
-            'DETACH_TIMEOUT_SEC = _POLICY.timeouts["detach_sec"]\n'
-            'STALLED_DETACH_TIMEOUT_SEC = _POLICY.timeouts["stalled_detach_sec"]\n', "")
-        loader.write_text(historical, encoding="utf-8")
+        loader.write_text("""
+from pathlib import Path
+from types import SimpleNamespace
+from contracts.primitives.json_strict import loads_strict
+from contracts.primitives.schema import check_keys
+
+
+def load_model_policy():
+    data = loads_strict((Path(__file__).resolve().parents[2] / "model-policy.json").read_bytes())
+    timeouts = check_keys(data["timeouts"], {"turn_sec", "model_catalog_sec"}, "timeouts")
+    return SimpleNamespace(timeouts=timeouts)
+""", encoding="utf-8")
         sha = init_repo(source)
 
         snapshot = build_release_snapshot(source, self.tmp / "releases", sha, from_git=True)
@@ -137,7 +141,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             configs.append((snapshot / "bbx-runtime/mcp_config.json").read_bytes())
         self.assertEqual(configs[0], configs[1])
         server = json.loads(configs[0])["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(721.25)[1])
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(2721.25)[1])
 
     def test_review_policy_and_engine_are_required_on_historical_rollback(self) -> None:
         snapshot = build_release_snapshot(self.release_repo, self.tmp / "releases", self.first_release, from_git=True)
