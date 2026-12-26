@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 from boxes.worktree_occ import WorktreeOccEngine, _git
 from boxes.worktree_occ._state import file_lock
-from contracts.ports.worktree_contract import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, BranchContract, MergeConfirmation
+from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, MergeConfirmation
 from tests.contracts._occ_test_base import OccTestBase, commit_paths
 from vocab import BbxError
 
@@ -148,7 +148,7 @@ class OccCoordinatorExam(OccTestBase):
             self.review()
 
             def confirm(_):
-                with file_lock(state.subdir(RUN_LOCKS_SUBDIR) / "batch.lock", blocking=False):
+                with file_lock(state.lock_path("batch"), blocking=False):
                     with file_lock(state.root / POLICY_LOCK_FILE, blocking=False):
                         pass
                 change()

@@ -3,12 +3,13 @@
 from dataclasses import replace
 from hashlib import sha256
 import os
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _git, _jj_backend as jj, _landing, _lease_state, _records
+from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _jj_backend as jj, _landing, _lease_state, _records
 from boxes.worktree_occ._state import read_json, write_json
-from contracts.ports.worktree_contract import BranchContract
+from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT, BranchContract
 from contracts.primitives.atomic_io import try_lock_existing
 from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import OccTestBase, DEFAULT_VERIFY_CMD
@@ -35,6 +36,39 @@ class StateExam(OccTestBase):
         with self.assertRaises(BbxError) as unsafe:
             _git.repository(self.repo)
         self.assertEqual(unsafe.exception.code, "BAD_STATE_RECORD")
+
+    def test_move_repairs_children_and_copy_cannot_claim_workspace(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Delivery")
+        engine.branch_configure(self.repo, "delivery", contract)
+        state = self.repo_state
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        binding = state.workspace_root / ".bbx-workspace.json"
+        key = sha256(os.fsencode(state.common)).hexdigest()[:16]
+        self.assertEqual((state.root / "workspace_id").read_text().strip(), key)
+        self.assertEqual(read_json(binding)["workspace_id"], key)
+        copy = shutil.copytree(self.repo, self.root / "copy")
+        with self.assertRaises(BbxError) as conflict:
+            engine.branch_configure(copy, "delivery", contract)
+        self.assertEqual(conflict.exception.code, "WORKSPACE_ROOT_CONFLICT")
+        self.repo = self.repo.rename(self.root / "renamed")
+        engine.branch_configure(self.repo, "delivery", contract)
+        self.assertEqual(self.repo_state.workspace_root, state.workspace_root)
+        self.assertEqual(read_json(binding)["common_git"], str(self.repo / ".git"))
+        self.assertEqual(_git.repository(child)[0], self.repo)
+        self.assertEqual(_git.line(self.repo, "config", "core.repositoryformatversion"), "0")
+
+    def test_lock_shards_disambiguate_identical_slice_stems(self):
+        state = self.repo_state
+        with state.slice_lock("a__b", "c"), state.slice_lock("a", "b__c"):
+            paths = list((state.root / "locks/slices").glob("*/a__b__c.lock"))
+            self.assertEqual({p.parent.name for p in paths},
+                             {sha256(key).hexdigest()[:16] for key in (b"a__b\0c", b"a\0b__c")})
+
+        runs = [{"run_id": rid, "instance_id": rid, "slices": {sid: {}}}
+                for rid, sid in (("a__b", "c"), ("a", "b__c"))]
+        with state.slice_lock("a", "b__c"):
+            self.assertEqual(_gc._locks(state, runs)[0], {"a"})
 
     def test_enumeration_errors_and_reverse_lock_order_fail_closed(self):
         state = self.repo_state
@@ -87,6 +121,9 @@ class ArchivedLeaseExam(LeaseKernelBase):
         projection = state.subdir("leases") / f"{receipt.run_id}+one.json"
         projection.unlink()
 
+        indexed = state.subdir("requests") / f"{sha256(b'Repeat').hexdigest()}.json"
+        self.assertEqual(read_json(indexed), read_json(cold)["request"])
+        indexed.unlink()
         with self.subTest("no request index"):
             self.assertEqual(self.submit("Repeat", spec("one")), replace(receipt, replayed=True))
         with self.subTest("disjoint scope without request index"):
@@ -94,7 +131,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertFalse(state.records("runs"))
         self.assertEqual(cold.read_bytes(), original)
         self.assertFalse(projection.exists())
-        self.assertFalse(state.subdir("requests").exists())
+        self.assertFalse(indexed.exists())
         self.assertEqual(self.engine.status(self.repo, receipt.run_id)["run"]["run_id"], receipt.run_id)
 
         # A run-backed replay checks the full batch. An independent index takes precedence.
@@ -114,13 +151,78 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.check_error("RUN_ID_CASE_CONFLICT", self.init, self.engine, "other", run_id="RESERVED")
 
     @patch.object(jj, "require_version")
-    def test_archived_worker_holds_scope_until_hot_abort(self, _version):
+    def test_hot_scopes_wait_and_status_skip_old_archives(self, _version):
+        receipt = self.submit("live", spec("one"))
+        state = self.repo_state
+        cold = state.archive("runs", create=True)
+        old = cold / "old.json"
+        old.touch()
+        os.utime(old, ns=(1, 1))
+        for number in range(2000):
+            os.link(old, cold / f"old{number}.json")
+        ticket, = receipt.tickets
+        self.assertEqual(self.wait(ticket.lease_id)["pending"], [ticket.lease_id])
+        binding = self.engine.resolve_child_worktree(self.repo, "delivery")
+        self.assertEqual(binding.active_worker_scopes, (("src/one.txt",),))
+        run = state.run(receipt.run_id)
+        for number in range(STATUS_RUNS_LIMIT):
+            rid = f"recent{number}"
+            write_json(cold / f"{rid}.json", {**run, "run_id": rid, "merged_verified_sha": self.base,
+                                               "slices": {}, "planned_slices": []})
+        status = self.engine.status(self.repo)
+        self.assertEqual(status["total_runs"], 2002 + STATUS_RUNS_LIMIT)
+        self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
+        self.assertEqual(status["runs"][0]["run_id"], receipt.run_id)
+
+    def test_gc_moves_delegation_only_after_both_merges(self):
+        opened = self.engine.open_delegation(self.repo, branch="delivery", deputy_id="api", goal="API",
+                                             gate=DEFAULT_VERIFY_CMD, allow=["app/[locale]/**"])
+        self.engine.merge_branch(self.repo, opened["child_branch"], self.base)
+        state = self.repo_state
+        path = _records.delegation_path(state, opened["delegation_id"])
+        self.engine.gc(self.repo, apply=True)
+        self.assertTrue(path.exists())
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base)
+        self.engine.gc(self.repo, apply=True)
+        self.assertFalse(path.exists())
+        self.assertEqual(read_json(state.archive("delegations") / path.name)["state"], "ABSORBED")
+        self.assertEqual(self.engine.list_delegations(self.repo, "delivery")[0].state, "ABSORBED")
+
+    @patch.object(jj, "require_version")
+    def test_gc_archives_sealed_requests_outside_the_hot_window(self, _version):
+        receipt = self.submit("first", spec("one"))
+        self.abort(receipt.tickets[0].lease_id)
+        state = self.repo_state
+        run = state.run(receipt.run_id)
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base)
+        index = state.subdir("requests") / f"{sha256(b'first').hexdigest()}.json"
+        index.unlink()
+        hot = state.subdir("runs") / f"{receipt.run_id}.json"
+        os.utime(hot, ns=(1, 1))
+        for number in range(STATUS_RUNS_LIMIT):
+            state.save_run({**run, "run_id": f"recent{number}", "slices": {}, "planned_slices": []})
+        self.engine.gc(self.repo)
+        self.assertTrue(hot.exists())
+        self.engine.gc(self.repo, apply=True)
+        self.assertFalse(hot.exists())
+        self.assertEqual(read_json(index), run["request"])
+        self.assertEqual(read_json(state.archive("runs") / hot.name), run)
+        self.assertEqual(read_json(state.archive("run-names") / hot.name), {"run_id": receipt.run_id})
+        self.assertEqual(self.engine.status(self.repo)["total_runs"], STATUS_RUNS_LIMIT + 1)
+        with patch.object(type(state), "iter_archived_runs", side_effect=AssertionError):
+            self.assertEqual(self.submit("first", spec("one")), replace(receipt, replayed=True))
+            self.check_error("REQUEST_CONFLICT", self.submit, "first", spec("different"))
+
+    @patch.object(jj, "require_version")
+    def test_hot_worker_supersedes_archived_copy_until_abort(self, _version):
         ticket, = self.submit("first", spec("one")).tickets
         state = self.repo_state
         hot = state.subdir("runs") / f"{ticket.run_id}.json"
         cold = state.archive("runs") / hot.name
         cold.parent.mkdir(parents=True)
-        hot.rename(cold)
+        shutil.copyfile(hot, cold)
         original = cold.read_bytes()
         index = state.subdir("leases") / f"{ticket.run_id}+one.json"
 
@@ -135,8 +237,8 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertEqual(lease["lease_id"], ticket.lease_id)
         self.engine.gc(self.repo, apply=True)
         self.assertTrue(index.exists())
-        self.assertTrue(hot.with_suffix(".lock").exists())
-        self.assertFalse(hot.exists())
+        self.assertTrue(state.lock_path(ticket.run_id).exists())
+        self.assertTrue(hot.exists())
 
         self.assertEqual(self.abort(ticket.lease_id)["state"], "ABORTED")
         self.assertEqual(cold.read_bytes(), original)
@@ -149,21 +251,23 @@ class ArchivedLeaseExam(LeaseKernelBase):
         cold.write_bytes(b"superseded")
         self.assertFalse(self.submit("second", spec("one")).replayed)
 
-    def test_bracket_scope_is_readable_only_on_existing_delegation(self):
+    def test_bracket_scope_on_worker_and_delegation(self):
         options = dict(branch="delivery", deputy_id="api", goal="API", gate=DEFAULT_VERIFY_CMD)
         scope = ["app/[locale]/**"]
-        self.check_error("INVALID_SCOPE", self.engine.open_delegation, self.repo, allow=scope, **options)
-        self.check_error("BAD_SLICE_SPEC", self.submit, "forbidden", spec("one", scope[0]))
-        opened = self.engine.open_delegation(self.repo, allow=["app/**"], **options)
+        with patch.object(jj, "require_version"):
+            ticket, = self.submit("locale", spec("one", scope[0])).tickets
+        self.abort(ticket.lease_id)
+        opened = self.engine.open_delegation(self.repo, allow=scope, **options)
         state = self.repo_state
         hot = _records.delegation_path(state, opened["delegation_id"])
         cold = state.archive("delegations") / hot.name
         cold.parent.mkdir(parents=True)
-        write_json(cold, {**read_json(hot), "write_scope": scope})
+        write_json(cold, {**read_json(hot), "write_scope": ["app/**"]})
         target = _records.child_ref("delivery--dep-api")
-        self.assertEqual(_records.lookup(state, target).write_scope, ("app/**",))
+        self.assertEqual(_records.lookup(state, target).write_scope, tuple(scope))
         self.assertEqual(self.engine.list_delegations(self.repo, "delivery"), (_records.lookup(state, target),))
         hot.unlink()
+        scope = ["app/**"]
         self.assertEqual(_records.lookup(state, target).write_scope, tuple(scope))
         self.assertEqual(self.engine.list_delegations(self.repo, "delivery"), (_records.lookup(state, target),))
         parent = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == "feat/delivery")
@@ -194,8 +298,8 @@ class ArchivedLeaseExam(LeaseKernelBase):
         state.save_run(run)
 
         def create_workspace(*args):
-            for path, expected in ((".policy.lock", "acquired"), (f"runs/{receipt.run_id}.lock", "acquired"),
-                                   (f"slices/{receipt.run_id}__one.lock", "busy"),
+            for path, expected in ((".policy.lock", "acquired"), (state.lock_path(receipt.run_id), "acquired"),
+                                   (state.lock_path(receipt.run_id, "one"), "busy"),
                                    (f"jj-locks/{item['lease']['instance_id']}.lock", "busy")):
                 with try_lock_existing(state.root / path) as status:
                     self.assertEqual(status, expected)

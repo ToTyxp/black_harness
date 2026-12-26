@@ -70,12 +70,11 @@ def _delegation_summary(lease, states):
 def _repository_status(repo, state):
     instances = {}
     leases = {}
-    total_runs = total_merges = 0
+    total_merges = 0
+    total_runs, recent = state.recent_runs(STATUS_RUNS_LIMIT)
 
     def run_summaries():
-        nonlocal total_runs
-        for mtime_ns, run in state.iter_runs_with_mtime():
-            total_runs += 1
+        for mtime_ns, run in recent:
             run_id, target = run["run_id"], run["target_ref"]
             for lease in _lease_state.open_in_run(run):
                 leases.setdefault(target, []).append(asdict(lease))

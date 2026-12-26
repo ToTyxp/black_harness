@@ -1,6 +1,8 @@
 """Atomic OCC snapshots and kernel locks shared by linked Git worktrees."""
 
 from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+from heapq import nlargest
 import os
 from pathlib import Path
 import stat
@@ -10,8 +12,8 @@ from contracts.primitives import atomic_io
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import load_strict
 from contracts.primitives.runtime_env import resolve_canonical_path
-from vocab import POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError
-from vocab.protocol import ARCHIVE_SUBDIR, JJ_LOCKS_SUBDIR, RUN_NAMES_SUBDIR
+from vocab import REQUESTS_SUBDIR, POLICY_LOCK_FILE, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError
+from vocab.protocol import ARCHIVE_SUBDIR, JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR
 
 
 _held = threading.local()
@@ -130,12 +132,22 @@ class State:
     def policy_lock(self):
         return _ordered_lock(directory(self.root, create=True) / POLICY_LOCK_FILE, _POLICY)
 
+    def lock_path(self, run_id, slice_id=None, *, create=False):
+        if slice_id is None:
+            kind, key, width, stem = RUN_LOCKS_SUBDIR, run_id, 2, run_id
+        else:
+            kind, key, width = SLICE_LOCKS_SUBDIR, f"{run_id}\0{slice_id}", 16
+            stem = f"{run_id}__{slice_id}"
+        root = directory(self.subdir(LOCKS_SUBDIR, create=create) / kind, create=create)
+        shard = sha256(key.encode()).hexdigest()[:width]
+        return directory(root / shard, create=create) / f"{stem}.lock"
+
     def run_lock(self, run_id):
-        path = self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run_id}.lock"
+        path = self.lock_path(run_id, create=True)
         return _ordered_lock(path, _RUN)
 
     def slice_lock(self, run_id, slice_id, *, blocking=False):
-        path = self.subdir(SLICE_LOCKS_SUBDIR, create=True) / f"{run_id}__{slice_id}.lock"
+        path = self.lock_path(run_id, slice_id, create=True)
         return _ordered_lock(path, _SLICE, blocking=blocking)
 
     def instance_jj_lock(self, instance_id):
@@ -150,8 +162,14 @@ class State:
         with self.policy_lock(), self.run_lock(run_id), self.slice_lock(run_id, slice_id, blocking=blocking):
             yield
 
-    def archive(self, name):
-        return directory(self.subdir(ARCHIVE_SUBDIR) / name)
+    def archive(self, name, *, create=False):
+        return directory(self.subdir(ARCHIVE_SUBDIR, create=create) / name, create=create)
+
+    def hot_runs(self):
+        for path in sorted(scan(self.subdir(RUN_LOCKS_SUBDIR), "*.json")):
+            snapshot = _read_run_with_mtime(path, path.stem, required=False)
+            if snapshot is not None:
+                yield snapshot[1]
 
     def effective_keys(self, name):
         """Resolve each key through record_path so a hot transition wins regardless of mtime."""
@@ -172,9 +190,9 @@ class State:
         key = run_id.casefold()
         if any(row["run_id"].casefold() == key for row in self.records(RUN_LOCKS_SUBDIR)):
             return True
-        if any(path.stem.casefold() == key for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json")):
+        if read_json(self.archive(RUN_NAMES_SUBDIR) / f"{key}.json") is not None:
             return True
-        return read_json(self.archive(RUN_NAMES_SUBDIR) / f"{key}.json") is not None
+        return any(path.stem.casefold() == key for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json"))
 
     def run(self, run_id, *, required=True):
         path = self.record_path(RUN_LOCKS_SUBDIR, run_id)
@@ -185,11 +203,32 @@ class State:
         for run_id in self.effective_keys(RUN_LOCKS_SUBDIR):
             yield _read_run_with_mtime(self.record_path(RUN_LOCKS_SUBDIR, run_id), run_id)
 
+    def recent_runs(self, limit):
+        hot = {path.stem: path for path in scan(self.subdir(RUN_LOCKS_SUBDIR), "*.json")}
+        cold = [path for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json") if path.stem not in hot]
+        total = len(hot) + len(cold)
+        paths = list(hot.values())
+        if len(paths) < limit:
+            paths.extend(nlargest(limit - len(paths), cold, key=lambda p: (p.lstat().st_mtime_ns, p.stem)))
+        return total, (_read_run_with_mtime(self.record_path(RUN_LOCKS_SUBDIR, p.stem), p.stem) for p in paths)
+
     def iter_archived_runs(self):
         """Skip archived copies superseded by a hot transition under the policy lock."""
         for path in sorted(scan(self.archive(RUN_LOCKS_SUBDIR), "*.json")):
             if self.record_path(RUN_LOCKS_SUBDIR, path.stem) == path:
                 yield _read_run_with_mtime(path, path.stem)[1]
+
+    def request_path(self, request_id, *, create=False):
+        key = sha256(request_id.encode()).hexdigest()
+        return self.subdir(REQUESTS_SUBDIR, create=create) / f"{key}.json"
+
+    def index_request(self, request):
+        path = self.request_path(request["request_id"], create=True)
+        existing = read_json(path)
+        if existing is None:
+            write_json(path, request)
+        elif existing != request:
+            raise BbxError("lease", "REQUEST_CONFLICT", request["request_id"])
 
     def save_run(self, run) -> None:
         write_json(self.subdir(RUN_LOCKS_SUBDIR, create=True) / f"{run['run_id']}.json", run)

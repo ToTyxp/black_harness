@@ -21,7 +21,7 @@ LegacyContract = namedtuple("LegacyContract", (
 ))
 LegacySnapshot = namedtuple("LegacySnapshot", (
     "target_ref", "instance_id", "contract_version", "contract", "reviews", "merged_verified_sha",
-    "merged_children", "coordinator", "review_evidence", "child_evidence", "gate_evidence",
+    "merged_children", "coordinator", "gate_evidence",
 ))
 
 
@@ -379,8 +379,8 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertIn(("policy_lock", "run_lock", "slice_lock"), acquisitions)
 
     def assert_execution_unlocked(self, state, *sids):
-        paths = [state.root / ".policy.lock", state.subdir("runs") / "batch.lock"]
-        paths.extend(state.subdir("slices") / f"batch__{sid}.lock" for sid in sids)
+        paths = [state.root / ".policy.lock", state.lock_path("batch")]
+        paths.extend(state.lock_path("batch", sid) for sid in sids)
         paths.extend(state.subdir("slots").glob("*"))
         for path in paths:
             with file_lock(path, blocking=False):

@@ -323,11 +323,11 @@ class PlanTreeReviewTests(RuntimeTestBase):
         active = self.runtime.occ.active_branch(self.repo, TRUNK)
         path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         data = json.loads(path.read_bytes())
-        data["review_evidence"]["1"].update(review_mode="trunk_seam", parent_instance_id=None,
+        data["reviews"][0].update(review_mode="trunk_seam", parent_instance_id=None,
                                             parent_contract_version=None, parent_plan_sha256=None)
         data["merged_children"][0].update(review_passed=True, parent_instance_id=active.instance_id,
                                           parent_contract_version=1, parent_plan_sha256=None)
-        data["child_evidence"][f"{tip}:{tip}"]["review_out_path"] = "old.json"
+        data["merged_children"][0]["review_out_path"] = "old.json"
         path.write_text(json.dumps(data), encoding="utf-8")
         denied = self.cli("merge-main", TRUNK, tip, expected_code=1)
         self.assertEqual(denied["code"], "DELIVERY_REVIEW_REQUIRED")
@@ -468,7 +468,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         active = self.runtime.occ.active_branch(self.repo, TRUNK)
         path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         data = json.loads(path.read_bytes())
-        del data["child_evidence"]
+        self.assertNotIn("child_evidence", data)
         check_reader(path, data, "merged_children", ("status",))
         for _ in range(2):
             self.cli("status")
@@ -506,16 +506,25 @@ class PlanTreeReviewTests(RuntimeTestBase):
         path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         original = path.read_bytes()
         data = json.loads(original)
-        self.assertEqual(data["review_evidence"]["2"]["prior_reviewed_sha"], first)
-        self.assertEqual(data["review_evidence"]["2"]["review_mode"], "incremental")
-        self.assertEqual(data["child_evidence"][f"{tip}:{tip}"]["changed_files"], ["leaf.txt"])
+        self.assertEqual(data["reviews"][1]["prior_reviewed_sha"], first)
+        self.assertEqual(data["reviews"][1]["review_mode"], "incremental")
+        self.assertEqual(data["merged_children"][0]["changed_files"], ["leaf.txt"])
         branches = self.cli("status")["branches"]
         [status] = [row for row in branches if row["branch"] == TRUNK]
         self.assertEqual(status["review_status"], "HEAD_ADVANCED")
         self.assertEqual(status["latest_review"]["reviewed_sha"], second)
         self.assertEqual(path.read_bytes(), original)
 
-        # A writer that only understands the base rows leaves mismatched extensions.
+        # Reconstruct a split snapshot whose base rows advance independently.
+        data["review_evidence"] = {}
+        for row in data["reviews"]:
+            entry = {key: row[key] for key in ("reviewed_sha", "main_base_sha", "contract_version")}
+            entry.update({key: row.pop(key) for key in ("prior_reviewed_sha", "review_mode")})
+            data["review_evidence"][str(row["round"])] = entry
+        child = data["merged_children"][0]
+        entry = {key: child[key] for key in ("instance_id", "parent_before")}
+        entry.update({key: child.pop(key) for key in ("changed_files", "merge_parents")})
+        data["child_evidence"] = {f"{tip}:{tip}": entry}
         data["contract_version"] += 1
         data["reviews"][-1]["reviewed_sha"] = tip
         data["merged_children"][0]["parent_before"] = first

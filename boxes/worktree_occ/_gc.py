@@ -4,23 +4,24 @@ from collections import defaultdict
 from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
+import re
 import stat
 from time import time
 
-from contracts.ports.worktree_contract import CONSULT_ARCHIVE_DIR, REVIEW_ARCHIVE_DIR
+from contracts.ports.worktree_contract import CONSULT_ARCHIVE_DIR, REVIEW_ARCHIVE_DIR, STATUS_RUNS_LIMIT
 from contracts.primitives.atomic_io import rmtree_owned, try_lock_existing
 from contracts.primitives.runtime_env import resolve_cache_dir, resolve_canonical_path, sandbox_prefix
 from vocab import (
     BbxError, CHILD_WORKTREES_DIR, COLD_ARCHIVE_RETENTION_SEC, DELEGATION_BRANCH_SEP,
     DELEGATION_BRANCHES_SUBDIR, DELEGATION_WORKTREES_DIR, LEASES_SUBDIR, MERGES_SUBDIR, POLICY_LOCK_FILE,
-    RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, parse_run_id, parse_slice_id,
+    DELEGATIONS_SUBDIR, RUN_LOCKS_SUBDIR, WORKTREE_ROOT_PREFIX, SLICE_LOCKS_SUBDIR, parse_run_id, parse_slice_id,
 )
-from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR
+from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR
 
 from . import _candidate_tree, _delegations, _journals, _landing, _snapshots, _git as g
 from . import _jj_backend as jj, _lease_state as leases, _records
 from ._spec import latest
-from ._state import directory, read_json, scan
+from ._state import State, directory, read_json, scan, sync_directory, write_json
 
 
 def _dirs(root, pattern="*"):
@@ -102,12 +103,14 @@ def _stable(item):
 
 def _locks(state, runs):
     bindings = defaultdict(set)
+    sharded = {}
     graph_runs = defaultdict(set)
     for run in runs:
         rid = run["run_id"]
         graph_runs[run["instance_id"]].add(rid)
         for sid in run["slices"]:
             bindings[f"{rid}__{sid}"].add(rid)
+            sharded[state.lock_path(rid, sid)] = rid
     # A held slice can outlive the policy transaction that started it.
     busy = set()
     files = []
@@ -120,6 +123,8 @@ def _locks(state, runs):
                 ids = graph_runs[path.stem]
             elif name == RUN_LOCKS_SUBDIR:
                 ids = {path.stem}
+            elif path in sharded:
+                ids = {sharded[path]}
             else:
                 ids = bindings.get(path.stem, {path.stem.partition("__")[0]})
             with try_lock_existing(path) as status:
@@ -182,19 +187,27 @@ def _worker(repo, state, run, item, fence, out, eligible, locks):
     if eligible and locks is not None:
         sid = parse_slice_id(item["slice_id"])
         locks.enter_context(state.slice_lock(run["run_id"], sid))
-    clean = eligible and _candidate_tree.reclaimable(repo, jj.inspect_worker(state, run, item, fence), item)
+    clean = False
+    if eligible:
+        worker = jj.inspect_worker(state, run, item, fence)
+        jj.verify_operation(state, run)
+        clean = _candidate_tree.reclaimable(repo, worker, item)
     out["clones"].append({"wt_real": str(wt), "reclaimable": clean})
     return clean, wt
 
 
-def _inspect_batch(repo, state, run, fence, out, stable, merge, apply):
+def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, legacy):
     clean = {}
     start = len(out["clones"])
     rid = run["run_id"]
     with ExitStack() as locks:
         try:
-            remove = apply and stable and any(
-                jj.worker_path(state, rid, parse_slice_id(sid)).exists() for sid in run["slices"])
+            paths = []
+            for sid, item in run["slices"].items():
+                if item["slice_id"] != parse_slice_id(sid):
+                    raise BbxError("gc", "WORKER_PATH_DENY", sid)
+                paths.append(jj.validate_worker_directory(state, run, item))
+            remove = apply and stable and any(path.exists() for path in paths)
             if remove:
                 locks.enter_context(state.run_lock(rid))
                 if state.run(rid) != run:
@@ -205,6 +218,10 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply):
                 if safe:
                     clean[sid] = wt
             # Keep the inspected workspaces locked through the entire batch decision.
+            if legacy and len(clean) != len(run["slices"]):
+                for row in out["clones"][start:]:
+                    row["reclaimable"] = False
+                return None
             if remove:
                 for sid, wt in clean.items():
                     if wt is not None:
@@ -226,12 +243,12 @@ def _imported_heads(item):
     return heads
 
 
-def _batch(repo, state, run, fence, out, eligible, merge, apply, owners):
+def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, legacy=False):
     rid = parse_run_id(run["run_id"])
     identity = run["instance_id"]
     stable = eligible and not run["pending_landing"] and all(map(_stable, run["slices"].values()))
     merged_run = merge is not None and rid in merge["run_ids"]
-    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply)
+    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply, legacy)
     if clean is None:
         stable = False
         clean = {}
@@ -241,13 +258,58 @@ def _batch(repo, state, run, fence, out, eligible, merge, apply, owners):
         owners[g.staged_ref(rid, sid)] = identity, (item["staged_oid"],), disposed
         owners[g.imported_ref(rid, sid)] = identity, _imported_heads(item), disposed
     owners[_landing.prepared_ref(run)] = identity, (_landing.prepared_oid(run),), stable and (cleared or bool(merge))
-    if stable and merged_run:
+    if cleared and merged_run:
         for path in _dirs(state.workspace_root / rid, ".recast-*"):
             _path(out, "archives", path, True, apply)
     return cleared
 
 
-def _graphs(repo, state, groups, cleared, before, fence, out, apply):
+def _batch_state(state, run, batches):
+    roots = set()
+    for item in run["slices"].values():
+        raw = Path(item["wt_real"])
+        root = raw.parent.parent
+        if root.is_symlink() or root.resolve() != root:
+            raise BbxError("gc", "WORKER_PATH_DENY", str(raw))
+        roots.add(resolve_canonical_path(root))
+    if not roots or roots == {state.workspace_root}:
+        return state
+    root = next(iter(roots))
+    key = root.name.removeprefix(WORKTREE_ROOT_PREFIX)
+    if (len(roots) != 1 or root.parent != state.workspace_root.parent or key == root.name
+            or not re.fullmatch("[0-9a-f]{16}", key)):
+        raise BbxError("gc", "WORKER_PATH_DENY", str(root))
+    for local in batches:
+        if local.workspace_root == root:
+            return local
+    legacy = State(state.common, root)
+    g.check_workspace_binding(legacy, key)
+    return legacy
+
+
+def _collect_graphs(batches, runs, fence, out, eligible, apply):
+    identity = runs[0]["instance_id"]
+    locations = []
+    for state in batches:
+        graph = jj._graph(state, runs[0])
+        if os.path.lexists(graph):
+            locations.append(state)
+        if eligible and apply and any(jj.worker_path(state, run["run_id"], sid).exists()
+                                      for run in runs for sid in run["slices"]):
+            eligible = False
+    # With no graph left, the journal alone may remain after interrupted cleanup.
+    locations = locations or [next(iter(batches))]
+    for index, state in enumerate(locations):
+        local = [run for run in runs if run["run_id"] in batches[state]]
+        owner = {"instance_id": identity, "slices": {}}
+        collected = jj.collect_graph(state, local or [owner], fence, out, eligible=eligible, apply=apply,
+                                     last=index == len(locations) - 1)
+        if not collected:
+            eligible = False
+    return eligible
+
+
+def _graphs(repo, state, groups, cleared, before, fence, out, apply, batches):
     main = g.ref_oid(repo, g.MAIN_REF)
     receipts = {r["instance_id"]: r for r in state.records(MERGES_SUBDIR)}
     pending = _pending(state)
@@ -262,8 +324,10 @@ def _graphs(repo, state, groups, cleared, before, fence, out, apply):
             changed.add(key)
         eligible = key in cleared and key not in changed
         try:
-            jj.collect_graph(state, runs, fence, out, eligible=eligible, apply=apply)
+            if not _collect_graphs(batches, runs, fence, out, eligible, apply):
+                cleared.discard(key)
         except (OSError, ValueError, BbxError) as exc:
+            cleared.discard(key)
             out["warnings"].append({"instance_id": key, "detail": str(exc)})
     return changed
 
@@ -380,6 +444,58 @@ def _retain_changed(groups, changed, settled, owners):
             owners[ref] = key, expected, False
 
 
+def _empty_legacy(state, runs, settled, out, apply):
+    root = state.workspace_root
+    branches = directory(root / ".branches")
+    paths = [root / rid for rid in runs if rid in settled]
+    paths.extend(branches / key for key in sorted(set(runs.values())) if key.startswith("inst_")
+                 and Path(key).name == key)
+    for path in (*paths, branches, root):
+        if path.is_dir() and path.resolve() == path and not any(path.iterdir()):
+            _path(out, "directories", path, True, apply, Path.rmdir)
+
+
+def _move_cold(state, name, key):
+    source = state.subdir(name) / f"{key}.json"
+    dest = state.archive(name, create=True) / source.name
+    source.replace(dest)
+    sync_directory(dest.parent)
+    sync_directory(source.parent)
+
+
+def _archive_run(state, run):
+    rid = run["run_id"]
+    with state.run_lock(rid), ExitStack() as locks:
+        for sid in sorted(run["slices"]):
+            locks.enter_context(state.slice_lock(rid, sid))
+        if state.run(rid) != run or any(leases.open_in_run(run)):
+            return
+        if any(item.get("lease", {}).get("state") == "ESCALATED" and not item.get("reported")
+               for item in run["slices"].values()):
+            return
+        if request := run.get("request"):
+            state.index_request(request)
+        path = state.archive(RUN_NAMES_SUBDIR, create=True) / f"{rid.casefold()}.json"
+        record = read_json(path)
+        if record is None:
+            write_json(path, {"run_id": rid})
+        elif record.get("run_id") != rid:
+            raise BbxError("gc", "RUN_ID_CASE_CONFLICT", rid)
+        _move_cold(state, RUN_LOCKS_SUBDIR, rid)
+
+
+def _archive(state, eligible, sealed, delegations):
+    hot = sorted(state.iter_records_with_mtime(RUN_LOCKS_SUBDIR),
+                 key=lambda row: (row[0], row[1]["run_id"]), reverse=True)
+    for _, run in hot[STATUS_RUNS_LIMIT:]:
+        if run["instance_id"] in eligible:
+            _archive_run(state, run)
+    for lease in delegations:
+        if (lease.state != "ACTIVE" and lease.parent_instance_id in sealed and lease.child_instance_id in sealed
+                and _records.delegation_path(state, lease.delegation_id).parent == state.subdir(DELEGATIONS_SUBDIR)):
+            _move_cold(state, DELEGATIONS_SUBDIR, lease.delegation_id)
+
+
 def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
     snapshots, active, merged, delegations, before = _ownership(repo, state, runs, busy)
     if selected:
@@ -398,15 +514,23 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
         owners[_delegations.draft_ref(lease)] = lease.child_instance_id, (lease.frozen_draft_sha,), not keep
     groups = defaultdict(list)
     settled = set()
+    batches = {state: {}}
     for run in runs:
         key = run["instance_id"]
         if selected and key not in selected:
             continue
         groups[key].append(run)
-        if _batch(repo, state, run, fence, out, key not in active, merged.get(key), apply, owners):
+        eligible = key not in active
+        try:
+            local = _batch_state(state, run, batches)
+            batches.setdefault(local, {})[run["run_id"]] = key
+        except (OSError, ValueError, BbxError) as exc:
+            out["warnings"].append({"run_id": run["run_id"], "detail": str(exc)})
+            local, eligible = state, False
+        if _batch(repo, local, run, fence, out, eligible, merged.get(key), apply, owners, legacy=local is not state):
             settled.add(run["run_id"])
     cleared = {key for key, group in groups.items() if all(r["run_id"] in settled for r in group)}
-    changed = _graphs(repo, state, groups, cleared, before, fence, out, apply)
+    changed = _graphs(repo, state, groups, cleared, before, fence, out, apply, batches)
     _retain_changed(groups, changed, settled, owners)
     deputies = _unbound_deputies(repo, snapshots, active)
     _refs(repo, owners, selected, {g.ref_oid(repo, name) for name in deputies}, out, apply)
@@ -419,6 +543,14 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
         _orphan_graphs(state, groups, active, fence, out, apply)
         _children(repo, state, snapshots, deputies, out, apply)
         _reviews(out, set(out["sealed_instances"]), apply)
+    for local, records in batches.items():
+        if local is not state:
+            _empty_legacy(local, records, settled, out, apply)
+    if apply and not selected:
+        retained = {owners[row["ref"]][0] for row in out["refs"]
+                    if row["ref"] in owners and not row["reclaimable"]}
+        sealed = set(out["sealed_instances"])
+        _archive(state, cleared.intersection(sealed) - retained, sealed, delegations)
     _residue(state, runs, settled, files, selected, active, out, apply)
 
 

@@ -18,7 +18,7 @@ from vocab import (
 )
 
 from ._spec import validate_contract
-from ._state import read_json
+from ._state import read_json, scan
 
 
 _DELEGATION_FIELDS = ("delegation_id", "delegation_depth", "allowed_scope")
@@ -117,8 +117,17 @@ def for_parent(state, target):
 
 
 def active_scopes(state, target, exclude=None):
-    return tuple(lease.write_scope for lease in for_parent(state, target)
-                 if lease.state == "ACTIVE" and lease.delegation_id != exclude)
+    branch = short_branch_name(target)
+    leases = {}
+    for path in scan(state.subdir(DELEGATION_BRANCHES_SUBDIR), "*.json"):
+        child = read_instance(state, path)
+        if child and child.lease:
+            leases[child.lease.delegation_id] = child.lease
+    for path in scan(state.subdir(DELEGATIONS_SUBDIR), "*.json"):
+        if path.stem not in leases:
+            leases[path.stem] = read_delegation(state, path.stem)
+    return tuple(lease.write_scope for key, lease in sorted(leases.items())
+                 if lease.parent_branch == branch and lease.state == "ACTIVE" and key != exclude)
 
 
 def _bound_lease(state, target, identity, contract):

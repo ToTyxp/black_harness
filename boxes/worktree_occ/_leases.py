@@ -3,7 +3,6 @@
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import asdict, replace
-from hashlib import sha256
 import math
 import os
 from time import monotonic, sleep
@@ -13,7 +12,7 @@ from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopCo
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
-from vocab import REQUESTS_SUBDIR, RUN_LOCKS_SUBDIR, BbxError, parse_run_id, short_branch_name
+from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id, short_branch_name
 
 from . import _budget, _journals, _landing, _snapshots, _git as g, _jj_backend as jj, _lease_state as leases
 from ._status import wait_summary
@@ -139,7 +138,7 @@ def _ticket(row):
 
 
 def _locate(state, lease_id, target=None):
-    for run in leases.runs(state):
+    for run in state.hot_runs():
         if target is None or run["target_ref"] == target:
             for sid, item in run["slices"].items():
                 if (row := item.get("lease")) and row["lease_id"] == lease_id:
@@ -160,18 +159,25 @@ def _check_fingerprint(request, request_id, fingerprint):
 
 
 def _replay_request(state, target, request_id, fingerprint):
-    hot = _request_run(state.records(RUN_LOCKS_SUBDIR), request_id)
-    if hot is None:
-        key = sha256(request_id.encode()).hexdigest()
-        indexed = read_json(state.subdir(REQUESTS_SUBDIR) / f"{key}.json")
-        if indexed is not None:
-            _check_fingerprint(indexed, request_id, fingerprint)
-            return _static_receipt(indexed, request_id, target)
+    indexed = read_json(state.request_path(request_id))
+    if indexed is not None:
+        _check_fingerprint(indexed, request_id, fingerprint)
+        receipt = _static_receipt(indexed, request_id, target)
+        rid = parse_run_id(receipt.run_id)
+        hot = read_json(state.subdir(RUN_LOCKS_SUBDIR) / f"{rid}.json")
+        if hot is None:
+            return receipt
+        if hot.get("request") != indexed or hot.get("run_id") != rid:
+            raise BbxError("submit", "INVALID_JOB_RECEIPT", rid)
+    else:
+        hot = _request_run(state.hot_runs(), request_id)
     run = hot or _request_run(state.iter_archived_runs(), request_id)
     if run is None:
         return None
     _check_fingerprint(run["request"], request_id, fingerprint)
     _records.require_active_branch(state, target, run=run)
+    if hot is not None and indexed is None:
+        state.index_request(run["request"])
     warning = leases.project_leases(state, hot) if hot is not None else None
     return _replay_receipt(run, request_id, warning)
 
@@ -223,7 +229,7 @@ def _abort_reverify(state, run, row, attempt, reason):
 def _pending_leases(state, target, instance_id, wanted):
     found = []
     summaries = {}
-    for run in leases.runs(state):
+    for run in state.hot_runs():
         if run["target_ref"] != target or "request" not in run:
             continue
         if run["instance_id"] != instance_id:
@@ -277,6 +283,7 @@ class LeaseKernel(WorkerCamp):
                        "tickets": [asdict(ticket) for ticket in tickets]}
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
             warning = leases.save_run(state, run)
+            state.index_request(run["request"])
 
         return replace(result, lease_index_warning=warning)
 

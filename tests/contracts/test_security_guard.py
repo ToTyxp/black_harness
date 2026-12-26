@@ -1184,7 +1184,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             (["src/ui.py", "src2/a"], "outside_allow"), (["**"], "outside_allow"),
             (["test_*.py"], "outside_allow"), ([], "outside_allow"),
             (["src/FROZEN.py"], "protect"), (["src/locked.py"], "protect"),
-            (["src/[locale]/**"], "outside_allow"), (["src/ui/**"], None),
+            (["src/[locale]/**"], None), (["src/ui/**"], None),
         ):
             batch = [
                 {"slice_id": "one", "scope": {"allowed": ["src/ui.py"]}},
@@ -1602,7 +1602,8 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.assert_bbx("allow", "delegate", {**self.base, "action": "shrink", "allow": [ui]}, login=self.deputy)
         self.parent = replace(self.parent, active_delegation_scopes=((ui,),))
         self.assert_bbx("allow", "submit", submit, login=self.lock)
-        for pattern in (ui, "tests/test_*.py", "tests/test_?i_*.py", "tests/test_[ua]*.py"):
+        self.assert_bbx("allow", "submit", {**submit, "allow": ["tests/test_[ua]*.py"]}, login=self.lock)
+        for pattern in (ui, "tests/test_*.py", "tests/test_?i_*.py", "tests/test_ui_[ua]*.py"):
             self.assert_bbx("deny", "submit", {**submit, "allow": [pattern]}, login=self.lock,
                             rule="guard:host.branch_protect")
 

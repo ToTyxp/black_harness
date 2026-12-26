@@ -57,7 +57,9 @@ class OccParallelRoundsExam(OccTestBase):
                              result["staged_oid"])
             self.assertTrue(any(path.name == ".git" and path.parent.name == "branch_jj" for path in fenced))
         state_root = self.repo / ".git" / "bbx"
-        for lock in (".policy.lock", "runs/batch.lock", "slices/batch__one.lock", "slices/batch__two.lock"):
+        state = self.repo_state
+        for lock in (".policy.lock", state.lock_path("batch"), state.lock_path("batch", "one"),
+                     state.lock_path("batch", "two")):
             self.assertTrue((state_root / lock).is_file())
 
         landed = engine.land_batch(child, "batch")

@@ -587,7 +587,7 @@ class OccPlanTreeExam(OccTestBase):
             self.assertEqual(_git.head(checkout), tip)
             self.assertEqual(_git.ref_oid(checkout, self.parent_ref), self.base)
             with (file_lock(state.root / POLICY_LOCK_FILE, blocking=False),
-                  file_lock(state.subdir("runs") / "leaf.lock", blocking=False)):
+                  file_lock(state.lock_path("leaf"), blocking=False)):
                 pass
             self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, goal="changed"))
             return 0
@@ -667,7 +667,7 @@ class OccPlanTreeExam(OccTestBase):
         instance = _snapshots._instance_path(self.repo_state, self.parent_ref)
         data = json.loads(instance.read_bytes())
         data["merged_children"] = [legacy]
-        del data["child_evidence"]
+        self.assertNotIn("child_evidence", data)
         write_json(instance, data)
         for _ in range(2):
             self.assertEqual(self.engine.merge_branch(self.repo, "leaf", tip), receipt)
@@ -696,8 +696,11 @@ class OccPlanTreeExam(OccTestBase):
         path = _snapshots._instance_path(self.repo_state, self.parent_ref)
         data = json.loads(path.read_bytes())
         [row] = data["merged_children"]
+        self.assertNotIn("child_evidence", data)
+        entry = {key: row[key] for key in ("instance_id", "parent_before")}
+        entry.update({key: row.pop(key) for key in ("changed_files", "merge_parents")})
+        data["child_evidence"] = {f"{tip}:{tip}": entry}
         self.assertEqual(set(row), {"child_ref", "instance_id", "verified_sha", "parent_before", "parent_after"})
-        entry = data["child_evidence"][f"{tip}:{tip}"]
         self.assertEqual(set(entry), {"instance_id", "parent_before", "changed_files", "merge_parents"})
         row.update(review_passed=True, parent_contract_version=1, parent_plan_sha256=None, parent_instance_id="old")
         entry["review_out_path"] = 1

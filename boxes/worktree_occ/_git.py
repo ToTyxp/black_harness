@@ -9,14 +9,17 @@ import re
 import stat
 import subprocess
 from typing import NamedTuple
+from uuid import uuid4
 
 from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
 from contracts.primitives.source_metrics import hotspot_paths
 from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path
-from vocab import MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
-from vocab.protocol import WORKSPACE_ID_FILE
+from vocab import (
+    CHILD_WORKTREES_DIR, DELEGATION_WORKTREES_DIR, MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid,
+)
+from vocab.protocol import WORKSPACE_BINDING_FILE, WORKSPACE_ID_FILE
 
-from ._state import State, directory
+from ._state import State, directory, read_json, scan, sync_directory, write_bytes_atomic, write_json
 
 REF_ROOT = "refs/bbx/v10"
 _WORKER_PATHS = (".", ":(top,exclude).task-tmp", ":(top,exclude).jj")
@@ -133,12 +136,84 @@ def _workspace_id(common):
         raise BbxError("state", "BAD_STATE_RECORD", str(path)) from exc
 
 
+def _repair_worktrees(repo, state):
+    children = directory(state.workspace_root / CHILD_WORKTREES_DIR)
+    for parent in (children, directory(children / DELEGATION_WORKTREES_DIR)):
+        for child in scan(parent):
+            if child.resolve() == child and (child / ".git").is_file() and not (child / ".git").is_symlink():
+                git(repo, "worktree", "repair", "--", str(child))
+    for owner in scan(directory(state.workspace_root / ".branches"), "inst_*"):
+        graph = owner / "branch_jj"
+        if graph.resolve() == graph and directory(graph / ".git").is_dir():
+            with state.instance_jj_lock(owner.name):
+                git(graph, "worktree", "repair")
+
+
+def check_workspace_binding(state, key):
+    path = directory(state.workspace_root) / WORKSPACE_BINDING_FILE
+    info = state.common.stat()
+    expected = dict(version=1, workspace_id=key, common_git=str(state.common),
+                    common_dev=info.st_dev, common_ino=info.st_ino)
+    record = read_json(path)
+    if record is not None:
+        old = record.get("common_git")
+        if (not isinstance(old, str) or not Path(old).is_absolute()
+                or record != {**expected, "common_git": old}
+                or old != str(state.common) and Path(old).exists() and not state.common.samefile(old)):
+            raise BbxError("state", "WORKSPACE_ROOT_CONFLICT", str(path))
+    return path, record, expected
+
+
+def _publish_once(path, writer, value):
+    pending = path.with_name(f".{path.name}-{uuid4().hex}")
+    writer(pending, value)
+    try:
+        os.link(pending, path)
+    finally:
+        pending.unlink()
+        sync_directory(path.parent)
+
+
+def ensure_workspace_identity(repo, state):
+    key = _workspace_id(state.common)
+    state.workspace_root = repo.parent / f"{WORKTREE_ROOT_PREFIX}{key}"
+    directory(state.workspace_root, create=True)
+    path, record, expected = check_workspace_binding(state, key)
+    identifier = state.root / WORKSPACE_ID_FILE
+    if not identifier.exists():
+        try:
+            _publish_once(identifier, write_bytes_atomic, key.encode())
+        except FileExistsError:
+            if _workspace_id(state.common) != key:
+                raise BbxError("state", "WORKSPACE_ROOT_CONFLICT", str(identifier))
+    if record is None:
+        # Copies have independent policy locks. Only one may claim an empty root.
+        try:
+            _publish_once(path, write_json, expected)
+        except FileExistsError:
+            check_workspace_binding(state, key)
+    elif record != expected:
+        _repair_worktrees(repo, state)
+        write_json(path, expected)
+
+
+class _RepositoryState(State):
+    def __init__(self, common, primary):
+        super().__init__(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{_workspace_id(common)}")
+        self.primary = primary
+
+    @contextmanager
+    def policy_lock(self):
+        with super().policy_lock():
+            ensure_workspace_identity(self.primary, self)
+            yield
+
+
 def repository(repo):
     repo = resolve_canonical_path(repo)
     common = resolve_canonical_path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     primary = next(worktrees(repo)).path
-    suffix = _workspace_id(common)
-    return primary, State(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{suffix}")
+    return primary, _RepositoryState(common, primary)
 
 
 def staged_ref(run_id, slice_id):

@@ -140,7 +140,7 @@ def runs(state):
 
 
 def open_for(state, target):
-    return tuple(row for run in runs(state) if run["target_ref"] == target for row in open_in_run(run))
+    return tuple(row for run in state.hot_runs() if run["target_ref"] == target for row in open_in_run(run))
 
 
 def worker_scopes(state, target):
@@ -253,7 +253,7 @@ def bind(row, pool, thread, turn):
 
 def pool_lost(state, pool, origin):
     with state.policy_lock():
-        for run in runs(state):
+        for run in state.hot_runs():
             affected = [row for item in run["slices"].values() if (row := item.get("lease"))
                         and (row["pool_instance_id"] == pool or row["lease_id"] == origin)
                         and row["state"] == "ACTIVE"]

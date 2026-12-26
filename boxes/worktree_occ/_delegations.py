@@ -116,7 +116,7 @@ class Delegations:
         child = _records.child_ref(f"{branch}{DELEGATION_BRANCH_SEP}{deputy_id}")
         scope = _patterns(allow, "INVALID_SCOPE")
         try:
-            compile_scope(scope, allow_brackets=False)
+            compile_scope(scope)
         except ValueError as exc:
             raise BbxError("delegate", "INVALID_SCOPE", str(exc)) from exc
         if not scope or not isinstance(goal, str) or not goal.strip():
@@ -174,7 +174,7 @@ class Delegations:
             if not lease:
                 raise BbxError("delegate", "DELEGATION_NOT_FOUND", target)
             try:
-                narrower = strict_shrink(compile_scope(scope, allow_brackets=False), compile_scope(lease.write_scope))
+                narrower = strict_shrink(compile_scope(scope), compile_scope(lease.write_scope))
             except ValueError as exc:
                 raise BbxError("delegate", "SCOPE_SHRINK_DENIED", str(exc)) from exc
             if (not narrower

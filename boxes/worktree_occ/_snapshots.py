@@ -163,7 +163,6 @@ def _read_branch_snapshot(state, path):
             count = evidence.get("merged_child_count", 0)
             if type(count) is not int or not 0 <= count <= len(record.get("merged_children", ())):
                 evidence = {**evidence, "merged_child_count": 0}
-            # Accept snapshots that carry evidence inline until they are rewritten.
             reviews.append(BranchReviewRecord(**{
                 **_strip_retired(review, _RETIRED_REVIEW_EVIDENCE_FIELDS),
                 **{field: evidence[field] for field in _REVIEW_EVIDENCE_FIELDS if field in evidence},
@@ -216,17 +215,6 @@ def _instance_times(state, snapshot):
 def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None):
     record = asdict(snapshot)
     record["contract"] = stored_contract(snapshot.contract)
-    # Older readers unpack review rows directly and ignore extra snapshot keys.
-    record["review_evidence"] = {
-        str(review["round"]): {**{key: review[key] for key in _REVIEW_BINDING},
-                               **{field: review.pop(field) for field in _REVIEW_EVIDENCE_FIELDS}}
-        for review in record["reviews"]
-    }
-    record["child_evidence"] = {
-        key: {"instance_id": row["instance_id"], "parent_before": row["parent_before"],
-              **{field: row.pop(field) for field in _CHILD_EVIDENCE_FIELDS}}
-        for key, row in _indexed_children(record["merged_children"])
-    }
     gate_sha = record.pop("gate_verified_sha")
     gate_version = record.pop("gate_verified_contract_version")
     record["gate_evidence"] = {

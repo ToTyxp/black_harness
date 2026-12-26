@@ -8,6 +8,7 @@ from time import time
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _jj_backend
+from boxes.worktree_occ._state import write_json
 from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.primitives.runtime_env import resolve_canonical_path
@@ -50,8 +51,8 @@ class OccGcExam(OccTestBase):
         self.assertFalse(state.root.exists())
         run = self.init(self.engine, "one")
         policy = state.root / POLICY_LOCK_FILE
-        run_lock = state.root / "runs/batch.lock"
-        sid = state.root / "slices/batch__one.lock"
+        run_lock = state.lock_path("batch")
+        sid = state.lock_path("batch", "one")
         sid.unlink(missing_ok=True)
         before = set(state.root.rglob("*"))
         git = _git.git
@@ -71,6 +72,7 @@ class OccGcExam(OccTestBase):
     def test_lock_probes_release_previous_descriptor(self):
         self.init(self.engine, "one")
         root = self.repo_state.root
+        (root / "slices").mkdir()
         for index in range(128):
             (root / f"runs/past{index}.lock").touch()
             (root / f"slices/past{index}__one.lock").touch()
@@ -294,6 +296,52 @@ class OccGcExam(OccTestBase):
         self.assertEqual(set(result["removed_locks"]), set(map(str, paths)))
         self.assertEqual(result["removed_probes"], [str(cold)])
         self.assertTrue(fresh.exists())
+
+    def test_legacy_gc_checks_binding_operation_and_entire_batch_before_removal(self):
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            run = self.init(self.engine, "first", "second")
+        state = self.repo_state
+        legacy = self.root / ".bbx-worktrees-0123456789abcdef"
+        graph = legacy / ".branches" / run["instance_id"] / "branch_jj"
+        graph.mkdir(parents=True)
+        journal = state.subdir("jj", create=True) / f"{run['instance_id']}.json"
+        write_json(journal, {"expected_op_id": "owned"})
+        workers = {}
+        for sid, item in run["slices"].items():
+            worker = legacy / "batch" / f"wt-{sid}"
+            worker.mkdir(parents=True)
+            workers[sid] = worker
+            item["wt_real"] = str(worker)
+        state.save_run(run)
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base)
+        binding = legacy / ".bbx-workspace.json"
+        write_json(binding, {"common_git": str(self.home)})
+        self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
+        binding.unlink()
+
+        def remove(local, batch, item, fence):
+            self.assertEqual(local.workspace_root, legacy)
+            workers[item["slice_id"]].rmdir()
+
+        with (patch.object(_jj_backend, "inspect_worker", side_effect=lambda *args: Path(args[2]["wt_real"])),
+              patch.object(_jj_backend, "_operation", return_value="unexpected") as operation,
+              patch.object(_gc._candidate_tree, "reclaimable", side_effect=[True, False, True, True]),
+              patch.object(_jj_backend, "remove_worker", side_effect=remove),
+              patch.object(_jj_backend, "_check_store"),
+              patch.object(_jj_backend, "_workspace_names", return_value={"default"})):
+            self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
+            operation.return_value = "owned"
+            self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
+            self.assertTrue(journal.exists())
+            graph.rmdir()
+            command(graph.parent, "init", "--quiet", "--template=", str(graph))
+            result = self.engine.gc(self.repo, apply=True)
+        self.assertCountEqual(result["removed_clones"], [str(path) for path in workers.values()])
+        self.assertEqual(result["removed_graphs"], [str(graph)])
+        self.assertFalse(journal.exists())
+        self.assertFalse(legacy.exists())
 
     def test_worker_path_error_vetoes_whole_batch(self):
         with (patch.object(_jj_backend, "require_version"),

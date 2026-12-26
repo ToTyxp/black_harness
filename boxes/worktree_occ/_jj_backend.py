@@ -9,6 +9,7 @@ import subprocess
 from time import monotonic
 
 from contracts.primitives.atomic_io import rmtree_owned
+from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import HEADS_PREFIX, JJ_SUBDIR, MIN_JJ_VERSION, BbxError
 
 from . import _git as g, _lease_state as leases, _records
@@ -52,12 +53,17 @@ def workspace_name(run, item):
 
 
 def _graph(state, run):
-    return state.workspace_root / ".branches" / run["instance_id"] / "branch_jj"
+    identity = run["instance_id"]
+    if not identity or Path(identity).name != identity or identity in (".", ".."):
+        raise BbxError("worktree", "BAD_BRANCH_SNAPSHOT", identity)
+    return state.workspace_root / ".branches" / identity / "branch_jj"
 
 
 def validate_worker_directory(state, run, item, *, create=False):
     path = worker_path(state, run["run_id"], item["slice_id"])
-    if str(path) != item["wt_real"] or path.resolve() != path:
+    recorded = Path(item["wt_real"])
+    if (path.resolve() != path or resolve_canonical_path(path) != resolve_canonical_path(recorded)
+            or recorded.is_symlink() or recorded.parent.is_symlink() or recorded.parent.parent.is_symlink()):
         raise BbxError("worktree", "WORKER_PATH_DENY", str(path))
     directory(path.parent, create=create)
     return directory(path)
@@ -99,14 +105,14 @@ def inspect_worker(state, run, item, fence):
     try:
         store = _check_store(graph, fence)
         pointer = _file(path / ".git")
-        admin = (path / pointer.removeprefix("gitdir: ")).resolve()
+        admin = resolve_canonical_path(path / pointer.removeprefix("gitdir: "))
         if (not pointer.startswith("gitdir: ") or admin.parent != store / "worktrees"
                 or _file(admin / "commondir") != "../.."
-                or (admin / _file(admin / "gitdir")).resolve() != path / ".git"
+                or resolve_canonical_path(admin / _file(admin / "gitdir")) != path / ".git"
                 or (path / ".jj").is_symlink()
-                or (path / ".jj" / _file(path / ".jj/repo")).resolve() != graph / ".jj/repo"
-                or _jj(graph, "--ignore-working-copy", "workspace", "root", "--name", workspace_name(run, item))
-                != str(path)):
+                or resolve_canonical_path(path / ".jj" / _file(path / ".jj/repo")) != graph / ".jj/repo"
+                or resolve_canonical_path(_jj(graph, "--ignore-working-copy", "workspace", "root",
+                                              "--name", workspace_name(run, item))) != path):
             raise ValueError("Workspace binding mismatch")
     except (OSError, ValueError) as exc:
         raise BbxError("worktree", "WORKER_GIT_DENY", f"{path}: {exc}") from exc
@@ -302,6 +308,10 @@ def _rebuild(repo, state, run, item, pending, fence):
             "workspace_timing": timings}
 
 
+def verify_operation(state, run):
+    _require_operation(_graph(state, run), _journal(state, run), recover=False)
+
+
 def remove_worker(state, run, item, fence):
     path = validate_worker_directory(state, run, item)
     with state.instance_jj_lock(run["instance_id"]):
@@ -309,23 +319,21 @@ def remove_worker(state, run, item, fence):
         rmtree_owned(path)
 
 
-def collect_graph(state, runs, fence, inventory, *, eligible, apply):
+def collect_graph(state, runs, fence, inventory, *, eligible, apply, last=True):
     owner = runs[0]
     identity = owner["instance_id"]
-    if not identity or Path(identity).name != identity or identity in (".", ".."):
-        raise BbxError("gc", "BAD_BRANCH_SNAPSHOT", identity)
     graph = _graph(state, owner)
     journal = _journal(state, owner)
     if graph.resolve() != graph:
         raise BbxError("gc", "WORKER_PATH_DENY", str(graph))
     if not directory(graph).exists() and not journal.exists():
-        return
+        return True
     lock = state.instance_jj_lock(identity) if eligible and apply else nullcontext()
     with lock:
-        _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply)
+        return _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply, last)
 
 
-def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply):
+def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply, last):
     identity = runs[0]["instance_id"]
     if eligible and graph.exists():
         _check_store(graph, fence)
@@ -346,6 +354,8 @@ def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, appl
         if graph.exists():
             rmtree_owned(graph)
             sync_directory(graph.parent)
-        journal.unlink(missing_ok=True)
-        sync_directory(journal.parent)
+        if last:
+            journal.unlink(missing_ok=True)
+            sync_directory(journal.parent)
         inventory["removed_graphs"].append(str(graph))
+    return eligible
