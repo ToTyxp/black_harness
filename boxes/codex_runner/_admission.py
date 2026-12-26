@@ -51,10 +51,7 @@ class PoolAdmission:
         self.changed.set()
         for pending in tuple(self.pending):
             if not pending.withdrawn:
-                try:
-                    self._withdraw(pending, reason)
-                except OSError:
-                    logging.exception("Cannot persist pending withdrawal")
+                self._withdraw(pending, reason)
 
     def _watch_reader(self):
         if self.app.reader is not self._watched_reader:
@@ -99,10 +96,19 @@ class PoolAdmission:
         # A grant may already be ready while its owner is still waiting to resume.
         # Fence both paths before writing evidence, even if the write fails.
         pending.revoked.set_result(reason)
-        self._release_slot(pending.ready)
-        if pending.identity is None:
-            return StopConfirmation(False, "binding_unknown")
-        return record_unstarted(self.config, pending.identity, self.pool_instance_id)
+        identity = pending.identity
+        try:
+            if identity is None:
+                return StopConfirmation(False, "binding_unknown")
+            return record_unstarted(self.config, identity, self.pool_instance_id)
+        except OSError:
+            # Keep the reservation across session cleanup and app replacement. It cannot prove a refund.
+            self.bindings[identity.lease_id, identity.generation] = identity
+            self._begin_draining()
+            logging.exception("Cannot persist pending withdrawal for attempt %s", identity.attempt_id)
+            return StopConfirmation(False, "stop_unconfirmed")
+        finally:
+            self._release_slot(pending.ready)
 
     def _pending_result(self, pending: PendingTurn, replies: asyncio.Task) -> dict | None:
         if not pending.withdrawn:
@@ -161,7 +167,7 @@ class PoolAdmission:
                 return mismatch
         else:
             # No await between checking admission and fencing a late dispatch.
-            if (interrupt and identity and unbound and request.get("allow_unstarted_fence") is True
+            if (entry is None and interrupt and identity and unbound and request.get("allow_unstarted_fence") is True
                     and not has_record(self.config, identity)):
                 return record_unstarted(self.config, identity, self.pool_instance_id)
             return unknown

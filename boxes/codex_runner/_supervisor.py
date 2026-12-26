@@ -86,8 +86,7 @@ class PoolTurnSupervisor:
                 self._record_stop(turn)
         except OSError:
             logging.exception("Cannot persist stop for attempt %s", turn.attempt_id)
-            if self.phase == "OPEN":
-                self.phase = "DRAINING"
+            self._begin_draining()
         finally:
             if turn.request.get("lease_id"):
                 key = turn.request["lease_id"], turn.request["generation"]
@@ -127,6 +126,11 @@ class PoolTurnSupervisor:
         finally:
             turn.detached.set()
 
+    def _begin_draining(self):
+        if self.phase == "OPEN":
+            self.phase = "DRAINING"
+            self.changed.set()
+
     def _check_pressure(self):
         if self.phase != "OPEN" or not self.detaching:
             return
@@ -135,8 +139,7 @@ class PoolTurnSupervisor:
                 or len(self._slots) >= self._limits.max_active_turns
                 or sum(self._slots.values()) >= self._limits.max_active_write_turns
                 or time.monotonic() - oldest >= STALLED_DETACH_TIMEOUT_SEC):
-            self.phase = "DRAINING"
-            self.changed.set()
+            self._begin_draining()
 
     def _release_detached(self, turn):
         item = self.detaching.pop(turn)

@@ -63,19 +63,19 @@ class SupervisorTests(LiveRunnerTestBase):
             self.runner.gc(apply=True)
         self.assertTrue(stale.exists() and (root / "turn-new").exists() and link.is_symlink())
 
-    def _wait_draining(self, *, queued=0):
+    def _wait_phase(self, phase, *, queued=0):
         deadline = time.monotonic() + 3
         while True:
             status = control(self.transport, self.config, "status")
-            if status["phase"] == "DRAINING" and status["queued_read_turns"] == queued:
+            if status["phase"] == phase and status["queued_read_turns"] == queued:
                 return
             self.assertLess(time.monotonic(), deadline, status)
             time.sleep(0.02)
 
     def _check_replacement(self, executor, sibling, binding):
-        self._wait_draining()
+        self._wait_phase("DRAINING")
         waiting = executor.submit(self.runner.run_turn, self.request)
-        self._wait_draining(queued=1)
+        self._wait_phase("DRAINING", queued=1)
         self.assertFalse(sibling.done() or waiting.done())
         self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
         self.assertFalse(sibling.result(2).pool_exited)
@@ -83,6 +83,31 @@ class SupervisorTests(LiveRunnerTestBase):
         self.assertTrue(replacement.ok, replacement)
         self.assertNotEqual(replacement.pool_instance_id, binding["pool_instance_id"])
         self.assertEqual(self.runner.read_pool_live_status().pool_instance_id, replacement.pool_instance_id)
+
+    def test_failed_withdrawal_fences_replay_across_replacement(self):
+        limits = replace(get_pool_policy(), max_active_turns=1, max_active_write_turns=1)
+        self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
+        healthy = replace(self.request, prompt="Idle turn", lease_id="healthy", generation=1, timeout_sec=6)
+        queued = replace(self.request, lease_id="queued", generation=1, budget=BudgetEnvelope(attempt_id="one"))
+        interrupt = dict(lease_id="queued", generation=1, request_id="request", attempt_id="one",
+                         allow_unstarted_fence=True)
+        with ThreadPoolExecutor(2) as executor:
+            sibling = executor.submit(self.runner.run_turn, healthy)
+            binding = self.wait_binding("healthy")
+            pending = executor.submit(self.runner.run_turn, queued, request_id="request")
+            self._wait_phase("OPEN", queued=1)
+            with (patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")),
+                  self.assertLogs(level="ERROR")):
+                self.assertFalse(self.runner.interrupt_turn(**interrupt).confirmed)
+            result = pending.result(2)
+            self.assertTrue(result.start_unknown and result.stop_unconfirmed)
+            self.assertFalse(result.started_attempt_ids)
+            self.assertEqual(self.runner.run_turn(queued, request_id="request").reason, "lease_busy")
+            self._check_replacement(executor, sibling, binding)
+        self.assertFalse(self.runner.interrupt_turn(**interrupt).confirmed)
+        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        self.assertEqual(self.runner.run_turn(queued, request_id="request").reason, "lease_busy")
+        self.assertEqual(len(self.log("turn/start")), 2)
 
     def test_late_receipt_failure_drains_without_killing_sibling(self):
         self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05))

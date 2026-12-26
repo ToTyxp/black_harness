@@ -152,7 +152,8 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
 
     def test_failed_withdrawal_receipt_never_reopens_the_slot_to_the_cancelled_worker(self):
         job = self.dispatch()
-        with patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")):
+        with (patch("boxes.codex_runner._stops.write_private", side_effect=OSError("receipt unavailable")),
+              self.assertLogs(level="ERROR")):
             self.assertEqual(self.abort()["state"], "UNKNOWN")
         self.release_slot()
         with self.assertRaises(BbxError):
@@ -160,6 +161,7 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
         self.assertEqual(self.abort()["state"], "UNKNOWN")
         self.assertEqual(self.item()["attempts_used"], 1)
         self.assertEqual(len(self.log("thread/start")), 1)
+        self.assertEqual(len(self.log("turn/start")), 1)
 
     def disconnect(self, error, *, resume=False):
         read = LineReader.read
