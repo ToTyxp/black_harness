@@ -37,12 +37,24 @@ class BridgeShutdownTests(unittest.TestCase):
         self.assertEqual(error.args[0]["error"]["data"]["preflight_event_id"], "event")
         self.assertEqual(ping.args[0]["id"], 7)
 
-    def test_unknown_version_is_not_cached_and_broken_output_stops_reader(self):
+    def test_only_nonempty_contract_versions_are_cached(self):
         bridge = bbx_mcp._Bridge()
         with (patch.object(bbx_mcp, "_read_contract_version", return_value=None),
-              patch.object(bbx_mcp, "_capture", side_effect=[(1, "{}", ""), (0, '{"contract_version":"v"}', "")])):
+              patch.object(bbx_mcp, "_capture") as probe):
+            probe.return_value = (1, "{}", "")
             self.assertIsNone(bridge._runtime_version(BRIDGE, Event(), 10))
-            self.assertEqual(bridge._runtime_version(BRIDGE, Event(), 10), "v")
+            for invalid in (14, "", "  "):
+                with self.subTest(version=invalid):
+                    probe.return_value = (0, json.dumps({"contract_version": invalid}), "")
+                    self.assertIsNone(bridge._runtime_version(BRIDGE, Event(), 10))
+            probe.return_value = (0, json.dumps({"contract_version": CLI_CONTRACT_VERSION}), "")
+            self.assertEqual(bridge._runtime_version(BRIDGE, Event(), 10), CLI_CONTRACT_VERSION)
+            probe.reset_mock()
+            self.assertEqual(bridge._runtime_version(BRIDGE, Event(), 10), CLI_CONTRACT_VERSION)
+            probe.assert_not_called()
+
+    def test_broken_output_stops_reader(self):
+        bridge = bbx_mcp._Bridge()
         with patch.object(bbx_mcp.sys, "stdout") as stream:
             stream.write.side_effect = BrokenPipeError
             bridge._send({"id": 1})
@@ -463,7 +475,7 @@ class StdioMcpTests(unittest.TestCase):
         self.assertTrue(all("slice_dispositions" not in merge for merge in status["merges"]))
 
     def test_hot_swap_checks_new_contract_and_recovers_after_rollback(self):
-        for bridge, runtime in (("12.0", "13.0"), ("13.0", "12.0")):
+        for bridge, runtime in (("13.0", CLI_CONTRACT_VERSION), (CLI_CONTRACT_VERSION, "13.0")):
             with self.subTest(bridge=bridge, runtime=runtime):
                 self._check_hot_swap(bridge, runtime)
 

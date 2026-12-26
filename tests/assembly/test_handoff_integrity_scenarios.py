@@ -362,26 +362,34 @@ class WorkerAndTransportScenarios(_HandoffBase):
         self.assertEqual(log.read_bytes(), b"")
 
     def test_hi_s5_stdio_rejects_upgrade_and_rollback_until_reconnect(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "13.0")
-        old_bridge = self.tmp / "bridge_12_0.py"
+        previous = "13.0"
+        old_bridge = self.tmp / "old_bridge.py"
         old_bridge.write_text(
             "import runpy, sys\n"
             f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
             "from contracts.cli import cli_contract\n"
-            "cli_contract.CLI_CONTRACT_VERSION = '12.0'\n"
+            f"cli_contract.CLI_CONTRACT_VERSION = {previous!r}\n"
             "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
         )
-        for entry, bridge, runtime in ((old_bridge, "12.0", "13.0"), (BRIDGE, "13.0", "12.0")):
+        entries = {previous: old_bridge, CLI_CONTRACT_VERSION: BRIDGE}
+        for bridge, runtime in ((previous, CLI_CONTRACT_VERSION), (CLI_CONTRACT_VERSION, previous)):
             with self.subTest(bridge=bridge, runtime=runtime):
                 binary = fake_runtime(self.tmp / runtime, "b", version=runtime)
                 env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
-                with mcp_session(entry, env) as session:
+                with mcp_session(entries[bridge], env) as session:
                     session.call("bbx_submit", repo=str(self.repo), branch=TRUNK, request_id="once")
                     result = session.receive()["result"]
                 self.assertTrue(result["isError"])
-                message = result["content"][0]["text"]
+                rejection = json.loads(result["content"][0]["text"])
+                self.assertEqual(rejection["code"], "MCP_CONTRACT_MISMATCH")
+                message = rejection["error"]
                 self.assertIn(f"contract version changed (bridge {bridge}, runtime {runtime})", message)
                 self.assertIn("Reconnect MCP", message)
+                with mcp_session(entries[runtime], env) as session:
+                    session.call("bbx_submit", repo=str(self.repo), branch=TRUNK, request_id="once")
+                    result = session.receive()["result"]
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["snapshot"], str(binary.resolve()))
 
     def test_hi_s5_real_diff_caps_whitespace_samples_in_receipt_and_prompt(self):
         change(self.branch(), "feature.txt", "line  \n" * 26_000)

@@ -500,12 +500,14 @@ class McpContractTests(unittest.TestCase):
         self.assertFalse(slice_item["additionalProperties"])
         description = submit["verify_cmd"]["description"]
         self.assertEqual(submit["verify_cmd"]["type"], "string")
-        for warning in (
-            "clean git-free temporary checkout", "no .git directory", "no .git/info/exclude", "no untracked .env",
-            "focused offline unit tests, contract tests, or syntax checks", "make check-fast", "repo_gates.py",
+        for guidance in (
+            "minimal private .git", "only the candidate commit", "detached HEAD and index are pinned",
+            "No parent history, host refs", ".git/info/exclude", "untracked .env",
+            "focused offline unit tests, contract tests, or syntax checks",
+            "Changes to tracked files, HEAD or the index fail verification",
         ):
-            with self.subTest(warning=warning):
-                self.assertIn(warning, description)
+            with self.subTest(guidance=guidance):
+                self.assertIn(guidance, description)
 
         scope = {
             "type": "object",
@@ -523,6 +525,7 @@ class McpContractTests(unittest.TestCase):
         patch = schemas["update-spec"]["properties"]["patch"]
         self.assertFalse(patch["additionalProperties"])
         self.assertEqual(set(patch["properties"]), fields)
+        self.assertEqual(patch["properties"]["verify_cmd"], submit["verify_cmd"])
         self.assertEqual(patch["properties"]["scope"], {**scope, "required": ["allowed", "protected"]})
         self.assertEqual(schemas["run"]["properties"]["findings"], {
             "type": "array",

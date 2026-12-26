@@ -47,9 +47,11 @@ MCP_PREVIEW_BYTES = 16_384
 CONSULT_INLINE_TEXT_BYTES = MCP_PREVIEW_BYTES
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
-    "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "
-    "and no untracked .env. Use focused offline unit tests, contract tests, or syntax checks. "
-    "Avoid repo/Git gates such as make check-fast or repo_gates.py."
+    "Runs in a clean temporary checkout with a minimal private .git containing only the candidate commit, "
+    "its trees and blobs. The detached HEAD and index are pinned to the candidate. "
+    "No parent history, host refs, .git/info/exclude or untracked .env files are copied. "
+    "Use focused offline unit tests, contract tests, or syntax checks. "
+    "Changes to tracked files, HEAD or the index fail verification."
 )
 _MCP_INTEGER_OPTIONS = frozenset({"--expect-round", "--max-attempts", "--max-parallel"})
 _MCP_NUMBER_OPTIONS = frozenset({"--deadline-ts", "--timeout-sec"})
