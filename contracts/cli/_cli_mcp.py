@@ -12,7 +12,10 @@ from ._cli_options import (
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
-from contracts.policies.model_policy import MAX_TURN_TIMEOUT_SEC, DETACH_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
+from contracts.policies.model_policy import (
+    DETACH_TIMEOUT_SEC, MAX_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, WORKER_REASONING_EFFORTS,
+)
+from contracts.ports.runner_contract import POOL_STARTUP_TIMEOUT_SEC
 from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 from vocab import DELEGATION_BRANCH_SEP, BbxError
 
@@ -28,12 +31,20 @@ MCP_BRIDGE_HEADROOM_SEC = 30
 MCP_HOST_HEADROOM_SEC = 30
 
 
-def derive_mcp_timeouts(turn_sec: float = MAX_TURN_TIMEOUT_SEC, verify_sec: int = VERIFY_TIMEOUT_SEC) -> tuple[int, int]:
-    """Allow one turn and verification, then separate bridge and host shutdown margins."""
-    if (type(turn_sec) not in (float, int) or not isfinite(turn_sec) or turn_sec <= 0
-            or type(verify_sec) is not int or verify_sec <= 0):
-        raise ValueError("Expected positive turn and verification timeouts")
-    call = ceil(turn_sec) + verify_sec + MCP_BRIDGE_HEADROOM_SEC
+def derive_mcp_timeouts(
+    turn_sec: float = MAX_TURN_TIMEOUT_SEC,
+    verify_sec: int = VERIFY_TIMEOUT_SEC,
+    *,
+    startup_sec: float = POOL_STARTUP_TIMEOUT_SEC,
+    catalog_sec: float = MODEL_CATALOG_TIMEOUT_SEC,
+    detach_sec: float = DETACH_TIMEOUT_SEC,
+) -> tuple[int, int]:
+    """Budget serial pool startup, catalog fetch, turn, detach and verification."""
+    durations = (startup_sec, catalog_sec, turn_sec, detach_sec)
+    if (type(verify_sec) is not int or verify_sec <= 0
+            or any(type(sec) not in (float, int) or not isfinite(sec) or sec <= 0 for sec in durations)):
+        raise ValueError("Expected positive finite timeouts and whole verification seconds")
+    call = ceil(sum(durations)) + verify_sec + MCP_BRIDGE_HEADROOM_SEC
     return call, call + MCP_HOST_HEADROOM_SEC
 
 

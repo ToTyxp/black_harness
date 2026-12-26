@@ -31,3 +31,26 @@ def clip_utf8_edges(first: bytes, last: bytes, size: int, newlines: int, limit: 
     omitted = size - len(head.encode("utf-8")) - len(tail.encode("utf-8"))
     lines = newlines - head.count("\n") - tail.count("\n")
     return head + marker(omitted, lines) + tail
+
+
+class HeadTailBytesBuffer:
+    """Retain at most limit bytes at each edge of a diagnostic stream."""
+
+    def __init__(self, limit: int):
+        if type(limit) is not int or limit < 0:
+            raise ValueError("Expected a nonnegative byte limit")
+        self.limit = limit
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.size = self.lines = 0
+
+    def feed(self, chunk: bytes) -> None:
+        self.size += len(chunk)
+        self.lines += chunk.count(b"\n")
+        if self.limit:
+            self.head.extend(chunk[:self.limit - len(self.head)])
+            self.tail.extend(chunk[-self.limit:])
+            del self.tail[:-self.limit]
+
+    def text(self) -> str:
+        return clip_utf8_edges(bytes(self.head), bytes(self.tail), self.size, self.lines, self.limit)

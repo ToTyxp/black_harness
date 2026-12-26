@@ -5,9 +5,11 @@ from math import ceil
 from unittest import TestCase
 
 from contracts.cli.cli_contract import (
-    MCP_CHILD_TERM_GRACE_SEC, MCP_SHUTDOWN_GRACE_SEC, extract_mcp_host_path_access, mcp_args_to_cli_argv,
+    MCP_CHILD_TERM_GRACE_SEC, MCP_SHUTDOWN_GRACE_SEC, derive_mcp_timeouts,
+    extract_mcp_host_path_access, mcp_args_to_cli_argv,
 )
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC, STALLED_DETACH_TIMEOUT_SEC
+from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 
 
 class McpTransportTests(TestCase):
@@ -45,6 +47,16 @@ class McpTransportTests(TestCase):
 
 
 class McpDeadlineTests(TestCase):
+    def test_serial_deadlines_and_snapshot_call(self):
+        call = 601 + VERIFY_TIMEOUT_SEC + 25 + 10 + 5 + 30
+        self.assertEqual(derive_mcp_timeouts(600.01), (call, call + 30))
+        self.assertEqual(derive_mcp_timeouts(600, 300, startup_sec=1.5, catalog_sec=2, detach_sec=3),
+                         (937, 967))
+        for key in ("startup_sec", "catalog_sec", "detach_sec"):
+            for bad in (False, 0, -1, float("nan"), float("inf")):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    derive_mcp_timeouts(**{key: bad})
+
     def test_shutdown_allows_child_to_finish_detach(self):
         self.assertEqual((DETACH_TIMEOUT_SEC, STALLED_DETACH_TIMEOUT_SEC), (5.0, 30.0))
         self.assertEqual(MCP_CHILD_TERM_GRACE_SEC, DETACH_TIMEOUT_SEC + 4.0)

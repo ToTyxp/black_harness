@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Protocol, Tuple, cast, get_type_hints
 
@@ -21,6 +23,10 @@ TurnSandboxResolver = Callable[[TurnSandboxRequest], TurnSandboxPolicy]
 CancelCheck = Callable[[], bool]
 turn_cancel_check = ContextVar[Optional[CancelCheck]]("turn_cancel_check", default=None)
 
+CODEX_HOME_MAX_LOG_DB_BYTES = 128 * 1024 * 1024
+JOB_HOST_GO_TIMEOUT_SEC = 15.0
+RUNNER_AUTHORITY_PROTOCOL = 2
+POOL_STARTUP_TIMEOUT_SEC = 25.0
 MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC = 1.5
 MODEL_CATALOG_RETRY_COOLDOWN_SEC = 15.0
 MODEL_CATALOG_REFRESH_TTL_SEC = 120.0
@@ -210,6 +216,14 @@ class PoolBinding:
     turn_id: Optional[str] = None
     lease_id: str = ""
     generation: int = 1
+
+
+def runner_authority_for(config_dir: Path) -> dict[str, int | str]:
+    """Bind a persisted worker attempt to the pool's canonical configuration directory."""
+    return {
+        "protocol": RUNNER_AUTHORITY_PROTOCOL,
+        "config_dir_sha256": sha256(os.fsencode(config_dir.resolve())).hexdigest(),
+    }
 
 
 @dataclass(frozen=True)
@@ -414,11 +428,16 @@ class CodexRunnerPort(Protocol):
     def interrupt_turn(
         self,
         *,
-        pool_instance_id: str,
+        pool_instance_id: Optional[str] = None,
         lease_id: str,
         generation: int,
         thread_id: Optional[str] = None,
         turn_id: Optional[str] = None,
         request_id: Optional[str] = None,
         attempt_id: Optional[str] = None,
+        allow_unstarted_fence: bool = False,
     ) -> StopConfirmation: ...
+
+    def fence_offline_unstarted(self, identity: AttemptIdentity) -> StopConfirmation:
+        """Fence an unstarted attempt while holding the launch, pool and app locks."""
+        ...

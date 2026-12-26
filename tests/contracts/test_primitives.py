@@ -1,6 +1,7 @@
 """Wire, schema and durable filesystem contracts shared across BBX."""
 
 from hashlib import sha256
+from inspect import signature
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
+from contracts.ports.runner_contract import AttemptIdentity, CodexRunnerPort, runner_authority_for
 from contracts.primitives.atomic_io import file_lock, rmtree_owned, try_lock_existing, write_bytes_atomic, write_json_atomic
 from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
@@ -20,11 +22,40 @@ from contracts.primitives.runtime_env import (
 )
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from contracts.primitives.source_metrics import collect_hotspot_advisories
-from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
+from contracts.primitives.text_budget import HeadTailBytesBuffer, clip_utf8, clip_utf8_edges
 from vocab import BbxError
 
 
+class RunnerAuthorityTests(unittest.TestCase):
+    def test_authority_uses_resolved_directory(self):
+        with TemporaryDirectory() as root:
+            config = Path(root)
+            expected = {"protocol": 2, "config_dir_sha256": sha256(os.fsencode(config.resolve())).hexdigest()}
+            self.assertEqual(runner_authority_for(config / "child" / ".."), expected)
+            self.assertNotEqual(runner_authority_for(config / "child"), expected)
+
+    def test_unstarted_fence_without_pool_binding(self):
+        interrupt = signature(CodexRunnerPort.interrupt_turn)
+        args = interrupt.bind(None, lease_id="l", generation=1, request_id="r", attempt_id="a",
+                              allow_unstarted_fence=True)
+        args.apply_defaults()
+        self.assertIsNone(args.arguments["pool_instance_id"])
+        self.assertIs(interrupt.parameters["allow_unstarted_fence"].default, False)
+        signature(CodexRunnerPort.fence_offline_unstarted).bind(None, AttemptIdentity("r", "a", "l", 1))
+
+
 class TextBudgetTests(unittest.TestCase):
+    def test_stream_edges_match_one_shot_preview(self):
+        raw = ("头\n" * 500 + "尾").encode()
+        for limit in (0, 6, 128, len(raw)):
+            buffer = HeadTailBytesBuffer(limit)
+            for chunk in (raw[:1], b"", raw[1:-2], raw[-2:]):
+                buffer.feed(chunk)
+                self.assertLessEqual(len(buffer.head), limit)
+                self.assertLessEqual(len(buffer.tail), limit)
+            self.assertEqual((buffer.size, buffer.lines), (len(raw), 500))
+            self.assertEqual(buffer.text(), clip_utf8(raw, limit))
+
     def test_complete_tiny_and_multibyte_edges(self):
         body = "头🙂\n" * 100 + "尾"
         raw = body.encode()
