@@ -49,12 +49,14 @@ class ScopeAtom:
 Scope = tuple[ScopeAtom, ...]
 
 
-def compile_scope(patterns) -> Scope:
+def compile_scope(patterns, *, allow_brackets: bool = True) -> Scope:
+    """Compile ownership patterns with literal brackets, optionally rejecting '['."""
     atoms = []
     for pattern in scope_patterns(patterns):
         *dirs, leaf = fold(pattern).split("/")
-        if (any(c in part for part in dirs for c in "*?[")
-                or dirs and ("[" in leaf or "*" in leaf and "?" in leaf)):
+        if ((not allow_brackets and "[" in pattern)
+                or any(c in part for part in dirs for c in "*?")
+                or (dirs and "*" in leaf and "?" in leaf)):
             raise ValueError(f"Unsupported write scope: {pattern!r}")
         atoms.append(ScopeAtom(tuple(dirs), None if leaf == "**" else leaf))
     return tuple(atoms)

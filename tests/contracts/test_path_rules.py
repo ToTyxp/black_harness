@@ -18,12 +18,40 @@ class PathRulesTests(unittest.TestCase):
         for route in ("app/[locale]/page.tsx", "app/[[...slug]]/page.tsx", "pages/[id].ts"):
             pattern = escape_protect_brackets(route)
             self.assertTrue(matches_path_globs(route, [pattern]))
+            self.assertTrue(allows_path(route, compile_scope([route])))
+            self.assertFalse(allows_path(route, compile_scope([pattern])))
             for scope in (route, pattern):
                 with self.assertRaises(ValueError):
-                    compile_scope([scope])
+                    compile_scope([scope], allow_brackets=False)
         self.assertTrue(matches_path_globs("pages/[id].ts", [escape_protect_brackets("pages/[id].*")]))
         self.assertFalse(matches_path_globs("pages/i.ts", [escape_protect_brackets("pages/[id].*")]))
         self.assertTrue(matches_path_globs("pages/i.ts", ["pages/[id].*"]))
+
+    def test_literal_route_ownership(self):
+        for allow_brackets, pattern, path, other in (
+            (True, "app/[locale]/**", "app/[locale]/page.tsx", "app/l/page.tsx"),
+            (True, "pages/[id].*", "pages/[id].ts", "pages/i.ts"),
+            (False, "pages/id].?", "pages/id].a", "pages/id.a"),
+        ):
+            with self.subTest(pattern=pattern):
+                outer = compile_scope([pattern], allow_brackets=allow_brackets)
+                inner = compile_scope([path])
+                unrelated = compile_scope([other], allow_brackets=False)
+                self.assertTrue(allows_path(path, outer))
+                self.assertTrue(scope_contains(outer, inner))
+                self.assertTrue(strict_shrink(inner, outer))
+                self.assertEqual(write_scopes_overlap(outer, inner), path)
+                self.assertTrue(conflicts_path(path, outer))
+                self.assertFalse(allows_path(other, outer))
+                self.assertFalse(scope_contains(outer, unrelated))
+                self.assertFalse(strict_shrink(unrelated, outer))
+                self.assertIsNone(write_scopes_overlap(outer, unrelated))
+                self.assertFalse(conflicts_path(other, outer))
+
+    def test_open_bracket_gate(self):
+        for pattern in ("[id].ts", "app/[locale]/**", "pages/[id].*", "d/[é]"):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                compile_scope([pattern], allow_brackets=False)
 
     def test_branch_namespace(self):
         self.assertEqual(MAIN_REF, HEADS_PREFIX + "main")
@@ -40,7 +68,7 @@ class PathRulesTests(unittest.TestCase):
             self.assertTrue(allows_path(path, scope), path)
         for path in ("a/src", "README.md", "tests/x/test_occ.py", "d/a"):
             self.assertFalse(allows_path(path, scope), path)
-        for pattern in ("**/*.py", "a/*/x", "d/a?*", "d/[é]", "a/../b", "x"*256):
+        for pattern in ("**/*.py", "a/*/x", "d/a?*", "a/../b", "x"*256):
             with self.subTest(pattern=pattern), self.assertRaises(ValueError):
                 compile_scope((pattern,))
         with self.assertRaises(ValueError):

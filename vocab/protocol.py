@@ -6,9 +6,14 @@ TURN_TIMEOUT_EXIT_CODE = 124
 TEMP_FAILURE_EXIT_CODE = 75
 APPROVAL_POLICY_FILENAME = "approval_policy.json"
 
+WORKSPACE_ID_FILE = "workspace_id"
+ARCHIVE_SUBDIR = "archive"
+RUN_NAMES_SUBDIR = "run-names"
 POLICY_LOCK_FILE = ".policy.lock"
+LOCKS_SUBDIR = "locks"
 RUN_LOCKS_SUBDIR = "runs"
 SLICE_LOCKS_SUBDIR = "slices"
+JJ_LOCKS_SUBDIR = "jj-locks"
 LEASES_SUBDIR = "leases"
 JJ_SUBDIR = "jj"
 JOBS_SUBDIR = "jobs"
