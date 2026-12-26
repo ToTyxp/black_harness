@@ -37,6 +37,7 @@ from contracts.primitives.json_strict import dumps_strict, load_json_strict, loa
 from contracts.primitives.runtime_env import (
     anchor_runtime_paths, expand_host_path, resolve_releases_dir, resolve_runtime_bin_override,
 )
+from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
 from vocab import COMMIT_OID_RE, BbxError
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -133,7 +134,8 @@ def _capture(
     if target.suffix == ".py" or not os.access(target, os.X_OK):
         command = [sys.executable, "-B", str(target)]
     pending = memoryview(payload.encode("utf-8") if payload is not None else b"")
-    stdout, stderr = bytearray(), bytearray()
+    stdout, stderr, stderr_tail = bytearray(), bytearray(), bytearray()
+    stderr_size = stderr_lines = 0
     with subprocess.Popen(
         [*command, *argv],
         stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
@@ -182,16 +184,21 @@ def _capture(
                         if not chunk:
                             selector.unregister(key.fileobj)
                             continue
-                        buffer.extend(chunk[:room])
-                        if buffer is stdout and len(buffer) > _OUTPUT_LIMIT:
+                        if buffer is stderr:
+                            stderr_size += len(chunk)
+                            stderr_lines += chunk.count(b"\n")
+                            stderr_tail.extend(chunk)
+                            del stderr_tail[:-_OUTPUT_LIMIT]
+                            stderr.extend(chunk[:_OUTPUT_LIMIT - len(stderr)])
+                            continue
+                        buffer.extend(chunk)
+                        if len(buffer) > _OUTPUT_LIMIT:
                             raise _OutputLimitExceeded
         except BaseException:
             _stop_child(child)
             raise
 
-    diagnostic = stderr[:_OUTPUT_LIMIT].decode("utf-8", errors="replace")
-    if len(stderr) > _OUTPUT_LIMIT:
-        diagnostic += f"\n[BBX stderr truncated at {_OUTPUT_LIMIT} bytes]"
+    diagnostic = clip_utf8_edges(bytes(stderr), bytes(stderr_tail), stderr_size, stderr_lines, _OUTPUT_LIMIT)
     try:
         output = stdout.decode("utf-8")
     except UnicodeDecodeError:
@@ -223,7 +230,7 @@ def _output_result(code: int, stdout: str, request_id: str | None = None) -> dic
     if not isinstance(decoded, dict):
         payload = {"ok": False, "exit_code": code, "evidence_incomplete": True}
         if code and stdout:
-            payload["output"] = stdout.encode("utf-8")[:_PREVIEW_BYTES].decode("utf-8", "ignore")
+            payload["output"] = clip_utf8(stdout, _PREVIEW_BYTES)
     elif code == 0 or decoded.get("exit_code") == code:
         failed = bool(code) or decoded.get("ok") is False or decoded.get("evidence_incomplete") is True
         return _tool_result(stdout, failed=failed)

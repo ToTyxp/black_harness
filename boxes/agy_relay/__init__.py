@@ -21,6 +21,7 @@ from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.primitives.runtime_env import (
     clean_git_env, lead_binding_keys, lead_binding_paths, resolve_canonical_path, resolve_primary_worktree,
 )
+from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
 from vocab import BbxError, short_branch_name
 from vocab.protocol import COLD_ARCHIVE_RETENTION_SEC
@@ -72,6 +73,7 @@ def _contact(step, request):
 
 
 _EXIT_TIMEOUT = 5.0
+_DIAGNOSTIC_BYTES = 512
 
 
 def _remaining(deadline):
@@ -126,6 +128,18 @@ def _cancel(proc):
     proc.wait(timeout=_EXIT_TIMEOUT)
 
 
+def _stderr_preview(errors) -> str:
+    errors.seek(0)
+    first = errors.read(_DIAGNOSTIC_BYTES)
+    last = first
+    size, lines = len(first), first.count(b"\n")
+    while chunk := errors.read(65536):
+        size += len(chunk)
+        lines += chunk.count(b"\n")
+        last = (last + chunk)[-_DIAGNOSTIC_BYTES:]
+    return clip_utf8_edges(first, last, size, lines, _DIAGNOSTIC_BYTES).strip()
+
+
 def _run(repo, request, conversation, bind):
     argv = ["agy", "--agent", RELAY_AGENT, "--output-format", "stream-json"]
     if conversation:
@@ -165,11 +179,11 @@ def _run(repo, request, conversation, bind):
                     result = event["result"]
             status = proc.wait(timeout=min(_EXIT_TIMEOUT, _remaining(deadline)))
             if status or not result or result.get("status") != "SUCCESS":
-                errors.seek(0)
-                raise BbxError("lead", "AGY_FAILED", errors.read(512).decode(errors="replace").strip()
+                raise BbxError("lead", "AGY_FAILED", _stderr_preview(errors)
                                or "AGY did not return a successful result.")
             if not recipient or result["conversation_id"] != session:
-                raise BbxError("lead", "LEAD_NOT_CONTACTED", str(result.get("response", ""))[:512])
+                detail = clip_utf8(str(result.get("response", "")), _DIAGNOSTIC_BYTES)
+                raise BbxError("lead", "LEAD_NOT_CONTACTED", detail)
             return LeadReply(session, recipient, _report(result["response"]), tuple(usage.items()),
                              round(1000 * (monotonic() - started)))
         except BaseException:

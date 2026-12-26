@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ from unittest.mock import patch
 
 from assembly.runtime_hook import main as hook_main
 from boxes.fact_ledger import FactLedger
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, MCP_OUTPUT_LIMIT_BYTES
 from contracts.ports.runner_contract import PoolLiveSnapshot, ProbeSnapshot, TurnRequest, TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
@@ -94,6 +96,50 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual((error["is_anomaly"], error["anomaly_type"], error["exit_code"]),
                          (True, "TOOL_EXEC_ERROR", 19))
 
+    def test_pre_tool_unicode_denial_is_ascii_json(self):
+        with patch("assembly.runtime_hook.handle_pre_tool_use", return_value={"decision": "deny", "reason": "路径"}):
+            with redirect_stdout(StringIO()) as stream:
+                code = hook_main(["--event", "PreToolUse"], stdin_text="{}", container=self.runtime)
+        text = stream.getvalue()
+        self.assertEqual(code, 0)
+        self.assertTrue(text.isascii())
+        self.assertEqual(json.loads(text)["reason"], "路径")
+
+    def test_post_tool_reads_only_bounded_current_session_step(self):
+        root = self.home / ".gemini" / "antigravity" / "brain" / "current"
+        step = root / ".system_generated" / "steps" / "42"
+        step.mkdir(parents=True)
+        output = step / "output.txt"
+        output.write_text('{"ok":true}')
+        command = join(["bbx", "wait", str(self.tmp), "--branch", "feat/probe", "--lease-ids", "probe"])
+
+        def check(expected, path=output, conversation="current", code=0):
+            payload = json.dumps({
+                "conversationId": conversation, "artifactDirectoryPath": str(root), "cwd": str(self.tmp),
+                "toolCall": {"name": "run_command", "args": {"commandLine": command}},
+                "toolResult": f"Command exited with code {code}.\nCommand output:\nFull output saved to {path}",
+            })
+            with patch.dict(os.environ, {"HOME": str(self.home)}):
+                self.assertEqual(hook_main(["--event", "PostToolUse"], stdin_text=payload, container=self.runtime), 0)
+            self.assertEqual(ledger_rows(self.log_dir)[-1]["exit_code"], expected)
+
+        check(0)
+        check(19, code=19)
+        check(1, str(output) + ".bak")
+        check(1, step / ".." / "42" / "output.txt")
+        check(1, conversation="other")
+        (step.parent / "43").symlink_to(step)
+        check(1, step.parent / "43" / "output.txt")
+        output.rename(step / "original")
+        output.symlink_to(step / "original")
+        check(1)
+        output.unlink()
+        os.mkfifo(output)
+        check(1)
+        output.unlink()
+        output.write_text(" " * MCP_OUTPUT_LIMIT_BYTES + '{"ok":true}')
+        check(1)
+
     def test_post_tool_wait_uses_only_the_final_receipt(self) -> None:
         command = join(["bbx", "wait", str(self.tmp), "--branch", "feat/probe",
                         "--lease-ids", "probe"])
@@ -103,6 +149,9 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             ('{"ok":false,"value":NaN}', 1),
             (progress + '{"ok":false,"value":1e999}', 1),
             (progress + '{"ok":', 1),
+            ("", 1),
+            ("{}", 1),
+            (progress + '{"ok":1}', 1),
             ("Command exited with code 19.\nCommand output:\n{", 19),
             (progress + '{"ok":true}', 0),
         ):
@@ -154,6 +203,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
             ("host-error", lazy, {"error": "command failed", "toolResult": output}, False),
             ("error-with-receipt", eager, {"error": True}, False),
             ("broken-receipt", eager, {"toolResult": '{"ok":true}\n{"ok":false,"value":NaN}'}, False),
+            ("missing-ok", eager, {"toolResult": "{}"}, False),
             ("mcp-error", eager, {"toolResult": {**output, "isError": True}}, False),
             ("unknown", {**eager, "args": {**arguments, "verified_sha": "f" * 40}}, {}, False),
             ("failed-merge", {**eager, "args": {**arguments, "branch": "feat/another"}}, {}, False),

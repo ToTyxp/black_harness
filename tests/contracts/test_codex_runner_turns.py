@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.codex_runner._client_session import ClientSession, _StartReport
+from boxes.codex_runner.app_server import RpcRejected
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
@@ -22,6 +23,14 @@ from tests.contracts._codex_runner_test_base import (
 
 class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_failure_diagnostics_preserve_both_ends(self):
+        error = "头" + "中" * 500 + "尾"
+        turn = Mock()
+        Turn.complete(turn, {"status": "failed", "error": error})
+        for message in (str(RpcRejected(error)), turn.result.call_args.args[2]):
+            self.assertRegex(message, r"(?s)^头中+.*elided.*中+尾$")
+            self.assertLessEqual(len(message.encode()), 500)
 
     def test_cancel_racing_success_discards_complete_answer(self):
         session = ClientSession(Mock(), self.runner, 1)

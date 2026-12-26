@@ -1,6 +1,7 @@
 """Relay tools and the declarative AGY launcher use one restricted interface."""
 
 from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from hashlib import sha256
 import json
 import os
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import call, patch
 from uuid import uuid4
 
-from boxes.agy_relay import AgyRelay, _lines, _report
+from boxes.agy_relay import AgyRelay, _lines, _report, _stderr_preview
 from contracts.ports.lead_contract import RELAY_AGENT, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
@@ -47,6 +48,11 @@ class DispatchTests(unittest.TestCase):
         else:
             os.close(writer)
         return os.fdopen(reader, "rb")
+
+    def test_error_preview_scans_to_end(self):
+        message = _stderr_preview(BytesIO(("头" + "中" * 50000 + "尾").encode()))
+        self.assertRegex(message, r"(?s)^头中+.*elided.*中+尾$")
+        self.assertLessEqual(len(message.encode()), 512)
 
     def test_buffered_events_share_one_deadline(self):
         with self.pipe(b"first\nsecond\n") as stream, patch("boxes.agy_relay.monotonic", side_effect=[0, 1, 2]):

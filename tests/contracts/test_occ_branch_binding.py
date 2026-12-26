@@ -171,7 +171,8 @@ class OccBranchBindingExam(OccTestBase):
         state = self.repo_state
         runs_dir, merges_dir = state.subdir("runs"), state.subdir("merges")
         slice_ids = [f"slice-{index}" for index in range(STATUS_SLICE_PREVIEW_LIMIT + 1)]
-        goal = "g" * (STATUS_GOAL_PREVIEW_CHARS + 1)
+        goal = "head" + "g" * (STATUS_GOAL_PREVIEW_CHARS - 8) + "tail"
+        long_goal = goal + "extra"
         planned = {sid: {"spec": {"intent": "Long intent"}, "rounds": [{"round_id": "r1"}],
                          "staged_oid": self.base if index < 2 else None}
                    for index, sid in enumerate(slice_ids)}
@@ -181,7 +182,7 @@ class OccBranchBindingExam(OccTestBase):
         merge_run_ids = [f"batch-{index}" for index in range(STATUS_SLICE_PREVIEW_LIMIT + 1)]
         for index in range(STATUS_RUNS_LIMIT + 2):
             run_id = f"old-{index:02}"
-            state.save_run({**stale, "run_id": run_id})
+            state.save_run({**stale, "run_id": run_id, "goal": long_goal})
             os.utime(runs_dir / f"{run_id}.json", ns=(2, 2))
             verified = f"{index + 1:040x}"
             merge_path = merges_dir / f"{verified}.json"
@@ -204,7 +205,10 @@ class OccBranchBindingExam(OccTestBase):
         self.assertEqual([row["run_id"] for row in history],
                          [f"old-{index:02}" for index in range(STATUS_RUNS_LIMIT + 1, 2, -1)])
         self.assertTrue(all(row["state"] == "stale" for row in history))
-        self.assertEqual(first["goal"], goal[:STATUS_GOAL_PREVIEW_CHARS])
+        self.assertEqual(first["goal"], goal)
+        for row in history:
+            self.assertTrue(row["goal"].startswith("head"))
+            self.assertLessEqual(len(row["goal"].encode()), STATUS_GOAL_PREVIEW_CHARS)
         self.assertEqual(first["planned_slices"], slice_ids[:STATUS_SLICE_PREVIEW_LIMIT])
         self.assertEqual((first["total_slices"], first["staged_slices"]), (len(slice_ids), 2))
         self.assertNotIn("manifest", first)

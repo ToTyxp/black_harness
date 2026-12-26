@@ -18,6 +18,7 @@ from contracts.ports.runner_contract import (
     MAX_CONSECUTIVE_APPROVAL_DENIALS, MAX_CONSECUTIVE_CMD_FAILURES, BudgetEnvelope, LiveTurnPublic, PoolBinding,
 )
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
+from contracts.primitives.text_budget import clip_utf8
 from vocab import BbxError, parse_branch_ref, parse_run_id, parse_slice_id, short_branch_name
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
@@ -589,7 +590,7 @@ class Turn:
         if turn.get("status") in ("interrupted", "turn_aborted"):
             return self.result(130, "turn_interrupted")
         if turn.get("status") != "completed":
-            return self.result(1, "turn_failed", str(turn.get("error") or turn.get("status"))[:500])
+            return self.result(1, "turn_failed", clip_utf8(str(turn.get("error") or turn.get("status")), 500))
         return self.result(0)
 
     async def detach(self) -> None:

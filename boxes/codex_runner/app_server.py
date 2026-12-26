@@ -6,6 +6,8 @@ from itertools import count
 from pathlib import Path
 import time
 
+from contracts.primitives.text_budget import clip_utf8
+
 from ._app_hold import hold, publish, reap
 from ._defaults import APP_RPC_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from .home import child_environment
@@ -19,7 +21,7 @@ class RpcError(ConnectionError):
 class RpcRejected(RpcError):
     def __init__(self, error: object) -> None:
         self.error = error
-        super().__init__(str(error)[:500])
+        super().__init__(clip_utf8(str(error), 500))
 
 
 def thread_id(params: dict) -> str | None:

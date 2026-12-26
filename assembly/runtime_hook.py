@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 from typing import Any, Literal, Mapping, Sequence
 
@@ -20,7 +22,7 @@ from assembly.container import (
     record_hook_verdict, safe_append_event, safe_append_events,
 )
 from boxes.fact_ledger import iter_agy_events
-from contracts.cli.cli_contract import normalize_host_mcp_tool
+from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, normalize_host_mcp_tool
 from contracts.ports.guard_contract import HostToolRequest
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
 from contracts.ports.ledger_contract import FactEventInput
@@ -222,9 +224,40 @@ def _post_tool_target(
     return subcommand, repo, branch, verified_sha
 
 
-def _post_tool_result(payload: Mapping[str, Any], subcommand: str) -> tuple[dict[str, Any], int, bool]:
+def _overflow_receipt(raw: str, artifact_dir: str, conv_id: str) -> tuple[dict[str, Any] | None, int | None]:
+    if not artifact_dir or not AGY_SESSION_ID_RE.fullmatch(conv_id):
+        return None, None
+    root = Path(artifact_dir)
+    if not root.is_absolute() or root.name != conv_id or find_agy_session(artifact_dir) != root:
+        return None, None
+    prefix = re.escape(str(root / ".system_generated" / "steps"))
+    matches = re.findall(r"""(?:^|[\s'"`(])""" + prefix + r"""/([0-9]+)/output\.txt(?=\.?(?:$|[\s'"`),]))""", raw)
+    if len(matches) != 1:
+        return None, None
+    try:
+        with ExitStack() as stack:
+            directory = None
+            for part in (root, ".system_generated", "steps", matches[0]):
+                directory = os.open(part, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+                stack.callback(os.close, directory)
+            fd = os.open("output.txt", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MCP_OUTPUT_LIMIT_BYTES:
+                    return None, None
+                data = stream.read(MCP_OUTPUT_LIMIT_BYTES + 1)
+        if len(data) == info.st_size:
+            return decode_bbx_result_json(data.decode("utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    return None, None
+
+
+def _post_tool_result(payload: Mapping[str, Any], artifact_dir: str, conv_id: str) -> tuple[dict[str, Any], int, bool]:
     failed = bool(payload.get("error"))
-    raw_output = payload.get("toolResult") or payload.get("output") or payload.get("result")
+    raw_output = next((payload[key] for key in ("toolResult", "output", "result")
+                       if payload.get(key) not in (None, "")), None)
+    has_output = raw_output is not None
     if isinstance(raw_output, Mapping):
         failed |= bool(raw_output.get("isError") or raw_output.get("error"))
         raw_output = raw_output.get("output") or raw_output.get("content")
@@ -234,14 +267,15 @@ def _post_tool_result(payload: Mapping[str, Any], subcommand: str) -> tuple[dict
                                and isinstance(item.get("text"), str))
 
     decoded, wrapper_exit = decode_bbx_result_json(raw_output)
+    if decoded is None and isinstance(raw_output, str) and payload["toolCall"]["name"] == "run_command":
+        decoded, file_exit = _overflow_receipt(raw_output, artifact_dir, conv_id)
+        wrapper_exit = wrapper_exit or file_exit
     if decoded is None:
-        failed |= bool(raw_output)
+        failed |= has_output
         decoded = {}
-    if subcommand == "review" and decoded.get("ok") is not True:
-        failed = True
     decoded_exit = decoded.get("exit_code")
     exit_code = wrapper_exit or (decoded_exit if type(decoded_exit) is int else 0)
-    return decoded, exit_code or (1 if failed else 0), bool(raw_output)
+    return decoded, exit_code or (1 if failed else 0), has_output
 
 
 def _record_merge_session(rt: RuntimeContainer, event: FactEventInput, verified_sha: str) -> None:
@@ -256,16 +290,16 @@ def _record_session_pointer(rt: RuntimeContainer, event: FactEventInput) -> None
 
 
 def _post_receipt(rt: RuntimeContainer, payload: Mapping[str, Any], subcommand: str,
-                  repo: str, branch: str, verified_sha: str) -> tuple[bool, int, str, bool]:
-    decoded, failed_exit, has_output = _post_tool_result(payload, subcommand)
-    ok = failed_exit == 0 and decoded.get("ok", True) is True
+                  repo: str, branch: str, verified_sha: str,
+                  artifact_dir: str, conv_id: str) -> tuple[bool, int, str, bool]:
+    decoded, failed_exit, has_output = _post_tool_result(payload, artifact_dir, conv_id)
+    ok = failed_exit == 0 and decoded.get("ok") is True
     receipt_id = ""
-    if subcommand == "merge-main":
-        if ok and repo and not has_output:
-            candidate = merge_receipt_key(repo, branch, verified_sha)
-            if candidate and rt.ledger.has_preflight_event(candidate):
-                receipt_id = candidate
-        ok = ok and (decoded.get("ok") is True or bool(receipt_id))
+    if not has_output and not failed_exit and subcommand == "merge-main" and repo:
+        candidate = merge_receipt_key(repo, branch, verified_sha)
+        if candidate and rt.ledger.has_preflight_event(candidate):
+            receipt_id = candidate
+            ok = True
 
     preflight_id = decoded.get("preflight_event_id")
     preflight_id = preflight_id if isinstance(preflight_id, str) else receipt_id
@@ -302,15 +336,15 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
 
     canon_ws = _canon_path_if_exists(ws)
     canon_repo = _canon_path_if_exists(repo or ws)
+    conv_id = str(payload.get("conversationId") or "").strip()
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
     ok, failed_exit, preflight_id, reuse = _post_receipt(
-        rt, payload, subcommand, canon_repo if repo else "", branch, verified_sha,
+        rt, payload, subcommand, canon_repo if repo else "", branch, verified_sha, artifact_dir, conv_id,
     )
     merge_tel = None
     if ok and subcommand == "merge-main":
         merge_tel = {"subcommand": subcommand, "verified_sha": verified_sha}
-    conv_id = str(payload.get("conversationId") or "").strip()
-    transcript_path = str(payload.get("transcriptPath") or "").strip()
-    artifact_dir = _infer_artifact_dir(payload, conv_id, transcript_path)
     event = FactEventInput(
         component="runtime_hook",
         action="post_tool_bbx",
@@ -409,7 +443,7 @@ def main(argv: Sequence[str] | None = None, *, stdin_text: str | None = None, co
     event: HookEvent = args.event
     if event == "PreToolUse":
         decision = handle_pre_tool_use(raw, rt)
-        sys.stdout.write(dumps_strict(decision, ensure_ascii=False) + "\n")
+        sys.stdout.write(dumps_strict(decision, ensure_ascii=True) + "\n")
         sys.stdout.flush()
         return 0
     if event == "PostToolUse":

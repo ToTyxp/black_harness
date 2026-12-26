@@ -630,7 +630,7 @@ class StdioMcpTests(unittest.TestCase):
 
     def test_plain_error_budget_includes_escaping_and_envelope(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
-            (self.root / "receipt.json").write_bytes(b"\x00" * bbx_mcp._OUTPUT_LIMIT)
+            (self.root / "receipt.json").write_bytes(b"head" + b"\x00" * (bbx_mcp._OUTPUT_LIMIT - 8) + b"tail")
             session.call("bbx_status", stats=True)
             result = session.receive()["result"]
             self.assertTrue(result["isError"])
@@ -639,7 +639,7 @@ class StdioMcpTests(unittest.TestCase):
             failure = json.loads(text)
             self.assertEqual(failure["exit_code"], 7)
             self.assertTrue(failure["evidence_incomplete"])
-            self.assertTrue(failure["output"])
+            self.assertRegex(failure["output"], r"(?s)^head.*elided.*tail$")
 
     def test_output_capture_is_bounded_for_both_streams(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
@@ -651,6 +651,6 @@ class StdioMcpTests(unittest.TestCase):
             self.assertNotIn("output", failure)
             session.call("bbx_exec", repo=str(self.root), prompt_text="diagnostic")
             self.assertTrue(session.receive()["result"]["isError"])
-        captured, notice = "".join(session.diagnostics).splitlines()
-        self.assertEqual(len(captured), bbx_mcp._OUTPUT_LIMIT)
-        self.assertIn("stderr truncated", notice)
+        captured = "".join(session.diagnostics).rstrip("\n")
+        self.assertLessEqual(len(captured.encode()), bbx_mcp._OUTPUT_LIMIT)
+        self.assertRegex(captured, r"^y+\n\[.*elided.*\]\ny+$")
