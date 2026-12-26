@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 from functools import partial
 from hashlib import sha256
@@ -265,6 +265,15 @@ def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str |
         return None
     digest = sha256(f"{repo}\0{ref}\0{oid}".encode("utf-8", "surrogateescape")).hexdigest()
     return f"merge_cli_{digest}"
+
+
+def record_merge_session(ledger: FactLedger, event: FactEventInput, verified_sha: str) -> None:
+    """Preserve the original commit spelling for readers matching exact references."""
+    prefix = f"merge_sess_{event.conversation_id}_"
+    commit = verified_sha[:12]
+    safe_append_event(ledger, replace(
+        event, action="merge_main", idempotency_key=prefix + commit.lower(), preflight_event_id=prefix + commit,
+    ))
 
 
 def _turn_anomaly_type(turn: TurnResult) -> str:

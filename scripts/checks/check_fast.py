@@ -5,7 +5,7 @@ from pathlib import Path
 from scripts import gen_architecture_index, gen_cli_reference
 from scripts.checks import (
     check_architecture_docs, check_box_boundaries, check_docs_and_notes, check_guard_ssot, check_handoff_contracts,
-    check_hardcoding_ssot, check_mcp_schemas, check_model_policy, check_no_test_backdoors,
+    check_hardcoding_ssot, check_lifecycle_coverage, check_mcp_schemas, check_model_policy, check_no_test_backdoors,
     check_primitives_ssot, check_repo_layout, check_review_ssot,
 )
 from scripts.checks._common import module_index
@@ -14,7 +14,7 @@ from scripts.checks._common import module_index
 CHECKS = (
     check_repo_layout, check_docs_and_notes, check_architecture_docs, check_box_boundaries,
     check_primitives_ssot, check_hardcoding_ssot, check_handoff_contracts, check_no_test_backdoors,
-    check_guard_ssot, check_mcp_schemas, check_model_policy, check_review_ssot,
+    check_guard_ssot, check_lifecycle_coverage, check_mcp_schemas, check_model_policy, check_review_ssot,
 )
 GENERATORS = (gen_cli_reference, gen_architecture_index)
 

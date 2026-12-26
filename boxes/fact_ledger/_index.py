@@ -13,6 +13,9 @@ from vocab import EventId
 from .storage import daily_files, is_daily_file, open_regular, read_records, reverse_daily_files, sync_record_file
 
 
+SYNTHETIC_REF_PREFIXES = ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_")
+
+
 def _reference_key(ref: str) -> str:
     """Keep the session case-sensitive and fold only the merge commit prefix."""
     if ref.startswith("merge_sess_") and re.fullmatch(r"merge_sess_.+_[0-9a-fA-F]{12}", ref):
@@ -41,7 +44,7 @@ class _DailyKeys:
                 raise ValueError("Missing event ID for ledger key")
             return
         if isinstance(key, str):
-            self.keys.setdefault(key, EventId(event_id))
+            self.keys.setdefault(_reference_key(key), EventId(event_id))
         self.refs.setdefault(event_id, EventId(event_id))
         ref = record.get("preflight_event_id")
         if isinstance(ref, str):
@@ -65,9 +68,9 @@ def _load(dir_fd: int, name: str) -> _DailyKeys | None:
         for domain in (index.keys, index.refs):
             if not isinstance(domain, dict) or not all(isinstance(v, str) and v for v in domain.values()):
                 return None
-        # Rebuild older snapshots in journal order to preserve the earliest receipt.
-        if any(ref != _reference_key(ref) for ref in index.refs):
-            return None
+            # Rebuild older snapshots in journal order to preserve the earliest receipt.
+            if any(ref != _reference_key(ref) for ref in domain):
+                return None
         return index
     except (OSError, ValueError, TypeError, KeyError):
         # Atomic replacement can unlink a reader's descriptor before fstat.
@@ -126,7 +129,13 @@ def has_reference(dir_fd: int, ref: str) -> bool:
         target = "-".join(match.groups()) + ".jsonl"
         if is_daily_file(dir_fd, target) and ref in _refresh(dir_fd, target)[0].refs:
             return True
-    return any(ref in _refresh(dir_fd, name)[0].refs for name in reverse_daily_files(dir_fd) if name != target)
+    synthetic = ref.startswith(SYNTHETIC_REF_PREFIXES)
+    for name in reverse_daily_files(dir_fd):
+        if name != target:
+            day, _ = _refresh(dir_fd, name)
+            if ref in day.refs or (synthetic and ref in day.keys):
+                return True
+    return False
 
 
 class WriteIndex:
@@ -137,6 +146,7 @@ class WriteIndex:
         self.single = single
         self.days: dict[str, _DailyKeys] = {}
         self.dirty: set[str] = set()
+        self.replayed: set[str] = set()
         self.pending = _DailyKeys(0, 0)
         self.names: tuple[str, ...] | None = None
 
@@ -160,8 +170,7 @@ class WriteIndex:
             return self.pending.keys[key]
         for name in self._names(reverse=True):
             if existing := self._day(name).keys.get(key):
-                if self.single:
-                    sync_record_file(self.dir_fd, name)
+                self.replayed.add(name)
                 return existing
         return None
 
@@ -169,8 +178,8 @@ class WriteIndex:
         ref = _reference_key(ref)
         for name in self._names(reverse=False):
             if existing := self._day(name).refs.get(ref):
-                if self.single and reservation:
-                    sync_record_file(self.dir_fd, name)
+                if not self.single or reservation:
+                    self.replayed.add(name)
                 return existing
         return self.pending.refs.get(ref)
 
@@ -180,6 +189,9 @@ class WriteIndex:
             self.dirty.add(name)
 
     def publish(self) -> None:
+        # A complete line can outlive a failed journal sync, even with a clean index.
+        for name in self.replayed:
+            sync_record_file(self.dir_fd, name)
         for name in self.dirty:
             index, _ = _refresh(self.dir_fd, name, self.days.get(name))
             _save(self.dir_fd, f".{name}.keys-v2", index)

@@ -1,5 +1,6 @@
 """Contract exams for local fact persistence and path-free outbound allowlist projection."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -8,9 +9,11 @@ from pathlib import Path
 import stat
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
+from vocab import BbxError
 
 
 class FactLedgerTests(unittest.TestCase):
@@ -20,6 +23,100 @@ class FactLedgerTests(unittest.TestCase):
         self.root = Path(tmp.name) / "ledger"
         self.events = self.root / "events"
         self.ledger: FactLedgerPort = FactLedger(self.root)
+
+    def test_synthetic_replays_bridge_both_domains_without_rewriting_history(self):
+        self.events.mkdir(parents=True)
+        daily = self.events / "2001-01-01.jsonl"
+        pairs = (
+            ("merge_cli_digest", "merge_cli_digest"),
+            ("merge_sess_Team_A_AbCdEf012345", "merge_sess_Team_A_abcdef012345"),
+            ("sess_ptr_Team_hash", "sess_ptr_Team_hash"),
+            ("plan_sess_Team", "plan_sess_Team"),
+            ("post_error_evt", "post_error_evt"),
+        )
+        for field in ("preflight_event_id", "idempotency_key"):
+            rows = [{"event_id": f"{field}-{i}", field: ref if field == "preflight_event_id" else key}
+                    for i, (ref, key) in enumerate(pairs)]
+            daily.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            before = daily.read_bytes()
+            for row, (ref, key) in zip(rows, pairs, strict=True):
+                with self.subTest(field=field, key=key):
+                    ledger = FactLedger(self.root)
+                    self.assertTrue(ledger.has_preflight_event(ref))
+                    self.assertTrue(ledger.has_preflight_event(key))
+                    old = FactEventInput("runtime_hook", "probe", 0, preflight_event_id=ref)
+                    keyed = replace(old, preflight_event_id=None, idempotency_key=key)
+                    dual = replace(old, idempotency_key=key)
+                    for event in (keyed, old, dual):
+                        self.assertEqual(ledger.append_event(event), row["event_id"])
+            self.assertFalse(self.ledger.has_preflight_event("merge_sess_team_a_abcdef012345"))
+            self.assertEqual(daily.read_bytes(), before)
+            self.assertEqual(self.ledger.summarize_recent().total_events, len(rows))
+
+    def test_pending_synthetic_aliases_preserve_session_case_and_ordinary_key_isolation(self):
+        raw = "merge_sess_Team_A_ABCDEF123456"
+        key = "merge_sess_Team_A_abcdef123456"
+        old = FactEventInput("runtime_hook", "merge_main", 0, preflight_event_id=raw)
+        keyed = replace(old, preflight_event_id=None, idempotency_key=key)
+        ids = self.ledger.append_events((
+            old, keyed, replace(keyed, idempotency_key=key.lower()), replace(old, preflight_event_id=raw.lower()),
+            replace(keyed, idempotency_key="ordinary"), replace(old, preflight_event_id="ordinary"),
+        ))
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(ids[2], ids[3])
+        self.assertEqual(len(set(ids)), 4)
+        self.assertEqual(self.ledger.append_event(replace(old, idempotency_key=raw)), ids[0])
+        self.assertEqual(self.ledger.summarize_recent().total_events, 4)
+
+    def test_batch_replay_syncs_each_matched_journal_once_before_acknowledging(self):
+        self.events.mkdir(parents=True)
+        first = self.events / "2001-01-01.jsonl"
+        second = self.events / "2001-01-02.jsonl"
+        first.write_bytes(b'{"event_id":"one","idempotency_key":"plan_sess_A"}\n')
+        second.write_bytes(b'{"event_id":"two","preflight_event_id":"post_error_B"}\n')
+        batch = (
+            FactEventInput("runtime_hook", "probe", 0, preflight_event_id="plan_sess_A"),
+            FactEventInput("runtime_hook", "probe", 0, idempotency_key="post_error_B"),
+        )
+        journals = {path.stat().st_ino for path in (first, second)}
+        synced = []
+        sync = os.fsync
+
+        def sync_journal(fd):
+            inode = os.fstat(fd).st_ino
+            if inode in journals:
+                synced.append(inode)
+            sync(fd)
+
+        with patch.object(os, "fsync", side_effect=OSError("interrupted sync")):
+            with self.assertRaises(BbxError) as caught:
+                self.ledger.append_events(batch)
+            self.assertEqual(caught.exception.code, "LEDGER_WRITE_FAILED")
+        with patch.object(os, "fsync", side_effect=sync_journal):
+            for _ in range(2):
+                synced.clear()
+                self.assertEqual(self.ledger.append_events(batch * 2), ("one", "two") * 2)
+                self.assertCountEqual(synced, journals)
+        self.assertEqual(self.ledger.summarize_recent().total_events, 2)
+
+    def test_failed_batch_sync_retries_the_journal_without_appending(self):
+        event = FactEventInput("runtime_hook", "agy_response", 0, idempotency_key="response")
+        sync = os.fsync
+
+        def fail_journal(fd):
+            if any(os.path.samestat(os.fstat(fd), path.stat()) for path in self.events.glob("*.jsonl")):
+                raise OSError("journal sync failed")
+            sync(fd)
+
+        with patch.object(os, "fsync", side_effect=fail_journal):
+            for _ in range(2):
+                with self.assertRaises(BbxError) as caught:
+                    self.ledger.append_events([event])
+                self.assertEqual(caught.exception.code, "LEDGER_WRITE_FAILED")
+        daily, = self.events.glob("*.jsonl")
+        before = daily.read_bytes()
+        self.assertEqual(self.ledger.append_events([event]), (json.loads(before)["event_id"],))
+        self.assertEqual(daily.read_bytes(), before)
 
     def test_poisoned_records_are_skipped_by_summary(self):
         self.events.mkdir(parents=True)

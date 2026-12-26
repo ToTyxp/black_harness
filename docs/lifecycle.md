@@ -5,28 +5,31 @@
 - **L1 创建归属**。创建者负责资源从可见到退役的全过程。[宿主目录](../contracts/primitives/runtime_env.py)统一解析配置、日志与缓存根，缓存依次取 `BBX_CACHE_DIR`、`XDG_CACHE_HOME`、`~/.cache`。[原语围栏](../scripts/checks/check_primitives_ssot.py)限定临时目录、进程和锁的创建方。
 - **L2 退役回收**。正常路径由持有者就地释放。异常路径保留可验证身份，按磁盘实物反查所有者。无法证明失活就保留，时间只用于判定冷归档和暂存残留。
 - **L3 跨版本恢复**。切换程序时共享磁盘状态，按[回滚规范](rollback.md)验证稳定版能继续处置新版遗留作业，新版能读回稳定版追加的事实。
-- **L4 契约维护**。变更资源时同步本表、准入检查与回归测试。`make check-fast` 检查文档预算和路径，设计取舍归[决策账本](../.agents/notes/)，逃逸缺陷归[事故复盘](postmortem/)。
+- **L4 契约维护**。变更资源时同步本表、准入检查与回归测试。`make check-fast` [核对缓存根与仓库子目录](../scripts/checks/check_lifecycle_coverage.py)，设计取舍归[决策账本](../.agents/notes/)，逃逸缺陷归[事故复盘](postmortem/)。
 
 ## 四域资源归属
 
 | 域与创建真源 | 资源 | 活性证明 | 正常释放 | 异常隔离 | 回收与永久保留 |
 | --- | --- | --- | --- | --- | --- |
-| 仓库 · [OCC](../boxes/worktree_occ/) | 分支工作树、切片克隆、实例图、Git 引用 | 实例、开放租约、挂起操作、批次与切片锁、对象 ID | 吸纳释放租约，合入可自清 | `UNKNOWN` 占位，`ESCALATED` 待处置，保留脏稿与游离提交 | 封存后核验克隆，全部清空才撤 `branch_jj` 和图登记 |
-| 仓库 · [交付](../boxes/worktree_occ/_delivery.py) | `.git/bbx/` 票据、委派与合入证据 | 策略锁、请求身份、主干可达性 | 结清租约，合入写回执 | 待恢复记录保留原绑定 | 仅回收失活租约索引和已结清或无对应批次的空闲零字节批次、切片锁，墓碑永久保留 |
-| 宿主 · [CoW](../boxes/worktree_occ/_clones.py) 与[运行器](../boxes/codex_runner/runner.py) | `bbx-cow-*`、`bbx-turn-tmp/turn-*` | 出生锁与池私有活跃集 | 未派发或确认停止后删除 | 未确认停止时隔离，后台收割仍占用 | 全量巡检复核身份后删除失活目录，停止凭据永久保留 |
+| 仓库 · [OCC](../boxes/worktree_occ/) | 工作树、切片克隆、`.git/bbx/instances/` 与 `.git/bbx/delegation_branches/` 快照、`.git/bbx/jj/` 图登记 | 实例、开放租约、挂起操作、对象 ID | 吸纳释放租约，合入可自清 | `UNKNOWN` 占位，`ESCALATED` 待处置，保留脏稿与游离提交 | 封存后核验克隆，全部清空才撤 `branch_jj` 和图登记 |
+| 仓库 · [交付](../boxes/worktree_occ/_journals.py) | 票据、委派、合入证据与 `refs/bbx/v10/pending-merges/<key>` | 策略锁、请求身份、主干可达性 | 合入写回执，结清后撤临时引用 | 挂起记录保留绑定，目标已推进且未包含合入提交时作废并撤引用 | 墓碑永久保留 |
+| 仓库 · [状态](../boxes/worktree_occ/_state.py) | `.git/bbx/leases/` 索引、`.git/bbx/runs/` 批次锁、`.git/bbx/slices/` 切片锁、`.git/bbx/jj-locks/` 实例图锁 | 租约与文件锁 | 操作结束释锁 | 忙锁保留，兼查 `.git/bbx/locks/runs/` 与 `.git/bbx/locks/slices/` | 仅回收失活索引和归属已清的空闲零字节锁 |
+| 宿主 · [CoW](../boxes/worktree_occ/_clones.py) 与[运行器](../boxes/codex_runner/runner.py) | `bbx-cow/bbx-cow-*`、`bbx-turn-tmp/turn-*` | 出生锁与池私有活跃集 | 未派发或确认停止后删除 | 未确认停止时隔离，后台收割仍占用 | 全量巡检复核身份后删除失活目录，停止凭据永久保留 |
+| 宿主 · [守卫](../boxes/security_guard/_git_policy.py) | `bbx-guard/bbx-merge-probe-*` | 合并探测进程 | 退出删除临时对象库 | 中断可残留 | GC 仅收超过一小时的冷残留 |
+| 宿主 · [验测](../boxes/worktree_occ/_verify.py) | `<cache_dir>/bbx-verify/` 工具链缓存 | 验测进程共享 | 跨次复用 | 不可写时用本次临时缓存 | 临时缓存随验测释放，共享缓存不随批次删除 |
 | 宿主 · [热池](../boxes/codex_runner/daemon.py) | 池、线程、应用进程与配置根下的观测和诊断文件 | 池锁、`<config_dir>/app-hold.lock`、池实例和回合绑定 | 排空并收割进程组 | 孤儿进程持锁时保留沙箱 | `<config_dir>/pool-observer.json` 仅供观测，`<config_dir>/app-server.stderr.log` 与 `<config_dir>/pool-daemon.stderr.log` 限幅滚动 |
 | 宿主 · [运行器](../boxes/codex_runner/runner.py) | 配置根下的 `turn-starts/*.json` 与 `codex-home/logs_2.sqlite*` | 离线 GC 依次非阻塞持有 `<config_dir>/.pool-launch.lock`、`<config_dir>/pool.lock`、`<config_dir>/app-hold.lock` | 仅清收同名 `turn-stops/*.json` 正向停止证明覆盖且七项身份完全一致的启动记录 | 锁忙或身份不明时保留 | 主库、`-wal` 与 `-shm` 合计达到 128 MiB 时冷轮转，下次起池重建。永久保留 `<config_dir>/codex-home/sessions/`、`state_5.sqlite*` 与 `thread_history_1.sqlite*` |
 | 宿主 · [只读咨询](../assembly/bbx_cli.py) | 缓存根下 `bbx-consults/consult_<UTC日期>_<随机串>.md` 与 `.md.partial` | 原子改名发布，以文件修改时间判冷 | 成功保留全文，失败保留已抢救正文 | 跳过在途临时文件、符号链接与热文件 | 全量 GC 仅回收修改距今至少 14 天的归档常规文件，预览不建目录或锁 |
-| 宿主 · [审查归档](../boxes/worktree_occ/) 与[队长通信](../boxes/agy_relay/__init__.py) | `bbx-reviews/inst_*`、配置根下 `<config_dir>/leads/` 绑定 | 当前仓活跃实例、Codex 分支绑定键及绑定锁 | 保留报告和续接信息 | 热项、活跃项或忙锁跳过 | 最新修改距今至少 14 天才可回收，绑定连锁文件一起复核清理，排除会话目录 |
-| 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写同步后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
+| 宿主 · [审查归档](../boxes/worktree_occ/) 与[队长通信](../boxes/agy_relay/__init__.py) | `bbx-reviews/inst_*`、配置根下 `<config_dir>/leads/` 绑定 | 实例、Codex 分支绑定键及绑定锁 | 保留报告和续接信息 | 热项、活跃项或忙锁跳过 | 仅回收本仓封存实例且最新修改距今至少 14 天的归档和绑定，连锁文件一起复核，排除会话目录 |
+| 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写重放按命中日文件补刷后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |
 
-**永久保留边界**。仓库内禁止 GC 删除 `.git/bbx/.policy.lock`、`.git/bbx/runs/*.json`、`.git/bbx/delegations/*.json`、`.git/bbx/merges/*.json`、`.git/bbx/merges/*.history` 和未上链恢复用的 `.git/bbx/merges/.*.pending`。配置根下 `turn-stops/*.json` 保留停止与未启动证明。释放锁或清空克隆均不解除防重放义务。
+**永久保留边界**。仓库 GC 不删除 `.git/bbx/.policy.lock`、`.git/bbx/runs/*.json`、`.git/bbx/delegations/*.json`、`.git/bbx/merges/*.json` 与对应的 `.git/bbx/merges/*.history`。未决 `.git/bbx/merges/.*.pending` 留给恢复流程。`.git/bbx/archive/runs/`、`.git/bbx/archive/delegations/`、`.git/bbx/archive/run-names/` 和 `.git/bbx/requests/` 供回滚后查证与防重放，`.git/bbx/jobs/` 为作业保留目录。配置根下 `turn-stops/*.json` 保留停止与未启动证明。释放锁或清空克隆均不解除防重放义务。
 
 ## 合入与收尾巡检
 
 1. `bbx merge-main <repo> <branch> <verified_sha> --cleanup` 成功后，[总装](../assembly/container.py)按回执实例定向清理，按主干可达的子支回执 `parent_instance_id` 纳入已合入子支，封存后重放同样适用。稳定且干净的废批可回收克隆，`.recast-*` 归档仅随回执列明的稳定批次回收。清理异常记诊断，合入回执仍有效。
-2. 收尾用 `bbx gc <repo>` 干跑。仓库和配置根零 `O_CREAT`，在策略锁内逐个非阻塞探测并立即释放批次与切片锁，执行 Git 或 jj 检查前释锁。核对 `warnings`、`refs`、`orphan_ref_buckets`、`runner` 与 `relay`，忙锁导致的跳过不能当作零残留。
+2. 收尾用 `bbx gc <repo>` 干跑。仓库和配置根零 `O_CREAT`，在策略锁内逐个非阻塞探测并立即释放批次、切片与实例图锁，执行 Git 或 jj 检查前释锁。核对 `warnings`、`refs`、`orphan_ref_buckets`、`runner` 与 `relay`，忙锁导致的跳过不能当作零残留。
 3. [回收器](../boxes/worktree_occ/_gc.py)枚举 `refs/bbx/**`。活跃归属、符号引用、未接管且父支活跃的升级草稿归 `active`，已处置且对象匹配归 `disposed`。无主提交按分支或标签是否可达分入 `orphan_reachable` 或 `orphan_unreachable`。后两桶仅全量巡检可收，删除不可达引用前核实无需救回提交。
 4. 人工确认（`force_ask`）后执行 `bbx gc <repo> --apply`。重新盘点，导入引用核对当前头或重铸记录中来源为 `imported_ref` 的旧头，按实际对象 ID 条件删引用，清理失效登记、干净无锁孤立子树、已结清的重建残留和空目录。核对实际删除清单并再次干跑。
 

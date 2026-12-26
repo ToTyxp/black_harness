@@ -19,7 +19,7 @@ if not __package__:
 
 from assembly.container import (
     AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key,
-    record_hook_verdict, safe_append_event, safe_append_events,
+    record_hook_verdict, record_merge_session, safe_append_event, safe_append_events,
 )
 from boxes.fact_ledger import iter_agy_events
 from contracts.cli.cli_contract import (
@@ -286,15 +286,10 @@ def _post_tool_result(payload: Mapping[str, Any], artifact_dir: str, conv_id: st
     return decoded, exit_code or (1 if failed else 0), has_output
 
 
-def _record_merge_session(rt: RuntimeContainer, event: FactEventInput, verified_sha: str) -> None:
-    key = f"merge_sess_{event.conversation_id}_{verified_sha[:12]}"
-    safe_append_event(rt.ledger, replace(event, action="merge_main", preflight_event_id=key))
-
-
 def _record_session_pointer(rt: RuntimeContainer, event: FactEventInput) -> None:
     repo_digest = sha256(event.repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
     key = f"sess_ptr_{event.conversation_id}_{repo_digest}"
-    safe_append_event(rt.ledger, replace(event, preflight_event_id=key, merge_telemetry=None))
+    safe_append_event(rt.ledger, replace(event, idempotency_key=key, preflight_event_id=key, merge_telemetry=None))
 
 
 def _post_receipt(rt: RuntimeContainer, payload: Mapping[str, Any], subcommand: str,
@@ -364,13 +359,14 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         conversation_id=conv_id,
         transcript_path=transcript_path,
         raw_diag=artifact_dir if ok else f"bbx {subcommand} failed",
+        idempotency_key=preflight_id if preflight_id.startswith("post_error_") else None,
         preflight_event_id=preflight_id or None,
         merge_telemetry=merge_tel,
     )
 
     valid_session = AGY_SESSION_ID_RE.fullmatch(conv_id) is not None
     if subcommand == "merge-main" and ok and verified_sha and valid_session:
-        _record_merge_session(rt, event, verified_sha)
+        record_merge_session(rt.ledger, event, verified_sha)
     if reuse:
         if ok and canon_repo and transcript_path and valid_session:
             _record_session_pointer(rt, event)
@@ -432,6 +428,7 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
             conversation_id=conv_id,
             transcript_path=transcript_path,
             raw_diag=artifact_dir,
+            idempotency_key=sess_key,
             preflight_event_id=sess_key,
         ),
     )

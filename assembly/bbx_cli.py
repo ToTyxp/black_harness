@@ -533,6 +533,7 @@ def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
     res = _merge_payload(rt.merge_main(
         args.repo, args.branch, args.verified_sha, cleanup=bool(args.cleanup), confirm=confirm_merge,
     ))
+    key = merge_receipt_key(args.repo, args.branch, args.verified_sha)
     evt_id = safe_append_event(
         rt.ledger,
         FactEventInput(
@@ -542,7 +543,8 @@ def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
             workspace=str(args.repo),
             repo=str(args.repo),
             duration_ms=int((time.monotonic() - started) * 1000),
-            preflight_event_id=merge_receipt_key(args.repo, args.branch, args.verified_sha),
+            idempotency_key=key,
+            preflight_event_id=key,
             merge_telemetry={
                 "verified_sha": args.verified_sha,
                 "branch": args.branch,
