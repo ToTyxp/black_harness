@@ -569,14 +569,17 @@ class Turn:
     def record_message(self, item) -> None:
         if not isinstance(item, dict) or item.get("type") != "agentMessage":
             return
-        self._remember_message(item)
         text, item_id = item.get("text"), item.get("id")
-        if not isinstance(item_id, str) or not self._eligible(item_id):
+        if isinstance(item_id, str):
+            self._remember_message(item)
+            if not self._eligible(item_id):
+                return
+            if not isinstance(text, str) or not text:
+                text = "".join(delta for key, delta in self.deltas if key == item_id)
+        elif item.get("phase") == "commentary" or item.get("delivery") == "async":
             return
         if isinstance(text, str) and text:
             self.final = text
-        elif streamed := "".join(text for key, text in self.deltas if key == item_id):
-            self.final = streamed
 
     def complete(self, turn: dict) -> dict:
         items = turn.get("items")

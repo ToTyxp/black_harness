@@ -290,12 +290,35 @@ class RunnerTurnTests(LiveRunnerTestBase):
         result = self.runner.run_turn(replace(self.request, prompt="Periodic", timeout_sec=2))
         self.assertEqual((result.exit_code, result.reason), (1, "turn_loop_breaker"))
 
-    def test_success_breaker_requires_eight_identical_nonempty_outputs(self):
+    def _make_turn(self) -> Turn:
         request = _request(self.request)
         policy = sandbox_policy(TurnSandboxRequest(
             "exec", "readonly", request["cwd"], request["repo"], profile_name="bbx_test",
         ))
-        turn = Turn(Mock(), dict(request, sandbox_policy=policy.to_dict()), None)
+        return Turn(Mock(), dict(request, sandbox_policy=policy.to_dict()), None)
+
+    def test_completion_accepts_inline_final_without_id(self):
+        turn = self._make_turn()
+        result = turn.complete({"status": "completed", "items": [
+            {"type": "agentMessage", "text": "receipt"},
+            {"type": "agentMessage", "text": "progress", "phase": "commentary"},
+            {"type": "agentMessage", "text": "notification", "delivery": "async"},
+            {"type": "agentMessage", "text": ""},
+        ]})
+        self.assertEqual(result["final"], "receipt")
+
+    def test_completion_uses_only_eligible_matching_deltas(self):
+        turn = self._make_turn()
+        turn.record_message({"type": "agentMessage", "id": "note", "phase": "commentary"})
+        turn.deltas.extend([("answer", "one"), ("note", "aside"), ("answer", "two")])
+        result = turn.complete({"status": "completed", "items": [
+            {"type": "agentMessage", "id": "answer"},
+            {"type": "agentMessage", "id": "note"},
+        ]})
+        self.assertEqual(result["final"], "onetwo")
+
+    def test_success_breaker_requires_eight_identical_nonempty_outputs(self):
+        turn = self._make_turn()
         outputs = [""] * 9 + ["a"] * 7 + ["b"] * 8
         for index, output in enumerate(outputs):
             item = {"type": "commandExecution", "command": "pwd", "id": str(index),
