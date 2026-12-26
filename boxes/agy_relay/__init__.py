@@ -6,12 +6,15 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import stat
 import subprocess
 from tempfile import TemporaryFile
-from time import monotonic, time
+from time import monotonic, sleep, time
 from uuid import UUID
 
+from contracts.policies.model_policy import LEAD_WALL_TIMEOUT_SEC
 from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
@@ -69,14 +72,56 @@ def _contact(step, request):
 _EXIT_TIMEOUT = 5.0
 
 
+def _remaining(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("agy", LEAD_WALL_TIMEOUT_SEC)
+    return remaining
+
+
+def _lines(stdout, deadline):
+    # Readiness may mean only part of a line or UTF-8 character is available.
+    pending = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(stdout, selectors.EVENT_READ)
+        while selector.select(_remaining(deadline)):
+            chunk = stdout.read1(65536)
+            if not chunk:
+                if pending:
+                    yield pending.decode("utf-8")
+                return
+            *lines, tail = chunk.split(b"\n")
+            for line in lines:
+                _remaining(deadline)
+                pending.extend(line)
+                yield pending.decode("utf-8")
+                pending.clear()
+            pending.extend(tail)
+    raise subprocess.TimeoutExpired("agy", LEAD_WALL_TIMEOUT_SEC)
+
+
+def _signal_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _cancel(proc):
-    if proc.poll() is None:
-        proc.terminate()
+    if _signal_group(proc, signal.SIGTERM):
+        deadline = monotonic() + _EXIT_TIMEOUT
         try:
             proc.wait(timeout=_EXIT_TIMEOUT)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=_EXIT_TIMEOUT)
+            _signal_group(proc, signal.SIGKILL)
+        else:
+            # Descendants can outlive the group leader.
+            if _signal_group(proc, 0):
+                sleep(max(0, deadline - monotonic()))
+                _signal_group(proc, signal.SIGKILL)
+            return
+    proc.wait(timeout=_EXIT_TIMEOUT)
 
 
 def _run(repo, request, conversation, bind):
@@ -87,14 +132,17 @@ def _run(repo, request, conversation, bind):
     usage = Counter()
     result = recipient = session = None
     started = monotonic()
+    deadline = started + LEAD_WALL_TIMEOUT_SEC
+    env = clean_git_env()
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     with TemporaryFile() as errors:
         # Popen.__exit__ waits without a timeout, so close stdout explicitly.
         proc = subprocess.Popen(
-            argv, cwd=repo, env=clean_git_env(), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=errors, encoding="utf-8",
+            argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=errors, start_new_session=True,
         )
         try:
-            for line in proc.stdout:
+            for line in _lines(proc.stdout, deadline):
                 event = loads_strict(line)
                 if event["event"] == "init":
                     session = str(UUID(event["conversation_id"]))
@@ -113,20 +161,20 @@ def _run(repo, request, conversation, bind):
                         bind(session, recipient)
                 elif event["event"] == "result":
                     result = event["result"]
-            status = proc.wait(timeout=_EXIT_TIMEOUT)
+            status = proc.wait(timeout=min(_EXIT_TIMEOUT, _remaining(deadline)))
+            if status or not result or result.get("status") != "SUCCESS":
+                errors.seek(0)
+                raise BbxError("lead", "AGY_FAILED", errors.read(512).decode(errors="replace").strip()
+                               or "AGY did not return a successful result.")
+            if not recipient or result["conversation_id"] != session:
+                raise BbxError("lead", "LEAD_NOT_CONTACTED", str(result.get("response", ""))[:512])
+            return LeadReply(session, recipient, _report(result["response"]), tuple(usage.items()),
+                             round(1000 * (monotonic() - started)))
         except BaseException:
             _cancel(proc)
             raise
         finally:
             proc.stdout.close()
-        if status or not result or result.get("status") != "SUCCESS":
-            errors.seek(0)
-            raise BbxError("lead", "AGY_FAILED", errors.read(512).decode(errors="replace").strip()
-                           or "AGY did not return a successful result.")
-    if not recipient or result["conversation_id"] != session:
-        raise BbxError("lead", "LEAD_NOT_CONTACTED", str(result.get("response", ""))[:512])
-    return LeadReply(session, recipient, _report(result["response"]), tuple(usage.items()),
-                     round(1000 * (monotonic() - started)))
 
 
 def _read_binding(path: Path) -> dict:
