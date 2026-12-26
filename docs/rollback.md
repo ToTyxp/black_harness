@@ -2,11 +2,11 @@
 
 ## 准入与切流
 
-[assembly/_defaults.py](../assembly/_defaults.py) 的 `STABLE_RELEASES` 是回滚准入的唯一真源，稳定基线为 `4fdc987206443e9cb04b24d033eef8faa93dcdc3`。切流只切换运行时和编排规则。配置、日志、业务仓与恢复凭据留在原处，资源归属见[生命周期](lifecycle.md)。
+[assembly/_defaults.py](../assembly/_defaults.py) 的 `STABLE_RELEASES` 是回滚准入的唯一真源，稳定基线为 `4b09c17583b827d2f04107745086ede49190e986`。切流只切换运行时和编排规则。配置、日志、业务仓与恢复凭据留在原处，资源归属见[生命周期](lifecycle.md)。
 
 1. 记录 `releases/current` 的完整提交、插件链接和活动租约。确认本地 Git 有目标对象，保留原提交供前滚。发布脚本触发人工确认。
-2. 给 `scripts/publish-release.sh` 传入 `--rollback 4fdc987206443e9cb04b24d033eef8faa93dcdc3`。[发布器](../scripts/publish-release.sh)在排空前拒绝名单外目标，即使目录已存在。名单内目录缺失时从本地 Git 以 `from_git=True` 导出。现存快照损坏则停止，不覆盖现场。
-3. [构建器](../assembly/build_release.py)核验只读权限、两件套布局与六个运行盒。隔离解释器加载目标快照自身的守卫、模型、审查策略。发布器核对目标与当前快照的配置根，准备失败保持原指针。
+2. 给 `scripts/publish-release.sh` 传入 `--rollback 4b09c17583b827d2f04107745086ede49190e986`。[发布器](../scripts/publish-release.sh)在排空前拒绝名单外目标，即使目录已存在。名单内目录缺失时从本地 Git 以 `from_git=True` 导出。现存快照损坏则停止，不覆盖现场。
+3. [构建器](../assembly/build_release.py)核验只读权限、两件套布局与六个运行盒。排空前对回滚和显式目标统一执行 M1+ 格式地板检查，要求目标协议含 `ARCHIVE_SUBDIR`、`WORKSPACE_ID_FILE` 且原语含 `text_budget.py`。隔离解释器加载目标快照自身的守卫、模型、审查策略。发布器核对目标与当前快照的配置根，准备失败保持原指针。
 4. 排空 OCC 写入，持启动锁排空旧池，原子替换唯一指针并接通插件链接。换链异常恢复原链接。释放启动锁后冒烟，失败时二次排空再恢复。若二次排空或恢复失败，停止操作，核实实际指针、插件链接及池状态，禁止假定已回退。
 5. 核对 `bbx status <repo>` 的批次、租约和合入历史。前滚执行 `./scripts/publish-release.sh --target-sha <完整提交>`，再核对状态、事件回放和 `bbx gc <repo>` 干跑结果。
 
@@ -29,13 +29,9 @@
 
 **账本按版本隔离索引**。[索引器](../boxes/fact_ledger/_index.py)独占 `.keys-v2`，不读写或删除 `.keys-v1`。显式幂等键归 `keys`，事件 ID 和 `preflight_event_id` 归 `refs`。普通键与同名引用独立，引用按文件顺序取首条、跨日取最早回执。无锁查询遇并发替换或校验失败时从权威 JSONL 在内存补扫，不建锁不写盘。
 
-**五类合成键**。只要名单仍含依赖历史引用的版本（含 `4fdc987`），合入回执 `merge_cli_*`、合入会话 `merge_sess_*`、会话指针 `sess_ptr_*`、计划会话 `plan_sess_*`、工具异常 `post_error_*` 就同时写入规范化的 `idempotency_key` 与原始 `preflight_event_id`。合入会话保留会话标识大小写，引用保留提交输入的前 12 位供稳定版精确匹配，仅幂等键与索引将这 12 位十六进制后缀转为小写。
+**五类合成键**。合入回执 `merge_cli_*`、合入会话 `merge_sess_*`、会话指针 `sess_ptr_*`、计划会话 `plan_sess_*`、工具异常 `post_error_*` 只写 `idempotency_key`。合入会话保留会话标识大小写，提交前 12 位统一小写。真实事件关联仍用 `preflight_event_id`。
 
-**回滚期间保留 SHA 大小写**。`4fdc987` 按原始引用精确匹配。回滚期间重放 `merge_sess_*` 时须沿用首次写入的 SHA 前 12 位大小写，改变大小写可能重复追加事件。
-
-新版对这五类键的存在性查询与锁内去重都查 `keys` 和 `refs`。只有旧引用或只有幂等键的记录，换用另一字段重放仍返回原事件 ID。[钩子](../assembly/runtime_hook.py)的 `Stop` 在锁外解析计量事件再单锁批写。批写重放在发布索引前对命中的日账本补做 `fsync`，覆盖上次追加完整行后未同步的中断。
-
-退役别名先让所有候选稳定版识别新键并能查询旧引用，逐类验证跨版重放返回同一事件。最后一个依赖别名的版本退出后才停写对应别名，保留历史行与读取去重能力。
+两版对这五类键的存在性查询与锁内去重都查 `keys` 和 `refs`。只有旧引用或只有幂等键的记录，换用另一字段重放仍返回原事件 ID。[钩子](../assembly/runtime_hook.py)的 `Stop` 在锁外解析计量事件再单锁批写。批写重放在发布索引前对命中的日账本补做 `fsync`，覆盖上次追加完整行后未同步的中断。
 
 ## 破窗里程碑换代
 
@@ -48,7 +44,7 @@
 
 运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback`。[tests/assembly/test_assembly_dirty_rollback.py](../tests/assembly/test_assembly_dirty_rollback.py) 遍历稳定名单，每次往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
 
-- **队长续接**。`4fdc987` 按传入路径读写四键绑定。新版同步维护原路径与工作树根路径的镜像，同一契约版本只按 `conversation`、`recipient`、`tier`、`contract_version` 判定冲突，归属字段不参与比较。关联工作树由任一版本首发，另一版须能续接同一会话和队长，主工作树不得绕过已有绑定。
-- **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类别名及新版索引。
-- **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。回放钩子仅新增一条响应，旧索引更新，新索引字节不变。
-- **HEAD 接回**。验证新版索引追上新增行，再次回放零重复。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。
+- **队长续接**。按规范主工作树路径和实例 ID 锁定单一绑定。关联工作树与大小写别名共用主键，任一版本首发后另一版须续接同一会话和队长，同一契约版本下拒绝重复首发和会话或层级冲突。
+- **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类合成键及 `.keys-v2` 索引。
+- **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。回放钩子仅新增一条响应，核验 `.keys-v2` 与日账本一致。
+- **HEAD 接回**。验证稳定版双写的合成键仍命中原回执，再次回放零重复。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。

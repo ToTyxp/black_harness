@@ -19,7 +19,7 @@ from contracts.ports.lead_contract import LeadPort, LeadReply, RELAY_AGENT, RELA
 from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_json_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
 from contracts.primitives.runtime_env import (
-    clean_git_env, lead_binding_keys, lead_binding_paths, resolve_canonical_path, resolve_primary_worktree,
+    clean_git_env, lead_binding_key, resolve_canonical_path, resolve_primary_worktree,
 )
 from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
 from contracts.ports.worktree_contract import BranchInstanceSnapshot
@@ -300,34 +300,22 @@ class AgyRelay(LeadPort):
     def dispatch(self, repo, snapshot, tier, *, conversation, action, on_bound=None):
         if snapshot.coordinator != "codex" or not snapshot.contract.gate.strip():
             raise BbxError("lead", "CODEX_BRANCH_REQUIRED", snapshot.target_ref)
-        operand = repo
-        repo = resolve_canonical_path(operand)
+        repo = resolve_canonical_path(repo)
         request = {"bbx_relay": action or "start", "tier": tier, "lock": _lock(repo, snapshot)}
         binding = {}
         try:
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            primary = resolve_primary_worktree(repo)
-            paths_to_bind = (*lead_binding_paths(repo, primary), operand, operand.resolve())
-            keys = lead_binding_keys(paths_to_bind, snapshot.instance_id)
-            primary_key, = lead_binding_keys((primary,), snapshot.instance_id)
-            history = set(keys)
-            paths = tuple(self.directory / key for key in keys)
+            primary = resolve_canonical_path(resolve_primary_worktree(repo))
+            path = self.directory / lead_binding_key(primary, snapshot.instance_id)
             with ExitStack() as stack:
                 try:
-                    for path in paths:
-                        stack.enter_context(file_lock(path.with_suffix(".lock"), blocking=False))
+                    stack.enter_context(file_lock(path.with_suffix(".lock"), blocking=False))
                 except BlockingIOError as exc:
                     raise BbxError("lead", "LEAD_BUSY", snapshot.target_ref) from exc
-                for path in paths:
-                    candidate = _read_binding(path)
-                    history.update(_history(candidate, path.name, {primary_key}))
-                    if candidate.get("contract_version") != snapshot.contract_version:
-                        continue
-                    session = {field: candidate[field] for field in
+                candidate = _read_binding(path)
+                if candidate.get("contract_version") == snapshot.contract_version:
+                    binding = {field: candidate[field] for field in
                                ("conversation", "recipient", "tier", "contract_version")}
-                    if binding and binding != session:
-                        raise BbxError("lead", "RELAY_SESSION_MISMATCH", "Conflicting relay bindings.")
-                    binding = session
                 if conversation:
                     if binding.get("conversation") != conversation or binding["tier"] != tier:
                         raise BbxError("lead", "RELAY_SESSION_MISMATCH", snapshot.target_ref)
@@ -338,9 +326,7 @@ class AgyRelay(LeadPort):
                 def bind(session, recipient):
                     binding.update(conversation=session, recipient=recipient, tier=tier,
                                    contract_version=snapshot.contract_version)
-                    record = dict(binding, primary_key=primary_key, binding_keys=sorted(history))
-                    for path in paths:
-                        write_json_atomic(path, record)
+                    write_json_atomic(path, dict(binding, primary_key=path.name))
                     if on_bound is not None:
                         on_bound()
 

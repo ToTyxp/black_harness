@@ -133,22 +133,22 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(collect(True), [mirror.name])
         self.assertFalse(mirror.exists() or lock.exists())
 
-    def test_resume_merges_history_with_four_field_mirror(self):
+    def test_resume_replaces_only_primary_and_ignores_busy_alias(self):
         alias = self.repo / "alias"
         alias.symlink_to(self.repo)
         raw = self.path.with_name(sha256(f"{alias}\0instance".encode()).hexdigest())
         core = dict(conversation=str(uuid4()), recipient=str(uuid4()), tier="flash", contract_version=2)
-        raw.write_text(json.dumps(core))
+        raw.write_text("invalid")
         history = [self.path.name, "d" * 64]
         self.path.write_text(json.dumps(dict(core, primary_key=self.path.name, binding_keys=history)))
 
         def resume(repo, request, conversation, bind):
             bind(conversation, request["recipient"])
 
-        with patch("boxes.agy_relay._run", side_effect=resume):
+        with file_lock(raw.with_suffix(".lock")), patch("boxes.agy_relay._run", side_effect=resume):
             self.relay.dispatch(alias, self.snapshot, "flash", conversation=core["conversation"], action="sync")
-        self.assertEqual(raw.read_bytes(), self.path.read_bytes())
-        self.assertEqual(json.loads(raw.read_text())["binding_keys"], sorted([*history, raw.name]))
+        self.assertEqual(raw.read_text(), "invalid")
+        self.assertEqual(json.loads(self.path.read_text()), dict(core, primary_key=self.path.name))
 
     def test_busy_sidecar_precedes_binding_read(self):
         self.path.write_text('{"x":NaN}')
@@ -171,43 +171,17 @@ class DispatchTests(unittest.TestCase):
 
         run.side_effect = contact
         with patch("boxes.agy_relay.resolve_canonical_path", return_value=self.repo):
-            for stable_first in (True, False):
-                with self.subTest(stable_first=stable_first):
-                    if stable_first:
-                        stable.write_text(json.dumps(binding))
-                    self.relay.dispatch(operand, self.snapshot, "flash",
-                                        conversation=session if stable_first else None,
-                                        action="sync" if stable_first else None)
-                    record = json.loads(stable.read_text())
-                    self.assertEqual(record, json.loads(self.path.read_text()))
-                    self.assertEqual(record["primary_key"], self.path.name)
-                    self.assertEqual({key: record[key] for key in binding}, binding)
-                    stable.unlink()
-                    self.path.unlink()
-
-    @patch("boxes.agy_relay.subprocess.Popen")
-    def test_raw_alias_lock_and_conflict_prevent_dispatch(self, popen):
-        alias = self.repo / "alias"
-        alias.symlink_to(self.repo)
-        raw = self.relay.directory / sha256(f"{alias}\0instance".encode()).hexdigest()
-        session = str(uuid4())
-        binding = dict(conversation=session, recipient=str(uuid4()), tier="flash", contract_version=2)
-        raw.write_text(json.dumps(binding))
-
-        def resume():
-            self.relay.dispatch(alias, self.snapshot, "flash", conversation=session, action="sync")
-
-        self.path.write_text("invalid")
-        with file_lock(raw.with_suffix(".lock")), self.assertRaises(BbxError) as busy:
-            resume()
-        self.assertEqual(busy.exception.code, "LEAD_BUSY")
-        self.path.write_text(json.dumps(dict(binding, recipient=str(uuid4()))))
-        before = [path.read_bytes() for path in (self.path, raw)]
-        with self.assertRaises(BbxError) as conflict:
-            resume()
-        self.assertEqual(conflict.exception.code, "RELAY_SESSION_MISMATCH")
-        self.assertEqual([path.read_bytes() for path in (self.path, raw)], before)
-        popen.assert_not_called()
+            self.path.write_text(json.dumps(binding))
+            self.relay.dispatch(operand, self.snapshot, "flash", conversation=session, action="sync")
+            self.assertEqual(json.loads(self.path.read_text()), dict(binding, primary_key=self.path.name))
+            self.assertFalse(stable.exists())
+            with self.assertRaises(BbxError) as conflict:
+                self.relay.dispatch(operand, self.snapshot, "flash", conversation=str(uuid4()), action="sync")
+            self.assertEqual(conflict.exception.code, "RELAY_SESSION_MISMATCH")
+            with self.assertRaises(BbxError) as duplicate:
+                self.dispatch()
+            self.assertEqual(duplicate.exception.code, "LEAD_ALREADY_BOUND")
+            run.assert_called_once()
 
     @patch("boxes.agy_relay.subprocess.Popen")
     def test_contact_replaces_binding_under_same_lock_before_result(self, popen):
@@ -221,8 +195,7 @@ class DispatchTests(unittest.TestCase):
 
         def on_bound():
             record = json.loads(self.path.read_text())
-            for key in record["binding_keys"]:
-                self.assertEqual(json.loads((self.relay.directory / key).read_text()), record)
+            self.assertEqual(record["primary_key"], self.path.name)
             notifications.append(record["recipient"])
 
         def events():
@@ -236,10 +209,9 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(notifications, [recipient])
             self.assertEqual(self.lock.stat().st_ino, inode)
             self.assertEqual(previous.read(), old)
-            keys = sorted(sha256(f"{p}\0instance".encode()).hexdigest() for p in (self.repo, linked, alias))
             self.assertEqual(json.loads(self.path.read_text()), dict(
                 conversation=session, recipient=recipient, tier="flash", contract_version=2,
-                primary_key=self.path.name, binding_keys=keys))
+                primary_key=self.path.name))
             with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(BbxError) as busy:
                 pool.submit(self.dispatch).result(timeout=5)
             self.assertEqual(busy.exception.code, "LEAD_BUSY")
@@ -260,9 +232,7 @@ class DispatchTests(unittest.TestCase):
                                         on_bound=on_bound)
             self.assertEqual(notifications, [recipient])
             self.assertEqual(reply.recipient, recipient)
-            for operand in (linked, alias):
-                mirror = self.relay.directory / sha256(f"{operand}\0instance".encode()).hexdigest()
-                self.assertEqual(mirror.read_bytes(), self.path.read_bytes())
+            self.assertEqual(set(self.relay.directory.iterdir()), {self.path, self.lock})
         env = popen.call_args.kwargs["env"]
         self.assertFalse(any(key.startswith("GIT_") for key in env))
         self.assertEqual(env["PATH"], os.environ["PATH"])

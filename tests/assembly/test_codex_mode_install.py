@@ -149,6 +149,30 @@ class CodexModeInstallTests(unittest.TestCase):
         self.assertFalse(self.hooks.exists())
         self.assertEqual(self.exclude.read_bytes(), original)
 
+    def test_orphan_exclude_converges_on_enable_and_disable(self):
+        self.run_mode("enable")
+        self.hooks.unlink()
+        self.assertTrue(self.run_mode("enable")["changed"])
+        self.assertFalse(self.run_mode("enable")["changed"])
+        self.hooks.unlink()
+        self.assertTrue(self.run_mode("disable")["changed"])
+        self.assertFalse(self.exclude.exists() or self.hooks.exists())
+        self.assertFalse(self.run_mode("disable")["changed"])
+
+    def test_enable_rewrites_moved_checkout(self):
+        self.run_mode("enable")
+        moved = self.repo.rename(self.root / "Moved")
+        self.assertTrue(self.run_mode("enable", repo=moved)["changed"])
+        self.assertTrue(is_enabled(moved, self.current))
+        self.assertFalse(self.run_mode("enable", repo=moved)["changed"])
+
+    def test_case_alias_uses_primary_spelling(self):
+        alias = self.repo.with_name(self.repo.name.lower())
+        if not alias.exists():
+            self.skipTest("Case-sensitive filesystem")
+        for action in ("enable", "status", "disable"):
+            self.assertEqual(self.run_mode(action, repo=alias)["repo"], str(self.repo))
+
     def test_separate_git_directory_is_not_a_primary_checkout(self):
         separate = self.root / "separate"
         git(self.repo, "init", "--separate-git-dir", str(separate))

@@ -122,14 +122,12 @@ class RuntimeContainer:
 
     def collect_garbage(self, repo: Path, *, apply: bool = False) -> dict[str, Any]:
         inventory = self.occ.gc(repo, apply=apply)
-        primary = runtime_env.resolve_primary_worktree(repo)
-        paths = runtime_env.lead_binding_paths(repo, primary) + tuple(map(Path, inventory["historical_worktrees"]))
-        primary_keys = tuple(runtime_env.lead_binding_keys((primary,), identity)[0]
+        root = runtime_env.resolve_canonical_path(repo)
+        primary = runtime_env.resolve_canonical_path(runtime_env.resolve_primary_worktree(root))
+        primary_keys = tuple(runtime_env.lead_binding_key(primary, identity)
                              for identity in inventory["sealed_instances"])
-        sealed_keys = tuple(key for identity in inventory["sealed_instances"]
-                            for key in runtime_env.lead_binding_keys(paths, identity))
         return {**inventory, "runner": self.runner.gc(apply=apply),
-                "relay": self.relay.gc(apply=apply, sealed_keys=sealed_keys, primary_keys=primary_keys)}
+                "relay": self.relay.gc(apply=apply, sealed_keys=primary_keys, primary_keys=primary_keys)}
 
     def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup: bool,
                    confirm: Callable[[MergeConfirmation], bool]) -> MergeReceipt:
@@ -268,12 +266,8 @@ def merge_receipt_key(repo: str | Path, branch: str, verified_sha: str) -> str |
 
 
 def record_merge_session(ledger: FactLedger, event: FactEventInput, verified_sha: str) -> None:
-    """Preserve the original commit spelling for readers matching exact references."""
-    prefix = f"merge_sess_{event.conversation_id}_"
-    commit = verified_sha[:12]
-    safe_append_event(ledger, replace(
-        event, action="merge_main", idempotency_key=prefix + commit.lower(), preflight_event_id=prefix + commit,
-    ))
+    key = f"merge_sess_{event.conversation_id}_{verified_sha[:12].lower()}"
+    safe_append_event(ledger, replace(event, action="merge_main", idempotency_key=key, preflight_event_id=None))
 
 
 def _turn_anomaly_type(turn: TurnResult) -> str:

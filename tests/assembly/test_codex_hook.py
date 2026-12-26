@@ -45,6 +45,9 @@ class CodexProjectHookTests(AssemblyTestBase):
             self.assertEqual(result, {"hookSpecificOutput": {
                 "hookEventName": "SessionStart", "additionalContext": prompt,
             }})
+        alias = self.project.with_name(self.project.name.upper())
+        if alias.exists():
+            self.assertEqual(self.invoke("SessionStart", source="startup", cwd=alias), result)
         nested = self.project / "nested"
         nested.mkdir()
         (nested / ".git").write_text("gitdir: ../.git/worktrees/nested\n", encoding="utf-8")

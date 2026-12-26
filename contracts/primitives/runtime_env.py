@@ -184,34 +184,9 @@ def resolve_primary_worktree(repo: Path) -> Path:
     return (gitdir / path).resolve().parent
 
 
-def lead_binding_paths(repo: Path, primary: Path) -> tuple[Path, ...]:
-    """Include the exact stable-release operand and verified Git worktree roots."""
-    resolved = repo.resolve()
-    paths = {primary, _current_worktree(resolved), repo, resolved}
-    registry = primary / ".git/worktrees"
-    if registry.is_dir():
-        for entry in registry.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            try:
-                target = (entry / "gitdir").read_text().rstrip("\r\n")
-                marker = entry / target
-                if marker.name != ".git" or not marker.is_file():
-                    continue
-                prefix, _, pointer = marker.read_text().rstrip("\r\n").partition(": ")
-                if prefix != "gitdir" or not pointer or (marker.parent / pointer).resolve() != entry:
-                    continue
-                linked = marker.parent.resolve()
-                if resolve_primary_worktree(linked) == primary:
-                    paths.add(linked)
-            except FileNotFoundError:
-                continue
-    return tuple(sorted(paths))
-
-
-def lead_binding_keys(paths: tuple[Path, ...], instance_id: str) -> tuple[str, ...]:
-    """Hash each spelling verbatim to preserve stable-release session keys."""
-    return tuple(sorted({sha256(f"{path}\0{instance_id}".encode()).hexdigest() for path in paths}))
+def lead_binding_key(primary: Path, instance_id: str) -> str:
+    """Identify one squad on the canonical primary checkout."""
+    return sha256(f"{primary}\0{instance_id}".encode()).hexdigest()
 
 
 def resolve_log_dir(env: Mapping[str, str] | None = None) -> Path:

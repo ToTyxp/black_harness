@@ -2,9 +2,9 @@
 
 ## 四层治理
 
-- **L1 创建归属**。创建者负责资源从可见到退役的全过程。[宿主目录](../contracts/primitives/runtime_env.py)统一解析配置、日志与缓存根，缓存依次取 `BBX_CACHE_DIR`、`XDG_CACHE_HOME`、`~/.cache`。[原语围栏](../scripts/checks/check_primitives_ssot.py)限定临时目录、进程和锁的创建方。
-- **L2 退役回收**。正常路径由持有者就地释放。异常路径保留可验证身份，按磁盘实物反查所有者。无法证明失活就保留，时间只用于判定冷归档和暂存残留。
-- **L3 跨版本恢复**。切换程序时共享磁盘状态，按[回滚规范](rollback.md)验证稳定版能继续处置新版遗留作业，新版能读回稳定版追加的事实。
+- **L1 创建归属**。创建者负责资源直至退役。[宿主目录](../contracts/primitives/runtime_env.py)统一解析配置、日志与缓存根，缓存依次取 `BBX_CACHE_DIR`、`XDG_CACHE_HOME`、`~/.cache`。[原语围栏](../scripts/checks/check_primitives_ssot.py)限定临时目录、进程和锁的创建方。
+- **L2 退役回收**。持有者正常释放资源。异常时按磁盘身份反查归属，失活不明则保留。时间仅判冷归档与暂存残留。
+- **L3 跨版本恢复**。按[回滚规范](rollback.md)验证稳定版接管作业、新版读回追加事实。
 - **L4 契约维护**。变更资源时同步本表、准入检查与回归测试。`make check-fast` [核对缓存根与仓库子目录](../scripts/checks/check_lifecycle_coverage.py)，设计取舍归[决策账本](../.agents/notes/)，逃逸缺陷归[事故复盘](postmortem/)。
 
 ## 四域资源归属
@@ -13,7 +13,7 @@
 | --- | --- | --- | --- | --- | --- |
 | 仓库 · [OCC](../boxes/worktree_occ/) | 工作树、切片克隆、`.git/bbx/instances/` 与 `.git/bbx/delegation_branches/` 快照、`.git/bbx/jj/` 图登记 | 实例、开放租约、挂起操作、对象 ID | 吸纳释放租约，合入可自清 | `UNKNOWN` 占位，`ESCALATED` 待处置，保留脏稿与游离提交 | 封存后核验克隆，全部清空才撤 `branch_jj` 和图登记 |
 | 仓库 · [交付](../boxes/worktree_occ/_journals.py) | 票据、委派、合入证据与 `refs/bbx/v10/pending-merges/<key>` | 策略锁、请求身份、主干可达性 | 合入写回执，结清后撤临时引用 | 挂起记录保留绑定，目标已推进且未包含合入提交时作废并撤引用 | 墓碑永久保留 |
-| 仓库 · [状态](../boxes/worktree_occ/_state.py) | `.git/bbx/leases/` 索引、`.git/bbx/runs/` 批次锁、`.git/bbx/slices/` 切片锁、`.git/bbx/jj-locks/` 实例图锁 | 租约与文件锁 | 操作结束释锁 | 忙锁保留，兼查 `.git/bbx/locks/runs/` 与 `.git/bbx/locks/slices/` | 仅回收失活索引和归属已清的空闲零字节锁 |
+| 仓库 · [状态](../boxes/worktree_occ/_state.py) | `.git/bbx/leases/` 仅索引开放租约，`.git/bbx/locks/runs/` 批次锁、`.git/bbx/locks/slices/` 切片锁、`.git/bbx/jj-locks/` 实例图锁 | 租约与文件锁 | 结清即撤索引，操作结束释锁 | 忙锁保留，兼查旧批次与切片锁 | 仅回收失活索引和归属已清的空闲零字节锁 |
 | 宿主 · [CoW](../boxes/worktree_occ/_clones.py) 与[运行器](../boxes/codex_runner/runner.py) | `bbx-cow/bbx-cow-*`、`bbx-turn-tmp/turn-*` | 出生锁与池私有活跃集 | 未派发或确认停止后删除 | 未确认停止时隔离，后台收割仍占用 | 全量巡检复核身份后删除失活目录，停止凭据永久保留 |
 | 宿主 · [守卫](../boxes/security_guard/_git_policy.py) | `bbx-guard/bbx-merge-probe-*` | 合并探测进程 | 退出删除临时对象库 | 中断可残留 | GC 仅收超过一小时的冷残留 |
 | 宿主 · [验测](../boxes/worktree_occ/_verify.py) | `<cache_dir>/bbx-verify/` 工具链缓存 | 验测进程共享 | 跨次复用 | 不可写时用本次临时缓存 | 临时缓存随验测释放，共享缓存不随批次删除 |
@@ -24,7 +24,9 @@
 | 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写重放按命中日文件补刷后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |
 
-**永久保留边界**。仓库 GC 不删除 `.git/bbx/.policy.lock`、`.git/bbx/runs/*.json`、`.git/bbx/delegations/*.json`、`.git/bbx/merges/*.json` 与对应的 `.git/bbx/merges/*.history`。未决 `.git/bbx/merges/.*.pending` 留给恢复流程。`.git/bbx/archive/runs/`、`.git/bbx/archive/delegations/`、`.git/bbx/archive/run-names/` 和 `.git/bbx/requests/` 供回滚后查证与防重放，`.git/bbx/jobs/` 为作业保留目录。配置根下 `turn-stops/*.json` 保留停止与未启动证明。释放锁或清空克隆均不解除防重放义务。
+**工作树归属**。写事务持策略锁双向绑定 `.git/bbx/workspace_id` 与根目录 `.bbx-workspace.json`。同盘搬家核对设备和 inode 后刷新公共 Git 路径并执行 `git worktree repair`。拷贝仓冲突停止，只读查询不建文件。
+
+**永久保留边界**。`.git/bbx/` 保留 `.policy.lock`、`merges/*.json`、`merges/*.history` 及待恢复的 `merges/.*.pending`。`jobs/` 预留作业。提交按请求摘要写 `requests/<sha256>.json` 防重放。全量 GC 将封存、结清且在最近 20 批之外的 `runs/` 记录移入 `archive/runs/`，先补票据和 `archive/run-names/` 名称索引。父子均封存的已结委派从 `delegations/` 移入 `archive/delegations/`。配置根下 `turn-stops/*.json` 保留停止与未启动证明。
 
 ## 合入与收尾巡检
 
@@ -33,7 +35,9 @@
 3. [回收器](../boxes/worktree_occ/_gc.py)枚举 `refs/bbx/**`。活跃归属、符号引用、未接管且父支活跃的升级草稿归 `active`，已处置且对象匹配归 `disposed`。无主提交按分支或标签是否可达分入 `orphan_reachable` 或 `orphan_unreachable`。后两桶仅全量巡检可收，删除不可达引用前核实无需救回提交。
 4. 人工确认（`force_ask`）后执行 `bbx gc <repo> --apply`。重新盘点，导入引用核对当前头或重铸记录中来源为 `imported_ref` 的旧头，按实际对象 ID 条件删引用，清理失效登记、干净无锁孤立子树、已结清的重建残留和空目录。核对实际删除清单并再次干跑。
 
-**队长绑定**。派发按实例 ID、传入路径及其真实路径、当前工作树、主工作树与经 Git 双向指针核验的关联工作树生成键，按键排序持锁。确认联系队长后逐键原子写入会话、主键 `primary_key` 和合并历史的 `binding_keys`。仅本仓合入回执已上主干且无活跃占用的实例可回收。GC 从合入回执和批次记录恢复历史工作树路径，对路径无法推导的镜像，须核实主键属于封存实例且键表同时包含主键和文件名，持锁复核归属和冷期后删除。
+**跨哈希旧根清收**。依次核验批次 `wt_real` 规范路径指向同级非软链旧根、根绑定无冲突、批次与切片及实例和代次匹配、克隆与 `branch_jj` 的 Git 和 jj 双向指针、`expected_op_id`、终态与处置证明、候选树干净无越界。任一步失败保留整批。各根克隆全清才撤图，最后撤图登记并删除空目录。
+
+**队长绑定**。按规范主工作树路径和实例 ID 锁定单键，确认联系后原子写入会话与 `primary_key`。历史镜像须证明主键属于本仓封存实例，且 `binding_keys` 同含主键与文件名。持锁复核归属与冷期后删除。
 
 **沙箱检查顺序**。CoW 与回合临时目录名含配置根真实路径摘要，仅由同配置的池证明失活，归属不明时保留。CoW 在 `.staging-cow-*` 内先锁住工作区父目录的 `<scratch>/.cow.lock` 再改名。回收先枚举，再探锁并持有到删除，暂存目录还须超过 60 秒。运行器也先枚举临时目录。随后查询私有 `active_sandboxes`，排除排队、执行及 `DETACHING` 至收割结束的回合，删除前用 `samestat` 复核。池不在线时须池锁和应用持有锁均空闲才可判空，活性未知时两类沙箱全部保留。
 

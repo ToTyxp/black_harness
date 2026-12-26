@@ -12,7 +12,7 @@ from time import monotonic, sleep
 from assembly._defaults import CODEX_GUARD_TIMEOUT_SEC, HOOK_TIMEOUT_SEC
 from contracts.primitives.atomic_io import sync_directory, write_bytes_atomic
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, expand_host_path, resolve_releases_dir
+from contracts.primitives.runtime_env import clean_git_env, expand_host_path, resolve_canonical_path, resolve_releases_dir
 
 HOOKS = ".codex/hooks.json"
 ENTRY = "bbx-runtime/assembly/codex_hook.py"
@@ -166,7 +166,7 @@ def _manage(repo, git_dir, action):
         raise ValueError(f"Missing read-only Codex release assets in {current}")
     old = ignored or b""
     toggle = enabled != (action == "enable")
-    changed = action != "status" and (toggle or repaired or (enabled and EXCLUDE not in old))
+    changed = action != "status" and (toggle or repaired or enabled != (EXCLUDE in old))
     if changed:
         if _is_tracked(repo):
             raise ValueError(f"Refusing to modify tracked {HOOKS}")
@@ -176,7 +176,7 @@ def _manage(repo, git_dir, action):
         for event, group in groups.items():
             if enabled and toggle:
                 hooks.setdefault(event, []).append(group)
-            elif not enabled:
+            elif not enabled and toggle:
                 hooks[event].remove(group)
                 if not hooks[event]:
                     del hooks[event]
@@ -193,8 +193,8 @@ def _manage(repo, git_dir, action):
                 updated = old.replace(b"\n" + EXCLUDE, b"")
             else:
                 raise ValueError("Malformed BBX info/exclude entry")
-            if config == {"hooks": {}}:
-                new = None
+        if not enabled and toggle and config == {"hooks": {}}:
+            new = None
         _replace(exclude, ignored, updated)
         try:
             if enabled and _git(repo, "check-ignore", "--quiet", "--", HOOKS, optional=True) is None:
@@ -230,7 +230,7 @@ def main():
     parser.add_argument("repo", type=Path)
     args = parser.parse_args()
     try:
-        repo = expand_host_path(args.repo).resolve(strict=True)
+        repo = resolve_canonical_path(expand_host_path(args.repo).resolve(strict=True))
         top, actual, common = _git(repo, "rev-parse", "--show-toplevel", "--absolute-git-dir",
                                    "--path-format=absolute", "--git-common-dir").splitlines()
         if Path(top) != repo or actual != common or Path(actual) != repo / ".git" or not main_checkout(repo, repo):

@@ -60,4 +60,5 @@ class AgyMeterHookTests(unittest.TestCase):
         warning, pointer = map(json.loads, daily.read_text().splitlines())
         self.assertEqual((warning["action"], warning["anomaly_type"]), ("stop_check", "TOOL_EXEC_ERROR"))
         self.assertIn("agy_meter", warning["local_only"]["raw_diag"])
-        self.assertEqual(pointer["preflight_event_id"], "plan_sess_session-A")
+        self.assertNotIn("preflight_event_id", pointer)
+        self.assertEqual(pointer["idempotency_key"], "plan_sess_session-A")

@@ -18,7 +18,7 @@ from contracts.primitives.json_strict import (
     loads_strict,
 )
 from contracts.primitives.runtime_env import (
-    lead_binding_keys, lead_binding_paths, resolve_primary_worktree, sandbox_prefix,
+    lead_binding_key, resolve_primary_worktree, sandbox_prefix,
 )
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from contracts.primitives.source_metrics import collect_hotspot_advisories
@@ -85,13 +85,6 @@ class OwnershipTests(unittest.TestCase):
             (gitdir / "commondir").write_text("../..\n")
             (linked / "src").mkdir(parents=True)
             (linked / ".git").write_text("gitdir: ../main repo/.git/worktrees/linked\n")
-            (gitdir / "gitdir").write_text("../../../../linked/.git\n")
-            self.assertEqual(lead_binding_paths(primary, primary), (linked, primary))
-            paths = lead_binding_paths(linked, resolve_primary_worktree(linked))
-            self.assertEqual(paths, (linked, primary))
-            self.assertIn(sha256(f"{linked}\0one".encode()).hexdigest(), lead_binding_keys(paths, "one"))
-            (gitdir / "gitdir").write_text(str(primary / ".git"))
-            self.assertEqual(lead_binding_paths(primary, primary), (primary,))
             self.assertEqual(resolve_primary_worktree(primary), primary)
             self.assertEqual(resolve_primary_worktree(linked / "src"), primary)
 
@@ -102,12 +95,9 @@ class OwnershipTests(unittest.TestCase):
             alias.symlink_to(root)
             self.assertEqual(sandbox_prefix("turn", alias), sandbox_prefix("turn", root))
             self.assertNotEqual(sandbox_prefix("turn", root / "b"), sandbox_prefix("turn", root))
-            paths = lead_binding_paths(alias, resolve_primary_worktree(alias))
-            keys = lead_binding_keys(paths, "one")
-            self.assertEqual(len(keys), 2)
-            for path in (alias, root.resolve()):
-                self.assertIn(sha256(f"{path}\0one".encode()).hexdigest(), keys)
-            self.assertTrue(set(keys).isdisjoint(lead_binding_keys(paths, "two")))
+            key = lead_binding_key(resolve_primary_worktree(alias), "one")
+            self.assertEqual(key, sha256(f"{root.resolve()}\0one".encode()).hexdigest())
+            self.assertNotEqual(key, lead_binding_key(root.resolve(), "two"))
 
 
 class HotspotTests(unittest.TestCase):

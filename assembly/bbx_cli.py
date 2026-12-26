@@ -544,7 +544,6 @@ def _handle_merge_main(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str,
             repo=str(args.repo),
             duration_ms=int((time.monotonic() - started) * 1000),
             idempotency_key=key,
-            preflight_event_id=key,
             merge_telemetry={
                 "verified_sha": args.verified_sha,
                 "branch": args.branch,

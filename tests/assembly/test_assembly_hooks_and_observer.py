@@ -92,7 +92,8 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         post(failure)
         original, error = ledger_rows(self.log_dir)
         self.assertEqual(original["preflight_event_id"], "exec_probe")
-        self.assertEqual(error["preflight_event_id"], "post_error_exec_probe")
+        self.assertNotIn("preflight_event_id", error)
+        self.assertEqual(error["idempotency_key"], "post_error_exec_probe")
         self.assertEqual((error["is_anomaly"], error["anomaly_type"], error["exit_code"]),
                          (True, "TOOL_EXEC_ERROR", 19))
 
@@ -201,6 +202,26 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                 self.assertEqual(event["anomaly_type"], "TOOL_EXEC_ERROR" if expected_exit else "NONE")
                 self.assertFalse(self.runtime.ledger.has_preflight_event("progress"))
 
+    def test_merge_replay_writes_session_keys_without_receipt_aliases(self):
+        rt = self.runtime
+        payload = {
+            "conversationId": "case-A", "cwd": str(self.tmp),
+            "transcriptPath": str(self.tmp / "transcript.jsonl"),
+            "toolCall": {"name": "bbx-runtime_bbx_bbx_merge_main", "args": {
+                "repo": str(self.tmp), "branch": "feat/x", "verified_sha": "A" * 40,
+            }},
+            "toolResult": json.dumps({"ok": True, "preflight_event_id": "evt_probe"}),
+        }
+        for _ in range(3):
+            self.assertEqual(hook_main(["--event", "PostToolUse"], stdin_text=json.dumps(payload),
+                                       container=rt), 0)
+        merge, receipt, pointer = ledger_rows(self.log_dir)
+        self.assertEqual(receipt["preflight_event_id"], "evt_probe")
+        self.assertEqual(merge["idempotency_key"], "merge_sess_case-A_aaaaaaaaaaaa")
+        self.assertTrue(pointer["idempotency_key"].startswith("sess_ptr_case-A_"))
+        for row in merge, pointer:
+            self.assertNotIn("preflight_event_id", row)
+
     def test_post_tool_merge_requires_success_evidence(self) -> None:
         repo = self.tmp / "post"
         self.init_repo(repo)
@@ -263,6 +284,10 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                         lookup.assert_called_once()
                     self.assertEqual(ledger_rows(self.log_dir), before)
 
+        for row in ledger_rows(self.log_dir):
+            if row["action"] == "merge_main" and row["exit_code"] == 0:
+                self.assertTrue(row["idempotency_key"].startswith(("merge_cli_", "merge_sess_")))
+                self.assertNotIn("preflight_event_id", row)
         conversations = {
             row["local_only"]["conversation_id"]
             for row in ledger_rows(self.log_dir)
@@ -293,7 +318,8 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
                          ("stop_check", True, "TOOL_EXEC_ERROR"))
         self.assertNotEqual(warning["exit_code"], 0)
         self.assertEqual(warning["local_only"]["raw_diag"], "agy_meter corrupt_records=2")
-        self.assertEqual(pointer["preflight_event_id"], "plan_sess_conv-corrupt")
+        self.assertNotIn("preflight_event_id", pointer)
+        self.assertEqual(pointer["idempotency_key"], "plan_sess_conv-corrupt")
 
     def test_snapshot_hook_dispatch_and_decision_events(self) -> None:
         # 1. Corrupt / empty PreToolUse stdin -> Fail-Closed deny; Stop -> exits 0

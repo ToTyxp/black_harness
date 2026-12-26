@@ -36,6 +36,7 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
     from assembly.codex_project import ENTRY, PROMPT, is_enabled, main_checkout
     from assembly.container import build_runtime, record_hook_verdict
     from contracts.ports.guard_contract import HostToolRequest
+    from contracts.primitives.runtime_env import resolve_canonical_path
 
     if not isinstance(payload, dict) or payload.get("hook_event_name") != event:
         raise ValueError("Unexpected Codex hook event")
@@ -45,7 +46,8 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
     cwd = Path(payload["cwd"])
     if not cwd.is_absolute() or not repo.is_absolute():
         raise ValueError("Invalid Codex project path")
-    cwd, repo = cwd.resolve(strict=True), repo.resolve(strict=True)
+    cwd = resolve_canonical_path(cwd.resolve(strict=True))
+    repo = resolve_canonical_path(repo.resolve(strict=True))
     if cwd.is_relative_to(repo) and not main_checkout(repo, repo):
         raise ValueError("Expected the primary Git checkout root")
     if not main_checkout(repo, cwd):

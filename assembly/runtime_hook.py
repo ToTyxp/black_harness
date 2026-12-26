@@ -289,7 +289,7 @@ def _post_tool_result(payload: Mapping[str, Any], artifact_dir: str, conv_id: st
 def _record_session_pointer(rt: RuntimeContainer, event: FactEventInput) -> None:
     repo_digest = sha256(event.repo.encode("utf-8", "surrogateescape")).hexdigest()[:12]
     key = f"sess_ptr_{event.conversation_id}_{repo_digest}"
-    safe_append_event(rt.ledger, replace(event, idempotency_key=key, preflight_event_id=key, merge_telemetry=None))
+    safe_append_event(rt.ledger, replace(event, idempotency_key=key, preflight_event_id=None, merge_telemetry=None))
 
 
 def _post_receipt(rt: RuntimeContainer, payload: Mapping[str, Any], subcommand: str,
@@ -348,6 +348,7 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
     merge_tel = None
     if ok and subcommand == "merge-main":
         merge_tel = {"subcommand": subcommand, "verified_sha": verified_sha}
+    error_key = preflight_id.startswith("post_error_")
     event = FactEventInput(
         component="runtime_hook",
         action="post_tool_bbx",
@@ -359,8 +360,8 @@ def handle_post_tool_use(raw_stdin: str, rt: RuntimeContainer) -> None:
         conversation_id=conv_id,
         transcript_path=transcript_path,
         raw_diag=artifact_dir if ok else f"bbx {subcommand} failed",
-        idempotency_key=preflight_id if preflight_id.startswith("post_error_") else None,
-        preflight_event_id=preflight_id or None,
+        idempotency_key=preflight_id if error_key else None,
+        preflight_event_id=None if error_key else preflight_id or None,
         merge_telemetry=merge_tel,
     )
 
@@ -429,7 +430,6 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
             transcript_path=transcript_path,
             raw_diag=artifact_dir,
             idempotency_key=sess_key,
-            preflight_event_id=sess_key,
         ),
     )
 
