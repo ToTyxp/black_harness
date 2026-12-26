@@ -177,6 +177,7 @@ def build_release_snapshot(
     target_sha: str,
     *,
     from_git: bool = False,
+    rollback: bool = False,
 ) -> Path:
     oid = str(parse_commit_oid(target_sha, phase="release"))
     repo_root = resolve_canonical_path(repo_root)
@@ -190,7 +191,7 @@ def build_release_snapshot(
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         # ISSUE-4: Never unfreeze or delete an existing snapshot directory; validate & reuse idempotently!
         if os.path.lexists(final_dir):
-            validate_release_snapshot(final_dir, from_git=from_git)
+            validate_release_snapshot(final_dir, rollback=rollback, from_git=from_git)
             return final_dir
 
         with ExitStack() as stack:
@@ -272,9 +273,9 @@ def build_release_snapshot(
                 _copy_clean_tree(src_root / "boxes" / "conductor", cd_dir)
 
                 _freeze_readonly_recursive(staging_dir, executables)
-                validate_release_snapshot(staging_dir, from_git=from_git)
+                validate_release_snapshot(staging_dir, rollback=rollback, from_git=from_git)
                 os.rename(staging_dir, final_dir)
-                validate_release_snapshot(final_dir, from_git=from_git)
+                validate_release_snapshot(final_dir, rollback=rollback, from_git=from_git)
                 return final_dir
             except BaseException:
                 if staging_dir.exists():
@@ -366,7 +367,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
         "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
-            "source_metrics.py",
+            "source_metrics.py", *(("text_budget.py",) if not rollback else ()),
         )),
         *(f"bbx-runtime/contracts/{mod}" for mod in (
             "__init__.py", "policies/__init__.py", "ports/__init__.py", "cli/__init__.py",

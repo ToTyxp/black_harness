@@ -13,7 +13,7 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _delivery, _git, _review
 from boxes.worktree_occ._state import write_json
-from contracts.ports.worktree_contract import BranchContract, MergedChildRecord
+from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, BranchContract, MergedChildRecord
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -93,6 +93,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
     def test_gate_paths_are_extracted_from_full_output_before_truncation(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         gate = (
+            'printf "start%4000s\\n" x && '
             'printf \'File "%s/src/protected.txt", line 3\\n\' "$PWD" && '
             'printf "base.txt:2: warning ./base.txt missing.py ../outside /etc/hosts\\n" && '
             'printf "%10000s" x && exit 2'
@@ -100,7 +101,10 @@ class OccBranchReviewArchiveExam(OccTestBase):
         result = engine.verify_checkout(self.repo, gate)
         self.assertFalse(result.ok)
         self.assertNotIn("protected.txt", result.output_tail)
-        self.assertEqual(len(result.output_tail), 8192)
+        self.assertTrue(result.output_tail.startswith("start"))
+        self.assertTrue(result.output_tail.endswith("x"))
+        self.assertIn("elided", result.output_tail)
+        self.assertLessEqual(len(result.output_tail.encode()), VERIFY_OUTPUT_TAIL_BYTES)
         self.assertEqual(result.matched_repo_paths, ("base.txt", "src/protected.txt"))
 
     def test_branch_work_inherits_only_latest_blocking_review_of_frozen_contract(self):
@@ -387,7 +391,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
             for gate, detail in (
                 ("git checkout --detach HEAD^", "pinned HEAD"),
                 ("git update-ref refs/heads/main HEAD", "pinned refs/heads/main"),
-                ("echo modified > base.txt", "tracked checkout or index"),
+                ('printf "%10000s" x && echo modified > base.txt', "tracked checkout or index"),
                 ("git rm --cached base.txt", "tracked checkout or index"),
                 ("git update-index --assume-unchanged base.txt && echo modified > base.txt",
                  "tracked checkout or index"),
@@ -397,6 +401,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
                     self.assertEqual((checked.ok, checked.exit_code, checked.reason),
                                      (False, 1, "VERIFY_CHECKOUT_CHANGED"))
                     self.assertIn(detail, checked.output_tail)
+                    self.assertLessEqual(len(checked.output_tail.encode()), VERIFY_OUTPUT_TAIL_BYTES)
                     self.assertEqual((_git.head(checkout), _git.ref_oid(checkout, _git.MAIN_REF)),
                                      (review.head_sha, review.main_base_sha))
                     self.assertEqual(command(checkout, "status", "--porcelain").stdout, "")

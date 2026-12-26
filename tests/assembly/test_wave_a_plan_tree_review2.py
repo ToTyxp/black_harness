@@ -62,6 +62,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         frozen = change(trunk, "integration.py", (
             "from pathlib import Path\n"
             "if Path('left.txt').read_bytes() != Path('right.txt').read_bytes():\n"
+            "    print('head' + 'x' * 4000)\n"
             "    print('right.txt:1: incompatible output')\n"
             "    print('x' * 9000)\n"
             "    raise SystemExit(7)\n"
@@ -133,7 +134,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
         failed = self.cli("review", "--branch", TRUNK, expected_code=7)
         self.assertEqual(failed["reason"], "REVIEW_GATE_FAILED")
         result = failed["gate_result"]
-        self.assertEqual(len(result["output_tail"]), 8192)
+        self.assertLessEqual(len(result["output_tail"].encode()), 8192)
+        self.assertTrue(result["output_tail"].startswith("head"))
+        self.assertIn("elided", result["output_tail"])
         self.assertNotIn("right.txt", result["output_tail"])
         self.assertEqual(result["matched_repo_paths"], ["right.txt"])
         self.assertEqual(failed["child_attribution"], {

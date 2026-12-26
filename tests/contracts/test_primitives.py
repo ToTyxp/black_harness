@@ -20,7 +20,28 @@ from contracts.primitives.runtime_env import (
 )
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 from contracts.primitives.source_metrics import collect_hotspot_advisories
+from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
 from vocab import BbxError
+
+
+class TextBudgetTests(unittest.TestCase):
+    def test_complete_tiny_and_multibyte_edges(self):
+        body = "头🙂\n" * 100 + "尾"
+        raw = body.encode()
+        self.assertEqual(clip_utf8(raw, len(raw)), body)
+        self.assertEqual(clip_utf8(body, 6), "头")
+        for limit in range(150):
+            preview = clip_utf8(raw, limit)
+            self.assertEqual(preview, clip_utf8_edges(raw[:limit], raw[-limit:], len(raw), 100, limit))
+            self.assertLessEqual(len(preview.encode()), limit)
+            self.assertNotIn("\ufffd", preview)
+        self.assertTrue(preview.startswith("头🙂"))
+        self.assertTrue(preview.endswith("尾"))
+
+    def test_marker_counts_the_omitted_bytes_and_newlines(self):
+        marker = "\n[... elided 101 bytes / 1 lines ...]\n"
+        body = "a" * 30 + "b" * 100 + "\n" + "c" * 70
+        self.assertEqual(clip_utf8(body, 100 + len(marker)), "a" * 30 + marker + "c" * 70)
 
 
 class OwnershipTests(unittest.TestCase):

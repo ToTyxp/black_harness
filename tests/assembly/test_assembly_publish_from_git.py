@@ -80,7 +80,11 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             self.skipTest(f"Historical Git object {sha} unavailable")
         probe.check_returncode()
 
-        snapshot = build_release_snapshot(REPO_ROOT, self.tmp / "releases", sha, from_git=True)
+        args = REPO_ROOT, self.tmp / "releases", sha
+        snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
+        self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
+        with self.assertRaisesRegex(ValueError, "text_budget"):
+            build_release_snapshot(*args, from_git=True)
         runtime = snapshot / "bbx-runtime"
         timeouts = json.loads((runtime / "model-policy.json").read_bytes())["timeouts"]
         self.assertEqual(timeouts, {"turn_sec": 600.0, "model_catalog_sec": 10.0})

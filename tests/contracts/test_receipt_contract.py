@@ -39,18 +39,19 @@ class ReceiptTests(unittest.TestCase):
 
     def test_only_declared_attachments_and_diagnostics_can_shrink(self):
         payload = {"ok": True, "raw_text": "x" * MCP_OUTPUT_LIMIT_BYTES, "out_path": "report.json",
-                   "summary": "三" * MCP_PREVIEW_BYTES, "parent_after": "abc", "future": {"details": "keep"}}
+                   "summary": "首" + "三" * MCP_PREVIEW_BYTES + "尾", "parent_after": "abc", "future": {"details": "keep"}}
         result = self.mcp(payload)
         self.assertTrue(result["ok"])
         self.assertTrue(result["truncated"])
         self.assertNotIn("raw_text", result)
-        self.assertEqual(result["summary"], "三" * (MCP_PREVIEW_BYTES // 3))
+        self.assertRegex(result["summary"], r"^首三+\n\[.*elided.*\]\n三+尾$")
+        self.assertLessEqual(len(result["summary"].encode()), MCP_PREVIEW_BYTES)
         for key in ("parent_after", "future", "out_path"):
             self.assertEqual(result[key], payload[key])
         self.assertEqual(loads_strict(encode_cli_receipt(payload)), payload)
 
     def test_exec_without_file_fails_if_only_output_exceeds_budget(self):
-        body = "三\x00" * (MCP_OUTPUT_LIMIT_BYTES // 4)
+        body = "start" + "三\x00" * (MCP_OUTPUT_LIMIT_BYTES // 4) + "end"
         for raw_text, summary in ((body, "short"), ("", body)):
             with self.subTest(source="raw_text" if raw_text else "summary"):
                 payload = {"ok": True, "out": None, "raw_text": raw_text, "summary": summary}
@@ -59,15 +60,16 @@ class ReceiptTests(unittest.TestCase):
                 self.assertTrue(receipt["truncated"])
                 self.assertTrue(receipt["evidence_incomplete"])
                 self.assertIn("--out", receipt["hint"])
-                self.assertEqual(receipt["raw_preview"], body[:MCP_PREVIEW_BYTES // 2])
+                self.assertRegex(receipt["raw_preview"], r"(?s)^start.*elided.*end$")
+                self.assertLessEqual(len(receipt["raw_preview"].encode()), MCP_PREVIEW_BYTES)
                 self.assertEqual(loads_strict(encode_cli_receipt(payload)), payload)
 
     def test_exec_without_file_reserves_body_before_summary_preview(self):
-        payload = {"ok": True, "out": "", "raw_text": "complete", "summary": "x" * MCP_OUTPUT_LIMIT_BYTES}
+        payload = {"ok": True, "out": "", "raw_text": "complete", "summary": "x" * MCP_OUTPUT_LIMIT_BYTES + "end"}
         receipt = self.mcp(payload)
         self.assertTrue(receipt["ok"])
         self.assertEqual(receipt["raw_text"], payload["raw_text"])
-        self.assertEqual(receipt["summary"], "x" * MCP_PREVIEW_BYTES)
+        self.assertRegex(receipt["summary"], r"^x+\n\[.*elided.*\]\nx+end$")
 
     def test_exec_with_written_file_can_omit_body(self):
         payload = {"ok": True, "out": "result.txt", "raw_text": "x" * MCP_OUTPUT_LIMIT_BYTES}

@@ -429,11 +429,22 @@ class ReviewEngineExam(TestCase):
             (full, "make check", "gate_only_skip"),
             (full, "make check-fast", "incremental"),
             (replace(full, verdict="ISSUES_FOUND"), "make check", "incremental"),
-            (replace(full, intent_aligned=False), "make check", "incremental"),
+            (replace(full, intent_aligned=False), "make check", "trunk_final"),
         ):
             with self.subTest(root=root, gate=gate):
                 review = replace(tree, reviews=(root, delta), contract=replace(self.contract, gate=gate))
                 self.assertEqual(self.run_review(review)[0]["review_mode"], expected)
+
+    def test_incremental_pass_cannot_bridge_unaligned_evidence(self):
+        history = self.history(PASS, review_mode="trunk_final")
+        root, = history.reviews
+        delta = replace(root, round=2, review_mode="incremental", prior_reviewed_sha=PRIOR)
+        for prior in (root, delta):
+            broken = replace(prior, verdict="ISSUES_FOUND", intent_aligned=False)
+            rows = history.reviews[:prior.round - 1] + (broken, replace(delta, round=prior.round + 1))
+            with self.subTest(round=prior.round):
+                receipt, _ = self.run_review(replace(history, reviews=rows))
+                self.assertEqual(receipt["review_mode"], "trunk_final")
 
     def test_grouped_review_covers_children_across_repair_rounds(self):
         child = self.child("dep-b", parent_after=PRIOR, merge_parents=(), changed_files=("b.py",))

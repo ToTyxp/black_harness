@@ -8,6 +8,7 @@ from typing import Any
 
 from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
 from contracts.primitives.json_strict import dumps_bytes_strict
+from contracts.primitives.text_budget import clip_utf8
 from contracts.primitives.runtime_env import OutputProfile
 from ._cli_mcp import MCP_OUTPUT_LIMIT_BYTES, MCP_PREVIEW_BYTES
 
@@ -73,10 +74,6 @@ def _frame(data: dict[str, Any]) -> bytes:
     return dumps_bytes_strict(data, ensure_ascii=False, separators=(",", ":")) + b"\n"
 
 
-def _preview_bytes(value: str) -> bytes:
-    return value[:MCP_PREVIEW_BYTES].encode("utf-8")[:MCP_PREVIEW_BYTES]
-
-
 def _failure(data: dict[str, Any], *, body: str = "") -> bytes:
     failure = {"ok": False, "truncated": True, "evidence_incomplete": True}
     for key in ("partial_out", "session_id", "partial_output_bytes", "idle_for_sec",
@@ -85,7 +82,7 @@ def _failure(data: dict[str, Any], *, body: str = "") -> bytes:
             failure[key] = data[key]
     if body:
         failure["hint"] = "Use --out to save the complete exec output."
-        failure["raw_preview"] = _preview_bytes(body).decode("utf-8", "ignore")
+        failure["raw_preview"] = clip_utf8(body, MCP_PREVIEW_BYTES)
         if len(_frame(failure)) > MCP_OUTPUT_LIMIT_BYTES:
             del failure["raw_preview"]
         if len(_frame(failure)) > MCP_OUTPUT_LIMIT_BYTES:
@@ -133,11 +130,10 @@ def encode_cli_receipt(payload: Mapping[str, Any] | SubmitResult, profile: Outpu
     # Reserve all control evidence first. A JSON escape costs at most six bytes per input byte.
     remaining = MCP_OUTPUT_LIMIT_BYTES - len(frame)
     for key, value in previews.items():
-        raw = _preview_bytes(value)
-        preview = raw.decode("utf-8", "ignore")
+        preview = clip_utf8(value, MCP_PREVIEW_BYTES)
         cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
         if cost > remaining:
-            preview = raw[:remaining // 6].decode("utf-8", "ignore")
+            preview = clip_utf8(value, remaining // 6)
             cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
         reduced[key] = preview
         remaining -= cost

@@ -35,7 +35,7 @@ flowchart LR
 | 四层模块 | 文件、公开 Port 或盒类型 |
 | --- | --- |
 | `vocab/` | `errors.py`、`ids.py`、`protocol.py` |
-| `contracts/primitives/` | `atomic_io.py`、`json_strict.py`、`path_rules.py`、`runtime_env.py`、`schema.py`、`source_metrics.py` |
+| `contracts/primitives/` | `atomic_io.py`、`json_strict.py`、`path_rules.py`、`runtime_env.py`、`schema.py`、`source_metrics.py`、`text_budget.py` |
 | `contracts/policies/` | `guard_policy.py`、`model_policy.py`、`review_policy.py` |
 | `contracts/ports/` | `guard_contract.py` → `SecurityGuardPort`、`lead_contract.py` → `LeadPort`、`ledger_contract.py` → `FactLedgerPort`、`review_contract.py` → `ReviewPort`、`runner_contract.py` → `CodexRunnerPort`、`worktree_contract.py` → `WorkerBudgetPort`, `WorktreeOccPort` |
 | `contracts/cli/` | `_cli_grammar.py`、`_cli_mcp.py`、`_cli_options.py`、`cli_contract.py`、`receipt_contract.py` |

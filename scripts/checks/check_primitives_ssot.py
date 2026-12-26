@@ -23,6 +23,7 @@ ATOMIC_OWNER = "contracts/primitives/atomic_io.py"
 PATH_OWNER = "contracts/primitives/path_rules.py"
 ENV_OWNER = "contracts/primitives/runtime_env.py"
 ENV_MODULE = ".".join(Path(ENV_OWNER).with_suffix("").parts)
+TEXT_OWNER = "contracts/primitives/text_budget.py"
 METRICS_OWNER = "contracts/primitives/source_metrics.py"
 _PATH_ALGORITHMS = {
     "compile_scope", "allows_path", "scope_contains", "strict_shrink", "write_scopes_overlap",
@@ -255,6 +256,8 @@ def _runtime_findings(file, nodes, offset, aliases):
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if file != ENV_OWNER and node.name.lstrip("_") == "resolve_canonical_path":
                 yield Finding(file, offset + node.lineno, f"duplicate path algorithm {node.name}", f"use {ENV_OWNER}")
+            if file != TEXT_OWNER and node.name.lstrip("_") in {"clip_utf8", "clip_utf8_edges"}:
+                yield Finding(file, offset + node.lineno, f"duplicate text budget {node.name}", f"use {TEXT_OWNER}")
             if file != METRICS_OWNER and node.name.lstrip("_") in {"collect_hotspot_advisories", "peak_function_cc"}:
                 yield Finding(file, offset + node.lineno, f"duplicate source metric {node.name}", f"use {METRICS_OWNER}")
             if file != PATH_OWNER and _path_engine(node):

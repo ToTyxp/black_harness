@@ -11,6 +11,7 @@ from threading import current_thread, main_thread
 
 from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
 from contracts.primitives.runtime_env import expand_host_user, resolve_cache_dir, resolve_host_home
+from contracts.primitives.text_budget import clip_utf8, clip_utf8_edges
 from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _git as g
@@ -163,7 +164,9 @@ def _log_facts(log, checkout):
     paths = set()
     roots = set(os.listdir(checkout)) - {".git", ".jj"}
     seen = set()
+    newlines = 0
     for raw in log:
+        newlines += raw.endswith(b"\n")
         line = re.sub(rb"\x1b\[[0-9;]*m", b"", raw).strip()
         for match in _LOG_PATH.finditer(os.fsdecode(line)):
             token = (match[1] or match[0]).removeprefix("./").rstrip(".")
@@ -187,7 +190,7 @@ def _log_facts(log, checkout):
             empty = True
         cargo_empty |= bool(re.match(rb"running 0 tests?$", line))
         cargo_nonempty |= bool(re.search(rb"^running [1-9]\d* tests?$|\b[1-9]\d* passed\b", line))
-    return empty or (cargo_empty and not cargo_nonempty), tuple(sorted(paths))
+    return empty or (cargo_empty and not cargo_nonempty), tuple(sorted(paths)), newlines
 
 
 def verify(repo, oid, command) -> VerifyResult:
@@ -224,7 +227,8 @@ def verify_at(checkout, command, head, base_ref, base_sha) -> VerifyResult:
                     raise ValueError(f"Gate changed the pinned {base_ref}.")
             except (BbxError, ValueError) as exc:
                 result = replace(result, ok=False, exit_code=result.exit_code or 1, reason="VERIFY_CHECKOUT_CHANGED",
-                                 output_tail=f"{result.output_tail}\n{exc}".lstrip("\n"))
+                                 output_tail=clip_utf8(f"{result.output_tail}\n{exc}".lstrip("\n"),
+                                                       VERIFY_OUTPUT_TAIL_BYTES))
             return result
     except (BbxError, OSError, RuntimeError, ValueError) as exc:
         return _setup_failed(command, exc)
@@ -252,11 +256,13 @@ def _run_check(checkout, command, root):
     with (root / "output").open("w+b") as log:
         rc = _execute(checkout, writable, command, log)
         log.seek(0)
-        empty, paths = _log_facts(log, checkout)
+        empty, paths, newlines = _log_facts(log, checkout)
         vacuous = rc == 0 and empty
         length = log.seek(0, os.SEEK_END)
+        log.seek(0)
+        first = log.read(VERIFY_OUTPUT_TAIL_BYTES)
         log.seek(max(length - VERIFY_OUTPUT_TAIL_BYTES, 0))
-        tail = log.read().decode("utf-8", errors="replace")
+        tail = clip_utf8_edges(first, log.read(VERIFY_OUTPUT_TAIL_BYTES), length, newlines, VERIFY_OUTPUT_TAIL_BYTES)
     if rc == TURN_TIMEOUT_EXIT_CODE:
         reason = "VERIFY_TIMEOUT"
     elif rc:

@@ -397,7 +397,7 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
                 raise RuntimeError(f"Rollback target {oid} is not in STABLE_RELEASES")
             snap_dir = releases_dir / oid
             if not os.path.lexists(snap_dir):
-                snap_dir = build_release_snapshot(REPO_ROOT, releases_dir, oid, from_git=True)
+                snap_dir = build_release_snapshot(REPO_ROOT, releases_dir, oid, from_git=True, rollback=True)
             validate_release_snapshot(snap_dir, rollback=True)
         _check_snapshot_config_dir(snap_dir, cfg_dir, label="Target")
         if current_link.is_symlink():
