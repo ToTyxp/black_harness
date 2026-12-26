@@ -1,4 +1,5 @@
-import { globSync } from 'node:fs';
+import { chmodSync, globSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
@@ -20,6 +21,18 @@ if (!files.length) {
   const counts = new Map(files.map(file => [file, { parents: new Set(), leaves: 0 }]));
   // An inherited child marker makes node:test skip the entire run.
   delete process.env.NODE_TEST_CONTEXT;
+  // Reserve space for the fixture suffix within the 103-byte Unix socket path limit.
+  let cleanup;
+  if (Buffer.byteLength(tmpdir()) > 75) {
+    const dir = mkdtempSync('/tmp/bbx-node-');
+    cleanup = () => {
+      rmSync(dir, { recursive: true, force: true });
+      process.off('exit', cleanup);
+    };
+    process.once('exit', cleanup);
+    chmodSync(dir, 0o700);
+    process.env.TMPDIR = dir;
+  }
   const tests = run({ files, isolation: 'process', concurrency: true, signal: controller.signal });
   tests.on('test:enqueue', ({ entryFile, parentId }) => {
     if (entryFile) counts.get(entryFile).parents.add(parentId);
@@ -36,6 +49,7 @@ if (!files.length) {
     }
   });
   tests.once('end', () => {
+    cleanup?.();
     if (controller.signal.aborted) return;
     for (const [file, count] of counts) {
       if (!count.leaves) return zeroTests(file);

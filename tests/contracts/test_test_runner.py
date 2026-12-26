@@ -57,6 +57,31 @@ class NodeRunnerTests(unittest.TestCase):
                 path.write_text("import { describe, test } from 'node:test';\n" + body)
                 self.assertIn(path.name, self.run_gate(65))
 
+    def test_long_tmpdir_uses_private_short_directory_and_cleans_it(self):
+        (self.tests / "tmp.test.mjs").write_text(
+            "import test from 'node:test';\n"
+            "import { tmpdir } from 'node:os';\n"
+            "import { statSync, writeFileSync } from 'node:fs';\n"
+            "test('tmpdir', () => {\n"
+            "  const dir = tmpdir();\n"
+            "  writeFileSync(dir + '/fixture', 'data');\n"
+            "  writeFileSync('observed', dir + '\\n' + (statSync(dir).mode & 0o777));\n"
+            "});\n"
+        )
+        for inherited in ("临" * 25, "临" * 25 + "x"):
+            with self.subTest(inherited=inherited), patch.dict(os.environ, TMPDIR=inherited):
+                (self.root / inherited).mkdir()
+                self.run_gate(0)
+                directory, mode = (self.root / "observed").read_text().splitlines()
+                self.assertTrue((self.root / inherited).is_dir())
+                if len(inherited.encode()) == 75:
+                    self.assertEqual(directory, inherited)
+                else:
+                    self.assertEqual(Path(directory).parent, Path("/tmp"))
+                    self.assertLessEqual(len(directory.encode()), 75)
+                    self.assertEqual(int(mode), 0o700)
+                    self.assertFalse(Path(directory).exists())
+
     def test_inherited_node_test_context_still_runs_files(self):
         (self.tests / "good.test.mjs").write_text("import test from 'node:test'; test('executed', () => {});")
         with patch.dict(os.environ, NODE_TEST_CONTEXT="child-v8"):
