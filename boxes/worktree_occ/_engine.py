@@ -152,7 +152,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                     raise BbxError("delegate", "OUTSIDE_DELEGATION_SCOPE", target)
         if snapshot.reviews:
             last = snapshot.reviews[-1]
-            if last.contract_version == snapshot.contract_version and last.verdict == "ISSUES_FOUND":
+            if (last.contract_version == snapshot.contract_version and last.verdict == "ISSUES_FOUND"
+                    and _review.plan_matches(snapshot.contract.plan, last)):
                 run["prior_review"] = last.out_path
         for sid, value in manifest.items():
             run["slices"][sid] = {

@@ -75,20 +75,31 @@ class ReviewEvidenceTests(TestCase):
                 history = (self.root, replace(self.delta, **change), self.sync)
                 self.assertFalse(has_frozen_objective_evidence(self.contract, self.sync, history))
 
-    def test_only_gate_reuse_requires_an_aligned_pass(self):
+    def test_incremental_reuse_requires_alignment_and_gate_reuse_also_requires_pass(self):
         refresh = replace(self.delta, gate_only_refresh=True)
         skip = replace(self.delta, review_mode="gate_only_skip")
-        for prior in (replace(self.root, verdict="ISSUES_FOUND"), replace(self.root, intent_aligned=False)):
-            self.assertTrue(has_frozen_objective_evidence(self.contract, self.delta, (prior, self.delta)))
+        issues = replace(self.root, verdict="ISSUES_FOUND")
+        for prior in (issues, replace(issues, intent_aligned=False), replace(self.root, intent_aligned=False)):
+            self.assertEqual(has_frozen_objective_evidence(self.contract, self.delta, (prior, self.delta)),
+                             prior.intent_aligned)
             for record in (refresh, skip):
                 self.assertFalse(has_frozen_objective_evidence(self.contract, record, (prior, record)))
+
+    def test_unaligned_intermediate_round_breaks_all_descendants(self):
+        broken = replace(self.delta, intent_aligned=False)
+        for record in (self.sync, replace(self.sync, review_mode="incremental")):
+            history = (self.root, broken, record)
+            self.assertFalse(has_frozen_objective_evidence(self.contract, record, history))
+            later = replace(self.delta, round=4, prior_reviewed_sha=record.reviewed_sha)
+            self.assertFalse(has_frozen_objective_evidence(self.contract, later, (*history, later)))
 
     def test_sync_and_its_descendants_require_a_passing_full_review(self):
         for root in (replace(self.root, verdict="ISSUES_FOUND"), replace(self.root, intent_aligned=False)):
             for sync in (self.sync, replace(self.sync, review_mode="incremental", gate_only_refresh=True)):
                 with self.subTest(root=root, sync=sync):
                     history = (root, self.delta, sync)
-                    self.assertTrue(has_frozen_objective_evidence(self.contract, self.delta, history))
+                    self.assertEqual(has_frozen_objective_evidence(self.contract, self.delta, history),
+                                     root.intent_aligned)
                     self.assertFalse(has_frozen_objective_evidence(self.contract, sync, history))
                     later = replace(self.delta, round=4, prior_reviewed_sha=sync.reviewed_sha)
                     self.assertFalse(has_frozen_objective_evidence(self.contract, later, (*history, later)))

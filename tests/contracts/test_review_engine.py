@@ -222,6 +222,11 @@ class ReviewEngineExam(TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(result.details["hotspot_advisories"], ("boxes/b.py (2 lines, max CC=2 in check)",))
 
+        review = replace(review, base_sources={"boxes/a.py": "# old\n" * 4,
+                                               "boxes/b.py": "def check(x):\n    if x: return\n"})
+        result = preflight(self.occ, review, self.contract.gate, (), policy)
+        self.assertEqual(result.details["hotspot_advisories"], ("boxes/a.py (5 lines [+1, was 4])",))
+
     def test_full_suite_gate_only_normalizes_spaces_and_tabs(self):
         self.assertTrue(is_full_suite_gate("\t make \t  check\t"))
         for separator in ("\n", "\r", "\0", "\v", "\f", "\x1c", "\x7f", "\x85", "\xa0", "\u2028", "\u2029"):
@@ -476,6 +481,7 @@ class ReviewEngineExam(TestCase):
                 with self.assertRaises(BbxError) as raised:
                     self.run_review(replace(review, contract=replace(contract, plan=source)))
                 self.assertEqual(raised.exception.code, "REVIEW_OBJECTIVE_REQUIRED")
+        self.occ.verify_checkout.assert_not_called()
         self.occ.commit_branch_review.assert_not_called()
         self.runner.run_turn.assert_not_called()
         receipt, _ = self.run_review(review, focus="Check wiring")
@@ -772,6 +778,8 @@ class ReviewEngineExam(TestCase):
     def test_report_shape_and_verdict_consistency_fail_before_archive(self):
         invalid = [
             [], {"verdict": "PASS", "intent_aligned": True}, {**PASS, "extra": 1}, {**PASS, "intent_aligned": 1},
+            {**PASS, "intent_aligned": False}, {**PASS, "problem_summary": " \t"},
+            *({**BLOCKED, "issues": [{**ISSUE, key: " \n"}]} for key in ISSUE),
             {**PASS, "problem_summary": None}, {**PASS, "issues": [ISSUE]}, {**PASS, "verdict": "UNKNOWN"},
             {**PASS, "assumptions": "none"}, {**PASS, "open_items": [{}]}, {**BLOCKED, "issues": []},
             {**BLOCKED, "issues": {}}, {**BLOCKED, "issues": [None]}, {**BLOCKED, "issues": [{"severity": "P1"}]},

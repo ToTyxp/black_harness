@@ -1,6 +1,7 @@
 """Git plumbing for shared repositories and checked-out compare-and-swap."""
 
 from hashlib import sha256
+from io import BytesIO
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import subprocess
 from typing import NamedTuple
 
 from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
+from contracts.primitives.source_metrics import hotspot_paths
 from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path
 from vocab import MAIN_REF, BbxError, WORKTREE_ROOT_PREFIX, parse_commit_oid
 
@@ -127,6 +129,35 @@ def _untracked(repo, worker):
     ignores = ("--exclude-per-directory=.gitignore",) if worker else ("--exclude-standard",)
     paths = _WORKER_PATHS if worker else (".",)
     return output(repo, "ls-files", "--others", "--directory", "--no-empty-directory", *ignores, "-z", "--", *paths)
+
+
+def base_sources(repo, base, changed):
+    """Read only changed production blobs from the pinned base tree."""
+    wanted = {os.fsencode(path) for path in hotspot_paths(changed)}
+    if not wanted:
+        return {}
+    blobs = {}
+    for entry in output(repo, "ls-tree", "-r", "-z", base).split(b"\0"):
+        metadata, _, name = entry.partition(b"\t")
+        if name in wanted and metadata.startswith((b"100644 ", b"100755 ")):
+            blobs[os.fsdecode(name)] = metadata.split()[2]
+    if not blobs:
+        return {}
+    requests = b"".join(oid + b"\n" for oid in blobs.values())
+    stream = BytesIO(output(repo, "cat-file", "--batch", input=requests))
+    sources = {}
+    for name, oid in blobs.items():
+        header = stream.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"]:
+            raise BbxError("git", "GIT_FAILED", f"Missing base blob for {name}")
+        raw = stream.read(int(header[2]))
+        if stream.read(1) != b"\n":
+            raise BbxError("git", "GIT_FAILED", f"Incomplete base blob for {name}")
+        try:
+            sources[name] = raw.decode().replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeDecodeError:
+            continue
+    return sources
 
 
 def _committed_gitignores(repo, tip):

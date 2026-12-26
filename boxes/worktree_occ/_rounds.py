@@ -81,7 +81,8 @@ def _turn_timed_out(exit_code, reason):
 
 def _retry_findings(attempt):
     return dumps_strict({key: attempt[key] for key in (
-        "round_id", "reason", "failure", "verify", "head_sha", "dirty_paths", "dirty_paths_total",
+        "round_id", "worker_state", "summary", "reason", "failure", "verify", "head_sha",
+        "dirty_paths", "dirty_paths_total",
     ) if key in attempt}, ensure_ascii=False)
 
 
@@ -422,8 +423,8 @@ class SliceRounds:
             turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
         else:
             turn = _worker.dispatch(self, repo, state, run, item, attempt)
-        attempt.update(turn=_turn_data(turn), worker_state=turn.worker_state, ok=False, staged=False,
-                       head_sha=item["head_sha"], fence_ok=False, delta_commits=[],
+        attempt.update(turn=_turn_data(turn), worker_state=turn.worker_state, summary=turn.summary,
+                       ok=False, staged=False, head_sha=item["head_sha"], fence_ok=None, delta_commits=[],
                        reason=turn.reason or "WORKER_NOT_COMPLETED")
         try:
             if leases.result_unknown(attempt["turn"]):
@@ -457,6 +458,8 @@ class SliceRounds:
                     verified = _verify.verify(repo, attempt["pinned_oid"], attempt["spec"]["verify_cmd"])
                     attempt.update(ok=verified.ok, verify=asdict(verified), reason=verified.reason)
         except BbxError as exc:
+            if exc.phase in ("audit", "git_fence", "worktree"):
+                attempt["fence_ok"] = False
             attempt.update(failure=exc.to_payload(), reason=exc.code)
         attempt["state"] = "finished"
         return attempt

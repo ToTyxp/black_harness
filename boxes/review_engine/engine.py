@@ -124,7 +124,7 @@ class ReviewEngine(ReviewPort):
         if not gate or not gate.strip():
             raise BbxError("review", "REVIEW_GATE_REQUIRED", "Standalone review requires --gate.", exit_code=2)
         self._gate(gate, review.sandbox_cwd)
-        return last, raw_prior, plan, session, focus, goal, gate
+        return last, raw_prior, plan, session, focus, goal, gate, _digest(plan, require_content=not goal)
 
     def _run_turn(self, review, envelope, turn_policy, instructions, schema):
         prompt = dumps_strict(envelope.to_dict(), ensure_ascii=False, indent=2)
@@ -154,7 +154,7 @@ class ReviewEngine(ReviewPort):
             self._gate(request.gate, repo)
         started = time.monotonic()
         with self.occ.open_branch_review(repo, request.branch) as review:
-            last, raw_prior, plan, session, focus, goal, gate = self._objective(review, request, operands)
+            last, raw_prior, plan, session, focus, goal, gate, digest = self._objective(review, request, operands)
             receipt = {"repo_head_sha": review.head_sha, "instance_id": review.instance_id,
                        "base_ref": review.base_ref, "base_sha": review.main_base_sha,
                        "main_base_sha": review.main_base_sha}
@@ -163,7 +163,6 @@ class ReviewEngine(ReviewPort):
                 return ReviewOutcome({**receipt, **checks.to_dict()}, checks.exit_code)
             receipt["preflight_checks"] = checks.to_dict()
             frozen = bool(review.contract.plan or (goal and not plan))
-            digest = _digest(plan, require_content=not goal)
             previous = None
             if last and raw_prior == last.out_path:
                 previous = archived_report(raw_prior, policy.report_schema)

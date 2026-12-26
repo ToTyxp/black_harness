@@ -64,7 +64,7 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
     limits = rules.hotspot_advisory
     advisories = collect_hotspot_advisories(
         review.sandbox_cwd, review.changed_files, max_file_lines=limits.max_file_lines,
-        max_function_cc=limits.max_function_cc, max_items=limits.max_items,
+        max_function_cc=limits.max_function_cc, max_items=limits.max_items, base_sources=review.base_sources,
     )
     return ReviewPreflightResult(True, {
         "head_verified": True, "base_verified": True,

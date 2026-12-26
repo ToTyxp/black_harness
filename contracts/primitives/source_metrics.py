@@ -1,7 +1,7 @@
 """Non-blocking size and complexity advisories for changed production sources."""
 
 import ast
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 
@@ -38,15 +38,29 @@ def _peak_function_cc(source: str) -> tuple[int, str]:
     return peak, name
 
 
+def hotspot_paths(changed_files: Sequence[str]) -> set[Path]:
+    return {rel for rel in map(Path, changed_files)
+            if len(rel.parts) >= 2 and rel.parts[0] in _ROOTS and rel.suffix in _SUFFIXES
+            and ".." not in rel.parts and "tests" not in rel.parts and ".generated." not in rel.name}
+
+
+def _metrics(rel, source):
+    lines = source.count("\n") + int(bool(source) and not source.endswith("\n"))
+    cc, function = _peak_function_cc(source) if rel.suffix == ".py" else (0, "")
+    return lines, cc, function
+
+
+def _delta(current, previous):
+    return f" [{current - previous:+d}, was {previous}]"
+
+
 def collect_hotspot_advisories(
     root: Path, changed_files: Sequence[str], *, max_file_lines: int, max_function_cc: int, max_items: int,
+    base_sources: Mapping[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Rank by the larger threshold ratio, breaking ties by repository path."""
     ranked = []
-    for rel in set(map(Path, changed_files)):
-        if (len(rel.parts) < 2 or rel.parts[0] not in _ROOTS or rel.suffix not in _SUFFIXES
-                or ".." in rel.parts or "tests" in rel.parts or ".generated." in rel.name):
-            continue
+    for rel in hotspot_paths(changed_files):
         path = root / rel
         try:
             if any((root / parent).is_symlink() for parent in reversed(rel.parents[:-1])):
@@ -56,12 +70,22 @@ def collect_hotspot_advisories(
             source = path.read_text(encoding="utf-8")
         except (OSError, ValueError):
             continue
-        lines = source.count("\n") + int(bool(source) and not source.endswith("\n"))
-        cc, function = _peak_function_cc(source) if rel.suffix == ".py" else (0, "")
+        lines, cc, function = _metrics(rel, source)
         if lines <= max_file_lines and cc <= max_function_cc:
             continue
         severity = max(lines * max_function_cc, cc * max_file_lines)
-        detail = f", max CC={cc} in {function}" if function else ""
+        line_delta = cc_delta = ""
+        if base_sources is not None:
+            previous = base_sources.get(rel.as_posix())
+            if previous is None:
+                line_delta = " [new]"
+            else:
+                old_lines, old_cc, _ = _metrics(rel, previous)
+                if lines <= max(max_file_lines, old_lines) and cc <= max(max_function_cc, old_cc):
+                    continue
+                line_delta = _delta(lines, old_lines)
+                cc_delta = _delta(cc, old_cc)
+        detail = f", max CC={cc}{cc_delta} in {function}" if function else ""
         unit = "line" if lines == 1 else "lines"
-        ranked.append((-severity, rel.as_posix(), f"{lines} {unit}{detail}"))
+        ranked.append((-severity, rel.as_posix(), f"{lines} {unit}{line_delta}{detail}"))
     return tuple(f"{path} ({detail})" for _, path, detail in sorted(ranked)[:max_items])

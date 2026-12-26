@@ -405,8 +405,9 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         accepted = _require_delivery_review(repo, snapshot, verified, current)
         if confirmation is None:
             policy = get_review_policy().preflight.hotspot_advisory
+            changed = g.diff_paths(repo, current, verified)
             advisories = collect_hotspot_advisories(
-                child_wt, g.diff_paths(repo, current, verified), max_file_lines=policy.max_file_lines,
+                child_wt, changed, base_sources=g.base_sources(repo, current, changed), max_file_lines=policy.max_file_lines,
                 max_function_cc=policy.max_function_cc, max_items=policy.max_items,
             )
         else:

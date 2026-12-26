@@ -127,6 +127,15 @@ class HotspotTests(unittest.TestCase):
                 self.root, [name], max_file_lines=9, max_function_cc=limit, max_items=1,
             ), expected)
 
+    def test_only_growth_above_a_limit_counts_towards_rank(self):
+        old = self.write("boxes/old.py", "# old\n" * 20)
+        cc = self.write("boxes/check.py", "def f(): return a or b or c\n")
+        new = self.write("scripts/new.sh", "x\n" * 5)
+        base = {old: "# old\n" * 21, cc: "def f(): return a or b\n"}
+        self.assertEqual(collect_hotspot_advisories(
+            self.root, [old, new, cc], max_file_lines=4, max_function_cc=2, max_items=2, base_sources=base,
+        ), ("boxes/check.py (1 line [+0, was 1], max CC=3 [+1, was 2] in f)", "scripts/new.sh (5 lines [new])"))
+
     def test_rank_limit_dedup_and_parse_failure(self):
         changed = [
             self.write("scripts/a.sh", "x\n" * 6),

@@ -385,6 +385,11 @@ class BranchReviewSnapshot:
     merge_base_sha: Optional[CommitOid] = None
     prior_merge_base_sha: Optional[CommitOid] = None
     prior_covered_landings: Tuple[CommitOid, ...] = ()
+    base_sources: Optional[Mapping[str, str]] = None
+
+    def __post_init__(self):
+        if self.base_sources is not None:
+            object.__setattr__(self, "base_sources", MappingProxyType(dict(self.base_sources)))
 
 
 @dataclass(frozen=True)

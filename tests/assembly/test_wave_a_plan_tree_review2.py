@@ -1,7 +1,7 @@
 """Plan tree acceptance scenarios through the CLI, review fence and release builder."""
 
 from contextlib import redirect_stdout
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -197,7 +197,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
         plan.write_text("Integrate feature and fix.\n")
         trunk = self.branch(plan=plan)
         first = change(trunk, "feature.txt")
-        blocked, prompt = self.semantic_review(TRUNK, "trunk_final", report=ISSUES)
+        aligned = replace(ISSUES, raw_text=json.dumps({**json.loads(ISSUES.raw_text), "intent_aligned": True}))
+        blocked, prompt = self.semantic_review(TRUNK, "trunk_final", report=aligned)
         objective = prompt["objective"]
         self.assertEqual((objective["branch_goal"], objective["plan"], objective["plan_role"]),
                          (f"Deliver {TRUNK}", str(plan), "primary"))
@@ -394,7 +395,8 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(initial["scope"]["changed_files"], ["feature.txt"])
         self.cli("branch", "--branch", TRUNK, "--goal", "Deliver the merged feature", "--gate", "true")
         blocked, _ = self.semantic_review(TRUNK, "trunk_final", report=ISSUES)
-        retried, prompt = self.semantic_review(TRUNK, "incremental", report=ISSUES)
+        retried, prompt = self.semantic_review(TRUNK, "trunk_final", report=ISSUES)
+        self.assertIsNone(retried["prior_reviewed_sha"])
         self.assertEqual(prompt["scope"]["prior_review"], blocked["out_path"])
         self.assertEqual((retried["reviewed_sha"], retried["verdict"]), (tip, "ISSUES_FOUND"))
 

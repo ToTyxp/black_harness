@@ -5,12 +5,35 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _jj_backend
+from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import WorkerEvents
 from tests._support.lease import LeaseKernelBase, spec
 from vocab import BbxError
 
 
 class CampExam(LeaseKernelBase):
+    def test_wait_replays_each_slice_landing(self):
+        tickets = self.submit("replay", spec("one"), spec("two")).tickets
+        landed = {}
+        for ticket in tickets:
+            self.job(ticket.lease_id)
+            landed[ticket.lease_id] = self.wait(ticket.lease_id)["landed_oid"]
+        self.assertEqual(len(set(landed.values())), 2)
+        for key, oid in landed.items():
+            self.assertEqual(self.wait(key)["landed_oid"], oid)
+
+    def test_wait_preserves_blocked_and_timeout_receipts(self):
+        for sid, turn in (
+            ("blocked", TurnResult(True, 0, worker_state="blocked", summary="SCOPE_BLOCKED: expand scope")),
+            ("timeout", TurnResult(False, 124, reason="turn_timeout", summary="incomplete")),
+        ):
+            self.engine = WorktreeOccEngine(lambda request: turn)
+            key = self.submit(sid, spec(sid)).tickets[0].lease_id
+            for receipt in (self.job(key), self.wait(key)):
+                self.assertEqual(receipt["worker_state"], turn.worker_state)
+                self.assertEqual(receipt["summary"], turn.summary)
+                self.assertIsNone(receipt["fence_ok"])
+
     def test_parallel_tickets_record_independent_events(self):
         barrier = Barrier(2, timeout=15)
         finish = Mock(return_value="event")

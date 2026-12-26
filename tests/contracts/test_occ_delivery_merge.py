@@ -40,16 +40,21 @@ class OccDeliveryMergeExam(OccTestBase):
     def test_main_advisories_only_cover_changed_sources_and_stay_in_memory(self):
         (self.repo / "boxes").mkdir()
         (self.repo / "boxes/unchanged.py").write_text("# line\n" * 600)
+        (self.repo / "boxes/growing.py").write_text("# line\n" * 500)
         commit_paths(self.repo, "Existing source", "boxes")
         engine = WorktreeOccEngine(self.edit_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
         child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
         (child / "boxes/changed.py").write_text("# line\n" * 501)
+        (child / "boxes/unchanged.py").write_text("# smaller\n" * 599)
+        (child / "boxes/growing.py").write_text("# line\n" * 502)
         commit_paths(child, "Change source", "boxes")
         self.approve_delivery(engine)
         verified = _git.head(child)
         receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
-        self.assertEqual(receipt.hotspot_advisories, ("boxes/changed.py (501 lines)",))
+        self.assertEqual(receipt.hotspot_advisories, (
+            "boxes/growing.py (502 lines [+2, was 500])", "boxes/changed.py (501 lines [new])",
+        ))
         self.assertEqual(_git.head(self.repo), verified)
         self.assertNotIn("hotspot_advisories", Path(receipt.merge_record).read_text())
 

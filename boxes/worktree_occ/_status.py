@@ -11,6 +11,20 @@ from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_bra
 from . import _delivery as delivery, _git as g, _lease_state, _records, _review
 
 
+def wait_summary(run, item, lease):
+    summary = {}
+    if lease.state == "ABSORBED":
+        landing = run["landed"] or run["partial_landed"]
+        summary["landed_oid"] = landing["slice_heads"][lease.slice_id]
+    if item["rounds"]:
+        attempt = item["rounds"][-1]
+        if attempt.get("lease_id") == lease.lease_id and "turn" in attempt:
+            turn = attempt["turn"]
+            summary.update(worker_state=turn["worker_state"], summary=turn["summary"],
+                           fence_ok=attempt.get("fence_ok"))
+    return summary
+
+
 def _is_live_run(run, current_instance):
     return (not run.get("merged_verified_sha") and current_instance is not None
             and run.get("instance_id") == current_instance)

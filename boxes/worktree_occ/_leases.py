@@ -15,6 +15,7 @@ from contracts.ports.worktree_contract import (
 from vocab import BbxError, parse_run_id, short_branch_name
 
 from . import _budget, _delivery, _git as g, _jj_backend as jj, _lease_state as leases
+from ._status import wait_summary
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt
 from . import _records
@@ -173,6 +174,7 @@ def _abort_reverify(state, run, row, attempt, reason):
 
 def _pending_leases(state, target, instance_id, wanted):
     found = []
+    summaries = {}
     for run in leases.runs(state):
         if run["target_ref"] != target or "request" not in run:
             continue
@@ -184,11 +186,12 @@ def _pending_leases(state, target, instance_id, wanted):
             unreported = row["state"] == "ESCALATED" and not item.get("reported")
             if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
                 lease = leases.projected(row)
+                summaries[lease.lease_id] = wait_summary(run, item, lease)
                 if (run["pending_landing"] or {}).get("lease_id") == row["lease_id"]:
                     found.insert(0, lease)
                 else:
                     found.append(lease)
-    return found
+    return found, summaries
 
 
 class LeaseKernel(WorkerCamp):
@@ -346,7 +349,7 @@ class LeaseKernel(WorkerCamp):
             delegation = _records.require_active_branch(state, target)
             instance_id = delegation.child_instance_id if delegation else _records.instance(state, target)
             expired = monotonic() >= deadline
-            found = _pending_leases(state, target, instance_id, wanted)
+            found, summaries = _pending_leases(state, target, instance_id, wanted)
             if wanted - {row.lease_id for row in found}:
                 raise BbxError("lease", "LEASE_NOT_FOUND")
             # Recheck all losses before an earlier result can mask a dead camp.
@@ -355,7 +358,7 @@ class LeaseKernel(WorkerCamp):
                     found[index] = _park_lost(state, row)
             for row in found:
                 if row.state == "SUBMITTED":
-                    return _absorb(repo, state, row)
+                    return {**_absorb(repo, state, row), **summaries[row.lease_id]}
             for row in found:
                 if row.state != "ACTIVE":
                     if row.state == "ESCALATED":
@@ -365,7 +368,7 @@ class LeaseKernel(WorkerCamp):
                                 raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
                             item["reported"] = True
                             leases.save_run(state, run)
-                    return {"ok": row.state == "ABSORBED", **asdict(row)}
+                    return {"ok": row.state == "ABSORBED", **asdict(row), **summaries[row.lease_id]}
             if expired or not found:
                 return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
             remaining = deadline - monotonic()

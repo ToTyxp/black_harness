@@ -19,6 +19,39 @@ from vocab import BbxError
 
 
 class OccBranchReviewArchiveExam(OccTestBase):
+    def test_child_overlap_skips_merge_tree_but_directory_conflicts_still_probe_git(self):
+        row = MergedChildRecord("refs/heads/child", "child", "source", "before", "after")
+        with (patch.object(_git, "ancestor", return_value=True),
+              patch.object(_git, "line", return_value="before source"),
+              patch.object(_git, "diff_paths", side_effect=[("a",), ("a",), ("a",), ("a/b",)]),
+              patch.object(_git, "git") as merge):
+            self.assertEqual(_review._child_facts(self.repo, row), (row, False))
+            merge.assert_not_called()
+            merge.return_value.returncode = 1
+            self.assertEqual(_review._child_facts(self.repo, row), (row, False))
+            merge.assert_called_once_with(self.repo, "merge-tree", "--write-tree", "--no-messages",
+                                          "before", "source", check=False)
+
+    def test_review_reads_changed_regular_sources_from_base(self):
+        sources = self.repo / "boxes"
+        sources.mkdir()
+        script = sources / "run.sh"
+        script.write_bytes(b"echo base\r\n")
+        script.chmod(0o755)
+        (sources / "link.sh").symlink_to("run.sh")
+        commit_paths(self.repo, "Base sources", "boxes")
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (child / "boxes/run.sh").write_text("echo changed\n")
+        (child / "boxes/link.sh").unlink()
+        (child / "boxes/link.sh").write_text("echo new\n")
+        commit_paths(child, "Update scripts", "boxes")
+        with engine.open_branch_review(self.repo, "delivery") as facts:
+            self.assertEqual(facts.base_sources, {"boxes/run.sh": "echo base\n"})
+            with self.assertRaises(TypeError):
+                facts.base_sources["boxes/run.sh"] = "changed"
+
     def test_git_facts_incremental_archive_and_rollback(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         plan = self.root / "plan.md"
@@ -56,6 +89,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
         self.assertEqual(Path(second.out_path).stat().st_mode & 0o777, 0o400)
         self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
+        plan.write_bytes(b"Changed plan")
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "UNREVIEWED")
+        plan.write_bytes(b"Review delivery")
         self.assertEqual(engine.active_branch(self.repo, "delivery").reviews[-1], second)
         path = _delivery._instance_path(self.repo_state, snapshot.target_ref)
         data = json.loads(path.read_bytes())
@@ -168,6 +204,9 @@ class OccBranchReviewArchiveExam(OccTestBase):
         review("PASS")
         self.assertNotIn("prior_review", deliver("feature"))
         review("ISSUES_FOUND")
+        plan.write_text("Updated plan")
+        self.assertNotIn("prior_review", deliver("replanned"))
+        plan.write_text("# Delivery\n")
         engine.branch_configure(self.repo, "delivery", replace(contract, gate="test -d src"))
         self.assertNotIn("prior_review", deliver("new-contract"))
         self.assertEqual(plan.read_text(encoding="utf-8"), "# Delivery\n")

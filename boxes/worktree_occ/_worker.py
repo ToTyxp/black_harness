@@ -24,6 +24,8 @@ WORKER_HARNESS_INSTRUCTIONS = (
     "If plan_role is primary, follow plan. Without a plan, follow branch_goal when present. "
     "Use intent to narrow the work to this slice.\n"
     "- Edit only scope.allowed. Never modify scope.protected, .git, .jj or .task-tmp. Keep scratch in $TMPDIR.\n"
+    "- If the allowed scope prevents a sound fix, return blocked with an empty deliverables list "
+    "and start summary with SCOPE_BLOCKED: explaining the required scope change.\n"
     "- Do not commit, stage or run jj. The host builds a single candidate against base_sha.\n"
     "- Return JSON with state (completed, blocked or failed), summary, assumptions and deliverables. "
     "List every intended change relative to base_sha, including prior rounds, as {path, op, from_path} with op add, "

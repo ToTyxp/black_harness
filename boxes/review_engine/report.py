@@ -15,8 +15,10 @@ def parse_report(text: str, schema: ReviewReportSchemaSpec) -> dict[str, Any]:
             raise ValueError(f"Expected exactly {schema.required_fields}")
         if report["verdict"] not in ("PASS", "ISSUES_FOUND") or type(report["intent_aligned"]) is not bool:
             raise ValueError("Expected a verdict and boolean intent_aligned")
-        if not isinstance(report["problem_summary"], str):
-            raise ValueError("Expected a string problem_summary")
+        if report["verdict"] == "PASS" and not report["intent_aligned"]:
+            raise ValueError("PASS requires intent alignment")
+        if not isinstance(report["problem_summary"], str) or not report["problem_summary"].strip():
+            raise ValueError("Expected a nonblank problem_summary")
         for key in ("assumptions", "open_items"):
             if not isinstance(report[key], list) or not all(isinstance(item, str) for item in report[key]):
                 raise ValueError(f"Expected a string array for {key}")
@@ -25,7 +27,7 @@ def parse_report(text: str, schema: ReviewReportSchemaSpec) -> dict[str, Any]:
             raise ValueError("ISSUES_FOUND requires blockers and PASS requires an empty issues array")
         for issue in issues:
             if (not isinstance(issue, dict) or issue.keys() != {"severity", "title", "location", "fix"}
-                    or not all(isinstance(value, str) for value in issue.values())
+                    or not all(isinstance(value, str) and value.strip() for value in issue.values())
                     or issue["severity"] not in schema.blocking_severities):
                 raise ValueError("Invalid blocking issue")
         return report

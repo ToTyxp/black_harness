@@ -32,6 +32,10 @@ def _plan_sha256(plan: str | None) -> str | None:
         return None
 
 
+def plan_matches(plan, review):
+    return not plan or bool(review.plan_sha256 and review.plan_sha256 == _plan_sha256(plan))
+
+
 def review_status(repo, snapshot, head_sha, base_sha):
     if snapshot.contract.base_ref != g.MAIN_REF or not snapshot.reviews:
         return "UNREVIEWED"
@@ -41,7 +45,7 @@ def review_status(repo, snapshot, head_sha, base_sha):
     if review.reviewed_sha != head_sha:
         return "HEAD_ADVANCED"
     # A child can append evidence without advancing its parent's tip at any level.
-    if review.merged_child_count != len(snapshot.merged_children):
+    if review.merged_child_count != len(snapshot.merged_children) or not plan_matches(snapshot.contract.plan, review):
         return "UNREVIEWED"
     if not has_frozen_objective_evidence(snapshot.contract, review, snapshot.reviews):
         return "UNREVIEWED"
@@ -119,17 +123,17 @@ def _child_facts(repo, row):
     before, after, source = row.parent_before, row.parent_after, row.verified_sha
     if not g.ancestor(repo, before, after) or not g.ancestor(repo, source, after):
         return row, False
+    files = g.diff_paths(repo, f"{before}...{source}")
     parents = ()
     if source != after:
         parents = tuple(g.line(repo, "show", "-s", "--format=%P", after).split())
         if parents != (before, source):
             return row, False
+        if not set(files).isdisjoint(g.diff_paths(repo, f"{source}...{before}")):
+            return row, False
         merged = g.git(repo, "merge-tree", "--write-tree", "--no-messages", before, source, check=False)
         if merged.returncode or merged.stdout != g.output(repo, "rev-parse", f"{after}^{{tree}}"):
             return row, False
-    files = g.diff_paths(repo, f"{before}...{source}")
-    if parents and not set(files).isdisjoint(g.diff_paths(repo, f"{source}...{before}")):
-        return row, False
     valid = (not row.merge_parents or row.merge_parents == parents) and (
         not row.changed_files or row.changed_files == files)
     return replace(row, changed_files=files, merge_parents=parents), valid
@@ -239,6 +243,7 @@ def open_branch_review(repo, state, target):
             short_branch_name(target), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, base_ref=base_ref,
+            base_sources=g.base_sources(checkout, base_sha, changed),
             changed_files=changed, diff_check=check, reviews=snapshot.reviews, prior_reviewed_sha=prior,
             incremental_ancestor_valid=ancestor, incremental_changed_files=incremental,
             zero_overlap_sync_proven=sync, has_direct_branch_runs=direct_runs,
