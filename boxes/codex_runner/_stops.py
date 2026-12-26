@@ -71,10 +71,20 @@ def remove_start(config: Path, identity: AttemptIdentity) -> None:
 
 def record_start(config: Path, request_id: str, attempt_id: str, binding: PoolBinding, app_pid: int) -> None:
     identity = AttemptIdentity(request_id, attempt_id, binding.lease_id, binding.generation)
+    _write_start(config, identity, {**asdict(identity), **asdict(binding)}, app_pid)
+
+
+def record_detaching_unstarted(config: Path, identity: AttemptIdentity, pool: str, app_pid: int) -> None:
+    """Fence replay without certifying that the thread has detached."""
+    if has_record(config, identity):
+        raise OSError("Conflicting attempt receipt")
+    _write_start(config, identity, _unstarted_record(identity, pool), app_pid)
+
+
+def _write_start(config: Path, identity: AttemptIdentity, data: dict, app_pid: int) -> None:
     path = config / "turn-starts" / _path(config, identity).name
     private_directory(path.parent)
-    write_private(path, encode(dict(request_id=request_id, attempt_id=attempt_id, **asdict(binding),
-                                    pool_pid=os.getpid(), app_pid=app_pid)))
+    write_private(path, encode(dict(data, pool_pid=os.getpid(), app_pid=app_pid)))
 
 
 def _read(path: Path):
@@ -92,14 +102,17 @@ def _read(path: Path):
     return data
 
 
-def _start_binding(path: Path) -> tuple[AttemptIdentity, PoolBinding]:
+def _read_start(path: Path) -> tuple[dict, tuple[int, int]]:
     data = _read(path)
     if not isinstance(data, dict):
         raise ValueError("Invalid start")
-    for key in ("pool_pid", "app_pid"):
-        pid = data.pop(key)
-        if type(pid) is not int or pid <= 0:
-            raise ValueError("Invalid process")
+    pids = data.pop("pool_pid"), data.pop("app_pid")
+    if any(type(pid) is not int or pid <= 0 for pid in pids):
+        raise ValueError("Invalid process")
+    return data, pids
+
+
+def _start_binding(data: dict) -> tuple[AttemptIdentity, PoolBinding]:
     identity = AttemptIdentity(data.pop("request_id"), data.pop("attempt_id"), data["lease_id"], data["generation"])
     binding = PoolBinding(**data)
     if not all(isinstance(v, str) and v.strip() for v in
@@ -110,7 +123,10 @@ def _start_binding(path: Path) -> tuple[AttemptIdentity, PoolBinding]:
 
 def _compatible_start(path: Path, identity: AttemptIdentity, pool: str) -> bool:
     try:
-        other, provisional = _start_binding(path)
+        data, _ = _read_start(path)
+        if data.get("not_started") is True:
+            return type(data.get("generation")) is int and data == _unstarted_record(identity, pool)
+        other, provisional = _start_binding(data)
     except FileNotFoundError:
         return True
     except (KeyError, TypeError, ValueError):
@@ -126,7 +142,8 @@ def covered_starts(config: Path, *, apply: bool) -> list[str]:
         return covered
     for path in directory.glob("*.json"):
         try:
-            identity, binding = _start_binding(path)
+            start, _ = _read_start(path)
+            identity, binding = _start_binding(start)
             stop = _path(config, identity)
             if stop.name != path.name:
                 continue
@@ -142,14 +159,23 @@ def covered_starts(config: Path, *, apply: bool) -> list[str]:
     return covered
 
 
-def _exited(pid) -> bool:
-    if type(pid) is not int or pid <= 0:
-        return False
+def _exited(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return True
     return False
+
+
+def _evidence(stop: Path, start: Path) -> tuple[dict | None, tuple[int, int] | None]:
+    # Only absence permits an exit proof. Settlement publishes the stop before unlinking the start.
+    try:
+        return _read(stop), None
+    except FileNotFoundError:
+        try:
+            return _read_start(start)
+        except FileNotFoundError:
+            return _read(stop), None
 
 
 def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBinding,
@@ -159,46 +185,27 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
         identity = AttemptIdentity(request_id, attempt_id, binding.lease_id, binding.generation)
         path = _path(config, identity)
         start = config / "turn-starts" / path.name
-        # A damaged receipt is ambiguous. Only absence permits a separate exit proof.
-        try:
-            data = _read(path)
-            check_exit = False
-        except FileNotFoundError:
-            try:
-                data = _read(start)
-                check_exit = True
-            except FileNotFoundError:
-                data = _read(path)
-                check_exit = False
+        data, pids = _evidence(path, start)
         if not isinstance(data, dict) or not valid_lease(data.get("lease_id"), data.get("generation")):
             return unknown
+        pool = data.get("pool_instance_id")
+        if not isinstance(pool, str) or not pool.strip() or binding.pool_instance_id not in (None, pool):
+            return unknown
         if data.get("not_started") is True:
-            pool = data.get("pool_instance_id")
-            if (not isinstance(pool, str) or not pool.strip() or binding.pool_instance_id not in (None, pool)
-                    or binding.thread_id is not None or binding.turn_id is not None
-                    or data != _unstarted_record(identity, pool) or check_exit):
+            if (binding.thread_id is not None or binding.turn_id is not None
+                    or data != _unstarted_record(identity, pool)):
                 return unknown
-            if not _compatible_start(start, identity, pool):
+            if pids is None and not _compatible_start(start, identity, pool):
                 return unknown
-            return StopConfirmation(True, "not_started", pool, unstarted=identity)
-    except (OSError, ValueError, TypeError, KeyError):
-        return unknown
-    expected = dict(request_id=request_id, attempt_id=attempt_id, **asdict(binding))
-    for key in ("pool_instance_id", "thread_id", "turn_id"):
-        value = data.get(key)
-        if not isinstance(value, str) or not value.strip():
+            proof = StopConfirmation(True, "not_started", pool, unstarted=identity)
+        else:
+            other, actual = _start_binding(data)
+            if (other != identity or binding.thread_id not in (None, actual.thread_id)
+                    or binding.turn_id not in (None, actual.turn_id)):
+                return unknown
+            proof = StopConfirmation(True, "pool_exited" if pids else "stopped", pool, actual.thread_id, actual.turn_id)
+        if pids and not (all(_exited(pid) for pid in pids) and pool_released(pool)):
             return unknown
-        if expected[key] is None:
-            expected[key] = value
-    if check_exit:
-        pool_pid, app_pid = data.pop("pool_pid", None), data.pop("app_pid", None)
-    if data != expected:
+        return proof
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return unknown
-    if check_exit:
-        try:
-            if not (_exited(pool_pid) and _exited(app_pid) and pool_released(data["pool_instance_id"])):
-                return unknown
-        except (OSError, OverflowError):
-            return unknown
-    return StopConfirmation(True, "pool_exited" if check_exit else "stopped",
-                            data["pool_instance_id"], data["thread_id"], data["turn_id"])

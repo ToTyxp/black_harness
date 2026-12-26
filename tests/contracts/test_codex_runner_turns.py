@@ -52,6 +52,29 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.stdout.feed_data(b'\\"}[]\\\\",'+ suffix + b'}\n')
 
+    async def test_consecutive_oversized_frames_preserve_shared_block_prefix_and_order(self):
+        self.app.dispatch = Mock(wraps=self.app.dispatch)
+        replies = [asyncio.create_task(self.app.call(method, {})) for method in ("one", "two", "three")]
+        await asyncio.sleep(0)
+        # Buffer all three before the reader runs. Each overrun reads past its newline.
+        for request_id in (1, 2):
+            self.stdout.feed_data(b'{"id":%d,"result":{"body":"' % request_id)
+            self.stdout.feed_data(b"x" * (MESSAGE_LIMIT + 65536))
+            self.stdout.feed_data(b'"}}\n')
+        normal = {"id": 3, "result": {"ok": True}}
+        self.stdout.feed_data(encode(normal))
+        first, second, last = await asyncio.wait_for(asyncio.gather(*replies, return_exceptions=True), 5)
+        for error in (first, second):
+            self.assertIsInstance(error, RpcError)
+            self.assertIn("Oversized", str(error))
+        self.assertEqual(last, normal["result"])
+        self.assertEqual([call.args[0] for call in self.app.dispatch.call_args_list], [
+            {"id": 1, "result": {}, "_oversized": True},
+            {"id": 2, "result": {}, "_oversized": True},
+            normal,
+        ])
+        self.assertFalse(self.app.reader.done())
+
     async def test_oversized_response_approval_and_completion_preserve_sibling(self):
         failed = asyncio.create_task(self.app.call("one", {}))
         sibling = asyncio.create_task(self.app.call("two", {}))

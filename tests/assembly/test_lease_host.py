@@ -293,6 +293,56 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
     def test_slow_detach_after_resume_refunds_only_second_round(self):
         self._check_slow_detach(resume=True)
 
+    def _finish_first_round(self):
+        previous = TurnResult(False, 1, session_id="prior", started_attempt_ids=(self.ticket.attempt_id,))
+        with patch.object(self.runner, "run_turn", return_value=previous):
+            self.job(self.ticket.lease_id)
+
+    def test_resume_timeout_then_daemon_exit_during_inspection_refunds_only_second_round(self):
+        self._finish_first_round()
+        send = InProcessAppServer.send
+        stalled = []
+
+        def stall(app, message):
+            method = message.get("method")
+            if method in ("thread/resume", "thread/turns/list"):
+                stalled.append((method, message["params"]["threadId"]))
+                return
+            return send(app, message)
+
+        with (patch.object(InProcessAppServer, "send", stall),
+              patch("boxes.codex_runner.turn.APP_RPC_TIMEOUT_SEC", 0.05),
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05),
+              patch("boxes.codex_runner._admission.DETACH_TIMEOUT_SEC", 0.05)):
+            self.engine.run_slice(self.repo, self.ticket.run_id, "worker", continue_turn=True, expect_round=1)
+            item = self.item()
+            row = item["lease"]
+            turn = item["rounds"][-1]["turn"]
+            self.assertEqual(stalled, [("thread/resume", "prior"), ("thread/turns/list", "prior")])
+            self.assertEqual((turn["reason"], turn["stop_unconfirmed"]), ("turn_timeout", True))
+            self.assertEqual((row["state"], row["thread_id"], row["turn_id"]), ("UNKNOWN", None, None))
+            self.assertTrue(row["pool_instance_id"])
+            identity = AttemptIdentity(row["request_id"], row["attempt_id"], row["lease_id"], row["generation"])
+            path, = (self.config / "turn-starts").glob("*.json")
+            self.assertEqual(json.loads(path.read_bytes()), {
+                **asdict(identity), "pool_instance_id": row["pool_instance_id"], "not_started": True,
+                "pool_pid": os.getpid(), "app_pid": os.getpid(),
+            })
+            self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "UNKNOWN")
+            self.assertEqual(self.item()["attempts_used"], 2)
+            # Stop the in-process daemon without running supervisor settlement.
+            self.transport.pools[self.config].cancel()
+            self.assertTrue(self.runner.drain_pool(5))
+        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        self.assertFalse(self.runtime.confirm_stopped(row).confirmed)
+        with patch.object(_stops, "_exited", return_value=True):
+            self.assertTrue(self.runtime.confirm_stopped(row).proves_unstarted(identity))
+            self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "ABORTED")
+        item = self.item()
+        self.assertEqual(item["attempts_used"], 1)
+        self.assertEqual(item["rounds"][0]["attempt_states"], {self.ticket.attempt_id: "started"})
+        self.assertEqual(item["rounds"][1]["attempt_states"], {identity.attempt_id: "unused"})
+
     def test_slow_detach_write_failure_retains_original_pool_until_refund(self):
         self._check_slow_detach(resume=False, fail_write=True)
         receipt, = (self.config / "turn-stops").glob("*.json")
@@ -319,7 +369,8 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
             self.assertNotEqual(current, row["pool_instance_id"])
             self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "UNKNOWN")
             self.assertEqual(self.item()["attempts_used"], 1)
-            self.assertFalse(list((self.config / "turn-starts").glob("*.json")))
+            provisional, = (self.config / "turn-starts").glob("*.json")
+            self.assertEqual(json.loads(provisional.read_bytes())["pool_instance_id"], row["pool_instance_id"])
             self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
         for key, wrong in (("pool_instance_id", current), ("attempt_id", "wrong"), ("request_id", "wrong"),
                            ("generation", True), ("thread_id", "wrong"), ("turn_id", "wrong")):
@@ -332,9 +383,7 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
     def _check_slow_detach(self, *, resume, fail_write=False):
         ticket = self.ticket
         if resume:
-            previous = TurnResult(False, 1, session_id="prior", started_attempt_ids=(ticket.attempt_id,))
-            with patch.object(self.runner, "run_turn", return_value=previous):
-                self.job(ticket.lease_id)
+            self._finish_first_round()
         release = asyncio.Event()
         detach = Pool._detach_turn
         control = Pool._turn_control
@@ -376,6 +425,7 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
             finally:
                 self.socket_loop.loop.call_soon_threadsafe(release.set)
         item = self.item()
+        self.assertFalse(list((self.config / "turn-starts").glob("*.json")))
         self.assertEqual(item["attempts_used"], 1 if resume else 0)
         self.assertEqual(item["rounds"][-1]["attempt_states"], {row["attempt_id"]: "unused"})
         if resume:

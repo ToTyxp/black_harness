@@ -14,8 +14,17 @@ from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._admission import StoppedTurn, UnstartedTurn
 from ._defaults import POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
-from ._stops import read_stop, record_stop, remove_start
+from ._stops import read_stop, record_detaching_unstarted, record_stop, remove_start
 from .turn import Turn
+
+
+def _unstarted(turn: Turn) -> UnstartedTurn | None:
+    if (turn.turn_id or turn.start_unknown or not turn.attempt_id or turn.attempt_id in turn.started_attempt_ids
+            or not turn.request.get("request_id") or not turn.request.get("lease_id")):
+        return None
+    identity = AttemptIdentity(turn.request["request_id"], turn.attempt_id,
+                               turn.request["lease_id"], turn.request["generation"])
+    return UnstartedTurn(identity, turn.pool_instance_id)
 
 
 def _cleanup_turn_tmp(temporary: Path | None, stopped: bool, result: dict | None) -> None:
@@ -74,12 +83,8 @@ class PoolTurnSupervisor:
 
     def _settled(self, turn, temporary, stopped, result=None):
         try:
-            if (stopped and not turn.turn_id and not turn.start_unknown and turn.attempt_id
-                    and turn.attempt_id not in turn.started_attempt_ids
-                    and turn.request.get("request_id") and turn.request.get("lease_id")):
-                identity = AttemptIdentity(turn.request["request_id"], turn.attempt_id,
-                                           turn.request["lease_id"], turn.request["generation"])
-                self._persist_unstarted(UnstartedTurn(identity, turn.pool_instance_id))
+            if stopped and (entry := _unstarted(turn)):
+                self._persist_unstarted(entry)
             elif stopped and (turn.turn_id or turn.prepared):
                 self._record_stop(turn)
         except OSError:
@@ -97,6 +102,25 @@ class PoolTurnSupervisor:
             self.last_turn_finished = time.monotonic()
             self.changed.set()
 
+    def _retain_detached(self, turn, cleanup, ready, temporary, result):
+        self.detaching[turn] = Detached(cleanup, ready, temporary, time.monotonic())
+        cleanup.add_done_callback(lambda _: self.changed.set())
+        self._check_pressure()
+        self.changed.set()
+        if temporary and result is not None:
+            result["metrics"]["turn_tmp_retained"] = True
+        # A dispatched start already owns its receipt, even if its reply is still in flight.
+        if turn.prepared is not None or turn.start_call is not None or not (entry := _unstarted(turn)):
+            return
+        try:
+            record_detaching_unstarted(self.config, entry.identity, entry.pool_instance_id, turn.rpc.process.pid)
+        except OSError:
+            logging.exception("Cannot persist detaching attempt %s", turn.attempt_id)
+            self._begin_draining()
+            if result is not None:
+                # Without durable evidence a client must remain eligible for the authorized absence fence.
+                result.update(pool_instance_id=None, start_unknown=True)
+
     async def _finalize_turn_execution(self, turn, task, replies, key, temporary, result, ready):
         deadline = time.monotonic() + DETACH_TIMEOUT_SEC
         for pending in (task, replies):
@@ -111,17 +135,12 @@ class PoolTurnSupervisor:
                 self._stop_app()
                 await asyncio.wait((self._app_shutdown,), timeout=max(0, deadline - time.monotonic()))
                 stopped = self._app_shutdown.done() and self._app_shutdown.result()
+            if result is not None:
+                _update_turn_result(turn, result, stopped, key)
             if stopped:
                 self._settled(turn, temporary, True, result)
             else:
-                self.detaching[turn] = Detached(cleanup, ready, temporary, time.monotonic())
-                cleanup.add_done_callback(lambda _: self.changed.set())
-                self._check_pressure()
-                self.changed.set()
-                if temporary and result is not None:
-                    result["metrics"]["turn_tmp_retained"] = True
-            if result is not None:
-                _update_turn_result(turn, result, stopped, key)
+                self._retain_detached(turn, cleanup, ready, temporary, result)
         finally:
             turn.detached.set()
 

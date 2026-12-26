@@ -96,6 +96,8 @@ class StopTests(LiveRunnerTestBase):
         binding = PoolBinding("pool", "thread", "real", "lease", 1)
         _stops.record_start(self.config, "req", "attempt", binding, os.getpid())
         with self.assertRaises(OSError):
+            _stops.record_detaching_unstarted(self.config, identity, "pool", os.getpid())
+        with self.assertRaises(OSError):
             _stops.record_unstarted(self.config, identity, "pool")
         self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
         _stops.record_stop(self.config, "req", "attempt", binding)
@@ -103,6 +105,69 @@ class StopTests(LiveRunnerTestBase):
             _stops.record_unstarted(self.config, identity, "pool")
         proof = self.runner.recorded_stop("req", "attempt", "lease", 1, "pool", "thread", "real")
         self.assertEqual((proof.confirmed, proof.reason), (True, "stopped"))
+
+    def test_detaching_unstarted_requires_exact_evidence_and_original_pool_release(self):
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        binding = PoolBinding("pool", lease_id="lease", generation=1)
+        _stops.record_detaching_unstarted(self.config, identity, "pool", 123)
+        path, = (self.config / "turn-starts").glob("*.json")
+        original = json.loads(path.read_bytes())
+
+        def proof(expected=binding, released=True):
+            return _stops.read_stop(self.config, "req", "attempt", expected,
+                                    lambda pool: released and pool == "pool")
+
+        self.assertTrue(_stops.has_record(self.config, identity))
+        self.assertFalse(self.runner.fence_offline_unstarted(identity).confirmed)
+        for alive in (os.getpid(), 123):
+            with patch.object(_stops, "_exited", side_effect=lambda pid: pid != alive):
+                self.assertFalse(proof().confirmed)
+        with patch.object(_stops, "_exited", return_value=True):
+            self.assertFalse(proof(released=False).confirmed)
+            self.assertTrue(proof().proves_unstarted(identity))
+            for bad in (replace(binding, pool_instance_id="other"), replace(binding, thread_id="prior"),
+                        replace(binding, turn_id="real")):
+                self.assertFalse(proof(bad).confirmed)
+            for key, value in (("request_id", "other"), ("attempt_id", "other"), ("lease_id", "other"),
+                               ("generation", True), ("pool_instance_id", "other"), ("not_started", 1),
+                               ("pool_pid", False), ("app_pid", 0), ("turn_id", "pending-1"), ("thread_id", None)):
+                path.write_text(json.dumps({**original, key: value}))
+                self.assertFalse(proof().confirmed, key)
+            path.write_text(json.dumps(original))
+            self.assertFalse(_stops.covered_starts(self.config, apply=True))
+            self.assertTrue(path.exists())
+        _stops.record_unstarted(self.config, identity, "pool")
+        self.assertTrue(proof(released=False).proves_unstarted(identity))
+        stop, = (self.config / "turn-stops").glob("*.json")
+        stop.write_bytes(b"{}")
+        with patch.object(_stops, "_exited", return_value=True):
+            self.assertFalse(proof().confirmed)
+
+    def test_failed_provisional_write_withholds_pool_binding_until_settlement(self):
+        send = InProcessAppServer.send
+        write = _stops.write_private
+
+        def stall(app, message):
+            if message.get("method") not in ("thread/resume", "thread/turns/list"):
+                return send(app, message)
+
+        def persist(path, data):
+            if path.parent.name == "turn-starts":
+                raise OSError("cannot persist provisional evidence")
+            write(path, data)
+
+        request = replace(self.request, session_id="prior", lease_id="lease", generation=1,
+                          budget=BudgetEnvelope(attempt_id="attempt"))
+        with (patch.object(InProcessAppServer, "send", stall), patch.object(_stops, "write_private", persist),
+              patch("boxes.codex_runner.turn.APP_RPC_TIMEOUT_SEC", 0.05),
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05), self.assertLogs(level="ERROR")):
+            result = self.runner.run_turn(request, request_id="req")
+            self.assertTrue(result.stop_unconfirmed and result.start_unknown)
+            self.assertFalse(result.can_retry_salvage or result.started_attempt_ids)
+            self.assertIsNone(result.pool_instance_id)
+            self.assertTrue(self.runner.drain_pool(5))
+        proof = self.runner.recorded_stop("req", "attempt", "lease", 1, None, None, None)
+        self.assertTrue(proof.proves_unstarted(AttemptIdentity("req", "attempt", "lease", 1)))
 
     def test_confirmed_stop_removes_readonly_module_cache(self):
         created = []
@@ -219,12 +284,19 @@ class StopTests(LiveRunnerTestBase):
             os.close(pool_fd)
             os.close(app_fd)
             publish(self.config, "old", app.pid)
+            identity = AttemptIdentity("req", "attempt", "lease", 1)
+            with patch.object(os, "getpid", return_value=daemon.pid):
+                _stops.record_detaching_unstarted(self.config, identity, "old", app.pid)
+            args = ("req", "attempt", "lease", 1, "old", None, None)
+            self.assertFalse(self.runner.recorded_stop(*args).confirmed)
             daemon.kill()
             daemon.wait(timeout=5)
             self.assertFalse(released(self.config))
+            self.assertFalse(self.runner.recorded_stop(*args).confirmed)
             self.assertTrue(self.runner.drain_pool(5))
             self.assertEqual(app.wait(timeout=5), -signal.SIGTERM)
             self.assertTrue(released(self.config))
+            self.assertTrue(self.runner.recorded_stop(*args).proves_unstarted(identity))
 
     def test_held_lock_requires_matching_group_and_release(self):
         self.config.mkdir(mode=0o700)
