@@ -7,10 +7,12 @@ from pathlib import Path
 from threading import Event
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from boxes.codex_runner._client_session import ClientSession, _StartReport
-from boxes.codex_runner.app_server import RpcRejected
+from boxes.codex_runner._frames import Envelope
+from boxes.codex_runner.app_server import AppServer, RpcError, RpcRejected
+from boxes.codex_runner.wire import MESSAGE_LIMIT, PoolProtocolError, encode
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
@@ -19,6 +21,118 @@ from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxReque
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, InProcessAppServer, LiveRunnerTestBase, sandbox_policy, thread_response,
 )
+
+
+class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.app = AppServer()
+        self.stdout = asyncio.StreamReader(limit=MESSAGE_LIMIT - 1)
+        self.app.process = Mock(stdout=self.stdout)
+        self.app.send = Mock()
+        self.app.drain = AsyncMock()
+        self.app.reader = asyncio.create_task(self.app.read())
+        policy = sandbox_policy(TurnSandboxRequest("exec", "readonly", "/", "/", profile_name="test"))
+        self.approve = AsyncMock(return_value=({"decision": "accept"}, True, ""))
+        self.turn = Turn(self.app, dict(sandbox_policy=policy.to_dict(), cwd="/", repo="/", role="exec",
+                                       sandbox="readonly", session_id="s", prompt=""), self.approve)
+        self.turn.turn_id = "t"
+        self.turn.deadline = float("inf")
+        self.app.routes["s"] = self.turn.route
+        self.turn.route.started("s", "t")
+        self.params = dict(threadId="s", turnId="t", itemId="i")
+
+    async def asyncTearDown(self):
+        self.stdout.feed_eof()
+        await self.app.reader
+
+    async def oversized(self, suffix):
+        self.stdout.feed_data(b'{"body":"')
+        for _ in range(MESSAGE_LIMIT // 65536):
+            self.stdout.feed_data(b"x" * 65536)
+        await asyncio.sleep(0)
+        self.stdout.feed_data(b'\\"}[]\\\\",'+ suffix + b'}\n')
+
+    async def test_oversized_response_approval_and_completion_preserve_sibling(self):
+        failed = asyncio.create_task(self.app.call("one", {}))
+        sibling = asyncio.create_task(self.app.call("two", {}))
+        await asyncio.sleep(0)
+        await self.oversized(b'"result":{},"id":1')
+        self.stdout.feed_data(encode({"id": 2, "result": {"ok": True}}))
+        with self.assertRaisesRegex(RpcError, "Oversized"):
+            await failed
+        self.assertEqual(await sibling, {"ok": True})
+        self.turn.final = "answer"
+        await self.oversized(b'"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"s"}')
+        await self.oversized(b'"method":"item/completed","params":{"threadId":"s","turnId":"t",'
+                             b'"item":{"id":"cmd","type":"commandExecution","exitCode":0}}')
+        await self.oversized(b'"params":{"turn":{"items":[{"id":"wrong"}],"id":"t","status":"completed"},'
+                             b'"threadId":"s"},"method":"turn/completed"')
+        result = await asyncio.wait_for(self.turn.events(), 2)
+        self.assertEqual((result["status"], result["final"]), (0, "answer"))
+        self.assertEqual(result["metrics"]["approval_red"], 1)
+        self.assertEqual(result["metrics"]["last_denial_rule"], "guard:rpc.oversized_request")
+        self.assertEqual(result["metrics"]["step_count"], 1)
+        self.app.send.assert_called_with({"id": 7, "result": {"decision": "decline"}})
+        self.approve.assert_not_called()
+        self.assertIn(("s", "t"), self.turn.route.completed)
+        self.assertFalse(self.app.reader.done())
+
+    async def test_unknown_request_bypasses_route_and_unknown_status_is_not_stop_evidence(self):
+        self.app.dispatch(dict(id=1, method="unsupported", params=self.params))
+        self.assertEqual(self.app.send.call_args.args[0]["error"]["code"], -32601)
+        self.assertTrue(self.turn.route.queue.empty())
+        self.app.dispatch(dict(method="turn/completed", params=dict(threadId="s", turn=dict(id="t", status="new"))))
+        with self.assertRaises(RpcError):
+            await self.turn.events()
+        self.assertNotIn(("s", "t"), self.turn.route.completed)
+
+    async def test_pathless_approval_uses_only_latest_matching_valid_snapshot(self):
+        def change(path):
+            return dict(path=path, kind=dict(type="update", move_path="target"), diff="private")
+
+        def approve(**fields):
+            self.app.dispatch(dict(id=1, method=APPROVALS[1], params={**self.params, **fields}))
+
+        def patch_update(changes, oversized=False):
+            self.app.dispatch(dict(method="item/fileChange/patchUpdated", _oversized=oversized,
+                                   params=dict(self.params, changes=changes)))
+
+        item = dict(type="fileChange", id="i", changes=[change("first")])
+        self.app.dispatch(dict(method="item/started", params=dict(self.params, item=item)))
+        approve()
+        patch_update([change("next")])
+        approve()
+        approve(itemId="other")
+        approve(changes=[])
+        patch_update([change("ok"), {}])
+        approve()
+        patch_update([change("next")])
+        patch_update([], oversized=True)
+        approve()
+        patch_update([change("next")])
+        self.app.dispatch(dict(method="item/completed", params=dict(self.params, item=item)))
+        approve()
+        self.app.dispatch(dict(method="turn/completed", params=dict(threadId="s", turn=dict(id="t", status="completed"))))
+        await self.turn.events()
+        calls = [args.args[1] for args in self.approve.await_args_list]
+        self.assertEqual([params["changes"][0]["path"] for params in calls[:2]], ["first", "next"])
+        self.assertEqual(calls[1]["changes"][0]["kind"]["move_path"], "target")
+        self.assertNotIn("diff", calls[1]["changes"][0])
+        self.assertEqual([params.get("changes") for params in calls[2:]], [None, [], None, None, None])
+
+    def test_split_escapes_and_malformed_oversized_json(self):
+        envelope = Envelope()
+        raw = b'{"method":"test\\u002fmsg","params":{"item":{"receiverThreadIds":["a","b"]}}}'
+        for byte in raw:
+            envelope.feed(bytes([byte]))
+        msg = envelope.finish()
+        self.assertEqual(msg["method"], "test/msg")
+        self.assertEqual(msg["params"]["item"]["receiverThreadIds"], ["a", "b"])
+        for raw in (b'{"method":"bad\\q"}', b'{"a":1,}', b'{"a":[}', b'{"a":"partial', b'{"a":01}'):
+            with self.subTest(raw=raw), self.assertRaises((ValueError, PoolProtocolError)):
+                envelope = Envelope()
+                envelope.feed(raw)
+                envelope.finish()
 
 
 class RunnerTurnTests(LiveRunnerTestBase):
@@ -312,7 +426,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
                 result = self.runner.run_turn(replace(self.request, sandbox=sandbox, role=role, multi_agent=enabled))
                 self.assertTrue(result.ok, result)
         self.assertEqual([entry["config"]["features"] for entry in self.log("thread/start")],
-                         [{"multi_agent": enabled} for enabled in (True, False, True, False, False)])
+                         [{"multi_agent": enabled, "multi_agent_v2": enabled} for enabled in (True, False, True, False, False)])
 
     def test_stream_breaker_and_partial_interruptions(self):
         for status in ("interrupted", "turn_aborted"):
@@ -426,7 +540,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
         })
         self.assertEqual({entry["threadId"] for entry in self.log("thread/unsubscribe")},
                          {"resume", f"child-{turn}", f"other-{turn}", f"done-{turn}"})
-        self.assertEqual(self.log("thread/resume")[0]["config"]["features"], {"multi_agent": True})
+        self.assertEqual(self.log("thread/resume")[0]["config"]["features"], {"multi_agent": True, "multi_agent_v2": True})
 
     def test_completed_parent_detaches_active_children_and_reports_step_telemetry(self) -> None:
         result = self.runner.run_turn(replace(self.request, prompt="Parent completed", multi_agent=True, sandbox="cow"))

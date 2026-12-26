@@ -2,13 +2,15 @@
 
 import asyncio
 from dataclasses import dataclass, field
+import logging
 import math
 import time
 
+from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding, StopConfirmation
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
-from ._stops import record_unstarted
+from ._stops import has_record, read_stop, record_unstarted
 from .turn import Turn
 from .wire import valid_lease
 
@@ -26,11 +28,11 @@ class PendingTurn:
     cwd: str
     turn_tmp: str | None
     identity: AttemptIdentity | None = None
-    revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    revoked: asyncio.Future = field(default_factory=asyncio.Future)
 
     @property
     def withdrawn(self) -> bool:
-        return self.revoked.is_set()
+        return self.revoked.done()
 
 
 def budget_deadline_expired(budget: BudgetEnvelope | None, *, now: float | None = None) -> bool:
@@ -44,15 +46,24 @@ def budget_deadline_expired(budget: BudgetEnvelope | None, *, now: float | None 
 class PoolAdmission:
     """Manage reservations and stop evidence for pool turns."""
 
-    def stop(self) -> None:
+    def stop(self, reason="pool_draining") -> None:
         self.stopping = True
-        self._wake_waiters()
-
-    def _wake_waiters(self) -> None:
         self.changed.set()
-        for ready in (*self._waiting, *self._catalog_waiters):
-            if not ready.done():
-                ready.set_result(None)
+        for pending in tuple(self.pending):
+            if not pending.withdrawn:
+                try:
+                    self._withdraw(pending, reason)
+                except OSError:
+                    logging.exception("Cannot persist pending withdrawal")
+
+    def _watch_reader(self):
+        if self.app.reader is not self._watched_reader:
+            self._watched_reader = self.app.reader
+            self.app.reader.add_done_callback(self._reader_closed)
+
+    def _reader_closed(self, reader):
+        if self.phase == "OPEN" and reader is self.app.reader:
+            self.stop("app_server_error")
 
     def _admit_waiters(self) -> None:
         # Reserve before waking so concurrent releases cannot grant the same slot twice.
@@ -75,35 +86,38 @@ class PoolAdmission:
         self._admit_waiters()
 
     def _stop_app(self) -> None:
-        self.stop()
+        self.stop("app_server_error")
         for turn in self.turns:
-            turn.pool_exited = turn.start_unknown = True
+            turn.pool_exited = True
+            if turn.start_call is not None:
+                turn.start_unknown = True
             turn.route.completion.set()
         if self._app_shutdown is None:
             self._app_shutdown = asyncio.create_task(self.app.close())
 
-    def _withdraw(self, pending: PendingTurn) -> StopConfirmation:
+    def _withdraw(self, pending: PendingTurn, reason="turn_cancelled") -> StopConfirmation:
         # A grant may already be ready while its owner is still waiting to resume.
         # Fence both paths before writing evidence, even if the write fails.
-        pending.revoked.set()
+        pending.revoked.set_result(reason)
         self._release_slot(pending.ready)
-        if not pending.ready.done():
-            pending.ready.set_result(None)
         if pending.identity is None:
             return StopConfirmation(False, "binding_unknown")
         return record_unstarted(self.config, pending.identity, self.pool_instance_id)
 
     def _pending_result(self, pending: PendingTurn, replies: asyncio.Task) -> dict | None:
-        if not (pending.withdrawn or replies.done() or self.app.reader.done()
-                or self.stopping or self.phase != "OPEN"):
-            return None
-        cancelled = pending.withdrawn or replies.done()
         if not pending.withdrawn:
-            self._withdraw(pending)
-        reason = "app_server_error" if self.app.reader.done() else "pool_draining"
-        return dict(status=130 if cancelled else TEMP_FAILURE_EXIT_CODE,
-                    reason="turn_cancelled" if cancelled else reason, started_attempt_ids=[],
-                    pool_instance_id=self.pool_instance_id, start_unknown=False)
+            if replies.done():
+                self._withdraw(pending)
+            elif self.stopping:
+                self._withdraw(pending, "pool_draining")
+            elif self.phase == "OPEN" and self.app.reader.done():
+                self._withdraw(pending, "app_server_error")
+            else:
+                return None
+        reason = pending.revoked.result()
+        return dict(status=130 if reason == "turn_cancelled" else TEMP_FAILURE_EXIT_CODE,
+                    reason=reason, started_attempt_ids=[], pool_instance_id=self.pool_instance_id,
+                    start_unknown=False)
 
     def _interrupt_pending(self, request: dict, entry: PendingTurn) -> StopConfirmation:
         if (request["action"] != "interrupt" or not entry.identity or entry.withdrawn
@@ -115,33 +129,65 @@ class PoolAdmission:
 
     async def _turn_control(self, request: dict) -> StopConfirmation:
         lease, generation = request.get("lease_id"), request.get("generation")
-        if request.get("pool_instance_id") != self.pool_instance_id or not valid_lease(lease, generation):
-            return StopConfirmation(False, "binding_mismatch")
+        pool = request.get("pool_instance_id")
+        interrupt = request["action"] == "interrupt"
+        supplied = request.get("request_id"), request.get("attempt_id")
+        unbound = request.get("thread_id") is None and request.get("turn_id") is None
+        mismatch = StopConfirmation(False, "binding_mismatch")
+        unknown = StopConfirmation(False, "binding_unknown")
+        if not valid_lease(lease, generation):
+            return mismatch
         key = (lease, generation)
+        identity = None
+        if "request_id" in request or "attempt_id" in request:
+            try:
+                identity = AttemptIdentity(*supplied, *key)
+            except ValueError:
+                return mismatch
+        if pool is None and not (interrupt and identity and unbound):
+            return mismatch
         entry = self.bindings.get(key)
-        if isinstance(entry, PendingTurn):
-            return self._interrupt_pending(request, entry)
-        if isinstance(entry, Turn):
-            binding = entry.binding()
-            identity = entry.request.get("request_id"), entry.attempt_id
-        elif isinstance(entry, StoppedTurn):
+        if isinstance(entry, StoppedTurn):
             binding = entry.binding
-            identity = entry.request_id, entry.attempt_id
+            if pool != binding.pool_instance_id or identity and supplied != (entry.request_id, entry.attempt_id):
+                return mismatch
+        elif pool not in (None, self.pool_instance_id):
+            return mismatch
+        elif isinstance(entry, PendingTurn):
+            return self._interrupt_pending(request, entry)
+        elif isinstance(entry, Turn):
+            binding = entry.binding()
+            if identity and supplied != (entry.request.get("request_id"), entry.attempt_id):
+                return mismatch
         else:
-            return StopConfirmation(False, "binding_unknown")
-        if "request_id" in request and (request["request_id"], request.get("attempt_id")) != identity:
-            return StopConfirmation(False, "binding_mismatch")
-        if not binding or not binding.thread_id or not binding.turn_id:
-            return StopConfirmation(False, "binding_unknown")
+            # No await between checking admission and fencing a late dispatch.
+            if (interrupt and identity and unbound and request.get("allow_unstarted_fence") is True
+                    and not has_record(self.config, identity)):
+                return record_unstarted(self.config, identity, self.pool_instance_id)
+            return unknown
         if (request.get("thread_id") not in (None, binding.thread_id)
                 or request.get("turn_id") not in (None, binding.turn_id)):
-            return StopConfirmation(False, "binding_mismatch")
-        if isinstance(entry, Turn) and request["action"] == "interrupt" and not entry.pool_exited:
-            # Use the same detach path as a disconnected owner, including child turns.
+            return mismatch
+        if isinstance(entry, Turn) and interrupt:
+            if not binding.turn_id and not (identity and unbound):
+                return unknown
             task = self.turns[entry]
             if not task.cancelling():
                 task.cancel()
-            await entry.detached.wait()
-        confirmed = self.bindings.get(key) == StoppedTurn(binding, *identity)
+            try:
+                await asyncio.wait_for(entry.final_settled.wait(), DETACH_TIMEOUT_SEC)
+            except TimeoutError:
+                return StopConfirmation(False, "stop_unconfirmed")
+            binding = entry.binding()
+            if identity and (not binding.turn_id or key not in self.bindings):
+                expected = binding if binding.turn_id else PoolBinding(
+                    binding.pool_instance_id, lease_id=lease, generation=generation,
+                )
+                return read_stop(self.config, *supplied, expected, lambda _: False)
+        if not binding.thread_id or not binding.turn_id:
+            return unknown
+        receipt = self.bindings.get(key)
+        confirmed = (isinstance(receipt, StoppedTurn) and receipt.binding == binding
+                     and (not identity or supplied == (receipt.request_id, receipt.attempt_id)))
         return StopConfirmation(confirmed, "stopped" if confirmed else "stop_unconfirmed",
-                                self.pool_instance_id, binding.thread_id, binding.turn_id)
+                                binding.pool_instance_id, binding.thread_id, binding.turn_id)

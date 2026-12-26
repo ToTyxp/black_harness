@@ -1,8 +1,7 @@
 """Model tier decoding and the pool's catalog cache."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
-from pathlib import Path
+from collections.abc import Awaitable, Callable
 import time
 
 from contracts.policies.model_policy import MODEL_CATALOG_TIMEOUT_SEC
@@ -11,9 +10,8 @@ from contracts.ports.runner_contract import (
     SERVICE_TIER_FALLBACK_TTL_SEC,
 )
 
-from ._defaults import MODEL_CATALOG_MAX_PAGES, MODEL_CATALOG_PAGE_SIZE, MODEL_CATALOG_RETRY_RESERVE_SEC
+from ._defaults import MODEL_CATALOG_MAX_PAGES, MODEL_CATALOG_PAGE_SIZE
 from .app_server import AppServer, RpcRejected
-from .home import MODELS_CACHE_FILE
 from .model_tiers import PREFERRED_TIER, model_tiers, supports_tier
 
 
@@ -40,9 +38,9 @@ def parse_model_catalog(entries: object) -> tuple[dict[str, frozenset[str]], str
             continue
         if entry.get("isDefault") is True and default_model is None:
             default_model = names[0]
-        if supported := model_tiers(entry):
-            for name in names:
-                tiers_by_model[name] = supported
+        supported = model_tiers(entry)
+        for name in names:
+            tiers_by_model[name] = supported
     return tiers_by_model, default_model
 
 
@@ -50,15 +48,13 @@ class PoolCatalog:
     """Catalog state and refresh policy for a pool's current app-server and native home."""
 
     app: AppServer
-    home: Path | None
     default_model: str | None
 
-    def __init__(self, offline_retry_delay_sec: float) -> None:
+    def __init__(self) -> None:
         self.catalog_default_model = None
         self.model_tiers: dict[str, frozenset[str]] = {}
         self.unsupported_tiers: dict[str, dict[str, float]] = {}
         self.catalog_timeout_sec = MODEL_CATALOG_TIMEOUT_SEC
-        self.catalog_offline_retry_delay_sec = offline_retry_delay_sec
         self.catalog_retry_cooldown_sec = MODEL_CATALOG_RETRY_COOLDOWN_SEC
         self.catalog_refresh_ttl_sec = MODEL_CATALOG_REFRESH_TTL_SEC
         self.fallback_ttl_sec = SERVICE_TIER_FALLBACK_TTL_SEC
@@ -66,7 +62,6 @@ class PoolCatalog:
         self._catalog_refresh_task: asyncio.Task[None] | None = None
         self._catalog_loaded = False
         self._catalog_loaded_at = 0.0
-        self._catalog_cold_retry_done = False
         self._catalog_unsupported = False
         self._last_catalog_attempt = 0.0
 
@@ -107,24 +102,12 @@ class PoolCatalog:
             return False
         return (current - self._catalog_loaded_at) >= self.catalog_refresh_ttl_sec
 
-    def _is_offline_bundled_fallback(
-        self,
-        merged: Mapping[str, frozenset[str]],
-        effective_model: str | None = None,
-    ) -> bool:
-        """Return whether model/list likely served Codex's offline bundled table without writing models_cache.json."""
-        if self.home is None or (self.home / MODELS_CACHE_FILE).is_file():
-            return False
-        target = effective_model or self.default_model or self.catalog_default_model
-        if target:
-            return not supports_tier(merged.get(target, ()), PREFERRED_TIER)
-        return not any(supports_tier(tiers, PREFERRED_TIER) for tiers in merged.values())
-
     async def _fetch_model_catalog(
         self,
         deadline: float,
     ) -> tuple[dict[str, frozenset[str]], str | None, bool]:
         cursor = None
+        seen = set()
         merged: dict[str, frozenset[str]] = {}
         default_model = None
         complete = True
@@ -146,14 +129,23 @@ class PoolCatalog:
             except OSError:
                 complete = False
                 break
-            page_tiers, page_default = parse_model_catalog(response.get("data"))
+            if not isinstance(response.get("data"), list):
+                complete = False
+                break
+            page_tiers, page_default = parse_model_catalog(response["data"])
             merged.update(page_tiers)
             if default_model is None and page_default is not None:
                 default_model = page_default
             next_cursor = response.get("nextCursor")
-            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            if next_cursor is None:
                 break
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen:
+                complete = False
+                break
+            seen.add(next_cursor)
             cursor = next_cursor
+        else:
+            complete = False
         return merged, default_model, complete
 
     async def _ensure_model_catalog(
@@ -183,31 +175,10 @@ class PoolCatalog:
             now = time.monotonic()
             if not self._catalog_needs_refresh(effective_model, now=now):
                 return
-            if self._catalog_loaded and self.home is not None:
-                (self.home / MODELS_CACHE_FILE).unlink(missing_ok=True)
             self._last_catalog_attempt = now
             deadline = now + self.catalog_timeout_sec
             merged, default_model, complete = await self._fetch_model_catalog(deadline)
-            if (
-                complete
-                and merged
-                and not self._catalog_loaded
-                and not self._catalog_cold_retry_done
-                and self._is_offline_bundled_fallback(merged, effective_model or default_model)
-            ):
-                self._catalog_cold_retry_done = True
-                remaining = deadline - time.monotonic()
-                if remaining > MODEL_CATALOG_RETRY_RESERVE_SEC:
-                    delay = min(self.catalog_offline_retry_delay_sec, remaining - MODEL_CATALOG_RETRY_RESERVE_SEC)
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    retry_merged, retry_default, retry_complete = await self._fetch_model_catalog(deadline)
-                    if retry_merged:
-                        merged = retry_merged
-                        if retry_default is not None:
-                            default_model = retry_default
-                        complete = retry_complete
-            if merged:
+            if complete and merged:
                 self.model_tiers = merged
                 # Clear transient cold-start fallback entries once catalog confirms capability.
                 for model_key, supported in merged.items():
@@ -217,9 +188,6 @@ class PoolCatalog:
                                 self.unsupported_tiers[model_key].pop(tier, None)
                         if not self.unsupported_tiers[model_key]:
                             self.unsupported_tiers.pop(model_key, None)
-                offline_fallback = self._is_offline_bundled_fallback(merged, effective_model or default_model)
-                if complete and not offline_fallback:
-                    self._catalog_loaded = True
-                    self._catalog_loaded_at = time.monotonic()
-            if default_model is not None:
+                self._catalog_loaded = True
+                self._catalog_loaded_at = time.monotonic()
                 self.catalog_default_model = default_model

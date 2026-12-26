@@ -21,7 +21,6 @@ from contracts.primitives.runtime_env import (
 from vocab import APPROVAL_POLICY_FILENAME, BbxError, TEMP_FAILURE_EXIT_CODE
 
 from ._defaults import PROXY_CONNECT_TIMEOUT_SEC
-from .model_tiers import PREFERRED_TIER, model_tiers, supports_tier
 
 
 ProxyCheck = Callable[[str, int, int], None]
@@ -182,6 +181,11 @@ def pool_denied_paths(config: Path, host_paths: frozenset[str]) -> tuple[str, ..
     return tuple(sorted(denied))
 
 
+def _skill_paths(home: Path) -> list[str]:
+    return sorted(str(skill) for root in (expand_host_path("~/.agents/skills"), home / "skills")
+                  for skill in root.rglob("SKILL.md") if skill.is_file())
+
+
 def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
     source = resolve_codex_home()
     native = _load_native_defaults(source) if source != config / "codex-home" else {}
@@ -194,45 +198,22 @@ def native_config_digest(config: Path, denied_paths: tuple[str, ...]) -> str:
             approval = file_digest(stream, "sha256").hexdigest()
     pool = get_pool_policy()
     payload = dumps_bytes_strict(
-        [str(source), native, denied_paths, approval, (pool.max_threads, pool.max_depth)], sort_keys=True,
+        [str(source), native, denied_paths, approval, (pool.max_threads, pool.max_depth),
+         _skill_paths(config / "codex-home")], sort_keys=True,
     )
     return sha256(payload).hexdigest()
 
 
-def models_cache_supports_preferred_tier(
-    cache_path: Path,
-    model: str | None = None,
-    preferred: str | None = None,
-) -> bool:
-    """Return whether the native cache confirms the preferred speed tier for the target model."""
-    target_tier = (PREFERRED_TIER if preferred is None else preferred).strip().lower()
-    if not target_tier or not cache_path.is_file():
-        return False
+def _prune_invalid_cache(home: Path) -> None:
+    path = home / MODELS_CACHE_FILE
     try:
-        raw = loads_strict(cache_path.read_bytes())
-    except (OSError, ValueError):
-        return False
-    models = raw.get("models") if isinstance(raw, dict) else None
-    if not isinstance(models, list):
-        return False
-    for entry in models:
-        if not isinstance(entry, dict):
-            continue
-        names = {
-            value.strip()
-            for key in ("slug", "id", "model")
-            if isinstance(value := entry.get(key), str) and value.strip()
-        }
-        if (not model or model in names) and supports_tier(model_tiers(entry, cached=True), target_tier):
-            return True
-    return False
-
-
-def _prune_degraded_models_cache(home: Path, model: str | None) -> None:
-    """Keep a healthy models_cache.json across restarts, but remove corrupt or degraded caches."""
-    cache_path = home / MODELS_CACHE_FILE
-    if cache_path.exists() and not models_cache_supports_preferred_tier(cache_path, model):
-        cache_path.unlink(missing_ok=True)
+        data = loads_strict(path.read_bytes())
+    except FileNotFoundError:
+        return
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        path.unlink(missing_ok=True)
 
 
 def _covers_any(candidate: Path, targets: tuple[Path, ...]) -> bool:
@@ -275,6 +256,7 @@ def prepare_home(
         'default_permissions = "bbx_readonly"',
         'cli_auth_credentials_store = "file"',
         'web_search = "disabled"',
+        "check_for_update_on_startup = false",
     ]
     for key in _INHERITED_SCALAR_KEYS:
         if key in native:
@@ -290,7 +272,14 @@ def prepare_home(
         f"max_depth = {pool.max_depth}",
         "[analytics]",
         "enabled = false",
+        "[feedback]",
+        "enabled = false",
         "[features]",
+        "hooks = false",
+        "unbounded_connection_retries = false",
+        "daemon_updates = false",
+        "in_app_updates = false",
+        "external_agent_memory_import = false",
         "system_proxy_fallback = false",
         "plugins = false",
         "remote_plugin = false",
@@ -308,12 +297,10 @@ def prepare_home(
     lines.append('":root" = "read"')
     for path in sorted(denied_set):
         lines.append(f'{dumps_strict(path, ensure_ascii=False)} = "none"')
-    for root in (expand_host_path("~/.agents/skills"), home / "skills"):
-        for skill in sorted(root.rglob("SKILL.md")):
-            if skill.is_file():
-                lines.extend(["[[skills.config]]", f"path = {_toml_value(str(skill))}", "enabled = false"])
+    for skill in _skill_paths(home):
+        lines.extend(["[[skills.config]]", f"path = {_toml_value(skill)}", "enabled = false"])
     write_private(home / "config.toml", ("\n".join(lines) + "\n").encode("utf-8"))
-    _prune_degraded_models_cache(home, inherited_model(home))
+    _prune_invalid_cache(home)
     return home
 
 

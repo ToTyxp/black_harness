@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import time
 
-from contracts.ports.guard_contract import TurnSandboxPolicy
+from contracts.ports.guard_contract import RPC_FILE_CHANGE_APPROVAL, TurnSandboxPolicy
 from contracts.policies.model_policy import (
     DEFAULT_SERVICE_TIER_PREFERENCE, IDLE_TIMEOUT_SEC, OVERTIME_IDLE_TIMEOUT_SEC,
     WORKER_REASONING_EFFORTS, resolve_turn_timeouts,
@@ -22,6 +22,7 @@ from contracts.primitives.text_budget import clip_utf8
 from vocab import BbxError, parse_branch_ref, parse_run_id, parse_slice_id, short_branch_name
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
+from ._defaults import APP_RPC_TIMEOUT_SEC
 from ._settings import DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS as DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS
 from ._settings import SandboxMismatch, _check_security, _thread_params
 from ._detach import detach
@@ -105,6 +106,8 @@ class Turn:
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
         self.detached = asyncio.Event()
+        self.final_settled = asyncio.Event()
+        self.file_changes = {}
         self.budget = BudgetEnvelope(**request["budget"]) if request.get("budget") is not None else None
         self.reserve_attempt = reserve_attempt
         self.confirm_start = confirm_start
@@ -221,7 +224,10 @@ class Turn:
         )
         self.start_unknown = self.budget is not None
         try:
-            response = await asyncio.shield(self.start_call)
+            response = await asyncio.wait_for(asyncio.shield(self.start_call), APP_RPC_TIMEOUT_SEC)
+        except TimeoutError:
+            self.start_unknown = True
+            raise
         except RpcRejected:
             self.start_unknown = False
             raise
@@ -337,6 +343,7 @@ class Turn:
                 try:
                     return await self._run_with_tiers()
                 finally:
+                    self.file_changes.clear()
                     if boundary:
                         boundary.cancel()
         except BudgetRejected as exc:
@@ -388,6 +395,7 @@ class Turn:
                 if not self.turn_id:
                     self.turn_id, = self._observed_ids()
                 self.finish_attempt(self)
+            self.file_changes.clear()
             self._mark_tier_unsupported(tier)
             self.usage.resolved_tier = None
             candidates = remaining
@@ -419,7 +427,7 @@ class Turn:
         if self.sid:
             method = "thread/resume"
             params.update(threadId=self.sid, excludeTurns=True)
-        response = await self.rpc.call(method, params, timeout=None)
+        response = await self.rpc.call(method, params, timeout=APP_RPC_TIMEOUT_SEC)
         thread = response["thread"]
         sid = thread["id"]
         if not isinstance(sid, str) or not sid or (self.sid and self.sid != sid):
@@ -443,7 +451,20 @@ class Turn:
             sid = thread_id(params)
             matches = sid == self.sid and params.get("turnId") in (None, self.turn_id)
             routed = matches or sid != self.sid
-            if "id" in message:
+            if method == "turn/completed" and (tid := turn_id(params)):
+                for key in tuple(self.file_changes):
+                    if key[:2] == (sid, tid):
+                        del self.file_changes[key]
+            if routed and method in ("item/started", "item/completed", "item/fileChange/patchUpdated"):
+                self._snapshot_changes(sid, method, params, message.get("_oversized"))
+            if (message.get("_oversized") and routed and method in ("item/started", "item/completed")
+                    and isinstance(params.get("item"), dict) and params["item"].get("type") == "commandExecution"):
+                self.last_command = None
+                self.command_repeats = 0
+            if message.get("_oversized") and method in APPROVAL_METHODS:
+                if self._deny("guard:rpc.oversized_request"):
+                    return self.result(1, "turn_loop_breaker")
+            elif "id" in message:
                 if routed and method in APPROVAL_METHODS:
                     if await self.handle_approval(message, params):
                         return self.result(1, "turn_loop_breaker")
@@ -486,7 +507,9 @@ class Turn:
 
     def _completion(self, completed) -> dict | None:
         if (isinstance(completed, dict) and completed.get("id") == self.turn_id
-                and completed.get("status") in TERMINAL):
+                and completed.get("status") != "inProgress"):
+            if completed.get("status") not in TERMINAL:
+                raise RpcError("Unknown turn completion status")
             self._check_settings(completed)
             return self.complete(completed)
         return None
@@ -514,7 +537,47 @@ class Turn:
             self.record_message(item)
         return self.command_repeated(sid, item)
 
+    def _snapshot_changes(self, sid, method, params, oversized):
+        item = params.get("item")
+        patch = method == "item/fileChange/patchUpdated"
+        source = params if patch else item
+        item_id = source.get("itemId" if patch else "id") if isinstance(source, dict) else None
+        key = sid, params.get("turnId"), item_id
+        if not all(isinstance(value, str) and value.strip() for value in key):
+            self.file_changes.clear()
+            return
+        self.file_changes.pop(key, None)
+        if (oversized or method == "item/completed" or params.get("delivery") == "async"
+                or not patch and item.get("type") != "fileChange"):
+            return
+        changes = source.get("changes")
+        if not isinstance(changes, list) or not changes:
+            return
+        paths = []
+        for change in changes:
+            if not isinstance(change, dict) or not isinstance(path := change.get("path"), str) or not path.strip():
+                return
+            kind = change.get("kind")
+            if (change.keys() - {"path", "kind", "diff"} or not isinstance(kind, dict)
+                    or kind.get("type") not in ("add", "delete", "update")
+                    or kind.keys() - {"type", "move_path"} or not isinstance(change.get("diff"), str)):
+                return
+            move = kind.get("move_path")
+            if move is not None and (not isinstance(move, str) or not move.strip() or kind["type"] != "update"):
+                return
+            paths.append({"path": path, "kind": kind})
+        self.file_changes[key] = paths
+
+    def _deny(self, rule):
+        self.usage.record_denial(rule)
+        self.approval_denials += 1
+        return self.approval_denials >= MAX_CONSECUTIVE_APPROVAL_DENIALS
+
     async def handle_approval(self, message: dict, params: dict) -> bool:
+        if message["method"] == RPC_FILE_CHANGE_APPROVAL and not params.keys() & {"changes", "fileChanges"}:
+            key = thread_id(params), params.get("turnId"), params.get("itemId")
+            if all(isinstance(value, str) for value in key) and (changes := self.file_changes.get(key)):
+                params = {**params, "changes": changes}
         approval = asyncio.create_task(self.approve(message["method"], params))
         try:
             await asyncio.wait((approval, self.rpc.reader), return_when=asyncio.FIRST_COMPLETED)
@@ -537,10 +600,8 @@ class Turn:
             self._heartbeat(progress=False)
             self.usage.approval_green += 1
             self.approval_denials = 0
-        else:
-            self.usage.record_denial(rule)
-            self.approval_denials += 1
-        return self.approval_denials >= MAX_CONSECUTIVE_APPROVAL_DENIALS
+            return False
+        return self._deny(rule)
 
     def command_repeated(self, sid: str, item: dict) -> bool:
         if item.get("type") != "commandExecution":

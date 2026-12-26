@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from itertools import count
+import logging
 from pathlib import Path
 import time
 
@@ -10,8 +11,10 @@ from contracts.primitives.text_budget import clip_utf8
 
 from ._app_hold import hold, publish, reap
 from ._defaults import APP_RPC_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
+from ._diagnostics import drain_stderr
+from ._frames import frames
 from .home import child_environment
-from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, decode, encode
+from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, encode
 
 
 class RpcError(ConnectionError):
@@ -145,6 +148,7 @@ class AppServer:
     def __init__(self) -> None:
         self.process = None
         self.reader = None
+        self.stderr_task = None
         self.waiting = {}
         self.routes = {}
         self.roots = {}
@@ -163,8 +167,11 @@ class AppServer:
                 codex, "--no-daemon", "app-server", "--stdio",
                 start_new_session=True, pass_fds=(fd,),
                 cwd=home, env=child_environment(home, proxy), stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MESSAGE_LIMIT,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=MESSAGE_LIMIT - 1,
             )
+        self.stderr_task = asyncio.create_task(drain_stderr(
+            self.process.stderr, self.config / "app-server.stderr.log",
+        ))
         try:
             publish(self.config, self.instance, self.process.pid)
         except OSError:
@@ -227,7 +234,9 @@ class AppServer:
             if future.done():
                 return
             result = message.get("result")
-            if "error" in message:
+            if message.get("_oversized"):
+                future.set_exception(RpcError("Oversized app-server response"))
+            elif "error" in message:
                 future.set_exception(RpcRejected(message.get("error")))
             elif not isinstance(result, dict):
                 future.set_exception(RpcError("Invalid RPC result"))
@@ -267,6 +276,14 @@ class AppServer:
                         route.dispatched(child, sid, item)
 
     def _notify(self, sid, method, params, message):
+        if "id" in message and method not in APPROVAL_METHODS:
+            self.respond(message)
+            return
+        if "id" in message and message.get("_oversized"):
+            self.respond(message)
+            # Queue only the denial for ordered accounting. Detach must never reply twice.
+            message = dict(message)
+            del message["id"]
         turn = params.get("turn")
         if isinstance(turn, dict) and isinstance(root := turn.get("rootTurnId"), str):
             if owner := self.roots.get(root):
@@ -300,10 +317,10 @@ class AppServer:
 
     async def read(self) -> None:
         try:
-            while line := await self.process.stdout.readline():
-                self.dispatch(decode(line))
-        except (OSError, ValueError):
-            pass
+            async for message in frames(self.process.stdout):
+                self.dispatch(message)
+        except (OSError, ValueError, asyncio.IncompleteReadError) as exc:
+            logging.warning("App-server stream closed: %s", exc)
         finally:
             for future, _ in self.waiting.values():
                 if not future.done():
@@ -320,6 +337,11 @@ class AppServer:
                 await asyncio.wait_for(self.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
             except TimeoutError:
                 return False
+        if self.stderr_task is not None:
+            try:
+                await asyncio.wait_for(self.stderr_task, PROCESS_SHUTDOWN_TIMEOUT_SEC)
+            except TimeoutError:
+                logging.warning("App-server stderr did not close")
         if self.reader is not None:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)

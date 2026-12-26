@@ -40,7 +40,7 @@ def resolve_service_tier_candidates(
     blocked = unsupported_tiers.get(model or "", set())
     return tuple(
         tier for tier in preference
-        if tier not in blocked and (not supported or supports_tier(supported, tier))
+        if tier not in blocked and (supported is None or supports_tier(supported, tier))
     )
 
 
@@ -66,20 +66,10 @@ def was_service_tier_silently_dropped(
     return normalize_service_tier(response.get("serviceTier")) in (None, "default")
 
 
-def model_tiers(entry: dict, *, cached: bool = False) -> frozenset[str]:
-    speed_keys = ("additionalSpeedTiers",)
-    tier_keys = ("serviceTiers",)
-    default_keys = ("defaultServiceTier",)
-    if cached:
-        speed_keys += ("additional_speed_tiers",)
-        tier_keys += ("service_tiers",)
-        default_keys += ("default_service_tier",)
-
-    values = [entry.get(key) for key in default_keys]
-    for key in speed_keys:
-        if isinstance(raw := entry.get(key), list):
-            values.extend(raw)
-    for key in tier_keys:
-        if isinstance(raw := entry.get(key), list):
-            values.extend(item.get("id") for item in raw if isinstance(item, dict))
+def model_tiers(entry: dict) -> frozenset[str]:
+    values = [entry.get("defaultServiceTier")]
+    if isinstance(raw := entry.get("additionalSpeedTiers"), list):
+        values.extend(raw)
+    if isinstance(raw := entry.get("serviceTiers"), list):
+        values.extend(item.get("id") for item in raw if isinstance(item, dict))
     return frozenset(value.strip().lower() for value in values if isinstance(value, str) and value.strip())

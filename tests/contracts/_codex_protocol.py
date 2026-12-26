@@ -10,8 +10,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from boxes.codex_runner.app_server import AppServer
 from boxes.codex_runner.turn import Turn
-from boxes.codex_runner.wire import decode, encode
-from contracts.ports.guard_contract import TurnSandboxRequest
+from boxes.codex_runner.wire import APPROVAL_METHODS, approval_payload, decode, encode
+from contracts.ports.guard_contract import (
+    RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL, RpcApprovalDecision, TurnSandboxRequest,
+)
 from tests._support.fake_codex_server import AssemblyFakeCodex
 from tests.contracts._codex_runner_test_base import sandbox_policy
 
@@ -67,6 +69,13 @@ def validate(value, schema, definitions, path):
             validate(child, schema["items"], definitions, f"{path}[{index}]")
 
 
+APPROVAL_RESPONSES = {
+    RPC_COMMAND_APPROVAL: "CommandExecutionRequestApprovalResponse",
+    RPC_FILE_CHANGE_APPROVAL: "FileChangeRequestApprovalResponse",
+    RPC_PERMISSIONS_APPROVAL: "PermissionsRequestApprovalResponse",
+}
+
+
 RESPONSES = {
     "initialize": "v1/InitializeResponse",
     "thread/start": "v2/ThreadStartResponse",
@@ -83,9 +92,13 @@ async def exchange(case: unittest.TestCase, home):
     stdout = asyncio.StreamReader()
     frames = []
     pending = {}
+    approvals = {}
 
     def emit(message):
-        if "id" in message:
+        if "id" in message and "method" in message:
+            approvals[message["id"]] = message["method"]
+            frames.append(("ServerRequest", message))
+        elif "id" in message:
             frames.append((RESPONSES[pending.pop(message["id"])], message["result"]))
         else:
             frames.append(("ServerNotification", message))
@@ -95,18 +108,40 @@ async def exchange(case: unittest.TestCase, home):
 
     def write(line):
         message = decode(line)
+        if "id" in message and "method" not in message:
+            method = approvals.pop(message["id"])
+            frames.append((APPROVAL_RESPONSES[method], message["result"]))
+            return
         if "id" in message:
             pending[message["id"]] = message["method"]
             frames.append(("ClientRequest", message))
         else:
             frames.append(("ClientNotification", message))
-        peer.dispatch(message)
+        if message["method"] == "turn/start":
+            original = peer.reply
+
+            def reply(request_id, result):
+                original(request_id, result)
+                for method in sorted(APPROVAL_METHODS):
+                    params = dict(threadId=message["params"]["threadId"], turnId=result["turn"]["id"],
+                                  itemId="approval", startedAtMs=1)
+                    if method == RPC_PERMISSIONS_APPROVAL:
+                        params.update(cwd=str(home), permissions={"network": {"enabled": True}})
+                    emit(dict(id=method, method=method, params=params))
+
+            with patch.object(peer, "reply", reply):
+                peer.dispatch(message)
+        else:
+            peer.dispatch(message)
 
     stdin = Mock(write=write, drain=AsyncMock(), is_closing=Mock(return_value=False))
     app = AppServer()
     app.config = home
     app.instance = "schema"
-    with patch("asyncio.create_subprocess_exec", return_value=Mock(pid=123, stdin=stdin, stdout=stdout)):
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    process = Mock(pid=123, stdin=stdin, stdout=stdout, stderr=stderr)
+    with patch("asyncio.create_subprocess_exec", return_value=process):
         await app.start("codex", home, {})
     try:
         cwd = str(home)
@@ -119,7 +154,12 @@ async def exchange(case: unittest.TestCase, home):
                 "prompt": prompt, "model": "fake", "effort": "medium", "multi_agent": True,
                 "output_schema": {"type": "object"}, "timeout_sec": 5,
             }
-            turn = Turn(app, request, None, tier_candidates=("ultrafast",))
+
+            async def approve(method, params):
+                accepted = (sid is None) == (method == RPC_FILE_CHANGE_APPROVAL)
+                return approval_payload(method, params, RpcApprovalDecision(accepted)), accepted, ""
+
+            turn = Turn(app, request, approve, tier_candidates=("ultrafast",))
             result = await turn.run()
             if sid is None:
                 case.assertEqual(result["status"], 0, result)
@@ -132,7 +172,9 @@ async def exchange(case: unittest.TestCase, home):
                 case.assertEqual(result["reason"], "turn_failed", result)
                 case.assertIn("ultrafast", result["detail"])
             await asyncio.wait_for(turn.detach(), 2)
-        case.assertFalse(pending)
+        case.assertFalse(pending or approvals)
+        case.assertEqual(set(APPROVAL_RESPONSES), APPROVAL_METHODS)
+        case.assertTrue(set(APPROVAL_RESPONSES.values()) <= {name for name, _ in frames})
         case.assertTrue(set(RESPONSES.values()) <= {name for name, _ in frames})
         return frames
     finally:
@@ -161,7 +203,7 @@ def verify_codex_protocol_schemas(case: unittest.TestCase):
                     if method:
                         schema, = [s for s in root["oneOf"] if method in s["properties"]["method"]["enum"]]
                     validate(message, schema, root.get("definitions", {}), method or name)
-                    if name == "ClientRequest":
+                    if name in ("ClientRequest", "ServerRequest"):
                         ref = schema["properties"]["params"]["$ref"]
                         params = root["definitions"][ref.removeprefix("#/definitions/")]
                         case.assertEqual(message["params"].keys() - params["properties"].keys(), set())

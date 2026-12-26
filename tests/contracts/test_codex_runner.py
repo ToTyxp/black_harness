@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from threading import Event
 import tomllib
@@ -20,22 +21,28 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
-from boxes.codex_runner._stops import record_start
+from boxes.codex_runner._app_hold import publish, reap
+from boxes.codex_runner._diagnostics import LOG_LIMIT, drain_stderr
+from boxes.codex_runner._stops import record_start, record_stop, record_unstarted
+from boxes.codex_runner.catalog import parse_model_catalog
+from boxes.codex_runner.model_tiers import resolve_service_tier_candidates
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool, TurnConnection
 from boxes.codex_runner.home import (
-    child_environment, inherited_effort, models_cache_supports_preferred_tier, native_config_digest, prepare_home,
+    child_environment, inherited_effort, native_config_digest, prepare_home,
     proxy_preflight,
 )
 from boxes.codex_runner.runner import _StartReport, _request, _result
-from boxes.codex_runner.transport import HeadTailBytesBuffer, LineReader, UnixPoolTransport, check_cancelled, new_socket_path, remove_socket
+from boxes.codex_runner.transport import LineReader, UnixPoolTransport, check_cancelled, new_socket_path, remove_socket
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import PoolProtocolError, decode, encode, read_state
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from contracts.policies.model_policy import VALID_REASONING_EFFORTS, get_pool_policy, resolve_role_turn_policy
 from contracts.ports.runner_contract import (
-    AttemptIdentity, BudgetEnvelope, PoolBinding, PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA,
+    CODEX_HOME_MAX_LOG_DB_BYTES, AttemptIdentity, BudgetEnvelope, PoolBinding, PoolLiveSnapshot, TurnRequest, WORKER_RECEIPT_SCHEMA,
 )
+from contracts.primitives.atomic_io import file_lock
+from contracts.primitives.text_budget import HeadTailBytesBuffer
 from contracts.primitives.runtime_env import resolve_canonical_path, sandbox_prefix
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, CUSTOM_SCHEMA, LiveRunnerTestBase, sandbox_policy, thread_response,
@@ -44,14 +51,70 @@ from tests.contracts._codex_runner_test_base import (
 
 class OfflineRunnerTests(unittest.TestCase):
     def test_startup_diagnostics_keep_both_edges(self):
-        reader, writer = os.pipe()
         diagnostics = HeadTailBytesBuffer(256)
-        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb", buffering=0) as source:
-            for chunk in (b"begin\n", b"x" * 4096, b"\nend"):
-                source.write(chunk)
-                diagnostics.drain(stream, float("inf"))
+        for chunk in (b"begin\n", b"x" * 4096, b"\nend"):
+            diagnostics.feed(chunk)
         self.assertRegex(diagnostics.text(), r"(?s)^begin.*elided.*end$")
         self.assertLessEqual(len(diagnostics.text().encode()), 256)
+
+    def test_offline_fence_and_cold_gc_share_three_nonblocking_locks(self):
+        config = Path(self.enterContext(TemporaryDirectory()))
+        runner = CodexRunner(config_dir=config, turn_tmp_root=config / "tmp")
+        home = config / "codex-home"
+        home.mkdir()
+        logs = [home / ("logs_2.sqlite" + suffix) for suffix in ("", "-wal", "-shm")]
+        with logs[0].open("wb") as stream:
+            stream.truncate(CODEX_HOME_MAX_LOG_DB_BYTES - 2)
+        logs[1].write_bytes(b"x")
+        logs[2].touch()
+        protected = [home / name for name in ("state_5.sqlite", "thread_history_1.sqlite-wal", "sessions")]
+        for path in protected:
+            path.touch()
+        binding = PoolBinding("pool", "thread", "turn", "lease", 1)
+        for attempt in ("same", "different"):
+            record_start(config, "req", attempt, binding, os.getpid())
+            record_stop(config, "req", attempt, binding if attempt == "same" else replace(binding, turn_id="other"))
+        with patch("os.kill") as kill, patch("os.killpg") as group:
+            self.assertFalse(runner.gc()["logs_2"])
+            logs[2].write_bytes(b"x")
+            report = runner.gc()
+            self.assertCountEqual(report["logs_2"], list(map(str, logs)))
+            self.assertEqual(len(report["turn_starts"]), 1)
+            self.assertFalse(list(config.glob("*.lock")))
+            identity = AttemptIdentity("req", "absent", "lease", 2)
+            for lock in (".pool-launch.lock", "pool.lock", "app-hold.lock"):
+                with file_lock(config / lock):
+                    self.assertFalse(runner.fence_offline_unstarted(identity).confirmed)
+                    self.assertFalse(runner.gc(apply=True)["turn_starts"])
+                    self.assertTrue(all(path.exists() for path in logs))
+            self.assertTrue(runner.fence_offline_unstarted(identity).proves_unstarted(identity))
+            self.assertFalse(runner.fence_offline_unstarted(identity).confirmed)
+            runner.gc(apply=True)
+            kill.assert_not_called()
+            group.assert_not_called()
+        self.assertTrue(all(path.exists() for path in protected))
+        self.assertFalse(any(path.exists() for path in logs))
+        self.assertEqual(len(list((config / "turn-starts").glob("*.json"))), 1)
+        self.assertEqual(len(list((config / "turn-stops").glob("*.json"))), 3)
+
+    def test_only_matching_provisional_start_can_coexist_with_unstarted(self):
+        config = Path(self.enterContext(TemporaryDirectory()))
+        runner = CodexRunner(config_dir=config)
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        record_unstarted(config, identity, "pool")
+        for pool, turn, valid in (("old", "pending-1", False), ("pool", "real", False), ("pool", "pending-1", True)):
+            record_start(config, "req", "attempt", PoolBinding(pool, "thread", turn, "lease", 1), os.getpid())
+            proof = runner.recorded_stop("req", "attempt", "lease", 1, None, None, None)
+            self.assertEqual(proof.proves_unstarted(identity), valid)
+
+    def test_reap_signals_held_group_after_leader_exits(self):
+        config = Path(self.enterContext(TemporaryDirectory()))
+        pid = os.getpgrp() + 1
+        publish(config, "pool", pid)
+        with (file_lock(config / "app-hold.lock"), patch("os.getpgid", side_effect=ProcessLookupError),
+              patch("os.killpg") as kill):
+            self.assertFalse(reap(config, time.monotonic(), "pool"))
+        self.assertEqual(kill.call_args_list, [call(pid, signal.SIGTERM), call(pid, signal.SIGKILL)])
 
     def test_gc_retains_live_turn_under_cache_case_alias(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -74,12 +137,25 @@ class OfflineRunnerTests(unittest.TestCase):
         self.assertTrue(live.is_dir())
         self.assertFalse(stale.exists())
 
+    def test_launcher_reads_private_failure_diagnostics(self):
+        config = Path(self.enterContext(TemporaryDirectory()))
+
+        def launch(*args, stderr, **kwargs):
+            stderr.write(b"head" + b"x" * 5000 + b"tail")
+            return Mock(pid=123, stdin=io.BytesIO(), poll=Mock(return_value=1))
+
+        with patch("subprocess.Popen", side_effect=launch), patch("os.killpg"):
+            with self.assertRaisesRegex(OSError, "(?s)head.*elided.*tail"):
+                UnixPoolTransport().launch(config, 4, {"codex": "test", "snapshot_root": "/"}, {},
+                                           time.monotonic() + 2)
+        self.assertEqual((config / "pool-daemon.stderr.log").stat().st_mode & 0o777, 0o600)
+
     def test_launch_timeout_reaps_group_with_bounded_waits(self):
         process = Mock(pid=123, stdin=io.BytesIO(), stderr=io.BytesIO())
         process.wait.side_effect = [subprocess.TimeoutExpired("daemon", 1), -9]
         with patch("subprocess.Popen", return_value=process), patch("os.killpg") as killpg:
             with self.assertRaises(TimeoutError):
-                UnixPoolTransport().launch(Path("/"), 4, {"codex": "test", "snapshot_root": "/"}, {}, 0)
+                UnixPoolTransport().launch(Path(self.enterContext(TemporaryDirectory())), 4, {"codex": "test", "snapshot_root": "/"}, {}, 0)
         self.assertEqual(killpg.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
         self.assertEqual(process.wait.call_count, 2)
         for invocation in process.wait.call_args_list:
@@ -114,12 +190,23 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertFalse(runner.drain_pool(0.2))
         self.assertGreaterEqual(control.call_count, 2)
 
+    def test_matching_live_pool_owns_admission_through_reaping(self):
+        transport = create_autospec(PoolTransport, instance=True)
+        runner = CodexRunner(config_dir=Path(self.enterContext(TemporaryDirectory())), transport=transport)
+        identity = dict(snapshot_root="snapshot")
+        for phase in ("DRAINING", "REAPING"):
+            status = dict(identity, running=True, stopping=False, pid=os.getpid(), phase=phase)
+            with patch("boxes.codex_runner.runner.control", return_value=status) as control:
+                runner._ensure_pool(identity, {}, None, ())
+                self.assertEqual([args.args[2] for args in control.call_args_list], ["status"])
+        transport.launch.assert_not_called()
+
     def test_rotation_waits_for_observed_pid_after_lock_release(self):
         transport = create_autospec(PoolTransport, instance=True)
         runner = CodexRunner(config_dir=Path(self.enterContext(TemporaryDirectory())), transport=transport)
         old = {"running": True, "pid": os.getpid(), "stopping": False}
         with patch("boxes.codex_runner.runner.control", side_effect=[old, dict(old, stopping=True), {}, {}]), \
-                patch("boxes.codex_runner.runner.STARTUP_TIMEOUT", 0.12):
+                patch("boxes.codex_runner.runner.POOL_STARTUP_TIMEOUT_SEC", 0.12):
             with self.assertRaises(TimeoutError):
                 runner._ensure_pool({"snapshot_root": "new"}, {}, None, ())
         transport.launch.assert_not_called()
@@ -127,9 +214,11 @@ class OfflineRunnerTests(unittest.TestCase):
     def test_poison_json_rejected_by_pool_receipt_and_models_cache(self):
         request = TurnRequest("/", "/", "Example", output_schema=CUSTOM_SCHEMA)
         with TemporaryDirectory() as tmp:
-            cache = Path(tmp) / "models_cache.json"
+            self.enterContext(patch.dict(os.environ, HOME=tmp, CODEX_HOME=tmp))
+            cache = prepare_home(Path(tmp), {}) / "models_cache.json"
             cache.write_text('{"models":[{"additional_speed_tiers":["fast"]}]}', encoding="utf-8")
-            self.assertTrue(models_cache_supports_preferred_tier(cache, preferred="fast"))
+            prepare_home(Path(tmp), {})
+            self.assertTrue(cache.exists())
             for poison in ('{"x":1,"x":2}', "NaN", "1e999"):
                 with self.subTest(poison=poison):
                     raw = '{"models":[{"additional_speed_tiers":["fast"],"extra":' + poison + '}]}'
@@ -138,7 +227,8 @@ class OfflineRunnerTests(unittest.TestCase):
                     result = _result(request, {"status": 0, "final": raw})
                     self.assertEqual((result.ok, result.exit_code, result.reason), (False, 70, "receipt_invalid"))
                     cache.write_text(raw, encoding="utf-8")
-                    self.assertFalse(models_cache_supports_preferred_tier(cache, preferred="fast"))
+                    prepare_home(Path(tmp), {})
+                    self.assertFalse(cache.exists())
 
     def test_pool_encode_rejects_nonfinite_numbers(self):
         for value in (float("nan"), float("inf")):
@@ -470,7 +560,10 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(settings["default_permissions"], "bbx_readonly")
             self.assertEqual(settings["skills"]["config"], [{"path": str(skill), "enabled": False}])
             self.assertEqual(settings["features"], dict.fromkeys(
-                ("system_proxy_fallback", "plugins", "remote_plugin", "apps"), False))
+                ("system_proxy_fallback", "plugins", "remote_plugin", "apps", "hooks", "daemon_updates",
+                 "unbounded_connection_retries", "in_app_updates", "external_agent_memory_import"), False))
+            self.assertFalse(settings["check_for_update_on_startup"])
+            self.assertFalse(settings["feedback"]["enabled"])
             self.assertEqual(settings["shell_environment_policy"]["set"]["GIT_OPTIONAL_LOCKS"], "0")
             self.assertEqual(settings["agents"], {"max_threads": 12, "max_depth": 1})
             self.assertIsNone(inherited_effort(home))
@@ -484,6 +577,16 @@ class OfflineRunnerTests(unittest.TestCase):
             self.assertEqual(fs_map.get(str(root / ".ssh")), "none")
             for name in ("auth.json", ".env", "config.toml", "proxy-switcher-backups"):
                 self.assertEqual(fs_map.get(str(source / name)), "none")
+
+    def test_native_digest_tracks_disabled_skill_paths(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp, CODEX_HOME=tmp):
+            config = Path(tmp) / "runtime"
+            for root in (Path(tmp) / ".agents", config / "codex-home"):
+                digest = native_config_digest(config, ())
+                path = root / "skills/example/SKILL.md"
+                path.parent.mkdir(parents=True)
+                path.touch()
+                self.assertNotEqual(native_config_digest(config, ()), digest)
 
     def test_agent_limits_rotate_native_config(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"CODEX_HOME": tmp}):
@@ -572,6 +675,117 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((snapshot["branch"], snapshot["slice_id"], snapshot["repo_name"]),
                                  (branch, slice_id, self.root.name))
                 self.assertNotIn("prompt", snapshot)
+
+    async def test_stderr_rolls_with_both_edges_and_private_mode(self):
+        path = self.root / "app-server.stderr.log"
+        stream = asyncio.StreamReader()
+        stream.feed_data(b"head" + b"x" * (2 * LOG_LIMIT) + b"tail")
+        stream.feed_eof()
+        await drain_stderr(stream, path)
+        self.assertLessEqual(path.stat().st_size, LOG_LIMIT)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(path.read_bytes().startswith(b"head"))
+        self.assertTrue(path.read_bytes().endswith(b"tail"))
+
+    async def test_catalog_zero_tiers_and_incomplete_pages(self):
+        catalog, default = parse_model_catalog([{"id": "basic", "isDefault": True, "additionalSpeedTiers": []}])
+        self.assertEqual(catalog[default], frozenset())
+        self.assertFalse(resolve_service_tier_candidates(None, "basic", catalog, {}))
+        self.assertTrue(resolve_service_tier_candidates(None, "unknown", catalog, {}))
+        self.pool.model_tiers = catalog
+        for cursors in (("a", "b", "a"), ("a", "b", "c", "d", "e")):
+            self.pool._last_catalog_attempt = 0
+            self.pool.app.call = AsyncMock(side_effect=[
+                {"data": [{"id": "partial", "isDefault": True}], "nextCursor": cursor} for cursor in cursors
+            ])
+            await self.pool._refresh_model_catalog()
+            self.assertIs(self.pool.model_tiers, catalog)
+            self.assertIsNone(self.pool.catalog_default_model)
+
+    async def test_internal_reaping_admits_waiters_only_to_replacement(self):
+        old = self.pool.pool_instance_id
+        self.pool.phase = "DRAINING"
+        queued, _ = await self.submit("queued")
+        self.assertTrue(self.started.empty())
+        self.assertTrue(self.pool._waiting)
+        opening, release = asyncio.Event(), asyncio.Event()
+
+        async def start():
+            opening.set()
+            await release.wait()
+            self.pool.app.reader = asyncio.get_running_loop().create_future()
+            self.addCleanup(self.pool.app.reader.cancel)
+
+        self.pool._start_app = start
+        rotate = asyncio.create_task(self.pool.supervise())
+        await asyncio.wait_for(opening.wait(), 1)
+        self.assertEqual(self.pool.phase, "REAPING")
+        later, _ = await self.submit("later", write=False)
+        self.assertFalse(queued.done() or later.done())
+        release.set()
+        await rotate
+        for name, task in (("queued", queued), ("later", later)):
+            await self.assert_started(name)
+            self.release[name].set()
+            result = await asyncio.wait_for(task, 1)
+            self.assertNotEqual(result["pool_instance_id"], old)
+            self.assertEqual(result["pool_instance_id"], self.pool.pool_instance_id)
+
+    async def test_write_failure_retains_stop_without_resigning_across_generations(self):
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        task, _ = await self.submit("active", identity=identity)
+        await self.assert_started("active")
+        turn, = self.pool.turns
+        turn.sid, turn.turn_id = "thread", "turn"
+        turn.route.finished(turn.sid, turn.turn_id)
+        old = self.pool.pool_instance_id
+        with (patch("boxes.codex_runner._supervisor.record_stop", side_effect=OSError("write failed")),
+              self.assertLogs(level="ERROR")):
+            self.release["active"].set()
+            await task
+        self.assertEqual(self.pool.phase, "DRAINING")
+        self.assertTrue(turn.final_settled.is_set())
+        control = dict(action="confirm_stopped", pool_instance_id=old, lease_id="lease", generation=1,
+                       thread_id="thread", turn_id="turn")
+        self.assertTrue((await self.pool._turn_control(control)).confirmed)
+        self.pool.pool_instance_id = "replacement"
+        self.pool._forget_persisted_stops()
+        self.assertFalse((await self.pool._turn_control(dict(control, pool_instance_id="replacement"))).confirmed)
+        self.assertEqual((await self.pool._turn_control(control)).pool_instance_id, old)
+
+    async def test_replacement_failure_withdraws_pending_lease(self):
+        self.pool.phase = "DRAINING"
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        queued, _ = await self.submit("queued", identity=identity)
+        self.pool._start_app = AsyncMock(side_effect=OSError("cannot start"))
+        with self.assertRaises(OSError):
+            await self.pool.supervise()
+        result = await asyncio.wait_for(queued, 1)
+        self.assertEqual(result["reason"], "app_server_error")
+        proof = CodexRunner(config_dir=self.root).recorded_stop("req", "attempt", "lease", 1, None, None, None)
+        self.assertTrue(proof.proves_unstarted(identity))
+
+    async def test_online_fence_precedes_late_dispatch_and_prepared_is_optional(self):
+        for attempt in ("late", "opening"):
+            identity = AttemptIdentity("req", attempt, "lease", 1)
+            control = dict(action="interrupt", pool_instance_id=None, request_id="req", attempt_id=attempt,
+                           lease_id="lease", generation=1)
+            if attempt == "opening":
+                task, _ = await self.submit("opening", identity=identity)
+                await self.assert_started("opening")
+                self.assertFalse((await self.pool._turn_control(dict(control, attempt_id="wrong"))).confirmed)
+            else:
+                self.assertFalse((await self.pool._turn_control(control)).confirmed)
+                control["allow_unstarted_fence"] = True
+            proof = await self.pool._turn_control(control)
+            self.assertTrue(proof.proves_unstarted(identity), proof)
+            if attempt == "opening":
+                self.assertEqual((await task)["status"], 130)
+            else:
+                connection = Mock(send=AsyncMock())
+                turn = dict(lease_id="lease", generation=1, request_id="req", budget={"attempt_id": "late"})
+                await self.pool.run_turn(dict(identity={}, turn=turn), connection)
+                self.assertEqual(connection.send.await_args.args[0]["reason"], "lease_busy")
 
     async def test_write_limit_allows_reads_and_total_limit_preserves_fifo(self):
         first, _ = await self.submit("first")

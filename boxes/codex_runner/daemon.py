@@ -14,20 +14,19 @@ import sys
 import time
 
 from contracts.policies.model_policy import get_pool_policy
-from contracts.ports.runner_contract import (
-    MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC, AttemptIdentity, PoolBinding, next_attempt_id,
-)
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, next_attempt_id
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
 from ._admission import PendingTurn, PoolAdmission, StoppedTurn, budget_deadline_expired
-from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC
-from ._stops import has_record, record_start, record_unstarted
+from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
+from ._diagnostics import RollingLog
+from ._stops import has_record, record_start
 from ._supervisor import PoolTurnSupervisor
 from .app_server import AppServer
 from .catalog import PoolCatalog, parse_model_catalog as parse_model_catalog
 from .home import (
     inherited_effort, inherited_model, native_config_digest, prepare_home, proxy_digest,
-    write_private,
+    private_directory, write_private,
 )
 from .model_tiers import resolve_service_tier_candidates
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
@@ -96,7 +95,7 @@ class TurnConnection:
 
 class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
     def __init__(self, config: Path, identity: dict, proxy: dict[str, str], *, pid: int | None = None, denied_paths: tuple[str, ...] = ()) -> None:
-        super().__init__(MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC)
+        super().__init__()
         self.config = config
         self.identity = identity
         self.proxy = proxy
@@ -122,6 +121,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         self.observer_token = secrets.token_urlsafe(32)
         self.observer_path = config / "pool-observer.json"
         self.stopping = False
+        self._watched_reader = None
         self._app_shutdown: asyncio.Task[bool] | None = None
         self.changed = asyncio.Event()
         self.last_turn_finished = time.monotonic()
@@ -181,7 +181,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 await writer.wait_closed()
 
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
-        if self.stopping or self.phase != "OPEN" or request.get("identity") != self.identity:
+        if self.stopping or request.get("identity") != self.identity:
             await connection.send({
                 "frame_type": "result", "status": TEMP_FAILURE_EXIT_CODE, "reason": "pool_draining",
                 "start_unknown": False, "pool_instance_id": self.pool_instance_id,
@@ -198,20 +198,29 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             if turn_request.get("request_id") is not None and turn_request.get("budget") is not None:
                 identity = AttemptIdentity(turn_request["request_id"], turn_request["budget"]["attempt_id"],
                                            lease, generation)
-            if ((key in self.bindings and not isinstance(self.bindings[key], StoppedTurn))
-                    or (identity and has_record(self.config, identity))):
+            existing = self.bindings.get(key)
+            if isinstance(existing, StoppedTurn):
+                busy = identity is not None and (existing.request_id, existing.attempt_id) == (
+                    identity.request_id, identity.attempt_id,
+                )
+            else:
+                busy = existing is not None
+            if busy or (identity and has_record(self.config, identity)):
                 await connection.send({"frame_type": "result", "status": 74, "reason": "lease_busy", "start_unknown": False,
                                        "pool_instance_id": self.pool_instance_id})
                 return
         policy = turn_request["sandbox_policy"]
         pending = PendingTurn(asyncio.get_running_loop().create_future(), policy["cwd"], policy["turn_tmp"], identity)
         self.pending.add(pending)
+        if self.phase == "OPEN":
+            self._watch_reader()
         if key is not None:
             self.bindings[key] = pending
         try:
             result = await self._run_turn(turn_request, connection, key, pending)
         finally:
             self.pending.discard(pending)
+            self.changed.set()
             if key is not None and self.bindings.get(key) is pending:
                 del self.bindings[key]
         if result is not None:
@@ -233,16 +242,16 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             self._catalog_waiters.add(ready)
             try:
                 reader = listen()
-                await asyncio.wait((refresh, reader, ready, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
-                if not (pending.withdrawn or reader.done() or self.app.reader.done()
-                        or self.stopping or self.phase != "OPEN"):
+                await asyncio.wait((refresh, reader, pending.revoked), return_when=asyncio.FIRST_COMPLETED)
+                if not (pending.withdrawn or reader.done() or refresh.cancelled()):
                     refresh.result()
             finally:
                 self._catalog_waiters.remove(ready)
 
         try:
             effective_model = turn_request.get("model") or self.default_model or self.catalog_default_model
-            await self._ensure_model_catalog(effective_model=effective_model, abort_wait=abort_catalog_wait)
+            if self.phase == "OPEN":
+                await self._ensure_model_catalog(effective_model=effective_model, abort_wait=abort_catalog_wait)
             reader = listen()
             if result := self._pending_result(pending, reader):
                 return result
@@ -251,7 +260,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             if ready.done():
                 await asyncio.sleep(0)  # Let the reader observe EOF even on immediate admission.
             else:
-                await asyncio.wait((ready, reader, self.app.reader), return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait((ready, reader, pending.revoked), return_when=asyncio.FIRST_COMPLETED)
             if result := self._pending_result(pending, reader):
                 return result
             turn = self._make_turn(turn_request, connection)
@@ -332,9 +341,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
     ) -> dict | None:
         if budget_deadline_expired(turn.budget):
             turn.usage.started = time.monotonic()
-            if pending.identity and not pending.withdrawn:
-                with suppress(OSError):
-                    record_unstarted(self.config, pending.identity, self.pool_instance_id)
+            self._withdraw(pending)
             return turn.result(64, "budget_rejected", "Invalid or expired budget deadline")
         temporary = Path(turn.policy.turn_tmp) if turn.policy.turn_tmp else None
         if temporary is not None:
@@ -342,6 +349,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 temporary.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 temporary.mkdir(mode=0o700, exist_ok=False)
             except OSError as exc:
+                self._withdraw(pending)
                 return turn.result(TEMP_FAILURE_EXIT_CODE, "turn_tmp_unavailable", str(exc))
         task = asyncio.create_task(turn.run())
         self.turns[turn] = task
@@ -383,9 +391,11 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         self.app.config = self.config
         self.app.instance = self.pool_instance_id
         await self.app.start(self.identity["codex"], self.home, self.proxy)
+        self._watch_reader()
         await self._refresh_model_catalog()
 
     async def serve(self, listen: PoolListener) -> None:
+        private_directory(self.config)
         self._set_observer(None)
         state_path = self.config / STATE
         try:
@@ -400,7 +410,8 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 while True:
                     await self.supervise()
                     idle = time.monotonic() - self.last_turn_finished
-                    if not self.turns and (self.stopping or self.app.reader.done() or idle >= POOL_IDLE_TIMEOUT_SEC):
+                    if (not self.turns and not self.pending
+                            and (self.stopping or self.app.reader.done() or idle >= POOL_IDLE_TIMEOUT_SEC)):
                         break
                     self.changed.clear()
                     with suppress(TimeoutError):
@@ -418,7 +429,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                     exited = await self.app.close()
                 if not exited:
                     # Keep the inherited pool lock until the child is reaped.
-                    await self.app.process.wait()
+                    await asyncio.wait_for(self.app.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
 
 
 @asynccontextmanager
@@ -473,4 +484,5 @@ def main(args: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    sys.stderr = RollingLog(sys.stderr.buffer)
     raise SystemExit(main(sys.argv[1:]))

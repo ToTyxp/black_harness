@@ -43,10 +43,15 @@ def _signal(config, fd, sig, instance):
             or instance is not None and instance != data["pool_instance_id"]):
         raise ValueError("Invalid app-server ownership")
     try:
-        if os.getpgid(pid) == pid and not _acquire(fd):
-            os.killpg(pid, sig)
+        group = os.getpgid(pid)
     except ProcessLookupError:
-        return
+        # Descendants can retain the inherited lock after the leader exits.
+        group = pid
+    if group == pid and not _acquire(fd):
+        try:
+            os.killpg(pid, sig)
+        except ProcessLookupError:
+            return
 
 
 @contextmanager

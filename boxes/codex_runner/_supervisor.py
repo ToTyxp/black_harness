@@ -13,7 +13,8 @@ from contracts.primitives.atomic_io import rmtree_owned
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._admission import StoppedTurn
-from ._stops import record_stop, record_unstarted, remove_start
+from ._defaults import POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
+from ._stops import read_stop, record_stop, record_unstarted, remove_start
 from .turn import Turn
 
 
@@ -38,7 +39,7 @@ def _update_turn_result(turn: Turn, result: dict, stopped: bool, key: tuple[str,
         result["start_unknown"] = True
         if result["status"] == 0:
             result.update(status=TEMP_FAILURE_EXIT_CODE, reason="app_server_error")
-    elif turn.attempt_id in turn.started_attempt_ids:
+    elif turn.attempt_id in turn.started_attempt_ids or not turn.start_unknown:
         result["start_unknown"] = False
     # Timeout salvage can inspect the worktree as soon as the client receives the result.
     if result["status"] in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE):
@@ -60,12 +61,10 @@ class PoolTurnSupervisor:
         binding = turn.binding() if turn.turn_id else turn.prepared
         key = binding.lease_id, binding.generation
         receipt = StoppedTurn(binding, turn.request.get("request_id"), turn.attempt_id)
-        identity = None
+        self.bindings[key] = receipt
         if receipt.request_id and receipt.attempt_id:
             identity = AttemptIdentity(receipt.request_id, receipt.attempt_id, *key)
             record_stop(self.config, receipt.request_id, receipt.attempt_id, binding)
-        self.bindings[key] = receipt
-        if identity:
             remove_start(self.config, identity)
 
     async def _detach_turn(self, turn: Turn) -> bool:
@@ -77,13 +76,18 @@ class PoolTurnSupervisor:
 
     def _settled(self, turn, temporary, stopped, result=None):
         try:
-            if stopped and turn.prepared and not turn.turn_id and not turn.start_unknown:
+            if (stopped and not turn.turn_id and not turn.start_unknown and turn.attempt_id
+                    and turn.request.get("request_id") and turn.request.get("lease_id")):
                 identity = AttemptIdentity(turn.request["request_id"], turn.attempt_id,
                                            turn.request["lease_id"], turn.request["generation"])
                 record_unstarted(self.config, identity, turn.pool_instance_id)
                 remove_start(self.config, identity)
             elif stopped and (turn.turn_id or turn.prepared):
                 self._record_stop(turn)
+        except OSError:
+            logging.exception("Cannot persist stop for attempt %s", turn.attempt_id)
+            if self.phase == "OPEN":
+                self.phase = "DRAINING"
         finally:
             if turn.request.get("lease_id"):
                 key = turn.request["lease_id"], turn.request["generation"]
@@ -91,6 +95,7 @@ class PoolTurnSupervisor:
                     self.bindings.pop(key, None)
             _cleanup_turn_tmp(temporary, stopped, result)
             del self.turns[turn]
+            turn.final_settled.set()
             self.last_turn_finished = time.monotonic()
             self.changed.set()
 
@@ -131,17 +136,12 @@ class PoolTurnSupervisor:
                 or sum(self._slots.values()) >= self._limits.max_active_write_turns
                 or time.monotonic() - oldest >= STALLED_DETACH_TIMEOUT_SEC):
             self.phase = "DRAINING"
-            self._wake_waiters()
+            self.changed.set()
 
     def _release_detached(self, turn):
         item = self.detaching.pop(turn)
         try:
             self._settled(turn, item.temporary, True)
-        except OSError:
-            logging.exception("Cannot persist detached stop for attempt %s", turn.attempt_id)
-            if self.phase == "OPEN":
-                self.phase = "DRAINING"
-                self._wake_waiters()
         finally:
             self._release_slot(item.ready)
 
@@ -151,7 +151,7 @@ class PoolTurnSupervisor:
                 self._release_detached(turn)
         self._check_pressure()
         if (self.phase != "DRAINING" or len(self.turns) != len(self.detaching)
-                or len(self._slots) != len(self.detaching) or self._waiting or self._catalog_waiters):
+                or len(self._slots) != len(self.detaching)):
             return
         self.phase = "REAPING"
         await self._close_catalog_refresh()
@@ -162,7 +162,7 @@ class PoolTurnSupervisor:
         if self._app_shutdown is None:
             self._app_shutdown = asyncio.create_task(self.app.close())
         if not await self._app_shutdown:
-            await self.app.process.wait()
+            await asyncio.wait_for(self.app.process.wait(), PROCESS_SHUTDOWN_TIMEOUT_SEC)
             if not await self.app.close():
                 raise RuntimeError("App-server exit unconfirmed")
         for turn in tuple(self.detaching):
@@ -172,7 +172,30 @@ class PoolTurnSupervisor:
             self._release_detached(turn)
         if not self.stopping:
             self._app_shutdown = None
+            self._forget_persisted_stops()
             self.pool_instance_id = secrets.token_hex(16)
             self.app = self.app.replacement()
-            await self._start_app()
-            self.phase = "OPEN"
+            try:
+                await self._start_app()
+                if self.app.reader.done():
+                    raise ConnectionError("Replacement app-server closed during startup")
+            except Exception:
+                self.stop("app_server_error")
+                # Let waiting sessions send their withdrawal before serve tears down the loop.
+                async with asyncio.timeout(POOL_REQUEST_TIMEOUT_SEC):
+                    while self.pending:
+                        self.changed.clear()
+                        await self.changed.wait()
+                raise
+            if not self.stopping:
+                self.phase = "OPEN"
+                self._admit_waiters()
+
+    def _forget_persisted_stops(self):
+        for key, entry in tuple(self.bindings.items()):
+            if not isinstance(entry, StoppedTurn):
+                continue
+            if (not entry.request_id or not entry.attempt_id
+                    or read_stop(self.config, entry.request_id, entry.attempt_id,
+                                 entry.binding, lambda _: False).confirmed):
+                del self.bindings[key]

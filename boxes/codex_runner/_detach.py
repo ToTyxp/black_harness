@@ -51,6 +51,7 @@ def _resolve_start(turn):
     if not start.done() or start.cancelled():
         return False
     if isinstance(start.exception(), RpcRejected):
+        turn.start_unknown = False
         return True
     if start.exception() is None and (tid := turn_id(start.result())):
         turn.turn_id = tid

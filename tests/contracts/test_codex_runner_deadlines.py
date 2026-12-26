@@ -151,6 +151,47 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
             self.assertTrue(self.runner.drain_pool(5))
         self.assertFalse(list((self.path / "turns").iterdir()))
 
+    def test_rpc_handshake_timeout_preserves_late_start_for_detach(self):
+        stalled = self.path / "stall-open"
+        stalled.mkdir()
+        with patch("boxes.codex_runner.turn.APP_RPC_TIMEOUT_SEC", 0.1):
+            request = replace(self.request, timeout_sec=3, lease_id="opening", generation=1,
+                              budget=BudgetEnvelope(attempt_id="a"))
+            result = self.runner.run_turn(replace(request, cwd=str(stalled)), request_id="req")
+            self.assertEqual(result.reason, "turn_timeout")
+            self.assertLess(result.metrics["elapsed_sec"], 1)
+            proof = self.runner.recorded_stop("req", "a", "opening", 1, result.pool_instance_id, None, None)
+            self.assertTrue(proof.proves_unstarted(AttemptIdentity("req", "a", "opening", 1)))
+            result = self.runner.run_turn(replace(request, prompt="Late start", lease_id="late"), request_id="req")
+            self.assertEqual(result.reason, "turn_timeout")
+            self.assertEqual(result.started_attempt_ids, ("a",))
+            self.assertEqual([row["turnId"] for row in self.log("turn/interrupt")], [result.turn_id])
+            self.assertFalse(result.stop_unconfirmed)
+
+    def test_interrupt_waits_for_supervised_detach(self):
+        release = asyncio.Event()
+        detach = Pool._detach_turn
+
+        async def delayed(pool, turn):
+            await release.wait()
+            return await detach(pool, turn)
+
+        request = replace(self.request, lease_id="late", generation=1, budget=BudgetEnvelope(attempt_id="a"))
+        with (patch.object(Pool, "_detach_turn", delayed),
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05),
+              ThreadPoolExecutor(1) as executor):
+            result = self.runner.run_turn(request, request_id="req")
+            self.assertTrue(result.stop_unconfirmed)
+            interrupt = executor.submit(self.runner.interrupt_turn, lease_id="late", generation=1,
+                                        pool_instance_id=result.pool_instance_id,
+                                        thread_id=result.session_id, turn_id=result.turn_id)
+            try:
+                with self.assertRaises(TimeoutError):
+                    interrupt.result(0.1)
+            finally:
+                self.socket_loop.loop.call_soon_threadsafe(release.set)
+            self.assertTrue(interrupt.result(2).confirmed)
+
     def test_deadline_bounds_open_thread_start_reply_and_event_waits(self) -> None:
         for directory in ("stall-open", "slow-open"):
             (self.path / directory).mkdir()

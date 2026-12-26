@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import stat
 
+from contracts.primitives.atomic_io import sync_directory
 from contracts.primitives.json_strict import loads_strict
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation
 
@@ -50,7 +51,12 @@ def record_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBin
 
 
 def remove_start(config: Path, identity: AttemptIdentity) -> None:
-    (config / "turn-starts" / _path(config, identity).name).unlink(missing_ok=True)
+    path = config / "turn-starts" / _path(config, identity).name
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    sync_directory(path.parent)
 
 
 def record_start(config: Path, request_id: str, attempt_id: str, binding: PoolBinding, app_pid: int) -> None:
@@ -74,6 +80,45 @@ def _read(path: Path):
             return None
         data = loads_strict(stream.read(MESSAGE_LIMIT + 1))
     return data
+
+
+def _start_binding(path: Path) -> tuple[AttemptIdentity, PoolBinding]:
+    data = _read(path)
+    if not isinstance(data, dict):
+        raise ValueError("Invalid start")
+    for key in ("pool_pid", "app_pid"):
+        pid = data.pop(key)
+        if type(pid) is not int or pid <= 0:
+            raise ValueError("Invalid process")
+    identity = AttemptIdentity(data.pop("request_id"), data.pop("attempt_id"), data["lease_id"], data["generation"])
+    binding = PoolBinding(**data)
+    if not all(isinstance(v, str) and v.strip() for v in
+               (binding.pool_instance_id, binding.thread_id, binding.turn_id)):
+        raise ValueError("Incomplete start")
+    return identity, binding
+
+
+def covered_starts(config: Path, *, apply: bool) -> list[str]:
+    covered = []
+    directory = config / "turn-starts"
+    if directory.is_symlink():
+        return covered
+    for path in directory.glob("*.json"):
+        try:
+            identity, binding = _start_binding(path)
+            stop = _path(config, identity)
+            if stop.name != path.name:
+                continue
+            data = _read(stop)
+            if (not isinstance(data, dict) or type(data.get("generation")) is not int
+                    or data != {**asdict(identity), **asdict(binding)}):
+                continue
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+        if apply:
+            remove_start(config, identity)
+        covered.append(str(path))
+    return covered
 
 
 def _exited(pid) -> bool:
@@ -110,10 +155,17 @@ def read_stop(config: Path, request_id: str, attempt_id: str, binding: PoolBindi
             pool = data.get("pool_instance_id")
             if (not isinstance(pool, str) or not pool.strip() or binding.pool_instance_id not in (None, pool)
                     or binding.thread_id is not None or binding.turn_id is not None
-                    or data != _unstarted_record(identity, pool) or check_exit or _present(start)):
+                    or data != _unstarted_record(identity, pool) or check_exit):
+                return unknown
+            try:
+                other, provisional = _start_binding(start)
+            except FileNotFoundError:
+                return StopConfirmation(True, "not_started", pool, unstarted=identity)
+            if (other != identity or provisional.pool_instance_id != pool
+                    or not provisional.turn_id.startswith("pending-")):
                 return unknown
             return StopConfirmation(True, "not_started", pool, unstarted=identity)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, KeyError):
         return unknown
     expected = dict(request_id=request_id, attempt_id=attempt_id, **asdict(binding))
     for key in ("pool_instance_id", "thread_id", "turn_id"):

@@ -1,6 +1,7 @@
 """Client entry points for turn execution, health, and pool lifecycle."""
 
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 import fcntl
 import math
@@ -14,10 +15,11 @@ from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import (
+    CODEX_HOME_MAX_LOG_DB_BYTES, POOL_STARTUP_TIMEOUT_SEC,
     ApprovalHandler, AttemptIdentity, CancelCheck, PoolBinding, PoolLiveSnapshot, ProbeSnapshot, SeatbeltDenyLookup,
     StopConfirmation, TurnRequest, TurnResult, TurnSandboxResolver,
 )
-from contracts.primitives.atomic_io import rmtree_owned
+from contracts.primitives.atomic_io import rmtree_owned, sync_directory
 from contracts.primitives.runtime_env import (
     expand_host_path, resolve_cache_dir, resolve_canonical_path, resolve_codex_home, runtime_dirs,
     sandbox_prefix, verify_current_snapshot,
@@ -27,12 +29,12 @@ from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
 from ._defaults import (
     CANCEL_POLL_SEC, CONTROL_TIMEOUT,
-    DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC, STARTUP_TIMEOUT,
+    DRAIN_TIMEOUT_SEC, POOL_LOCK_POLL_SEC,
 )
 from ._app_hold import reap, released
 from ._client_session import ClientSession, _StartReport, _CancelUnconfirmed
 from ._codec import _request, _result
-from ._stops import read_stop
+from ._stops import covered_starts, has_record, read_stop, record_unstarted
 from .home import (
     ProxyCheck, checked_bin_paths, executable, native_config_digest, pool_denied_paths,
     private_directory, proxy_digest, proxy_preflight,
@@ -113,6 +115,30 @@ def _poll_before(deadline: float) -> bool:
     return time.monotonic() < deadline
 
 
+def _cold_logs(home: Path, *, apply: bool) -> list[str]:
+    if home.is_symlink() or not home.is_dir():
+        return []
+    logs = []
+    size = 0
+    for suffix in ("", "-wal", "-shm"):
+        path = home / ("logs_2.sqlite" + suffix)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return []
+        size += info.st_size
+        logs.append(path)
+    if size < CODEX_HOME_MAX_LOG_DB_BYTES:
+        return []
+    if apply:
+        for path in reversed(logs):
+            path.unlink()
+        sync_directory(home)
+    return [str(path) for path in logs]
+
+
 class CodexRunner:
     def __init__(
         self, approval_handler: ApprovalHandler | None = None,
@@ -186,7 +212,40 @@ class CodexRunner:
                 except FileNotFoundError:
                     continue
             reclaimable.append(str(path))
-        return {"applied": apply, "turn_tmp": reclaimable, "retained": retained}
+        starts, logs = [], []
+        if self.config_dir.is_dir() and not self.config_dir.is_symlink():
+            with self._offline_locks(create=apply) as offline:
+                if offline:
+                    starts = covered_starts(self.config_dir, apply=apply)
+                    logs = _cold_logs(self.config_dir / "codex-home", apply=apply)
+        return {"applied": apply, "turn_tmp": reclaimable, "retained": retained,
+                "turn_starts": starts, "logs_2": logs}
+
+    @contextmanager
+    def _offline_locks(self, *, create: bool):
+        with ExitStack() as locks:
+            for name in (LAUNCH_LOCK, LOCK, "app-hold.lock"):
+                try:
+                    fd = self._try_lock(name, create=create)
+                except FileNotFoundError:
+                    if not create:
+                        continue
+                    raise
+                if fd is None:
+                    yield False
+                    return
+                locks.callback(os.close, fd)
+            yield True
+
+    def fence_offline_unstarted(self, identity: AttemptIdentity) -> StopConfirmation:
+        try:
+            private_directory(self.config_dir)
+            with self._offline_locks(create=True) as offline:
+                if offline and not has_record(self.config_dir, identity):
+                    return record_unstarted(self.config_dir, identity, secrets.token_hex(16))
+        except (OSError, ValueError):
+            return StopConfirmation(False, "pool_unavailable")
+        return StopConfirmation(False, "binding_unknown")
 
     def read_pool_live_status(self) -> PoolLiveSnapshot:
         try:
@@ -242,20 +301,27 @@ class CodexRunner:
                 and bool(current.strip()) and current != pool_instance_id)
 
     def interrupt_turn(
-        self, *, pool_instance_id: str, lease_id: str, generation: int,
+        self, *, pool_instance_id: str | None = None, lease_id: str, generation: int,
         thread_id: str | None = None, turn_id: str | None = None,
         request_id: str | None = None, attempt_id: str | None = None,
+        allow_unstarted_fence: bool = False,
     ) -> StopConfirmation:
         binding = PoolBinding(pool_instance_id, thread_id, turn_id, lease_id, generation)
         if request_id is None and attempt_id is None:
+            if pool_instance_id is None or allow_unstarted_fence:
+                return StopConfirmation(False, "binding_unknown")
             return self._turn_control("interrupt", binding)
         if not all(isinstance(value, str) and value.strip() for value in (request_id, attempt_id)):
             return StopConfirmation(False, "binding_unknown")
-        return self._turn_control("interrupt", binding, request_id=request_id, attempt_id=attempt_id)
+        return self._turn_control("interrupt", binding, request_id=request_id, attempt_id=attempt_id,
+                                  allow_unstarted_fence=allow_unstarted_fence)
 
-    def _turn_control(self, action: str, binding: PoolBinding, **identity: str) -> StopConfirmation:
+    def _turn_control(self, action: str, binding: PoolBinding, *, allow_unstarted_fence: bool = False,
+                      **identity: str) -> StopConfirmation:
         try:
             request = {"action": action, **asdict(binding), **identity}
+            if allow_unstarted_fence is True:
+                request["allow_unstarted_fence"] = True
             with exchange(self.transport, self.config_dir, request) as (_, stream):
                 data = stream.read(_TURN_CONTROL_TIMEOUT_SEC)
             if data.get("unstarted") is not None:
@@ -263,7 +329,7 @@ class CodexRunner:
             result = StopConfirmation(**data)
             if result.reason == "not_started" or result.unstarted is not None:
                 if (action != "interrupt" or not identity or binding.thread_id is not None
-                        or binding.turn_id is not None or result.pool_instance_id != binding.pool_instance_id
+                        or binding.turn_id is not None or binding.pool_instance_id not in (None, result.pool_instance_id)
                         or not result.proves_unstarted(AttemptIdentity(**identity, lease_id=binding.lease_id,
                                                                       generation=binding.generation))):
                     return StopConfirmation(False, "binding_mismatch")
@@ -271,8 +337,9 @@ class CodexRunner:
         except (OSError, ValueError, KeyError, TypeError):
             return StopConfirmation(False, "pool_unavailable")
         if type(result.confirmed) is not bool or (result.confirmed and (
-            result.pool_instance_id != binding.pool_instance_id
-            or not result.thread_id or not result.turn_id
+            binding.pool_instance_id not in (None, result.pool_instance_id)
+            or not all(isinstance(v, str) and v.strip() for v in
+                       (result.pool_instance_id, result.thread_id, result.turn_id))
             or binding.thread_id not in (None, result.thread_id)
             or binding.turn_id not in (None, result.turn_id)
         )):
@@ -391,7 +458,7 @@ class CodexRunner:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
                 raise OSError(f"Invalid Codex pool lock: {name}")
-            if name == LOCK and stat.S_IMODE(info.st_mode) != 0o600:
+            if stat.S_IMODE(info.st_mode) != 0o600 or not os.path.samestat(info, (self.config_dir / name).lstat()):
                 raise OSError("Invalid Codex pool lock file permissions")
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -425,7 +492,7 @@ class CodexRunner:
     def _ensure_pool(self, identity: dict, proxy: dict[str, str], cancel_check: CancelCheck | None,
                      denied: tuple[str, ...]) -> None:
         check_cancelled(cancel_check)
-        deadline = time.monotonic() + STARTUP_TIMEOUT
+        deadline = time.monotonic() + POOL_STARTUP_TIMEOUT_SEC
         control_timeout = CANCEL_POLL_SEC if cancel_check is not None else CONTROL_TIMEOUT
         private_directory(self.config_dir)
         while (gate := self._try_launch_gate()) is None:
