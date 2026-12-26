@@ -19,7 +19,7 @@ from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
 from ._admission import PendingTurn, PoolAdmission, StoppedTurn, budget_deadline_expired
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
-from ._diagnostics import RollingLog
+from ._diagnostics import DAEMON_LOG, RollingLog
 from ._stops import has_record, record_start
 from ._supervisor import PoolTurnSupervisor
 from .app_server import AppServer
@@ -484,5 +484,5 @@ def main(args: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.stderr = RollingLog(sys.stderr.buffer)
+    sys.stderr = RollingLog(sys.stderr.buffer, Path(sys.argv[1]) / DAEMON_LOG)
     raise SystemExit(main(sys.argv[1:]))

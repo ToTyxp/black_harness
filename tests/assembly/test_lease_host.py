@@ -1,22 +1,65 @@
 """Lease admission, detached host handoff and compare-and-swap publication."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from assembly import bbx_job_host
-from boxes.worktree_occ import WorktreeOccEngine, _state
-from tests._support.lease import LeaseKernelBase, spec
+from assembly.container import build_runtime
+from boxes.codex_runner.daemon import Pool
+from boxes.codex_runner.transport import LAUNCH_LOCK, LOCK
+from boxes.codex_runner.turn import Turn
+from boxes.worktree_occ import WorktreeOccEngine, _jj_backend, _state
+from contracts.ports.runner_contract import JOB_HOST_GO_TIMEOUT_SEC, AttemptIdentity, TurnResult, runner_authority_for
+from contracts.primitives.atomic_io import file_lock
+from tests._support.lease import LeaseKernelBase, crash_before_connect, spec
+from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
+from vocab import BbxError
 
 
 class LeaseHostExam(LeaseKernelBase):
     def setUp(self):
         super().setUp()
         self.runtime = SimpleNamespace(config_dir=self.root, log_dir=self.root, occ=self.engine)
+
+    def test_go_timeout_exits_without_dispatch(self):
+        with (patch.object(bbx_job_host.sys, "stdin") as stdin,
+              patch.object(bbx_job_host.select, "select", return_value=([], [], [])) as wait):
+            self.assertFalse(bbx_job_host._await_go())
+        wait.assert_called_once_with([stdin.fileno.return_value], [], [], JOB_HOST_GO_TIMEOUT_SEC)
+
+    def test_preconnect_host_exit_requires_all_three_offline_locks_for_refund(self):
+        runtime = build_runtime(config_dir=self.root / "cfg", log_dir=self.root / "logs")
+        ticket = crash_before_connect(Path(__file__).resolve().parents[2], self.repo, "delivery",
+                                       runtime.config_dir, runtime.log_dir)
+        key = ticket["lease_id"]
+        identity = AttemptIdentity(ticket["request_id"], ticket["attempt_id"], key, ticket["generation"])
+
+        def item():
+            return self.repo_state.run(ticket["run_id"])["slices"]["worker"]
+
+        attempt = item()["rounds"][-1]
+        self.assertEqual(attempt["runner_authority"], runner_authority_for(runtime.config_dir))
+        self.assertEqual(attempt["attempt_states"], {identity.attempt_id: "authorized"})
+        self.assertEqual(attempt["owner_pid"], item()["lease"]["job_pid"])
+        self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+        runtime.config_dir.mkdir(mode=0o700, exist_ok=True)
+        for name in (LAUNCH_LOCK, LOCK, "app-hold.lock"):
+            with self.subTest(lock=name), file_lock(runtime.config_dir / name):
+                self.assertEqual(self.abort(key, runtime.confirm_stopped)["state"], "UNKNOWN")
+                self.assertEqual(item()["attempts_used"], 1)
+                self.assertFalse(runtime.confirm_stopped(item()["lease"]).confirmed)
+        self.assertEqual(self.abort(key, runtime.confirm_stopped)["state"], "ABORTED")
+        self.assertTrue(runtime.confirm_stopped(item()["lease"]).proves_unstarted(identity))
+        self.assertEqual(item()["attempts_used"], 0)
+        self.assertEqual(item()["rounds"][-1]["attempt_states"], {identity.attempt_id: "unused"})
 
     def test_killed_camp_parks_all_twelve_tickets_in_one_scan(self):
         receipt = self.submit("batch", *(spec(f"s{i}") for i in range(12)))
@@ -130,3 +173,107 @@ class LeaseHostExam(LeaseKernelBase):
         self.job(key)
         self.check_error("LEASE_MISMATCH", self.job, key)
         self.assertEqual(self.wait(key)["state"], "ABSORBED")
+
+
+class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
+    subprocess_app_server = False
+
+    def setUp(self):
+        super().setUp()
+        LeaseKernelBase.setUp(self)
+        with patch("assembly.container.CodexRunner", return_value=self.runner):
+            self.runtime = build_runtime(config_dir=self.config, log_dir=self.root / "logs")
+        self.engine = self.runtime.occ
+        self.enterContext(patch.object(_jj_backend, "require_version"))
+        self.enterContext(patch.object(_jj_backend, "_create_workspace", return_value={}))
+        self.enterContext(patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.cwd, self.root)))
+        self.receipt = self.submit("camp", spec("worker"))
+        self.ticket, = self.receipt.tickets
+
+    def item(self):
+        return self.repo_state.run(self.ticket.run_id)["slices"]["worker"]
+
+    def test_late_camp_cannot_dispatch_after_online_absence_fence(self):
+        pool = self.runner.run_turn(self.request)
+        self.assertTrue(pool.ok, pool)
+        dispatch = self.runner.run_turn
+        late = []
+
+        def after_abort(request, *, request_id):
+            aborted = self.abort(request.lease_id, self.runtime.confirm_stopped)
+            self.assertEqual(aborted["state"], "ABORTED")
+            self.assertEqual(aborted["pool_instance_id"], pool.pool_instance_id)
+            late.append(dispatch(request, request_id=request_id))
+            return late[-1]
+
+        self.engine.handoff_camp(self.repo, self.receipt, job_pid=os.getpid())
+        with patch.object(self.runner, "run_turn", after_abort), self.assertRaises(BbxError) as caught:
+            self.engine.run_camp(self.repo, self.receipt)
+        self.assertEqual(caught.exception.code, "ROUND_CONFLICT")
+        result, = late
+        self.assertEqual((result.reason, result.started_attempt_ids), ("lease_busy", ()))
+        ticket = self.ticket
+        identity = AttemptIdentity(ticket.request_id, ticket.attempt_id, ticket.lease_id, ticket.generation)
+        proof, = (self.config / "turn-stops").glob("*.json")
+        self.assertEqual(json.loads(proof.read_bytes()), {
+            **asdict(identity), "pool_instance_id": pool.pool_instance_id, "not_started": True,
+        })
+        self.assertEqual(self.item()["attempts_used"], 0)
+        self.assertEqual(len(self.log("thread/start")), 1)
+        self.assertEqual(len(self.log("turn/start")), 1)
+
+    def test_slow_detach_after_open_refunds_first_round(self):
+        self._check_slow_detach(resume=False)
+
+    def test_slow_detach_after_resume_refunds_only_second_round(self):
+        self._check_slow_detach(resume=True)
+
+    def _check_slow_detach(self, *, resume):
+        ticket = self.ticket
+        if resume:
+            previous = TurnResult(False, 1, session_id="prior", started_attempt_ids=(ticket.attempt_id,))
+            with patch.object(self.runner, "run_turn", return_value=previous):
+                self.job(ticket.lease_id)
+        release = asyncio.Event()
+        detach = Pool._detach_turn
+        control = Pool._turn_control
+
+        async def delay(pool, turn):
+            await release.wait()
+            return await detach(pool, turn)
+
+        async def interrupt(pool, request):
+            # The abort must wait for settlement after the client has received its result.
+            release.set()
+            return await control(pool, request)
+
+        with (patch.object(Turn, "_start_and_run_turn", side_effect=TimeoutError),
+              patch.object(Pool, "_detach_turn", delay),
+              patch.object(Pool, "_turn_control", interrupt),
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05)):
+            try:
+                if resume:
+                    self.engine.run_slice(self.repo, ticket.run_id, "worker", continue_turn=True, expect_round=1)
+                else:
+                    self.job(ticket.lease_id)
+                item = self.item()
+                row = item["lease"]
+                turn = item["rounds"][-1]["turn"]
+                self.assertTrue(turn["stop_unconfirmed"])
+                self.assertTrue(turn["session_id"])
+                self.assertEqual(len(self.log("thread/resume" if resume else "thread/start")), 1)
+                self.assertFalse(self.log("turn/start"))
+                self.assertEqual((row["state"], row["thread_id"], row["turn_id"]), ("UNKNOWN", None, None))
+                self.assertTrue(row["pool_instance_id"])
+                self.assertEqual(row["pool_instance_id"], turn["pool_instance_id"])
+                self.assertEqual(item["attempts_used"], 2 if resume else 1)
+                self.assertFalse(release.is_set())
+                self.assertEqual(self.abort(row["lease_id"], self.runtime.confirm_stopped)["state"], "ABORTED")
+                self.assertTrue(release.is_set())
+            finally:
+                self.socket_loop.loop.call_soon_threadsafe(release.set)
+        item = self.item()
+        self.assertEqual(item["attempts_used"], 1 if resume else 0)
+        self.assertEqual(item["rounds"][-1]["attempt_states"], {row["attempt_id"]: "unused"})
+        if resume:
+            self.assertEqual(item["rounds"][0]["attempt_states"], {ticket.attempt_id: "started"})

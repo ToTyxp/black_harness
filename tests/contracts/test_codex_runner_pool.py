@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool
+from boxes.codex_runner.transport import control
 from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import BudgetEnvelope
 from contracts.primitives.atomic_io import file_lock
@@ -62,6 +63,27 @@ class SupervisorTests(LiveRunnerTestBase):
             self.runner.gc(apply=True)
         self.assertTrue(stale.exists() and (root / "turn-new").exists() and link.is_symlink())
 
+    def _wait_draining(self, *, queued=0):
+        deadline = time.monotonic() + 3
+        while True:
+            status = control(self.transport, self.config, "status")
+            if status["phase"] == "DRAINING" and status["queued_read_turns"] == queued:
+                return
+            self.assertLess(time.monotonic(), deadline, status)
+            time.sleep(0.02)
+
+    def _check_replacement(self, executor, sibling, binding):
+        self._wait_draining()
+        waiting = executor.submit(self.runner.run_turn, self.request)
+        self._wait_draining(queued=1)
+        self.assertFalse(sibling.done() or waiting.done())
+        self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
+        self.assertFalse(sibling.result(2).pool_exited)
+        replacement = waiting.result(3)
+        self.assertTrue(replacement.ok, replacement)
+        self.assertNotEqual(replacement.pool_instance_id, binding["pool_instance_id"])
+        self.assertEqual(self.runner.read_pool_live_status().pool_instance_id, replacement.pool_instance_id)
+
     def test_late_receipt_failure_drains_without_killing_sibling(self):
         self.enterContext(patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.05))
         healthy = replace(self.request, prompt="Idle turn", lease_id="healthy", generation=1, timeout_sec=6)
@@ -78,7 +100,7 @@ class SupervisorTests(LiveRunnerTestBase):
             failed.set()
             raise OSError("receipt unavailable")
 
-        with ThreadPoolExecutor(1) as executor:
+        with ThreadPoolExecutor(2) as executor:
             sibling = executor.submit(self.runner.run_turn, healthy)
             binding = self.wait_binding("healthy")
             with (patch.object(Pool, "_detach_turn", delay),
@@ -86,11 +108,12 @@ class SupervisorTests(LiveRunnerTestBase):
                 result = self.runner.run_turn(late, request_id="request")
                 self.assertTrue(result.stop_unconfirmed)
                 self.assertTrue(failed.wait(2))
-                self.assertEqual(self.runner.run_turn(self.request).reason, "pool_draining")
             self.assertTrue(list((self.config / "turn-starts").glob("*.json")))
-            self.assertFalse(sibling.done())
-            self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
-            self.assertFalse(sibling.result(2).pool_exited)
+            proof = self.runner.interrupt_turn(pool_instance_id=result.pool_instance_id, lease_id="late",
+                                               generation=1, request_id="request", attempt_id="late")
+            self.assertTrue(proof.confirmed, proof)
+            self.assertEqual((proof.thread_id, proof.turn_id), (result.session_id, result.turn_id))
+            self._check_replacement(executor, sibling, binding)
 
     def test_send_input_needs_a_new_terminal_despite_old_child_history(self):
         self._check_send_input(list_only=False)
@@ -199,7 +222,7 @@ class SupervisorTests(LiveRunnerTestBase):
         stuck = replace(self.request, prompt="Unconfirmed interrupt", lease_id="stuck", generation=1,
                         cwd=str(self.repo), sandbox="worktree", role="worker",
                         budget=BudgetEnvelope(attempt_id="one"), timeout_sec=0.1)
-        with ThreadPoolExecutor(max_workers=1) as executor:
+        with ThreadPoolExecutor(2) as executor:
             sibling = executor.submit(self.runner.run_turn, healthy)
             binding = self.wait_binding("healthy")
             result = self.runner.run_turn(stuck, request_id="request")
@@ -213,19 +236,12 @@ class SupervisorTests(LiveRunnerTestBase):
             resume = self.runner.run_turn(replace(self.request, session_id=result.session_id))
             self.assertEqual((resume.exit_code, resume.reason), (74, "session_busy"))
             self.assertTrue(self.runner.run_turn(self.request).ok)
-            time.sleep(0.65)
-            self.assertEqual(self.runner.run_turn(self.request).reason, "pool_draining")
-            self.assertFalse(sibling.done())
-            self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
-            self.assertFalse(sibling.result(2).pool_exited)
+            self._check_replacement(executor, sibling, binding)
         self.wait_idle()
         self.assertEqual(self.runner.active_cow_paths(), ())
         self.assertFalse(temporary.exists())
         self.assertTrue(self.runner.recorded_stop("request", "one", "stuck", 1, result.pool_instance_id,
                                                   result.session_id, result.turn_id).confirmed)
-        replacement = self.runner.run_turn(self.request)
-        self.assertTrue(replacement.ok, replacement)
-        self.assertNotEqual(replacement.pool_instance_id, result.pool_instance_id)
 
     def test_queued_turn_resolves_tiers_only_after_slot_grant(self):
         limits = replace(get_pool_policy(), max_active_write_turns=1)

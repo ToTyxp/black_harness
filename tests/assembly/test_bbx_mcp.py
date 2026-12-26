@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
@@ -14,7 +15,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from assembly import bbx_mcp
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, derive_mcp_timeouts
+from contracts.primitives.text_budget import clip_utf8
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from tests.assembly._assembly_test_base import BRIDGE, REPO_ROOT, RuntimeTestBase, fake_runtime
 from tests.assembly.fixtures import init_repo, mcp_session
@@ -36,6 +38,34 @@ class BridgeShutdownTests(unittest.TestCase):
         error, ping = send.call_args_list
         self.assertEqual(error.args[0]["error"]["data"]["preflight_event_id"], "event")
         self.assertEqual(ping.args[0]["id"], 7)
+
+    def test_probe_and_call_share_the_derived_pool_and_verification_deadline(self):
+        bridge = bbx_mcp._Bridge()
+        cancelled = Event()
+        params = {"name": "bbx_status", "arguments": {"repo": str(REPO_ROOT)}}
+        with (patch.object(bbx_mcp, "monotonic", side_effect=[100, 105]),
+              patch.object(bbx_mcp, "_runtime_bin", return_value=BRIDGE),
+              patch.object(bbx_mcp, "_read_contract_version", return_value=None),
+              patch.object(bbx_mcp, "_capture") as capture):
+            capture.side_effect = [(0, json.dumps({"contract_version": CLI_CONTRACT_VERSION}), ""),
+                                   (0, '{"ok":true}', "")]
+            result = bridge._call(params, cancelled)
+        self.assertFalse(result["isError"])
+        probe, call = capture.call_args_list
+        deadline = 100 + derive_mcp_timeouts()[0]
+        self.assertEqual(probe.args[1], ["status", "--probe"])
+        self.assertEqual(probe.args[-2:], (cancelled, deadline))
+        self.assertEqual(call.args[-2:], (cancelled, deadline))
+
+    def test_capture_preserves_utf8_diagnostic_edges_and_exact_omission_counts(self):
+        diagnostic = "开头\n" + "诊断\n" * 50000 + "结尾"
+        script = 'import sys; sys.stderr.write(sys.stdin.read()); print("{}")'
+        with patch.object(bbx_mcp, "_OUTPUT_LIMIT", 257):
+            code, output, stderr = bbx_mcp._capture(
+                Path(sys.executable), ["-B", "-c", script], diagnostic, Event(), monotonic() + 5,
+            )
+        self.assertEqual((code, output), (0, "{}\n"))
+        self.assertEqual(stderr, clip_utf8(diagnostic, 257))
 
     def test_only_nonempty_contract_versions_are_cached(self):
         bridge = bbx_mcp._Bridge()

@@ -1,5 +1,9 @@
 """Lease registration and settlement fixtures for OCC and detached job hosts."""
 
+import json
+import subprocess
+import sys
+
 from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase
@@ -9,6 +13,41 @@ from vocab import BbxError
 def spec(sid, pattern=None, pins=()):
     return {"slice_id": sid, "scope": {"allowed": [pattern or f"src/{sid}.txt"]},
             "intent": "Write one file", "read_pins": pins, "verify_cmd": DEFAULT_VERIFY_CMD}
+
+
+def crash_before_connect(runtime_dir, repo, branch, config, logs):
+    """Leave a charged worker behind using only the selected runtime's own code."""
+    script = """
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+from assembly.container import build_runtime
+from boxes.worktree_occ import _jj_backend
+
+repo, branch, config, logs = sys.argv[1:]
+runtime = build_runtime(config_dir=Path(config), log_dir=Path(logs))
+with (patch.object(_jj_backend, "require_version"),
+      patch.object(_jj_backend, "_create_workspace", return_value={}),
+      patch.object(_jj_backend, "inspect_worker_binding", return_value=(Path(repo), Path(repo).parent))):
+    ticket, = runtime.occ.submit(
+        repo, branch=branch, request_id="preconnect",
+        slices=[dict(slice_id="worker", scope={"allowed": ["preconnect"]}, intent="Edit", verify_cmd="true")],
+    ).tickets
+    print(json.dumps(asdict(ticket)), flush=True)
+    runtime.runner.run_turn = lambda *args, **kwargs: os._exit(17)
+    runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
+"""
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", script, repo, branch, config, logs],
+        cwd=runtime_dir, capture_output=True, text=True, timeout=20,
+    )
+    if child.returncode != 17:
+        raise AssertionError((child.returncode, child.stdout, child.stderr))
+    return json.loads(child.stdout)
 
 
 class LeaseKernelBase(OccTestBase):

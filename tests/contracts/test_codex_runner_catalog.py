@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from boxes.codex_runner.app_server import RpcRejected
 from boxes.codex_runner.daemon import Pool, TurnConnection, parse_model_catalog
@@ -19,7 +19,7 @@ from boxes.codex_runner.turn import (
     normalize_service_tier, resolve_service_tier_candidates, should_fallback_service_tier,
     was_service_tier_silently_dropped,
 )
-from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS, MODEL_CATALOG_TIMEOUT_SEC
+from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, MODEL_CATALOG_TIMEOUT_SEC
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
@@ -180,9 +180,7 @@ class RunnerCatalogTests(LiveRunnerTestBase):
             {"id": "cat-fast", "model": "cat-fast", "isDefault": False, "serviceTiers": [{"id": "fast", "name": "F", "description": ""}]},
             {"id": "cat-default", "model": "cat-default", "isDefault": False, "serviceTiers": [{"id": "default", "name": "D", "description": ""}]},
         ])
-        with patch.dict(os.environ, {"FAKE_CODEX_MODELS_JSON": catalog_json}), patch(
-            "boxes.codex_runner.daemon.MODEL_CATALOG_OFFLINE_RETRY_DELAY_SEC", 0,
-        ):
+        with patch.dict(os.environ, {"FAKE_CODEX_MODELS_JSON": catalog_json}):
             res_ultra = self.runner.run_turn(replace(self.request, model="cat-ultra", prompt="Cat ultra"))
             res_fast = self.runner.run_turn(replace(self.request, model="cat-fast", prompt="Cat fast"))
             res_std = self.runner.run_turn(replace(self.request, model="cat-default", prompt="Cat std"))
@@ -319,131 +317,66 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
         await unsupported_pool._ensure_model_catalog()
         self.assertEqual(len(rpc_calls), 1)
 
-    async def test_degraded_model_catalog_refreshes_after_ttl_and_clears_stale_models_cache(self) -> None:
-        source_home = self.config.parent / "source-home"
-        source_home.mkdir()
-        (source_home / "config.toml").write_text('model = "native-default-model"\n', encoding="utf-8")
-        self.enterContext(patch.dict(os.environ, HOME=str(self.config.parent), CODEX_HOME=str(source_home)))
-        stale_home = self.config / "codex-home"
-        stale_home.mkdir(parents=True, exist_ok=True)
-        cache_path = stale_home / "models_cache.json"
+    def test_prepare_home_preserves_valid_cache_regardless_of_tiers(self) -> None:
+        self.enterContext(patch.dict(os.environ, HOME=str(self.config.parent), CODEX_HOME=str(self.config.parent)))
+        home = self.config / "codex-home"
+        home.mkdir(parents=True)
+        cache = home / "models_cache.json"
+        for tiers in ([], ["fast"], ["ultrafast"]):
+            with self.subTest(tiers=tiers):
+                data = json.dumps({"models": [{"slug": "model", "additional_speed_tiers": tiers}]})
+                cache.write_text(data)
+                self.assertEqual(prepare_home(self.config, {}, ()), home)
+                self.assertEqual(cache.read_text(), data)
+        for invalid in ("{broken-json", "[]"):
+            with self.subTest(invalid=invalid):
+                cache.write_text(invalid)
+                prepare_home(self.config, {}, ())
+                self.assertFalse(cache.exists())
+
+    async def test_complete_catalog_without_acceleration_uses_ttl_and_preserves_cache(self) -> None:
+        home = self.config / "codex-home"
+        home.mkdir(parents=True)
+        pool = self._make_pool(home=home)
         preferred = DEFAULT_SERVICE_TIER_PREFERENCE[0]
-        other = next(tier for tier in VALID_SERVICE_TIERS if tier != preferred)
-        healthy_cache = json.dumps({"models": [
-            {"slug": "native-default-model", "additional_speed_tiers": [preferred]},
-        ]})
-        cache_path.write_text(healthy_cache, encoding="utf-8")
-        prepared = prepare_home(self.config, {}, ())
-        self.assertEqual(prepared, stale_home)
-        self.assertTrue(cache_path.exists())
+        pool.app.call = AsyncMock(side_effect=[_catalog_response(), _catalog_response(preferred)])
+        await pool._ensure_model_catalog()
+        self.assertTrue(pool._catalog_loaded)
+        self.assertEqual(pool.model_tiers, {"catalog-model": frozenset()})
+        self.assertEqual(resolve_service_tier_candidates(None, "catalog-model", pool.model_tiers, {}), ())
+        self.assertEqual(resolve_service_tier_candidates(None, "unknown", pool.model_tiers, {}),
+                         DEFAULT_SERVICE_TIER_PREFERENCE)
 
-        cache_path.write_text(json.dumps({"models": [
-            {"slug": "native-default-model", "additional_speed_tiers": [other]},
-        ]}), encoding="utf-8")
-        prepare_home(self.config, {}, ())
-        self.assertFalse(cache_path.exists())
+        cache = home / "models_cache.json"
+        cache.write_text('{"models":[]}')
+        pool._last_catalog_attempt = 0
+        await pool._ensure_model_catalog()
+        pool.app.call.assert_awaited_once()
+        pool._catalog_loaded_at -= pool.catalog_refresh_ttl_sec + 1
+        await pool._ensure_model_catalog()
+        self.assertEqual(pool.model_tiers, {"catalog-model": frozenset({preferred})})
+        self.assertEqual(cache.read_text(), '{"models":[]}')
+        pool._last_catalog_attempt = 0
+        pool._catalog_loaded_at -= pool.catalog_refresh_ttl_sec + 1
+        await pool._ensure_model_catalog()
+        self.assertEqual(pool.app.call.await_count, 2)
 
-        # Corrupt cache is also pruned on startup.
-        cache_path.write_text("{broken-json", encoding="utf-8")
-        prepare_home(self.config, {}, ())
-        self.assertFalse(cache_path.exists())
-
-        pool = self._make_pool(home=stale_home)
-        pool.catalog_retry_cooldown_sec = 10.0
-        pool.catalog_refresh_ttl_sec = 60.0
-        fetch_count = 0
-
-        async def degraded_then_restored(method: str, _params: dict, timeout: float | None = None) -> dict:
-            nonlocal fetch_count
-            self.assertEqual(method, "model/list")
-            fetch_count += 1
-            if fetch_count == 1:
-                cache_path.write_text('{"stale":true}', encoding="utf-8")
-                return _catalog_response(other)
-            # Refresh must remove stale models_cache.json before calling app-server model/list.
-            self.assertFalse(cache_path.exists())
-            cache_path.write_text(healthy_cache, encoding="utf-8")
-            return _catalog_response(preferred)
-
-        pool.app.call = degraded_then_restored
-        await pool._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(fetch_count, 1)
-        self.assertEqual(pool.model_tiers["catalog-model"], frozenset({other}))
-        self.assertTrue(cache_path.exists())
-
-        # Before TTL expires, do not re-fetch degraded catalog.
-        await pool._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(fetch_count, 1)
-
-        # Once TTL expires, unlink models_cache.json and refresh catalog -> preferred tier restored.
-        past = time.monotonic() - (pool.catalog_refresh_ttl_sec + 1.0)
-        pool._catalog_loaded_at = past
-        pool._last_catalog_attempt = past
-        await pool._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(fetch_count, 2)
-        self.assertIn(preferred, pool.model_tiers["catalog-model"])
-
-        # Once preferred tier is confirmed, TTL expiry must NOT trigger redundant refreshes.
-        pool._catalog_loaded_at = past
-        pool._last_catalog_attempt = past
-        await pool._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(fetch_count, 2)
-
-    async def test_offline_bundled_fallback_retries_once_on_cold_start_and_uses_short_cooldown(self) -> None:
-        home = self.config / "offline-home"
-        home.mkdir(parents=True, exist_ok=True)
-        cache_path = home / "models_cache.json"
-
-        preferred = DEFAULT_SERVICE_TIER_PREFERENCE[0]
-        other = next(tier for tier in VALID_SERVICE_TIERS if tier != preferred)
-        healthy = json.dumps({"models": [{"slug": "catalog-model", "additional_speed_tiers": [preferred]}]})
-
-        # Case 1: cold-start hits offline bundled fallback (no models_cache.json), single immediate retry succeeds.
-        pool1 = self._make_pool(home=home)
-        pool1.catalog_offline_retry_delay_sec = 0.0
-        calls1 = 0
-
-        async def recover_on_cold_retry(method: str, _params: dict, timeout: float | None = None) -> dict:
-            nonlocal calls1
-            calls1 += 1
-            if calls1 == 1:
-                return _catalog_response(other)
-            cache_path.write_text(healthy, encoding="utf-8")
-            return _catalog_response(preferred)
-
-        pool1.app.call = recover_on_cold_retry
-        await pool1._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(calls1, 2)
-        self.assertTrue(pool1._catalog_loaded)
-        self.assertIn(preferred, pool1.model_tiers["catalog-model"])
-
-        # Case 2: both initial and cold retry hit offline fallback -> stays unloaded and retries after 15s cooldown (not 120s TTL).
-        cache_path.unlink(missing_ok=True)
-        pool2 = self._make_pool(home=home)
-        pool2.catalog_offline_retry_delay_sec = 0.0
-        pool2.catalog_retry_cooldown_sec = 15.0
-        pool2.catalog_refresh_ttl_sec = 120.0
-        calls2 = 0
-
-        async def recover_after_short_cooldown(method: str, _params: dict, timeout: float | None = None) -> dict:
-            nonlocal calls2
-            calls2 += 1
-            if calls2 <= 2:
-                return _catalog_response(other)
-            cache_path.write_text(healthy, encoding="utf-8")
-            return _catalog_response(preferred)
-
-        pool2.app.call = recover_after_short_cooldown
-        await pool2._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(calls2, 2)
-        self.assertFalse(pool2._catalog_loaded)
-        self.assertEqual(pool2.model_tiers["catalog-model"], frozenset({other}))
-        # Advance only past 15s short cooldown (well under 120s TTL).
-        pool2._last_catalog_attempt = time.monotonic() - 16.0
-        await pool2._ensure_model_catalog(effective_model="catalog-model")
-        self.assertEqual(calls2, 3)
-        self.assertTrue(pool2._catalog_loaded)
-        self.assertIn(preferred, pool2.model_tiers["catalog-model"])
+    async def test_partial_or_empty_catalog_cannot_replace_last_complete_snapshot(self) -> None:
+        pool = self._make_pool()
+        pool.model_tiers = {"old": frozenset({"fast"})}
+        pool.catalog_default_model = "old"
+        page = dict(_catalog_response("ultrafast"), nextCursor="next")
+        pool.app.call = AsyncMock(side_effect=[page, page, {"data": []}, _catalog_response("fast")])
+        for expected_calls in (2, 3):
+            pool._last_catalog_attempt = 0
+            await pool._ensure_model_catalog()
+            self.assertEqual(pool.app.call.await_count, expected_calls)
+            self.assertEqual(pool.model_tiers, {"old": frozenset({"fast"})})
+            self.assertEqual(pool.catalog_default_model, "old")
+        pool._last_catalog_attempt = 0
+        await pool._ensure_model_catalog()
+        self.assertEqual(pool.model_tiers, {"catalog-model": frozenset({"fast"})})
+        self.assertEqual(pool.catalog_default_model, "catalog-model")
 
 
 if __name__ == "__main__":

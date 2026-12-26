@@ -16,7 +16,8 @@ from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.review_contract import ReviewOutcome, ReviewPort, ReviewRequest, has_frozen_objective_evidence
 from contracts.ports.runner_contract import (
-    BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
+    AttemptIdentity, BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
+    runner_authority_for,
 )
 from contracts.ports.worktree_contract import (
     BranchContract, BranchReviewRecord, BranchReviewSnapshot, VerifyResult,
@@ -118,7 +119,9 @@ class PortHandoffTests(RuntimeTestBase):
         with patch.object(container, "CodexRunner", return_value=self.runner) as factory:
             container.drain_under_launch_lock(self.cfg_dir, swap)
         factory.assert_called_once_with(config_dir=self.cfg_dir)
-        self.runner.drain_under_launch_lock.assert_called_once_with(swap, 15.0)
+        self.runner.drain_under_launch_lock.assert_called_once_with(
+            swap, container.DRAIN_TIMEOUT_SEC + 2 * container.PROCESS_SHUTDOWN_TIMEOUT_SEC,
+        )
         swap.assert_not_called()
 
     def test_worker_dispatch_uses_occ_identity_and_pairs_ledger_events(self):
@@ -165,6 +168,32 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertIs(self.rt.confirm_stopped(binding), denied)
         self.runner.interrupt_turn.assert_called_once_with(**binding)
         self.runner.read_pool_live_status.assert_not_called()
+
+    def test_absent_attempt_requires_issuing_authority_and_offline_host_exit(self):
+        identity = AttemptIdentity("req", "attempt", "lease", 3)
+        binding = dict(request_id="req", attempt_id="attempt", lease_id="lease", generation=3)
+        authority = runner_authority_for(self.cfg_dir)
+        self.runner.recorded_stop.return_value = StopConfirmation(False)
+        self.runner.interrupt_turn.return_value = StopConfirmation(False)
+        for stamp in (None, dict(authority, protocol=1), dict(authority, protocol=True),
+                      runner_authority_for(self.tmp / "other"), authority):
+            with self.subTest(authority=stamp):
+                row = dict(binding, runner_authority=stamp)
+                self.runner.read_pool_live_status.return_value = PoolLiveSnapshot(True, pool_instance_id="pool")
+                self.runner.interrupt_turn.reset_mock()
+                self.rt.confirm_stopped(row)
+                self.runner.interrupt_turn.assert_called_once_with(
+                    **binding, pool_instance_id="pool", allow_unstarted_fence=stamp == authority,
+                )
+                self.runner.read_pool_live_status.return_value = PoolLiveSnapshot(False)
+                self.assertFalse(self.rt.confirm_stopped(dict(row, host_exited=False)).confirmed)
+                if stamp != authority:
+                    self.assertFalse(self.rt.confirm_stopped(dict(row, host_exited=True)).confirmed)
+        self.runner.fence_offline_unstarted.assert_not_called()
+        proof = StopConfirmation(True, "not_started", "offline", unstarted=identity)
+        self.runner.fence_offline_unstarted.return_value = proof
+        self.assertIs(self.rt.confirm_stopped(dict(binding, runner_authority=authority, host_exited=True)), proof)
+        self.runner.fence_offline_unstarted.assert_called_once_with(identity)
 
     def test_unbound_stop_requires_one_matching_live_generation(self):
         binding = dict(request_id="req", attempt_id="attempt", lease_id="lease", generation=3)

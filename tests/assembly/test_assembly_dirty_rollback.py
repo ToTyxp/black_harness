@@ -16,6 +16,7 @@ from boxes.codex_runner.home import write_private
 from contracts.cli.cli_contract import derive_mcp_timeouts
 from contracts.primitives.runtime_env import resolve_pool_socket_path
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
+from tests._support.lease import crash_before_connect
 from tests._support.sandbox import reap_sandbox, sandbox_env
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
 from tests.assembly.fixtures import git, ledger_rows
@@ -254,6 +255,7 @@ print(json.dumps(dict(event="result", result=result)))
         for path, data in before.items():
             self.assertEqual(path.read_bytes(), data)
 
+        legacy = crash_before_connect(self.runtime_dir, self.repo, self.branch, self.cfg, self.logs)
         stale = self.releases / ("b" * 40)
         stale.mkdir()
         self.publish("--target-sha", head)
@@ -267,7 +269,22 @@ print(json.dumps(dict(event="result", result=result)))
         self.check_merge_sessions(sha)
         self.check_keys(2, sessions=2)
         self.check_index(events, "keys-v2", "keys")
+        self.check_legacy_authorization(legacy)
         self.collect()
+
+    def check_legacy_authorization(self, ticket):
+        path = self.repo / ".git/bbx/runs" / (ticket["run_id"] + ".json")
+        item = json.loads(path.read_bytes())["slices"][ticket["slice_id"]]
+        attempt, = item["rounds"]
+        self.assertNotIn("runner_authority", attempt)
+        self.assertEqual(attempt["attempt_states"], {ticket["attempt_id"]: "authorized"})
+        self.assertIsNone(item["lease"]["pool_instance_id"])
+        stopped = self.cli("abort", "--branch", self.branch, "--lease-id", ticket["lease_id"], error=True)
+        self.assertEqual(stopped["state"], "UNKNOWN")
+        parked = json.loads(path.read_bytes())["slices"][ticket["slice_id"]]
+        self.assertEqual(parked["attempts_used"], 1)
+        self.assertEqual(parked["rounds"][-1]["attempt_states"], attempt["attempt_states"])
+        self.assertEqual({p: p.read_bytes() for p in (self.cfg / "turn-stops").glob("*.json")}, self.proofs)
 
     def check_index(self, events, suffix, domain):
         for daily in events.glob("*.jsonl"):
