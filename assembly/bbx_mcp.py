@@ -420,6 +420,10 @@ class _Bridge:
 
 
 def _try_handover(bridge: _Bridge) -> None:
+    # Keep draining stdin while a response worker may be blocked on stdout.
+    with bridge._slot_lock:
+        if bridge._active or bridge._workers:
+            return
     try:
         if not _is_installed_runtime(_ROOT) or resolve_runtime_bin_override():
             return

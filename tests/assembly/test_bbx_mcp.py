@@ -484,6 +484,24 @@ class StdioMcpTests(unittest.TestCase):
             bbx_mcp._try_handover(bridge)
             execute.assert_called_once()
 
+    def test_output_backpressure_does_not_block_next_frame(self):
+        bridge = bbx_mcp._Bridge()
+        # The call leaves _active before its worker finishes writing the response.
+        bridge._workers.add(Mock())
+        frame = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        chunks = [json.dumps(frame).encode() + b"\n", b""]
+        with (patch.object(bbx_mcp.sys, "argv", ["bbx-mcp"]),
+              patch.object(bbx_mcp, "_Bridge", return_value=bridge),
+              patch.object(bbx_mcp, "_is_installed_runtime", return_value=True),
+              patch.object(bbx_mcp, "resolve_runtime_bin_override", return_value=None),
+              patch.object(bbx_mcp.select, "select"),
+              patch.object(bbx_mcp.os, "read", side_effect=chunks),
+              patch.object(bridge, "_write_lock") as busy,
+              patch.object(bridge, "receive", wraps=bridge.receive) as receive):
+            busy.__enter__.side_effect = AssertionError("reader waited for blocked stdout")
+            self.assertEqual(bbx_mcp.main(), 0)
+        receive.assert_called_once_with(frame)
+
     def test_partial_frame_defers_handover_until_next_read_boundary(self):
         chunks = [b'{"jsonrpc":"2.0",', b'"method":"ping","id":1}\n', b'']
         with (patch.object(bbx_mcp.sys, "argv", ["bbx-mcp"]),
