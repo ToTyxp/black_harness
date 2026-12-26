@@ -24,9 +24,9 @@
 | 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写重放按命中日文件补刷后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |
 
-**工作树归属**。写事务持策略锁双向绑定 `.git/bbx/workspace_id` 与根目录 `.bbx-workspace.json`。同盘搬家核对设备和 inode 后刷新公共 Git 路径并执行 `git worktree repair`。拷贝仓冲突停止，只读查询不建文件。
+**工作树归属**。写事务持策略锁双向绑定 `.git/bbx/workspace_id` 与 `<workspace_root>/.bbx-workspace.json`。同盘搬家核对设备和 inode 后刷新公共 Git 路径并执行 `git worktree repair`。拷贝仓冲突停止，只读查询不建文件。
 
-**永久保留边界**。`.git/bbx/` 保留 `.policy.lock`、`merges/*.json`、`merges/*.history` 及待恢复的 `merges/.*.pending`。`jobs/` 预留作业。提交按请求摘要写 `requests/<sha256>.json` 防重放。全量 GC 将封存、结清且在最近 20 批之外的 `runs/` 记录移入 `archive/runs/`，先补票据和 `archive/run-names/` 名称索引。父子均封存的已结委派从 `delegations/` 移入 `archive/delegations/`。配置根下 `turn-stops/*.json` 保留停止与未启动证明。
+**永久保留边界**。仓库保留 `.git/bbx/.policy.lock`、`.git/bbx/merges/*.json`、`.git/bbx/merges/*.history` 及待恢复的 `.git/bbx/merges/.*.pending`。`.git/bbx/jobs/` 预留作业。提交按请求摘要写 `.git/bbx/requests/<sha256>.json` 防重放。全量 GC 将封存、结清且在最近 20 批之外的 `.git/bbx/runs/` 记录移入 `.git/bbx/archive/runs/`，先补票据和 `.git/bbx/archive/run-names/` 名称索引。父子均封存的已结委派从 `.git/bbx/delegations/` 移入 `.git/bbx/archive/delegations/`。配置根下 `turn-stops/*.json` 保留停止与未启动证明。
 
 ## 合入与收尾巡检
 
