@@ -62,6 +62,7 @@ flowchart LR
 | `scripts/checks/check_guard_ssot.py` | Check guard policy, production sandbox settings and conductor confirmation lists. |
 | `scripts/checks/check_handoff_contracts.py` | Audit Port bindings, private storage and typed receipts without importing runtime modules. |
 | `scripts/checks/check_hardcoding_ssot.py` | Reject private protocol values, policy defaults and unsafe observer diagnostics. |
+| `scripts/checks/check_lifecycle_coverage.py` | Check cache roots and repository state directories against the lifecycle register. |
 | `scripts/checks/check_mcp_schemas.py` | Verify MCP tool schemas stay compatible with Antigravity's linear-time regex validator. |
 | `scripts/checks/check_model_policy.py` | Check the plan audit examples against the runtime model policy. |
 | `scripts/checks/check_no_test_backdoors.py` | Keep test controls out of production plugin code. |

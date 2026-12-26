@@ -71,7 +71,10 @@ class FactLedgerIndexTests(unittest.TestCase):
         self.assertTrue(reopened.has_preflight_event(canonical))
         self.assertEqual(reopened.append_event(replay), first)
         self.assertEqual(reopened.append_event(event), first)
-        self.assertNotEqual(reopened.append_event(replace(event, idempotency_key=raw)), first)
+        self.assertEqual(reopened.append_event(replace(event, idempotency_key=raw)), first)
+        self.assertEqual(reopened.append_event(replace(replay, preflight_event_id=None, idempotency_key=canonical)),
+                         first)
+        self.assertEqual(reopened.summarize_recent().total_events, 1)
 
     def test_phase_key_wins_over_shared_references_and_survives_rotation(self):
         reserve = FactEventInput(
@@ -233,7 +236,7 @@ print(FactLedger(sys.argv[1]).append_event(event))
         self.assertTrue(self.ledger.has_preflight_event("ref"))
         self.assertEqual(snapshot(), before)
 
-    def test_batch_groups_writes_and_replays_without_sync(self):
+    def test_batch_groups_writes_and_resyncs_replays_without_rewriting(self):
         with patch.object(os, "open", side_effect=AssertionError("empty batch did I/O")):
             self.assertEqual(self.ledger.append_events([]), ())
         first = FactEventInput("runtime_hook", "agy_response", 0, idempotency_key="a", preflight_event_id="ref")
@@ -256,7 +259,10 @@ print(FactLedger(sys.argv[1]).append_event(event))
             self.assertEqual(sync.call_count, 5)
             sync.reset_mock()
             self.assertEqual(FactLedger(self.root).append_events(batch), ids)
-            sync.assert_not_called()
+            # Both keys and the reference hit the same journal. Sync it and its directory once.
+            self.assertEqual(sync.call_count, 2)
+            publish.assert_called_once()
+            write.assert_called_once()
             self.assertEqual(lock.call_count, 2)
             self.assertEqual(self.ledger.summarize_recent().total_events, 2)
 

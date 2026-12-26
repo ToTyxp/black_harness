@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from assembly import bbx_mcp
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
-from boxes.worktree_occ import _delivery, _git, _merge, _verify
+from boxes.worktree_occ import _git, _merge, _records, _verify
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.policies.review_policy import get_review_policy
 from scripts.checks import check_review_ssot
@@ -79,17 +79,17 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual((ff["main_before"], ff["main_after"]), (frozen, first))
         self.assertEqual(ff["merged_child"]["merge_parents"], [])
 
-        # Stop after the old gate is cached, before any pending publication exists.
+        # A composite gate cannot certify the child alone.
         merge = ("merge-branch", RIGHT, second)
         with patch.object(_git, "advance", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.cli(*merge)
-        cached = self.runtime.occ.active_branch(self.repo, RIGHT)
-        self.assertEqual((cached.gate_verified_sha, cached.gate_verified_contract_version),
-                         (second, cached.contract_version))
+        original = self.runtime.occ.active_branch(self.repo, RIGHT)
+        self.assertIsNone(original.gate_verified_sha)
+        self.assertIsNone(original.gate_verified_contract_version)
         new_gate = "grep -qx different right.txt"
         self.branch(RIGHT, new_gate)
         revised = self.runtime.occ.active_branch(self.repo, RIGHT)
-        self.assertEqual(revised.contract_version, cached.contract_version + 1)
+        self.assertEqual(revised.contract_version, original.contract_version + 1)
         self.assertIsNone(revised.gate_verified_sha)
         self.assertIsNone(revised.gate_verified_contract_version)
 
@@ -144,7 +144,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
                                                "matched_paths": ["right.txt"], "match_count": 1}],
         })
         self.assertEqual([call.args[2] for call in execute.call_args_list],
-                         ["test -s left.txt", "test -s right.txt", new_gate, "python3 integration.py"])
+                         ["test -s left.txt", "test -s right.txt", new_gate, new_gate, "python3 integration.py"])
         self.model.assert_not_called()
         self.assertEqual(self.runtime.occ.active_branch(self.repo, TRUNK).reviews, ())
 
@@ -158,6 +158,36 @@ class PlanTreeReviewTests(RuntimeTestBase):
                          [f"refs/heads/{LEFT}", f"refs/heads/{RIGHT}"])
         self.assertEqual(self.cli("merge-main", TRUNK, repaired)["main_after"], repaired)
         self.model.assert_called_once()
+
+    def test_diverged_child_rechecks_cached_gate_on_both_parents_before_publication(self):
+        trunk = self.branch()
+        change(trunk, "compat.py", (
+            "from pathlib import Path\n"
+            "api, client = Path('api.txt'), Path('client.txt')\n"
+            "if api.exists() and client.exists() and api.read_bytes() != client.read_bytes():\n"
+            "    raise SystemExit('incompatible client and API')\n"
+        ))
+        child = self.branch(LEFT, "python3 compat.py")
+        tip = change(child, "client.txt", "v1\n")
+        merge = ("merge-branch", LEFT, tip)
+        with patch.object(_git, "advance", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.cli(*merge)
+        cached = self.runtime.occ.active_branch(self.repo, LEFT)
+        self.assertEqual((cached.gate_verified_sha, cached.gate_verified_contract_version),
+                         (tip, cached.contract_version))
+
+        parent = change(trunk, "api.txt", "v2\n")
+        with patch.object(_verify, "verify_at", wraps=_verify.verify_at) as gate:
+            denied = self.cli(*merge, expected_code=1)
+        self.assertEqual(denied["code"], "CHILD_GATE_FAILED")
+        self.assertIn("incompatible client and API", denied["gate_result"]["output_tail"])
+        gate.assert_called_once()
+        landing = gate.call_args.args[2]
+        self.assertEqual(git(trunk, "show", "-s", "--format=%P", landing).stdout.split(), [parent, tip])
+        self.assertEqual((_git.head(trunk), _git.head(child)), (parent, tip))
+        self.assertFalse((trunk / "client.txt").exists())
+        self.assertEqual(self.runtime.occ.active_branch(self.repo, TRUNK).merged_children, ())
+        self.assertFalse(list((self.repo / ".git/bbx/merges").glob(".*.pending")))
 
     def test_wa_s2_rename_endpoints_and_conflict_markers_stop_before_gate(self):
         trunk = self.branch()
@@ -291,7 +321,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.semantic_review(TRUNK, "trunk_final")
 
         active = self.runtime.occ.active_branch(self.repo, TRUNK)
-        path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
+        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         data = json.loads(path.read_bytes())
         data["review_evidence"]["1"].update(review_mode="trunk_seam", parent_instance_id=None,
                                             parent_contract_version=None, parent_plan_sha256=None)
@@ -436,7 +466,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(saved["merged_child"], child)
         check_reader(receipt, saved, "merged_child", merge)
         active = self.runtime.occ.active_branch(self.repo, TRUNK)
-        path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
+        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         data = json.loads(path.read_bytes())
         del data["child_evidence"]
         check_reader(path, data, "merged_children", ("status",))
@@ -453,7 +483,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         with patch.object(_git, "advance", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("merge-branch", LEFT, tip)
         active = self.runtime.occ.active_branch(self.repo, LEFT)
-        path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
+        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         data = json.loads(path.read_bytes())
         self.assertEqual(data["gate_evidence"]["verified_sha"], tip)
         self.assertNotIn("gate_verified_sha", data)
@@ -473,7 +503,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
         tip = change(self.branch(LEFT), "leaf.txt")
         self.cli("merge-branch", LEFT, tip)
         active = self.runtime.occ.active_branch(self.repo, TRUNK)
-        path = _delivery._instance_path(_git.repository(self.repo)[1], active.target_ref)
+        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
         original = path.read_bytes()
         data = json.loads(original)
         self.assertEqual(data["review_evidence"]["2"]["prior_reviewed_sha"], first)

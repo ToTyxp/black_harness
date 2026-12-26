@@ -6,7 +6,7 @@ Status: implemented
 
 切片采用 Map-Reduce。改动集中在同一个强耦合模块群时用单片交付，其余按稳定接口粗切并行。顺序无关的入口或注册表允许切片各改不同区块，依赖优先级或唯一键的枢纽先划清归属。队长负责合流后的语义收敛。日常由 `flash` 在 `child_wt` 做薄接线，较大的语义冲突交原切片通过 `--rebase-target` 修复或由专门工兵收敛，高耦合分支由 `inherit` 队长深度整合。各档均遵守 `protect` 和两轮审查上限。[队长规程](../../../../boxes/conductor/agents/bbx-squad-lead.md)
 
-`work` 通过 `handoff` 先将通过验测且兼容的切片部分合入 `child_wt`，回执列出工兵失败与合流冲突。以原 `run_id` 重试时先恢复 `pending_landing`，再派未落票切片。同文件改动经 `git merge-tree` 重放，宿主在干净检出中对最终候选树执行共享路径涉及的去重验测命令。共享验测失败时，`handoff` 逐片重放并隔离触发失败的切片，其余兼容切片仍可落票。全量合流模式遇到共享验测失败即停止推进目标引用。[派工实现](../../../../boxes/worktree_occ/_engine.py) · [合流实现](../../../../boxes/worktree_occ/_delivery.py)
+`work` 通过 `handoff` 先将通过验测且兼容的切片部分合入 `child_wt`，回执列出工兵失败与合流冲突。以原 `run_id` 重试时先恢复 `pending_landing`，再派未落票切片。同文件改动经 `git merge-tree` 重放，宿主在干净检出中对最终候选树执行共享路径涉及的去重验测命令。共享验测失败时，`handoff` 逐片重放并隔离触发失败的切片，其余兼容切片仍可落票。全量合流模式遇到共享验测失败即停止推进目标引用。[派工实现](../../../../boxes/worktree_occ/_engine.py) · [合流实现](../../../../boxes/worktree_occ/_landing.py)
 
 竞跑接口 `--race` 退出 `work` 和 `run` 的 CLI 和 MCP 契约，OCC 移除相应状态和回合分支。五仓共 239 次运行的采样中，竞跑触发数为零。并发资源用于独立切片，同批兼容的成果由部分合流保留。[CLI 与 MCP 契约](../../../../contracts/cli/cli_contract.py)
 

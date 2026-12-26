@@ -1,7 +1,6 @@
 """Atomic OCC snapshots and kernel locks shared by linked Git worktrees."""
 
 from contextlib import ExitStack, contextmanager
-from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import stat
@@ -78,10 +77,11 @@ def scan(root, pattern="*", *, recursive=False):
         children = []
         with entries:
             for entry in entries:
+                path = Path(entry.path)
                 if recursive and entry.is_dir(follow_symlinks=False):
-                    children.append(Path(entry.path))
-                if fnmatchcase(entry.name, pattern):
-                    yield Path(entry.path)
+                    children.append(path)
+                if path.match(pattern):
+                    yield path
         for child in children:
             yield from scan(child, pattern, recursive=True)
     except OSError as exc:

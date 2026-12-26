@@ -11,16 +11,22 @@ from uuid import uuid4
 
 from assembly._defaults import STABLE_RELEASES
 from assembly.container import build_runtime
+from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
 from contracts.cli.cli_contract import derive_mcp_timeouts
-from contracts.primitives.runtime_env import resolve_pool_socket_path
+from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
+from contracts.primitives.runtime_env import resolve_pool_socket_path
 from tests._support.lease import crash_before_connect
 from tests._support.sandbox import reap_sandbox, sandbox_env
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
 from tests.assembly.fixtures import git, ledger_rows
 from tests.contracts._occ_test_base import complete
+from vocab import WORKTREE_ROOT_PREFIX
+
+
+SYNTHETIC_PREFIXES = ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_")
 
 
 class DirtyRollbackTests(RuntimeTestBase):
@@ -210,6 +216,75 @@ print(json.dumps(dict(event="result", result=result)))
                     self.repo = primary
                     self.assertEqual(self.cli("lead", *args, *resume, error=True)["code"], "LEAD_BLOCKED")
 
+    def test_archived_state_preserves_tickets_and_literal_deputy_scope_through_gc(self):
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        repo, branch = str(self.repo), "feat/archive"
+        state = self.repo / ".git/bbx"
+        state.mkdir()
+        workspace = "Moved_repo-123456"
+        identity = state / "workspace_id"
+        identity.write_text(workspace + "\n")
+        parent = self.local("branch", repo, "--branch", branch, "--goal", "Deliver UI", "--gate", "true")
+        self.assertIn(WORKTREE_ROOT_PREFIX + workspace, Path(parent["child_wt"]).parts)
+        args = ("--branch", branch, "--request-id", "Repeat", "--allow", "docs/**",
+                "--verify-cmd", "true", "--intent", "Write docs")
+        with patch("assembly.bbx_cli.launch_jobs"):
+            submitted = self.local("submit", repo, *args)
+        ticket, = submitted["tickets"]
+        self.local("abort", repo, "--branch", branch, "--lease-id", ticket["lease_id"])
+        deputy = self.local("delegate", repo, "--action", "open", "--branch", branch, "--deputy-id", "ui",
+                            "--allow", "app/**", "--goal", "Localize UI", "--gate", "true")
+
+        run_id = submitted["run_id"]
+        hot_run = state / "runs" / f"{run_id}.json"
+        hot_lease = state / "delegations" / (deputy["delegation_id"] + ".json")
+        run = state / "archive/runs" / hot_run.name
+        lease = state / "archive/delegations" / hot_lease.name
+        request = state / "requests" / (sha256(b"Repeat").hexdigest() + ".json")
+        locks = (state / "locks/runs/ab/gone.lock", state / "locks/slices/cd/gone__s1.lock")
+        for path in (run, lease, request, *locks):
+            path.parent.mkdir(parents=True)
+        hot_run.rename(run)
+        hot_lease.rename(lease)
+        request.write_text(json.dumps(json.loads(run.read_bytes())["request"]))
+        scope = "app/[locale]/**"
+        lease.write_text(json.dumps({**json.loads(lease.read_bytes()), "write_scope": [scope]}))
+        for path in locks:
+            path.touch()
+        evidence = {p: p.read_bytes() for p in (identity, run, lease, request)}
+
+        archived = self.local("status", repo, run_id)["run"]
+        self.assertEqual(archived["slices"][ticket["slice_id"]]["lease"]["state"], "ABORTED")
+        replay = self.local("submit", repo, *args)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual((replay["run_id"], replay["tickets"]), (run_id, [ticket]))
+        conflict = self._local_bbx(self.runtime, "submit", repo, *args[:-1], "Changed", expected_code=1)
+        self.assertEqual(conflict["code"], "REQUEST_CONFLICT")
+        child = Path(deputy["child_wt"])
+        binding = self.runtime.occ.resolve_child_worktree(self.repo, deputy["child_branch"])
+        self.assertTrue(binding.registered)
+        self.assertEqual((binding.child_wt, binding.allowed_scope), (child, (scope,)))
+        for segment, expected in (("[locale]", "allow"), ("l", "deny")):
+            target = child / "app" / segment / "page.tsx"
+            payload = dict(workspace=repo, cwd=repo, lastUserInput=deputy["lock_header"],
+                           toolCall=dict(name="edit_file", args=dict(TargetFile=str(target))))
+            verdict = handle_pre_tool_use(json.dumps(payload), self.runtime)
+            self.assertEqual(verdict["decision"], expected, verdict)
+            if expected == "deny":
+                self.assertIn("deputy.outside_allow", verdict["reason"])
+
+        dry = self.local("gc", repo)
+        self.assertFalse(dry["warnings"])
+        self.assertTrue(set(map(str, locks)) <= {row["path"] for row in dry["locks"] if row["reclaimable"]})
+        self.assertTrue(all(path.exists() for path in locks))
+        applied = self.local("gc", repo, "--apply")
+        self.assertFalse(applied["warnings"])
+        self.assertTrue(set(map(str, locks)) <= set(applied["removed_locks"]))
+        self.assertFalse(any(path.exists() for path in (*locks, hot_run, hot_lease)))
+        self.assertTrue(child.is_dir())
+        self.assertEqual({p: p.read_bytes() for p in evidence}, evidence)
+
     def test_stable_round_trip(self):
         self.assertTrue(STABLE_RELEASES)
         if not (REPO_ROOT / ".git").exists():
@@ -237,6 +312,10 @@ print(json.dumps(dict(event="result", result=result)))
         self.response(0)
         self.hooks()
         self.check_keys(1)
+        self.check_key_only_replay()
+        sha = self.merge_args["verified_sha"]
+        self.merge_hook("lower-first", sha)
+        self.check_keys(1, sessions=2)
         events = self.logs / "events"
         before = {p: p.read_bytes() for p in events.glob(".*.jsonl.keys-v2")}
         self.assertTrue(before)
@@ -246,10 +325,10 @@ print(json.dumps(dict(event="result", result=result)))
         self.response(1)
         rows = ledger_rows(self.logs)
         self.hooks()
+        self.merge_hook("lower-first", sha)
         self.assertEqual(len(ledger_rows(self.logs)), len(rows) + 1)
-        self.check_keys(2)
+        self.check_keys(2, sessions=2)
         self.check_index(events, "keys-v1", "ids")
-        sha = self.merge_args["verified_sha"]
         self.merge_hook("stable-first", sha.upper())
         self.check_merge_sessions(sha)
         for path, data in before.items():
@@ -263,14 +342,42 @@ print(json.dumps(dict(event="result", result=result)))
         self.assertEqual(snapshots, {head, stable})
         rows = ledger_rows(self.logs)
         self.hooks()
-        self.merge_hook("stable-first", sha.upper())
-        self.merge_hook("stable-first", sha)
+        for session in ("stable-first", "lower-first"):
+            self.merge_hook(session, sha.upper())
+            self.merge_hook(session, sha)
         self.assertEqual(ledger_rows(self.logs), rows)
         self.check_merge_sessions(sha)
-        self.check_keys(2, sessions=2)
+        self.check_keys(2, sessions=3)
         self.check_index(events, "keys-v2", "keys")
         self.check_legacy_authorization(legacy)
         self.collect()
+
+    def check_key_only_replay(self):
+        # Model a writer that has retired the aliases, in a separate journal without sidecars.
+        logs = self.repo.parent / "key-only"
+        daily = logs / "events/2001-01-01.jsonl"
+        daily.parent.mkdir(parents=True)
+        rows = ledger_rows(self.logs)
+        aliases = {}
+        for row in rows:
+            if row.get("preflight_event_id", "").startswith(SYNTHETIC_PREFIXES):
+                ref = row.pop("preflight_event_id")
+                key = ref[:-12] + ref[-12:].lower() if ref.startswith("merge_sess_") else ref
+                self.assertEqual(row["idempotency_key"], key)
+                aliases[ref] = row
+        self.assertEqual(len(aliases), len(SYNTHETIC_PREFIXES))
+        daily.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        ledger = build_runtime(config_dir=self.cfg, log_dir=logs).ledger
+        for ref, row in aliases.items():
+            with self.subTest(ref=ref):
+                self.assertTrue(ledger.has_preflight_event(ref))
+                event = FactEventInput(row["component"], row["action"], 0, preflight_event_id=ref)
+                self.assertEqual(ledger.append_event(event), row["event_id"])
+        with patch.dict(os.environ, BBX_LOG_DIR=str(logs)):
+            replay = self.cli("merge-main", self.merge_args["branch"], self.merge_args["verified_sha"])
+            self.assertEqual(replay["preflight_event_id"], self.merge_id)
+            self.hooks()
+        self.assertEqual(ledger_rows(logs), rows)
 
     def check_legacy_authorization(self, ticket):
         path = self.repo / ".git/bbx/runs" / (ticket["run_id"] + ".json")
@@ -342,13 +449,14 @@ print(json.dumps(dict(event="result", result=result)))
     def check_merge_sessions(self, sha):
         refs = [row["preflight_event_id"] for row in ledger_rows(self.logs)
                 if row.get("preflight_event_id", "").startswith("merge_sess_")]
-        self.assertCountEqual(refs, [f"merge_sess_{session}_{sha[:12].upper()}"
-                                     for session in ("rollback-test", "stable-first")])
+        self.assertCountEqual(refs, [f"merge_sess_rollback-test_{sha[:12].upper()}",
+                                     f"merge_sess_lower-first_{sha[:12]}",
+                                     f"merge_sess_stable-first_{sha[:12].upper()}"])
 
     def check_keys(self, count, sessions=1):
         rows = ledger_rows(self.logs)
         refs = [r["preflight_event_id"] for r in rows if "preflight_event_id" in r]
-        for prefix in ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_"):
+        for prefix in SYNTHETIC_PREFIXES:
             expected = sessions if prefix in ("merge_sess_", "sess_ptr_") else 1
             self.assertEqual(sum(ref.startswith(prefix) for ref in refs), expected, prefix)
         keys = [r["idempotency_key"] for r in rows if "idempotency_key" in r]

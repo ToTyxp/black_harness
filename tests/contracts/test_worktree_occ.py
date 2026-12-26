@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _jj_backend, _delivery, _git
+from boxes.worktree_occ import _git, _jj_backend, _snapshots
 from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import resolve_role_turn_policy
@@ -246,11 +246,11 @@ class WorktreeOccExam(OccTestBase):
         result = engine.wait_any(self.repo, branch="delivery", lease_ids=[key], timeout_sec=0)
         self.assertEqual(result["state"], "ABSORBED", result)
         self.assertEqual(result["landed_oid"], _git.head(child))
-        diff = _delivery.diff_summary(self.repo, self.base, result["landed_oid"])
+        diff = _snapshots.diff_summary(self.repo, self.base, result["landed_oid"])
         self.assertEqual(diff["changed_files"], ["README.md"])
         self.assertIn("README.md", diff["diff_stat"])
         self.assertEqual(_git.head(self.repo), self.base)
-        self.assertEqual(_delivery.diff_summary(self.repo, self.base, self.base),
+        self.assertEqual(_snapshots.diff_summary(self.repo, self.base, self.base),
                          {"changed_files": [], "diff_stat": ""})
 
     def test_failed_verification_returns_evidence_before_explicit_continuation(self):
@@ -359,7 +359,7 @@ class WorktreeOccExam(OccTestBase):
         for ticket in tickets:
             result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=0)
             self.assertEqual(result["state"], "ABSORBED", result)
-        diff = _delivery.diff_summary(self.repo, self.base, result["landed_oid"])
+        diff = _snapshots.diff_summary(self.repo, self.base, result["landed_oid"])
         self.assertEqual(diff["changed_files"], ["src/flat.txt", "src/nested.txt", "src/override.txt"])
         self.assertEqual(slices[1]["spec"]["verify_cmd"], "  ")
 

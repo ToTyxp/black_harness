@@ -14,7 +14,7 @@ from unittest.mock import create_autospec, patch
 from assembly import bbx_job_host, runtime_hook
 from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
-from boxes.worktree_occ import _delivery, _git
+from boxes.worktree_occ import _git, _snapshots
 from contracts.cli.receipt_contract import compact_submit_result
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
@@ -192,7 +192,7 @@ class ChildReviewScenarios(_HandoffBase):
             # Current writers require a mode on refresh. Remove only that historical field.
             snapshot = occ.active_branch(self.repo, TRUNK)
             root, middle, delta = snapshot.reviews
-            _delivery.save_branch_snapshot(_git.repository(self.repo)[1], replace(
+            _snapshots.save_branch_snapshot(_git.repository(self.repo)[1], replace(
                 snapshot, reviews=(root, replace(middle, review_mode=None), delta),
             ))
         with occ.open_branch_review(self.repo, TRUNK) as facts:
