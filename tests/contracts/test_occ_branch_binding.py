@@ -172,7 +172,7 @@ class OccBranchBindingExam(OccTestBase):
         runs_dir, merges_dir = state.subdir("runs"), state.subdir("merges")
         slice_ids = [f"slice-{index}" for index in range(STATUS_SLICE_PREVIEW_LIMIT + 1)]
         goal = "head" + "g" * (STATUS_GOAL_PREVIEW_CHARS - 8) + "tail"
-        long_goal = goal + "extra"
+        long_goal = "head" + "目标" * STATUS_GOAL_PREVIEW_CHARS + "extra"
         planned = {sid: {"spec": {"intent": "Long intent"}, "rounds": [{"round_id": "r1"}],
                          "staged_oid": self.base if index < 2 else None}
                    for index, sid in enumerate(slice_ids)}
@@ -208,7 +208,9 @@ class OccBranchBindingExam(OccTestBase):
         self.assertEqual(first["goal"], goal)
         for row in history:
             self.assertTrue(row["goal"].startswith("head"))
-            self.assertLessEqual(len(row["goal"].encode()), STATUS_GOAL_PREVIEW_CHARS)
+            self.assertTrue(row["goal"].endswith("extra"))
+            self.assertIn("[... elided ", row["goal"])
+            self.assertLessEqual(len(row["goal"].encode("utf-8")), STATUS_GOAL_PREVIEW_CHARS)
         self.assertEqual(first["planned_slices"], slice_ids[:STATUS_SLICE_PREVIEW_LIMIT])
         self.assertEqual((first["total_slices"], first["staged_slices"]), (len(slice_ids), 2))
         self.assertNotIn("manifest", first)

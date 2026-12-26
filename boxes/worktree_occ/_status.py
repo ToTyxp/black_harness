@@ -6,6 +6,7 @@ from heapq import nlargest
 from contracts.ports.worktree_contract import (
     DelegationState, STATUS_GOAL_PREVIEW_CHARS, STATUS_RUNS_LIMIT, STATUS_SLICE_PREVIEW_LIMIT,
 )
+from contracts.primitives.text_budget import clip_utf8
 from vocab import DELEGATIONS_SUBDIR, MERGES_SUBDIR, RUN_LOCKS_SUBDIR, short_branch_name
 
 from . import _delivery as delivery, _git as g, _lease_state, _records, _review
@@ -86,7 +87,8 @@ def _repository_status(repo, state):
             yield (_is_live_run(run, current_instance), mtime_ns, run_id), {
                 "run_id": run_id, "target_ref": target, "branch": short_branch_name(target),
                 "child_wt": run["child_wt"], "base_sha": run["base_sha"],
-                "goal": run["goal"][:STATUS_GOAL_PREVIEW_CHARS], "state": _run_state(run, current_instance),
+                "goal": clip_utf8(run["goal"], STATUS_GOAL_PREVIEW_CHARS),
+                "state": _run_state(run, current_instance),
                 "planned_slices": planned[:STATUS_SLICE_PREVIEW_LIMIT], "total_slices": len(planned),
                 "staged_slices": sum(bool(item.get("staged_oid")) for item in run["slices"].values()),
                 "landed_oid": landed.get("landed_oid"), "merged_verified_sha": run.get("merged_verified_sha"),
