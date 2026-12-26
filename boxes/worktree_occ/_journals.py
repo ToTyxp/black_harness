@@ -332,8 +332,8 @@ def collect_branch_snapshots(repo, state, inventory, *, apply, pending_targets=(
                     recover_open(repo, state, path)
                 except (BbxError, OSError) as exc:
                     inventory.setdefault("warnings", []).append({"path": str(path), "detail": str(exc)})
-        with state.policy_lock():
-            _records.effective_delegations(state)
+        # Validate both stores during discovery. Only the locked recheck can authorize deletion.
+        _records.effective_delegations(state)
 
     for snapshot in branch_snapshots(state):
         target = snapshot.target_ref

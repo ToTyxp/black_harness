@@ -442,7 +442,18 @@ raise SystemExit(bbx_cli.main())
                                      "intent": f"METERED HOLD={self.tmp} SLICE_TARGET={path}"}
                                     for path in ("one", "two")])
             self.ready(2)
-            self.until(lambda: all(row.turn_id for row in self.leases()))
+
+            def starts_confirmed():
+                # Binding the turn and confirming its start are separate writes to the run.
+                slices = self.runtime.occ.status(self.repo, job["run_id"])["run"]["slices"]
+                for ticket in job["tickets"]:
+                    item = slices[ticket["slice_id"]]
+                    if (not item["lease"]["turn_id"]
+                            or item["rounds"][-1]["attempt_states"][ticket["attempt_id"]] != "started"):
+                        return False
+                return True
+
+            self.until(starts_confirmed)
 
             def snapshot():
                 return {path: (path.stat().st_mode, path.stat().st_mtime_ns)
