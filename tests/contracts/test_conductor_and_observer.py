@@ -191,14 +191,12 @@ class ConductorTests(unittest.TestCase):
         for command, arguments in examples.items():
             with self.subTest(tool=mcp_tool_name(command)):
                 argv, stdin = mcp_args_to_cli_argv(command, arguments)
-                if command == "update-spec":
-                    self.assertIn("--patch=-", argv)
-                    self.assertEqual(json.loads(stdin), arguments["patch"])
-                else:
-                    self.assertIsNone(stdin)
+                self.assertIsNone(stdin)
                 self.assertEqual(argv[0], command)
                 options, positionals = parse_bbx_subcommand_args(command, argv[1:])
                 self.assertIsNotNone(options)
+                if command == "update-spec":
+                    self.assertEqual(json.loads(options["--patch"]), arguments["patch"])
                 self.assertIsNone(validate_bbx_subcommand_options(command, options, positionals=positionals))
 
     def test_host_confirmation_guides_match_guard_policy(self):

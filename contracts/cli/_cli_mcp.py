@@ -437,9 +437,8 @@ def mcp_args_to_cli_argv(
         if opt.flag == "--findings" and isinstance(value, list) and not value:
             continue
         encoded = _encode_mcp_option(opt, value)
-        if opt.flag == "--patch" or (
-            opt.flag in ("--slices", "--prompt-text")
-            and (encoded == "-" or len(encoded.encode("utf-8")) > stdin_threshold_bytes)
+        if opt.flag in ("--patch", "--slices", "--prompt-text") and (
+            encoded == "-" or len(encoded.encode("utf-8")) > stdin_threshold_bytes
         ):
             stdin_payload, encoded = encoded, "-"
         options[opt.flag] = encoded

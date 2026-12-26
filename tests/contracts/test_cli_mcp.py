@@ -11,11 +11,21 @@ from contracts.policies.model_policy import DETACH_TIMEOUT_SEC, STALLED_DETACH_T
 class McpTransportTests(TestCase):
     def test_large_patch_stays_off_argv(self):
         patch = {"context_refs": [f"目录/{i}.py" for i in range(12000)]}
-        argv, stdin = mcp_args_to_cli_argv("update-spec", {
+        arguments = {
             "repo": "/repo", "run_id": "run", "slice_id": "slice", "patch": patch,
-        })
+        }
+        argv, stdin = mcp_args_to_cli_argv("update-spec", arguments)
         self.assertEqual(argv, ["update-spec", "--patch=-", "--", "/repo", "run", "slice"])
         self.assertEqual(json.loads(stdin), patch)
+
+        size = len(stdin.encode("utf-8"))
+        inline, payload = mcp_args_to_cli_argv("update-spec", arguments, stdin_threshold_bytes=size)
+        self.assertIsNone(payload)
+        self.assertIn(f"--patch={stdin}", inline)
+        self.assertEqual(
+            mcp_args_to_cli_argv("update-spec", arguments, stdin_threshold_bytes=size - 1),
+            (argv, stdin),
+        )
 
 
 class McpDeadlineTests(TestCase):
