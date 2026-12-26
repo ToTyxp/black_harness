@@ -175,6 +175,21 @@ class StdioMcpTests(unittest.TestCase):
                         self.fail("The grandchild is still running")
                     sleep(0.02)
 
+    def test_consult_binds_only_the_declared_default_to_the_launch_directory(self):
+        env = {**self.runtime_env, "PWD": str(self.default_runtime.parent)}
+        with chdir(self.root), mcp_session(BRIDGE, env) as session:
+            for args in ({}, {"repo": "."}):
+                session.call("bbx_consult", prompt_text="inspect", **args)
+                result = session.receive()["result"]
+                self.assertFalse(result["isError"], result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["argv"],
+                                 ["consult", "--prompt-text=inspect", "--", str(self.root)])
+            for args in ({"repo": "relative"}, {"workspace": "/other"}, {"cwd": "/other"}):
+                session.call("bbx_consult", prompt_text="inspect", **args)
+                result = session.receive()["result"]
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(json.loads(result["content"][0]["text"])["code"], "INVALID_ARGUMENTS")
+
     def test_handshake_and_cli_forwarding(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
             session.send("initialize", request_id=1, protocolVersion="2024-11-05")
@@ -518,6 +533,9 @@ class StdioMcpTests(unittest.TestCase):
             session.proc.stdin.flush()
             self.assertEqual([session.receive()[0]["id"] for _ in frames], [3, 4, 5])
             self.assertTrue(marker.is_file())
+            session.call("bbx_consult", 6, prompt_text="inspect")
+            data = json.loads(session.receive()["result"]["content"][0]["text"])
+            self.assertEqual(data["argv"], ["consult", "--prompt-text=inspect", "--", str(Path.cwd())])
 
     def test_handover_waits_for_response_workers_and_tolerates_exec_failure(self):
         initial, current = (fake_runtime(self.releases, tag) for tag in "ab")
@@ -571,6 +589,10 @@ class StdioMcpTests(unittest.TestCase):
         env = {**self.env, "BBX_RUNTIME_BIN": "bin/override", "BBX_CONFIG_DIR": "cfg", "BBX_LOG_DIR": "logs",
                "CODEX_HOME": "native", "CODEX_BIN": "bin/override"}
         with chdir(plugin), mcp_session(entry, env) as session:
+            session.call("bbx_consult", prompt_text="inspect")
+            rejected = session.receive()["result"]
+            self.assertTrue(rejected["isError"], rejected)
+            self.assertIn("workspace", rejected["content"][0]["text"])
             for index, tag in enumerate(("b", "c"), 1):
                 target = fake_runtime(self.releases, tag)
                 target.write_text(

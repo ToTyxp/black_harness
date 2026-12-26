@@ -109,8 +109,8 @@ def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:
         "mcpServers": {
             "bbx": {
                 "command": "python3",
+                # Inherit the host workspace. Only the executable lives in the plugin.
                 "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
-                "cwd": "${PLUGIN_ROOT}",
                 "timeoutSeconds": host_timeout,
             },
         },

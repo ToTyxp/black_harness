@@ -29,6 +29,7 @@ from contracts.cli.cli_contract import (
     MCP_OUTPUT_LIMIT_BYTES as _OUTPUT_LIMIT,
     MCP_PREVIEW_BYTES as _PREVIEW_BYTES,
     MCP_SHUTDOWN_GRACE_SEC,
+    bind_mcp_workspace,
     build_mcp_tool_schemas,
     mcp_args_to_cli_argv,
     subcommand_from_mcp_tool,
@@ -261,6 +262,10 @@ def _rejected(code: str, message: str) -> dict:
 
 class _Bridge:
     def __init__(self) -> None:
+        workspace = Path.cwd()
+        # A bridge launched inside a snapshot (or handed over from there) has no host workspace.
+        in_releases = _is_installed_runtime(_ROOT) and workspace.is_relative_to(_ROOT.parents[1])
+        self._workspace = "" if in_releases else str(workspace)
         self._write_lock = Lock()
         self._slot_lock = Lock()
         self._active: dict[tuple[type, Any], Event] = {}
@@ -312,6 +317,7 @@ class _Bridge:
             arguments = params.get("arguments", {})
             if not isinstance(arguments, dict):
                 raise ValueError("BBX tool arguments must be an object")
+            arguments = bind_mcp_workspace(subcommand, arguments, self._workspace)
             argv, payload = mcp_args_to_cli_argv(subcommand, arguments)
         except ValueError as exc:
             return _rejected("INVALID_ARGUMENTS", str(exc))
@@ -526,11 +532,11 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--protocol-version", choices=_PROTOCOL_VERSIONS, default=_PROTOCOL_VERSIONS[0])
     args = parser.parse_args()
-    # The plugin starts inside its runtime, which release GC can remove.
+    bridge = _Bridge()
+    # An explicit launch inside a snapshot must not pin it against release GC.
     if _ROOT.name == "bbx-runtime" and Path.cwd().is_relative_to(_ROOT.parent):
         anchor_runtime_paths(os.environ)
         os.chdir(_ROOT.parent.parent)
-    bridge = _Bridge()
     bridge._protocol_version = args.protocol_version
     try:
         _serve(bridge)

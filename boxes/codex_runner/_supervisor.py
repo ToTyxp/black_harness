@@ -5,11 +5,11 @@ from dataclasses import dataclass
 import logging
 from pathlib import Path
 import secrets
-import shutil
 import time
 
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC, STALLED_DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import AttemptIdentity
+from contracts.primitives.atomic_io import rmtree_owned
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._admission import StoppedTurn
@@ -22,7 +22,7 @@ def _cleanup_turn_tmp(temporary: Path | None, stopped: bool, result: dict | None
         retained = stopped is not True
         if not retained:
             try:
-                shutil.rmtree(temporary)
+                rmtree_owned(temporary)
             except OSError:
                 retained = True
         if retained and result is not None:

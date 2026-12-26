@@ -22,7 +22,9 @@ from assembly.container import (
     record_hook_verdict, safe_append_event, safe_append_events,
 )
 from boxes.fact_ledger import iter_agy_events
-from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, normalize_host_mcp_tool
+from contracts.cli.cli_contract import (
+    MCP_OUTPUT_LIMIT_BYTES, bind_mcp_workspace, mcp_tool_name, normalize_host_mcp_tool,
+)
 from contracts.ports.guard_contract import HostToolRequest
 from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
 from contracts.ports.ledger_contract import FactEventInput
@@ -145,6 +147,11 @@ def _build_host_request(payload: Mapping[str, Any]) -> HostToolRequest:
         raise ValueError("Malformed toolCall.args")
     ws = _extract_workspace(payload, strict=True)
     cwd = _opt_str(payload, "cwd") or ws
+    if normalized := normalize_host_mcp_tool(tool_name, args_map):
+        subcommand, arguments = normalized
+        bound = bind_mcp_workspace(subcommand, arguments, ws or cwd)
+        if bound is not arguments:
+            tool_name, args_map = mcp_tool_name(subcommand), bound
     transcript_path = _opt_str(payload, "transcriptPath")
     last_user_input = _opt_str(payload, "lastUserInput")
     conversation_id = _opt_str(payload, "conversationId")
@@ -213,11 +220,12 @@ def _post_tool_target(
     else:
         try:
             normalized = normalize_host_mcp_tool(name, args)
+            if normalized is None:
+                return None
+            subcommand, arguments = normalized
+            arguments = bind_mcp_workspace(subcommand, arguments, ws or _opt_str(payload, "cwd"))
         except ValueError:
             return None
-        if normalized is None:
-            return None
-        subcommand, arguments = normalized
         repo = arguments["repo"] if isinstance(arguments.get("repo"), str) else ""
         branch = arguments["branch"] if isinstance(arguments.get("branch"), str) else ""
         verified_sha = arguments["verified_sha"] if isinstance(arguments.get("verified_sha"), str) else ""

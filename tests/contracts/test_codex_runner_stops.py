@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 import os
+from pathlib import Path
 import signal
 import socket
 import subprocess
@@ -15,11 +16,32 @@ from boxes.codex_runner.runner import _StartReport, _TURN_CONTROL_TIMEOUT_SEC, _
 from boxes.codex_runner._defaults import CONTROL_TIMEOUT
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding
-from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
+from tests.contracts._codex_runner_test_base import LiveRunnerTestBase, thread_response
 
 
 class StopTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_confirmed_stop_removes_readonly_module_cache(self):
+        created = []
+
+        def populate_cache(params, sid):
+            temporary = Path(params["config"]["shell_environment_policy"]["set"]["TMPDIR"])
+            module = temporary / "go-mod/example.org/pkg@v1.0.0"
+            module.mkdir(parents=True)
+            (module / "pkg.go").write_text("package pkg\n")
+            module.chmod(0o555)
+            module.parent.chmod(0o555)
+            created.append(temporary)
+            return thread_response(params, sid)
+
+        with patch("tests.contracts._codex_runner_test_base.thread_response", populate_cache):
+            result = self.runner.run_turn(replace(self.request, sandbox="cow"))
+        self.assertTrue(result.ok, result)
+        self.assertFalse(result.stop_unconfirmed)
+        self.assertNotIn("turn_tmp_retained", result.metrics)
+        temporary, = created
+        self.assertFalse(temporary.exists())
 
     def test_retry_is_registered_before_reservation_and_both_stops_survive(self):
         self.use_rejection_fixture()

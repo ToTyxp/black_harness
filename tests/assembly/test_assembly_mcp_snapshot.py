@@ -1,11 +1,13 @@
 """Submit, exec, review, and hook receipts through the exported MCP bridge."""
 
+from contextlib import chdir
 import fcntl
 import json
 import os
 from stat import S_IMODE
 import textwrap
 import time
+from unittest.mock import patch
 
 from assembly.build_release import validate_release_snapshot
 from assembly.container import OCC_WRITERS_LOCK
@@ -96,13 +98,69 @@ class ExportedMcpTests(_assembly_test_base.AssemblyTestBase):
             time.sleep(0.02)
         self.assertEqual(finished.read_text(), "lease:2")
 
+    def test_exported_consult_uses_host_workspace_for_omitted_and_dot_repo(self):
+        self._use_local_snapshot()
+        runtime = self.plugins_dir / "bbx-runtime"
+        # Echo the actual turn directory without launching a pool or opening a proxy socket.
+        container = runtime / "assembly/container.py"
+        container.chmod(0o644)
+        with container.open("a") as stream:
+            stream.write(textwrap.dedent("""
+                class CodexRunner(CodexRunner):
+                    def run_turn(self, req, **kwargs):
+                        assert req.repo == req.cwd and req.sandbox == "readonly"
+                        return TurnResult(True, 0, raw_text=req.cwd)
+            """))
+        container.chmod(0o444)
+        server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
+        self.assertNotIn("cwd", server)
+        entry = server["args"][-1].replace("${PLUGIN_ROOT}", str(runtime))
+        repo = self.tmp / "host workspace"
+        head = self.init_repo(repo)
+        transcript = self.home / ".gemini/antigravity/brain/research/.system_generated/logs/transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>[Message] sender=parent content=Inspect",
+        }) + "\n")
+        with chdir(repo):
+            session = self.enterContext(mcp_session(entry, os.environ.copy()))
+        self.enterContext(patch.object(self, "_env", os.environ.copy))
+        host = {"workspacePaths": [str(repo)], "cwd": str(self.tmp),
+                "conversationId": "research", "transcriptPath": str(transcript)}
+        for index, operand in enumerate(({}, {"repo": "."}), 1):
+            with self.subTest(operand=operand):
+                args = {"prompt_text": "Inspect", **operand}
+                payload = {**host, "toolCall": {"name": "bbx_consult", "args": args}}
+                code, out = self._run_hook("PreToolUse", json.dumps(payload))
+                self.assertEqual((code, json.loads(out)), (0, {"decision": "allow"}))
+                session.call("bbx_consult", index, **args)
+                result = session.receive()["result"]
+                receipt = json.loads(result["content"][0]["text"])
+                self.assertFalse(result["isError"], receipt)
+                self.assertEqual(receipt["repo_head_sha"], head)
+                self.assertEqual(receipt["raw_text"], str(repo))
+                payload["toolResult"] = result
+                self.assertEqual(self._run_hook("PostToolUse", json.dumps(payload)), (0, ""))
+        rows = ledger_rows(self.log_dir)
+        self.assertEqual(sum(row["action"] == "turn_complete" for row in rows), 2)
+        self.assertTrue(any(row["component"] == "runtime_hook" for row in rows))
+        self.assertEqual({row["local_only"]["repo"] for row in rows}, {str(repo)})
+
+        protected = {**host, "cwd": str(repo), "workspacePaths": [str(self.home / ".agents/skills")],
+                     "toolCall": {"name": "call_mcp_tool", "args": {
+                         "ServerName": "bbx", "ToolName": "bbx_consult", "Arguments": {"prompt_text": "Inspect"},
+                     }}}
+        code, out = self._run_hook("PreToolUse", json.dumps(protected))
+        self.assertEqual((code, json.loads(out)["decision"]), (0, "deny"))
+        self.assertIn("protected path", json.loads(out)["reason"])
+
     def test_exported_mcp_calls_submit_exec_and_review(self) -> None:
         runtime = self.snap_a / "bbx-runtime"
         entry = self.plugins_dir / "bbx-runtime" / "bin" / "bbx-mcp"
         config = json.loads((runtime / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertEqual(config["mcpServers"]["bbx"], {
             "command": "python3", "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
-            "cwd": "${PLUGIN_ROOT}", "timeoutSeconds": MCP_HOST_TIMEOUT_SEC,
+            "timeoutSeconds": MCP_HOST_TIMEOUT_SEC,
         })
         self.assertEqual(S_IMODE(entry.stat().st_mode), 0o555)
         self.assertTrue((runtime / "assembly" / "bbx_mcp.py").is_file())

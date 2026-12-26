@@ -6,7 +6,7 @@ from math import ceil, isfinite
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
 
-from ._cli_grammar import BBX_SUBCOMMANDS, OptionSpec, _DELEGATE_OPTIONS, _positional_specs
+from ._cli_grammar import BBX_SUBCOMMANDS, OptionSpec, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
 from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
@@ -312,7 +312,7 @@ def build_mcp_tool_schemas() -> list[dict[str, Any]]:
                     "branch": "Absolute host main repository path.",
                     "review": "Absolute host main repository path.",
                     "exec": "Absolute host repository or registered child worktree path.",
-                    "consult": "Absolute host repository path. Omit to use the current directory.",
+                    "consult": "Absolute host repository path. Omit or pass '.' to use the host workspace.",
                 }.get(subcommand, "Absolute host repository path.")
                 if spec.mcp_repo_default is not None:
                     properties[name]["default"] = spec.mcp_repo_default
@@ -361,6 +361,17 @@ def _require_absolute_host_path(key: str, value: Any) -> None:
         raise ValueError(f"{key} requires an absolute host path")
 
 
+def bind_mcp_workspace(
+    subcommand: str, arguments: Mapping[str, Any], workspace: str,
+) -> Mapping[str, Any]:
+    """Bind only the declared repo default, leaving explicit operands for normal validation."""
+    default = BBX_SUBCOMMANDS[subcommand].mcp_repo_default
+    if default is None or arguments.get("repo", default) != default:
+        return arguments
+    _require_absolute_host_path("workspace", workspace)
+    return {**arguments, "repo": str(Path(workspace) / default)}
+
+
 def _validate_mcp_slice(flag: str, value: dict, *, for_patch: bool = False) -> None:
     properties = _slice_spec_properties(for_patch=for_patch)
     if not for_patch:
@@ -407,25 +418,13 @@ def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
     raise ValueError(f"{opt.flag} requires a string value")
 
 
-def mcp_args_to_cli_argv(
-    subcommand: str, arguments: Mapping[str, Any], *, stdin_threshold_bytes: int | None = None
-) -> Tuple[list[str], Optional[str]]:
-    """Default to stdin for patches and for slices or prompts over 64 KiB."""
-    if subcommand not in MCP_EXPOSED_SUBCOMMANDS:
-        raise ValueError(f"Unknown BBX MCP subcommand: {subcommand}")
-    spec = BBX_SUBCOMMANDS[subcommand]
-    positional_specs = _positional_specs(spec)
-    option_specs = {_mcp_option_key(opt.flag): opt for opt in spec.options if opt.mcp_exposed}
-    unknown = arguments.keys() - option_specs.keys() - {name for name, _ in positional_specs}
-    if unknown:
-        raise ValueError(f"Unknown {subcommand} MCP arguments: {', '.join(sorted(unknown))}")
-
+def _mcp_positionals(spec: SubcommandSpec, arguments: Mapping[str, Any]) -> list[str]:
     positionals = []
-    for name, required in positional_specs:
+    for name, required in _positional_specs(spec):
         default = spec.mcp_repo_default if name == "repo" else None
         if name not in arguments and default is None:
             if required:
-                raise ValueError(f"{subcommand} requires {name}")
+                raise ValueError(f"{spec.name} requires {name}")
             positionals.append("")
             continue
         value = arguments.get(name, default)
@@ -434,7 +433,22 @@ def mcp_args_to_cli_argv(
         if not isinstance(value, str) or not value:
             raise ValueError(f"{name} requires a nonempty string")
         positionals.append(value)
+    return positionals
 
+
+def mcp_args_to_cli_argv(
+    subcommand: str, arguments: Mapping[str, Any], *, stdin_threshold_bytes: int | None = None
+) -> Tuple[list[str], Optional[str]]:
+    """Default to stdin for patches and for slices or prompts over 64 KiB."""
+    if subcommand not in MCP_EXPOSED_SUBCOMMANDS:
+        raise ValueError(f"Unknown BBX MCP subcommand: {subcommand}")
+    spec = BBX_SUBCOMMANDS[subcommand]
+    option_specs = {_mcp_option_key(opt.flag): opt for opt in spec.options if opt.mcp_exposed}
+    unknown = arguments.keys() - option_specs.keys() - {name for name, _ in _positional_specs(spec)}
+    if unknown:
+        raise ValueError(f"Unknown {subcommand} MCP arguments: {', '.join(sorted(unknown))}")
+
+    positionals = _mcp_positionals(spec, arguments)
     options: dict[str, str] = {}
     stdin_payload = None
     for key, opt in option_specs.items():

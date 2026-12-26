@@ -14,6 +14,8 @@ BBX（BlackBox Execution）是一个**面向多 Agent 协同交互的专用 Harn
 
 [CLI 契约](contracts/cli/cli_contract.py) 定义 18 个子命令，其中 15 个投影为 MCP 工具，包括 11 个核心工具与 4 个恢复工具。`lead`、`recast` 和 `gc` 仅支持 CLI。
 
+无锁宿主子代理调用 `bbx_consult` 时，省略 `repo` 或传 `.` 均使用宿主工作区。宿主应在该工作区启动 MCP 桥，切换工作区后需重连。指定其他仓库时传绝对路径。
+
 ## 在 Codex 项目中启用 BBX
 
 macOS 本地项目可由 Codex 主控负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支用一个 AGY 通信会话联系原生队长，队长向 Codex 工兵派工。先登录 AGY，启用同一快照的 `bbx-runtime` 与 `bbx-conductor`，确认 Codex 工兵环境可用。切片派工依赖 jj，最低版本见 [MIN_JJ_VERSION](vocab/protocol.py)。

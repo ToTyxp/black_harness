@@ -22,6 +22,7 @@ from ._cli_mcp import (
     MCP_SERVER_KEY as MCP_SERVER_KEY,
     MCP_SHUTDOWN_GRACE_SEC as MCP_SHUTDOWN_GRACE_SEC,
     MCP_TOOL_PREFIX as MCP_TOOL_PREFIX,
+    bind_mcp_workspace as bind_mcp_workspace,
     derive_mcp_timeouts as derive_mcp_timeouts,
     build_mcp_tool_schemas as build_mcp_tool_schemas,
     extract_mcp_host_path_access as extract_mcp_host_path_access,
