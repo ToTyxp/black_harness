@@ -3,7 +3,7 @@
 import unittest
 
 from contracts.primitives.path_rules import (
-    allows_path, compile_scope, conflicts_path, is_metadata_path, matches, matches_path_globs,
+    allows_path, compile_scope, conflicts_path, escape_protect_brackets, is_metadata_path, matches, matches_path_globs,
     scope_contains, strict_shrink, write_scopes_overlap,
 )
 from vocab import (
@@ -13,6 +13,18 @@ from vocab import (
 
 
 class PathRulesTests(unittest.TestCase):
+    def test_route_brackets_are_escaped_only_for_protection(self):
+        self.assertEqual(escape_protect_brackets("[locale]"), "[[]locale]")
+        for route in ("app/[locale]/page.tsx", "app/[[...slug]]/page.tsx", "pages/[id].ts"):
+            pattern = escape_protect_brackets(route)
+            self.assertTrue(matches_path_globs(route, [pattern]))
+            for scope in (route, pattern):
+                with self.assertRaises(ValueError):
+                    compile_scope([scope])
+        self.assertTrue(matches_path_globs("pages/[id].ts", [escape_protect_brackets("pages/[id].*")]))
+        self.assertFalse(matches_path_globs("pages/i.ts", [escape_protect_brackets("pages/[id].*")]))
+        self.assertTrue(matches_path_globs("pages/i.ts", ["pages/[id].*"]))
+
     def test_branch_namespace(self):
         self.assertEqual(MAIN_REF, HEADS_PREFIX + "main")
         self.assertEqual(short_branch_name(parse_ordinary_branch_ref("feat/topic")), "feat/topic")

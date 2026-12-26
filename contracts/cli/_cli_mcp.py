@@ -20,7 +20,7 @@ MCP_SERVER_KEY = "bbx"
 MCP_PLUGIN_SERVER_NAMES = frozenset({"bbx", "bbx-runtime_bbx"})
 MCP_TOOL_PREFIX = "bbx_"
 MCP_CORE_SUBCOMMANDS = (
-    "branch", "delegate", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status",
+    "branch", "delegate", "submit", "wait", "abort", "review", "exec", "consult", "merge-main", "merge-branch", "status",
 )
 MCP_RECOVERY_SUBCOMMANDS = ("run", "land-batch", "update-spec", "reverify")
 MCP_EXPOSED_SUBCOMMANDS = MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS
@@ -44,6 +44,7 @@ MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
 MCP_IO_POLL_SEC = 0.1
 MCP_OUTPUT_LIMIT_BYTES = 1_048_576
 MCP_PREVIEW_BYTES = 16_384
+CONSULT_INLINE_TEXT_BYTES = MCP_PREVIEW_BYTES
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean git-free temporary checkout with no .git directory, no .git/info/exclude, "
@@ -60,6 +61,7 @@ _MCP_TOOL_DESCRIPTIONS = {
     "abort": "Explicitly cancel an in-flight lease after pool-side stop confirmation, or verify external binding to release an UNKNOWN sealed lease.",
     "review": "Run an isolated CoW convergence review on a clean delivery branch using the branch contract snapshot.",
     "exec": "Run a model turn with a prompt in a read-only or copy-on-write sandbox.",
+    "consult": "Ask a read-only repository question as an unlocked host subagent. The out path holds the full answer.",
     "merge-main": "Merge a verified Plan trunk into main after AGY force_ask or Codex desktop confirmation.",
     "merge-branch": "Merge a verified child branch into the feat/* parent frozen in its snapshot without force_ask. "
                     "The coordinator may merge child branches. A squad lead may merge only ACTIVE delegated "
@@ -144,6 +146,12 @@ _MCP_OPTION_DESCRIPTIONS = {
         "--out": "Omit by default (runtime writes an immutable archive report in scratch/ or temp outside worktrees and records "
                  "it in the branch snapshot; pass an explicit path outside child_wt only to export an extra copy).",
         "--agy-session": _INHERITED_SESSION_DESCRIPTION,
+    },
+    "consult": {
+        "--prompt": "Absolute host path to the question file. Supply this or prompt_text.",
+        "--prompt-text": "Inline question to investigate in the repository. Supply this or prompt.",
+        "--effort": "Reasoning effort for the read-only investigation.",
+        "--multi-agent": "Enable parallel exploration for broad questions. Defaults to false.",
     },
     "exec": {
         "--prompt": "Absolute host file path outside branch and slice worktrees.",
@@ -302,7 +310,11 @@ def build_mcp_tool_schemas() -> list[dict[str, Any]]:
                     "branch": "Absolute host main repository path.",
                     "review": "Absolute host main repository path.",
                     "exec": "Absolute host repository or registered child worktree path.",
+                    "consult": "Absolute host repository path. Omit to use the current directory.",
                 }.get(subcommand, "Absolute host repository path.")
+                if spec.mcp_repo_default is not None:
+                    properties[name]["default"] = spec.mcp_repo_default
+                    continue
             if is_required:
                 required.append(name)
         for opt in spec.options:
@@ -332,7 +344,7 @@ def build_mcp_tool_schemas() -> list[dict[str, Any]]:
                     "required": ["action", *(_mcp_option_key(flag) for flag in mandatory)],
                 })
             schema["allOf"] = [{"oneOf": variants}]
-        elif subcommand == "exec":
+        elif any(opt.mutex_group == "prompt" for opt in spec.options):
             schema["allOf"] = [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}]
         tools.append({
             "name": mcp_tool_name(subcommand),
@@ -408,13 +420,14 @@ def mcp_args_to_cli_argv(
 
     positionals = []
     for name, required in positional_specs:
-        if name not in arguments:
+        default = spec.mcp_repo_default if name == "repo" else None
+        if name not in arguments and default is None:
             if required:
                 raise ValueError(f"{subcommand} requires {name}")
             positionals.append("")
             continue
-        value = arguments[name]
-        if name == "repo":
+        value = arguments.get(name, default)
+        if name == "repo" and (default is None or value != default):
             _require_absolute_host_path(name, value)
         if not isinstance(value, str) or not value:
             raise ValueError(f"{name} requires a nonempty string")
@@ -469,7 +482,8 @@ def extract_mcp_host_path_access(subcommand: str, arguments: Mapping[str, Any]) 
     keys.extend(_mcp_option_key(opt.flag) for opt in spec.options if opt.file_operand)
     paths = []
     for key in keys:
-        if isinstance(value := arguments.get(key), str):
+        default = spec.mcp_repo_default if key == "repo" else None
+        if isinstance(value := arguments.get(key, default), str):
             paths.append((value, key == "out"))
             if key == "out" and value.strip():
                 paths.append((f"{value}.partial", True))

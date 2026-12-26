@@ -4,11 +4,27 @@ import json
 from math import ceil
 from unittest import TestCase
 
-from contracts.cli.cli_contract import MCP_CHILD_TERM_GRACE_SEC, MCP_SHUTDOWN_GRACE_SEC, mcp_args_to_cli_argv
+from contracts.cli.cli_contract import (
+    MCP_CHILD_TERM_GRACE_SEC, MCP_SHUTDOWN_GRACE_SEC, extract_mcp_host_path_access, mcp_args_to_cli_argv,
+)
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC, STALLED_DETACH_TIMEOUT_SEC
 
 
 class McpTransportTests(TestCase):
+    def test_consult_default_repo_and_prompt_transport(self):
+        for args in ({"prompt_text": "问"}, {"prompt_text": "问", "repo": "."}):
+            self.assertEqual(mcp_args_to_cli_argv("consult", args, stdin_threshold_bytes=2),
+                             (["consult", "--prompt-text=-", "--", "."], "问"))
+            self.assertEqual(extract_mcp_host_path_access("consult", args), [(".", False)])
+        args = {"repo": "/repo", "prompt": "/q", "multi_agent": True}
+        self.assertEqual(mcp_args_to_cli_argv("consult", args),
+                         (["consult", "--prompt=/q", "--multi-agent", "--", "/repo"], None))
+        self.assertEqual(extract_mcp_host_path_access("consult", args), [("/repo", False), ("/q", False)])
+        for invalid in ({}, {"prompt": "relative"}, {**args, "prompt_text": "q"}, {**args, "effort": "bad"},
+                        {**args, "model": "override"}, {**args, "out": "/out"}, {**args, "repo": "relative"}):
+            with self.subTest(args=invalid), self.assertRaises(ValueError):
+                mcp_args_to_cli_argv("consult", invalid)
+
     def test_large_patch_stays_off_argv(self):
         patch = {"context_refs": [f"目录/{i}.py" for i in range(12000)]}
         arguments = {

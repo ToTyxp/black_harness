@@ -30,6 +30,7 @@ LeaseState = Literal[
 ]
 OPEN_LEASE_STATES: frozenset[str] = frozenset({"ACTIVE", "SUBMITTED", "UNKNOWN"})
 REVIEW_ARCHIVE_DIR = "bbx-reviews"
+CONSULT_ARCHIVE_DIR = "bbx-consults"
 DEFAULT_COORDINATOR = "agy"
 BRANCH_COORDINATORS = (DEFAULT_COORDINATOR, "codex")
 DEFAULT_SLICE_MAX_ATTEMPTS = 1

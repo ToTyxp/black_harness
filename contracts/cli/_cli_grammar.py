@@ -34,6 +34,7 @@ class SubcommandSpec:
     repo: bool = True
     positionals: Tuple[Tuple[str, bool], ...] = ()
     options: Tuple[OptionSpec, ...] = ()
+    mcp_repo_default: Optional[str] = None
 
 
 # Action-specific required and optional flags, shared by CLI validation and MCP schemas.
@@ -164,6 +165,16 @@ BBX_SUBCOMMANDS: Dict[str, SubcommandSpec] = {
             OptionSpec("--model", default=_EXEC.model),
             OptionSpec("--session"),
             OptionSpec("--agy-session"),
+            OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),
+        ),
+    ),
+    "consult": SubcommandSpec(
+        "consult",
+        mcp_repo_default=".",
+        options=(
+            OptionSpec("--prompt", file_operand=True, mutex_group="prompt"),
+            OptionSpec("--prompt-text", mutex_group="prompt"),
+            OptionSpec("--effort", choices=_EXEC.allowed_efforts, default=_EXEC.effort),
             OptionSpec("--multi-agent", dest="multi_agent", takes_value=False),
         ),
     ),

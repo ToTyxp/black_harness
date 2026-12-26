@@ -12,6 +12,39 @@ from typing import Any, Literal
 from .json_strict import dumps_bytes_strict
 
 
+def _remove_directory(parent: int, name: str) -> None:
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        opened = os.fstat(fd)
+        if opened.st_uid != os.getuid():
+            raise PermissionError(f"Directory belongs to another user: {name}")
+        mode = stat.S_IMODE(opened.st_mode)
+        if mode & 0o700 != 0o700:
+            os.fchmod(fd, mode | 0o700)
+        for child in os.listdir(fd):
+            entry = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(entry.st_mode):
+                _remove_directory(fd, child)
+            else:
+                os.unlink(child, dir_fd=fd)
+        if not os.path.samestat(opened, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+            raise OSError(f"Directory replaced during cleanup: {name}")
+        os.rmdir(name, dir_fd=parent)
+    finally:
+        os.close(fd)
+
+
+def rmtree_owned(root: Path) -> None:
+    """Remove an owned tree below a trusted parent, including read-only module caches."""
+    if not root.name or root.name == "..":
+        raise ValueError("Expected a named directory")
+    parent = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _remove_directory(parent, root.name)
+    finally:
+        os.close(parent)
+
+
 def sync_directory(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:

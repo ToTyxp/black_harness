@@ -4,9 +4,11 @@ import ast
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from .path_rules import is_metadata_path
 
-_ROOTS = {"vocab", "contracts", "boxes", "assembly", "scripts"}
-_SUFFIXES = {".py", ".js", ".mjs", ".sh"}
+_EXCLUDED_DIRS = {"tests", "test", "__tests__", "node_modules", "vendor", "target", "dist", "build",
+                  "docs", ".agents", ".."}
+_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".rs", ".go", ".mbt", ".sh"}
 _DECISIONS = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)
 
 
@@ -40,8 +42,9 @@ def _peak_function_cc(source: str) -> tuple[int, str]:
 
 def hotspot_paths(changed_files: Sequence[str]) -> set[Path]:
     return {rel for rel in map(Path, changed_files)
-            if len(rel.parts) >= 2 and rel.parts[0] in _ROOTS and rel.suffix in _SUFFIXES
-            and ".." not in rel.parts and "tests" not in rel.parts and ".generated." not in rel.name}
+            if not rel.is_absolute() and rel.suffix in _SUFFIXES
+            and _EXCLUDED_DIRS.isdisjoint(rel.parts) and ".generated." not in rel.name
+            and not is_metadata_path(rel.as_posix())}
 
 
 def _metrics(rel, source):

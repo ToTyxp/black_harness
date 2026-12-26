@@ -13,10 +13,12 @@ from unittest.mock import patch
 from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS,
     CLI_CONTRACT_VERSION,
+    CONSULT_INLINE_TEXT_BYTES,
     MCP_CALL_TIMEOUT_SEC,
     MCP_CHILD_TERM_GRACE_SEC,
     MCP_CORE_SUBCOMMANDS,
     MCP_HOST_TIMEOUT_SEC,
+    MCP_PREVIEW_BYTES,
     MCP_RECOVERY_SUBCOMMANDS,
     MCP_SHUTDOWN_GRACE_SEC,
     build_bbx_parser,
@@ -35,6 +37,7 @@ from contracts.cli.cli_contract import (
     validate_bbx_subcommand_options,
 )
 from contracts.ports.guard_contract import BranchWorktreeStatus
+from contracts.policies.guard_policy import load_guard_policy
 from contracts.policies.model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, MAX_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT, VALID_REASONING_EFFORTS,
     WORKER_REASONING_EFFORTS,
@@ -42,7 +45,7 @@ from contracts.policies.model_policy import (
 from contracts.policies.review_policy import REVIEW_MODES, ReviewMode, load_review_policy
 from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
 from contracts.ports.worktree_contract import (
-    DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
+    CONSULT_ARCHIVE_DIR, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
     BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, WorktreeOccPort,
 )
 from scripts.checks import check_mcp_schemas
@@ -65,9 +68,9 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(decoded.lead_repo, Path("PROJECT").resolve())
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "13.0")
+        self.assertEqual(CLI_CONTRACT_VERSION, "14.0")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
-            "branch", "delegate", "lead", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status",
+            "branch", "delegate", "lead", "submit", "wait", "abort", "review", "exec", "consult", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
         })
         submit = self.parser.parse_args([
@@ -84,6 +87,23 @@ class CliContractTests(unittest.TestCase):
         status = self.parser.parse_args(["status", "--pool", "--probe", "--stats"])
         self.assertTrue(status.pool and status.probe and status.stats)
         self.assertIsNone(status.repo)
+
+    def test_consult_is_limited_to_host_subagents_and_read_only_inputs(self):
+        roles = load_guard_policy().host_roles
+        self.assertEqual(roles.host_subagent_bbx, ("help", "status", "consult"))
+        for commands in (roles.squad_lead_bbx, roles.deputy_bbx, roles.coordinator_extra_bbx, roles.codex_subagent_bbx):
+            self.assertNotIn("consult", commands)
+        self.assertEqual(CONSULT_ARCHIVE_DIR, "bbx-consults")
+        self.assertEqual(CONSULT_INLINE_TEXT_BYTES, MCP_PREVIEW_BYTES)
+        args = self.parser.parse_args(["consult", ".", "--prompt-text=question"])
+        self.assertEqual(args.repo, Path.cwd())
+        self.assertFalse(args.multi_agent)
+        self.assertEqual(args.effort, self.parser.parse_args(["exec", ".", "--prompt-text=q"]).effort)
+        self.assertEqual({opt.flag for opt in BBX_SUBCOMMANDS["consult"].options},
+                         {"--prompt", "--prompt-text", "--effort", "--multi-agent"})
+        for invalid in ([], ["--prompt=/q", "--prompt-text=q"], ["--prompt=/q", "--out=/out"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                self.parser.parse_args(["consult", ".", *invalid])
 
     def test_retires_work_and_land_batch_options(self):
         for command, args in (
@@ -417,10 +437,10 @@ class McpContractTests(unittest.TestCase):
         self.assertLess(MCP_SHUTDOWN_GRACE_SEC, host_headroom)
 
     def test_tool_schemas(self):
-        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "delegate", "submit", "wait", "abort", "review", "exec", "merge-main", "merge-branch", "status"))
+        self.assertEqual(MCP_CORE_SUBCOMMANDS, ("branch", "delegate", "submit", "wait", "abort", "review", "exec", "consult", "merge-main", "merge-branch", "status"))
         self.assertEqual(MCP_RECOVERY_SUBCOMMANDS, ("run", "land-batch", "update-spec", "reverify"))
         tools = json.loads(json.dumps(build_mcp_tool_schemas()))
-        self.assertEqual(len(tools), 14)
+        self.assertEqual(len(tools), 15)
         schemas = {subcommand_from_mcp_tool(tool["name"]): tool["inputSchema"] for tool in tools}
         self.assertEqual(tuple(schemas), MCP_CORE_SUBCOMMANDS + MCP_RECOVERY_SUBCOMMANDS)
         for schema in schemas.values():
@@ -435,6 +455,7 @@ class McpContractTests(unittest.TestCase):
             ("run", ["repo", "run_id", "slice_id"], "repo run_id slice_id model effort auto_stage continue note findings expect_round max_attempts fresh_session rebase_target"),
             ("review", ["repo", "branch"], "repo branch focus multi_agent gate plan prior_review protect out agy_session effort model"),
             ("exec", ["repo"], "repo prompt prompt_text instructions schema out sandbox effort model session agy_session multi_agent"),
+            ("consult", [], "repo prompt prompt_text effort multi_agent"),
             ("merge-branch", ["repo", "branch", "verified_sha"], "repo branch verified_sha cleanup"),
             ("land-batch", ["repo", "run_id"], "repo run_id handoff"),
         ):
@@ -445,6 +466,11 @@ class McpContractTests(unittest.TestCase):
                          ["open", "shrink", "escalate", "takeover", "abort"])
         self.assertEqual(schemas["branch"]["allOf"], [{"anyOf": [{"required": ["plan"]}, {"required": ["goal"]}]}])
         self.assertEqual(schemas["exec"]["allOf"], [{"oneOf": [{"required": ["prompt"]}, {"required": ["prompt_text"]}]}])
+        self.assertEqual(schemas["consult"]["allOf"], schemas["exec"]["allOf"])
+        consult = schemas["consult"]["properties"]
+        self.assertEqual(consult["repo"]["default"], ".")
+        self.assertEqual({key: value for key, value in consult["effort"].items() if key != "description"},
+                         schemas["exec"]["properties"]["effort"])
         self.assertNotIn("allOf", schemas["submit"])
         self.assertNotIn("allOf", schemas["review"])
         self.assertEqual(schemas["review"]["properties"]["effort"]["default"], "high")

@@ -313,6 +313,13 @@ class LiveTurnPublic:
 
 @dataclass(frozen=True)
 class PoolLivePublic:
+    """Public pool observation without process, checkout or private binding data.
+
+    active_turns counts all active turns. live_turns contains only rows with
+    publishable fields. Throughput is tokens per second and cache hits are a
+    fraction in [0, 1]. Missing measurements are None.
+    """
+
     running: bool
     stopping: bool = False
     active_turns: Count = 0

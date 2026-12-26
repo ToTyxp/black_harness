@@ -259,6 +259,11 @@ def matches(path: str, pattern: str, *, protection: bool = False) -> bool:
     return len(parts) in offsets
 
 
+def escape_protect_brackets(pattern: str) -> str:
+    """Quote literal route brackets for protect while retaining * and ? wildcards."""
+    return pattern.replace("[", "[[]")
+
+
 def matches_path_globs(path: str, patterns) -> bool:
     repo_path(path)
     return any(matches(path, pattern, protection=True) for pattern in scope_patterns(patterns))

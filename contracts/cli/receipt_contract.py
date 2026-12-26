@@ -13,7 +13,8 @@ from contracts.primitives.runtime_env import OutputProfile
 from ._cli_mcp import MCP_OUTPUT_LIMIT_BYTES, MCP_PREVIEW_BYTES
 
 _ATTACHMENTS = frozenset({"raw_text", "details", "preflight_checks", "slice_dispositions", "findings"})
-_DIAGNOSTICS = frozenset({"summary", "reason", "error", "code", "detail"})
+_DIAGNOSTICS = frozenset({"summary", "error", "detail"})
+_COMMIT_FIELDS = ("landed_oid", "verified_sha", "parent_after")
 _SUBMIT_FIELDS = {f.name for f in fields(SubmitResult)}
 _IDENTITY = {f.name for f in fields(TicketBinding)} & {f.name for f in fields(LeaseTicket)}
 
@@ -74,10 +75,13 @@ def _frame(data: dict[str, Any]) -> bytes:
     return dumps_bytes_strict(data, ensure_ascii=False, separators=(",", ":")) + b"\n"
 
 
-def _failure(data: dict[str, Any], *, body: str = "") -> bytes:
-    failure = {"ok": False, "truncated": True, "evidence_incomplete": True}
-    for key in ("partial_out", "session_id", "partial_output_bytes", "idle_for_sec",
-                "request_id", "run_id", "verdict", "out_path", "out", "exit_code"):
+def _incomplete(data: dict[str, Any], *, body: str = "") -> bytes:
+    committed = data.get("ok") is True and any(data.get(key) for key in _COMMIT_FIELDS)
+    failure = {"ok": committed, "truncated": True, "evidence_incomplete": True}
+    for key in (*_COMMIT_FIELDS, "verdict", "intent_aligned", "reviewed_sha", "instance_id", "round",
+                "out_path", "out", "reason", "code", "exit_code", "partial_out", "session_id",
+                "partial_output_bytes", "idle_for_sec", "preflight_event_id", "request_id", "run_id",
+                "omitted_fields"):
         if key in data and len(_frame({**failure, key: data[key]})) <= MCP_OUTPUT_LIMIT_BYTES:
             failure[key] = data[key]
     if body:
@@ -88,6 +92,77 @@ def _failure(data: dict[str, Any], *, body: str = "") -> bytes:
         if len(_frame(failure)) > MCP_OUTPUT_LIMIT_BYTES:
             del failure["hint"]
     return _frame(failure)
+
+
+def _collection_groups(data: dict[str, Any]):
+    """Group repeated paths under one omission marker, retaining candidate identities and counts."""
+    for path in ("verify.matched_repo_paths", "gate_result.matched_repo_paths", "violations",
+                 "conflict_markers", "merged_child.changed_files", "turn.deliverables"):
+        parent, _, key = path.rpartition(".")
+        owner = data.get(parent) if parent else data
+        if isinstance(owner, dict) and isinstance(owner.get(key), list) and owner[key]:
+            yield path, key, [owner]
+    attribution = data.get("child_attribution")
+    if isinstance(attribution, dict) and isinstance(rows := attribution.get("candidates"), list):
+        owners = [row for row in rows if isinstance(row, dict) and isinstance(row.get("matched_paths"), list)]
+        if owners:
+            yield "child_attribution.candidates[*].matched_paths", "matched_paths", owners
+
+
+def _reserve_controls(data: dict[str, Any]) -> bytes:
+    """Remove the largest remaining collection first, only while the frame is oversized."""
+    frame = _frame(data)
+    if len(frame) <= MCP_OUTPUT_LIMIT_BYTES:
+        return frame
+
+    def encoded_size(group):
+        _, key, owners = group
+        return sum(len(dumps_bytes_strict(row[key], ensure_ascii=False, separators=(",", ":")))
+                   for row in owners)
+
+    for path, key, owners in sorted(_collection_groups(data), key=encoded_size, reverse=True):
+        for row in owners:
+            del row[key]
+        data.setdefault("omitted_fields", []).append(path)
+        frame = _frame(data)
+        if len(frame) <= MCP_OUTPUT_LIMIT_BYTES:
+            break
+    return frame
+
+
+def _reduce_receipt(data: dict[str, Any]) -> bytes:
+    reduced = {key: value for key, value in data.items() if key not in _ATTACHMENTS}
+    reduced["truncated"] = True
+    if data.get("verdict") == "ISSUES_FOUND" or data.get("intent_aligned") is False:
+        reduced.update(ok=False, evidence_incomplete=True)
+    # Without a written file, exec's only complete output is raw_text or its summary.
+    out = data.get("out", data.get("out_path"))
+    body_key = None
+    if "raw_text" in data and not (isinstance(out, str) and out.strip()):
+        body_key = "raw_text" if data["raw_text"] else "summary"
+        if body_key in data:
+            reduced[body_key] = data[body_key]
+    if omitted := sorted(data.keys() - reduced.keys()):
+        reduced.setdefault("omitted_fields", []).extend(omitted)
+    previews = {key: value for key, value in reduced.items()
+                if key in _DIAGNOSTICS and key != body_key and isinstance(value, str)}
+    reduced.update(dict.fromkeys(previews, ""))
+    frame = _reserve_controls(reduced)
+    if len(frame) > MCP_OUTPUT_LIMIT_BYTES:
+        body = reduced.get(body_key)
+        return _incomplete(reduced, body=body if isinstance(body, str) else "")
+
+    # Reserve all control evidence first. A JSON escape costs at most six bytes per input byte.
+    remaining = MCP_OUTPUT_LIMIT_BYTES - len(frame)
+    for key, value in previews.items():
+        preview = clip_utf8(value, MCP_PREVIEW_BYTES)
+        cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
+        if cost > remaining:
+            preview = clip_utf8(value, remaining // 6)
+            cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
+        reduced[key] = preview
+        remaining -= cost
+    return _frame(reduced)
 
 
 def encode_cli_receipt(payload: Mapping[str, Any] | SubmitResult, profile: OutputProfile = "cli") -> bytes:
@@ -107,34 +182,4 @@ def encode_cli_receipt(payload: Mapping[str, Any] | SubmitResult, profile: Outpu
     frame = _frame(data)
     if len(frame) <= MCP_OUTPUT_LIMIT_BYTES:
         return frame
-
-    if data.get("verdict") == "ISSUES_FOUND":
-        return _failure(data)
-    reduced = {key: value for key, value in data.items() if key not in _ATTACHMENTS}
-    reduced["truncated"] = True
-    # Without a written file, exec's only complete output is raw_text or its summary.
-    out = data.get("out", data.get("out_path"))
-    body_key = None
-    if "raw_text" in data and not (isinstance(out, str) and out.strip()):
-        body_key = "raw_text" if data["raw_text"] else "summary"
-        if body_key in data:
-            reduced[body_key] = data[body_key]
-    previews = {key: value for key, value in reduced.items()
-                if key in _DIAGNOSTICS and key != body_key and isinstance(value, str)}
-    reduced.update(dict.fromkeys(previews, ""))
-    frame = _frame(reduced)
-    if len(frame) > MCP_OUTPUT_LIMIT_BYTES:
-        body = reduced.get(body_key)
-        return _failure(data, body=body if isinstance(body, str) else "")
-
-    # Reserve all control evidence first. A JSON escape costs at most six bytes per input byte.
-    remaining = MCP_OUTPUT_LIMIT_BYTES - len(frame)
-    for key, value in previews.items():
-        preview = clip_utf8(value, MCP_PREVIEW_BYTES)
-        cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
-        if cost > remaining:
-            preview = clip_utf8(value, remaining // 6)
-            cost = len(dumps_bytes_strict(preview, ensure_ascii=False)) - 2
-        reduced[key] = preview
-        remaining -= cost
-    return _frame(reduced)
+    return _reduce_receipt(data)

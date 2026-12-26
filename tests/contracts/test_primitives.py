@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
-from contracts.primitives.atomic_io import file_lock, try_lock_existing, write_bytes_atomic, write_json_atomic
+from contracts.primitives.atomic_io import file_lock, rmtree_owned, try_lock_existing, write_bytes_atomic, write_json_atomic
 from contracts.primitives.json_strict import (
     StrictJsonError, dumps_bytes_strict, dumps_strict, load_json_strict, load_strict,
     loads_strict,
@@ -150,11 +150,21 @@ class HotspotTests(unittest.TestCase):
             ), ("boxes/f.py (1 line, max CC=4 in f)", "vocab/broken.py (7 lines)",
                 "contracts/b.js (6 lines)", "scripts/a.sh (6 lines)"))
 
+    def test_hotspots_across_languages_and_layouts(self):
+        files = ["main.go", "crates/lib.rs", "apps/[id]/index.tsx", "lib/mod.ts", "tool.cjs", "src/main.mbt"]
+        changed = [self.write(name, "x\nx") for name in files]
+        changed.append(self.write("other/check.py", "def f(): return a or b or c\n"))
+        self.assertEqual(collect_hotspot_advisories(
+            self.root, changed, max_file_lines=1, max_function_cc=1, max_items=len(changed),
+        ), ("other/check.py (1 line, max CC=3 in f)", *(f"{name} (2 lines)" for name in sorted(files))))
+
     def test_only_changed_regular_production_sources(self):
         ignored = [self.write(name, "x\nx") for name in (
-            "tests/a.py", "boxes/tests/a.js", "scripts/a.generated.mjs", "assembly/a.txt", "other/a.py",
+            "tests/a.py", "boxes/tests/a.js", "scripts/a.generated.mjs", "assembly/a.txt",
+            "src/test/a.ts", "ui/__tests__/test.tsx", "node_modules/a.js", "vendor/x.go",
+            "crates/target/gen.rs", "dist/lib.cjs", "build/a.mbt", "docs/sample.py", ".agents/tool.sh",
         )]
-        unchanged = self.write("boxes/unchanged.py", "x\nx")
+        unchanged = self.write("other/a.py", "x\nx")
         (self.root / "boxes/link.py").symlink_to(self.root / unchanged)
         (self.root / "boxes/alias").symlink_to(self.root / "other")
         (self.root / "boxes/unreadable.py").write_bytes(b"\xff\n\xff")
@@ -249,6 +259,34 @@ class AtomicIoTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.path = self.root / "state"
+
+    def test_remove_readonly_tree_without_following_links(self):
+        module = self.path / "mod"
+        module.mkdir(parents=True)
+        (module / "go.mod").write_text("module example")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").touch()
+        (module / "link").symlink_to(outside)
+        (module / "broken").symlink_to(outside / "missing")
+        module.chmod(0o555)
+        self.path.chmod(0o555)
+        rmtree_owned(self.path)
+        self.assertFalse(self.path.exists())
+        self.assertTrue((outside / "keep").exists())
+        self.path.symlink_to(outside)
+        with self.assertRaises(OSError):
+            rmtree_owned(self.path)
+        self.assertTrue((outside / "keep").exists())
+
+    def test_foreign_directory_rejected_before_chmod_or_removal(self):
+        self.path.mkdir()
+        (self.path / "keep").touch()
+        self.path.chmod(0o555)
+        with patch("os.getuid", return_value=os.getuid() + 1), self.assertRaises(PermissionError):
+            rmtree_owned(self.path)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o555)
+        self.assertTrue((self.path / "keep").exists())
 
     def test_replace_sync_order_permissions_and_json(self):
         events = []

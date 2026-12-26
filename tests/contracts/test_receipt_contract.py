@@ -6,7 +6,7 @@ import unittest
 from contracts.cli.cli_contract import (
     MCP_OUTPUT_LIMIT_BYTES, MCP_PREVIEW_BYTES, compact_submit_result, encode_cli_receipt, restore_submit_result,
 )
-from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
+from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding, VerifyResult
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
 from vocab import BbxError
 
@@ -81,10 +81,64 @@ class ReceiptTests(unittest.TestCase):
 
     def test_diagnostic_escapes_cannot_displace_control_evidence(self):
         identity = "x" * (MCP_OUTPUT_LIMIT_BYTES - 256)
-        receipt = self.mcp({"ok": True, "request_id": identity, "reason": "\x00" * 10000})
+        receipt = self.mcp({"ok": True, "request_id": identity, "reason": "LANDED", "code": "OK",
+                            "detail": "\x00" * 10000})
         self.assertTrue(receipt["ok"])
         self.assertEqual(receipt["request_id"], identity)
-        self.assertTrue(receipt["reason"])
+        self.assertEqual((receipt["reason"], receipt["code"]), ("LANDED", "OK"))
+        self.assertTrue(receipt["detail"])
+
+    def test_blocking_reviews_keep_identity_and_archive_evidence(self):
+        for verdict, aligned in (("ISSUES_FOUND", True), ("PASS", False)):
+            controls = dict(verdict=verdict, intent_aligned=aligned, reviewed_sha="a" * 40, instance_id="i",
+                            round=2, out_path="/archive", out="/copy", reason="BLOCKED", code="REVIEW")
+            for large in ("findings", "future_control"):
+                receipt = self.mcp({"ok": True, **controls, large: ["x" * MCP_OUTPUT_LIMIT_BYTES]})
+                self.assertFalse(receipt["ok"])
+                self.assertTrue(receipt["evidence_incomplete"])
+                self.assertEqual({key: receipt[key] for key in controls}, controls)
+
+    def test_large_gate_and_candidate_paths_preserve_attribution(self):
+        paths = ("x" * MCP_OUTPUT_LIMIT_BYTES,)
+        gate = VerifyResult(False, 1, "check", "failed", "FAILED", False, paths)
+        candidate = {"child_ref": "feat/a", "match_count": 1, "matched_paths": paths}
+        receipt = self.mcp({"ok": False, "reason": "REVIEW_GATE_FAILED", "gate_result": gate,
+                            "child_attribution": {"status": "exact", "candidates": [candidate]}})
+        self.assertEqual(set(receipt["omitted_fields"]),
+                         {"gate_result.matched_repo_paths", "child_attribution.candidates[*].matched_paths"})
+        self.assertEqual(receipt["child_attribution"],
+                         {"status": "exact", "candidates": [{"child_ref": "feat/a", "match_count": 1}]})
+        self.assertEqual(receipt["gate_result"]["reason"], "FAILED")
+        self.assertEqual(receipt["reason"], "REVIEW_GATE_FAILED")
+        self.assertEqual(gate.matched_repo_paths, paths)
+        self.assertEqual(candidate["matched_paths"], paths)
+
+    def test_commit_evidence_survives_nested_and_unknown_oversize_fields(self):
+        large = ["x" * MCP_OUTPUT_LIMIT_BYTES]
+        for key, extra, path in (
+            ("landed_oid", {"verify": {"matched_repo_paths": large}}, "verify.matched_repo_paths"),
+            ("verified_sha", {"merged_child": {"changed_files": large, "parent_after": "p"}},
+             "merged_child.changed_files"),
+            ("parent_after", {"turn": {"deliverables": large}}, "turn.deliverables"),
+            ("landed_oid", {"future": large}, None),
+        ):
+            receipt = self.mcp({"ok": True, key: "a" * 40, **extra})
+            self.assertTrue(receipt["ok"])
+            self.assertEqual(receipt[key], "a" * 40)
+            if path:
+                self.assertEqual(receipt["omitted_fields"], [path])
+            else:
+                self.assertTrue(receipt["evidence_incomplete"])
+            if key == "verified_sha":
+                self.assertEqual(receipt["merged_child"], {"parent_after": "p"})
+
+    def test_small_collections_survive_removal_of_larger_evidence(self):
+        for key in ("violations", "conflict_markers"):
+            receipt = self.mcp({"ok": False, "verify": {"matched_repo_paths": ["keep"]},
+                                key: ["x" * MCP_OUTPUT_LIMIT_BYTES]})
+            self.assertEqual(receipt["omitted_fields"], [key])
+            self.assertNotIn(key, receipt)
+            self.assertEqual(receipt["verify"]["matched_repo_paths"], ["keep"])
 
     def test_issue_evidence_never_silently_dropped(self):
         payload = {"ok": True, "verdict": "ISSUES_FOUND", "out_path": "report.json", "findings": ["blocker"]}

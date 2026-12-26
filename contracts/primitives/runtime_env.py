@@ -37,6 +37,32 @@ def expand_host_user(raw: str, home: Path) -> str:
     return os.path.expanduser(raw)
 
 
+def toolchain_env(writable_root: Path, env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build PATH and cache overrides only. The caller owns the writable root."""
+    home = resolve_host_home(env)
+    paths = _env(env).get("PATH", os.defpath).split(os.pathsep)
+    for entry in ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.cargo/bin",
+                  "~/go/bin", "~/.bun/bin", "~/.moon/bin", "~/Library/pnpm", "~/.local/share/mise/shims"):
+        path = expand_host_user(entry, home)
+        if path not in paths:
+            paths.append(path)
+    root = writable_root.resolve()
+    caches = {
+        "CARGO_TARGET_DIR": "cargo-target",
+        "GOCACHE": "go",
+        "GOMODCACHE": "go-mod",
+        "XDG_CACHE_HOME": "xdg",
+        "UV_CACHE_DIR": "uv",
+        "PIP_CACHE_DIR": "pip",
+        "npm_config_cache": "npm",
+        "pnpm_config_store_dir": "pnpm-store",
+        "npm_config_store_dir": "pnpm-store",
+        "YARN_CACHE_FOLDER": "yarn",
+        "YARN_GLOBAL_FOLDER": "yarn-global",
+    }
+    return {"PATH": os.pathsep.join(paths), **{key: str(root / name) for key, name in caches.items()}}
+
+
 def expand_host_path(raw: str | Path, env: Mapping[str, str] | None = None, *, home: Path | None = None) -> Path:
     """Expand the home prefix while retaining relative paths and final symlinks."""
     path = Path(raw)

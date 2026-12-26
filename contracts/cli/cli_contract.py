@@ -8,6 +8,7 @@ from ._cli_grammar import (
     is_bbx_help_argv as is_bbx_help_argv,
 )
 from ._cli_mcp import (
+    CONSULT_INLINE_TEXT_BYTES as CONSULT_INLINE_TEXT_BYTES,
     MCP_CALL_TIMEOUT_SEC as MCP_CALL_TIMEOUT_SEC,
     MCP_CHILD_TERM_GRACE_SEC as MCP_CHILD_TERM_GRACE_SEC,
     MCP_CORE_SUBCOMMANDS as MCP_CORE_SUBCOMMANDS,
@@ -46,4 +47,4 @@ from contracts.policies.model_policy import VALID_REASONING_EFFORTS as VALID_REA
 from contracts.primitives.runtime_env import RUNS_HOME_SUBDIR as RUNS_HOME_SUBDIR
 
 # The MCP bridge reads this literal from the target runtime snapshot.
-CLI_CONTRACT_VERSION = "13.0"
+CLI_CONTRACT_VERSION = "14.0"

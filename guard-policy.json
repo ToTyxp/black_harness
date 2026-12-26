@@ -62,7 +62,7 @@
     "deputy_bbx": ["help", "status", "submit", "wait", "abort", "exec", "delegate"],
     "coordinator_extra_bbx": ["branch", "merge-branch", "lead"],
     "codex_subagent_bbx": ["help", "status"],
-    "host_subagent_bbx": ["help", "status"]
+    "host_subagent_bbx": ["help", "status", "consult"]
   },
   "sandboxes": {
     "readonly": {

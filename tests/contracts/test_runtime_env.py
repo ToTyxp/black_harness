@@ -11,6 +11,26 @@ from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
 
 class RuntimeEnvTests(unittest.TestCase):
+    def test_toolchain_overrides_use_host_path_and_private_cache_root(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        env = {"HOME": "/host", "PATH": "/bin:/host/go/bin", "GOCACHE": "outside", "UNRELATED": "x"}
+        overrides = runtime.toolchain_env(root / "turn", env)
+        paths = overrides.pop("PATH").split(os.pathsep)
+        self.assertEqual(paths[:2], ["/bin", "/host/go/bin"])
+        self.assertEqual(paths.count("/host/go/bin"), 1)
+        for entry in ("/opt/homebrew/bin", "/usr/local/bin", "/host/.local/bin", "/host/.cargo/bin",
+                      "/host/.bun/bin", "/host/.moon/bin", "/host/Library/pnpm", "/host/.local/share/mise/shims"):
+            self.assertIn(entry, paths)
+        self.assertNotIn("UNRELATED", overrides)
+        self.assertTrue({"GOCACHE", "GOMODCACHE", "XDG_CACHE_HOME", "UV_CACHE_DIR", "PIP_CACHE_DIR",
+                         "npm_config_cache", "CARGO_TARGET_DIR"} <= overrides.keys())
+        for value in overrides.values():
+            self.assertEqual(Path(value).parent, root / "turn")
+            self.assertNotIn("$TMPDIR", value)
+        self.assertNotEqual(overrides["GOCACHE"], overrides["GOMODCACHE"])
+        self.assertNotEqual(overrides["CARGO_TARGET_DIR"], runtime.toolchain_env(root, env)["CARGO_TARGET_DIR"])
+        self.assertFalse((root / "turn").exists())
+
     def test_canonical_path_preserves_missing_tail_and_resolves_aliases(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         (root / "Code").mkdir()
