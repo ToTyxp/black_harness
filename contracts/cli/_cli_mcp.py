@@ -394,9 +394,9 @@ def _encode_mcp_option(opt: OptionSpec, value: Any) -> str:
 
 
 def mcp_args_to_cli_argv(
-    subcommand: str, arguments: Mapping[str, Any], *, stdin_threshold_bytes: int = 65536
+    subcommand: str, arguments: Mapping[str, Any], *, stdin_threshold_bytes: int | None = None
 ) -> Tuple[list[str], Optional[str]]:
-    """Return argv starting with the subcommand and optional text to send on stdin."""
+    """Default to stdin for patches and slices, and for prompts over 64 KiB."""
     if subcommand not in MCP_EXPOSED_SUBCOMMANDS:
         raise ValueError(f"Unknown BBX MCP subcommand: {subcommand}")
     spec = BBX_SUBCOMMANDS[subcommand]
@@ -437,10 +437,12 @@ def mcp_args_to_cli_argv(
         if opt.flag == "--findings" and isinstance(value, list) and not value:
             continue
         encoded = _encode_mcp_option(opt, value)
-        if opt.flag in ("--patch", "--slices", "--prompt-text") and (
-            encoded == "-" or len(encoded.encode("utf-8")) > stdin_threshold_bytes
-        ):
-            stdin_payload, encoded = encoded, "-"
+        if opt.flag in ("--patch", "--slices", "--prompt-text"):
+            threshold = stdin_threshold_bytes
+            if threshold is None and opt.flag == "--prompt-text":
+                threshold = 65536
+            if threshold is None or encoded == "-" or len(encoded.encode("utf-8")) > threshold:
+                stdin_payload, encoded = encoded, "-"
         options[opt.flag] = encoded
 
     if error := _option_rules_error(subcommand, options, positionals):

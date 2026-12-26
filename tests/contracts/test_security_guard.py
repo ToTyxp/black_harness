@@ -891,7 +891,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                         if command == "submit":
                             args["allow"] = ["src/**"]
                         codex_root = ("deny", "guard:host.branch_protect")
-                    argv, _ = mcp_args_to_cli_argv(command, args)
+                    argv, _ = mcp_args_to_cli_argv(command, args, stdin_threshold_bytes=sys.maxsize)
                     calls = [(mcp_tool_name(command), args)]
                 else:
                     argv = [command, repo, *options]

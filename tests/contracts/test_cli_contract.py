@@ -6,6 +6,7 @@ from io import StringIO
 from inspect import signature
 import json
 from pathlib import Path
+import sys
 from typing import get_args
 import unittest
 from unittest.mock import patch
@@ -514,9 +515,9 @@ class McpContractTests(unittest.TestCase):
             "repo": "/repo", "branch": "feat/test", "request_id": "req-1",
             "verify_cmd": "python3 -B -m unittest test_feature", "slices": slices,
         })
-        self.assertIsNone(payload)
         options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
-        self.assertEqual(json.loads(options["--slices"]), slices)
+        self.assertEqual(options["--slices"], "-")
+        self.assertEqual(json.loads(payload), slices)
 
         for bad in (
             {"slice_id": "legacy", "scope": spec["scope"], "spec": spec},
@@ -531,7 +532,7 @@ class McpContractTests(unittest.TestCase):
         args = {"repo": "/repo", "branch": "feat/test", "request_id": "req-1", "protect": ["docs/**"], "run_id": "retry",
                 "slices": [{"slice_id": "s1", "scope": {"allowed": ["src/**"]}}]}
         argv, payload = mcp_args_to_cli_argv("submit", args)
-        self.assertIsNone(payload)
+        self.assertEqual(json.loads(payload), args["slices"])
         options, _ = parse_bbx_subcommand_args("submit", argv[1:])
         self.assertEqual(json.loads(options["--protect"]), args["protect"])
         self.assertEqual(options["--run-id"], args["run_id"])
@@ -564,7 +565,7 @@ class McpContractTests(unittest.TestCase):
             "slices": [{"slice_id": "s1", "scope": {"allowed": ["src/**"]}}],
         }
         with patch("json.loads", side_effect=AssertionError("Unexpected JSON decode")):
-            argv, payload = mcp_args_to_cli_argv("submit", args)
+            argv, payload = mcp_args_to_cli_argv("submit", args, stdin_threshold_bytes=sys.maxsize)
             with self.assertRaisesRegex(ValueError, "--protect requires a list of nonempty strings"):
                 mcp_args_to_cli_argv("submit", args | {"protect": [" "]})
         self.assertIsNone(payload)
