@@ -34,6 +34,11 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIn(name, vocab.__all__)
                 self.assertIs(getattr(vocab, name), getattr(protocol, name))
 
+    def test_workspace_layout(self):
+        self.assertEqual(protocol.WORKSPACE_ID_FILE, "workspace_id")
+        self.assertEqual(protocol.WORKSPACE_BINDING_FILE, ".bbx-workspace.json")
+        self.assertEqual(protocol.ARCHIVE_SUBDIR, "archive")
+
     def test_worktree_exports(self):
         for name in ("POLICY_LOCK_FILE", "RUN_LOCKS_SUBDIR", "SLICE_LOCKS_SUBDIR", "LEASES_SUBDIR",
                      "JOBS_SUBDIR", "REQUESTS_SUBDIR", "DELEGATION_WORKTREES_DIR"):

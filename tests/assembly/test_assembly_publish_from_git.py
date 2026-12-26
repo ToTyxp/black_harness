@@ -71,7 +71,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             check=check,
         )
 
-    def test_git_export_from_4fdc987(self) -> None:
+    def test_git_export_from_stable_release(self) -> None:
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("No Git metadata in source export")
         sha = STABLE_RELEASES[0]
@@ -82,14 +82,44 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
 
         args = REPO_ROOT, self.tmp / "releases", sha
         snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
-        self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
-        with self.assertRaisesRegex(ValueError, "text_budget"):
-            build_release_snapshot(*args, from_git=True)
+        self.assertEqual(build_release_snapshot(*args, from_git=True), snapshot)
         runtime = snapshot / "bbx-runtime"
-        timeouts = json.loads((runtime / "model-policy.json").read_bytes())["timeouts"]
-        self.assertEqual(timeouts, {"turn_sec": 600.0, "model_catalog_sec": 10.0})
+        policy = json.loads((runtime / "model-policy.json").read_bytes())
+        turn_sec = max(row["max_sec"] for row in policy["effort_turn_timeouts"].values())
         server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(timeouts["turn_sec"])[1])
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(turn_sec)[1])
+
+    def test_retired_git_export_is_rejected(self):
+        sha = "4fdc987206443e9cb04b24d033eef8faa93dcdc3"
+        if not (REPO_ROOT / ".git").exists() or git(REPO_ROOT, "cat-file", "-e", sha, check=False).returncode:
+            self.skipTest(f"Historical Git object {sha} unavailable")
+        with self.assertRaisesRegex(ValueError, "ARCHIVE_SUBDIR"):
+            build_release_snapshot(REPO_ROOT, self.tmp / "releases", sha, from_git=True)
+
+    def test_cached_incompatible_snapshots_fail_before_drain(self):
+        for missing in ("ARCHIVE_SUBDIR", "WORKSPACE_ID_FILE", "text_budget.py"):
+            with self.subTest(missing=missing):
+                releases = self.publish_root / missing
+                runtime = build_release_snapshot(
+                    self.release_repo, releases, self.first_release, from_git=True,
+                ) / "bbx-runtime"
+                if missing == "text_budget.py":
+                    path = runtime / "contracts/primitives/text_budget.py"
+                    path.parent.chmod(0o755)
+                    path.unlink()
+                    path.parent.chmod(0o555)
+                else:
+                    path = runtime / "vocab/protocol.py"
+                    path.chmod(0o644)
+                    path.write_text(path.read_text().replace(missing, "REMOVED"))
+                    path.chmod(0o444)
+                for flag in ("--target-sha", "--rollback"):
+                    result = self._run_publisher(releases, flag, self.first_release, check=False)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(missing, result.stderr)
+                    self.assertFalse(os.path.lexists(releases / "current"))
+                    self.assertEqual(list(self.publish_cfg.iterdir()), [])
+                    self.assertEqual(list(self.publish_plugins.iterdir()), [])
 
     def test_git_export_with_historical_two_key_timeouts(self) -> None:
         source = self.tmp / "two-key-source"
@@ -181,7 +211,10 @@ def load_model_policy():
         sha_1, sha_2 = self.first_release, self.second_release
 
         for sha in (sha_1, sha_2):
+            links = {link: link.lstat().st_ino for link in self.publish_plugins.iterdir()}
             res = self._run_publisher(rel_dir, "--target-sha", sha)
+            for link, inode in links.items():
+                self.assertEqual(link.lstat().st_ino, inode)
             self.assertTrue(json.loads(res.stdout.strip().splitlines()[-1])["ok"])
             self.assertEqual(
                 {bundle.name for bundle in (rel_dir / sha).iterdir()},
@@ -201,7 +234,14 @@ def load_model_policy():
         finally:
             os.close(lock_fd)
 
+        runtime = self.publish_plugins / "bbx-runtime"
+        conductor = self.publish_plugins / "bbx-conductor"
+        runtime.unlink()
+        runtime.symlink_to(rel_dir / sha_2 / runtime.name)
+        conductor.unlink()
         result = self._run_publisher(rel_dir, "--rollback", sha_1)
+        for link in (runtime, conductor):
+            self.assertEqual(os.readlink(link), str(rel_dir / "current" / link.name))
         self.assertEqual(json.loads(result.stdout)["mode"], "rollback_v10")
         self.assertEqual(os.readlink(rel_dir / "current"), str(rel_dir / sha_1))
 

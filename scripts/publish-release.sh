@@ -41,10 +41,17 @@ def _canon_dir(raw: Path) -> Path:
 
 
 def _atomic_symlink(target: str, link_path: Path) -> None:
+    if _read_symlink_or_none(link_path) == target:
+        return
+    if not link_path.is_symlink() and link_path.exists():
+        raise FileExistsError(f"Expected a symlink or missing path: {link_path}")
     tmp = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
     tmp.unlink(missing_ok=True)
     os.symlink(target, tmp)
-    os.replace(tmp, link_path)
+    try:
+        os.replace(tmp, link_path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _read_symlink_or_none(path: Path) -> str | None:
@@ -61,19 +68,20 @@ def _capture_host_state(releases_dir: Path, plugins_dir: Path) -> dict[str, Any]
     }
 
 
-def _restore_host_state(prev: dict[str, Any], releases_dir: Path, plugins_dir: Path) -> None:
-    current = releases_dir / "current"
-    if prev["current"] is not None:
-        _atomic_symlink(prev["current"], current)
-    elif current.is_symlink():
-        current.unlink(missing_ok=True)
-
-    for name, target in prev["plugins"].items():
-        link = plugins_dir / name
+def _restore_host_state(state: dict[str, Any], releases_dir: Path, plugins_dir: Path) -> None:
+    links = {releases_dir / "current": state["current"]}
+    links.update({plugins_dir / name: target for name, target in state["plugins"].items()})
+    for link, target in links.items():
         if target is not None:
             _atomic_symlink(target, link)
         elif link.is_symlink():
             link.unlink(missing_ok=True)
+    _verify_host_state(state, releases_dir, plugins_dir)
+
+
+def _verify_host_state(state: dict[str, Any], releases_dir: Path, plugins_dir: Path) -> None:
+    if _capture_host_state(releases_dir, plugins_dir) != state:
+        raise RuntimeError("Release pointer or plugin symlink mismatch")
 
 
 def _check_snapshot_config_dir(snap_dir: Path, cfg_dir: Path, *, label: str) -> None:
@@ -406,14 +414,14 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
         print(f"Release preparation failed: {exc}", file=sys.stderr)
         return 1
 
-    def _swap_pointers() -> None:
-        _atomic_symlink(str(snap_dir), current_link)
-        for bundle in PLUGIN_BUNDLES:
-            _atomic_symlink(str(current_link / bundle), plugins_dir / bundle)
+    target_state = {
+        "current": str(snap_dir),
+        "plugins": {name: str(current_link / name) for name in PLUGIN_BUNDLES},
+    }
 
     def switch() -> None:
         try:
-            _swap_pointers()
+            _restore_host_state(target_state, releases_dir, plugins_dir)
         except BaseException:
             _restore_host_state(prev_state, releases_dir, plugins_dir)
             raise
@@ -429,6 +437,7 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
             drain_under_launch_lock(cfg_dir, switch)
             try:
                 _run_smoke_checks(plugins_dir, mode=mode)
+                _verify_host_state(target_state, releases_dir, plugins_dir)
             except BaseException as smoke_error:
                 restoring = False
                 try:

@@ -299,11 +299,23 @@ class _TargetPolicy:
     release_rule_files: tuple[str, ...]
 
 
+def _probe_runtime(runtime: Path, script: str) -> str:
+    prelude = """
+import sys
+sys.path.insert(0, ".")
+from vocab.protocol import ARCHIVE_SUBDIR, WORKSPACE_ID_FILE
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-S", "-c", prelude + script], cwd=runtime, capture_output=True, text=True,
+    )
+    if result.returncode:
+        raise ValueError(f"Target policy validation failed: {result.stderr.strip()}")
+    return result.stdout
+
+
 def _target_policy(runtime: Path) -> _TargetPolicy:
     # Resolve policy modules and their default paths exclusively from the target runtime.
     script = """
-import sys
-sys.path.insert(0, ".")
 from contracts.policies.guard_policy import load_guard_policy
 from contracts.policies.model_policy import load_model_policy
 from contracts.policies.review_policy import load_review_policy
@@ -315,12 +327,7 @@ load_review_policy()
 print(dumps_strict({"turn_sec": model.max_turn_sec if hasattr(model, "max_turn_sec") else model.timeouts["turn_sec"],
                     "release_rule_files": guard.host_confirmation.release_rule_files}))
 """
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-S", "-c", script], cwd=runtime, capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise ValueError(f"Target policy validation failed: {result.stderr.strip()}")
-    data = check_keys(loads_strict(result.stdout), {"turn_sec", "release_rule_files"}, "target policy")
+    data = check_keys(loads_strict(_probe_runtime(runtime, script)), {"turn_sec", "release_rule_files"}, "target policy")
     turn_sec = data["turn_sec"]
     if type(turn_sec) not in (int, float) or not 0 < turn_sec <= sys.float_info.max:
         raise ValueError("Invalid target policy turn_sec")
@@ -373,7 +380,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
         "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
-            "source_metrics.py", *(("text_budget.py",) if not rollback else ()),
+            "source_metrics.py", "text_budget.py",
         )),
         *(f"bbx-runtime/contracts/{mod}" for mod in (
             "__init__.py", "policies/__init__.py", "ports/__init__.py", "cli/__init__.py",
@@ -405,6 +412,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
     if rollback or from_git:
         expected_rules = set(_target_policy(runtime).release_rule_files)
     else:
+        _probe_runtime(runtime, "")
         expected_rules = set(load_guard_policy(guard_path).host_confirmation.release_rule_files)
         load_model_policy(runtime / MODEL_POLICY_PATH.name)
         load_review_policy(runtime / REVIEW_POLICY_PATH.name)

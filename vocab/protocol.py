@@ -7,6 +7,7 @@ TEMP_FAILURE_EXIT_CODE = 75
 APPROVAL_POLICY_FILENAME = "approval_policy.json"
 
 WORKSPACE_ID_FILE = "workspace_id"
+WORKSPACE_BINDING_FILE = ".bbx-workspace.json"
 ARCHIVE_SUBDIR = "archive"
 RUN_NAMES_SUBDIR = "run-names"
 POLICY_LOCK_FILE = ".policy.lock"

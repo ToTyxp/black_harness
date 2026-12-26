@@ -16,8 +16,9 @@ from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
 # Lock order under <common_git>/bbx/ is policy_lock -> run_lock -> slice_lock -> instance_jj_lock.
-# Paths follow POLICY_LOCK_FILE -> RUN_LOCKS_SUBDIR/<run_id>.lock ->
-# SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock -> JJ_LOCKS_SUBDIR/<instance_id>.lock.
+# Paths: .policy.lock -> locks/runs/<sha256(run_id)[:2]>/<run_id>.lock ->
+# locks/slices/<sha256(run_id + "\0" + slice_id)[:16]>/<run_id>__<slice_id>.lock ->
+# jj-locks/<instance_id>.lock.
 # Normal workspace creation holds the first three locks to check ownership, only the last two
 # to create the workspace, then the first three to revalidate and publish. Each phase releases
 # all locks. Manual recovery and rebuild hold all four during graph writes. Model calls and
