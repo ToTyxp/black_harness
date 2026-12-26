@@ -9,7 +9,7 @@ from contracts.policies.guard_policy import SandboxAccess, get_guard_policy
 from contracts.primitives.path_rules import fold
 from contracts.primitives.runtime_env import (
     resolve_canonical_path, resolve_codex_bin, resolve_config_dir, resolve_host_home, resolve_log_dir, resolve_plugins_dir,
-    resolve_releases_dir, resolve_runtime_bin_override, resolve_smoke_tmpdir,
+    resolve_releases_dir, resolve_runtime_bin_override, resolve_smoke_tmpdir, toolchain_env,
 )
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
 
@@ -101,6 +101,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         writable.append(tmp)
         filesystem[tmp] = "write"
         env["TMPDIR"] = tmp
+        env.update(toolchain_env(Path(tmp)))
     elif req.turn_tmp:
         raise ValueError("This sandbox cannot use a writable turn_tmp")
 

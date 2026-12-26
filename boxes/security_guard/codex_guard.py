@@ -86,7 +86,7 @@ def _inspect_bbx(
     command: str, args: dict, cwd: str, paths: ProtectedPaths, workspace: Path,
     subagent: bool, binding: BranchBindingLookup,
 ) -> GuardVerdict:
-    if subagent and command not in get_guard_policy().host_roles.codex_subagent_bbx:
+    if command == "consult" or subagent and command not in get_guard_policy().host_roles.codex_subagent_bbx:
         return _host_denial("BBX dispatch and delivery require the Codex root session.", "guard:host.bbx_role_denied")
     if reason := _bbx_payload_denial(command, args, cwd, paths, lead=False):
         return _host_denial(reason)
@@ -113,7 +113,7 @@ def _inspect_bash(source: str, cwd: str, paths: ProtectedPaths) -> GuardVerdict 
     segments = split_commands(source, paths.home)
     direct = parse_invocation(segments, cwd, paths.home)
     if direct is None:
-        check = inspect_shell(segments, cwd, paths, source=source)
+        check = inspect_shell(segments, cwd, paths)
         if check.denied:
             return _host_denial(check.denied, check.rule or "guard:host.protected_path")
         if check.confirm or check.ask:
@@ -162,7 +162,8 @@ def inspect_codex_tool(
     """Check visible host inputs without authenticating them as AGY or granting approval."""
     try:
         home = resolve_host_home()
-        paths = replace(ProtectedPaths.for_host(home, coordinator=True), require_direct_bbx=True)
+        role = "subagent" if subagent else "coordinator"
+        paths = replace(ProtectedPaths.for_host(home, host_role=role), require_direct_bbx=True)
         cwd = req.cwd
         workspace = Path(req.workspace)
         tool, args = req.tool_name, req.args

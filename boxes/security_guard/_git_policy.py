@@ -14,7 +14,7 @@ from contracts.primitives.runtime_env import clean_git_env, resolve_cache_dir
 from vocab.ids import COMMIT_OID_RE, HEADS_PREFIX, short_branch_name
 
 from ._file_policy import BranchCommand, _OUTSIDE_ALLOW, _branch_write_denial, _path_denial
-from ._git_scan import git_invocation, git_overrides
+from ._git_scan import git_invocation, git_options as scan_git_options, git_overrides
 from ._segment import ParsedSegment, program_name
 from .defaults import GIT_MUTATION_PROBE_TIMEOUT_SECONDS
 from .policy import ProtectedPaths, absolute, contained
@@ -222,11 +222,13 @@ def _has_safe_merge_args(git_args: tuple[str, ...]) -> bool:
 
 
 def _git_merge_config_is_safe(
-    cwd: str, ref: str, *, continuing: bool = False, allow_disabled_hooks: bool = False,
+    cwd: str, ref: str, *, continuing: bool = False, allow_disabled_hooks: bool = False, options: tuple[str, ...] = (),
 ) -> bool:
     branch = short_branch_name(ref)
     if _git_paths(cwd, "config", "--get-all", f"branch.{branch}.mergeOptions", missing_ok=True):
         return False
+    if any(option.disables_hooks for option in scan_git_options(options)):
+        return True
     hook_paths = _git_paths(cwd, "config", "--get-all", "core.hooksPath", missing_ok=True)
     if hook_paths:
         return allow_disabled_hooks and hook_paths == (os.devnull + "\n",)
@@ -262,7 +264,7 @@ def _is_safe_feature_merge(
         return (
             ref.startswith(_FEATURE_BRANCH_PREFIX) and len(ref) > len(_FEATURE_BRANCH_PREFIX)
             and _git_paths(git_cwd, "rev-parse", "--is-inside-work-tree") == ("true\n",)
-            and _git_merge_config_is_safe(git_cwd, ref, continuing=continuing)
+            and _git_merge_config_is_safe(git_cwd, ref, continuing=continuing, options=parsed.git_options)
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
@@ -311,6 +313,8 @@ def _git_cwd(
             safe_options &= option.name.partition("=")[0] in _GIT_LOCATION_OPTIONS
             if worker and readonly:
                 raise ValueError("Git global option is outside the read-only policy.")
+            if worker and option.name.startswith(("-c", "--config-env")):
+                raise ValueError("Git global option is outside the branch policy.")
     return cwd, safe_options
 
 
@@ -333,7 +337,7 @@ def _branch_git_cwd(options: tuple[str, ...], cwd: str, boundary: str, paths: Pr
 
 
 def _branch_git_paths(
-    subcommand: str, args: tuple[str, ...], branch_base_ref: str,
+    subcommand: str, args: tuple[str, ...], branch_base_ref: str, *, literal: bool,
 ) -> tuple[tuple[str, ...], str]:
     """Resolve inspectable Git pathspecs and the tree used by restore/reset."""
     if subcommand == "merge":
@@ -379,14 +383,16 @@ def _branch_git_paths(
             if before_separator != 1:
                 raise ValueError("Git reset requires a single source tree.")
             operands.pop(0)
-    if any(not path or path.startswith(":") or any(char in path for char in "*?[") for path in operands):
+    if not literal and any("[" in path or "]" in path for path in operands):
+        raise ValueError("Bracket paths require explicit literal pathspecs. Use git --literal-pathspecs add -- '<path>'.")
+    if any(not path or path.startswith(":") or any(char in path for char in "*?") for path in operands):
         raise ValueError("Git requires literal pathspecs for branch writes.")
     return tuple(operands), source
 
 
 def _git_paths(
     boundary: str, *args: str, missing_ok: bool = False, allow_conflicts: bool = False,
-    object_directory: Path | None = None,
+    object_directory: Path | None = None, stdin: bytes | None = None,
 ) -> tuple[str, ...]:
     git = shutil.which("git", path=os.defpath)
     if not git:
@@ -397,7 +403,7 @@ def _git_paths(
         env["GIT_OBJECT_DIRECTORY"] = str(object_directory)
     result = subprocess.run(
         (git, "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false", *args), cwd=boundary, env=env,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if stdin is None else None, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=GIT_MUTATION_PROBE_TIMEOUT_SECONDS, check=False,
     )
     if result.returncode == 1 and missing_ok:
@@ -407,24 +413,50 @@ def _git_paths(
     return tuple(os.fsdecode(path) for path in result.stdout.split(b"\0") if path)
 
 
+def _check_merge_attributes(
+    boundary: str, paths: set[str], *sources: tuple[str, ...], objects: Path | None = None,
+) -> None:
+    # Probe all tracked names, including unchanged files selected by a changed attributes file.
+    names = sorted(paths)
+    data = b"".join(os.fsencode(path) + b"\0" for path in names)
+    for source in sources:
+        values = _git_paths(
+            boundary, "check-attr", "-z", "--stdin", *source, "filter", "merge",
+            object_directory=objects, stdin=data,
+        )
+        if len(values) != 6 * len(names):
+            raise ValueError("Git merge attributes cannot be verified.")
+        for index, path in enumerate(names):
+            first, attr, driver, second, merge, strategy = values[index * 6:index * 6 + 6]
+            if (first, attr, second, merge) != (path, "filter", path, "merge"):
+                raise ValueError("Git merge attributes cannot be verified.")
+            if driver not in {"unset", "unspecified"} or strategy not in {
+                "set", "unset", "unspecified", "text", "binary", "union",
+            }:
+                raise ValueError("External Git filter or merge attributes are outside the branch policy.")
+
+
 def _git_merge_changed_paths(
-    boundary: str, args: tuple[str, ...], base_ref: str, diff: tuple[str, ...],
+    boundary: str, args: tuple[str, ...], base_ref: str, diff: tuple[str, ...], options: tuple[str, ...],
 ) -> Iterator[str]:
     if not os.path.lexists(os.path.join(boundary, ".git")):
         raise ValueError("Git merge requires a registered Git checkout.")
     ref, = _git_paths(boundary, "symbolic-ref", "--quiet", "HEAD")
     continuing = args == ("--continue",)
     if not _git_merge_config_is_safe(
-        boundary, ref.removesuffix("\n"), continuing=continuing, allow_disabled_hooks=True,
+        boundary, ref.removesuffix("\n"), continuing=continuing, allow_disabled_hooks=True, options=options,
     ):
-        raise ValueError("Git merge configuration is outside the branch policy.")
+        raise ValueError("Check merge options and disable hooks with git -c core.hooksPath=/dev/null merge ...")
     if _git_paths(
         boundary, "config", "--get-regexp",
-        r"^(pull\.twohead|merge\.(autostash|renormalize|.+\.driver)|filter\..+\.(clean|smudge|process))$",
+        r"^(pull\.twohead|merge\.(autostash|renormalize|default|.+\.driver))$",
         missing_ok=True,
     ):
         raise ValueError("Git merge configuration is outside the branch policy.")
+    paths = set(_git_paths(boundary, "ls-files", "--cached", "-z"))
+    paths.update(_git_paths(boundary, "ls-tree", "-r", "--name-only", "-z", "HEAD"))
     if continuing or args == ("--abort",):
+        _check_merge_attributes(boundary, paths, (), ("--cached",), ("--source=HEAD",))
         autostash, = _git_paths(boundary, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_AUTOSTASH")
         if os.path.lexists(autostash.removesuffix("\n")):
             raise ValueError("Git merge autostash is outside the branch policy.")
@@ -449,6 +481,9 @@ def _git_merge_changed_paths(
         raise ValueError("Git merge target must resolve to the frozen base branch.")
     target, = _git_paths(boundary, "rev-parse", "--verify", base_ref + "^{commit}")
     target = target.removesuffix("\n")
+    paths.update(_git_paths(boundary, "ls-tree", "-r", "--name-only", "-z", target))
+    sources = ((), ("--cached",), (f"--source={target}",))
+    _check_merge_attributes(boundary, paths, *sources)
     bases, = _git_paths(boundary, "merge-base", "--all", "HEAD", target)
     for base in bases.splitlines():
         yield from _git_paths(boundary, *diff, base, target, "--")
@@ -469,23 +504,32 @@ def _git_merge_changed_paths(
         )
         if not COMMIT_OID_RE.fullmatch(tree):
             raise ValueError("Git merge result tree cannot be verified.")
-        yield from _git_paths(boundary, *diff, "HEAD", tree, "--", object_directory=probe_objects)
+        changed = _git_paths(boundary, *diff, "HEAD", tree, "--", object_directory=probe_objects)
+        conflict_paths = []
         for entry in conflicts:
             _, separator, path = entry.partition("\t")
             if not separator or not path:
                 raise ValueError("Git merge conflict paths cannot be verified.")
-            yield path
+            conflict_paths.append(path)
+        generated = set(changed).union(conflict_paths) - paths
+        if generated:
+            _check_merge_attributes(boundary, generated, *sources)
+        _check_merge_attributes(boundary, paths | generated, (f"--source={tree}",), objects=probe_objects)
+        yield from changed
+        yield from conflict_paths
 
 
 def _git_changed_paths(
     subcommand: str, args: tuple[str, ...], cwd: str, boundary: str, operands: tuple[str, ...], source: str,
-    branch_base_ref: str,
+    branch_base_ref: str, options: tuple[str, ...],
 ) -> Iterator[str]:
     """Inspect paths affected without a literal target, including deleted tracked files."""
     diff = ("diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", "--no-renames")
-    specs = ("--", *(os.path.relpath(os.path.join(cwd, path), boundary) for path in operands))
+    # Git resolves its working directory before interpreting relative pathspecs.
+    physical_cwd, root = os.path.realpath(cwd), os.path.realpath(boundary)
+    specs = ("--", *(os.path.relpath(os.path.join(physical_cwd, path), root) for path in operands))
     if subcommand == "merge":
-        yield from _git_merge_changed_paths(boundary, args, branch_base_ref, (*diff, "--ignore-submodules=none"))
+        yield from _git_merge_changed_paths(boundary, args, branch_base_ref, (*diff, "--ignore-submodules=none"), options)
     elif subcommand == "commit":
         yield from _git_paths(boundary, *diff, "--cached", "--")
         if operands or any(
@@ -533,7 +577,10 @@ def branch_git_denial(parsed: ParsedSegment, context: BranchCommand) -> str:
         return ""
     if mode != "child_wt" or git_subcommand not in _CHILD_GIT_WRITES:
         return "Git operation is outside the branch policy."
-    operands, source = _branch_git_paths(git_subcommand, git_args, branch_base_ref)
+    operands, source = _branch_git_paths(
+        git_subcommand, git_args, branch_base_ref,
+        literal=parsed.literal_pathspecs,
+    )
     inspect_paths = bool(scope.reserved) or (
         (scope.protect or scope.role == "deputy") and os.path.lexists(os.path.join(boundary, ".git"))
     )
@@ -548,7 +595,7 @@ def branch_git_denial(parsed: ParsedSegment, context: BranchCommand) -> str:
     if git_subcommand == "merge" or inspect_paths:
         try:
             for path in _git_changed_paths(
-                git_subcommand, git_args, git_cwd, boundary, operands, source, branch_base_ref,
+                git_subcommand, git_args, git_cwd, boundary, operands, source, branch_base_ref, git_options,
             ):
                 if reason := _branch_write_denial(os.path.join(boundary, path), boundary, paths, scope):
                     return reason

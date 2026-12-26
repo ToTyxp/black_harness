@@ -1,0 +1,168 @@
+"""Authenticate host transcripts and parse branch lock headers."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import stat
+
+from contracts.ports.guard_contract import HostToolRequest, SessionIdentity, SubagentLock
+from contracts.primitives.json_strict import loads_strict
+from vocab import BbxError
+from vocab.ids import (
+    DELEGATION_BRANCH_SEP, is_ordinary_branch, parse_branch_ref, parse_ordinary_branch_ref, short_branch_name,
+)
+
+from .defaults import TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES
+from .policy import normalize_protected_globs, path_forms
+
+
+_LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
+_LOCK = re.compile(
+    r"\[SUBAGENT_LOCK\s+role=(?P<role>squad_lead|deputy)"
+    rf"\s+branch=(?P<branch>{_LOCK_PATH})"
+    rf"(?:\s+parent=(?P<parent>{_LOCK_PATH})\s+delegation=(?P<delegation>[^\s\]]+)\s+gen=(?P<gen>[1-9][0-9]*))?"
+    rf"\s+repo=(?P<repo>{_LOCK_PATH})"
+    r"""(?:\s+protect=(?P<protect>"[^"\r\n]+"|'[^'\r\n]+'|[^\s"'<>]+))?\](?=\s|<|$)"""
+)
+_HOST_SYSTEM_PREAMBLE = (
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+    "It is provided by the system as important information to pay attention to."
+)
+_ENVELOPE = re.compile(
+    rf"(?:{re.escape(_HOST_SYSTEM_PREAMBLE)}\s*)?<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender=\S+"
+)
+_ENVELOPE_CONTENT = re.compile(r"[^\r\n]*?\bcontent=")
+
+
+def _lock_path(value: str) -> str:
+    return value[1:-1] if value.startswith(("'", '"')) else value
+
+
+def _lock_protect(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    if not raw.startswith(("'", '"')):
+        depth = 0
+        for char in raw:
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth -= 1
+                if depth < 0:
+                    raise ValueError("Unbalanced protection pattern")
+        if depth:
+            raise ValueError("Unbalanced protection pattern")
+    return normalize_protected_globs(_lock_path(raw).split(","))
+
+
+def _parse_lock(match: re.Match[str]) -> SubagentLock:
+    branch = short_branch_name(parse_branch_ref(_lock_path(match["branch"])))
+    repo = _lock_path(match["repo"])
+    if (
+        not branch.startswith("feat/") or not os.path.isabs(repo)
+        or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
+    ):
+        raise ValueError("Invalid branch lock")
+    protect = _lock_protect(match["protect"])
+    if match["role"] == "squad_lead":
+        if match["parent"] or not is_ordinary_branch(branch):
+            raise ValueError("Squad leads cannot hold delegation locks")
+        return SubagentLock("squad_lead", repo=repo, branch=branch, protect=protect)
+    if not match["parent"] or "\x00" in match["delegation"]:
+        raise ValueError("Missing delegation binding")
+    parent = short_branch_name(parse_ordinary_branch_ref(_lock_path(match["parent"])))
+    prefix = parent + DELEGATION_BRANCH_SEP
+    deputy = branch.removeprefix(prefix)
+    if not branch.startswith(prefix) or not is_ordinary_branch(deputy) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
+        raise ValueError("Invalid delegation branch")
+    return SubagentLock(
+        "deputy", repo=repo, branch=branch, protect=protect, parent_branch=parent,
+        delegation_id=match["delegation"], generation=int(match["gen"]),
+    )
+
+
+def _parse_lock_identity(text: str) -> SessionIdentity:
+    match = _LOCK.match(text)
+    if match:
+        try:
+            return SessionIdentity("locked", _parse_lock(match))
+        except (BbxError, OSError, RuntimeError, ValueError):
+            return SessionIdentity("untrusted", reason="Invalid subagent lock binding.")
+    return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
+
+
+def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:
+    text = text.lstrip()
+    if text.startswith("[SUBAGENT_LOCK"):
+        return _parse_lock_identity(text)
+    if env := _ENVELOPE.match(text):
+        content = _ENVELOPE_CONTENT.match(text, env.end())
+        if content is None:
+            return SessionIdentity("untrusted", reason="Unrecognized system message.")
+        body = text[content.end():].lstrip()
+        if body.startswith("[SUBAGENT_LOCK"):
+            return _parse_lock_identity(body)
+        if not user_input:
+            if body.strip().removesuffix("</SYSTEM_MESSAGE>").strip():
+                return SessionIdentity("subagent")
+            return SessionIdentity("untrusted", reason="Subagent message lacks content.")
+        return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
+    if (
+        text.startswith("<SYSTEM_MESSAGE>") and "[Message]" in text
+        or _ENVELOPE.search(text)
+        or not user_input and "[SUBAGENT_LOCK" in text
+    ):
+        return SessionIdentity("untrusted", reason="Unrecognized system message.")
+    if user_input and text:
+        return SessionIdentity("coordinator")
+    return None
+
+
+def _authenticate_transcript(path: str) -> SessionIdentity:
+    coordinator = None
+    subagent = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Transcript must be a regular file")
+            for _ in range(TRANSCRIPT_MAX_LINES):
+                line = stream.readline(TRANSCRIPT_MAX_RECORD_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > TRANSCRIPT_MAX_RECORD_BYTES:
+                    raise ValueError("Transcript entry exceeds its size limit")
+                record = loads_strict(line)
+                if not isinstance(record, dict):
+                    raise ValueError("Invalid transcript entry")
+                kind = record.get("type")
+                if kind == "PLANNER_RESPONSE":
+                    break
+                if kind not in ("USER_INPUT", "SYSTEM_MESSAGE"):
+                    continue
+                content = record.get("content")
+                if not isinstance(content, str):
+                    raise ValueError("Invalid transcript content")
+                identity = _identity_from_input(content, user_input=kind == "USER_INPUT")
+                if identity is not None:
+                    if identity.kind in ("locked", "untrusted"):
+                        return identity
+                    if identity.kind == "coordinator":
+                        # A host preamble can precede the initial subagent message.
+                        coordinator = identity
+                    elif identity.kind == "subagent":
+                        subagent = identity
+    except (OSError, ValueError, RecursionError):
+        return SessionIdentity("untrusted", reason="Session transcript is unreadable or malformed.")
+    return subagent or coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
+
+
+def authenticate(req: HostToolRequest) -> SessionIdentity:
+    """Read the initial identity before the host verifies instance-dependent locks."""
+    transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
+    if transcript is not None and transcript.kind != "coordinator":
+        return transcript
+    direct = _identity_from_input(req.last_user_input, user_input=True)
+    return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")

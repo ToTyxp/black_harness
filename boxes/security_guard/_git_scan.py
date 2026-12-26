@@ -14,6 +14,10 @@ class GitOption(NamedTuple):
     value: str | None
 
     @property
+    def disables_hooks(self) -> bool:
+        return self.name == "-c" and self.value == "core.hooksPath=/dev/null"
+
+    @property
     def end(self) -> int:
         return self.index + (2 if self.value is not None else 1)
 
@@ -23,7 +27,7 @@ class GitOption(NamedTuple):
         return self.value if self.name == "-C" else None
 
 
-def _options(args: tuple[str, ...]) -> Iterator[GitOption]:
+def git_options(args: tuple[str, ...]) -> Iterator[GitOption]:
     index = 0
     while index < len(args) and args[index].startswith("-"):
         name = args[index]
@@ -38,7 +42,7 @@ def _options(args: tuple[str, ...]) -> Iterator[GitOption]:
 def git_invocation(args: tuple[str, ...]) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     """Separate global options, padding a missing value with the empty string."""
     end = 0
-    for option in _options(args):
+    for option in git_options(args):
         end = option.end
     if end < len(args):
         return args[end], args[end + 1:], args[:end]
@@ -49,4 +53,4 @@ def git_invocation(args: tuple[str, ...]) -> tuple[str, tuple[str, ...], tuple[s
 
 def git_overrides(options: tuple[str, ...]) -> Iterator[GitOption]:
     """Yield each -C and each flag requiring a policy decision, in command order."""
-    return (option for option in _options(options) if option.name not in _SAFE_OPTIONS)
+    return (option for option in git_options(options) if option.name not in _SAFE_OPTIONS and not option.disables_hooks)

@@ -218,11 +218,7 @@ def _branch_write_denial(
         return reason
     if paths.touches_slice_worktree(raw) or touches_named_slice(raw):
         return SLICE_WORKTREE_WRITE_DENY
-    if scope.outside_allow(raw, boundary, subtree=subtree):
-        return _OUTSIDE_ALLOW
-    if scope.blocked(raw, boundary, subtree=subtree):
-        return _BRANCH_GLOB_DENY
-    return ""
+    return scope.denial(raw, boundary, subtree=subtree)
 
 
 def _copy_descendants(
@@ -347,17 +343,40 @@ def _directory_mutations(parsed: ParsedSegment, paths: ProtectedPaths) -> Iterat
                     yield source, mapped
 
 
+def _directory_mutation_denial(
+    parsed: ParsedSegment, paths: ProtectedPaths, boundary: str, worker: bool, child_wt: bool,
+    branch_scope: BranchWriteScope, chained: bool,
+) -> str:
+    program, args = parsed.program, parsed.args
+    if program == "find" and "-delete" in args and "-files0-from" in args:
+        return "Cannot verify indirect find deletion roots."
+    follows_links = program == "find" and any(
+        arg == "-follow" or re.fullmatch(_FIND_OPTIONS, arg) and ("H" in arg or "L" in arg) for arg in args
+    )
+    for target, destination in _directory_mutations(parsed, paths):
+        # A later write can append an unchecked suffix to a relocated link.
+        # A find traversal that follows links can also reach unscanned descendants.
+        if reason := paths.directory_denial(
+            target, root=boundary, scope=branch_scope, patterns=not worker,
+            destination=destination, reject_links=follows_links or (bool(destination) and chained),
+        ):
+            if child_wt and reason not in (SLICE_WORKTREE_WRITE_DENY, _OUTSIDE_ALLOW):
+                return _BRANCH_GLOB_DENY
+            return reason
+    return ""
+
+
 def _operand_denial(
     parsed: ParsedSegment, cwd: str, git_cwd: str, paths: ProtectedPaths, boundary: str,
     worker: bool, *, writes: bool, slice_write: bool, child_wt: bool, branch_scope: BranchWriteScope,
     chained: bool,
 ) -> str:
-    program, args, command_cwd = parsed.program, parsed.args, parsed.command_cwd
+    program, command_cwd = parsed.program, parsed.command_cwd
     if slice_write and paths.touches_slice_worktree(git_cwd, patterns=True):
         return SLICE_WORKTREE_WRITE_DENY
     if paths.protect_slice_worktrees and program == "cp" and not child_wt:
         try:
-            for target in _copy_targets(args, command_cwd, paths):
+            for target in _copy_targets(parsed.args, command_cwd, paths):
                 if paths.touches_slice_worktree(target, patterns=True):
                     return SLICE_WORKTREE_WRITE_DENY
                 if reason := _path_denial(target, paths, boundary, worker, write=True, patterns=True):
@@ -372,24 +391,13 @@ def _operand_denial(
         git_dir = program == "git" and os.path.basename(path) == ".git" and any(
             word.startswith(("--git-dir=", "GIT_DIR=")) for word in parsed.segment.words
         )
-        if reason := _path_denial(path, paths, boundary, worker, write=writes and not git_dir, patterns=True):
+        if reason := _path_denial(
+            path, paths, boundary, worker, write=writes and not git_dir,
+            patterns=not (child_wt and parsed.literal_pathspecs),
+        ):
             return reason
     if slice_write or paths.turn is not None:
-        if program == "find" and "-delete" in args and "-files0-from" in args:
-            return "Cannot verify indirect find deletion roots."
-        follows_links = program == "find" and any(
-            arg == "-follow" or re.fullmatch(_FIND_OPTIONS, arg) and ("H" in arg or "L" in arg) for arg in args
-        )
-        for target, destination in _directory_mutations(parsed, paths):
-            # A later write can append an unchecked suffix to a relocated link.
-            # A find traversal that follows links can also reach unscanned descendants.
-            if reason := paths.directory_denial(
-                target, root=boundary, scope=branch_scope, patterns=not worker,
-                destination=destination, reject_links=follows_links or (bool(destination) and chained),
-            ):
-                if child_wt and reason not in (SLICE_WORKTREE_WRITE_DENY, _OUTSIDE_ALLOW):
-                    return _BRANCH_GLOB_DENY
-                return reason
+        return _directory_mutation_denial(parsed, paths, boundary, worker, child_wt, branch_scope, chained)
     return ""
 
 
@@ -400,6 +408,8 @@ def _redirect_denial(
     for operator, word in segment.redirects:
         if branch_lead_mode and ("<<" in operator or not word):
             return "Branch locks require literal redirect paths."
+        if "<<" in operator and segment.heredoc_quoted:
+            continue
         output = ">" in operator
         if readonly and (output or not word):
             return "Read-only approvals cannot redirect output."

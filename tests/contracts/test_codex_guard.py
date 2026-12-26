@@ -36,6 +36,23 @@ class CodexGuardTests(unittest.TestCase):
     def shell(self, source, **options):
         return self.inspect("Bash", {"command": source}, **options)
 
+    def test_subagent_paths_and_consult_role(self):
+        for child in (True, False):
+            self.assertEqual(self.inspect("bbx_consult", {"prompt_text": "inspect"}, child=child), "deny")
+            self.assertEqual(self.shell("cat .system_generated/logs/events", child=child),
+                             "deny" if child else "abstain")
+            self.assertEqual(self.shell("cat ~/.agents/skills/item", child=child), "deny" if child else "abstain")
+
+    def test_quoted_heredocs_keep_data_out_of_command_and_binding_streams(self):
+        data = "cat <<'ONE' <<-\"TWO\"\nbbx consult\nONE\n\tbbx submit\n\tTWO\n"
+        self.assertEqual(self.shell(data + "echo done", child=True), "abstain")
+        self.assertEqual(self.shell(data + 'secret=.netrc; cat "$secret"', child=True), "deny")
+        self.assertEqual(self.shell(data + "bbx submit", child=True), "deny")
+        self.assertEqual(self.shell("cat <<'EOF'\nbbx submit\nEOF", child=True), "abstain")
+        for source in ("cat <<EOF\ntext\nEOF", "cat <<'EOF'\ntext", "cat <<-'EOF'\ntext\n EOF",
+                       "sh <<'EOF'\nbbx submit\nEOF"):
+            self.assertEqual(self.shell(source, child=True), "deny")
+
     def test_recursive_brace_operands_on_both_hosts(self):
         build = self.repo / "build"
         (build / "debug").mkdir(parents=True)

@@ -1,4 +1,4 @@
-"""Session authentication and shared host path boundaries."""
+"""Shared checkout, host and turn path boundaries."""
 
 from __future__ import annotations
 
@@ -7,13 +7,11 @@ from dataclasses import dataclass
 from glob import has_magic, iglob
 import os
 from pathlib import Path
-import re
 import stat
+from typing import Literal
 
 from contracts.policies.guard_policy import get_guard_policy
-from contracts.ports.guard_contract import (
-    HostToolRequest, SessionIdentity, SubagentLock, SubagentRole, TurnSandboxPolicy,
-)
+from contracts.ports.guard_contract import SubagentRole, TurnSandboxPolicy
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, REVIEW_ARCHIVE_DIR
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
 from contracts.primitives.path_rules import (
@@ -23,15 +21,10 @@ from contracts.primitives.path_rules import (
 from contracts.primitives.runtime_env import (
     expand_host_user as expand_path, resolve_codex_home, resolve_host_home, resolve_pool_socket_path,
 )
-from vocab import APPROVAL_POLICY_FILENAME, BbxError
-from vocab.ids import (
-    CHILD_WORKTREES_DIR, DELEGATION_BRANCH_SEP, WORKTREE_ROOT_PREFIX, is_ordinary_branch, parse_branch_ref,
-    parse_ordinary_branch_ref, short_branch_name,
-)
+from vocab import APPROVAL_POLICY_FILENAME
+from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX
 
-from .defaults import (
-    APPROVAL_POLICY_MAX_BYTES, SLICE_WORKTREE_SCAN_MAX_DEPTH, TRANSCRIPT_MAX_LINES, TRANSCRIPT_MAX_RECORD_BYTES,
-)
+from .defaults import APPROVAL_POLICY_MAX_BYTES, SLICE_WORKTREE_SCAN_MAX_DEPTH
 
 _PATHS = get_guard_policy().paths
 CREDENTIAL_ROOTS = _PATHS.credential_roots
@@ -47,143 +40,10 @@ SLICE_WORKTREE_WRITE_DENY = (
     "Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
 )
 
-_LOCK_PATH = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\]"']+)"""
-_LOCK_PROTECT = r"""(?:"[^"\r\n]+"|'[^'\r\n]+'|(?:\[(?:\[|[^\s\[\]]+)\]|[^\s\[\]"'])+)"""
-_LOCK = re.compile(
-    r"\[SUBAGENT_LOCK\s+role=(?P<role>squad_lead|deputy)"
-    rf"\s+branch=(?P<branch>{_LOCK_PATH})"
-    rf"(?:\s+parent=(?P<parent>{_LOCK_PATH})\s+delegation=(?P<delegation>[^\s\]]+)\s+gen=(?P<gen>[1-9][0-9]*))?"
-    rf"\s+repo=(?P<repo>{_LOCK_PATH})"
-    rf"(?:\s+protect=(?P<protect>{_LOCK_PROTECT}))?\](?=\s|<|$)"
-)
-_HOST_SYSTEM_PREAMBLE = (
-    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
-    "It is provided by the system as important information to pay attention to."
-)
-_ENVELOPE = re.compile(
-    rf"(?:{re.escape(_HOST_SYSTEM_PREAMBLE)}\s*)?<SYSTEM_MESSAGE>\s*\[Message\][^\r\n]*?\bsender=\S+"
-)
-_ENVELOPE_CONTENT = re.compile(r"[^\r\n]*?\bcontent=")
-
-
-def _lock_path(value: str) -> str:
-    return value[1:-1] if value.startswith(("'", '"')) else value
-
 
 def normalize_protected_globs(patterns: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     # Preserve character classes for tokenization, including expanding members such as ß.
     return tuple(dict.fromkeys(p if "[" in p else fold(p) for p in scope_patterns(patterns)))
-
-
-def _parse_lock(match: re.Match[str]) -> SubagentLock:
-    branch = short_branch_name(parse_branch_ref(_lock_path(match["branch"])))
-    repo = _lock_path(match["repo"])
-    if (
-        not branch.startswith("feat/") or not os.path.isabs(repo)
-        or "\x00" in repo or any(path == path.parent for path in map(Path, path_forms(repo)))
-    ):
-        raise ValueError("Invalid branch lock")
-    protect = normalize_protected_globs(_lock_path(match["protect"]).split(",")) if match["protect"] else ()
-    if match["role"] == "squad_lead":
-        if match["parent"] or not is_ordinary_branch(branch):
-            raise ValueError("Squad leads cannot hold delegation locks")
-        return SubagentLock("squad_lead", repo=repo, branch=branch, protect=protect)
-    if not match["parent"] or "\x00" in match["delegation"]:
-        raise ValueError("Missing delegation binding")
-    parent = short_branch_name(parse_ordinary_branch_ref(_lock_path(match["parent"])))
-    prefix = parent + DELEGATION_BRANCH_SEP
-    deputy = branch.removeprefix(prefix)
-    if not branch.startswith(prefix) or not is_ordinary_branch(deputy) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", deputy):
-        raise ValueError("Invalid delegation branch")
-    return SubagentLock(
-        "deputy", repo=repo, branch=branch, protect=protect, parent_branch=parent,
-        delegation_id=match["delegation"], generation=int(match["gen"]),
-    )
-
-
-def _parse_lock_identity(text: str) -> SessionIdentity:
-    match = _LOCK.match(text)
-    if match:
-        try:
-            return SessionIdentity("locked", _parse_lock(match))
-        except (BbxError, OSError, RuntimeError, ValueError):
-            pass
-    return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
-
-
-def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:
-    text = text.lstrip()
-    if text.startswith("[SUBAGENT_LOCK"):
-        return _parse_lock_identity(text)
-    if env := _ENVELOPE.match(text):
-        content = _ENVELOPE_CONTENT.match(text, env.end())
-        if content is None:
-            return SessionIdentity("untrusted", reason="Unrecognized system message.")
-        body = text[content.end():].lstrip()
-        if body.startswith("[SUBAGENT_LOCK"):
-            return _parse_lock_identity(body)
-        if not user_input:
-            if body.strip().removesuffix("</SYSTEM_MESSAGE>").strip():
-                return SessionIdentity("subagent")
-            return SessionIdentity("untrusted", reason="Subagent message lacks content.")
-        return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
-    if (
-        text.startswith("<SYSTEM_MESSAGE>") and "[Message]" in text
-        or _ENVELOPE.search(text)
-        or not user_input and "[SUBAGENT_LOCK" in text
-    ):
-        return SessionIdentity("untrusted", reason="Unrecognized system message.")
-    if user_input and text:
-        return SessionIdentity("coordinator")
-    return None
-
-
-def _authenticate_transcript(path: str) -> SessionIdentity:
-    coordinator = None
-    subagent = None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise ValueError("Transcript must be a regular file")
-            for _ in range(TRANSCRIPT_MAX_LINES):
-                line = stream.readline(TRANSCRIPT_MAX_RECORD_BYTES + 1)
-                if not line:
-                    break
-                if len(line) > TRANSCRIPT_MAX_RECORD_BYTES:
-                    raise ValueError("Transcript entry exceeds its size limit")
-                record = loads_strict(line)
-                if not isinstance(record, dict):
-                    raise ValueError("Invalid transcript entry")
-                kind = record.get("type")
-                if kind == "PLANNER_RESPONSE":
-                    break
-                if kind not in ("USER_INPUT", "SYSTEM_MESSAGE"):
-                    continue
-                content = record.get("content")
-                if not isinstance(content, str):
-                    raise ValueError("Invalid transcript content")
-                identity = _identity_from_input(content, user_input=kind == "USER_INPUT")
-                if identity is not None:
-                    if identity.kind in ("locked", "untrusted"):
-                        return identity
-                    if identity.kind == "coordinator":
-                        # A host preamble can precede the initial subagent message.
-                        coordinator = identity
-                    elif identity.kind == "subagent":
-                        subagent = identity
-    except (OSError, ValueError, RecursionError):
-        return SessionIdentity("untrusted", reason="Session transcript is unreadable or malformed.")
-    return coordinator or subagent or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
-
-
-def authenticate(req: HostToolRequest) -> SessionIdentity:
-    """Read the initial identity before the host verifies instance-dependent locks."""
-    transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
-    if transcript is not None and transcript.kind != "coordinator":
-        return transcript
-    direct = _identity_from_input(req.last_user_input, user_input=True)
-    return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
 
 
 def absolute(path: str, cwd: str, home: Path) -> str:
@@ -200,52 +60,105 @@ def within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def _parent_hops(raw: str) -> set[str]:
-    parts = raw.split(os.sep)
-    return {
-        form
-        for i, part in enumerate(parts) if part == ".."
-        for prefix in (parts[:i], parts[:i + 1])
-        for form in path_forms(os.sep.join(prefix) or os.sep)
-    }
+@dataclass(frozen=True)
+class _Traversal:
+    root: str
+    targets: frozenset[str]
+    hops: frozenset[str]
+    dangling: bool
+
+    def relative(self, targets_only: bool = False) -> Iterator[str]:
+        for path in self.targets if targets_only else self.targets | self.hops:
+            yield os.path.relpath(path, self.root)
 
 
-def _link_hops(raw: str, *, within_root: str = "", targets_only: bool = False) -> set[str]:
-    """Follow substitutions in order, retaining intermediate names and unconsumed suffixes."""
-    hops = set()
-    path = Path(raw)
-    roots = path_forms(within_root) if within_root else ()
-    for _ in range(40):
-        for prefix in (*reversed(path.parents), path):
-            if roots and not any(within(str(prefix), root) for root in roots):
-                continue
-            if not prefix.is_symlink():
-                continue
-            target = prefix.parent / os.readlink(prefix)
-            path = target / path.relative_to(prefix)
-            hops.add(os.path.abspath(path))
-            if not targets_only:
-                hops.add(os.path.abspath(target))
-                hops.update(_parent_hops(str(target)))
-            break
+def _checkout_entry(raw: str, real_root: str) -> tuple[str, tuple[str, ...]] | None:
+    # Darwin's /var and /tmp and a linked HOME can precede the checkout.
+    parts = Path(raw).parts
+    prefix = os.sep
+    if real_root == prefix:
+        return prefix, parts[1:]
+    for index, part in enumerate(parts[1:], 1):
+        prefix = os.path.join(prefix, part)
+        if os.path.realpath(prefix) == real_root:
+            return prefix, parts[index + 1:]
+    return None
+
+
+def _lexical_target(current: str, parts: tuple[str, ...], root: str, hops: set[str]) -> str | None:
+    if ".." not in parts:
+        return os.path.join(current, *parts)
+    for part in parts:
+        if part == "..":
+            hops.add(current)
+            current = os.path.dirname(current)
+            if not within(current, root):
+                return None
+            hops.add(current)
         else:
-            return hops
-    raise ValueError("Symbolic link chain is cyclic or exceeds the hop limit.")
+            current = os.path.join(current, part)
+    return current
 
 
-def contained(raw: str, root: str) -> bool:
-    """Require the supplied route and its resolved target to stay under the lock."""
-    nominal, real = os.path.abspath(root), os.path.realpath(root)
-    return (
-        within(os.path.abspath(raw), nominal)
-        and within(os.path.realpath(raw), real)
-        and all(within(hop, nominal) or within(hop, real) for hop in _parent_hops(raw))
-        and all(within(hop, nominal) or within(hop, real) for hop in _link_hops(raw, within_root=nominal))
-    )
+def _traverse_checkout(raw: str, root: str) -> _Traversal | None:
+    """Keep the lexical name and every link substitution, without collapsing .. before a link."""
+    real_root = os.path.realpath(root)
+    entry = _checkout_entry(os.path.join(os.getcwd(), raw), real_root)
+    if not entry:
+        return None
+    entry_root, remaining = entry
+    current = real_root
+    hops = set()
+    lexical = _lexical_target(current, remaining, real_root, hops)
+    if lexical is None:
+        return None
+    targets = {lexical}
+    links = 0
+    dangling = False
+    while remaining:
+        part, remaining = remaining[0], remaining[1:]
+        if part == "..":
+            hops.add(current)
+            current = os.path.dirname(current)
+            if not within(current, real_root):
+                return None
+            hops.add(current)
+            continue
+        child = os.path.join(current, part)
+        if not os.path.islink(child):
+            current = child
+            continue
+        links += 1
+        if links > 40:
+            raise ValueError("Symbolic link chain is cyclic or exceeds the hop limit.")
+        dangling |= not os.path.exists(child)
+        link = os.readlink(child)
+        if os.path.isabs(link):
+            base = next((base for base in (entry_root, real_root) if within(link, base)), None)
+            if not base:
+                return None
+            link = link[len(base):].lstrip(os.sep)
+            current = real_root
+        hops.update((child, os.path.normpath(os.path.join(current, link))))
+        remaining = Path(link).parts + remaining
+        lexical = _lexical_target(current, remaining, real_root, hops)
+        if lexical is None:
+            return None
+        targets.add(lexical)
+    targets.add(current)
+    if any(not within(path, real_root) for path in targets | hops):
+        return None
+    return _Traversal(real_root, frozenset(targets), frozenset(hops), dangling)
+
+
+def contained(raw: str, root: str, *, write: bool = False) -> bool:
+    route = _traverse_checkout(raw, root)
+    return route is not None and not (write and route.dangling)
 
 
 def strict_child(raw: str, root: str) -> bool:
-    return contained(raw, root) and path_forms(raw).isdisjoint(path_forms(root))
+    route = _traverse_checkout(raw, root)
+    return bool(route and not route.dangling and route.root not in route.targets)
 
 
 def _glob_targets(raw: str) -> Iterator[str]:
@@ -259,19 +172,23 @@ def _glob_targets(raw: str) -> Iterator[str]:
         yield str(Path(match) / tail)
 
 
-def _path_variants(raw: str) -> set[str]:
-    return path_forms(raw) | _parent_hops(raw) | _link_hops(raw)
+def _path_variants(raw: str, *, write: bool = False) -> set[str]:
+    route = _traverse_checkout(raw, os.sep)
+    if route is None or write and route.dangling:
+        raise ValueError("Cannot verify path through a symbolic link.")
+    return set(route.targets | route.hops)
 
 
-def _relative_paths(raw: str, root: str, *, targets_only: bool = False) -> Iterator[str]:
-    bases = path_forms(root)
-    variants = path_forms(raw) | _link_hops(raw, within_root=os.path.abspath(root), targets_only=targets_only)
-    if not targets_only:
-        variants.update(_parent_hops(raw))
-    for path in variants:
-        for base in bases:
-            if within(path, base):
-                yield os.path.relpath(path, base)
+def _relative_paths(raw: str, root: str) -> Iterator[str]:
+    route = _traverse_checkout(raw, root)
+    if route:
+        yield from route.relative()
+    else:
+        # An outside output can still touch a protected checkout through an alias.
+        for path in _path_variants(raw):
+            for base in path_forms(root):
+                if within(path, base):
+                    yield os.path.relpath(path, base)
 
 
 def touches_protected_globs(raw: str, root: str, patterns: tuple[str, ...]) -> bool:
@@ -299,27 +216,27 @@ class BranchWriteScope:
     allowed: Scope = ()
     reserved: tuple[Scope, ...] = ()
 
-    def outside_allow(self, raw: str, root: str, *, subtree: bool = False) -> bool:
-        if self.role != "deputy":
-            return False
-        return not strict_child(raw, root) or any(
-            not allows_path(path, self.allowed)
+    def denial(self, raw: str, root: str, *, subtree: bool = False) -> str:
+        route = _traverse_checkout(raw, root)
+        if not route or route.dangling:
+            return _OUTSIDE_ALLOW if self.role == "deputy" else _BRANCH_GLOB_DENY
+        targets = tuple(route.relative(targets_only=True))
+        if self.role == "deputy" and any(
+            path == "." or not allows_path(path, self.allowed)
             or subtree and not scope_contains(self.allowed, (ScopeAtom(tuple(fold(path).split("/")), None),))
-            for path in _relative_paths(raw, root, targets_only=True)
-        )
-
-    def blocked(self, raw: str, root: str, *, subtree: bool = False) -> bool:
-        if self.reserved and any(
-            path == "." or any(conflicts_path(path, scope) for scope in self.reserved)
-            for path in _relative_paths(raw, root, targets_only=True)
+            for path in targets
         ):
-            return True
+            return _OUTSIDE_ALLOW
+        if self.reserved and any(
+            path == "." or any(conflicts_path(path, scope) for scope in self.reserved) for path in targets
+        ):
+            return _BRANCH_GLOB_DENY
         if self.protect and any(
             matches_path_globs(path, self.protect) or subtree and _protected_subtree(path, self.protect)
-            for path in _relative_paths(raw, root) if path != "."
+            for path in route.relative() if path != "."
         ):
-            return True
-        return False
+            return _BRANCH_GLOB_DENY
+        return ""
 
 
 def touches_named_slice(raw: str) -> bool:
@@ -394,7 +311,6 @@ def worker_seatbelt_denied_paths(
             pool_roots.update(path_forms(str(socket_dir)))
         denied.update(pool_roots)
         denied.update(_local_denied_paths(config_dir, checkout, home))
-        denied.discard(os.path.abspath(config_dir / "codex-home"))
     if codex_bin:
         executable = expand_path(codex_bin, home)
         binaries = path_forms(executable)
@@ -403,13 +319,9 @@ def worker_seatbelt_denied_paths(
         entry = os.path.join(os.path.realpath(parent), name)
         if any(within(fold(path), fold(root)) for root in pool_roots for path in (*binaries, entry)):
             raise ValueError("codex_bin and its target must be outside config_dir and the pool socket directory")
-        exemptions = {root for root in denied if any(within(binary, root) for binary in binaries)}
-        if checkout and exemptions and any(
-            within(fold(admin), fold(root))
-            for admin in path_forms(os.path.join(checkout, ".git")) for root in exemptions
-        ):
-            raise ValueError("codex_bin cannot override a denied Git directory")
-        denied.difference_update(exemptions)
+        variants = _path_variants(executable) | {entry}
+        if any(within(fold(path), fold(root)) for root in denied for path in variants):
+            raise ValueError("codex_bin cannot override a denied Git directory, sensitive path or local deny root")
     return frozenset(denied)
 
 
@@ -474,6 +386,7 @@ class ProtectedPaths:
     host: bool = False
     require_direct_bbx: bool = False
     turn: TurnSandboxPolicy | None = None
+    scratch: tuple[str, ...] = ()
     denied_subpaths: tuple[tuple[str, ...], ...] = ()
 
     @classmethod
@@ -492,19 +405,20 @@ class ProtectedPaths:
 
     @classmethod
     def for_host(
-        cls, home: Path, *, coordinator: bool, protect_slice_worktrees: bool | None = None,
+        cls, home: Path, *, host_role: Literal["coordinator", "subagent", "locked"],
     ) -> ProtectedPaths:
-        protect_slices = coordinator if protect_slice_worktrees is None else protect_slice_worktrees
-        if coordinator:
+        if host_role == "coordinator":
             roots = frozenset(
                 form for path in (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS)
                 for form in path_forms(expand_path(path, home))
             )
-            return cls(home, roots, protect_slice_worktrees=protect_slices, host=True)
-        roots = worker_seatbelt_denied_paths(home=home)
+            return cls(home, roots, protect_slice_worktrees=True, host=True)
+        if host_role not in ("subagent", "locked"):
+            raise ValueError("Invalid host role")
         return cls(
-            home, roots, readonly_roots=worker_readonly_paths(home), protect_slice_worktrees=protect_slices,
-            host=True, denied_subpaths=_PATHS.non_coordinator_denied_subpaths,
+            home, worker_seatbelt_denied_paths(home=home), readonly_roots=worker_readonly_paths(home),
+            protect_slice_worktrees=True, host=True, require_direct_bbx=host_role == "subagent",
+            denied_subpaths=_PATHS.non_coordinator_denied_subpaths,
         )
 
     def is_readonly_allowed(self, raw: str) -> bool:
@@ -520,11 +434,9 @@ class ProtectedPaths:
         for target in targets:
             if self.touches_slice_worktree(target):
                 return SLICE_WORKTREE_WRITE_DENY
-            if root and scope.outside_allow(target, root):
-                return _OUTSIDE_ALLOW
-            if self.touches(target, include_ancestors=True) or root and (
-                not contained(target, root) or scope.blocked(target, root) or touches_named_slice(target)
-            ):
+            if root and (reason := scope.denial(target, root)):
+                return reason
+            if self.touches(target, include_ancestors=True) or root and touches_named_slice(target):
                 return _BRANCH_GLOB_DENY
         if reject_links:
             return _BRANCH_GLOB_DENY
@@ -541,11 +453,9 @@ class ProtectedPaths:
             for match in iglob(raw):
                 if self.touches_slice_worktree(match):
                     return SLICE_WORKTREE_WRITE_DENY
-                if root and scope.outside_allow(match, root):
-                    return _OUTSIDE_ALLOW
-                if self.touches(match, include_ancestors=True) or root and (
-                    not contained(match, root) or scope.blocked(match, root)
-                ):
+                if root and (reason := scope.denial(match, root)):
+                    return reason
+                if self.touches(match, include_ancestors=True):
                     return "Directory mutation targets a protected path."
                 if reason := _directory_denial(self, match, slice_depth, root, scope, destination, reject_links):
                     return reason
@@ -554,7 +464,13 @@ class ProtectedPaths:
     def touches_slice_worktree(self, raw: str, *, patterns: bool = False) -> bool:
         if not self.protect_slice_worktrees:
             return False
-        candidates = _path_variants(raw)
+        route = _traverse_checkout(raw, os.sep)
+        if route is None:
+            return True
+        # A link to children/ can be an ancestor of a specific child, not a write to children/ itself.
+        candidates = route.targets | {
+            hop for hop in route.hops if not any(within(target, hop) for target in route.targets)
+        }
         if any(self._is_slice_path(path, patterns=patterns) for path in candidates):
             return True
         if not patterns or not has_magic(raw):
@@ -609,12 +525,14 @@ class ProtectedPaths:
             allowed = self.turn.writable_roots
             if not write:
                 allowed = (*allowed, self.turn.cwd, *self.readonly_roots)
-            if not any(contained(raw, root) for root in allowed):
+            if not any(contained(raw, root, write=write) for root in allowed):
                 return True
             git_admin = self.turn.git_dir_access != "write"
-        denied_roots = self.roots | self.readonly_roots if write else self.roots
+        denied_roots = self.roots
+        if write and not any(within(raw, root) and strict_child(raw, root) for root in self.scratch):
+            denied_roots |= self.readonly_roots
         roots = tuple(fold(root) for root in denied_roots)
-        for path in direct | _parent_hops(raw) | _link_hops(raw):
+        for path in _path_variants(raw, write=write):
             folded = fold(path)
             parts = folded.split(os.sep)
             if self._denied_subpath(parts, include_ancestors=include_ancestors, patterns=patterns):

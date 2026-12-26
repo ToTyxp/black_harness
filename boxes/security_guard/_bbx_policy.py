@@ -25,7 +25,7 @@ from vocab.ids import (
 
 from .command_policy import inspect_shell
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, BranchWriteScope, ProtectedPaths, absolute, contained,
+    SLICE_WORKTREE_WRITE_DENY, WORKER_READONLY_ROOTS, BranchWriteScope, ProtectedPaths, absolute,
     expand_path, normalize_protected_globs, path_forms, strict_child, touches_named_slice, touches_protected_globs,
     touches_review_archive, touches_worktree_root,
 )
@@ -173,25 +173,31 @@ def _covers_protect(required: tuple[str, ...], inherited: tuple[str, ...], args:
     )
 
 
-def _session_scratch(req: HostToolRequest, home: Path) -> tuple[str, ...]:
-    brains = {Path(expand_path(WORKER_READONLY_ROOTS[0], root)) for root in (home, home.resolve())}
-    session_ids = set()
-    if req.conversation_id and Path(req.conversation_id).parts == (req.conversation_id,) and (
-        req.conversation_id not in {".", ".."} and not req.conversation_id.startswith(".")
-    ):
-        session_ids.add(req.conversation_id)
-    for brain in brains:
-        if req.transcript_path and contained(req.transcript_path, str(brain)):
-            relative = Path(os.path.abspath(req.transcript_path)).relative_to(brain)
-            if len(relative.parts) > 1 and not relative.parts[0].startswith("."):
-                session_ids.add(relative.parts[0])
-    # The transcript and output may use different HOME spellings for the same session.
-    sessions = (brain / name for brain in brains for name in session_ids)
+def _session_scratch(req: HostToolRequest, home: Path, *, require_binding: bool = False) -> tuple[str, ...]:
+    """Bind both HOME spellings to one session. Never infer two writable sessions."""
+    cid = req.conversation_id
+    if require_binding and not (cid and req.transcript_path):
+        return ()
+    brains = {Path(expand_path(WORKER_READONLY_ROOTS[0], base)) for base in (home, home.resolve())}
+    if req.transcript_path:
+        path = Path(req.transcript_path)
+        relative = next((path.relative_to(brain) for brain in brains if path.is_relative_to(brain)), None)
+        if relative is None or len(relative.parts) < 2 or ".." in relative.parts:
+            return ()
+        if cid and cid != relative.parts[0]:
+            return ()
+        cid = relative.parts[0]
+        if relative.parts[1] == "scratch" or any(
+            part.is_symlink() for part in (path, *path.parents) if part not in (home, home.resolve())
+            and (part.is_relative_to(home) or part.is_relative_to(home.resolve()))
+        ):
+            return ()
+    if not cid or Path(cid).parts != (cid,) or cid.startswith("."):
+        return ()
+    sessions = (brain / cid for brain in brains)
     return tuple(
-        str(scratch) for session in sessions
-        if session.is_dir() and not session.is_symlink()
-        and not (scratch := session / "scratch").is_symlink()
-        and contained(str(scratch), str(session.parent))
+        str(session / "scratch") for session in sessions
+        if session.is_dir() and not session.is_symlink() and not (session / "scratch").is_symlink()
     )
 
 
@@ -213,7 +219,7 @@ def _exec_out_denial(
         if not allow_child:
             return "BBX review output must be outside the branch worktree."
         scope = _write_scope(lock, status)
-        if scope.outside_allow(raw, child) or scope.blocked(raw, child):
+        if scope.denial(raw, child):
             return "BBX output touches a path protected by the branch lock."
         return ""
     if lock.role == "deputy":
@@ -235,13 +241,36 @@ def _exec_out_denial(
     return "BBX output must target the bound branch worktree or trusted scratch space."
 
 
+def _run_binding_denial(
+    subcommand: str, args: Mapping, lock: SubagentLock, status: BranchWorktreeStatus,
+    binding: BranchBindingLookup | None,
+) -> str:
+    try:
+        run_id = parse_run_id(args.get("run_id"))
+        slice_id = parse_slice_id(args["slice_id"]) if args.get("slice_id") else None
+        required = _effective_protect(lock, status)
+        if subcommand == "status":
+            required = ()
+        elif subcommand == "land-batch":
+            # OCC checks the live snapshot globs against the commits at publication.
+            required = lock.protect
+        lookup = (Path(lock.repo), run_id, lock.branch, required)
+        if subcommand == "update-spec":
+            if binding.run_matches_branch(*lookup, slice_patch=(slice_id, args["patch"])) is not True:
+                return "BBX scope patch must retain all protected branch globs for the bound run."
+        elif binding.run_matches_branch(*lookup) is not True:
+            return "BBX run is outside the bound branch or lacks its protected globs."
+    except Exception:
+        return "BBX run binding cannot be verified."
+    return ""
+
+
 def _check_branch_bbx(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, lock: SubagentLock,
     binding: BranchBindingLookup | None, req: HostToolRequest, status: BranchWorktreeStatus,
 ) -> str:
     if args.get("slices") == "-" or args.get("patch") == "-":
         return "BBX payload must be available for branch policy inspection."
-    effective = _effective_protect(lock, status)
     repo = args.get("repo")
     if repo is not None:
         allowed_repos = [lock.repo]
@@ -258,8 +287,8 @@ def _check_branch_bbx(
             branch = f"feat/{branch}"
         if short_branch_name(parse_branch_ref(branch)) != lock.branch:
             return f"BBX {subcommand} targets a different branch."
-        if lock.role == "squad_lead" and not _covers_protect(
-            effective, _protect_patterns(status.protect), args,
+        if subcommand in {"submit", "review"} and lock.role == "squad_lead" and not _covers_protect(
+            _effective_protect(lock, status), _protect_patterns(status.protect), args,
         ):
             return f"BBX {subcommand} must retain all protected branch globs."
     if subcommand in {"exec", "review"} and "out" in args:
@@ -270,23 +299,7 @@ def _check_branch_bbx(
                 return reason
         return ""
     if subcommand in _BRANCH_RUN_COMMANDS or subcommand == "status" and args.get("run_id"):
-        try:
-            run_id = parse_run_id(args.get("run_id"))
-            slice_id = parse_slice_id(args["slice_id"]) if args.get("slice_id") else None
-            required = effective
-            if subcommand == "status":
-                required = ()
-            elif subcommand == "land-batch":
-                # OCC checks the live snapshot globs against the commits at publication.
-                required = lock.protect
-            lookup = (Path(lock.repo), run_id, lock.branch, required)
-            if subcommand == "update-spec":
-                if binding.run_matches_branch(*lookup, slice_patch=(slice_id, args["patch"])) is not True:
-                    return "BBX scope patch must retain all protected branch globs for the bound run."
-            elif binding.run_matches_branch(*lookup) is not True:
-                return "BBX run is outside the bound branch or lacks its protected globs."
-        except Exception:
-            return "BBX run binding cannot be verified."
+        return _run_binding_denial(subcommand, args, lock, status, binding)
     return ""
 
 
@@ -333,7 +346,7 @@ def validate_verify_command(command: str, cwd: str) -> str | None:
             return "Verification command is missing or malformed."
         home = resolve_host_home()
         location = absolute(cwd or ".", os.getcwd(), home)
-        paths = replace(ProtectedPaths.for_host(home, coordinator=False), checkout=location)
+        paths = replace(ProtectedPaths.for_host(home, host_role="locked"), checkout=location)
         segments = split_commands(command, home)
         if not any(segment.words or segment.redirects for segment in segments):
             return "Verification command is missing or malformed."
@@ -349,11 +362,12 @@ def _bbx_path_denial(
     subcommand: str, args: Mapping, cwd: str, protected: ProtectedPaths, *,
     child_wt: Path | None = None, lead: bool = False, review_archive: bool = False,
 ) -> str:
-    raw_repo = args.get("repo")
+    raw_repo = args.get("repo", "." if subcommand == "consult" else None)
     repo = absolute(raw_repo, cwd, protected.home) if raw_repo else None
-    if repo and protected.touches(repo, include_ancestors=True, write=subcommand not in {"exec", "status"}):
+    if repo and protected.touches(repo, include_ancestors=True, write=subcommand not in {"exec", "status", "consult"}):
         return "BBX repository contains a protected path."
-    files = {key: value for key, value in args.items() if key != "repo"}
+    # Suppress the MCP repo default when projecting just the file operands.
+    files = {**args, "repo": None}
     for operand, write in extract_mcp_host_path_access(subcommand, files):
         path = absolute(operand, cwd, protected.home)
         if write and protected.touches_slice_worktree(path):
@@ -378,7 +392,7 @@ def validate_bbx_paths(
 ) -> str | None:
     """Apply the host path policy to direct CLI operands before consuming them."""
     try:
-        paths = ProtectedPaths.for_host(resolve_host_home(), coordinator=True)
+        paths = ProtectedPaths.for_host(resolve_host_home(), host_role="subagent" if subcommand == "consult" else "coordinator")
         return _bbx_path_denial(
             subcommand, args, cwd, paths, child_wt=child_wt, review_archive=review_archive,
         ) or None

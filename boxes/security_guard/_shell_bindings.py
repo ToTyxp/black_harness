@@ -9,7 +9,7 @@ import re
 from shlex import quote
 
 from .defaults import SHELL_MAX_BINDING_STATES
-from .shell_guard import ShellCommand, _ASSIGNMENT, _TOKEN, _decode_word, split_commands
+from .shell_guard import ShellCommand, _ASSIGNMENT, _decode_word, decode_command
 
 
 _VARIABLE = r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
@@ -36,36 +36,22 @@ def _expand_bound_word(word: str, bindings: dict[str, str]) -> str:
 
 
 def _expand_segment(
-    source: str,
-    start: int,
-    end: int,
-    words: list[re.Match[str]],
-    segment: ShellCommand,
-    home: Path,
-    bindings: dict[str, str],
-    assignment_export: bool,
+    segment: ShellCommand, home: Path, bindings: dict[str, str], assignment_export: bool,
 ) -> ShellCommand:
     sequential = bool(segment.words) and segment.assignments == len(segment.words) and not segment.redirects
-    cursor = start
-    fragments = []
-    exported: list[str] = []
-    for index, token in enumerate(words):
-        raw = token[0]
-        word = _expand_bound_word(raw, bindings) if bindings else raw
+    tokens = []
+    for token in segment.tokens:
+        word = _expand_bound_word(token.raw, bindings) if bindings and not token.heredoc else token.raw
         if sequential:
             _bind_assignment(word, bindings, home)
-        elif assignment_export and index:
-            exported.append(word)
-        if word != raw:
-            fragments.extend((source[cursor:token.start()], word))
-            cursor = token.end()
-    for word in exported:
-        _bind_assignment(word, bindings, home)
-    if not fragments:
+        tokens.append(replace(token, raw=word))
+    if assignment_export:
+        for token in tokens[1:]:
+            _bind_assignment(token.raw, bindings, home)
+    if tuple(tokens) == segment.tokens:
         return segment
-    fragments.append(source[cursor:end])
-    expanded = split_commands("".join(fragments), home)[0]
-    return replace(expanded, separator=segment.separator)
+    expanded = decode_command(tuple(tokens), home, segment.separator, segment.span, segment.syntax_ok)
+    return replace(expanded, heredoc_quoted=segment.heredoc_quoted)
 
 
 def _bind_assignment(word: str, bindings: dict[str, str], home: Path) -> None:
@@ -77,25 +63,40 @@ def _bind_assignment(word: str, bindings: dict[str, str], home: Path) -> None:
         bindings.pop(name, None)
 
 
+def _next_states(
+    scopes: tuple[frozenset[tuple[str, str]], ...], status: bool | None, bindings: dict[str, str],
+    segment: ShellCommand, previous: str, raw: tuple[str, ...],
+) -> Iterator[tuple[tuple[frozenset[tuple[str, str]], ...], bool | None]]:
+    separator = segment.separator
+    skipped = (previous == "&&" and status is False) or (previous == "||" and status is True)
+    if not skipped:
+        if previous != "|" and separator not in {"|", "&"}:
+            scopes = scopes[:-1] + (frozenset(bindings.items()),)
+        status = None
+        if previous != "|" and segment.literal and not segment.redirects and raw in {("true",), ("false",)}:
+            status = raw == ("true",)
+    if separator == "(":
+        scopes += (scopes[-1],)
+    elif separator == ")" and len(scopes) > 1:
+        scopes = scopes[:-1]
+    if separator not in {"&&", "||"}:
+        yield scopes, None
+    elif status is None:
+        yield scopes, True
+        yield scopes, False
+    else:
+        yield scopes, status
+
+
 def _bound_segments(
-    source: str, segments: list[ShellCommand], home: Path, *, env: Mapping[str, str] | None = None,
+    segments: list[ShellCommand], home: Path, *, env: Mapping[str, str] | None = None,
 ) -> Iterator[set[tuple[ShellCommand, bool]]]:
     """Expand the visible words under each possible set of shell bindings."""
-    tokens = iter(_TOKEN.finditer(source))
     states: set[tuple[tuple[frozenset[tuple[str, str]], ...], bool | None]] = {((frozenset((env or {}).items()),), None)}
-    start = 0
     previous = ""
     for segment in segments:
-        end = len(source)
-        raw_words = []
-        for token in tokens:
-            if token.lastgroup == "separator":
-                end = token.start()
-                break
-            if token.lastgroup == "word" and token[0] != "\\\n":
-                raw_words.append(token)
         separator = segment.separator
-        raw = tuple(token[0] for token in raw_words)
+        raw = tuple(token.raw for token in segment.tokens)
         assignment_export = (
             len(raw) > 1 and raw[0] == "export" and not segment.redirects
             and all(_ASSIGNMENT.match(word.replace("\\\n", "")) for word in raw[1:])
@@ -105,34 +106,16 @@ def _bound_segments(
         next_states = set()
         for scopes, status in states:
             bindings = dict(scopes[-1])
-            expanded = _expand_segment(source, start, end, raw_words, segment, home, bindings, assignment_export)
+            expanded = _expand_segment(segment, home, bindings, assignment_export)
             variants.add((expanded, assignment_export and expanded.literal))
-            # Continue the same conditional across a newline following && or ||.
             if continuation:
                 next_states.add((scopes, status))
-                continue
-            skipped = (previous == "&&" and status is False) or (previous == "||" and status is True)
-            if not skipped:
-                if previous != "|" and separator not in {"|", "&"}:
-                    scopes = scopes[:-1] + (frozenset(bindings.items()),)
-                status = None
-                if previous != "|" and segment.literal and not segment.redirects and raw in {("true",), ("false",)}:
-                    status = raw == ("true",)
-            if separator == "(":
-                scopes += (scopes[-1],)
-            elif separator == ")" and len(scopes) > 1:
-                scopes = scopes[:-1]
-            if separator not in {"&&", "||"}:
-                next_states.add((scopes, None))
-            elif status is None:
-                next_states.update(((scopes, True), (scopes, False)))
             else:
-                next_states.add((scopes, status))
+                next_states.update(_next_states(scopes, status, bindings, segment, previous, raw))
         if len(next_states) > SHELL_MAX_BINDING_STATES:
             yield set()
             return
         yield variants
         states = next_states
-        start = end + len(separator)
         if not continuation:
             previous = separator

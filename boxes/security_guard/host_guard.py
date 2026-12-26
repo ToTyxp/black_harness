@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
-from functools import cache
 import os
 from pathlib import Path
 import shlex
@@ -22,17 +21,18 @@ from contracts.primitives.runtime_env import resolve_host_home
 from vocab.errors import BbxError
 from vocab.ids import MAIN_REF, parse_branch_ref
 
+from ._auth import authenticate
 from ._bbx_policy import (
     _bbx_payload_denial, _branch_status, _check_branch_bbx, _confirmation_message, _deputy_status,
-    _effective_protect, _host_denial, _inline_cli_args, _lead_delegation_allowed, _reserved_branch, _submit_denial,
-    _write_scope,
+    _effective_protect, _host_denial, _inline_cli_args, _lead_delegation_allowed, _reserved_branch, _session_scratch,
+    _submit_denial, _write_scope,
 )
 from ._file_policy import _is_directory
 from ._git_scan import git_invocation, git_overrides
 from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, BranchLeadMode, force_ask_flag, inspect_shell
 from .policy import (
-    SLICE_WORKTREE_WRITE_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute, authenticate, contained,
+    SLICE_WORKTREE_WRITE_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute, contained,
     path_forms, touches_named_slice,
 )
 from .relay import relay_verdict
@@ -104,7 +104,8 @@ def _resolve_squad_lead_shell_scope(
     protected: ProtectedPaths,
     lock: SubagentLock,
     status: BranchWorktreeStatus,
-    frozen_gate: Callable[[], list[ShellCommand]],
+    frozen_gate: str,
+    source: str,
 ) -> tuple[list[ShellCommand], str, str, BranchLeadMode] | None:
     """Resolve a branch squad lead's effective shell cwd and boundary from host cwd, leading cd, or git -C."""
     child_wt = str(status.child_wt) if status.registered is True else ""
@@ -125,10 +126,11 @@ def _resolve_squad_lead_shell_scope(
         and len(segments[0].words) == 2
         and segments[0].words[0] == "cd"
         and not segments[0].words[1].startswith("-")
-        and all(seg.separator in ("&&", "|", "") for seg in segments)
     ):
         # Keep the gate's own cd so every directory change is checked inside the checkout.
-        if child_wt and path_forms(cwd) == path_forms(child_wt) and segments == frozen_gate():
+        if any(seg.separator not in ("&&", "|", "(", ")", "") for seg in segments):
+            return None
+        if child_wt and path_forms(cwd) == path_forms(child_wt) and source.strip() == frozen_gate:
             return resolve(segments, cwd)
         target = absolute(segments[0].words[1], cwd, protected.home)
         if not protected.touches(target, git_admin=True):
@@ -178,6 +180,17 @@ def _squad_lead_cwd_denial(lock: SubagentLock, status: BranchWorktreeStatus, *, 
     )
 
 
+def _frozen_gate(binding: BranchBindingLookup, lock: SubagentLock) -> str:
+    try:
+        snapshot = binding.active_branch(Path(lock.repo), lock.branch)
+        if snapshot.target_ref == parse_branch_ref(lock.branch) and snapshot.contract.gate:
+            return snapshot.contract.gate.strip()
+    except Exception:
+        # A missing snapshot grants no runner privileges.
+        return ""
+    return ""
+
+
 def _command_verdict(
     source: str,
     cwd: str,
@@ -205,36 +218,24 @@ def _command_verdict(
         if status is None or binding is None:
             return _host_denial("Missing branch binding.", "guard:host.branch_protect")
 
-        @cache
-        def frozen_gate() -> list[ShellCommand]:
-            # Resolve the frozen command at most once per tool request.
-            try:
-                snapshot = binding.active_branch(Path(lock.repo), lock.branch)
-                if snapshot.target_ref == parse_branch_ref(lock.branch) and snapshot.contract.gate:
-                    return split_commands(snapshot.contract.gate, protected.home)
-            except Exception:
-                return []
-            return []
-
-        resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status, frozen_gate)
+        gate = _frozen_gate(binding, lock)
+        resolved = _resolve_squad_lead_shell_scope(segments, cwd, protected, lock, status, gate, source)
         if resolved is None:
             chained = sum(bool(segment.words) for segment in segments) > 1
             return _host_denial(_squad_lead_cwd_denial(lock, status, chained=chained), "guard:host.branch_protect")
         lead_segments, lead_cwd, boundary, mode = resolved
 
-        def matches_gate(segment: ShellCommand, command_cwd: str) -> bool:
-            gate = frozen_gate()
-            if gate == lead_segments:
-                return path_forms(lead_cwd) == path_forms(boundary)
-            return gate == [replace(segment, separator="")] and path_forms(command_cwd) == path_forms(boundary)
-
+        frozen = (
+            mode == "child_wt" and bool(gate) and path_forms(lead_cwd) == path_forms(boundary)
+            and source[lead_segments[0].span[0]:].strip() == gate
+        )
         check = inspect_shell(
             lead_segments, lead_cwd, protected, boundary=boundary, worker=True,
             branch_scope=_write_scope(lock, status), branch_lead_mode=mode,
-            branch_base_ref=status.base_ref, branch_gate=matches_gate,
+            branch_base_ref=status.base_ref, frozen_gate=frozen,
         )
     else:
-        check = inspect_shell(segments, cwd, protected, source=source)
+        check = inspect_shell(segments, cwd, protected)
     if check.denied:
         rule = "guard:host.branch_protect" if lock else "guard:host.protected_path"
         return _host_denial(check.denied, check.rule or rule)
@@ -269,6 +270,9 @@ def _bbx_verdict(
         if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=False):
             return _host_denial(reason)
         return GuardVerdict("allow")
+    if subcommand == "consult":
+        rule = "guard:deputy.bbx_role_denied" if lock and lock.role == "deputy" else "guard:host.bbx_role_denied"
+        return _host_denial("Only an unlocked host subagent may consult.", rule)
     flag = force_ask_flag(subcommand, args)
     force = subcommand in FORCE_ASK_BBX or bool(flag)
     if lock is not None:
@@ -353,9 +357,10 @@ def _branch_tool_write_denial(
             return _host_denial(SLICE_WORKTREE_WRITE_DENY)
         if protected.touches(path, include_ancestors=True, git_admin=True) or not contained(path, child):
             return _host_denial("Tool touches a protected path or leaves the registered branch worktree.", protect)
-        if scope.outside_allow(path, child, subtree=subtree):
+        reason = scope.denial(path, child, subtree=subtree)
+        if reason == _OUTSIDE_ALLOW:
             return _host_denial("Tool writes outside the delegated scope.", outside)
-        if scope.blocked(path, child, subtree=subtree):
+        if reason:
             return _host_denial("Tool writes to a path protected by the branch lock.", protect)
     return None
 
@@ -519,13 +524,11 @@ def _dispatch(
         if status.delegation_id:
             return _host_denial("Deputy branch requires a deputy lock.", "guard:host.bbx_role_denied")
     home = resolve_host_home()
-    paths = ProtectedPaths.for_host(
-        home,
-        coordinator=identity.kind in ("coordinator", "subagent"),
-        protect_slice_worktrees=identity.kind != "untrusted",
-    )
-    if identity.kind == "subagent":
-        paths = replace(paths, require_direct_bbx=True)
+    role = "locked" if identity.kind == "untrusted" else identity.kind
+    paths = ProtectedPaths.for_host(home, host_role=role)
+    if role == "subagent":
+        scratch = _session_scratch(req, home, require_binding=True)
+        paths = replace(paths, scratch=scratch)
     base = absolute(req.cwd or req.workspace or ".", os.getcwd(), home)
     if mcp is not None:
         subcommand, values = mcp

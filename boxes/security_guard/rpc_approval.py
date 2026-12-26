@@ -105,6 +105,22 @@ _OUTSIDE = RpcApprovalDecision(
 _NETWORK = RpcApprovalDecision(False, "Network access is disabled for this turn.", "guard:rpc.network_denied")
 
 
+def _command_denial(
+    params: Mapping, cwd: str, protected: ProtectedPaths, policy: TurnSandboxPolicy,
+) -> RpcApprovalDecision | None:
+    command = _command(params.get("command"))
+    segments = split_commands(command, protected.home)
+    if "\x00" in command or not any(part.words for part in segments):
+        raise ValueError("Missing command")
+    if (params.get("sandboxPermissions") not in (None, "use_default")
+            or params.get("proposedExecpolicyAmendment") or params.get("requireEscalated")):
+        return RpcApprovalDecision(False, "Cannot expand turn permissions.", "guard:rpc.escalation_denied")
+    result = inspect_shell(segments, cwd, protected, rpc_policy=policy)
+    if result.denied:
+        return RpcApprovalDecision(False, result.denied, result.rule or "guard:rpc.escalation_denied")
+    return None
+
+
 def _evaluate(req: RpcApprovalRequest) -> RpcApprovalDecision:
     if req.method not in RPC_APPROVAL_METHODS:
         return RpcApprovalDecision(False, "Unsupported RPC approval method.", "guard:rpc.invalid_request")
@@ -137,9 +153,7 @@ def _evaluate(req: RpcApprovalRequest) -> RpcApprovalDecision:
     if protected.touches(cwd) or not contained(cwd, policy.cwd):
         return _OUTSIDE
     if params.get("grantRoot") is not None:
-        root = absolute(_path(params["grantRoot"]), cwd, home)
-        if protected.touches(root, write=True):
-            return _OUTSIDE
+        requested.append((_path(params["grantRoot"]), True))
     for path in changes:
         raw = absolute(path, cwd, home)
         if protected.touches(raw, include_ancestors=True, write=True):
@@ -150,17 +164,8 @@ def _evaluate(req: RpcApprovalRequest) -> RpcApprovalDecision:
         raw = absolute(path, cwd, home)
         if protected.touches(raw, include_ancestors=True, write=write):
             return _OUTSIDE
-    if req.method == RPC_COMMAND_APPROVAL:
-        command = _command(params.get("command"))
-        segments = split_commands(command, home)
-        if "\x00" in command or not any(part.words for part in segments):
-            raise ValueError("Missing command")
-        if (params.get("sandboxPermissions") not in (None, "use_default")
-                or params.get("proposedExecpolicyAmendment") or params.get("requireEscalated")):
-            return RpcApprovalDecision(False, "Cannot expand turn permissions.", "guard:rpc.escalation_denied")
-        result = inspect_shell(segments, cwd, protected, source=command, rpc_policy=policy)
-        if result.denied:
-            return RpcApprovalDecision(False, result.denied, result.rule or "guard:rpc.escalation_denied")
+    if req.method == RPC_COMMAND_APPROVAL and (denial := _command_denial(params, cwd, protected, policy)):
+        return denial
     return RpcApprovalDecision(True, rule=policy.policy_id)
 
 

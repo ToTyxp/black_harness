@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -23,7 +23,7 @@ from contracts.ports.guard_contract import (
     TurnSandboxRequest,
 )
 from contracts.primitives.path_rules import matches_path_globs
-from contracts.primitives.runtime_env import resolve_pool_socket_path
+from contracts.primitives.runtime_env import resolve_pool_socket_path, toolchain_env
 from contracts.ports.lead_contract import DEPUTY_AGENT, RELAY_AGENT, RELAY_RESUME, SQUAD_AGENT
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, BranchContract, BranchInstanceSnapshot
 from tests._support.fixtures import git, init_repo
@@ -151,6 +151,16 @@ class _SecurityGuardTestCase(unittest.TestCase):
 
 
 class HostAuthenticationTests(_SecurityGuardTestCase):
+    def test_shared_lock_vectors(self):
+        cases = Path(__file__).parents[1] / "_support/subagent_lock.cases.json"
+        transcript = self.root / "events.jsonl"
+        for case in json.loads(cases.read_bytes()):
+            with self.subTest(case=case["name"]):
+                transcript.write_text("".join(json.dumps(row) + "\n" for row in case["records"]))
+                identity = self.guard.authenticate(HostToolRequest("read_file", transcript_path=str(transcript)))
+                lock = json.loads(json.dumps(asdict(identity.lock))) if identity.lock else None
+                self.assertEqual({"kind": identity.kind, "lock": lock}, case["expected"])
+
     def test_coordinator_session_files_and_workflow(self):
         plan = {"Path": str(self.brain / "implementation_plan.md")}
         self.assertEqual(self.host("read_file", args=plan).action, "allow")
@@ -162,6 +172,46 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
     def test_untrusted_workflow(self):
         verdict = self.host("run_workflow", login="", args={})
         self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.untrusted"))
+
+    def test_unlocked_consult_and_strong_scratch_binding(self):
+        logs = self.brain / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        transcript = logs / "transcript.jsonl"
+        transcript.write_text(json.dumps({
+            "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>[Message] sender=parent content=Inspect",
+        }))
+        scratch = self.brain / "scratch"
+        scratch.mkdir()
+        (scratch / "alias").symlink_to(self.brain)
+        (scratch / "dangling").symlink_to("absent")
+        other = self.brain.parent / "other"
+        other.mkdir()
+        for path, action in (
+            (scratch / "out", "allow"), (scratch / "nested/new", "allow"),
+            (scratch, "deny"), (scratch / "alias/plan", "deny"), (scratch / "dangling", "deny"),
+            (other / "scratch/out", "deny"), (scratch / "../plan", "deny"),
+            (scratch / "auth.json", "deny"), (scratch / ".system_generated/logs/data", "deny"),
+        ):
+            with self.subTest(path=path):
+                edit = self.host("write_file", args={"Path": str(path)}, transcript_path=transcript)
+                self.assertEqual(edit.action, action, edit)
+        for cid in ("", "other", ".."):
+            req = HostToolRequest("write_file", {"Path": str(scratch / "x")}, cwd=str(self.repo),
+                                  transcript_path=str(transcript), conversation_id=cid)
+            self.assertEqual(self.guard.evaluate_host_tool(req).action, "deny")
+        (self.brain / "log-link").symlink_to(logs)
+        alias = self.brain / "log-link" / transcript.name
+        self.assertEqual(self.host("write_file", args={"path": str(scratch / "x")},
+                                   transcript_path=alias).action, "deny")
+        for args, expected in (
+            ({"prompt_text": "Review", "multi_agent": True}, "allow"),
+            ({"repo": str(self.repo), "prompt": str(self.brain / "plan.md")}, "allow"),
+            ({"repo": str(self.brain), "prompt_text": "Read"}, "allow"),
+            ({"repo": str(self.repo), "prompt": str(transcript)}, "deny"),
+            ({"repo": str(self.home / ".agents/skills"), "prompt_text": "Read"}, "deny"),
+        ):
+            self.assert_bbx(expected, "consult", args, login="", transcript_path=transcript)
+        self.assertEqual(self.host(command="pwd && bbx consult . --prompt-text inspect").action, "deny")
 
     def test_host_subagent_transcript_authentication_and_boundaries(self):
         preamble = (
@@ -203,7 +253,7 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
         )
         self.assertEqual(self.guard.authenticate(HostToolRequest("read_file", transcript_path=str(boost_transcript))).kind, "subagent")
         self.assertEqual(self.guard.authenticate(HostToolRequest("read_file", transcript_path=str(research_transcript))).kind, "subagent")
-        self.assertEqual(self.guard.authenticate(HostToolRequest("read_file", transcript_path=str(coord_transcript))).kind, "coordinator")
+        self.assertEqual(self.guard.authenticate(HostToolRequest("read_file", transcript_path=str(coord_transcript))).kind, "subagent")
 
         # Malformed envelopes, empty bodies, broken locks, and poisoned records remain untrusted.
         bad_transcript = self.root / "bad_subagent.jsonl"
@@ -242,8 +292,8 @@ class HostAuthenticationTests(_SecurityGuardTestCase):
                 self.assertEqual(self.host("manage_subagents", login="", transcript_path=transcript, args={"Action": "list"}).action, "abstain")
                 self.assertEqual(self.host("run_workflow", login="", transcript_path=transcript, args={}).action, "abstain")
                 self.assertEqual(self.host("read_file", login="", transcript_path=transcript, args=plan).action, "allow")
-                self.assertEqual(self.host("write_file", login="", transcript_path=transcript, args=plan).action, "allow")
-                self.assertEqual(self.host("read_file", login="", transcript_path=transcript, args=log).action, "allow")
+                self.assertEqual(self.host("write_file", login="", transcript_path=transcript, args=plan).action, "deny")
+                self.assertEqual(self.host("read_file", login="", transcript_path=transcript, args=log).action, "deny")
                 self.assertEqual(self.host("edit_file", login="", transcript_path=transcript, args={"Path": str(self.repo / "a.py")}).action, "allow")
                 self.assertEqual(self.host(command="git status", login="", transcript_path=transcript, cwd=self.repo).action, "abstain")
                 self.assert_bbx("allow", "status", {"repo": str(self.repo)}, login="", transcript_path=transcript)
@@ -604,7 +654,7 @@ class BranchBbxTests(_SecurityGuardTestCase):
                 self.assert_bbx("deny", command, {**args, "branch": "feat/other"}, login=self.lock)
                 self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(self.child, True)
                 self.assert_bbx("allow", command, args, login=self.lock)
-                self.assert_bbx("deny", command, args, login=self.protected_lock)
+                self.assert_bbx("deny" if command == "submit" else "allow", command, args, login=self.protected_lock)
                 self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
                     self.child, True, ("docs/**", "café?.md"),
                 )
@@ -868,6 +918,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             "wait": (dict(branch=parent, lease_ids=["s"]), ok, ok, ok, abstain),
             "abort": (dict(branch=parent, lease_id="s"), ok, ok, ok, abstain),
             "review": (dict(branch=parent), ok, ok, deputy_role, abstain),
+            "consult": (dict(prompt_text="inspect"), role, role, deputy_role, role),
             "exec": (dict(prompt_text="inspect"), ok, ok, ok, abstain),
             "merge-main": (dict(branch=parent, verified_sha="a" * 40), force, role, deputy_role, abstain),
             "merge-branch": (dict(branch=child, verified_sha="a" * 40), ok, ok, deputy_role, abstain),
@@ -964,6 +1015,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         for name, action in (("ß", "deny"), ("é", "deny"), ("e", "allow"), ("s", "allow")):
             self.assertEqual(self.host(command=f"touch src/{name}.md", login=self.lock).action, action)
         (self.child / "hidden").mkdir()
+        (self.child / "final").mkdir()
         for link, dest in (("start", "next"), ("next", "hidden/hop"), ("hidden/hop", "../safe"),
                            ("loop", "loop"), ("safe", "final")):
             (self.child / link).symlink_to(dest)
@@ -1221,6 +1273,8 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                               active_worker_scopes=(("src/busy",),))
         (self.dep / "src/deep/tree").mkdir(parents=True)
         (self.dep / "src/tree").mkdir()
+        for path in ("src/busy", "src/deep/file", "src/file", "src/deep/busy", "src/deep/locked.py"):
+            (self.dep / path).touch()
         for source, destination, link, rule in (
             ("src/tree", "src/new", "../../outside.py", "outside_allow"),
             ("src/tree", "src/new", "../busy", "protect"),
@@ -1245,6 +1299,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
     def test_moved_link_cannot_leave_branch_worktree(self):
         self.parent = replace(self.parent, active_delegation_scopes=())
         (self.child / "src/tree").mkdir(parents=True)
+        (self.child / "file").touch()
         (self.child / "src/tree/link").symlink_to("../../file")
         self.assertEqual(self.host(command="mv src/tree src/new", login=self.lock).action, "allow")
         self.assertEqual(self.host(command="mv src/tree new", login=self.lock).action, "deny")
@@ -1253,6 +1308,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.parent = replace(self.parent, active_delegation_scopes=(("src/deep/busy",),))
         (self.child / "src/tree").mkdir(parents=True)
         (self.child / "src/deep").mkdir()
+        (self.child / "src/busy").touch()
         (self.child / "src/tree/link").symlink_to("../busy")
         args = {"source": "src/tree", "destination": "src/deep"}
         verdict = self.host("move_directory", args=args, cwd=self.child, login=self.lock)
@@ -1260,6 +1316,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
 
     def test_chained_write_cannot_append_unchecked_suffix_to_moved_link(self):
         (self.dep / "src/tree").mkdir()
+        (self.dep / "src/free").mkdir()
         (self.dep / "src/tree/link").symlink_to("../free")
         self.status = replace(self.status, protect=("src/free/locked",))
         command = "mv src/tree src/new"
@@ -1305,6 +1362,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             self.status = replace(self.status, allowed_scope=("src/**",))
             self.assert_bbx("deny", "delegate", {**self.base, "action": "shrink", "allow": [pattern]},
                             login=self.deputy)
+        (self.dep / "src/free").touch()
         (self.dep / "src/link").symlink_to("../outside")
         (self.dep / "outside").symlink_to("src/free")
         result = self.host(command="touch src/link", login=self.deputy, cwd=self.dep)
@@ -1312,6 +1370,8 @@ class DelegationGuardTests(_SecurityGuardTestCase):
 
     def test_deputy_writes_require_both_names_in_current_scope(self):
         self.status = replace(self.status, protect=("src/frozen.py",))
+        (self.dep / "src/ui.py").touch()
+        (self.dep / "outside.py").touch()
         (self.dep / "src/alias").symlink_to("../outside.py")
         (self.dep / "alias").symlink_to("src/ui.py")
         for tool in ("edit_file", "write_file"):
@@ -1359,7 +1419,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         for command in ("git add other.py", "touch src/frozen.py", "echo ok > other.py", "make other"):
             self.assertEqual(self.host(command=command, cwd=self.dep, login=self.deputy).action, "deny")
         for command in ("git diff | head -n 5", "touch src/ui.py && git add src/ui.py && git commit -m wire",
-                        "make check", "make check | head -n 5", "echo ok > src/ui.py"):
+                        "make check", "echo ok > src/ui.py"):
             verdict = self.host(command=f"cd {shlex.quote(str(self.dep))} && {command}", login=self.deputy)
             self.assertEqual(verdict.action, "allow", verdict)
 
@@ -1419,6 +1479,26 @@ class DelegationGuardTests(_SecurityGuardTestCase):
                 self.gate = gate
                 verdict = self.host(command=gate, cwd=self.dep, login=self.deputy)
                 self.assertEqual(verdict.action, "deny", verdict)
+
+    def test_frozen_gate_requires_complete_chain_and_restores_subshell_cwd(self):
+        prefix = f"cd {shlex.quote(str(self.dep))} && "
+        for suffix in (" | head -n 5", " && pwd", "; pwd", " || pwd"):
+            self.assertEqual(self.host(command=prefix + self.gate + suffix, login=self.deputy).action, "deny")
+        for gate, action in (
+            ("(cd src && CI=1 make check) && touch src/ui.py", "allow"),
+            ("(cd src && env CI=true make check) && (cd src && make test)", "allow"),
+            ("(cd src && make check) && touch ui.py", "deny"),
+            ("(cd src && make check > locked.py)", "deny"),
+            ("(cd src && make check) && git add src/frozen.py", "deny"),
+            ("(cd src && CI=1 git reset --hard)", "deny"),
+            ("(cd src && make check) && GIT_DIR=hidden git status", "deny"),
+            ("(cd ../.. && make check)", "deny"),
+        ):
+            self.gate = gate
+            for cwd, command in ((self.dep, gate), (self.repo, prefix + gate)):
+                with self.subTest(command=command):
+                    verdict = self.host(command=command, cwd=cwd, login=self.deputy)
+                    self.assertEqual(verdict.action, action, verdict)
 
     def test_frozen_shell_gate_enforces_nested_branch_rules(self):
         for script, rule in (
@@ -1589,6 +1669,51 @@ class BranchShellTests(_SecurityGuardTestCase):
                                BranchWorktreeStatus(self.child, True, active_worker_scopes=(("out/local.txt",),))):
                     self.binding.resolve_child_worktree.return_value = status
                     self.assertEqual(self.host(tool, args=args, login=lock).rule, "guard:host.branch_protect")
+
+    def test_checker_follows_components_from_aliased_checkout_entrance(self):
+        alias = self.root / "parent-alias"
+        alias.symlink_to(self.child.parent)
+        checkout = alias / self.child.name
+        (self.child / "safe").mkdir()
+        (self.child / "safe/deep").mkdir()
+        (self.child / "back").symlink_to("../" + self.child.name + "/safe")
+        (self.child / "link").symlink_to("safe/deep")
+        (self.child / "missing").symlink_to("safe/new")
+        self.binding.resolve_child_worktree.return_value = BranchWorktreeStatus(
+            self.child, True, active_worker_scopes=(("safe/busy",),),
+        )
+        for suffix, action in (
+            ("safe/out", "allow"), ("link/../out", "allow"), ("link/../busy", "deny"),
+            ("link/../docs/x", "deny"), ("back/file", "deny"), ("missing", "deny"),
+            (f"link/../../{self.child.name}/safe/out", "deny"),
+            (f"../{self.child.name}/safe/out", "deny"),
+        ):
+            with self.subTest(suffix=suffix):
+                verdict = self.host("write_file", args={"path": str(checkout / suffix)}, login=self.protected_lock)
+                self.assertEqual(verdict.action, action, verdict)
+
+    def test_git_bracket_paths_require_own_literal_option_and_exact_hook_override(self):
+        init_repo(self.child)
+        target = "app/[[...slug]]/page.tsx"
+        (self.child / target).parent.mkdir(parents=True)
+        (self.child / target).touch()
+        for path in (target, "foo]"):
+            command = f"git add -- '{path}'"
+            verdict = self.host(command=command, login=self.lock)
+            self.assertEqual(verdict.action, "deny")
+            self.assertIn("git --literal-pathspecs add", verdict.reason)
+            self.assertEqual(self.host(command="git --literal-pathspecs status && " + command,
+                                       login=self.lock).action, "deny")
+        command = f"git -c core.hooksPath=/dev/null --literal-pathspecs add -- '{target}'"
+        self.assertEqual(self.host(command=command, login=self.protected_lock).action, "allow")
+        alias = self.root / "child-alias"
+        alias.symlink_to(self.child)
+        self.assertEqual(self.host(command=command, cwd=alias, login=self.protected_lock).action, "allow")
+        self.assertEqual(self.host(command=command, login=self.lock[:-1] + " protect=app/**]").action, "deny")
+        for config in ("core.hookspath=/dev/null", "core.hooksPath=/tmp", "core.editor=/dev/null"):
+            self.assertEqual(self.host(command=f"git -c {config} status", login=self.lock).action, "deny")
+        self.assertTrue(self.rpc(command="git -c core.hooksPath=/dev/null status").accept)
+        self.assertFalse(self.rpc(command="git -c core.editor=/dev/null status").accept)
 
     def test_branch_shell_whitelists_and_protected_targets(self):
         init_repo(self.repo)
@@ -1803,6 +1928,45 @@ class BranchShellTests(_SecurityGuardTestCase):
             "deny", "Command writes to a path protected by the branch lock.",
         ))
 
+
+    def test_merge_checks_active_attributes_across_worktree_index_and_trees(self):
+        init_repo(self.repo)
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        (self.home / ".gitconfig").write_text('[filter "lfs"]\n\tclean = cat\n\tsmudge = cat\n')
+        command = "git merge main"
+        self.assertEqual(self.host(command=command, login=self.lock).action, "allow")
+        git(self.repo, "config", "core.hooksPath", "hooks")
+        denied = self.host(command=command, login=self.lock)
+        self.assertIn("-c core.hooksPath=/dev/null", denied.reason)
+        command = "git -c core.hooksPath=/dev/null merge main"
+        self.assertEqual(self.host(command=command, login=self.lock).action, "allow")
+        attrs = self.child / ".gitattributes"
+        attrs.write_text("*.md merge=custom\n")
+        self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
+        git(self.child, "add", ".gitattributes")
+        attrs.write_text("*.md merge=union\n")
+        self.assertEqual(self.host(command=command, login=self.lock).action, "deny")
+        git(self.child, "reset", "--", ".gitattributes")
+        attrs.unlink()
+        (self.repo / ".gitattributes").write_text("*.md filter=lfs\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-m", "Apply filter to tracked files")
+        denied = self.host(command=command, login=self.lock)
+        self.assertEqual(denied.action, "deny")
+        self.assertIn("filter", denied.reason)
+
+    def test_attribute_macro_applies_only_in_predicted_merge_tree(self):
+        init_repo(self.repo, {"docs/readme.md": "Read\n"})
+        git(self.repo, "worktree", "add", "-b", "feat/topic", str(self.child))
+        (self.child / "docs/.gitattributes").write_text("*.md document\n")
+        git(self.child, "add", "docs/.gitattributes")
+        git(self.child, "commit", "-m", "Mark documents")
+        (self.repo / ".gitattributes").write_text("[attr]document filter=lfs\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-m", "Define document macro")
+        denied = self.host(command="git merge main", login=self.lock)
+        self.assertEqual(denied.action, "deny")
+        self.assertIn("filter", denied.reason)
 
     def test_branch_merge_checks_paths_after_directory_renames(self):
         cache = self.root / "cache"
@@ -2666,6 +2830,7 @@ class TurnSandboxTests(_SecurityGuardTestCase):
                 if mode != "readonly":
                     self.assertEqual(policy.writable_roots, (str(self.wt), str(self.turn_tmp)))
                     env["TMPDIR"] = str(self.turn_tmp)
+                    env.update(toolchain_env(self.turn_tmp))
                     fs.update({str(self.wt): "write", str(self.turn_tmp): "write",
                                str(self.wt / ".git"): git, str(self.wt / ".jj"): jj})
                 else:
@@ -2758,9 +2923,12 @@ class TurnSandboxTests(_SecurityGuardTestCase):
         ]}))
         req = replace(self.request("exec", "cow"), config_dir=str(config),
                       codex_home=str(source), codex_bin=str(binary))
+        with self.assertRaisesRegex(ValueError, "codex_bin"):
+            self.guard.resolve_turn_sandbox(req)
+        req = replace(req, codex_bin=str(self.entry))
         policy = self.guard.resolve_turn_sandbox(req)
         for root in (source, binary.parent, config / "codex-home"):
-            self.assertNotIn(str(root), policy.denied_roots)
+            self.assertIn(str(root), policy.denied_roots)
         for root in (private, config, *(source / p for p in get_guard_policy().paths.codex_home_sensitive_entries)):
             self.assertIn(str(root), policy.denied_roots)
             self.assertEqual(policy.filesystem[str(root)], "none")
@@ -2790,6 +2958,16 @@ class TurnSandboxTests(_SecurityGuardTestCase):
                 self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(path)))
         policy = self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(self.entry)))
         self.assertEqual(policy.filesystem[str(config)], "none")
+
+    def test_codex_binary_cannot_override_a_sensitive_root(self):
+        target = self.home / ".ssh/codex"
+        target.parent.mkdir()
+        target.touch()
+        alias = self.root / "bin"
+        alias.symlink_to(target.parent)
+        for binary in (target, alias / "codex"):
+            with self.subTest(binary=binary), self.assertRaisesRegex(ValueError, "codex_bin"):
+                self.guard.worker_seatbelt_denied_paths(codex_bin=str(binary))
 
     def test_local_git_denial_restricts_the_signed_profile_and_implicit_operations(self):
         config = self.root / "runtime"
@@ -2880,6 +3058,27 @@ class TurnSandboxTests(_SecurityGuardTestCase):
         for params in ({"command": []}, {"command": "pwd", "permissions": []}, {"command": "pwd", "cwd": 1}):
             self.assertEqual(self.rpc(**params).rule, "guard:rpc.invalid_request")
 
+    def test_rpc_ancestor_grants_and_checkout_aliases(self):
+        policy = self.guard.resolve_turn_sandbox(self.request("exec", "cow"))
+        denied = str(self.wt / "src/private")
+        policy = replace(policy, denied_roots=(*policy.denied_roots, denied))
+        alias = self.root / "alias"
+        alias.symlink_to(self.wt)
+        (self.wt / "broken").symlink_to("absent")
+        (self.wt / "return").symlink_to("../" + self.wt.name)
+        for path, expected in (
+            (alias / "src", False), (alias / "src/public", True), (alias / "broken/new", False),
+            (alias / "return/file", False), (alias / ".system_generated", False),
+        ):
+            with self.subTest(path=path):
+                direct = self.rpc(RPC_PERMISSIONS_APPROVAL, policy=policy,
+                                  permissions={"fileSystem": {"write": [str(path)]}})
+                root = self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(path),
+                                changes=[{"path": "local"}])
+                self.assertEqual((root.accept, root.rule), (direct.accept, direct.rule))
+                self.assertEqual(root.accept, expected, root)
+        self.assertTrue(self.rpc(policy=policy, cwd=str(alias), command="git status").accept)
+
     def test_all_rpc_write_channels_use_turn_roots_and_real_targets(self):
         (self.wt / "alias").symlink_to(self.outside, target_is_directory=True)
         for role, mode in (("worker", "worktree"), ("review", "cow"), ("exec", "cow")):
@@ -2895,7 +3094,9 @@ class TurnSandboxTests(_SecurityGuardTestCase):
                     )
                     self.assertEqual(decision.accept, policy.allow_git_write or target != ".git/index")
                 local = {"changes": [{"path": "local", "kind": {"move_path": str(self.turn_tmp / "out")}}]}
-                self.assertTrue(self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(self.wt), **local).accept)
+                grant = self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(self.wt), **local)
+                self.assertEqual(grant.accept, policy.allow_git_write)
+                self.assertTrue(self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(self.turn_tmp), **local).accept)
                 decision = self.rpc(RPC_FILE_CHANGE_APPROVAL, policy=policy, grantRoot=str(self.wt))
                 self.assertEqual(decision.rule, "guard:rpc.pathless_file_change")
                 for path in ("/private/tmp/data", "../other", "alias/file", ".jj/store", str(self.graph / ".git")):

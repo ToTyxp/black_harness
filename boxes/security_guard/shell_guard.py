@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import re
@@ -30,15 +30,29 @@ WRAPPERS = frozenset({"env", "command", "exec", "time", "nohup"})
 
 
 @dataclass(frozen=True)
+class ShellWord:
+    raw: str
+    operator: str = ""
+
+    @property
+    def heredoc(self) -> bool:
+        return self.operator.lstrip("0123456789") in {"<<", "<<-"}
+
+
+@dataclass(frozen=True)
 class ShellCommand:
     words: tuple[str, ...]
     redirects: tuple[tuple[str, str], ...]
     assignments: int
     literal: bool
     separator: str
+    tokens: tuple[ShellWord, ...]
+    span: tuple[int, int] = field(compare=False)
+    syntax_ok: bool = True
+    heredoc_quoted: bool = False
 
 
-def _decode_word(raw: str, home: Path) -> tuple[str, bool]:
+def _decode_word(raw: str, home: Path, *, delimiter: bool = False) -> tuple[str, bool]:
     parts: list[str] = []
     literal = True
     for match in _WORD_PART.finditer(raw):
@@ -54,6 +68,8 @@ def _decode_word(raw: str, home: Path) -> tuple[str, bool]:
             parts.append(piece)
             literal &= piece not in "$\x60*?[]{}!"
     value = "".join(parts)
+    if delimiter:
+        return value, True
     if raw.startswith("~/") or raw == "~":
         value = str(home) + value[1:]
     elif raw.startswith(("~", "=")):
@@ -61,40 +77,74 @@ def _decode_word(raw: str, home: Path) -> tuple[str, bool]:
     return value, literal
 
 
-def split_commands(source: str, home: Path) -> list[ShellCommand]:
-    """Parse shell segments, retaining redirects and the presence of shell expansion."""
-    commands: list[ShellCommand] = []
-    words: list[str] = []
-    redirects: list[tuple[str, str]] = []
-    pending = ""
+def decode_command(
+    tokens: tuple[ShellWord, ...], home: Path, separator: str, span: tuple[int, int], syntax_ok: bool,
+) -> ShellCommand:
+    words = []
+    redirects = []
     assignments = 0
-    literal = True
-    for token in _TOKEN.finditer(source):
-        raw = token[0]
-        if token.lastgroup == "comment":
-            continue
-        if token.lastgroup == "separator":
-            commands.append(ShellCommand(tuple(words), tuple(redirects), assignments, literal and not pending, raw))
-            words, redirects, pending, assignments, literal = [], [], "", 0, True
-        elif token.lastgroup == "redirect":
-            literal &= not pending
-            pending = raw
-        elif token.lastgroup == "word":
-            value, word_literal = _decode_word(raw, home)
-            if not value and raw == "\\\n":
-                continue
-            literal &= word_literal
-            if pending:
-                redirects.append((pending, value))
-                pending = ""
-            else:
-                if len(words) == assignments and _ASSIGNMENT.match(raw.replace("\\\n", "")):
-                    assignments += 1
-                words.append(value)
+    literal = syntax_ok
+    for token in tokens:
+        value, word_literal = _decode_word(token.raw, home, delimiter=token.heredoc)
+        literal &= word_literal
+        if token.operator:
+            redirects.append((token.operator, value))
         else:
-            literal = False
-    commands.append(ShellCommand(tuple(words), tuple(redirects), assignments, literal and not pending, ""))
-    return commands
+            if len(words) == assignments and _ASSIGNMENT.match(token.raw.replace("\\\n", "")):
+                assignments += 1
+            words.append(value)
+    return ShellCommand(tuple(words), tuple(redirects), assignments, literal, separator, tokens, span, syntax_ok)
+
+
+def _consume_body(source: str, cursor: int, delimiter: str, strip_tabs: bool) -> tuple[int, bool]:
+    while cursor < len(source):
+        end = source.find("\n", cursor)
+        line = source[cursor:] if end < 0 else source[cursor:end]
+        cursor = len(source) if end < 0 else end + 1
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            return cursor, True
+    return cursor, False
+
+
+def split_commands(source: str, home: Path) -> list[ShellCommand]:
+    """Tokenize once. Here-documents start at the next newline, in redirect order."""
+    commands: list[ShellCommand] = []
+    tokens: list[ShellWord] = []
+    documents: list[tuple[int, ShellWord]] = []
+    pending = ""
+    valid = True
+    start = cursor = 0
+    while True:
+        match = _TOKEN.search(source, cursor)
+        kind = match.lastgroup if match else "end"
+        raw = match[0] if match else ""
+        cursor = match.end() if match else len(source)
+        if kind in {"separator", "end"}:
+            span = (start, match.start() if match else cursor)
+            commands.append(decode_command(tuple(tokens), home, raw, span, valid and not pending))
+            if raw in {"\n", ""}:
+                for index, document in documents:
+                    command = commands[index]
+                    delimiter, _ = _decode_word(document.raw, home, delimiter=True)
+                    cursor, closed = _consume_body(source, cursor, delimiter, document.operator.endswith("-"))
+                    quoted = any(char in document.raw.replace("\\\n", "") for char in "'\"\\")
+                    ok = command.syntax_ok and quoted and closed
+                    commands[index] = replace(command, literal=command.literal and ok, syntax_ok=ok, heredoc_quoted=ok)
+                documents.clear()
+            if not match:
+                return commands
+            tokens, pending, valid, start = [], "", True, cursor
+        elif kind == "redirect":
+            valid &= not pending
+            pending = raw
+        elif kind == "word" and raw != "\\\n":
+            word = ShellWord(raw, pending)
+            tokens.append(word)
+            if word.heredoc:
+                documents.append((len(commands), word))
+            pending = ""
+        elif kind == "other":
+            valid = False
 
 
 def visible_execution(segment: ShellCommand) -> tuple[tuple[str, ...], tuple[str, ...]]:

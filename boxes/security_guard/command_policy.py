@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 import os
 
 from contracts.policies.guard_policy import get_guard_policy
@@ -24,7 +24,7 @@ from ._shell_bindings import _bound_segments
 from ._turn_commands import CommandCheck, _rpc_command_denial, _rpc_git_admin_denied, _worker_denial
 from .defaults import SHELL_MAX_WORKING_DIRECTORIES
 from .policy import _BRANCH_GLOB_DENY, _OUTSIDE_ALLOW, BranchWriteScope, ProtectedPaths, absolute
-from .shell_guard import SHELLS, ShellCommand, path_candidates, split_commands, visible_execution
+from .shell_guard import SHELLS, _ASSIGNMENT, ShellCommand, path_candidates, split_commands, visible_execution
 
 
 NESTED_SHELL_MAX_DEPTH = get_guard_policy().limits.nested_shell_max_depth
@@ -33,7 +33,6 @@ ASK_BBX = _CONFIRM.ask_bbx
 FORCE_ASK_BBX = _CONFIRM.force_ask_bbx
 _RELEASE_SCRIPTS = _CONFIRM.release_scripts
 _HOST_PROGRAMS = _CONFIRM.host_programs
-BranchGate = Callable[[ShellCommand, str], bool]
 _BRANCH_BUILTINS = _SLICE_READONLY_PROGRAMS | SHELLS | _WRITE_COMMANDS | {"git", "cd", ".", "eval", "source"}
 _DEPUTY_GIT_DENY = "Deputies cannot merge, rewrite history or publish Git refs."
 
@@ -152,25 +151,36 @@ _BRANCH_COMMANDS = {
 }
 
 
+def _frozen_environment(prefix: tuple[str, ...], parsed: ParsedSegment, frozen: bool) -> bool:
+    if not frozen or not parsed.program:
+        return False
+    assignments = prefix[1:] if prefix[0] == "env" else prefix
+    return bool(assignments) and all(
+        _ASSIGNMENT.match(word) and not word.startswith(("GIT_", "CDPATH=", "PATH=")) for word in assignments
+    )
+
+
 def _branch_segment_denial(
     parsed: ParsedSegment, boundary: str, paths: ProtectedPaths, mode: BranchLeadMode,
-    scope: BranchWriteScope, writes: bool, branch_base_ref: str, branch_gate: BranchGate | None,
+    scope: BranchWriteScope, writes: bool, branch_base_ref: str, frozen_gate: bool,
 ) -> str:
-    segment, cwd = parsed.segment, parsed.command_cwd
+    segment = parsed.segment
     program, args = parsed.program, parsed.args
     git_subcommand = parsed.git_subcommand
     if scope.role == "deputy" and git_subcommand in _DEPUTY_GIT_DENIED:
         return _DEPUTY_GIT_DENY
-    executable = segment.words[segment.assignments:]
-    if not segment.literal or segment.separator not in _CONTROL:
+    grouping = frozen_gate and segment.separator in {"(", ")"}
+    if not segment.literal or not grouping and segment.separator not in _CONTROL:
         return "Branch locks require inspectable shell commands."
-    # A frozen test runner can extend the program set, never the Git or file-write rules.
-    shell_gate = parsed.nested_shell and len(args) == 2 and segment.words == parsed.words
-    if (branch_gate and mode == "child_wt" and program and not parsed.bbx and not writes
-            and (program not in _BRANCH_BUILTINS or shell_gate)
-            and branch_gate(segment, cwd)):
+    prefix = segment.words[:len(segment.words) - len(parsed.words)]
+    if prefix and not _frozen_environment(prefix, parsed, frozen_gate):
+        return "Branch locks require inspectable shell commands."
+    # Frozen runners extend the program set only. Known file and Git programs keep their checks.
+    if frozen_gate and program and not parsed.bbx and not writes and (
+        program not in _BRANCH_BUILTINS or parsed.nested_shell and len(args) == 2
+    ):
         return ""
-    if segment.assignments or executable and executable[0] != program:
+    if parsed.words and parsed.words[0] != program:
         return "Branch locks require inspectable shell commands."
     if mode == "repo_readonly" and segment.redirects:
         return "The repository is read-only for the branch lock."
@@ -179,6 +189,28 @@ def _branch_segment_denial(
     if program and not (mode == "child_wt" and program == "cd"):
         return "Shell program is outside the branch policy."
     return ""
+
+
+def _cd_locations(
+    parsed: ParsedSegment, cwd: str, paths: ProtectedPaths, boundary: str, worker: bool, readonly: bool,
+    child_wt: bool, result: CommandCheck, path_rule: str,
+) -> tuple[CommandCheck, tuple[str, ...]]:
+    segment, args, command_cwd = parsed.segment, parsed.args, parsed.command_cwd
+    here = (cwd,)
+    operands = args[1:] if args[:1] == ("--",) else args
+    if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
+        if boundary or readonly or paths.turn:
+            return CommandCheck("Working directory cannot be determined."), here
+        slice_destinations = tuple(
+            candidate for operand in operands if not operand.startswith("-")
+            for candidate in path_candidates(operand, command_cwd, paths.home)
+            if paths.touches_slice_worktree(candidate, patterns=True)
+        )
+        return result, here + slice_destinations
+    cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
+    if reason := _path_denial(cwd, paths, boundary, worker, require_contained=child_wt):
+        return CommandCheck(reason, rule=path_rule), here
+    return result, (cwd if worker else os.path.normpath(cwd),)
 
 
 def _check_segment(
@@ -193,7 +225,7 @@ def _check_segment(
     assignment_export: bool = False,
     chained: bool = False,
     branch_scope: BranchWriteScope = BranchWriteScope(),
-    branch_gate: BranchGate | None = None,
+    frozen_gate: bool = False,
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = MAIN_REF,
     head_uncertain: bool = False,
@@ -212,7 +244,12 @@ def _check_segment(
     program, args = parsed.program, parsed.args
     if rpc_policy and (denial := _rpc_command_denial(parsed, rpc_policy)):
         return denial, here
-    if parsed.bbx and paths.require_direct_bbx:
+    if any(token.heredoc for token in segment.tokens) and (
+        not segment.heredoc_quoted or program not in {"cat", "tee", "grep", "rg", "wc", "head", "tail", "sort", "uniq"}
+        or segment.separator == "|"
+    ):
+        return CommandCheck("Cannot verify an expanding, incomplete or executable here-document."), here
+    if parsed.bbx and (paths.require_direct_bbx or parsed.bbx_subcommand == "consult"):
         return CommandCheck(
             "Run BBX directly from the installed runtime as a separate command.", rule="guard:host.bbx_role_denied",
         ), here
@@ -234,7 +271,7 @@ def _check_segment(
     if branch_lead_mode:
         try:
             reason = _branch_segment_denial(
-                parsed, boundary, paths, branch_lead_mode, branch_scope, writes, branch_base_ref, branch_gate,
+                parsed, boundary, paths, branch_lead_mode, branch_scope, writes, branch_base_ref, frozen_gate,
             )
         except (OSError, ValueError) as exc:
             return _branch_denial(str(exc), branch_scope), here
@@ -273,10 +310,10 @@ def _check_segment(
         confirm_reasons = _merge_reasons(confirm_reasons, ("nested shell depth",))
     elif nested_shell:
         nested = inspect_shell(
-            split_commands(args[1], paths.home), command_cwd, paths, source=args[1],
+            split_commands(args[1], paths.home), command_cwd, paths,
             boundary=boundary, worker=worker, readonly=readonly, depth=depth + 1,
             branch_scope=branch_scope, branch_lead_mode=branch_lead_mode, branch_base_ref=branch_base_ref,
-            branch_gate=branch_gate,
+            frozen_gate=frozen_gate,
             head_uncertain=head_uncertain, rpc_policy=rpc_policy,
         )
         if nested.denied:
@@ -294,21 +331,28 @@ def _check_segment(
         ask_reasons=() if confirmation else ask_reasons,
     )
     if program == "cd":
-        operands = args[1:] if args[:1] == ("--",) else args
-        if not segment.literal or len(operands) > 1 or (operands and operands[0].startswith("-")):
-            if boundary or readonly or rpc_policy:
-                return CommandCheck("Working directory cannot be determined."), here
-            slice_destinations = tuple(
-                candidate for operand in operands if not operand.startswith("-")
-                for candidate in path_candidates(operand, command_cwd, paths.home)
-                if paths.touches_slice_worktree(candidate, patterns=True)
-            )
-            return result, here + slice_destinations
-        cwd = absolute(operands[0] if operands else "~", command_cwd, paths.home)
-        if reason := _path_denial(cwd, paths, boundary, worker, require_contained=child_wt):
-            return CommandCheck(reason, rule=path_rule), here
-        return result, (cwd if worker else os.path.normpath(cwd),)
+        return _cd_locations(parsed, cwd, paths, boundary, worker, readonly, child_wt, result, path_rule)
     return result, here
+
+
+def _branch_sequence_denial(segments: list[ShellCommand], branch_scope: BranchWriteScope) -> CommandCheck | None:
+    git_writes = []
+    other_writes = False
+    for segment in segments:
+        words, _ = visible_execution(segment)
+        program, *args = words or ("",)
+        if program == "git":
+            subcommand, _, _ = git_invocation(tuple(args))
+            if branch_scope.role == "deputy" and subcommand in _DEPUTY_GIT_DENIED:
+                return _branch_denial(_DEPUTY_GIT_DENY, branch_scope)
+            if subcommand in _CHILD_GIT_WRITES:
+                git_writes.append(subcommand)
+        other_writes |= program in _CHILD_WRITE_FLAGS or any(">" in op for op, _ in segment.redirects)
+    scoped = branch_scope.protect or branch_scope.allowed or branch_scope.reserved
+    checked_writes = {"merge", "restore", "reset"} if scoped else {"merge"}
+    if checked_writes.intersection(git_writes) and (len(git_writes) > 1 or other_writes):
+        return CommandCheck("Git merge, restore, and reset require a separate write command to check branch protection.")
+    return None
 
 
 def inspect_shell(
@@ -316,13 +360,12 @@ def inspect_shell(
     cwd: str,
     paths: ProtectedPaths,
     *,
-    source: str | None = None,
     boundary: str = "",
     worker: bool = False,
     readonly: bool = False,
     depth: int = 0,
     branch_scope: BranchWriteScope = BranchWriteScope(),
-    branch_gate: BranchGate | None = None,
+    frozen_gate: bool = False,
     branch_lead_mode: BranchLeadMode = "",
     branch_base_ref: str = MAIN_REF,
     head_uncertain: bool = False,
@@ -335,22 +378,13 @@ def inspect_shell(
         if paths.turn is not rpc_policy:
             paths = ProtectedPaths.for_turn(paths.home, rpc_policy)
     if branch_lead_mode == "child_wt":
-        git_writes = []
-        other_writes = False
-        for segment in segments:
-            program, *args = segment.words or ("",)
-            if program == "git":
-                subcommand, _, _ = git_invocation(tuple(args))
-                if branch_scope.role == "deputy" and subcommand in _DEPUTY_GIT_DENIED:
-                    return _branch_denial(_DEPUTY_GIT_DENY, branch_scope)
-                if subcommand in _CHILD_GIT_WRITES:
-                    git_writes.append(subcommand)
-            other_writes |= program in _CHILD_WRITE_FLAGS or any(">" in op for op, _ in segment.redirects)
-        checked_writes = {"merge", "restore", "reset"} if branch_scope.protect or branch_scope.allowed or branch_scope.reserved else {"merge"}
-        if checked_writes.intersection(git_writes) and (len(git_writes) > 1 or other_writes):
-            return CommandCheck("Git merge, restore, and reset require a separate write command to check branch protection.")
+        if denial := _branch_sequence_denial(segments, branch_scope):
+            return denial
+    stack = []
     locations = {cwd}
     chain_separators = ("&&", "") if worker else ("&&", ";", "\n", "")
+    if frozen_gate:
+        chain_separators += ("(", ")")
     direct_chain = all(segment.separator in chain_separators for segment in segments)
     sequence_end = max((index for index, segment in enumerate(segments) if segment.separator in (";", "\n")), default=-1)
     # An earlier OR-list does not affect the success requirement of a final AND-list.
@@ -363,8 +397,8 @@ def inspect_shell(
     confirm_reasons: tuple[str, ...] = ()
     ask_reasons: tuple[str, ...] = ()
     visible = (
-        _bound_segments(source, segments, paths.home, env=rpc_policy.env_set if rpc_policy else None)
-        if (not worker or rpc_policy) and source is not None
+        _bound_segments(segments, paths.home, env=rpc_policy.env_set if rpc_policy else None)
+        if not worker or rpc_policy
         else ({(segment, False)} for segment in segments)
     )
     segment_variants = list(zip(segments, visible))
@@ -398,7 +432,7 @@ def inspect_shell(
             for segment, assignment_export in variants:
                 check, possible_cwds = _check_segment(
                     segment, location, paths, boundary, worker, readonly, depth, assignment_export=assignment_export,
-                    branch_scope=branch_scope, branch_lead_mode=branch_lead_mode, branch_gate=branch_gate,
+                    branch_scope=branch_scope, branch_lead_mode=branch_lead_mode, frozen_gate=frozen_gate,
                     branch_base_ref=branch_base_ref, head_uncertain=segment_head_uncertain,
                     chained=possible_writes > 1,
                 )
@@ -407,7 +441,15 @@ def inspect_shell(
                 confirm_reasons = _merge_reasons(confirm_reasons, check.confirm_reasons)
                 ask_reasons = _merge_reasons(ask_reasons, check.ask_reasons)
                 destinations.update(possible_cwds)
-        if original.separator == "&&" and (direct_chain or (direct_tail and index > sequence_end)):
+        if frozen_gate and original.separator == "(":
+            if original.words or original.redirects:
+                return CommandCheck("Expected a standalone subshell.")
+            stack.append(locations.copy())
+        elif frozen_gate and original.separator == ")":
+            if not stack:
+                return CommandCheck("Unbalanced subshell.")
+            locations = stack.pop()
+        elif original.separator == "&&" and (direct_chain or (direct_tail and index > sequence_end)):
             if index < sequence_end:
                 skipped_locations.update(locations)
             locations = destinations
@@ -416,6 +458,8 @@ def inspect_shell(
             skipped_locations.clear()
         if len(locations | skipped_locations) > SHELL_MAX_WORKING_DIRECTORIES:
             return CommandCheck("Too many possible command working directories.")
+    if stack:
+        return CommandCheck("Unbalanced subshell.")
     confirm = bool(confirm_reasons)
     ask = bool(ask_reasons) and not confirm
     return CommandCheck(

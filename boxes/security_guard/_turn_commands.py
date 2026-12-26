@@ -15,7 +15,7 @@ from ._file_policy import (
 from ._git_policy import _CHILD_GIT_WRITES, _GIT_READ, _git_external_option
 from ._git_scan import git_overrides
 from ._segment import ParsedSegment
-from .policy import ProtectedPaths, absolute, contained, path_forms
+from .policy import ProtectedPaths, _traverse_checkout, absolute, contained, strict_child
 from .shell_guard import SHELLS
 
 
@@ -38,12 +38,13 @@ _RPC_PROGRAMS = _SLICE_READONLY_PROGRAMS.union(_CHILD_WRITE_FLAGS) | {
 
 
 def _rpc_git_admin_denied(cwd: str, paths: ProtectedPaths, policy: TurnSandboxPolicy, writes: bool) -> bool:
-    if policy.git_dir_access == "none" or not contained(cwd, policy.cwd):
+    route = _traverse_checkout(cwd, policy.cwd)
+    if policy.git_dir_access == "none" or not route or route.dangling:
         return True
     # Git discovers .git upwards from its effective -C directory. Read-only roles
     # may use metadata implicitly, while explicit .git operands remain restricted.
     protected = ProtectedPaths(paths.home, paths.roots, readonly_roots=paths.readonly_roots)
-    for start in map(Path, path_forms(cwd)):
+    for start in map(Path, route.targets):
         for folder in (start, *start.parents):
             admin = folder / ".git"
             if not contained(str(admin), policy.cwd) or protected.touches(
@@ -64,24 +65,29 @@ def _rpc_git_admin_denied(cwd: str, paths: ProtectedPaths, policy: TurnSandboxPo
     return False
 
 
+def _rpc_git_denial(parsed: ParsedSegment, policy: TurnSandboxPolicy) -> CommandCheck | None:
+    subcommand = parsed.git_subcommand
+    if (
+        subcommand not in _GIT_READ and (not policy.allow_git_write or subcommand not in _RPC_LOCAL_GIT)
+        or any(option.directory is None for option in git_overrides(parsed.git_options))
+        or _git_external_option(parsed.git_args)
+        or subcommand == "cat-file" and _flag_present(parsed.git_args, frozenset({"--filters", "--follow-symlinks"}))
+    ):
+        return CommandCheck(
+            "Git operation is outside this turn. Workers must report changes in deliverables.",
+            rule="guard:rpc.git_write_denied",
+        )
+    if subcommand == "bisect" and "run" in parsed.git_args:
+        return CommandCheck("Cannot approve external bisect commands.", rule="guard:rpc.escalation_denied")
+    return None
+
+
 def _rpc_command_denial(parsed: ParsedSegment, policy: TurnSandboxPolicy) -> CommandCheck | None:
     program, segment = parsed.program, parsed.segment
     if program == "jj" and not policy.allow_jj:
         return CommandCheck("The host OCC manages the workspace. Do not run jj.", rule="guard:rpc.jj_denied")
-    if program == "git":
-        subcommand = parsed.git_subcommand
-        if (
-            subcommand not in _GIT_READ and (not policy.allow_git_write or subcommand not in _RPC_LOCAL_GIT)
-            or any(option.directory is None for option in git_overrides(parsed.git_options))
-            or _git_external_option(parsed.git_args)
-            or subcommand == "cat-file" and _flag_present(parsed.git_args, frozenset({"--filters", "--follow-symlinks"}))
-        ):
-            return CommandCheck(
-                "Git operation is outside this turn. Workers must report changes in deliverables.",
-                rule="guard:rpc.git_write_denied",
-            )
-        if subcommand == "bisect" and "run" in parsed.git_args:
-            return CommandCheck("Cannot approve external bisect commands.", rule="guard:rpc.escalation_denied")
+    if program == "git" and (denial := _rpc_git_denial(parsed, policy)):
+        return denial
     if (
         not segment.literal or segment.assignments or segment.separator not in _CONTROL
         or segment.words != parsed.words or parsed.words and "/" in parsed.words[0]
@@ -112,7 +118,7 @@ def _worker_denial(
         operands = args[args.index("--") + 1:] if "--" in args else tuple(arg for arg in args if not arg.startswith("-"))
         for operand in operands:
             target = absolute(operand, parsed.command_cwd, paths.home)
-            if not any(contained(target, root) and os.path.realpath(target) != os.path.realpath(root) for root in roots):
+            if not any(strict_child(target, root) for root in roots):
                 return "Removal must target a child of a writable root."
     if readonly and (
         not segment.literal

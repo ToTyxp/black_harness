@@ -6,7 +6,9 @@ from typing import Mapping
 from contracts.ports.guard_contract import BranchBindingLookup, GuardVerdict, HostToolRequest, SessionIdentity
 from contracts.ports.lead_contract import LEAD_TIERS, RELAY_RESUME, SQUAD_AGENT
 from contracts.primitives.json_strict import loads_strict
-from .policy import authenticate, normalize_protected_globs
+
+from ._auth import authenticate
+from .policy import normalize_protected_globs
 
 
 def relay_verdict(req: HostToolRequest, identity: SessionIdentity,
