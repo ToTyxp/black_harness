@@ -9,6 +9,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+from boxes.codex_runner._client_session import ClientSession, _StartReport
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
@@ -21,6 +22,27 @@ from tests.contracts._codex_runner_test_base import (
 
 class RunnerTurnTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_cancel_racing_success_discards_complete_answer(self):
+        session = ClientSession(Mock(), self.runner, 1)
+        stream = Mock()
+        stream.read.return_value = dict(frame_type="result", status=0, final="done", turn_id="t",
+                                        metrics={"partial_output_bytes": 4, "idle_for_sec": .1})
+        reply = session._cancel_turn(stream, self.request, _StartReport(), Mock())
+        self.assertEqual((reply["status"], reply["reason"], reply["turn_id"]), (130, "turn_cancelled", "t"))
+        self.assertEqual((reply["final"], reply["metrics"]["partial_output_bytes"]), ("", 0))
+
+    def test_invalid_receipt_keeps_completion_metrics(self):
+        req = replace(self.request, output_schema=WORKER_RECEIPT_SCHEMA)
+        result = self.runner.run_turn(replace(req, prompt="invalid JSON"))
+        self.assertEqual((result.exit_code, result.reason, result.raw_text), (70, "receipt_invalid", "{"))
+        self.assertEqual(result.metrics["partial_output_bytes"], 1)
+        self.assertGreaterEqual(result.metrics["idle_for_sec"], 0)
+        for request in (req, self.request):
+            result = self.runner.run_turn(request)
+            self.assertTrue(result.ok, result)
+            self.assertNotIn("partial_output_bytes", result.metrics)
+            self.assertNotIn("idle_for_sec", result.metrics)
 
     def test_resolver_is_required_and_must_bind_the_turn(self) -> None:
         for resolver in (None, lambda req: replace(sandbox_policy(req), profile_name="stale")):

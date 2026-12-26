@@ -1,25 +1,64 @@
 """Detached host launch, lease routing and raw CLI decoding at the OCC boundary."""
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from io import StringIO
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+from threading import Event
 from unittest.mock import create_autospec, patch
 
 from assembly import bbx_cli, bbx_job_host, container
 from contracts.cli.receipt_contract import compact_submit_result, restore_submit_result
 from contracts.cli.cli_contract import MCP_CALL_TIMEOUT_SEC
+from contracts.ports.guard_contract import RpcApprovalDecision
 from contracts.ports.runner_contract import PoolLiveSnapshot, StopConfirmation, TurnResult
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
 )
+from tests._support.fixtures import init_repo, ledger_rows
 from tests._support.runtime import RuntimeTestBase
-from tests._support.fixtures import ledger_rows
+from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 from vocab import BbxError
+
+
+class ExecCancellationTests(LiveRunnerTestBase):
+    subprocess_app_server = False
+
+    def test_exec_cancel_after_body_writes_partial(self):
+        init_repo(self.repo)
+        release = Event()
+
+        def cancel_after_body(request):
+            # The fake requests approval only after streaming the draft.
+            os.kill(os.getpid(), signal.SIGTERM)
+            release.wait(5)
+            return RpcApprovalDecision(False)
+
+        runner = self.make_runner(cancel_after_body, self.config)
+        runtime = replace(container.build_runtime(config_dir=self.config, log_dir=self.path / "logs"), runner=runner)
+        out = self.path / "answer"
+        out.write_text("previous")
+        args = ["exec", str(self.repo), "--prompt-text", "Hold approval", "--out", str(out)]
+        try:
+            with redirect_stdout(StringIO()) as stdout:
+                code = bbx_cli.main(args, container=runtime)
+        finally:
+            release.set()
+        receipt = json.loads(stdout.getvalue())
+        self.assertEqual(code, 130, receipt)
+        self.assertEqual(receipt["reason"], "turn_cancelled")
+        self.assertTrue(receipt["session_id"])
+        self.assertIsNone(receipt["out"])
+        self.assertEqual(receipt["partial_out"], str(out) + ".partial")
+        self.assertEqual(Path(receipt["partial_out"]).read_text(), "draft")
+        self.assertEqual(receipt["partial_output_bytes"], 5)
+        self.assertGreaterEqual(receipt["idle_for_sec"], 0)
+        self.assertEqual(out.read_text(), "previous")
 
 
 class JobHostTests(RuntimeTestBase):

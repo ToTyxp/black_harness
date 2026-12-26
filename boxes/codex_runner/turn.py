@@ -268,11 +268,11 @@ class Turn:
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
         final = self.final
         metrics = self.usage.snapshot()
-        if status:
-            if not final:
-                final = "".join(text for key, text in self.deltas if self._eligible(key))
-            metrics["partial_output_bytes"] = len(final.encode())
-            metrics["idle_for_sec"] = max(0.0, time.monotonic() - self.last_liveness)
+        if status and not final:
+            final = "".join(text for key, text in self.deltas if self._eligible(key))
+        # Detach and receipt validation can still turn completion into failure.
+        metrics["idle_for_sec"] = max(0.0, time.monotonic() - self.last_liveness)
+        metrics["partial_output_bytes"] = len(final.encode())
         return {
             "status": status, "reason": reason, "detail": detail, "session_id": self.sid,
             "pool_instance_id": self.pool_instance_id, "turn_id": self.turn_id, "pool_exited": self.pool_exited,

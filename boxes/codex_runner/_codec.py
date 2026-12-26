@@ -64,32 +64,40 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
         "pool_instance_id": response.get("pool_instance_id"), "turn_id": response.get("turn_id"),
         "pool_exited": pool_exited, "stop_unconfirmed": response.get("stop_unconfirmed") is True,
         "start_unknown": pool_exited or (req.budget is not None and response.get("start_unknown") is not False),
-        "raw_text": raw, "metrics": response.get("metrics", {}),
+        "raw_text": raw, "metrics": dict(response.get("metrics", {})),
     }
+
+    def finish(status: int, **values) -> TurnResult:
+        if status == 0:
+            fields["metrics"].pop("partial_output_bytes", None)
+            fields["metrics"].pop("idle_for_sec", None)
+        return TurnResult(status == 0, status, **fields, **values)
+
     if code or req.output_schema is None:
         can_retry_salvage = (
             code in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE)
             and not fields["stop_unconfirmed"] and response.get("can_retry_salvage", code == TEMP_FAILURE_EXIT_CODE) is True
         )
-        return TurnResult(code == 0, code, **fields, reason=response.get("reason", ""), detail=response.get("detail", ""),
-                          can_retry_salvage=can_retry_salvage)
+        return finish(code, reason=response.get("reason", ""), detail=response.get("detail", ""),
+                      can_retry_salvage=can_retry_salvage)
     deliverables = ()
     try:
         structured = loads_strict(raw)
         if req.output_schema == WORKER_RECEIPT_SCHEMA:
             if isinstance(structured, dict) and structured.keys() == {"state", "summary", "assumptions"}:
-                return TurnResult(False, 70, **fields, phase="receipt", reason="DELIVERABLES_MISSING")
+                return finish(70, phase="receipt", reason="DELIVERABLES_MISSING")
             if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
                     or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]
                     or not isinstance(structured["summary"], str) or not _strings(structured["assumptions"])):
                 raise ValueError("Invalid worker receipt")
             deliverables = parse_deliverables(structured["deliverables"], allow_empty=structured["state"] != "completed")
     except ValueError:
-        return TurnResult(False, 70, **fields, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
+        return finish(70, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
     values = structured if isinstance(structured, dict) else {}
     state, summary, assumptions = (values.get(key) for key in ("state", "summary", "assumptions"))
-    return TurnResult(True, 0, **fields, deliverables=deliverables, worker_state=state if isinstance(state, str) else None,
-                      summary=summary if isinstance(summary, str) else "", assumptions=tuple(assumptions) if _strings(assumptions) else ())
+    return finish(0, deliverables=deliverables, worker_state=state if isinstance(state, str) else None,
+                  summary=summary if isinstance(summary, str) else "",
+                  assumptions=tuple(assumptions) if _strings(assumptions) else ())
 
 
 def _strings(value: object) -> bool:

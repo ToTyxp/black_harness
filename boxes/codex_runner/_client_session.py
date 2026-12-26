@@ -155,8 +155,12 @@ class ClientSession:
             while (remaining := deadline - time.monotonic()) > 0:
                 reply = stream.read(remaining)
                 if turn_frame_type(reply) == "result":
-                    # Completion may race cancellation. Preserve the pool's stop evidence in either case.
-                    reply.update(status=130, reason="turn_cancelled", final="")
+                    # A racing success is a complete answer, never a partial draft.
+                    if reply["status"] == 0:
+                        reply["final"] = ""
+                        if "metrics" in reply:
+                            reply["metrics"]["partial_output_bytes"] = 0
+                    reply.update(status=130, reason="turn_cancelled")
                     return reply
             raise TimeoutError("Pool cancellation timed out")
         except (OSError, ValueError, TypeError, KeyError) as exc:
