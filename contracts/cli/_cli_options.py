@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
 import re
-from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
+from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import DELEGATION_BRANCH_SEP, BbxError, is_ordinary_branch, parse_branch_ref, parse_ordinary_branch_ref
 
 _STRING_LIST_OPTIONS = ("--allow", "--protect", "--context-refs", "--read-pins", "--lease-ids")
@@ -294,5 +294,5 @@ def decode_bbx_namespace(parsed: Namespace) -> Namespace:
             if flag != "--findings":
                 setattr(decoded, dests[flag], value)
     if isinstance(repo := getattr(decoded, "repo", None), str):
-        decoded.repo = Path(repo).expanduser().resolve()
+        decoded.repo = resolve_canonical_path(repo)
     return decoded

@@ -10,6 +10,8 @@ from contracts.policies.model_policy import (
     PoolConcurrencyPolicy, get_pool_policy, validate_role_effort,
     DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS,
     VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS,
+    EffortTurnTimeout, IDLE_TIMEOUT_SEC, OVERTIME_IDLE_TIMEOUT_SEC, LEAD_WALL_TIMEOUT_SEC,
+    MAX_TURN_TIMEOUT_SEC, resolve_turn_timeouts,
 )
 from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
 
@@ -109,6 +111,22 @@ class ModelPolicyTests(unittest.TestCase):
         timeouts = load_model_policy().timeouts
         self.assertEqual(DEFAULT_TURN_TIMEOUT_SEC, timeouts["turn_sec"])
         self.assertEqual(MODEL_CATALOG_TIMEOUT_SEC, timeouts["model_catalog_sec"])
+        self.assertEqual((IDLE_TIMEOUT_SEC, OVERTIME_IDLE_TIMEOUT_SEC, LEAD_WALL_TIMEOUT_SEC), (180, 60, 18000))
+
+    def test_effort_deadlines(self):
+        policy = load_model_policy()
+        self.assertEqual(policy.max_turn_sec, 2400)
+        self.assertEqual(MAX_TURN_TIMEOUT_SEC, policy.max_turn_sec)
+        for effort in ("low", "medium", "high"):
+            self.assertEqual(resolve_turn_timeouts("exec", effort), EffortTurnTimeout(600, 1200))
+        self.assertIs(resolve_turn_timeouts("exec"), resolve_turn_timeouts("exec", "high"))
+        self.assertIs(resolve_turn_timeouts("worker"), resolve_turn_timeouts("worker", "medium"))
+        self.assertEqual(resolve_turn_timeouts("plan_audit"), EffortTurnTimeout(900, 1800))
+        self.assertEqual(resolve_turn_timeouts("review", " MAX "), EffortTurnTimeout(1200, 2400))
+        with self.assertRaises(ValueError):
+            resolve_turn_timeouts("worker", "max")
+        with self.assertRaises(TypeError):
+            policy.effort_turn_timeouts["low"] = policy.effort_turn_timeouts["max"]
 
     def test_worker_precedence_and_invalid_inputs(self):
         self.assertEqual(resolve_role_turn_policy("worker", spec_effort="low").effort, "low")
@@ -137,6 +155,15 @@ class ModelPolicyTests(unittest.TestCase):
                 (("roles", "worker", "typo"), 1), (("worker_max_effort",), "low"),
                 (("roles", "plan_audit", "effort"), None),
                 (("timeouts",), {}),
+                (("timeouts", "idle_sec"), 601), (("timeouts", "overtime_idle_sec"), 181),
+                (("timeouts", "lead_wall_timeout_sec"), False),
+                (("effort_turn_timeouts",), {}), (("effort_turn_timeouts", "extra"), {}),
+                (("effort_turn_timeouts", "low"), {"soft_sec": 1}),
+                (("effort_turn_timeouts", "low", "soft_sec"), 0),
+                (("effort_turn_timeouts", "low", "max_sec"), True),
+                (("effort_turn_timeouts", "low", "max_sec"), 599),
+                (("effort_turn_timeouts", "medium", "soft_sec"), 599),
+                (("effort_turn_timeouts", "medium", "max_sec"), 1199),
                 *((("timeouts", key), bad) for key in ("turn_sec", "model_catalog_sec", "detach_sec", "stalled_detach_sec")
                   for bad in (0, -1, True, "10", None, float("inf"), float("nan"), 10**400)),
                 (("reasoning_efforts",), ["medium"]), (("service_tiers",), []),

@@ -32,12 +32,45 @@ class PoolConcurrencyPolicy:
 
 
 @dataclass(frozen=True)
+class EffortTurnTimeout:
+    soft_sec: float
+    max_sec: float
+
+
+@dataclass(frozen=True)
 class ModelPolicy:
     reasoning_efforts: tuple[str, ...]
     service_tiers: tuple[str, ...]
     timeouts: Mapping[str, float]
+    effort_turn_timeouts: Mapping[str, EffortTurnTimeout]
     pool: PoolConcurrencyPolicy
     roles: Mapping[str, RoleTurnPolicy]
+
+    @property
+    def max_turn_sec(self) -> float:
+        return max(timeout.max_sec for timeout in self.effort_turn_timeouts.values())
+
+
+def _seconds(value: object, field: str) -> float:
+    if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+        raise ValueError(f"Invalid {field}: {value!r}")
+    return float(value)
+
+
+def _effort_timeouts(raw: object, efforts: tuple[str, ...]) -> Mapping[str, EffortTurnTimeout]:
+    table = check_keys(raw, set(efforts), "effort_turn_timeouts")
+    result = {}
+    previous = None
+    for effort in efforts:
+        field = f"effort_turn_timeouts.{effort}"
+        row = check_keys(table[effort], {"soft_sec", "max_sec"}, field)
+        timeout = EffortTurnTimeout(**{key: _seconds(value, f"{field}.{key}") for key, value in row.items()})
+        if timeout.soft_sec > timeout.max_sec:
+            raise ValueError(f"Expected {field}.soft_sec <= max_sec")
+        if previous and (timeout.soft_sec < previous.soft_sec or timeout.max_sec < previous.max_sec):
+            raise ValueError(f"Decreasing {field}")
+        result[effort] = previous = timeout
+    return MappingProxyType(result)
 
 
 def _model(value: str | None) -> str | None:
@@ -47,7 +80,8 @@ def _model(value: str | None) -> str | None:
 def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     data = loads_strict(path.read_bytes())
     check_keys(data, {"schema_version", "reasoning_efforts", "worker_max_effort",
-                      "timeouts", "pool", "service_tiers", "service_tier_preference", "roles"}, "model policy root")
+                      "timeouts", "effort_turn_timeouts", "pool", "service_tiers",
+                      "service_tier_preference", "roles"}, "model policy root")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("Unsupported model policy schema_version")
     # The wire vocabulary and escalation order are fixed by the protocol.
@@ -59,13 +93,13 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         raise ValueError("Invalid worker_max_effort")
     worker_efforts = efforts[:efforts.index(cap) + 1]
 
-    timeout_keys = {"turn_sec", "model_catalog_sec", "detach_sec", "stalled_detach_sec"}
+    timeout_keys = {"turn_sec", "model_catalog_sec", "detach_sec", "stalled_detach_sec",
+                    "idle_sec", "overtime_idle_sec", "lead_wall_timeout_sec"}
     check_keys(data["timeouts"], timeout_keys, "model policy timeouts")
-    timeouts = {}
-    for key, value in data["timeouts"].items():
-        if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
-            raise ValueError(f"Invalid timeouts.{key}: {value!r}")
-        timeouts[key] = float(value)
+    timeouts = {key: _seconds(value, f"timeouts.{key}") for key, value in data["timeouts"].items()}
+    if not timeouts["overtime_idle_sec"] <= timeouts["idle_sec"] <= timeouts["turn_sec"]:
+        raise ValueError("Expected timeouts.overtime_idle_sec <= idle_sec <= turn_sec")
+    effort_timeouts = _effort_timeouts(data["effort_turn_timeouts"], efforts)
     if timeouts["detach_sec"] > timeouts["stalled_detach_sec"]:
         raise ValueError("Expected timeouts.detach_sec <= timeouts.stalled_detach_sec")
 
@@ -96,13 +130,17 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         if role == "plan_audit" and model is None:
             raise ValueError(f"Missing {role} model")
         roles[role] = RoleTurnPolicy(model, effort, allowed, preference)
-    return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), pool, MappingProxyType(roles))
+    return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), effort_timeouts, pool, MappingProxyType(roles))
 
 
 _POLICY = load_model_policy()
 VALID_REASONING_EFFORTS = _POLICY.reasoning_efforts
 VALID_SERVICE_TIERS = _POLICY.service_tiers
 DEFAULT_TURN_TIMEOUT_SEC = _POLICY.timeouts["turn_sec"]
+IDLE_TIMEOUT_SEC = _POLICY.timeouts["idle_sec"]
+OVERTIME_IDLE_TIMEOUT_SEC = _POLICY.timeouts["overtime_idle_sec"]
+LEAD_WALL_TIMEOUT_SEC = _POLICY.timeouts["lead_wall_timeout_sec"]
+MAX_TURN_TIMEOUT_SEC = _POLICY.max_turn_sec
 DETACH_TIMEOUT_SEC = _POLICY.timeouts["detach_sec"]
 STALLED_DETACH_TIMEOUT_SEC = _POLICY.timeouts["stalled_detach_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]
@@ -159,6 +197,12 @@ def resolve_role_turn_policy(
         defaults, model=defaults.model if model is None else _model(model),
         effort=defaults.effort if selected is None else selected, service_tier_preference=preference,
     )
+
+
+def resolve_turn_timeouts(role: str, effort: str | None = None) -> EffortTurnTimeout:
+    selected = resolve_role_turn_policy(role, effort=effort).effort
+    # Only exec may delegate effort selection to Codex.
+    return _POLICY.effort_turn_timeouts["high" if selected is None else selected]
 
 
 _WORKER = resolve_role_turn_policy("worker")

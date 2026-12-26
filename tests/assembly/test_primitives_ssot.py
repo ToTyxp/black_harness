@@ -23,6 +23,15 @@ class PrimitiveGateTests(unittest.TestCase):
         path.write_text(source, encoding="utf-8")
         return path
 
+    def test_canonical_path_and_relay_ownership(self):
+        definition = "def resolve_canonical_path(path): return path"
+        relay = "boxes/agy_relay/__init__.py"
+        self.assertFalse(list(gate.findings(gate.ENV_OWNER, definition)))
+        self.assertTrue(list(gate.findings(relay, definition)))
+        spawn = "import subprocess\nsubprocess.Popen([], start_new_session=True)"
+        self.assertFalse(list(gate.findings(relay, spawn)))
+        self.assertTrue(list(gate.findings("boxes/worktree_occ/_git.py", spawn)))
+
     def test_primitives_only_depend_on_stdlib_vocab_and_self(self):
         path = "contracts/primitives/example.py"
         self.write(path, "import math, vocab.ids\nfrom . import schema\nfrom contracts import primitives\n"

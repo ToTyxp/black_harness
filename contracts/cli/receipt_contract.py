@@ -79,7 +79,8 @@ def _preview_bytes(value: str) -> bytes:
 
 def _failure(data: dict[str, Any], *, body: str = "") -> bytes:
     failure = {"ok": False, "truncated": True, "evidence_incomplete": True}
-    for key in ("request_id", "run_id", "verdict", "out_path", "out", "exit_code"):
+    for key in ("partial_out", "session_id", "partial_output_bytes", "idle_for_sec",
+                "request_id", "run_id", "verdict", "out_path", "out", "exit_code"):
         if key in data and len(_frame({**failure, key: data[key]})) <= MCP_OUTPUT_LIMIT_BYTES:
             failure[key] = data[key]
     if body:

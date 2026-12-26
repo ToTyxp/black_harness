@@ -12,7 +12,7 @@ from ._cli_options import (
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
-from contracts.policies.model_policy import DEFAULT_TURN_TIMEOUT_SEC, DETACH_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
+from contracts.policies.model_policy import MAX_TURN_TIMEOUT_SEC, DETACH_TIMEOUT_SEC, WORKER_REASONING_EFFORTS
 from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 from vocab import DELEGATION_BRANCH_SEP, BbxError
 
@@ -28,7 +28,7 @@ MCP_BRIDGE_HEADROOM_SEC = 30
 MCP_HOST_HEADROOM_SEC = 30
 
 
-def derive_mcp_timeouts(turn_sec: float, verify_sec: int = VERIFY_TIMEOUT_SEC) -> tuple[int, int]:
+def derive_mcp_timeouts(turn_sec: float = MAX_TURN_TIMEOUT_SEC, verify_sec: int = VERIFY_TIMEOUT_SEC) -> tuple[int, int]:
     """Allow one turn and verification, then separate bridge and host shutdown margins."""
     if (type(turn_sec) not in (float, int) or not isfinite(turn_sec) or turn_sec <= 0
             or type(verify_sec) is not int or verify_sec <= 0):
@@ -37,7 +37,7 @@ def derive_mcp_timeouts(turn_sec: float, verify_sec: int = VERIFY_TIMEOUT_SEC) -
     return call, call + MCP_HOST_HEADROOM_SEC
 
 
-MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC = derive_mcp_timeouts(DEFAULT_TURN_TIMEOUT_SEC)
+MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC = derive_mcp_timeouts()
 MCP_CHILD_TERM_GRACE_SEC = DETACH_TIMEOUT_SEC + 4.0
 # Workers need time after SIGKILL to reap children and flush cancellation responses.
 MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
@@ -459,13 +459,33 @@ def mcp_args_to_cli_argv(
 
 
 def extract_mcp_host_path_access(subcommand: str, arguments: Mapping[str, Any]) -> list[tuple[str, bool]]:
-    """Return top-level host paths paired with whether the tool writes to them."""
+    """Return host paths paired with whether the tool writes to them."""
     spec = BBX_SUBCOMMANDS.get(subcommand)
     if spec is None:
         return []
     keys = [name for name, _ in _positional_specs(spec) if name == "repo"]
     keys.extend(_mcp_option_key(opt.flag) for opt in spec.options if opt.file_operand)
-    return [(value, key == "out") for key in keys if isinstance(value := arguments.get(key), str)]
+    paths = []
+    for key in keys:
+        if isinstance(value := arguments.get(key), str):
+            paths.append((value, key == "out"))
+            if key == "out" and value.strip():
+                paths.append((f"{value}.partial", True))
+
+    def add_references(source: object) -> None:
+        if isinstance(source, Mapping):
+            for name in ("plan", "prior_review"):
+                if isinstance(reference := source.get(name), str):
+                    paths.append((reference, False))
+
+    if subcommand == "submit" and isinstance(slices := arguments.get("slices"), list):
+        for item in slices:
+            if isinstance(item, Mapping):
+                add_references(item)
+                add_references(item.get("spec"))
+    elif subcommand == "update-spec":
+        add_references(arguments.get("patch"))
+    return paths
 
 
 def extract_mcp_verify_cmds(subcommand: str, arguments: Mapping[str, Any]) -> list[str]:

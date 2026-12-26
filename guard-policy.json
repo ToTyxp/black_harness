@@ -22,6 +22,7 @@
     "worker_readonly_roots": ["~/.gemini/antigravity/brain"],
     "non_coordinator_denied_subpaths": [[".system_generated", "logs"]],
     "worker_denied_roots": [
+      "~/.agents/skills",
       "~/.codex/auth.json",
       "~/.gemini/antigravity/daemon",
       "~/.gemini/antigravity/persistent_terminals",

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
+import fcntl
 from hashlib import sha256
 from ipaddress import ip_address
 import os
 from pathlib import Path
+import sys
 from typing import Literal
 
 from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
@@ -41,6 +43,27 @@ def expand_host_path(raw: str | Path, env: Mapping[str, str] | None = None, *, h
     if path.parts[:1] == ("~",):
         return (home or resolve_host_home(env)).joinpath(*path.parts[1:])
     return path.expanduser()
+
+
+def resolve_canonical_path(path: str | os.PathLike[str]) -> Path:
+    """Recover Darwin's directory spelling while preserving uncreated components."""
+    resolved = expand_host_path(Path(path)).resolve(strict=False)
+    if sys.platform != "darwin" or not hasattr(fcntl, "F_GETPATH"):
+        return resolved
+    cur = resolved
+    while not cur.is_dir():
+        if cur == cur.parent:
+            return resolved
+        cur = cur.parent
+    try:
+        fd = os.open(cur, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+        finally:
+            os.close(fd)
+    except OSError:
+        return resolved
+    return Path(os.fsdecode(raw.partition(b"\0")[0])) / resolved.relative_to(cur)
 
 
 def resolve_cache_dir(subdir: str, env: Mapping[str, str] | None = None) -> Path:

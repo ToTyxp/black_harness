@@ -18,6 +18,15 @@ class ReceiptTests(unittest.TestCase):
         self.assertTrue(frame.endswith(b"\n"))
         return loads_strict(frame)
 
+    def test_partial_controls_survive_reduction_and_failure(self):
+        controls = {"partial_out": "稿.partial", "session_id": "resume", "partial_output_bytes": 42, "idle_for_sec": 60.5}
+        large = "x" * MCP_OUTPUT_LIMIT_BYTES
+        for extra in ({"details": large}, {"raw_text": large},
+                      {"verdict": "ISSUES_FOUND", "request_id": large[:-100]}):
+            result = self.mcp({"ok": False, **controls, **extra})
+            self.assertTrue(result["truncated"])
+            self.assertEqual({key: result[key] for key in controls}, controls)
+
     def test_exact_budget_includes_newline_and_escaping(self):
         payload = {"ok": True, "future_control": '🎫"\n'}
         payload["future_control"] += "a" * (MCP_OUTPUT_LIMIT_BYTES - len(encode_cli_receipt(payload)))

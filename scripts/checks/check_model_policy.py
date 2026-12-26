@@ -9,7 +9,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
-from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.policies.model_policy import (
+    MAX_TURN_TIMEOUT_SEC, VALID_REASONING_EFFORTS, resolve_role_turn_policy, resolve_turn_timeouts,
+)
 
 
 def _audit_examples(text: str) -> list[str]:
@@ -38,6 +40,8 @@ def check_plan_audit_models(conductor: Path) -> list[str]:
 
 def main():
     findings = check_plan_audit_models(ROOT / "boxes/conductor")
+    if max(resolve_turn_timeouts("exec", effort).max_sec for effort in VALID_REASONING_EFFORTS) != MAX_TURN_TIMEOUT_SEC:
+        findings.append("MAX_TURN_TIMEOUT_SEC must match the largest resolved effort deadline")
     for finding in findings:
         print(finding, file=sys.stderr)
     return int(bool(findings))

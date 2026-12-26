@@ -18,7 +18,7 @@ from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 # Unidirectional three-tier lock hierarchy under <common_git>/bbx/ (resolved via git rev-parse --git-common-dir):
 # 1. POLICY_LOCK_FILE -> 2. RUN_LOCKS_SUBDIR/<run_id>.lock -> 3. SLICE_LOCKS_SUBDIR/<run_id>__<slice_id>.lock
 # All physical flocks are held only for millisecond metadata transitions and released before LLM/verify_cmd execution.
-DEFAULT_WAIT_TIMEOUT_SEC = 240.0
+DEFAULT_WAIT_TIMEOUT_SEC = 540.0
 DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
 LeaseState = Literal[
     "ACTIVE",

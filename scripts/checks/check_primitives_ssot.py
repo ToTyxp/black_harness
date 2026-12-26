@@ -40,6 +40,7 @@ _STATEFUL_OWNERS = {
     "create_subprocess_exec": {"boxes/codex_runner/app_server.py"},
     "create_subprocess_shell": set(),
     "start_new_session": {
+        "boxes/agy_relay/__init__.py",
         "boxes/codex_runner/app_server.py",
         "assembly/bbx_job_host.py", "assembly/bbx_mcp.py", "boxes/codex_runner/transport.py",
         "boxes/worktree_occ/_verify.py", "scripts/run_tests_parallel.py",
@@ -252,6 +253,8 @@ def _runtime_findings(file, nodes, offset, aliases):
             if node.module in {"glob", "pathlib"} and any(alias.name == "fnmatch" for alias in node.names):
                 modules.append("fnmatch")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if file != ENV_OWNER and node.name.lstrip("_") == "resolve_canonical_path":
+                yield Finding(file, offset + node.lineno, f"duplicate path algorithm {node.name}", f"use {ENV_OWNER}")
             if file != METRICS_OWNER and node.name.lstrip("_") in {"collect_hotspot_advisories", "peak_function_cc"}:
                 yield Finding(file, offset + node.lineno, f"duplicate source metric {node.name}", f"use {METRICS_OWNER}")
             if file != PATH_OWNER and _path_engine(node):

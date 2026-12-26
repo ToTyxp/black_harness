@@ -11,6 +11,27 @@ from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
 
 class RuntimeEnvTests(unittest.TestCase):
+    def test_canonical_path_preserves_missing_tail_and_resolves_aliases(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        (root / "Code").mkdir()
+        (root / "alias").symlink_to(root / "Code")
+        with patch.dict(os.environ, {"HOME": str(root)}):
+            expected = root / "Code/New/File"
+            self.assertEqual(runtime.resolve_canonical_path("~/alias/New/File"), expected)
+            if (root / "code").is_dir() and runtime.sys.platform == "darwin":
+                self.assertEqual(runtime.resolve_canonical_path(root / "code/New/File"), expected)
+            self.assertFalse(expected.parent.exists())
+
+    def test_canonical_path_closes_descriptor_on_unsupported_filesystem(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        with patch.object(runtime.sys, "platform", "darwin"), \
+                patch.object(runtime.fcntl, "F_GETPATH", 50, create=True), \
+                patch.object(runtime.fcntl, "fcntl", side_effect=OSError), \
+                patch.object(os, "open", return_value=123) as opened, patch.object(os, "close") as closed:
+            self.assertEqual(runtime.resolve_canonical_path(root / "New/File"), root / "New/File")
+            opened.assert_called_once_with(root, os.O_RDONLY | os.O_DIRECTORY)
+            closed.assert_called_once_with(123)
+
     def test_home_keeps_symlink_until_a_managed_root_is_resolved(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

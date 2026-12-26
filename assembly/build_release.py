@@ -19,7 +19,7 @@ from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
 from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
 from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
 from contracts.primitives.json_strict import dumps_strict, loads_strict
-from contracts.primitives.runtime_env import clean_git_env, expand_host_path
+from contracts.primitives.runtime_env import clean_git_env, expand_host_path, resolve_canonical_path
 from contracts.primitives.schema import check_keys, str_tuple
 from vocab import BbxError, parse_commit_oid
 
@@ -97,7 +97,7 @@ HOOK_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.runtime_hook")
 
 def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:
     turn_sec = (_target_policy(src_root).turn_sec if from_git
-                else load_model_policy(src_root / MODEL_POLICY_PATH.name).timeouts["turn_sec"])
+                else load_model_policy(src_root / MODEL_POLICY_PATH.name).max_turn_sec)
     _, host_timeout = derive_mcp_timeouts(turn_sec)
     return {
         "mcpServers": {
@@ -179,7 +179,7 @@ def build_release_snapshot(
     from_git: bool = False,
 ) -> Path:
     oid = str(parse_commit_oid(target_sha, phase="release"))
-    repo_root = repo_root.resolve()
+    repo_root = resolve_canonical_path(repo_root)
     releases_dir = expand_host_path(releases_dir).resolve()
     releases_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     final_dir = releases_dir / oid
@@ -305,7 +305,7 @@ from contracts.primitives.json_strict import dumps_strict
 guard = load_guard_policy()
 model = load_model_policy()
 load_review_policy()
-print(dumps_strict({"turn_sec": model.timeouts["turn_sec"],
+print(dumps_strict({"turn_sec": model.max_turn_sec if hasattr(model, "max_turn_sec") else model.timeouts["turn_sec"],
                     "release_rule_files": guard.host_confirmation.release_rule_files}))
 """
     result = subprocess.run(

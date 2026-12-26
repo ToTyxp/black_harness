@@ -27,11 +27,13 @@ _BUDGETS = _HOTSPOT_BUDGETS | {
     "max_threads", "max_depth", "max_active_turns", "max_active_write_turns",
     "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec",
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
+    "idle_sec", "overtime_idle_sec", "lead_wall_timeout_sec", "soft_sec", "max_sec", "max_turn_sec",
+    "idle_timeout_sec", "overtime_idle_timeout_sec", "max_turn_timeout_sec",
     "window_rounds", "branch_max_rounds", "auto_multi_agent_min_files", "auto_multi_agent_min_children",
     "timeout_sec", "default_turn_timeout_sec", "model_catalog_timeout_sec",
 }
 _POLICY_FIELDS = _BUDGETS | {
-    "pool", "non_coordinator_denied_subpaths",
+    "pool", "effort_turn_timeouts", "non_coordinator_denied_subpaths",
     "timeouts", "repair_budget", "limits", "worker_max_effort", "service_tier_preference",
     "reasoning_efforts", "service_tiers", "full_suite_gate_commands", "forbid_redundant_tests_when_full_suite",
     "blocking_severities", "required_fields", "hotspot_advisory",

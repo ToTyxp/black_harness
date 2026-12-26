@@ -36,7 +36,7 @@ from contracts.cli.cli_contract import (
 )
 from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.policies.model_policy import (
-    AUTO_ESCALATE_MAX_EFFORT, DEFAULT_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT, VALID_REASONING_EFFORTS,
+    AUTO_ESCALATE_MAX_EFFORT, MAX_TURN_TIMEOUT_SEC, DEFAULT_WORKER_EFFORT, VALID_REASONING_EFFORTS,
     WORKER_REASONING_EFFORTS,
 )
 from contracts.policies.review_policy import REVIEW_MODES, ReviewMode, load_review_policy
@@ -384,6 +384,8 @@ class CliContractTests(unittest.TestCase):
 
 class McpContractTests(unittest.TestCase):
     def test_timeout_derivation(self):
+        self.assertEqual(derive_mcp_timeouts(), derive_mcp_timeouts(MAX_TURN_TIMEOUT_SEC))
+        self.assertEqual((MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC), derive_mcp_timeouts())
         self.assertEqual(derive_mcp_timeouts(600, 300), (930, 960))
         self.assertEqual(derive_mcp_timeouts(600.01), (931, 961))
         self.assertEqual(derive_mcp_timeouts(1, 2), (33, 63))
@@ -394,9 +396,8 @@ class McpContractTests(unittest.TestCase):
     def test_bridge_budget_fits_one_serial_round(self):
         # Review runs a gate and a model turn. Wait reserves time for merged-tree verification.
         self.assertGreater(VERIFY_TIMEOUT_SEC, 0)
-        self.assertGreater(DEFAULT_TURN_TIMEOUT_SEC, 0)
-        self.assertGreater(DEFAULT_WAIT_TIMEOUT_SEC, 0)
-        self.assertLess(DEFAULT_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
+        self.assertEqual(DEFAULT_WAIT_TIMEOUT_SEC, 540)
+        self.assertLess(MAX_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
         self.assertLess(DEFAULT_WAIT_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
 
     def test_host_budget_leaves_bridge_shutdown_headroom(self):
@@ -679,7 +680,16 @@ class McpContractTests(unittest.TestCase):
         submit_args = {"repo": "/repo", "slices_file": "/slices.json", "context_refs": ["README.md"]}
         self.assertEqual(extract_mcp_host_path_access("exec", exec_args), [
             ("/repo", False), ("/prompt", False), ("/instructions", False), ("/schema", False), ("/out", True),
+            ("/out.partial", True),
         ])
+        self.assertEqual(extract_mcp_host_path_access("exec", {"out": " "}), [(" ", True)])
+        self.assertEqual(extract_mcp_host_path_access("submit", {"slices": [
+            None, {"plan": "outer", "prior_review": "", "spec": {"plan": "inner", "prior_review": "review"}},
+            {"spec": None, "plan": " "},
+        ]}), [("outer", False), ("", False), ("inner", False), ("review", False), (" ", False)])
+        self.assertEqual(extract_mcp_host_path_access("update-spec", {
+            "patch": {"plan": " ", "prior_review": "review"},
+        }), [(" ", False), ("review", False)])
         self.assertEqual(extract_mcp_host_path_access("status", {"repo": "/repo"}), [("/repo", False)])
         self.assertEqual(extract_mcp_host_path_access("submit", submit_args), [("/repo", False), ("/slices.json", False)])
         self.assertEqual(extract_mcp_verify_cmds("submit", {
