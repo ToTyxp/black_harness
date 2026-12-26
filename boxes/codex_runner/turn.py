@@ -87,7 +87,7 @@ class Turn:
         approve,
         default_effort: str | None = None,
         *,
-        before_start=None, finish_attempt=None,
+        persist_start=None, finish_attempt=None,
         pool_instance_id: str = "",
         tier_candidates: tuple[str, ...] = DEFAULT_SERVICE_TIER_PREFERENCE,
         model_key: str = "",
@@ -117,7 +117,7 @@ class Turn:
         self.previous_turns: set[tuple[str, str]] = set()
         self.approve = approve
         self.prepared = None
-        self.before_start = before_start
+        self.persist_start = persist_start
         self.finish_attempt = finish_attempt
         self.tier_candidates = tuple(tier_candidates)
         self.model_key = model_key
@@ -216,8 +216,8 @@ class Turn:
         self.usage.requested_tier = service_tier
         self.previous_turns = self.route.active | self.route.completed
         self.turn_id = None
-        if self.before_start:
-            self.before_start(self)
+        if self.persist_start:
+            self.persist_start(self)
         # A late start reply can still identify a turn that detach needs to interrupt.
         self.start_call = asyncio.create_task(
             self.rpc.call("turn/start", params, timeout=None)
@@ -231,15 +231,13 @@ class Turn:
         except RpcRejected:
             self.start_unknown = False
             raise
-        self.turn_id = turn_id(response)
-        if self.turn_id is None:
+        tid = turn_id(response)
+        if tid is None:
             raise RpcError("Codex app-server returned an invalid turn ID")
-        if self.budget:
-            self.started_attempt_ids.append(self.attempt_id)
-            self.start_unknown = False
-            if self.confirm_start:
-                binding = self.binding() if self.request.get("lease_id") else None
-                await self.confirm_start(self.attempt_id, binding)
+        self._register_start(tid)
+        if self.budget and self.confirm_start:
+            binding = self.binding() if self.request.get("lease_id") else None
+            await self.confirm_start(self.attempt_id, binding)
         self._check_settings(response)
         if isinstance(response.get("turn"), dict):
             self._check_settings(response["turn"])
@@ -249,11 +247,14 @@ class Turn:
         observed = (self.route.active | self.route.completed) - self.previous_turns
         return {tid for sid, tid in observed if sid == self.sid}
 
-    def _record_observed_start(self) -> None:
-        # A started notification can precede a rejected, missing or late RPC reply.
-        if self.budget and self.start_call and self.attempt_id and self.attempt_id not in self.started_attempt_ids:
-            if self._observed_ids():
-                self.started_attempt_ids.append(self.attempt_id)
+    def _register_start(self, tid: str) -> None:
+        # A failed promotion still consumes the attempt. Only publish a durable ID.
+        if self.budget:
+            self.started_attempt_ids.append(self.attempt_id)
+        self.start_unknown = False
+        if self.persist_start:
+            self.persist_start(self, tid)
+        self.turn_id = tid
 
     def binding(self) -> PoolBinding:
         return PoolBinding(self.pool_instance_id, self.sid, self.turn_id,
@@ -384,16 +385,16 @@ class Turn:
                     self.message_meta.clear()
                     self.tail.clear()
             except RpcRejected as exc:
-                self._record_observed_start()
                 if self.route.active:
                     raise
                 if not should_fallback_service_tier(str(exc), tier, remaining):
                     raise
             if self.route.active or self.route.children:
                 raise RpcError("Cannot retry with unsettled child activity")
-            if self.finish_attempt and self._observed_ids():
+            if self.finish_attempt and (observed := self._observed_ids()):
                 if not self.turn_id:
-                    self.turn_id, = self._observed_ids()
+                    tid, = observed
+                    self._register_start(tid)
                 self.finish_attempt(self)
             self.file_changes.clear()
             self._mark_tier_unsupported(tier)

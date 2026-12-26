@@ -14,16 +14,18 @@ from unittest.mock import patch
 
 from assembly import bbx_job_host
 from assembly.container import build_runtime
+from boxes.codex_runner import _stops
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.transport import LAUNCH_LOCK, LOCK
 from boxes.codex_runner.turn import Turn
+from boxes.codex_runner.wire import MESSAGE_LIMIT
 from boxes.worktree_occ import WorktreeOccEngine, _jj_backend, _state
 from contracts.ports.runner_contract import (
     JOB_HOST_GO_TIMEOUT_SEC, AttemptIdentity, BudgetEnvelope, TurnResult, runner_authority_for,
 )
 from contracts.primitives.atomic_io import file_lock
 from tests._support.lease import LeaseKernelBase, crash_before_connect, spec
-from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
+from tests.contracts._codex_runner_test_base import InProcessAppServer, LiveRunnerTestBase
 from vocab import BbxError
 
 
@@ -195,6 +197,66 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
 
     def item(self):
         return self.repo_state.run(self.ticket.run_id)["slices"]["worker"]
+
+    def test_oversized_start_survives_pool_exit_during_slow_detach_without_refund(self):
+        self._check_oversized_start()
+
+    def test_exit_proof_survives_failed_start_write_without_refund(self):
+        self._check_oversized_start(failure="before_replace")
+
+    def test_exit_proof_survives_start_directory_sync_error_without_refund(self):
+        self._check_oversized_start(failure="after_replace")
+
+    def _check_oversized_start(self, failure=None):
+        send = InProcessAppServer.send
+        write = _stops.write_private
+
+        def oversized(app, message):
+            if message.get("method") != "turn/start":
+                return send(app, message)
+            app.fake.unconfirmed.add("real")
+            app.stdout.feed_data(b'{"id":%d,"result":{"turn":{"id":"real"},"body":"' % message["id"])
+            app.stdout.feed_data(b"x" * MESSAGE_LIMIT)
+            app.stdout.feed_data(b'"}}\n')
+
+        def persist(path, data):
+            if path.parent.name == "turn-stops":
+                raise OSError("no stop receipt")
+            promote = json.loads(data)["turn_id"] == "real"
+            if promote and failure == "before_replace":
+                raise OSError("start write failed")
+            write(path, data)
+            if promote and failure == "after_replace":
+                raise OSError("directory sync failed")
+
+        key = self.ticket.lease_id
+        with (patch.object(InProcessAppServer, "send", oversized),
+              patch("boxes.codex_runner._supervisor.DETACH_TIMEOUT_SEC", 0.1),
+              patch.object(_stops, "write_private", persist), self.assertLogs(level="ERROR")):
+            self.job(key)
+            self.assertTrue(self.runner.drain_pool(5))
+        item = self.item()
+        row = item["lease"]
+        self.assertEqual((row["state"], row["turn_id"]), ("UNKNOWN", None if failure else "real"))
+        self.assertTrue(item["rounds"][-1]["turn"]["stop_unconfirmed"])
+        self.assertEqual([entry["turnId"] for entry in self.log("turn/interrupt")], ["real"])
+        path, = (self.config / "turn-starts").glob("*.json")
+        start = json.loads(path.read_bytes())
+        for field in ("request_id", "attempt_id", "lease_id", "generation", "pool_instance_id", "thread_id"):
+            self.assertEqual(start[field], row[field], field)
+        if failure == "before_replace":
+            self.assertTrue(start["turn_id"].startswith("pending-"))
+        else:
+            self.assertEqual(start["turn_id"], "real")
+        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        # The in-process pool shares both PIDs with this test. Only their exit is simulated.
+        self.assertFalse(self.runtime.confirm_stopped(row).confirmed)
+        with patch("boxes.codex_runner._stops._exited", return_value=True):
+            proof = self.runtime.confirm_stopped(row)
+            self.assertEqual((proof.confirmed, proof.reason, proof.turn_id), (True, "pool_exited", start["turn_id"]))
+            self.assertEqual(self.abort(key, self.runtime.confirm_stopped)["state"], "ABORTED")
+        self.assertEqual(self.item()["attempts_used"], 1)
+        self.assertEqual(self.item()["rounds"][-1]["attempt_states"], {self.ticket.attempt_id: "started"})
 
     def test_late_camp_cannot_dispatch_after_online_absence_fence(self):
         pool = self.runner.run_turn(self.request)

@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, Mock, call, create_autospec, patch
 
 from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS, PoolTransport
 from boxes.codex_runner._app_hold import publish, reap
-from boxes.codex_runner._diagnostics import LOG_LIMIT, drain_stderr
+from boxes.codex_runner._diagnostics import DAEMON_LOG, LOG_LIMIT, drain_stderr, open_log
 from boxes.codex_runner._stops import record_start, record_stop, record_unstarted
 from boxes.codex_runner.catalog import parse_model_catalog
 from boxes.codex_runner.model_tiers import resolve_service_tier_candidates
@@ -149,6 +149,29 @@ class OfflineRunnerTests(unittest.TestCase):
                 UnixPoolTransport().launch(config, 4, {"codex": "test", "snapshot_root": "/"}, {},
                                            time.monotonic() + 2)
         self.assertEqual((config / "pool-daemon.stderr.log").stat().st_mode & 0o777, 0o600)
+
+    def test_daemon_inherited_stderr_follows_rotation(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / DAEMON_LOG
+        script = """
+import os
+from pathlib import Path
+import sys
+from boxes.codex_runner._diagnostics import LOG_LIMIT, RollingLog
+
+sys.stderr = RollingLog(sys.stderr.buffer, Path(sys.argv[1]))
+print("head" + "x" * LOG_LIMIT + "tail", file=sys.stderr, flush=True)
+os.write(2, b"direct write\\n")
+print("continued", file=sys.stderr, flush=True)
+"""
+        with open_log(path) as diagnostics:
+            subprocess.run([sys.executable, "-B", "-c", script, str(path)], stderr=diagnostics,
+                           check=True, timeout=5)
+            self.assertFalse(os.path.samestat(os.fstat(diagnostics.fileno()), path.stat()))
+        data = path.read_bytes()
+        self.assertLessEqual(len(data), LOG_LIMIT)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(data.startswith(b"head"))
+        self.assertTrue(data.endswith(b"tail\ndirect write\ncontinued\n"))
 
     def test_launch_timeout_reaps_group_with_bounded_waits(self):
         process = Mock(pid=123, stdin=io.BytesIO(), stderr=io.BytesIO())

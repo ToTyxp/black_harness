@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+import logging
 
 from ._defaults import CANCEL_POLL_SEC
 from .app_server import TERMINAL, RpcOversized, RpcRejected, turn_id
@@ -40,24 +41,26 @@ async def _inspect(turn, sid):
 
 def _resolve_start(turn):
     start = turn.start_call
-    if start is None:
+    if start is None or turn.turn_id or turn.attempt_id in turn.started_attempt_ids:
         return True
-    turn._record_observed_start()
+    replied = start.done() and not start.cancelled()
     observed = turn._observed_ids()
-    if not turn.turn_id and len(observed) == 1:
-        turn.turn_id, = observed
-    if turn.turn_id:
-        return True
-    if not start.done() or start.cancelled():
-        return False
-    if isinstance(start.exception(), RpcRejected):
+    if replied and start.exception() is None and (tid := turn_id(start.result())):
+        turn.route.started(turn.sid, tid)
+    elif len(observed) == 1:
+        tid, = observed
+    elif not observed and replied and isinstance(start.exception(), RpcRejected):
         turn.start_unknown = False
         return True
-    if start.exception() is None and (tid := turn_id(start.result())):
-        turn.turn_id = tid
-        turn.route.started(turn.sid, tid)
-        return True
-    return False
+    else:
+        turn.start_unknown = True
+        return False
+    try:
+        turn._register_start(tid)
+    except OSError:
+        # The route still owns the interrupt target while the pool drains.
+        logging.exception("Cannot persist start for attempt %s", turn.attempt_id)
+    return True
 
 
 async def _interrupt(turn, pair):

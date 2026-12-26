@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from itertools import count
 import os
@@ -282,21 +282,21 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             self.active_unsupported_tiers(),
         )
 
-        async def confirm_start(attempt_id: str, binding: PoolBinding | None) -> None:
-            # Persist both processes before the host can publish the binding.
-            if binding and (request_id := turn_request.get("request_id")):
-                record_start(self.config, request_id, attempt_id, binding, self.app.process.pid)
-            await connection.confirm_start(attempt_id, binding)
-
-        def before_start(turn):
-            if turn.attempt_id and turn_request.get("lease_id") and (rid := turn_request.get("request_id")):
+        def persist_start(turn, tid=None):
+            if not (turn.attempt_id and turn_request.get("lease_id") and turn_request.get("request_id")):
+                return
+            if tid is None:
                 if turn.prepared is not None:
                     return
-                binding = turn.binding()
-                provisional = PoolBinding(binding.pool_instance_id, binding.thread_id,
-                                          f"pending-{time.monotonic_ns()}", binding.lease_id, binding.generation)
-                record_start(self.config, rid, turn.attempt_id, provisional, self.app.process.pid)
-                turn.prepared = provisional
+                binding = replace(turn.binding(), turn_id=f"pending-{time.monotonic_ns()}")
+            else:
+                binding = replace(turn.prepared, turn_id=tid)
+            try:
+                record_start(self.config, turn_request["request_id"], turn.attempt_id, binding, turn.rpc.process.pid)
+            except OSError:
+                self._begin_draining()
+                raise
+            turn.prepared = binding
 
         def finish_attempt(turn):
             self._record_stop(turn)
@@ -315,7 +315,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 turn.previous_turns = turn.route.active | turn.route.completed
                 turn.turn_id = None
                 turn.start_call = None
-                before_start(turn)
+                persist_start(turn)
                 granted = await connection.reserve_attempt(previous)
                 if granted != expected:
                     return None
@@ -329,9 +329,9 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             self.default_effort,
             pool_instance_id=self.pool_instance_id,
             tier_candidates=tier_candidates,
-            before_start=before_start, finish_attempt=finish_attempt,
+            persist_start=persist_start, finish_attempt=finish_attempt,
             reserve_attempt=reserve,
-            confirm_start=confirm_start,
+            confirm_start=connection.confirm_start,
             model_key=effective_model or "",
             record_unsupported_tier=self._record_unsupported_tier,
         )

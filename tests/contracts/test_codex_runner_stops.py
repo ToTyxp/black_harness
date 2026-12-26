@@ -16,11 +16,80 @@ from boxes.codex_runner.runner import _StartReport, _TURN_CONTROL_TIMEOUT_SEC, _
 from boxes.codex_runner._defaults import CONTROL_TIMEOUT
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding
-from tests.contracts._codex_runner_test_base import LiveRunnerTestBase, thread_response
+from tests.contracts._codex_runner_test_base import InProcessAppServer, LiveRunnerTestBase, thread_response
 
 
 class StopTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_late_reply_promotes_the_original_start_before_interrupt(self):
+        self.check_late_start(fail_write=False)
+
+    def test_failed_late_promotion_still_interrupts_and_charges_the_attempt(self):
+        with self.assertLogs(level="ERROR"):
+            self.check_late_start(fail_write=True)
+
+    def check_late_start(self, *, fail_write):
+        send = InProcessAppServer.send
+        write = _stops.write_private
+        pending = []
+        records = {}
+        bindings = []
+
+        def delay(app, message):
+            method = message.get("method")
+            if method in ("turn/start", "turn/interrupt"):
+                path, = (self.config / "turn-starts").glob("*.json")
+                records[method] = json.loads(path.read_bytes())
+            if method == "turn/start":
+                pending.append(message["id"])
+                return
+            if method == "thread/turns/list" and pending:
+                # Only detach can request this page, after the handshake timed out.
+                app.fake.reply(pending.pop(), {"turn": {"id": "late"}})
+            return send(app, message)
+
+        def persist(path, data):
+            if fail_write and path.parent.name == "turn-starts" and json.loads(data)["turn_id"] == "late":
+                raise OSError("cannot promote start")
+            write(path, data)
+
+        request = replace(self.request, lease_id="lease", generation=3, budget=BudgetEnvelope(attempt_id="a"),
+                          on_pool_binding=bindings.append)
+        with (patch.object(InProcessAppServer, "send", delay), patch.object(_stops, "write_private", persist),
+              patch("boxes.codex_runner.turn.APP_RPC_TIMEOUT_SEC", 0.1)):
+            result = self.runner.run_turn(request, request_id="req")
+        self.assertEqual((result.reason, result.started_attempt_ids), ("turn_timeout", ("a",)))
+        self.assertFalse(result.stop_unconfirmed or bindings)
+        self.assertEqual([row["turnId"] for row in self.log("turn/interrupt")], ["late"])
+        provisional = records["turn/start"]
+        self.assertTrue(provisional["turn_id"].startswith("pending-"))
+        expected = provisional if fail_write else dict(provisional, turn_id="late")
+        self.assertEqual(records["turn/interrupt"], expected)
+        self.assertEqual(result.turn_id, None if fail_write else "late")
+        proof = self.runner.recorded_stop("req", "a", "lease", 3, result.pool_instance_id,
+                                          result.session_id, result.turn_id)
+        self.assertEqual((proof.confirmed, proof.reason, proof.turn_id), (True, "stopped", expected["turn_id"]))
+
+    def test_failed_normal_promotion_never_publishes_or_refunds_the_start(self):
+        write = _stops.write_private
+        bindings = []
+
+        def fail_promotion(path, data):
+            if path.parent.name == "turn-starts" and not json.loads(data)["turn_id"].startswith("pending-"):
+                raise OSError("cannot promote start")
+            write(path, data)
+
+        request = replace(self.request, prompt="Idle turn", lease_id="lease", generation=2,
+                          budget=BudgetEnvelope(attempt_id="a"), on_pool_binding=bindings.append)
+        with patch.object(_stops, "write_private", fail_promotion):
+            result = self.runner.run_turn(request, request_id="req")
+        self.assertEqual((result.reason, result.started_attempt_ids), ("app_server_error", ("a",)))
+        self.assertIsNone(result.turn_id)
+        self.assertFalse(bindings or result.stop_unconfirmed)
+        proof = self.runner.recorded_stop("req", "a", "lease", 2, result.pool_instance_id, result.session_id, None)
+        self.assertEqual((proof.confirmed, proof.reason), (True, "stopped"))
+        self.assertTrue(proof.turn_id.startswith("pending-"))
 
     def test_unstarted_recovery_does_not_replace_conflicting_evidence(self):
         identity = AttemptIdentity("req", "attempt", "lease", 1)

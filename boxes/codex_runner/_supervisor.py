@@ -31,16 +31,14 @@ def _cleanup_turn_tmp(temporary: Path | None, stopped: bool, result: dict | None
 
 
 def _update_turn_result(turn: Turn, result: dict, stopped: bool, key: tuple[str, int] | None) -> None:
-    result.update(turn_id=turn.turn_id, pool_exited=turn.pool_exited)
+    # Detach can resolve a start after Turn.result() captured the failure.
+    result.update(turn_id=turn.turn_id, started_attempt_ids=list(turn.started_attempt_ids),
+                  start_unknown=turn.pool_exited or turn.start_unknown, pool_exited=turn.pool_exited)
     result["stop_unconfirmed"] = not stopped
     if not stopped and result["status"] == 0:
         result.update(status=TEMP_FAILURE_EXIT_CODE, reason="stop_unconfirmed")
-    if turn.pool_exited:
-        result["start_unknown"] = True
-        if result["status"] == 0:
-            result.update(status=TEMP_FAILURE_EXIT_CODE, reason="app_server_error")
-    elif turn.attempt_id in turn.started_attempt_ids or not turn.start_unknown:
-        result["start_unknown"] = False
+    if turn.pool_exited and result["status"] == 0:
+        result.update(status=TEMP_FAILURE_EXIT_CODE, reason="app_server_error")
     # Timeout salvage can inspect the worktree as soon as the client receives the result.
     if result["status"] in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE):
         result["can_retry_salvage"] = stopped and not (turn.pool_exited and key is not None)
@@ -58,7 +56,7 @@ class PoolTurnSupervisor:
     def _record_stop(self, turn: Turn) -> None:
         if not turn.request.get("lease_id"):
             return
-        binding = turn.binding() if turn.turn_id else turn.prepared
+        binding = turn.prepared or turn.binding()
         key = binding.lease_id, binding.generation
         receipt = StoppedTurn(binding, turn.request.get("request_id"), turn.attempt_id)
         self.bindings[key] = receipt
@@ -77,6 +75,7 @@ class PoolTurnSupervisor:
     def _settled(self, turn, temporary, stopped, result=None):
         try:
             if (stopped and not turn.turn_id and not turn.start_unknown and turn.attempt_id
+                    and turn.attempt_id not in turn.started_attempt_ids
                     and turn.request.get("request_id") and turn.request.get("lease_id")):
                 identity = AttemptIdentity(turn.request["request_id"], turn.attempt_id,
                                            turn.request["lease_id"], turn.request["generation"])
