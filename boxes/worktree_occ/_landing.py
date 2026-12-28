@@ -189,10 +189,14 @@ def failed_join(run, item, attempt, target):
 def _prepare(repo, run, current, *, handoff):
     replay_shared = set()
     while True:
-        prepared, discovered = _prepare_pass(repo, run, current, handoff=handoff, replay_shared=replay_shared)
-        if prepared is not None:
+        prepared, discovered = _prepare_pass(repo, run, current, run["planned_slices"],
+                                             handoff=handoff, replay_shared=replay_shared)
+        if discovered:
+            replay_shared.update(discovered)
+        elif handoff and "request" not in run and "join_failure" in prepared:
+            replay_shared.update(map(fold, prepared["shared_paths_merged"]))
+        else:
             return prepared
-        replay_shared.update(discovered)
 
 
 def _candidate(repo, run, sid, tip):
@@ -230,14 +234,14 @@ def _check_shared(repo, candidate, paths, path_owners, run, sid, replay_shared):
     return overlapping, None, _shared_failure(repo, candidate, run, owners)
 
 
-def _prepare_pass(repo, run, current, *, handoff, replay_shared):
+def _prepare_pass(repo, run, current, planned, *, handoff, replay_shared):
     base = run["base_sha"]
     prior = run.get("partial_landed") or {}
     if not g.ancestor(repo, prior.get("landed_oid", base), current):
         raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
     heads = dict(prior.get("slice_heads", {}))
     commit_map = list(prior.get("commit_map", []))
-    pending = [sid for sid in run["planned_slices"] if sid not in heads and not leases.publishable(run["slices"][sid])]
+    pending = [sid for sid in planned if sid not in heads and not leases.publishable(run["slices"][sid])]
     if pending and not handoff:
         raise BbxError("land", "SLICES_NOT_STAGED", ", ".join(pending))
     used, path_owners, checks, conflicts, diagnostics = {}, {}, [], [], {}
@@ -249,7 +253,7 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         for path, _, _ in changes(repo, source + "^", source):
             path_owners.setdefault(fold(path), set()).add(row["slice_id"])
     tip = current
-    for sid in run["planned_slices"]:
+    for sid in planned:
         if sid in heads or sid in pending:
             continue
         try:
@@ -284,8 +288,6 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         failure = _shared_failure(repo, tip, run, owners)
     elif advanced and shared and not replay_shared:
         failure = _shared_failure(repo, tip, run, _shared_owners(shared, path_owners))
-        if failure and handoff:
-            return None, {fold(path) for path in shared}
     return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,
             "mode": "handoff" if handoff else "full", "commit_map": commit_map, "slice_heads": heads,
             "shared_paths_merged": sorted(shared), "partial": partial, "advanced": advanced,
@@ -361,17 +363,39 @@ def _check_landing_protection(repo, run, prepared, protect):
             check_protection(repo, row["slice_id"], oid + "^", oid, protect)
 
 
-def _record_failed_join(repo, run, target, result, owners, sources):
-    prior = run["partial_landed"]
-    landed_owner = next((row for row in prior["commit_map"] if row["slice_id"] in owners), None) if prior else None
+def _isolate_join(repo, run, prepared):
+    """Replay each candidate against the target with only previously landed owners."""
+    failure = prepared["join_failure"]
+    prior = (run["partial_landed"] or {}).get("slice_heads", {})
+    sources = {row["slice_id"]: row["source_oid"] for row in prepared["commit_map"] if row["slice_id"] not in prior}
+    if len(sources) == 1:
+        return sources, {next(iter(sources)): failure}
+    isolated = {}
+    for sid in sources:
+        # Submitted slices have exclusive scopes and only own their own frozen command.
+        if "request" in run and sid not in failure["owners"]:
+            continue
+        single, _ = _prepare_pass(repo, run, prepared["current_tip"], (sid,), handoff=True, replay_shared=set())
+        isolated[sid] = single.get("join_failure")
+    return sources, isolated
+
+
+def _record_failed_join(repo, run, target, sources, isolated):
+    prior = (run["partial_landed"] or {}).get("commit_map", ())
     for sid, oid in sources.items():
         ref = g.staged_ref(run["run_id"], sid)
         if g.ref_oid(repo, ref) != oid:
             raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
+    for sid, failure in isolated.items():
+        if not failure:
+            run["slices"][sid].pop("join_failure", None)
+            continue
+        owners = failure["owners"]
+        landed_owner = next((row for row in prior if row["slice_id"] in owners), None)
         if sid not in owners and not landed_owner:
             continue
         peers = {key: value for key, value in sources.items() if key != sid}
-        record_join_failure(run["slices"][sid], _staged_attempt(run, sid), target, result, peers,
+        record_join_failure(run["slices"][sid], _staged_attempt(run, sid), target, failure["verify"], peers,
                             landed_owner=None if sid in owners else landed_owner)
 
 
@@ -381,21 +405,19 @@ def _record_handoff_failures(repo, state, run, prepared):
     for sid, diagnostic in prepared["conflict_diagnostics"].items():
         if diagnostic["code"] != "SHARED_MERGE_VERIFY_FAILED":
             continue
-        owners = diagnostic.pop("owners")
         if not prepared["advanced"]:
-            _record_failed_join(repo, run, prepared["current_tip"], diagnostic["verify"], owners,
-                                {sid: run["slices"][sid]["staged_oid"]})
+            _record_failed_join(repo, run, prepared["current_tip"], {sid: run["slices"][sid]["staged_oid"]},
+                                {sid: diagnostic})
             recorded = True
+        diagnostic.pop("owners")
     if recorded:
         leases.save_run(state, run)
 
 
-def _reject_join(repo, state, run, prepared):
+def _reject_join(repo, state, run, prepared, sources, isolated):
     failure = prepared["join_failure"]
     result = failure["verify"]
-    prior = (run["partial_landed"] or {}).get("slice_heads", {})
-    sources = {row["slice_id"]: row["source_oid"] for row in prepared["commit_map"] if row["slice_id"] not in prior}
-    _record_failed_join(repo, run, prepared["current_tip"], result, failure["owners"], sources)
+    _record_failed_join(repo, run, prepared["current_tip"], sources, isolated)
     leases.save_run(state, run)
     if "request" in run:
         raise BbxError("land", result["reason"], result["output_tail"])
@@ -429,6 +451,8 @@ def land(repo, state, run_id, *, handoff=False):
         # Replay and shared verify commands consume a snapshot without holding any locks.
         prepared = _prepare(repo, run, current, handoff=handoff)
         _check_landing_protection(repo, run, prepared, protect)
+        if "join_failure" in prepared:
+            sources, isolated = _isolate_join(repo, run, prepared)
 
         def record():
             _clear_prepared(repo, run)
@@ -452,7 +476,7 @@ def land(repo, state, run_id, *, handoff=False):
                 if g.ref_oid(repo, target) != current:
                     raise BbxError("land", "BRANCH_CAS_FAILED", target)
                 if "join_failure" in prepared:
-                    _reject_join(repo, state, run, prepared)
+                    _reject_join(repo, state, run, prepared, sources, isolated)
                 if "conflict_diagnostics" in prepared:
                     _record_handoff_failures(repo, state, run, prepared)
                 if prepared["landed_oid"] is None:

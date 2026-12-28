@@ -207,7 +207,7 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(after["attempts_used"], before["attempts_used"])
         engine.settle_context_leases(self.unexpected_worker)
 
-    def shared_handoff(self, *, deadline=None, first_command=None):
+    def shared_handoff(self, *others, deadline=None, first_command=None):
         shared = "src/shared"
         lines = [f"line {i}\n" for i in range(20)]
         (self.repo / shared).write_text("".join(lines))
@@ -215,13 +215,15 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
 
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
+            if sid in others:
+                return complete(request)
             changed = lines.copy()
             changed[0 if sid == "first" else -1] = sid + "\n"
             return complete(request, shared, contents={shared: "".join(changed)})
 
         engine = WorktreeOccEngine(worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(deadline_ts=deadline))
-        run = self.init(engine, "first", "second")
+        run = self.init(engine, "first", "second", *others)
         if first_command:
             engine.update_spec(self.repo, "batch", "first", patch={"verify_cmd": first_command})
         self.run_and_stage(engine, "first")
@@ -286,6 +288,54 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertIsNone(_git.ref_oid(self.repo, staged["staged_ref"]))
         self.assertEqual(_git.head(run["child_wt"]), target)
         engine.settle_context_leases(self.unexpected_worker)
+
+    def test_landed_command_failure_spares_independent_rebased_candidate(self):
+        check = "! grep -qx second src/shared"
+        engine, run, staged = self.shared_handoff("third", first_command=check)
+        child = Path(run["child_wt"])
+        target = _git.head(child)
+        self.run_and_stage(engine, "third")
+        third = engine.run_slice(self.repo, "batch", "third", rebase_target=True, auto_stage=True)
+        self.assertTrue(third["staged"], third)
+        self.assertEqual(third["base_sha"], target)
+
+        with self.assertRaises(BbxError) as failed:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(failed.exception.code, "SHARED_MERGE_VERIFY_FAILED")
+        self.assertEqual(_git.head(child), target)
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(self.repo, "batch", "third")
+        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
+        snapshot = self.repo_state.run("batch")
+        second = snapshot["slices"]["second"]
+        self.assertEqual(second["join_failure"]["staged_oid"], staged["staged_oid"])
+        self.assertEqual(second["join_failure"]["peers"], {"third": third["staged_oid"]})
+        self.assertEqual(second["join_failure"]["landed_owner"], snapshot["partial_landed"]["commit_map"][0])
+        self.assertEqual(second["rounds"][-1]["join_verify"]["command"], check)
+        self.assertNotIn("join_failure", snapshot["slices"]["third"])
+        self.assertNotIn("join_verify", snapshot["slices"]["third"]["rounds"][-1])
+
+        landed = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertEqual(landed["conflicted_slices"], ["second"])
+        self.assertEqual(landed["slice_heads"]["third"], third["staged_oid"])
+        self.assertEqual((child / "src/third.txt").read_text(), "third\n")
+        self.assertNotIn("second", (child / "src/shared").read_text())
+
+    def test_landed_command_failing_only_in_combination_cannot_authorize_recast(self):
+        deadline = time() + 3600
+        check = "test ! -f src/third.txt || ! grep -qx second src/shared"
+        engine, _, _ = self.shared_handoff("third", deadline=deadline, first_command=check)
+        self.run_and_stage(engine, "third")
+        with self.assertRaises(BbxError) as failed:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(failed.exception.code, "SHARED_MERGE_VERIFY_FAILED")
+        slices = self.repo_state.run("batch")["slices"]
+        with patch.object(_budget, "time", return_value=deadline):
+            for sid in ("second", "third"):
+                self.assertNotIn("join_failure", slices[sid])
+                with self.assertRaises(BbxError) as denied:
+                    engine.recast_slice(self.repo, "batch", sid)
+                self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
 
     def test_handoff_isolation_binds_failure_to_unchanged_target(self):
         deadline = time() + 3600
