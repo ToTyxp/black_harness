@@ -381,6 +381,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
             "source_metrics.py", "text_budget.py",
+            *(("batch_edits.py",) if not rollback else ()),
         )),
         *(f"bbx-runtime/contracts/{mod}" for mod in (
             "__init__.py", "policies/__init__.py", "ports/__init__.py", "cli/__init__.py",

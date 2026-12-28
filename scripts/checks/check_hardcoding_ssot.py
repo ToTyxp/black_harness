@@ -2,6 +2,7 @@
 """Reject private protocol values, policy defaults and unsafe observer diagnostics."""
 
 import ast
+from dataclasses import fields
 import operator
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from contracts.policies.guard_policy import get_guard_policy
+from contracts.policies.model_policy import WorkerContextPolicy
 from scripts.checks._common import Finding, run_repository_gate
 from scripts.checks.plugin_sources import scan_sources
 from vocab import protocol
@@ -23,7 +25,8 @@ _FILES = {protocol.APPROVAL_POLICY_FILENAME, protocol.POLICY_LOCK_FILE}
 _EXITS = {protocol.TURN_TIMEOUT_EXIT_CODE, protocol.TEMP_FAILURE_EXIT_CODE}
 _MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
 _HOTSPOT_BUDGETS = {"max_file_lines", "max_function_cc", "max_items"}
-_BUDGETS = _HOTSPOT_BUDGETS | {
+_CONTEXT_BUDGETS = {field.name for field in fields(WorkerContextPolicy)}
+_BUDGETS = _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS | {
     "max_threads", "max_depth", "max_active_turns", "max_active_write_turns",
     "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec",
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
@@ -33,7 +36,7 @@ _BUDGETS = _HOTSPOT_BUDGETS | {
     "timeout_sec", "default_turn_timeout_sec", "model_catalog_timeout_sec",
 }
 _POLICY_FIELDS = _BUDGETS | {
-    "pool", "effort_turn_timeouts", "non_coordinator_denied_subpaths",
+    "pool", "worker_context", "effort_turn_timeouts", "non_coordinator_denied_subpaths",
     "timeouts", "repair_budget", "limits", "worker_max_effort", "service_tier_preference",
     "reasoning_efforts", "service_tiers", "full_suite_gate_commands", "forbid_redundant_tests_when_full_suite",
     "blocking_severities", "required_fields", "hotspot_advisory",
@@ -152,14 +155,15 @@ def _python_findings(file, source):
             parent = parents[parent]
         if isinstance(parent, ast.keyword) and parent.arg == "name":
             parent = parents[parent]
-        if isinstance(parent, ast.keyword) and parent.arg in _HOTSPOT_BUDGETS:
+        if isinstance(parent, ast.keyword) and parent.arg in _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS:
             targets.add(parent.arg)
         fields = {key.lower() for key in targets} & _BUDGETS
         if value == _MAX_BLOB_BYTES or fields and type(value) in (int, float):
             field = "max_blob_bytes" if value == _MAX_BLOB_BYTES else min(fields)
             yield Finding(file, node.lineno, f"hardcoded {field}", "use the validated policy field")
         elif file != PROTOCOL_OWNER and (
-            targets & _PROTOCOL_NAMES or value == protocol.MIN_JJ_VERSION or value in _EXITS
+            targets & _PROTOCOL_NAMES or value in _EXITS
+            or isinstance(value, tuple) and any(key.lower().split("_")[-1] == "version" for key in targets)
             or isinstance(value, str) and _layout(value, parent)
         ):
             yield Finding(file, node.lineno, f"hardcoded protocol value {value!r}", f"use {PROTOCOL_OWNER}")

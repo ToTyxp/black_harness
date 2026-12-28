@@ -5,19 +5,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, Optional, Tuple
+from typing import Any, Literal, Mapping, Tuple
 
 from contracts.primitives.json_strict import loads_strict
 from contracts.primitives.path_rules import fold
 from contracts.primitives.schema import check_keys, non_empty_str, str_tuple
 
-SandboxMode = Literal["readonly", "cow", "worktree"]
+SandboxMode = Literal["readonly", "cow"]
 TurnRole = Literal["exec", "review", "worker"]
 SandboxAccess = Literal["none", "read", "write"]
 
 GUARD_POLICY_VERSION = 1
 GUARD_POLICY_PATH = Path(__file__).resolve().parents[2] / "guard-policy.json"
-VALID_SANDBOX_MODES: Tuple[str, ...] = ("readonly", "cow", "worktree")
+VALID_SANDBOX_MODES: Tuple[str, ...] = ("readonly", "cow")
 VALID_TURN_ROLES: Tuple[str, ...] = ("exec", "review", "worker")
 VALID_SANDBOX_ACCESS: Tuple[str, ...] = ("none", "read", "write")
 _SANDBOX_MODES_SET = frozenset(VALID_SANDBOX_MODES)
@@ -75,8 +75,6 @@ class RpcRoleSandboxPolicy:
     jj_dir_access: SandboxAccess
     allow_git_write: bool
     allow_jj: bool
-    graph_git_dir_access: Optional[SandboxAccess] = None
-    graph_jj_dir_access: Optional[SandboxAccess] = None
 
     @property
     def policy_id(self) -> str:
@@ -260,6 +258,8 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
         raw_role_sandboxes = role_block["sandboxes"]
         if not isinstance(raw_role_sandboxes, dict) or not raw_role_sandboxes:
             raise ValueError(f"Invalid guard policy rpc_roles.{role_name}.sandboxes: expected non-empty object")
+        if role_name == "worker" and set(raw_role_sandboxes) != {"readonly"}:
+            raise ValueError("Worker requires exactly the readonly sandbox")
         per_role: dict[str, RpcRoleSandboxPolicy] = {}
         for sb_name, sb_raw in raw_role_sandboxes.items():
             if sb_name not in _SANDBOX_MODES_SET:
@@ -268,7 +268,6 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
                 sb_raw,
                 {"git_dir_access", "jj_dir_access", "allow_git_write", "allow_jj"},
                 f"guard policy rpc_roles.{role_name}.sandboxes.{sb_name}",
-                optional={"graph_git_dir_access", "graph_jj_dir_access"},
             )
             git_dir_access = _access_value(
                 sb_entry["git_dir_access"], f"rpc_roles.{role_name}.sandboxes.{sb_name}.git_dir_access",
@@ -280,23 +279,13 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
                 sb_entry["allow_git_write"], f"rpc_roles.{role_name}.sandboxes.{sb_name}.allow_git_write",
             )
             allow_jj = _bool_value(sb_entry["allow_jj"], f"rpc_roles.{role_name}.sandboxes.{sb_name}.allow_jj")
-            graph_git_dir_access = (
-                _access_value(
-                    sb_entry["graph_git_dir_access"],
-                    f"rpc_roles.{role_name}.sandboxes.{sb_name}.graph_git_dir_access",
-                )
-                if "graph_git_dir_access" in sb_entry
-                else None
-            )
-            graph_jj_dir_access = (
-                _access_value(
-                    sb_entry["graph_jj_dir_access"],
-                    f"rpc_roles.{role_name}.sandboxes.{sb_name}.graph_jj_dir_access",
-                )
-                if "graph_jj_dir_access" in sb_entry
-                else None
-            )
             template = sandboxes[sb_name]
+            if role_name == "worker" and (
+                template.cwd_access == "write" or template.root_access == "write"
+                or template.private_tmp or template.network_access
+                or git_dir_access != "none" or jj_dir_access != "none" or allow_git_write or allow_jj
+            ):
+                raise ValueError("Worker requires readonly access without network or repository metadata")
             if template.cwd_access != "write" and (git_dir_access == "write" or allow_git_write):
                 raise ValueError(
                     f"Inconsistent guard policy rpc_roles.{role_name}.sandboxes.{sb_name}: "
@@ -307,11 +296,6 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
                     f"Inconsistent guard policy rpc_roles.{role_name}.sandboxes.{sb_name}: "
                     "allow_git_write requires git_dir_access='write'"
                 )
-            if sb_name == "worktree" and (graph_git_dir_access is None or graph_jj_dir_access is None):
-                raise ValueError(
-                    f"Invalid guard policy rpc_roles.{role_name}.sandboxes.worktree: "
-                    "graph_git_dir_access and graph_jj_dir_access are required"
-                )
             per_role[sb_name] = RpcRoleSandboxPolicy(
                 role=role_name,  # type: ignore[arg-type]
                 sandbox=sb_name,  # type: ignore[arg-type]
@@ -319,8 +303,6 @@ def load_guard_policy(path: Path = GUARD_POLICY_PATH) -> GuardPolicy:
                 jj_dir_access=jj_dir_access,
                 allow_git_write=allow_git_write,
                 allow_jj=allow_jj,
-                graph_git_dir_access=graph_git_dir_access,
-                graph_jj_dir_access=graph_jj_dir_access,
             )
         rpc_roles[role_name] = MappingProxyType(per_role)
 

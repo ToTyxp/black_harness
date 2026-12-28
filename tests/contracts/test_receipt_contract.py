@@ -113,6 +113,15 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(gate.matched_repo_paths, paths)
         self.assertEqual(candidate["matched_paths"], paths)
 
+    def test_both_verification_phases_keep_results_when_paths_overflow(self):
+        large = ["x" * MCP_OUTPUT_LIMIT_BYTES]
+        receipt = self.mcp({"ok": False, "local_verify": {"ok": True, "matched_repo_paths": large},
+                            "join_verify": {"ok": False, "reason": "FAILED", "matched_repo_paths": large}})
+        self.assertEqual(receipt["local_verify"], {"ok": True})
+        self.assertEqual(receipt["join_verify"], {"ok": False, "reason": "FAILED"})
+        self.assertEqual(set(receipt["omitted_fields"]),
+                         {"local_verify.matched_repo_paths", "join_verify.matched_repo_paths"})
+
     def test_commit_evidence_survives_nested_and_unknown_oversize_fields(self):
         large = ["x" * MCP_OUTPUT_LIMIT_BYTES]
         for key, extra, path in (

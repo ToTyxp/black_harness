@@ -25,6 +25,12 @@ ENV_OWNER = "contracts/primitives/runtime_env.py"
 ENV_MODULE = ".".join(Path(ENV_OWNER).with_suffix("").parts)
 TEXT_OWNER = "contracts/primitives/text_budget.py"
 METRICS_OWNER = "contracts/primitives/source_metrics.py"
+BATCH_OWNER = "contracts/primitives/batch_edits.py"
+_BATCH_DEFINITIONS = {
+    "BatchEdit", "ContextRef", "ContextRead", "VALID_BATCH_EDIT_OPS", "batch_edit_item_schema",
+    "parse_batch_edits", "validate_batch_edits", "apply_batch_edits", "check_python_syntax_batch",
+    "parse_context_ref", "parse_context_reads",
+}
 _PATH_ALGORITHMS = {
     "compile_scope", "allows_path", "scope_contains", "strict_shrink", "write_scopes_overlap",
     "conflicts_path", "matches_path_globs", "matches_protected_globs", "wildcard", "common_leaf",
@@ -246,6 +252,15 @@ def _host_findings(file, nodes, offset, aliases):
 
 def _runtime_findings(file, nodes, offset, aliases):
     for node in nodes:
+        if file != BATCH_OWNER:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = node.name
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                name = node.id
+            else:
+                name = ""
+            if name.lstrip("_") in _BATCH_DEFINITIONS:
+                yield Finding(file, offset + node.lineno, f"duplicate batch primitive {name}", f"use {BATCH_OWNER}")
         modules = []
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]

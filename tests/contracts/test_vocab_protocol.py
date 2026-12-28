@@ -11,7 +11,7 @@ class ProtocolTests(unittest.TestCase):
     def test_public_values(self):
         expected = {
             "COLD_ARCHIVE_RETENTION_SEC": 14 * 86400,
-            "MIN_JJ_VERSION": (0, 48),
+            "JJ_LOCKS_SUBDIR": "jj-locks",
             "TURN_TIMEOUT_EXIT_CODE": 124,
             "TEMP_FAILURE_EXIT_CODE": 75,
             "APPROVAL_POLICY_FILENAME": "approval_policy.json",
@@ -28,6 +28,8 @@ class ProtocolTests(unittest.TestCase):
             "DELEGATION_BRANCHES_SUBDIR": "delegation_branches",
             "DELEGATION_WORKTREES_DIR": "delegations",
         }
+        for module in (vocab, protocol):
+            self.assertFalse(hasattr(module, "MIN_JJ_VERSION"))
         for name, value in expected.items():
             with self.subTest(name=name):
                 self.assertEqual(getattr(protocol, name), value)

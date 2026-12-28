@@ -15,6 +15,7 @@ from contracts.policies.guard_policy import SandboxMode, TurnRole
 from contracts.policies.model_policy import (
     AUTO_ESCALATE_MAX_EFFORT, escalate_role_effort, resolve_role_turn_policy, validate_role_effort,
 )
+from contracts.primitives.batch_edits import BatchEdit, ContextRead, batch_edit_item_schema, validate_batch_edits
 from .guard_contract import RpcApprovalDecision, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest
 
 ApprovalHandler = Callable[[RpcApprovalRequest], RpcApprovalDecision]
@@ -61,28 +62,6 @@ def escalate_effort(
 ) -> str:
     """Monotonically escalate worker reasoning effort by one tier, capped at max_effort."""
     return escalate_role_effort("worker", effective_effort, max_effort=max_effort)
-
-
-DELIVERABLE_ITEM_SCHEMA: Mapping[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["path", "op", "from_path"],
-    "properties": {
-        "path": {
-            "type": "string",
-            "description": "Repository-relative POSIX path of the delivered file.",
-        },
-        "op": {
-            "type": "string",
-            "enum": list(VALID_DELIVERABLE_OPS),
-            "description": "Exact file operation: add, modify, delete, or rename.",
-        },
-        "from_path": {
-            "type": ["string", "null"],
-            "description": "Original repository-relative POSIX path for rename, null for other operations.",
-        },
-    },
-}
 
 
 @dataclass(frozen=True)
@@ -155,21 +134,34 @@ def parse_deliverables(raw: Any, *, allow_empty: bool = False) -> Tuple[Delivera
 WORKER_RECEIPT_SCHEMA: Mapping[str, Any] = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["state", "summary", "assumptions", "deliverables"],
+    "required": ["state", "summary", "assumptions", "edits", "reads"],
     "properties": {
         "state": {
             "type": "string",
-            "enum": ["completed", "blocked", "failed"],
-            "description": "completed after listing changes passing focused checks; blocked if an external dependency or environment limit prevents verification; failed otherwise.",
+            "enum": ["completed", "need_context", "blocked", "failed"],
+            "description": "Return edits for completed, reads for need_context, both empty for blocked or failed.",
         },
         "summary": {
             "type": "string",
-            "description": "Concise summary of changed files, focused checks run (host executes authoritative verify_cmd), or blocking error.",
+            "description": "Summarize edits, missing context or blockers. The host runs verification.",
         },
-        "deliverables": {
+        "edits": {
             "type": "array",
-            "description": "Exact file changes. Required and non-empty for completed. Empty blocked creates no candidate.",
-            "items": DELIVERABLE_ITEM_SCHEMA,
+            "description": "Nonempty only for completed. Use null for unused fields.",
+            "items": batch_edit_item_schema(require_all=True),
+        },
+        "reads": {
+            "type": "array",
+            "description": "Nonempty only for need_context. Request inclusive one-based lines from the base tree.",
+            "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["path", "start_line", "end_line"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "minimum": 1},
+                    "end_line": {"type": "integer", "minimum": 1},
+                },
+            },
         },
         "assumptions": {
             "type": "array",
@@ -187,7 +179,6 @@ class TurnRequest:
     prompt: str
     sandbox: SandboxMode = "readonly"
     role: TurnRole = field(default="exec", kw_only=True)
-    graph_dir: Optional[str] = field(default=None, kw_only=True)
     model: Optional[str] = None
     effort: Optional[str] = None
     instructions: Optional[str] = None
@@ -262,7 +253,8 @@ class TurnResult:
     worker_state: Optional[str] = None
     summary: str = ""
     assumptions: Tuple[str, ...] = ()
-    deliverables: Tuple[DeliverableItem, ...] = ()
+    edits: Tuple[BatchEdit, ...] = ()
+    reads: Tuple[ContextRead, ...] = ()
     raw_text: str = ""
     phase: str = "turn"
     reason: str = ""
@@ -283,6 +275,9 @@ class TurnResult:
         return not (self.stop_unconfirmed or self.pool_exited or self.start_unknown)
 
     def __post_init__(self) -> None:
+        validate_batch_edits(self.edits)
+        if not isinstance(self.reads, tuple) or not all(isinstance(item, ContextRead) for item in self.reads):
+            raise ValueError("Turn reads must be a tuple of ContextRead values")
         if self.stop_unconfirmed and self.can_retry_salvage:
             object.__setattr__(self, "can_retry_salvage", False)
 

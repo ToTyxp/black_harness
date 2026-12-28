@@ -11,6 +11,7 @@ from ._cli_options import (
     _JSON_OPTIONS, _SCOPE_KEYS, _STRING_LIST_OPTIONS, _json_option_error,
     _option_rules_error, _string_list_error, parse_string_list_option,
 )
+from contracts.primitives.batch_edits import batch_edit_item_schema
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
 from contracts.policies.model_policy import (
     DETACH_TIMEOUT_SEC, MAX_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, WORKER_REASONING_EFFORTS,
@@ -87,7 +88,8 @@ _MCP_TOOL_DESCRIPTIONS = {
 }
 _DELIVERY_BRANCH_DESCRIPTION = "Delivery branch name (feat/<slug>)."
 _CONTEXT_REFS_DESCRIPTION = (
-    "Repository-relative file paths only (e.g. 'contracts/cli/cli_contract.py'). Never pass host brain/ or absolute paths."
+    "Repository-relative paths, globs or path:start-end (inclusive, one-based lines in the base tree). "
+    "Never pass host brain/ or absolute paths."
 )
 _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
 _MCP_OPTION_DESCRIPTIONS = {
@@ -249,6 +251,10 @@ def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
         "context_refs": {
             "type": "array", "items": {"type": "string"}, "description": _CONTEXT_REFS_DESCRIPTION,
         },
+        "edits": {
+            "type": "array", "minItems": 1, "items": batch_edit_item_schema(require_all=False),
+            "description": "Apply directly without a worker turn. Omit to request worker edits.",
+        },
         "verify_cmd": {"type": "string", "description": verify},
         "effort": {"type": "string", "enum": list(WORKER_REASONING_EFFORTS)},
     }
@@ -399,6 +405,8 @@ def _validate_mcp_slice(flag: str, value: dict, *, for_patch: bool = False) -> N
                 for paths in raw.values()
             ) or not set(schema["required"]) <= raw.keys():
                 raise ValueError(f"{flag} has invalid scope")
+        elif key in ("edits", "context_refs"):
+            continue  # Already validated with the raw CLI and decoded stdin inputs.
         elif schema["type"] == "array":
             parse_string_list_option(f"{flag}.{key}", raw if isinstance(raw, list) else None)
         elif not isinstance(raw, str) or ("enum" in schema and raw not in schema["enum"]):

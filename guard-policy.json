@@ -78,23 +78,14 @@
       "private_tmp": true,
       "network_access": false,
       "env_set": {"GIT_OPTIONAL_LOCKS": "0"}
-    },
-    "worktree": {
-      "root_access": "read",
-      "cwd_access": "write",
-      "private_tmp": true,
-      "network_access": false,
-      "env_set": {"GIT_OPTIONAL_LOCKS": "0"}
     }
   },
   "rpc_roles": {
     "worker": {
       "sandboxes": {
-        "worktree": {
-          "git_dir_access": "read",
+        "readonly": {
+          "git_dir_access": "none",
           "jj_dir_access": "none",
-          "graph_git_dir_access": "read",
-          "graph_jj_dir_access": "none",
           "allow_git_write": false,
           "allow_jj": false
         }

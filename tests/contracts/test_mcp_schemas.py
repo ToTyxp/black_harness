@@ -8,14 +8,41 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, create_autospec, patch
 
-from assembly import bbx_cli, runtime_hook
-from assembly.container import RuntimeContainer
+import assembly
 from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv
 from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.worktree_contract import WorktreeOccPort
 from scripts.checks.check_mcp_schemas import check_tool_schemas
+
+
+class SliceSchemaTests(unittest.TestCase):
+    def test_direct_edits_and_context_ranges(self):
+        schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in build_mcp_tool_schemas()}
+        submit = schemas["bbx_submit"]
+        self.assertIn("path:start-end", submit["context_refs"]["description"])
+        for spec in (submit["slices"]["items"], schemas["bbx_update_spec"]["patch"]):
+            edits = spec["properties"]["edits"]
+            self.assertEqual((edits["type"], edits["minItems"]), ("array", 1))
+            self.assertFalse(edits["items"]["additionalProperties"])
+            self.assertEqual(edits["items"]["properties"]["op"]["enum"], ["create", "edit", "delete", "rename"])
+        spec = {"edits": [{"op": "create", "path": "a", "new": "abc"}], "context_refs": ["b:1-1"]}
+        for command in ("submit", "update-spec"):
+            for changes in ({}, {"edits": None}, {"edits": []}, {"context_refs": ["b:4-1"]}):
+                value = spec | changes
+                if command == "submit":
+                    value = [{"slice_id": "s", "scope": {"allowed": ["a"]}, **value}]
+                    args = dict(repo="/repo", branch="feat/test", request_id="req", slices=value)
+                else:
+                    args = dict(repo="/repo", run_id="r", slice_id="s", patch=value)
+                with self.subTest(command=command, changes=changes):
+                    if changes:
+                        with self.assertRaises(ValueError):
+                            mcp_args_to_cli_argv(command, args)
+                    else:
+                        _, payload = mcp_args_to_cli_argv(command, args, stdin_threshold_bytes=0)
+                        self.assertEqual(json.loads(payload), value)
 
 
 class DelegateSchemaTests(unittest.TestCase):
@@ -45,6 +72,18 @@ class DelegateSchemaTests(unittest.TestCase):
 
 
 class DelegateHandoffTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Exercise assembly dispatch with only the public OCC port installed.
+        occ = Mock(WorktreeOccEngine=WorktreeOccPort)
+        with patch.dict("sys.modules", {"boxes.worktree_occ": occ}), patch.dict(vars(assembly)):
+            from assembly import bbx_cli, runtime_hook
+            from assembly.container import RuntimeContainer
+
+        cls.cli = bbx_cli
+        cls.hook = runtime_hook
+        cls.container = RuntimeContainer
+
     def setUp(self):
         guard = Mock()
         guard.validate_bbx_paths.return_value = None
@@ -52,8 +91,8 @@ class DelegateHandoffTests(unittest.TestCase):
         ledger = Mock()
         ledger.append_event.return_value = "event-id"
         self.repo = Path.cwd()
-        self.rt = RuntimeContainer(guard, ledger, Mock(), create_autospec(WorktreeOccPort, instance=True),
-                                   self.repo, self.repo, Mock(), Mock())
+        self.rt = self.container(guard, ledger, Mock(), create_autospec(WorktreeOccPort, instance=True),
+                                 self.repo, self.repo, Mock(), Mock())
 
     def invoke(self, action, **options):
         branch = "feat/a" if action == "open" else "feat/a--dep-b"
@@ -61,7 +100,7 @@ class DelegateHandoffTests(unittest.TestCase):
                                                            action=action, **options))
         self.assertIsNone(stdin)
         with redirect_stdout(StringIO()) as output:
-            code = bbx_cli.main(argv, container=self.rt)
+            code = self.cli.main(argv, container=self.rt)
         return code, json.loads(output.getvalue())
 
     def test_output_profile_is_consumed_before_dispatch_and_applies_once(self):
@@ -75,7 +114,7 @@ class DelegateHandoffTests(unittest.TestCase):
         with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"):
             for bounded in (True, False):
                 with redirect_stdout(StringIO()) as output:
-                    self.assertEqual(bbx_cli.main(["status", str(self.repo)], container=self.rt), 0)
+                    self.assertEqual(self.cli.main(["status", str(self.repo)], container=self.rt), 0)
                 frame = output.getvalue()
                 payload = json.loads(frame)
                 self.assertEqual(payload["future_control"], "keep")
@@ -130,6 +169,6 @@ class DelegateHandoffTests(unittest.TestCase):
         )
         self.rt.occ.resolve_child_worktree.return_value = snapshot
         self.rt.guard.evaluate_host_tool.return_value = GuardVerdict("allow")
-        runtime_hook.handle_pre_tool_use('{"toolCall":{"name":"bbx_delegate"}}', self.rt)
+        self.hook.handle_pre_tool_use('{"toolCall":{"name":"bbx_delegate"}}', self.rt)
         binding = self.rt.guard.evaluate_host_tool.call_args.kwargs["branch_binding"]
         self.assertIs(binding.resolve_child_worktree(self.repo, "feat/a--dep-b"), snapshot)

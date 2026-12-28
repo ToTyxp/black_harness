@@ -2,6 +2,14 @@
   "schema_version": 1,
   "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
   "worker_max_effort": "high",
+  "worker_context": {
+    "max_inline_bytes": 65536,
+    "max_initial_bytes": 196608,
+    "max_reads_per_round": 8,
+    "max_read_bytes_per_round": 65536,
+    "max_total_read_bytes": 196608,
+    "max_context_rounds": 4
+  },
   "timeouts": {
     "turn_sec": 600.0, "model_catalog_sec": 10.0, "detach_sec": 5.0, "stalled_detach_sec": 30.0,
     "idle_sec": 180.0, "overtime_idle_sec": 60.0, "lead_wall_timeout_sec": 18000.0

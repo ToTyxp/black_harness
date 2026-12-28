@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Protocol, Tuple
@@ -32,7 +32,6 @@ class TurnSandboxRequest:
     repo: str
     config_dir: Optional[str] = None
     turn_tmp: Optional[str] = None
-    graph_dir: Optional[str] = None
     codex_home: Optional[str] = None
     codex_bin: Optional[str] = None
     profile_name: str = ""
@@ -47,7 +46,6 @@ class TurnSandboxPolicy:
     cwd: str
     repo: str
     turn_tmp: Optional[str] = None
-    graph_dir: Optional[str] = None
     filesystem: Mapping[str, SandboxAccess] = field(default_factory=dict)
     writable_roots: Tuple[str, ...] = ()
     denied_roots: Tuple[str, ...] = ()
@@ -58,6 +56,13 @@ class TurnSandboxPolicy:
     allow_jj: bool = False
 
     def __post_init__(self) -> None:
+        if self.sandbox not in VALID_SANDBOX_MODES:
+            raise ValueError("Invalid sandbox for role")
+        if self.role == "worker" and (
+            self.sandbox != "readonly" or self.network_access or self.turn_tmp is not None or self.writable_roots
+            or self.allow_git_write or self.allow_jj or self.git_dir_access != "none" or "write" in self.filesystem.values()
+        ):
+            raise ValueError("Invalid readonly worker policy")
         object.__setattr__(self, "filesystem", _freeze_str_map(self.filesystem))
         object.__setattr__(self, "writable_roots", tuple(self.writable_roots))
         object.__setattr__(self, "denied_roots", tuple(self.denied_roots))
@@ -72,7 +77,6 @@ class TurnSandboxPolicy:
             "cwd": self.cwd,
             "repo": self.repo,
             "turn_tmp": self.turn_tmp,
-            "graph_dir": self.graph_dir,
             "filesystem": dict(self.filesystem),
             "writable_roots": list(self.writable_roots),
             "denied_roots": list(self.denied_roots),
@@ -87,6 +91,8 @@ class TurnSandboxPolicy:
     def from_dict(cls, raw: Mapping[str, Any]) -> TurnSandboxPolicy:
         if not isinstance(raw, Mapping):
             raise ValueError("TurnSandboxPolicy payload must be an object")
+        if raw.keys() - {f.name for f in fields(cls)}:
+            raise ValueError("Unknown TurnSandboxPolicy fields")
         role = raw.get("role")
         sandbox = raw.get("sandbox")
         git_dir_access = raw.get("git_dir_access")
@@ -127,11 +133,8 @@ class TurnSandboxPolicy:
             if not isinstance(value, str) or not value:
                 raise ValueError(f"TurnSandboxPolicy {text_name} must be a non-empty string")
         turn_tmp = raw.get("turn_tmp")
-        graph_dir = raw.get("graph_dir")
         if turn_tmp is not None and (not isinstance(turn_tmp, str) or not turn_tmp):
             raise ValueError("TurnSandboxPolicy turn_tmp must be null or a non-empty string")
-        if graph_dir is not None and (not isinstance(graph_dir, str) or not graph_dir):
-            raise ValueError("TurnSandboxPolicy graph_dir must be null or a non-empty string")
         return cls(
             profile_name=raw["profile_name"],
             policy_id=raw["policy_id"],
@@ -140,7 +143,6 @@ class TurnSandboxPolicy:
             cwd=raw["cwd"],
             repo=raw["repo"],
             turn_tmp=turn_tmp,
-            graph_dir=graph_dir,
             filesystem=filesystem,
             writable_roots=tuple(writable),
             denied_roots=tuple(denied),
@@ -258,7 +260,6 @@ class RpcApprovalRequest:
     role: TurnRole = "exec"
     sandbox: SandboxMode = "readonly"
     turn_tmp: str = ""
-    graph_dir: str = ""
     sandbox_policy: Optional[TurnSandboxPolicy] = None
 
 

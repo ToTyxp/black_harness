@@ -96,7 +96,8 @@ def _incomplete(data: dict[str, Any], *, body: str = "") -> bytes:
 
 def _collection_groups(data: dict[str, Any]):
     """Group repeated paths under one omission marker, retaining candidate identities and counts."""
-    for path in ("verify.matched_repo_paths", "gate_result.matched_repo_paths", "violations",
+    for path in ("verify.matched_repo_paths", "local_verify.matched_repo_paths", "join_verify.matched_repo_paths",
+                 "gate_result.matched_repo_paths", "violations",
                  "conflict_markers", "merged_child.changed_files", "turn.deliverables"):
         parent, _, key = path.rpartition(".")
         owner = data.get(parent) if parent else data

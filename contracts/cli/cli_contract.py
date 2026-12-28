@@ -48,4 +48,4 @@ from contracts.policies.model_policy import VALID_REASONING_EFFORTS as VALID_REA
 from contracts.primitives.runtime_env import RUNS_HOME_SUBDIR as RUNS_HOME_SUBDIR
 
 # The MCP bridge reads this literal from the target runtime snapshot.
-CLI_CONTRACT_VERSION = "14.0"
+CLI_CONTRACT_VERSION = "15.0"

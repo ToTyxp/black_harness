@@ -1,20 +1,81 @@
 """Control receipts and the redacted worktree projection."""
 
-from dataclasses import FrozenInstanceError, asdict, replace
+from dataclasses import FrozenInstanceError, asdict, fields, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from contracts.ports.guard_contract import BranchWorktreeStatus
+from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
+from contracts.ports.guard_contract import BranchWorktreeStatus, RpcApprovalRequest, TurnSandboxPolicy, TurnSandboxRequest
 from contracts.ports.review_contract import has_frozen_objective_evidence
-from contracts.ports.runner_contract import TurnResult, next_attempt_id
+from contracts.ports.runner_contract import (
+    RUNNER_AUTHORITY_PROTOCOL, WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult, next_attempt_id,
+)
 from contracts.ports.worktree_contract import (
-    BranchContract, BranchReviewRecord, CowHandle,
+    F3_MAX_PARALLEL_SLOTS, BranchContract, BranchReviewRecord, CowHandle, SliceSpec,
     LeaseTicket, MergeReceipt, SubmitResult, TicketBinding, VerifyResult,
 )
+from contracts.primitives.batch_edits import BatchEdit, ContextRead
+from contracts.primitives.json_strict import dumps_strict, loads_strict
 from vocab import BbxError
 
 
 class WorkerControlTests(TestCase):
+    def test_worker_receipt_and_inline_edit_contracts(self):
+        self.assertEqual((RUNNER_AUTHORITY_PROTOCOL, F3_MAX_PARALLEL_SLOTS), (2, 4))
+        schema = WORKER_RECEIPT_SCHEMA
+        props = schema["properties"]
+        self.assertEqual(set(schema["required"]), {"state", "summary", "assumptions", "edits", "reads"})
+        self.assertEqual(set(props), set(schema["required"]))
+        self.assertEqual(set(props["state"]["enum"]), {"completed", "need_context", "blocked", "failed"})
+        for name, kind in (("edits", BatchEdit), ("reads", ContextRead)):
+            item = props[name]["items"]
+            self.assertFalse(item["additionalProperties"])
+            self.assertEqual(set(item["required"]), {f.name for f in fields(kind)})
+            self.assertEqual(set(item["properties"]), set(item["required"]))
+        edits = (BatchEdit("create", "a", new="x"),)
+        self.assertEqual(SliceSpec("goal", "test").edits, ())
+        self.assertEqual(SliceSpec("goal", "test", edits=edits).edits, TurnResult(True, 0, edits=edits).edits)
+        reads = (ContextRead("b", 2, 4),)
+        result = TurnResult(True, 0, worker_state="need_context", reads=reads)
+        self.assertEqual((result.edits, result.reads), ((), reads))
+        for invalid in (None, list(edits), edits * 2):
+            with self.subTest(edits=invalid):
+                with self.assertRaises(ValueError):
+                    SliceSpec("goal", "test", edits=invalid)
+                with self.assertRaises(ValueError):
+                    TurnResult(True, 0, edits=invalid)
+        with self.assertRaises(ValueError):
+            TurnResult(True, 0, reads=list(reads))
+
+    def test_worker_sandbox_is_readonly_and_has_no_graph(self):
+        policy = load_guard_policy()
+        self.assertEqual(set(policy.sandboxes), {"readonly", "cow"})
+        self.assertEqual(set(policy.rpc_roles["worker"]), {"readonly"})
+        worker = policy.rpc_roles["worker"]["readonly"]
+        self.assertEqual((worker.git_dir_access, worker.jj_dir_access), ("none", "none"))
+        self.assertFalse(worker.allow_git_write or worker.allow_jj)
+        for kind in (TurnRequest, TurnSandboxRequest, TurnSandboxPolicy, RpcApprovalRequest):
+            self.assertNotIn("graph_dir", {f.name for f in fields(kind)})
+        sandbox = TurnSandboxPolicy("worker", worker.policy_id, "worker", "readonly", "/empty", "/repo",
+                                    git_dir_access=worker.git_dir_access)
+        self.assertEqual(TurnSandboxPolicy.from_dict(sandbox.to_dict()), sandbox)
+        for patch in (dict(graph_dir=None), dict(sandbox="worktree"), dict(sandbox="cow"),
+                      dict(writable_roots=["/tmp"]), dict(network_access=True), dict(git_dir_access="read"),
+                      dict(filesystem={"/repo": "write"})):
+            with self.assertRaises(ValueError):
+                TurnSandboxPolicy.from_dict(sandbox.to_dict() | patch)
+
+    def test_policy_rejects_worker_permission_drift(self):
+        path = Path(self.enterContext(TemporaryDirectory())) / "guard-policy.json"
+        for patch in (dict(allow_jj=True), dict(git_dir_access="read"), dict(graph_git_dir_access="none"),
+                      dict(allow_git_write=True), dict(jj_dir_access="write")):
+            data = loads_strict(GUARD_POLICY_PATH.read_bytes())
+            data["rpc_roles"]["worker"]["sandboxes"]["readonly"].update(patch)
+            path.write_text(dumps_strict(data))
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                load_guard_policy(path)
+
     def test_retry_ids_preserve_opaque_budget_identity(self):
         self.assertEqual(next_attempt_id("a", 0), "a")
         self.assertEqual(next_attempt_id("a", 1), "a:2")

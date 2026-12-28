@@ -1,4 +1,4 @@
-"""Git OCC lifecycle, four-level locking and CoW sandbox contract."""
+"""Git OCC lifecycle, three-level locking and CoW sandbox contract."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple, get_args
 
+from contracts.primitives.batch_edits import BatchEdit, validate_batch_edits
 from vocab import (
     DELEGATION_WORKTREES_DIR, JOBS_SUBDIR, LEASES_SUBDIR, MAIN_REF, POLICY_LOCK_FILE,
     REQUESTS_SUBDIR, RUN_LOCKS_SUBDIR, SLICE_LOCKS_SUBDIR, BbxError, BranchRef, CommitOid,
@@ -15,14 +16,9 @@ from vocab import (
 from .guard_contract import BranchWorktreeStatus
 from .runner_contract import StopConfirmation, TurnRequest, TurnResult
 
-# Lock order under <common_git>/bbx/ is policy_lock -> run_lock -> slice_lock -> instance_jj_lock.
-# Paths: .policy.lock -> locks/runs/<sha256(run_id)[:2]>/<run_id>.lock ->
-# locks/slices/<sha256(run_id + "\0" + slice_id)[:16]>/<run_id>__<slice_id>.lock ->
-# jj-locks/<instance_id>.lock.
-# Normal workspace creation holds the first three locks to check ownership, only the last two
-# to create the workspace, then the first three to revalidate and publish. Each phase releases
-# all locks. Manual recovery and rebuild hold all four during graph writes. Model calls and
-# verify_cmd run outside all four locks.
+# Lock order under <common_git>/bbx/ is policy_lock -> run_lock -> slice_lock.
+# Model calls and verify_cmd run outside all three locks.
+F3_MAX_PARALLEL_SLOTS = 4
 DEFAULT_WAIT_TIMEOUT_SEC = 540.0
 DelegationState = Literal["ACTIVE", "ABSORBED", "ESCALATED", "ABORTED"]
 LeaseState = Literal[
@@ -229,6 +225,10 @@ class SliceSpec:
     plan: Optional[str] = None
     prior_review: Optional[str] = None
     goal: str = ""
+    edits: Tuple[BatchEdit, ...] = ()
+
+    def __post_init__(self) -> None:
+        validate_batch_edits(self.edits)
 
 
 SLICE_SPEC_FIELDS = frozenset(field.name for field in fields(SliceSpec))

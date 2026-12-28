@@ -68,7 +68,7 @@ class CliContractTests(unittest.TestCase):
         self.assertEqual(decoded.lead_repo, Path("PROJECT").resolve())
 
     def test_consolidated_subcommands(self):
-        self.assertEqual(CLI_CONTRACT_VERSION, "14.0")
+        self.assertEqual(CLI_CONTRACT_VERSION, "15.0")
         self.assertEqual(set(BBX_SUBCOMMANDS), {
             "branch", "delegate", "lead", "submit", "wait", "abort", "review", "exec", "consult", "merge-main", "merge-branch", "status",
             "run", "reverify", "update-spec", "recast", "land-batch", "gc",
@@ -515,7 +515,7 @@ class McpContractTests(unittest.TestCase):
             "required": ["allowed"],
             "properties": {"allowed": string_array, "protected": string_array},
         }
-        fields = {"intent", "verify_cmd", "scope", "context_refs", "effort"}
+        fields = {"intent", "verify_cmd", "scope", "context_refs", "effort", "edits"}
         self.assertEqual(set(slice_item["properties"]), fields | {"slice_id", "read_pins"})
         self.assertEqual(slice_item["properties"]["scope"], scope)
         self.assertEqual(slice_item["properties"]["verify_cmd"]["description"],
@@ -535,6 +535,24 @@ class McpContractTests(unittest.TestCase):
                 "properties": {"code": string, "summary": string, "action": string},
             },
         })
+
+    def test_inline_edits_and_context_ranges_share_cli_validation(self):
+        options = {"--branch": "feat/test", "--request-id": "req-1"}
+        valid = {"edits": [{"op": "create", "path": "a", "new": ""}], "context_refs": ["src/a:2-3"]}
+        for command, flags, flag in (("submit", options, "--slices"), ("update-spec", {}, "--patch")):
+            for patch in (valid, {"edits": None}, {"edits": []}, {"context_refs": ["src/a:3-2"]},
+                          {"edits": [{"op": "edit", "path": "a", "old": "", "new": "x"}]}):
+                value = patch if flag == "--patch" else [{"slice_id": "a", "scope": {"allowed": ["a"]}, **patch}]
+                with self.subTest(command=command, patch=patch):
+                    decoded = validate_bbx_decoded_options(command, flags | {flag: value})
+                    self.assertEqual(decoded, validate_bbx_subcommand_options(command, flags | {flag: json.dumps(value)}))
+                    self.assertEqual(decoded is None, patch == valid)
+                    if flag == "--slices":
+                        nested = flags | {flag: [{"slice_id": "a", "spec": patch}]}
+                        self.assertEqual(validate_bbx_decoded_options(command, nested) is None, patch == valid)
+        self.assertEqual(parse_string_list_option("--context-refs", "src/a:1-2,docs/**"), ["src/a:1-2", "docs/**"])
+        with self.assertRaisesRegex(ValueError, "--context-refs"):
+            parse_string_list_option("--context-refs", "a:0-2")
 
     def test_submit_slice_shapes_round_trip(self):
         spec = {"intent": "Implement", "scope": {"allowed": ["src/**"]}, "context_refs": ["README.md"]}

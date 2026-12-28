@@ -7,6 +7,7 @@ import re
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ._cli_grammar import BBX_SUBCOMMANDS, SubcommandSpec, _DELEGATE_OPTIONS, _positional_specs
+from contracts.primitives.batch_edits import parse_batch_edits, parse_context_ref
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
 from contracts.primitives.runtime_env import expand_host_path, resolve_canonical_path
 from vocab import DELEGATION_BRANCH_SEP, BbxError, is_ordinary_branch, parse_branch_ref, parse_ordinary_branch_ref
@@ -27,6 +28,12 @@ _NEGATIVE_NUMBER_MATCHER = ArgumentParser(add_help=False)._negative_number_match
 def _string_list_error(flag: str, value: Any) -> Optional[str]:
     if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
         return f"{flag} requires a list of nonempty strings"
+    if flag == "--context-refs":
+        try:
+            for ref in value:
+                parse_context_ref(ref)
+        except ValueError as exc:
+            return f"{flag}: {exc}"
     return None
 
 
@@ -115,6 +122,18 @@ def _mutex_groups(spec: SubcommandSpec) -> Dict[str, list[str]]:
     return groups
 
 
+def _slice_input_error(flag: str, value: dict) -> Optional[str]:
+    if "edits" in value:
+        try:
+            parse_batch_edits(value["edits"])
+        except ValueError as exc:
+            return f"{flag}.edits: {exc}"
+    if "context_refs" in value:
+        if error := _string_list_error("--context-refs", value["context_refs"]):
+            return f"{flag}.context_refs: {error}"
+    return None
+
+
 def _json_option_error(flag: str, value: Any) -> Optional[str]:
     if flag == "--patch":
         if not isinstance(value, dict):
@@ -126,11 +145,18 @@ def _json_option_error(flag: str, value: Any) -> Optional[str]:
                 for key in _SCOPE_KEYS
             ):
                 return "--patch scope requires both allowed and protected arrays of strings"
-        return None
+        return _slice_input_error(flag, value)
     item_type = _JSON_ARRAY_ITEMS[flag]
     if not isinstance(value, list) or any(not isinstance(item, item_type) for item in value):
         items = "objects" if item_type is dict else "strings"
         return f"{flag} requires a JSON array of {items}"
+    if flag == "--slices":
+        for idx, item in enumerate(value):
+            if error := _slice_input_error(f"{flag}[{idx}]", item):
+                return error
+            if isinstance(item.get("spec"), dict):
+                if error := _slice_input_error(f"{flag}[{idx}].spec", item["spec"]):
+                    return error
     return None
 
 

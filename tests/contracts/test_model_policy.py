@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from contracts.policies.model_policy import (
     MODEL_POLICY_PATH, escalate_role_effort, get_role_policy, load_model_policy, resolve_role_turn_policy,
-    PoolConcurrencyPolicy, get_pool_policy, validate_role_effort,
+    PoolConcurrencyPolicy, WorkerContextPolicy, get_pool_policy, get_worker_context_policy, validate_role_effort,
     DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS,
     VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS,
     EffortTurnTimeout, IDLE_TIMEOUT_SEC, OVERTIME_IDLE_TIMEOUT_SEC, LEAD_WALL_TIMEOUT_SEC,
@@ -17,6 +17,25 @@ from contracts.ports.runner_contract import escalate_effort, resolve_worker_effo
 
 
 class ModelPolicyTests(unittest.TestCase):
+    def test_worker_context_limits_are_complete_positive_and_ordered(self):
+        data = json.loads(MODEL_POLICY_PATH.read_bytes())
+        context = data.pop("worker_context")
+        self.assertEqual(get_worker_context_policy(), WorkerContextPolicy(**context))
+        self.assertEqual(len(context), 6)
+        path = Path(self.enterContext(TemporaryDirectory())) / "model-policy.json"
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "worker_context"):
+            load_model_policy(path)
+        invalid = [None, {**context, "extra": 1}, {**context, "max_initial_bytes": 1},
+                   {**context, "max_total_read_bytes": 1}]
+        for key in context:
+            invalid.append({k: v for k, v in context.items() if k != key})
+            invalid.extend({**context, key: bad} for bad in (True, 0, -1, 1.0, "1", None))
+        for value in invalid:
+            with self.subTest(context=value), self.assertRaisesRegex(ValueError, "worker_context"):
+                path.write_text(json.dumps({**data, "worker_context": value}))
+                load_model_policy(path)
+
     def test_pool_defaults_and_equal_limits(self):
         self.assertEqual(get_pool_policy(), PoolConcurrencyPolicy(
             max_threads=12, max_depth=1, max_active_turns=16, max_active_write_turns=12,
