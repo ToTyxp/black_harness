@@ -66,7 +66,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 - 从快照继承 `plan`、`goal`、`agy_session_dir` 与最新 `prior_review`。只读明确引用的计划和报告，禁扫会话日志。`plan_role="background_only"` 时以 `branch_goal` 为主。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。
 - 单批至多 4 片并行。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 `bbx_wait` 吸纳者。
 - 传 `repo`、`branch`、唯一 `request_id` 和聚焦离线 `verify_cmd`。原参返原票，异参报 `REQUEST_CONFLICT`。CLI 存逐片票据，MCP 存完整回执。用 `request_id`、`run_id`、`ticket_defaults` 和 `tickets[i]` 还原 `binding`。票据仅证登记。遇 `lease_index_warning` 或断连凭原票续等，禁换号重派。`evidence_incomplete=true` 须查完整回执或归档报告。
-- 单片用 `allow`。`worker:readonly` 禁 Shell。`context_refs` 按 `base_sha` 读仓内相对路径、通配或 `path:start-end`（从 1 起，含两端）。缺文件列入 `missing_context_refs`，指定行段则报错。大文件或宽匹配先看骨架。`need_context` 同租约同会话用 `reads`（`path`、`start_line`、`end_line`）补读，不扣返工次数，超限报 `CONTEXT_ROUNDS_EXCEEDED`。
+- 单片用 `allow`。`worker:readonly` 禁 Shell。`context_refs` 按 `base_sha` 读仓内相对路径、通配或 `path:start-end`（从 1 起，含两端）。缺文件列入 `missing_context_refs`，显式行段越界或缺文件均报错。大文件或宽匹配先看骨架。`need_context` 同租约同会话用 `reads`（`path`、`start_line`、`end_line`）补读，起行有效时末行钳至文件尾。0 字节空文件从第 1 行读返回 `line_count=0`、`text=""` 并钉读，缺文件返回 `missing=true`，不钉读、不中断。补读不扣返工次数，超限报 `CONTEXT_ROUNDS_EXCEEDED`。
 - 多片用扁平 `slices` 数组。同支同基准、写集互斥且可共进退时合批，减少重复准入。需独立发票或首票即触发下游时逐片提交。各片填 `slice_id`、`scope.allowed`，按需加 `intent`、`context_refs` 与 `read_pins`，缺省 `verify_cmd` 继承顶层值。禁混传顶层 `allow`、`context_refs` 或 `read_pins`。队长用[内联示例](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复)，CLI 脚本可用 `--slices-file`。
 - `ScopeLease` 的 `X` 按路径排他写，覆盖新建与重命名双端。NFD 与大小写折叠后不能证明互斥时合片或分波。`R-pin` 固定 `read_pins`，实际读取另记 `dynamic_read_pins`，不改原票。
 - 省略 `edits` 由工兵提出编辑。已知精确改动可在 `slices[]` 或 `bbx_update_spec` 的 `patch` 内传非空 `edits`，跳过模型。每项指定 `op` 与 `path`。`create` 给 `new` 全文，`edit` 给唯一非空 `old` 与替换 `new`，`delete` 删除原文件，`rename` 从 `from_path` 移到 `path`。内联 `edits` 禁传 `null` 或 `[]`。宿主统一合成纯 Git 候选并审计。
@@ -81,7 +81,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 
 - `bbx_wait` 按分支执行 `wait_any`，可用 `lease_ids` 限票。`timeout_sec` 默认 540 秒，超时续等，禁中止或重派。同一 `run_id` 就绪片按 `planned_slices` 成组。组终态用 `verify_many` 验本组及同批已吸纳片的去重命令。
 - 整组结算，逐票核对 `local_verify`、`join_verify`、`group_lease_ids` 和 `group_landed_oid`。续等取余票，收齐再从新 HEAD 派下一波，中途禁止 `merge-main`。新批将同支已吸纳旧票标为已报。
-- 组验失败时保序二分，先发布健康前缀，仅首败片转 `ESCALATED`，后续 `SUBMITTED` 片续等。按 `failure_attribution` 的 `failure_class`、`failed_cmd`、`tree_oid`、`contributing_slices` 排查自验失败、命令不稳定、前序回归、多片交互或基线推进影响。
+- 组验失败时保序二分。遇 `BASELINE_VERIFY_FAILED` 保留 `SUBMITTED` 票，先排查并修复基线，再凭原票 `bbx_wait` 续等。定位首败片后先发布健康前缀，仅首败片转 `ESCALATED`，后续片续等。按 `failure_attribution` 的 `failure_class`、`failed_cmd`、`tree_oid`、`contributing_slices` 排查自验失败、命令不稳定、前序回归、多片交互或基线推进影响。
 - 读集漂移片报 `API_PIN_DRIFT` 并升级。脏树（`DIRTY_WORKTREE`）或分支头失配禁覆盖。组发布中断用 `bbx_wait` 对账，禁用 `bbx_land_batch` 接管 `absorb_group`。
 - `bbx_abort` 指定单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，禁止重派或复用工作区。须取得所有已执行子回合的池端停止确认或核验外部 `binding` 实证才能解封，进程退出不能证明工兵已停。
 
