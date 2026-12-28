@@ -202,6 +202,17 @@ class WorktreeControlTests(TestCase):
             with self.subTest(replayed=bad), self.assertRaises(BbxError):
                 replace(result, replayed=bad)
 
+    def test_verification_timings_are_nonnegative_integers(self):
+        result = VerifyResult(True, 0, "check", "", "", False, ("a.py",))
+        self.assertEqual((result.setup_ms, result.exec_ms, result.postcheck_ms), (0, 0, 0))
+        timed = replace(result, setup_ms=12, exec_ms=34, postcheck_ms=5)
+        self.assertEqual((timed.setup_ms, timed.exec_ms, timed.postcheck_ms), (12, 34, 5))
+        self.assertEqual(timed.matched_repo_paths, result.matched_repo_paths)
+        for field in ("setup_ms", "exec_ms", "postcheck_ms"):
+            for bad in (True, False, -1, 1.0, "1", None):
+                with self.subTest(field=field, value=bad), self.assertRaises(ValueError):
+                    replace(timed, **{field: bad})
+
     def test_verification_and_merge_snapshots(self):
         verified = VerifyResult(False, 1, "check", "tail", "VERIFY_NONZERO_EXIT", False, ("a.py",))
         self.assertEqual(verified.matched_repo_paths, ("a.py",))

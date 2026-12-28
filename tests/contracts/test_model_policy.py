@@ -11,7 +11,7 @@ from contracts.policies.model_policy import (
     DEFAULT_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, DEFAULT_SERVICE_TIER_PREFERENCE, VALID_REASONING_EFFORTS,
     VALID_SERVICE_TIERS, WORKER_REASONING_EFFORTS,
     EffortTurnTimeout, IDLE_TIMEOUT_SEC, OVERTIME_IDLE_TIMEOUT_SEC, LEAD_WALL_TIMEOUT_SEC,
-    MAX_TURN_TIMEOUT_SEC, resolve_turn_timeouts,
+    MAX_TURN_TIMEOUT_SEC, resolve_turn_timeouts, MAX_PARALLEL_VERIFIES, get_max_parallel_verifies,
 )
 from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
 
@@ -34,6 +34,26 @@ class ModelPolicyTests(unittest.TestCase):
         for value in invalid:
             with self.subTest(context=value), self.assertRaisesRegex(ValueError, "worker_context"):
                 path.write_text(json.dumps({**data, "worker_context": value}))
+                load_model_policy(path)
+
+    def test_parallel_verifies_requires_integer_within_active_turn_limit(self):
+        data = json.loads(MODEL_POLICY_PATH.read_bytes())
+        self.assertEqual(data.pop("max_parallel_verifies"), 2)
+        self.assertEqual(MAX_PARALLEL_VERIFIES, 2)
+        self.assertEqual(get_max_parallel_verifies(), MAX_PARALLEL_VERIFIES)
+        self.assertEqual(load_model_policy().max_parallel_verifies, MAX_PARALLEL_VERIFIES)
+        path = Path(self.enterContext(TemporaryDirectory())) / "model-policy.json"
+        path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "max_parallel_verifies"):
+            load_model_policy(path)
+        data["pool"].update(max_active_turns=3, max_active_write_turns=1)
+        for limit in (1, 3):
+            with self.subTest(limit=limit):
+                path.write_text(json.dumps({**data, "max_parallel_verifies": limit}))
+                self.assertEqual(load_model_policy(path).max_parallel_verifies, limit)
+        for bad in (True, False, 0, -1, 4, 1.0, "1", None):
+            with self.subTest(limit=bad), self.assertRaisesRegex(ValueError, "max_parallel_verifies"):
+                path.write_text(json.dumps({**data, "max_parallel_verifies": bad}))
                 load_model_policy(path)
 
     def test_pool_defaults_and_equal_limits(self):

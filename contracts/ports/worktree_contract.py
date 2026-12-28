@@ -183,9 +183,14 @@ class VerifyResult:
     reason: str
     vacuous: bool
     matched_repo_paths: Tuple[str, ...] = ()
+    setup_ms: int = 0
+    exec_ms: int = 0
+    postcheck_ms: int = 0
 
     def __post_init__(self) -> None:
+        timings = (self.setup_ms, self.exec_ms, self.postcheck_ms)
         if (type(self.ok) is not bool or type(self.vacuous) is not bool or type(self.exit_code) is not int
+                or any(type(value) is not int or value < 0 for value in timings)
                 or not isinstance(self.matched_repo_paths, tuple)
                 or not all(isinstance(path, str) for path in self.matched_repo_paths)):
             raise ValueError("Invalid verification result")

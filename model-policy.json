@@ -2,6 +2,7 @@
   "schema_version": 1,
   "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
   "worker_max_effort": "high",
+  "max_parallel_verifies": 2,
   "worker_context": {
     "max_inline_bytes": 65536,
     "max_initial_bytes": 196608,

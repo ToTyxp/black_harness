@@ -54,6 +54,7 @@ class ModelPolicy:
     timeouts: Mapping[str, float]
     effort_turn_timeouts: Mapping[str, EffortTurnTimeout]
     pool: PoolConcurrencyPolicy
+    max_parallel_verifies: int
     worker_context: WorkerContextPolicy
     roles: Mapping[str, RoleTurnPolicy]
 
@@ -104,7 +105,7 @@ def _model(value: str | None) -> str | None:
 def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     data = loads_strict(path.read_bytes())
     check_keys(data, {"schema_version", "reasoning_efforts", "worker_max_effort",
-                      "timeouts", "effort_turn_timeouts", "pool", "service_tiers",
+                      "timeouts", "effort_turn_timeouts", "pool", "max_parallel_verifies", "service_tiers",
                       "service_tier_preference", "roles", "worker_context"}, "model policy root")
     if type(data["schema_version"]) is not int or data["schema_version"] != 1:
         raise ValueError("Unsupported model policy schema_version")
@@ -130,6 +131,9 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
     pool = PoolConcurrencyPolicy(**_positive_limits(data["pool"], PoolConcurrencyPolicy, "pool"))
     if pool.max_active_write_turns > pool.max_active_turns:
         raise ValueError("pool.max_active_write_turns exceeds pool.max_active_turns")
+    max_parallel_verifies = data["max_parallel_verifies"]
+    if type(max_parallel_verifies) is not int or not 1 <= max_parallel_verifies <= pool.max_active_turns:
+        raise ValueError("Expected integer 1 <= max_parallel_verifies <= pool.max_active_turns")
 
     context = WorkerContextPolicy(**_positive_limits(data["worker_context"], WorkerContextPolicy, "worker_context"))
     if context.max_inline_bytes > context.max_initial_bytes:
@@ -156,8 +160,8 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         if role == "plan_audit" and model is None:
             raise ValueError(f"Missing {role} model")
         roles[role] = RoleTurnPolicy(model, effort, allowed, preference)
-    return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), effort_timeouts, pool, context,
-                       MappingProxyType(roles))
+    return ModelPolicy(efforts, tiers, MappingProxyType(timeouts), effort_timeouts, pool,
+                       max_parallel_verifies, context, MappingProxyType(roles))
 
 
 _POLICY = load_model_policy()
@@ -169,6 +173,7 @@ OVERTIME_IDLE_TIMEOUT_SEC = _POLICY.timeouts["overtime_idle_sec"]
 LEAD_WALL_TIMEOUT_SEC = _POLICY.timeouts["lead_wall_timeout_sec"]
 MAX_TURN_TIMEOUT_SEC = _POLICY.max_turn_sec
 MAX_WORKER_TURN_SEC = _POLICY.max_worker_turn_sec
+MAX_PARALLEL_VERIFIES = _POLICY.max_parallel_verifies
 DETACH_TIMEOUT_SEC = _POLICY.timeouts["detach_sec"]
 STALLED_DETACH_TIMEOUT_SEC = _POLICY.timeouts["stalled_detach_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]
@@ -180,6 +185,10 @@ def get_worker_context_policy() -> WorkerContextPolicy:
 
 def get_pool_policy() -> PoolConcurrencyPolicy:
     return _POLICY.pool
+
+
+def get_max_parallel_verifies() -> int:
+    return _POLICY.max_parallel_verifies
 
 
 def get_role_policy(role: str) -> RoleTurnPolicy:
