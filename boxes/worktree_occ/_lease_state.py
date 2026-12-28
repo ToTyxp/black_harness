@@ -175,8 +175,83 @@ def runs(state):
     return [run for _, run in state.iter_runs_with_mtime()]
 
 
+def lease_binding(row):
+    return {key: row[key] for key in ("request_id", "lease_id", "generation", "instance_id", "run_id",
+                                      "slice_id", "attempt_id", "pool_instance_id", "thread_id", "turn_id")}
+
+
+def host_exited(pid):
+    if type(pid) is int and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (OSError, OverflowError):
+            pass
+    return False
+
+
 def open_for(state, target):
     return tuple(row for run in state.hot_runs() if run["target_ref"] == target for row in open_in_run(run))
+
+
+def locate_lease(state, lease_id, target=None):
+    for run in state.hot_runs():
+        if target is not None and run["target_ref"] != target:
+            continue
+        for sid, item in run["slices"].items():
+            if (row := item.get("lease")) and row["lease_id"] == lease_id:
+                return run["run_id"], sid
+        if (_state.pending_landing(run) or {}).get("mode") == "absorb_group":
+            for row in run.get("publication_leases", ()):
+                if row["lease_id"] == lease_id:
+                    return run["run_id"], row["slice_id"]
+    raise BbxError("lease", "LEASE_NOT_FOUND", str(lease_id))
+
+
+def pending_leases(state, target, instance_id, wanted):
+    pub_found, found = [], []
+    for run in state.hot_runs():
+        if run["target_ref"] != target or "request" not in run or run["instance_id"] != instance_id:
+            continue
+        pending = _state.pending_landing(run) or {}
+        if pending.get("mode") == "absorb_group":
+            for row in run.get("publication_leases", ()):
+                if not wanted or row["lease_id"] in wanted:
+                    pub_found.append(projected(row))
+        for item in run["slices"].values():
+            if not (row := item.get("lease")):
+                continue
+            unreported = row["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported")
+            if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
+                lease = projected(row)
+                if pending.get("lease_id") == row["lease_id"]:
+                    found.insert(0, lease)
+                else:
+                    found.append(lease)
+    return pub_found + found
+
+
+def retire_reported_absorbed(state, target, instance_id, *, exclude_run_id=None):
+    for prev in state.hot_runs():
+        if (prev["run_id"] == exclude_run_id or prev["target_ref"] != target
+                or prev["instance_id"] != instance_id or "request" not in prev):
+            continue
+        sids = sorted(sid for sid, item in prev["slices"].items()
+                      if (row := item.get("lease")) and row["state"] == "ABSORBED" and not item.get("reported"))
+        if not sids:
+            continue
+        with state.run_lock(prev["run_id"]):
+            locked = state.run(prev["run_id"])
+            changed = False
+            for sid in sids:
+                item = locked["slices"][sid]
+                if (row := item.get("lease")) and row["state"] == "ABSORBED" and not item.get("reported"):
+                    with state.slice_lock(prev["run_id"], sid):
+                        item["reported"] = True
+                        changed = True
+            if changed:
+                save_run(state, locked)
 
 
 def worker_scopes(state, target):
@@ -252,7 +327,8 @@ def prepare_manual(run, item):
 
 def require_manual_publication(run):
     if "request" in run and (
-        not any("recovery" in item for item in run["slices"].values())
+        (_state.pending_landing(run) or {}).get("mode") == "absorb_group"
+        or not any("recovery" in item for item in run["slices"].values())
         or any(item.get("lease", {}).get("state") in OPEN_LEASE_STATES for item in run["slices"].values())
     ):
         raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])

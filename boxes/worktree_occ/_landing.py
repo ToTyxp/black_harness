@@ -335,6 +335,9 @@ def reconcile_landing(repo, state, run):
 
 
 def _settle_journal(state, run):
+    if (run.get("pending_f3_landing") or {}).get("mode") == "absorb_group":
+        for row in run.get("publication_leases", ()):
+            run["slices"][row["slice_id"]]["lease"] = row
     run.update(pending_landing=None, pending_f3_landing=None)
     run.pop("prepared_oid", None)
     run.pop("publication_leases", None)

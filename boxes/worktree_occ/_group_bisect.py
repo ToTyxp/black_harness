@@ -1,0 +1,157 @@
+"""Memoized order-preserving bisection and five-class failure attribution."""
+
+from dataclasses import asdict, dataclass
+
+from vocab import BbxError
+
+from . import _landing, _verify
+
+
+@dataclass(frozen=True)
+class GroupCandidate:
+    slice_id: str
+    lease_id: str
+    source_oid: str
+    ref: str
+    verify_cmd: str
+    scope: dict
+    landed_oid: str
+    local_ok: bool
+
+
+@dataclass(frozen=True)
+class BisectOutcome:
+    healthy: tuple[GroupCandidate, ...]
+    failed: GroupCandidate | None
+    failed_result: dict | None
+    attribution: dict | None
+    group_results: dict[str, dict]
+
+
+def verify_dict(result):
+    return {**asdict(result), "matched_repo_paths": list(result.matched_repo_paths)}
+
+
+def _attr(failure_class, tree_oid, failed_cmd, contributing_slices):
+    return {
+        "failure_class": failure_class,
+        "tree_oid": tree_oid,
+        "failed_cmd": failed_cmd,
+        "contributing_slices": list(contributing_slices),
+    }
+
+
+def _owners(slices, cmd):
+    seen = []
+    for sid, slice_cmd in slices:
+        if slice_cmd == cmd and sid not in seen:
+            seen.append(sid)
+    return seen
+
+
+def _verify_prefix(repo, tree_oid, commands, memo):
+    pending = []
+    for cmd in commands:
+        if (tree_oid, cmd) not in memo:
+            pending.append(cmd)
+        elif not memo[tree_oid, cmd].ok:
+            break
+    if pending:
+        results = _verify.verify_many(repo, tree_oid, pending)
+        for cmd in pending:
+            memo[tree_oid, cmd] = results[cmd]
+    for cmd in commands:
+        res = memo[tree_oid, cmd]
+        if not res.ok:
+            return cmd, res
+    return None, None
+
+
+def _bisect_failure(repo, trees, group, prior_cmds, memo):
+    def commands_for(prefix_len):
+        return sorted(prior_cmds | {item.verify_cmd for item in group[:prefix_len]})
+
+    lo, hi = 0, len(group)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        mid_fail, _ = _verify_prefix(repo, trees[mid], commands_for(mid), memo)
+        if mid_fail is None:
+            lo = mid
+        else:
+            hi = mid
+    failed_cmd, failed_res = _verify_prefix(repo, trees[hi], commands_for(hi), memo)
+    return hi, failed_cmd, failed_res
+
+
+def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, failed_cmd, failed_res, memo):
+    candidate = group[rank - 1]
+    tree_r = candidate.landed_oid
+    prior_cmds = {cmd for _, cmd in prior_slices}
+
+    if (tree_r, failed_cmd) in prior_passed:
+        return _attr("nondeterministic_command", tree_r, failed_cmd, [candidate.slice_id]), failed_res
+
+    if rank == 1:
+        if failed_cmd != candidate.verify_cmd and failed_cmd in prior_cmds:
+            owners = _owners(prior_slices, failed_cmd)
+            return _attr("regression_obligation", tree_r, failed_cmd, [*owners, candidate.slice_id]), failed_res
+        return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
+
+    try:
+        probe_oid = _landing._replay(repo, tip, base_sha, candidate.source_oid, candidate.scope)
+    except BbxError as exc:
+        if exc.code not in ("BATCH_CONFLICT", "EMPTY_DELTA"):
+            raise
+        return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
+
+    u_probe = sorted(prior_cmds | {candidate.verify_cmd})
+    probe_cmd, probe_res = _verify_prefix(repo, probe_oid, u_probe, memo)
+    if probe_cmd is None:
+        return _attr("multi_candidate_interaction", tree_r, failed_cmd,
+                     [item.slice_id for item in group[:rank]]), failed_res
+    if (probe_oid, probe_cmd) in prior_passed:
+        return _attr("nondeterministic_command", probe_oid, probe_cmd, [candidate.slice_id]), probe_res
+    if probe_cmd != candidate.verify_cmd and probe_cmd in prior_cmds:
+        owners = _owners(prior_slices, probe_cmd)
+        if failed_cmd in prior_cmds and failed_cmd != candidate.verify_cmd:
+            return _attr("regression_obligation", tree_r, failed_cmd, [*owners, candidate.slice_id]), failed_res
+        return _attr("regression_obligation", probe_oid, probe_cmd, [*owners, candidate.slice_id]), probe_res
+    return _attr("interaction_failure", probe_oid, probe_cmd, [candidate.slice_id]), probe_res
+
+
+def evaluate_group(repo, base_sha, tip, prior_slices, prior_landed_oid, group):
+    """Verify terminal tree T_m; on failure bisect in O(log m) with single isolation probe."""
+    memo = {}
+    prior_cmds = {cmd for _, cmd in prior_slices}
+    prior_passed = {(item.source_oid, item.verify_cmd) for item in group if item.local_ok}
+    if prior_landed_oid:
+        prior_passed.update((prior_landed_oid, cmd) for _, cmd in prior_slices)
+
+    trees = [tip, *(item.landed_oid for item in group)]
+    u_full = sorted(prior_cmds | {item.verify_cmd for item in group})
+    fail_cmd, fail_res = _verify_prefix(repo, trees[-1], u_full, memo)
+    if fail_cmd is None:
+        return BisectOutcome(
+            tuple(group), None, None, None,
+            {item.slice_id: verify_dict(memo[trees[-1], item.verify_cmd]) for item in group},
+        )
+
+    rank, failed_cmd, failed_res = _bisect_failure(repo, trees, group, prior_cmds, memo)
+    if rank == 1 and prior_cmds:
+        t0_cmd, t0_res = _verify_prefix(repo, tip, sorted(prior_cmds), memo)
+        if t0_cmd is not None:
+            cls = "nondeterministic_command" if (tip, t0_cmd) in prior_passed else "interaction_failure"
+            return BisectOutcome(
+                (), group[0], verify_dict(t0_res),
+                _attr(cls, tip, t0_cmd, [group[0].slice_id]), {},
+            )
+
+    attribution, report_res = _attribute(
+        repo, base_sha, tip, prior_slices, prior_passed, group, rank, failed_cmd, failed_res, memo,
+    )
+    healthy = tuple(group[:rank - 1])
+    group_results = (
+        {item.slice_id: verify_dict(memo[trees[rank - 1], item.verify_cmd]) for item in healthy}
+        if healthy else {}
+    )
+    return BisectOutcome(healthy, group[rank - 1], verify_dict(report_res), attribution, group_results)

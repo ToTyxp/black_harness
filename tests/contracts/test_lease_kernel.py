@@ -10,7 +10,7 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import (
-    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _landing, _git, _lease_state, _state,
+    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _landing, _git, _lease_state, _state, _verify,
 )
 from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import (
@@ -159,8 +159,6 @@ class LeaseAdmissionExam(LeaseKernelBase):
             state = self.repo_state
             run = state.run(batch.run_id)
             self.assertFalse(Path(run["slices"]["one"]["wt_real"]).exists())
-            self.assertEqual(self.wait(first)["state"], "ABSORBED")
-            self.assertEqual((self.child / "src/one.txt").read_text(), "one\n")
 
             def verify(checkout, *args):
                 with file_lock(state.root / ".policy.lock", blocking=False):
@@ -169,8 +167,18 @@ class LeaseAdmissionExam(LeaseKernelBase):
                 return 0
 
             with self.verifier(side_effect=verify) as checks:
-                self.assertEqual(self.wait(second)["state"], "ABSORBED")
+                receipt = self.wait(first)
+                self.assertEqual(receipt["state"], "ABSORBED")
+                self.assertEqual(receipt["group_lease_ids"], [first, second])
+                self.assertEqual(receipt["group_landed_oid"], _git.head(self.child))
                 checks.assert_called_once()
+            self.assertEqual((self.child / "src/one.txt").read_text(), "one\n")
+            self.assertEqual((self.child / "src/two.txt").read_text(), "two\n")
+            with self.verifier(side_effect=AssertionError("unexpected verify")) as zero_checks:
+                second_receipt = self.wait(second)
+                self.assertEqual(second_receipt["state"], "ABSORBED")
+                self.assertEqual(second_receipt["group_lease_ids"], [first, second])
+                zero_checks.assert_not_called()
             self.assertEqual(export.call_count, 2)
         self.assertEqual(self.engine.open_leases(self.repo, "delivery"), ())
         self.assertEqual(self.wait(first)["state"], "ABSORBED")
@@ -1219,3 +1227,85 @@ class LeaseRecoveryExam(LeaseKernelBase):
         (self.child / "base.txt").write_text("drift")
         commit_paths(self.child, "Pin changed", "base.txt")
         self.check_error("API_PIN_DRIFT", self.engine.land_batch, self.repo, run_id)
+
+    def test_absorb_group_wal_recovers_after_advance_and_restores_siblings_on_abort(self):
+        one, two = self.submit("wal-abort", spec("one"), spec("two")).tickets
+        self.job(one.lease_id)
+        self.job(two.lease_id)
+        with self.interrupt_after_checkout(self.child), self.assertRaises(KeyboardInterrupt):
+            self.wait(one.lease_id)
+        state = self.repo_state
+        pending = state.run(one.run_id)
+        self.assertEqual(pending["pending_f3_landing"]["mode"], "absorb_group")
+        self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], [one.lease_id, two.lease_id])
+        self.assertNotIn("lease", pending["slices"]["one"])
+        with patch.dict(pending["slices"]["two"], {"recovery": pending["publication_leases"][1]}):
+            self.assertRaises(BbxError, _lease_state.require_manual_publication, pending)
+        self.check_error("LEASE_REQUIRED", self.engine.land_batch, self.repo, one.run_id)
+        aborted = self.abort(one.lease_id)
+        self.assertEqual(aborted["state"], "ABORTED")
+        self.assertEqual(_git.head(self.child), self.base)
+        restored = state.run(one.run_id)
+        self.assertIsNone(restored["pending_f3_landing"])
+        self.assertNotIn("publication_leases", restored)
+        self.assertEqual(restored["slices"]["two"]["lease"]["state"], "SUBMITTED")
+        self.assertEqual(self.wait(two.lease_id)["state"], "ABSORBED")
+
+        three, four = self.submit("wal-finish", spec("three"), spec("four")).tickets
+        self.job(three.lease_id)
+        self.job(four.lease_id)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.wait(three.lease_id)
+        tip = _git.head(self.child)
+        self.check_error("LEASE_REQUIRED", self.engine.land_batch, self.repo, three.run_id)
+        with (patch.object(_git, "advance", side_effect=AssertionError("second publication")),
+              patch.object(_verify, "verify_many", side_effect=AssertionError("second verify"))):
+            settled = self.wait(three.lease_id)
+            self.assertEqual(settled["state"], "ABSORBED")
+            self.assertEqual(settled["group_lease_ids"], [three.lease_id, four.lease_id])
+            self.assertEqual(settled["group_landed_oid"], tip)
+            self.assertEqual(self.wait(four.lease_id)["state"], "ABSORBED")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
+    def test_absorb_group_abort_after_advance_settles_all_members(self):
+        one, two = self.submit("wal-abort-adv", spec("one"), spec("two")).tickets
+        self.job(one.lease_id)
+        self.job(two.lease_id)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.wait(one.lease_id)
+        tip = _git.head(self.child)
+        self.assertEqual(self.abort(one.lease_id)["state"], "ABSORBED")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+        first_receipt = self.wait()
+        self.assertEqual(first_receipt["group_landed_oid"], tip)
+        self.assertEqual(self.wait()["landed_oid"], tip)
+
+    def test_new_submit_retires_unreported_absorbed_group_members(self):
+        one, two = self.submit("group-one", spec("one"), spec("two")).tickets
+        self.job(one.lease_id)
+        self.job(two.lease_id)
+        receipt = self.wait(one.lease_id)
+        self.assertEqual(receipt["group_lease_ids"], [one.lease_id, two.lease_id])
+        self.assertNotIn("reported", self.repo_state.run(one.run_id)["slices"]["two"])
+        three, = self.submit("group-two", spec("three")).tickets
+        self.assertTrue(self.repo_state.run(one.run_id)["slices"]["two"]["reported"])
+        self.assertEqual(self.wait(), {"ok": True, "timed_out": True, "pending": [three.lease_id]})
+        self.abort(three.lease_id)
+
+    def test_absorb_group_conflict_truncates_prefix_and_escalates_conflicting_slice(self):
+        one, two, three = self.submit(
+            "conflict-group", spec("one"), spec("two"), spec("three"),
+        ).tickets
+        for ticket in (one, two, three):
+            self.job(ticket.lease_id)
+        (self.child / "src").mkdir(exist_ok=True)
+        (self.child / "src/two.txt").write_text("concurrent\n")
+        commit_paths(self.child, "Concurrent two edit", "src/two.txt")
+        first = self.wait(one.lease_id)
+        self.assertEqual(first["state"], "ABSORBED")
+        self.assertEqual((self.child / "src/one.txt").read_text(), "one\n")
+        second = self.wait(two.lease_id)
+        self.assertEqual((second["state"], second["reason"]), ("ESCALATED", "BATCH_CONFLICT"))
+        third = self.wait(three.lease_id)
+        self.assertEqual(third["state"], "ABSORBED")
+        self.assertEqual((self.child / "src/three.txt").read_text(), "three\n")
