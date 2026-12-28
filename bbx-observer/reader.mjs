@@ -90,14 +90,17 @@ function projectedLease(lease) {
 }
 
 function committedVerification(lease, landing) {
-  if (lease.state !== 'ABSORBED' || !landing?.landed_oid ||
-      landing.slice_heads?.[lease.slice_id] !== landing.landed_oid) return null;
-  // Cumulative slice heads do not establish membership in the current publication.
-  if (landing.lease_ids !== undefined) {
-    if (!Array.isArray(landing.lease_ids) || !landing.lease_ids.includes(lease.lease_id)) return null;
-    return landing.group_verifies?.[lease.slice_id] ?? null;
+  if (lease.state !== 'ABSORBED' || !landing?.landed_oid) return null;
+  const head = landing.slice_heads?.[lease.slice_id];
+  if (typeof head !== 'string' || !head) return null;
+  if (landing.lease_ids === undefined) {
+    return landing.lease_id === lease.lease_id && head === landing.landed_oid ? landing.verify : null;
   }
-  return landing.lease_id === lease.lease_id ? landing.verify : null;
+  // Only the last replayed commit is the group tip. Slice heads include earlier publications.
+  if (!Array.isArray(landing.lease_ids) || !landing.lease_ids.includes(lease.lease_id)) return null;
+  if (!Array.isArray(landing.commit_map) || !landing.commit_map.some(commit =>
+    commit?.slice_id === lease.slice_id && commit.landed_oid === head)) return null;
+  return landing.group_verifies?.[lease.slice_id] ?? null;
 }
 
 function verification(row, item, bound, landing) {

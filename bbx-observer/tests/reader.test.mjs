@@ -663,8 +663,12 @@ test('atomic publication binds each merged-tree check to its absorbed group memb
     slices[slice_id] = { generation: 2, rounds: [row],
       lease: { ...row, run_id: 'r', slice_id, state: 'ABSORBED' } };
   }
-  const group = { mode: 'absorb_group', lease_ids: ['lease-a', 'lease-b'], landed_oid: 'merged',
-    slice_heads: { prior: 'first', a: 'merged', b: 'merged' },
+  const group = { mode: 'absorb_group', lease_ids: ['lease-a', 'lease-b'], landed_oid: 'merged-b',
+    slice_heads: { prior: 'first', a: 'merged-a', b: 'merged-b' },
+    commit_map: [
+      { slice_id: 'a', source_oid: 'source-a', landed_oid: 'merged-a' },
+      { slice_id: 'b', source_oid: 'source-b', landed_oid: 'merged-b' },
+    ],
     group_verifies: { a: { ok: true, output_tail: 'private-output' }, b: { ok: true } } };
   async function snapshot(receipts) {
     save(join(root, 'runs/r.json'), { instance_id: 'current', run_id: 'r',
@@ -678,7 +682,15 @@ test('atomic publication binds each merged-tree check to its absorbed group memb
   assert.deepEqual(await snapshot({ landed: group }), [null, true, true]);
   assert.deepEqual(await snapshot({ landed: { ...group, lease_ids: ['lease-a', 'other'] } }), [null, true, null]);
   assert.deepEqual(await snapshot({ landed: { ...group, group_verifies: { b: { ok: true } } } }), [null, null, true]);
-  assert.deepEqual(await snapshot({ landed: { ...group, slice_heads: { a: 'first', b: 'merged' } } }), [null, null, true]);
+  assert.deepEqual(await snapshot({ landed: { ...group, slice_heads: { a: 'merged-b', b: 'merged-b' } } }), [null, null, true]);
+  assert.deepEqual(await snapshot({ landed: { ...group, commit_map: [group.commit_map[1]] } }), [null, null, true]);
+  assert.deepEqual(await snapshot({ landed: { ...group, commit_map: undefined } }), [null, null, null]);
+  slices.a.rounds[0].verify = { ok: false, reason: 'VERIFY_NONZERO_EXIT' };
+  assert.deepEqual(await snapshot({ pending_f3_landing: group }), [null, false, null]);
+  assert.deepEqual(await snapshot({ partial_landed: group }), [null, true, true]);
+  assert.deepEqual(await snapshot({ landed: group }), [null, true, true]);
+  assert.deepEqual(await snapshot({ landed: { ...group, lease_ids: ['other', 'lease-b'] } }), [null, false, true]);
+  delete slices.a.rounds[0].verify;
   slices.a.lease.state = 'SUBMITTED';
   slices.b.generation++;
   assert.deepEqual(await snapshot({ landed: group }), [null, null, null]);
