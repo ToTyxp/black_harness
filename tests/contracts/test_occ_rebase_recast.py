@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _budget, _candidate_tree, _git, _verify
+from boxes.worktree_occ import _budget, _candidate_tree, _git, _rounds, _verify
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
@@ -526,7 +526,7 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
 
 
 class JoinRecoveryExam(LeaseKernelBase):
-    def test_recast_requires_contiguous_failed_reverification_of_the_recovery_source(self):
+    def test_recast_audits_rejections_before_and_after_stable_reset(self):
         ticket, = self.submit("recover", spec("one")).tickets
         args = self.repo, ticket.run_id, "one"
         with self.verifier(return_value=1):
@@ -545,26 +545,48 @@ class JoinRecoveryExam(LeaseKernelBase):
         item["generation"] += 1
         failed = dict(round_id="r3", dispatch_kind="reverify", generation=item["generation"], lease_id="verify",
                       spec=item["spec"], spec_version=item["spec_version"], state="finished", ended_at="stopped",
-                      turn=dict(ok=True, worker_state="completed"), ok=False, staged=False, fence_ok=False,
+                      turn=_rounds._turn_data(TurnResult(True, 0, worker_state="completed")),
+                      ok=False, staged=False, fence_ok=False, delta_commits=[],
                       reason="GIT_FENCE_DENY", failure=denied, base_sha=item["base_sha"], expected_head_sha=head,
                       head_sha=head, pinned_oid=head, candidate_round_id=source["round_id"])
         item["rounds"].append(failed)
         ref = _git.imported_ref(ticket.run_id, "one")
+        # The stable reset consumes generation 4. The next manual dispatch consumes 5 without starting.
+        item.update(generation=5, head_sha=item["base_sha"], recast_after_round_id="r3",
+                    recasts=[dict(previous_head_sha=head, previous_head_source="ledger")])
+        metrics = dict(authorized_attempt_ids=[], started_attempt_ids=[], unknown_attempt_ids=[])
+        turn = _rounds._turn_data(TurnResult(False, 1, reason="WORKER_GIT_DENY", metrics=metrics))
+        rejected = dict(round_id="r4", dispatch_kind="worker", generation=5, lease_id="dispatch",
+                        spec=item["spec"], spec_version=item["spec_version"], state="finished", ended_at="stopped",
+                        turn=turn, ok=False, staged=False, fence_ok=None, delta_commits=[], reason=turn["reason"],
+                        runner_authority=replay["runner_authority"], attempt_states={}, attempt_state="rejected",
+                        attempt_no=2, base_sha=item["base_sha"], expected_head_sha=item["base_sha"],
+                        head_sha=item["base_sha"])
+        item["rounds"].append(rejected)
         for record, changes in (
                 (source, dict(candidate_delta={})), (replay, dict(candidate_delta={})),
                 (item["recovery"], dict(lease_id="foreign")), (item["recovery"], dict(state="ACTIVE")),
                 (failed, dict(generation=4)), (failed, dict(candidate_round_id="r2")),
                 (failed, dict(pinned_oid=replay["pinned_oid"])), (failed, dict(failure={})),
                 (failed, dict(turn={})), (failed, dict(spec_version=2)), (failed, dict(fence_ok=True)),
-                (failed, dict(dynamic_read_pins=[])), (item, dict(generation=4))):
+                (failed, dict(dynamic_read_pins=[])), (item, dict(generation=4)), (item, dict(generation=6)),
+                (item, dict(recast_after_round_id="r4")), (item, dict(recasts=[])),
+                (rejected, dict(generation=4)), (rejected, dict(lease_id="verify")),
+                (rejected, dict(base_sha=head)), (rejected, dict(expected_head_sha=head)),
+                (rejected, dict(head_sha=head)), (rejected, dict(pinned_oid=head, candidate_round_id="r1")),
+                (rejected, dict(spec=dict(item["spec"], intent="changed"))), (rejected, dict(candidate_delta={})),
+                (rejected, dict(attempt_states={"worker": "unused"})), (rejected, dict(attempt_no=3)),
+                (turn, dict(started_attempt_ids=["worker"])), (turn, dict(start_unknown=True)),
+                (turn["metrics"], dict(turn_started=True)),
+                (turn, dict(turn_id="active")), (turn["metrics"], dict(authorized_attempt_ids=["worker"])),
+                (turn["metrics"], dict(started_attempt_ids=["worker"])),
+                (turn["metrics"], dict(unknown_attempt_ids=["worker"]))):
             with self.subTest(changes=changes), patch.dict(record, changes):
                 state.save_run(run)
                 with self.assertRaises(BbxError):
                     self.engine.recast_slice(*args)
                 self.assertEqual(state.run(ticket.run_id), run)
                 self.assertEqual(_git.ref_oid(self.repo, ref), replay["pinned_oid"])
-        item.update(generation=4, head_sha=item["base_sha"], recast_after_round_id="r3",
-                    recasts=[dict(previous_head_sha=head, previous_head_source="ledger")])
         state.save_run(run)
         self.check_error("REBASE_INTERRUPTED", self.engine.run_slice, *args, rebase_target=True)
         reset = self.engine.recast_slice(*args)

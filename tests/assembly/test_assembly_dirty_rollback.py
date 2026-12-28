@@ -774,7 +774,7 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
             slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true", **fields)])
         return current, child
 
-    def test_stable_reverify_after_interrupted_recovery_rebase_allows_only_withdrawal(self):
+    def test_stable_rejections_after_interrupted_recovery_rebase_allow_only_withdrawal(self):
         current, branch, child = self.recovery_branch()
         stable, = STABLE_RELEASES
         occ = self.runtime.occ
@@ -789,7 +789,8 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         with patch.object(_verify, "verify", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             occ.run_slice(self.repo, rid, "one", rebase_target=True)
         before = occ.status(self.repo, rid)["run"]["slices"]["one"]
-        imported = _git.ref_oid(self.repo, _git.imported_ref(rid, "one"))
+        ref = _git.imported_ref(rid, "one")
+        imported = _git.ref_oid(self.repo, ref)
         self.assertEqual(imported, before["rounds"][-1]["pinned_oid"])
         self.assertNotEqual(imported, first["pinned_oid"])
         self.publish("--rollback", stable)
@@ -798,8 +799,23 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
             self.assertEqual(denied["reason"], "GIT_FENCE_DENY")
             self.assertEqual(denied["generation"], before["generation"] + step)
             self.assertEqual(denied["pinned_oid"], first["pinned_oid"])
+        patch_scope = dict(scope=dict(allowed=["one"], protected=["one"]))
+        updated = self.cli("update-spec", rid, "one", "--patch", json.dumps(patch_scope))
+        protected = self.cli("reverify", rid, "one", error=True)
+        self.assertEqual(protected["reason"], "PROTECTED_PATH")
+        self.assertEqual(protected["spec_version"], updated["spec_version"])
+        self.assertEqual(protected["pinned_oid"], first["pinned_oid"])
+        self.assertEqual(protected["generation"], denied["generation"] + 1)
+        rejected = self.cli("run", rid, "one", error=True)
+        self.assertEqual(rejected["reason"], "WORKER_GIT_DENY")
+        self.assertEqual(rejected["generation"], protected["generation"] + 1)
+        self.assertEqual(rejected["attempt_states"], {})
+        self.assertFalse(rejected["turn"]["started_attempt_ids"])
+        self.assertFalse(Path(before["wt_real"]).exists())
         self.publish("--target-sha", current)
         failed = self.cli("status", rid)["run"]["slices"]["one"]
+        self.assertEqual(failed["attempts_used"], before["attempts_used"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), imported)
         self.assertEqual(self.cli("run", rid, "one", "--continue", error=True)["code"], "REBASE_INTERRUPTED")
         reset = self.cli("recast", rid, "one")
         self.assertEqual(reset["abandoned_imported_oid"], imported)
@@ -811,6 +827,13 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertEqual(after["recovery"], before["recovery"])
         self.assertEqual(after["attempts_used"], before["attempts_used"])
         self.assertEqual(self.cli("reverify", rid, "one", error=True)["code"], "NO_COMPLETED_CANDIDATE")
+        tip = self.submit_and_wait(branch, "done", "true")["landed_oid"]
+        review_for_merge(self, self.repo, branch, tip)
+        self.local("merge-main", str(self.repo), branch, tip)
+        self.assertEqual(_git.ref_oid(self.repo, ref), imported)
+        collected = self.local("gc", str(self.repo), "--apply")
+        self.assertIn(ref, collected["removed_refs"], collected)
+        self.assertIsNone(_git.ref_oid(self.repo, ref))
 
     def test_stable_reverify_charges_interrupted_context_export_once(self):
         current, _ = self.interrupted_batch()

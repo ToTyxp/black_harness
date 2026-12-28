@@ -50,24 +50,55 @@ def _require_advance(base, target):
         raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
 
 
-def _failed_reverify(row, pending, original, previous, item):
-    head = pending["old_head_sha"]
-    failure = row.get("failure")
-    version = row.get("spec_version")
-    if (type(version) is not int or not previous["spec_version"] <= version <= item["spec_version"]
-            or version == previous["spec_version"] and row["spec"] != previous["spec"]
-            or version == item["spec_version"] and row["spec"] != item["spec"]):
+def _rebase_end(item, pending):
+    """The frozen generation starts with a contiguous sequence of replay attempts."""
+    rounds = item["rounds"]
+    start = next((i for i, row in enumerate(rounds) if row["generation"] >= pending["generation"]), len(rounds))
+    end = start
+    while end < len(rounds) and _stage.matches_rebase_round(pending, rounds[end]):
+        row = rounds[end]
+        if ("dynamic_read_pins" not in row or row["round_id"] != f"r{end + 1}"
+                or type(row["generation"]) is not int or type(row["spec_version"]) is not int):
+            break
+        end += 1
+    if end == start:
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    return end
+
+
+def _spec_follows(previous, row):
+    version = row["spec_version"]
+    return (type(version) is int and version >= previous["spec_version"]
+            and row["spec"]["instance_id"] == previous["spec"]["instance_id"]
+            and (version > previous["spec_version"] or row["spec"] == previous["spec"]))
+
+
+def _rejected_round(row, base, head, source_id, used):
+    """Stable dispatch records runner authority before it can authorize a worker."""
+    turn = row["turn"]
+    if (row["state"] != "finished" or not row["ended_at"] or "owner_pid" in row
+            or row["ok"] is not False or row["staged"] is not False or not row["reason"]
+            or row["base_sha"] != base or row["expected_head_sha"] != head or row["head_sha"] != head
+            or row["delta_commits"] != [] or row.keys() & {
+                "dynamic_read_pins", "context_attempt_states", "context_rounds", "candidate_delta",
+                "full_commits", "verify", "local_verify", "join_verify"}
+            or not isinstance(turn["metrics"], dict) or leases.result_unknown(turn)
+            or turn["deliverables"] != [] or turn["started_attempt_ids"] != []
+            or turn["pool_instance_id"] is not None or turn["turn_id"] is not None):
         return False
-    return (row["dispatch_kind"] == "reverify" and row["state"] == "finished"
-            and row.get("ended_at") and "owner_pid" not in row and row.get("lease_id")
-            and "dynamic_read_pins" not in row and "runner_authority" not in row and "candidate_delta" not in row
-            and row["turn"]["ok"] is True and row["turn"]["worker_state"] == "completed"
-            and row.get("ok") is False and row.get("fence_ok") is False and row.get("staged") is False
-            and isinstance(failure, dict) and failure.get("phase") == "audit"
-            and failure.get("code") == row.get("reason") == "GIT_FENCE_DENY"
-            and row["base_sha"] == pending["old_base_sha"] and row["expected_head_sha"] == head
-            and row.get("head_sha") == row.get("pinned_oid") == head
-            and row.get("candidate_round_id") == original["round_id"])
+    if row["dispatch_kind"] == "reverify":
+        failure = row["failure"]
+        return (head != base and row["pinned_oid"] == head and row["candidate_round_id"] == source_id
+                and row["fence_ok"] is False and failure["phase"] == "audit" and failure["code"] == row["reason"]
+                and not row.keys() & {"runner_authority", "attempt_states", "attempt_state", "budget"}
+                and row["lease_id"] and turn["ok"] is True and turn["worker_state"] == "completed"
+                and turn["metrics"] == {})
+    return (row["dispatch_kind"] == "worker" and "pinned_oid" not in row and "candidate_round_id" not in row
+            and row["fence_ok"] is None and row["attempt_state"] == "rejected" and row["attempt_states"] == {}
+            and row["attempt_no"] == used + 1 and turn["ok"] is False and turn["worker_state"] is None
+            and turn["reason"] == row["reason"] and not turn["metrics"].get("turn_started")
+            and all(turn["metrics"][key] == [] for key in (
+                "authorized_attempt_ids", "started_attempt_ids", "unknown_attempt_ids")))
 
 
 def _recovery_matches(run, item, pending):
@@ -85,55 +116,67 @@ def _recovery_matches(run, item, pending):
             and first["budget"]["attempt_id"] == recovery["attempt_id"])
 
 
-def _matches_recasts(item, pending, generation):
-    count = item["generation"] - generation
-    head, base = pending["old_head_sha"], pending["old_base_sha"]
-    if not count:
-        return item["head_sha"] == head
+def _matches_recasts(item, pending, count, last_reset):
     history = item.get("recasts", ())
-    if (not 0 < count <= len(history) or item["head_sha"] != base
-            or item.get("recast_after_round_id") != item["rounds"][-1]["round_id"]):
+    if not count:
+        return item["head_sha"] == pending["old_head_sha"]
+    if count > len(history) or item["recast_after_round_id"] != last_reset:
         return False
+    head, base = pending["old_head_sha"], pending["old_base_sha"]
     for entry in history[-count:]:
         if entry["previous_head_sha"] != head or entry["previous_head_source"] not in ("ledger", "imported_ref"):
             return False
         head = base
-    return True
+    return item["head_sha"] == head
+
+
+def _matches_history(run, item, pending, end, source_id):
+    rounds = item["rounds"]
+    base, head = pending["old_base_sha"], pending["old_head_sha"]
+    # Only manual ticket recovery advances once per dispatch. Other gaps require recast receipts.
+    step = int("request" in run)
+    if step and end < len(rounds) and not _recovery_matches(run, item, pending):
+        return False
+    previous = rounds[end - 1]
+    seen = {row.get("lease_id") for row in rounds[:end]}
+    count, last_reset = 0, None
+    for number, row in enumerate(rounds[end:], end + 1):
+        if (row["round_id"] != f"r{number}" or type(row["generation"]) is not int
+                or not _spec_follows(previous, row) or "lease_id" in row and row["lease_id"] in seen):
+            return False
+        gap = row["generation"] - previous["generation"] - step
+        if gap < 0:
+            return False
+        if gap:
+            head = base
+            count += gap
+            last_reset = previous["round_id"]
+        if not _rejected_round(row, base, head, source_id, item["attempts_used"]):
+            return False
+        seen.add(row.get("lease_id"))
+        previous = row
+    remaining = item["generation"] - previous["generation"]
+    return (remaining >= 0 and _spec_follows(previous, item)
+            and _matches_recasts(item, pending, count + remaining, previous["round_id"] if remaining else last_reset))
 
 
 def _retirement_matches(repo, run, item, pending):
     """Account for each generation after the frozen replay, exclusively for withdrawal."""
-    rounds = item["rounds"]
-    end = len(rounds)
-    while end and rounds[end - 1]["dispatch_kind"] == "reverify":
-        end -= 1
-    if not end or not _stage.matches_rebase_round(pending, rounds[end - 1]):
-        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    end = _rebase_end(item, pending)
     generation = pending["generation"]
     base, head = pending["old_base_sha"], pending["old_head_sha"]
     if pending["old_staged_oid"]:
-        return generation == item["generation"] and head == item["head_sha"] and end == len(rounds)
-    if head == base:
-        return end == len(rounds) and _matches_recasts(item, pending, generation)
-
-    original = candidate.exporter(item, _source(item, base, head))
-    if (original.get("fence_ok") is not True or original["state"] != "finished"
-            or type(original.get("generation")) is not int or not 0 < original["generation"] < generation
-            or original.get("head_sha") != head or original.get("full_commits") != [head]):
-        return False
-    candidate.audit_export_retirement(repo, run, item, original)
-    if end < len(rounds) and "request" in run and not _recovery_matches(run, item, pending):
-        return False
-    previous = rounds[end - 1]
-    for number, row in enumerate(rounds[end:], end + 1):
-        # Only manual recovery of a submitted ticket increments the stable writer's generation.
-        generation += int("request" in run)
-        if (row["round_id"] != f"r{number}" or type(row.get("generation")) is not int
-                or row["generation"] != generation or row.get("lease_id") == previous.get("lease_id")
-                or not _failed_reverify(row, pending, original, previous, item)):
+        return generation == item["generation"] and head == item["head_sha"] and end == len(item["rounds"])
+    source_id = None
+    if head != base:
+        original = candidate.exporter(item, _source(item, base, head))
+        if (original.get("fence_ok") is not True or original["state"] != "finished"
+                or type(original.get("generation")) is not int or not 0 < original["generation"] < generation
+                or original.get("head_sha") != head or original.get("full_commits") != [head]):
             return False
-        previous = row
-    return _matches_recasts(item, pending, generation)
+        candidate.audit_export_retirement(repo, run, item, original)
+        source_id = original["round_id"]
+    return _matches_history(run, item, pending, end, source_id)
 
 
 def _matches_source(repo, run, item, pending, discard):
