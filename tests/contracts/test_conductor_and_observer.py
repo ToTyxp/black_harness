@@ -301,6 +301,15 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("`git merge --no-edit <base>`", squad)
         self.assertIn("`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态", workflows)
 
+        deputy = self._read("agents/bbx-deputy-lead.md")
+        self.assertIn("勿硬压入平铺切片", gemini)
+        self.assertIn("勿硬压入平铺波次", codex)
+        self.assertIn("同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema", squad)
+        self.assertIn("保留终验前 `shrink` 可退租性", squad)
+        self.assertIn("既有 0 字节空文件", squad)
+        self.assertIn("严禁在宿主 Shell 裸跑", deputy)
+        self.assertIn("既有 0 字节空文件", deputy)
+
         self.assertIn("--sandbox readonly", skill)
         self.assertIn("PLAN_AUDIT_PROMPT.md", skill)
         self.assertIn("本次审阅焦点", skill)

@@ -39,7 +39,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 3. **LPT 配平**。按估计耗时配平各批，把最重切片放在 `slices[0]`。
 4. **Reduce 整合**。`bbx_wait` 核对切片 `local_verify` 与合流 `join_verify` 后确认吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，薄接线提交后在受管 `child_wt` 复跑冻结的 `gate`，核对当前 `HEAD`。薄接线最多 1 轮返工，超出后派工兵。`bbx_run` 设 `rebase_target=true` 和 `auto_stage=true`，干净且非空的变基直接重铸复验，仅同权限普通 UTF-8 文本冲突交工兵。`REBASE_NON_TEXT_CONFLICT` 或 `API_PIN_DRIFT` 升级后核对冲突与读集，禁止盲重派。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，始终遵守 `protect` 与 §4 的审查修复上限。
 
-工兵用 `need_context` 在同租约同会话补读，不扣返工次数。实际读集另记 `dynamic_read_pins`。已知精确改动可传非空 `slices[].edits` 跳过工兵，操作见[手册](../rules/WORKFLOWS.md#bbx_submit-登记与隔离派工)。
+工兵用 `need_context` 同租约补读，不扣返工次数，实际读集另记 `dynamic_read_pins`。已知精确改动可传非空 `slices[].edits` 跳过工兵，见[手册](../rules/WORKFLOWS.md#bbx_submit-登记与隔离派工)。既有 0 字节空文件直接由队长在 `child_wt` 薄接线提交，勿派工兵升级。
 
 多片 MCP 派工传扁平 `slices` 数组，各片填 `slice_id` 和 `scope.allowed`。队长使用 CLI 时用单条命令内联 `--slices` JSON，供宿主检查载荷。
 
@@ -50,9 +50,9 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 - 允许的切片 `intent`（说明多片分工或波次边界，跨片对齐时可附最小冻结接缝清单，禁贴对话流水）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
 - 禁止的 `intent`（复读计划与规则）：`"intent": "按计划改 6 个文件，注意不要触碰禁用词正则并保证单测全绿"`
 
-常规派工只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`。仅恢复时查[手册](../rules/WORKFLOWS.md)。
+常规派工只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`；单波超单批上限或含独立聚焦门禁的重子块时，同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema 评估委派，勿硬压单片。仅恢复时查[手册](../rules/WORKFLOWS.md)。
 
-优先用 `call_mcp_tool`。宿主未开放 MCP 时用 `run_command` 直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`，禁止前置 `cd`。普通 Shell 仅限只读检查、Git 与 `child_wt` 内薄文件操作。跨工作树用 `cd "<路径>" && ...` 或 `git -C`，严禁在宿主裸跑 `python3`、`make` 等测试构建程序。
+优先用 `call_mcp_tool`；无 MCP 时直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`（禁前置 `cd`）。普通 Shell 限只读检查、Git 与 `child_wt` 薄操作，须前置 `cd "<child_wt>" && ...` 或 `git -C "<路径>"`，严禁宿主裸跑 `python3`/`make`。
 
 派工前核对写集、状态归属与本分支修复记录。仅当改动限于单个叶函数、不新增镜像、别名或侧表、首次修该接缝且热点复杂度不恶化时允许局部修补。盒内重复逻辑合片提取，跨层补丁或重复修补升级为单盒内聚重铸。窄写集迫使结构失真时，要求工兵停手，以 `blocked` 交卷，在 `summary` 开头写 `SCOPE_BLOCKED:` 并列出受限路径与根因。队长核实后重划写集，禁止原样重派。
 
@@ -60,7 +60,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ### 动态委派 AGY 副队长与终验前工作窃取
 
-树干或 Plan 子分支有快慢双速或可退租独立子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥的 `allow`、`goal` 和冻结含 仓库快速检查加聚焦子系统单测的 `gate`。父支不得写入已租出的 `X`。仅用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"`，Prompt 首行原样传回执的 `lock_header`。每次按子块重量选模，常规清晰选 `Model="flash"`，重型或高耦合选 `Model="inherit"`。副队长不得再委派。
+树干或 Plan 子支有快慢双速或可退租子块时，用 `bbx_delegate --action open` 指定本支、`deputy_id`、互斥 `allow`、`goal` 与含快速检查和聚焦单测的 `gate`。父支禁写已租 `X`。重子块按独立模块拆单测，保留终验前 `shrink` 可退租性。用 `invoke_subagent` 唤起 `TypeName="bbx-deputy-lead"` 并原样传 `lock_header`，常规选 `Model="flash"`、重型选 `Model="inherit"`。副队长禁再委派。
 
 自有切片全部吸纳后、分支终验前，立即用 `send_message` 询问在途副队长能否用 `shrink` 退租未开工的独立子块。仅在收窄成功后接盘退租部分并行派工，不提前跑总门禁。
 
