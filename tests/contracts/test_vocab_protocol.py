@@ -15,6 +15,7 @@ class ProtocolTests(unittest.TestCase):
             "TURN_TIMEOUT_EXIT_CODE": 124,
             "TEMP_FAILURE_EXIT_CODE": 75,
             "APPROVAL_POLICY_FILENAME": "approval_policy.json",
+            "WORKER_CWD_DIR": ".worker-cwd",
             "POLICY_LOCK_FILE": ".policy.lock",
             "RUN_LOCKS_SUBDIR": "runs",
             "SLICE_LOCKS_SUBDIR": "slices",

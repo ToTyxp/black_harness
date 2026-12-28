@@ -278,7 +278,10 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
     def test_rotated_pool_rejects_resume_before_start_and_can_fence_child(self):
         self._interrupt_context(rotate=True)
 
-    def _interrupt_context(self, *, rotate):
+    def test_rotated_pool_fences_settled_child_after_result_save(self):
+        self._interrupt_context(rotate=True, settled=True)
+
+    def _interrupt_context(self, *, rotate, settled=False):
         dispatch = self.runner.run_turn
         responses = []
 
@@ -291,16 +294,51 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
             if rotate:
                 self.assertTrue(self.runner.drain_pool(5))
                 responses.append(dispatch(request, request_id=request_id))
+                if settled:
+                    return responses[-1]
             raise KeyboardInterrupt
 
+        save = self.engine._rounds._save
+
+        def interrupt_finish(*args, finished, **kwargs):
+            if finished:
+                raise KeyboardInterrupt
+            save(*args, finished=finished, **kwargs)
+
         key = self.ticket.lease_id
-        with patch.object(self.runner, "run_turn", interrupt), self.assertRaises(KeyboardInterrupt):
+        with (patch.object(self.runner, "run_turn", interrupt),
+              patch.object(self.engine._rounds, "_save", interrupt_finish), self.assertRaises(KeyboardInterrupt)):
             self.job(key)
         if rotate:
             self.assertEqual(responses[-1].reason, "POOL_BINDING_MISMATCH")
             self.assertFalse(responses[-1].start_unknown)
         self.assertFalse(self.log("thread/resume"))
         self.assertEqual(len(self.log("turn/start")), 1)
+        if settled:
+            item = self.item()
+            attempt, = item["rounds"]
+            child = self.ticket.attempt_id + ":ctx1"
+            self.assertEqual(item["lease"]["state"], "UNKNOWN")
+            self.assertEqual(attempt["turn"]["reason"], "POOL_BINDING_MISMATCH")
+            self.assertEqual(attempt["attempt_states"][child], "unused")
+            self.assertEqual(item["attempts_used"], 1)
+
+            def incomplete(binding):
+                if binding["attempt_id"] == child:
+                    return self.runtime.confirm_stopped(binding)
+                return None
+
+            def mismatched(binding):
+                proof = self.runtime.confirm_stopped(binding)
+                if binding["attempt_id"] == child:
+                    return replace(proof, unstarted=replace(proof.unstarted, generation=self.ticket.generation + 1))
+                return proof
+
+            self.assertEqual(self.abort(key, incomplete)["state"], "UNKNOWN")
+            self.assertEqual(self.abort(key, mismatched)["state"], "UNKNOWN")
+            self.assertEqual(self.item()["attempts_used"], 1)
+            self.engine.settle_context_leases(self.runtime.confirm_stopped)
+            self.assertEqual(self.item()["lease"]["state"], "ABORTED")
         row = self.abort(key, self.runtime.confirm_stopped)
         self.assertEqual(row["state"], "ABORTED", row)
         self.assertEqual(row["pool_instance_id"], responses[0].pool_instance_id)

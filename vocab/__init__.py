@@ -41,6 +41,7 @@ from .protocol import (
     SLICE_LOCKS_SUBDIR,
     TEMP_FAILURE_EXIT_CODE,
     TURN_TIMEOUT_EXIT_CODE,
+    WORKER_CWD_DIR,
 )
 
 __all__ = [
@@ -61,6 +62,7 @@ __all__ = [
     "SLICE_LOCKS_SUBDIR",
     "TEMP_FAILURE_EXIT_CODE",
     "TURN_TIMEOUT_EXIT_CODE",
+    "WORKER_CWD_DIR",
     "BbxError",
     "BranchRef",
     "CHILD_WORKTREES_DIR",

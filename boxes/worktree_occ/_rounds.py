@@ -131,7 +131,7 @@ class SliceRounds:
         return resume, work_findings
 
     def _start(self, request: RoundRequest, run, *, resume):
-        repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
+        repo, state, sid = request.repo, request.state, request.sid
         reverify, work_retry = request.reverify, request.work_retry
         item = item_for(run, sid)
         rebasing = request.rebase_target or bool(request.continuation and item["pending_rebase"])
@@ -146,10 +146,9 @@ class SliceRounds:
             raise BbxError("round", "ROUND_INTERRUPTED", previous["round_id"])
         if interrupted:
             self._recover(repo, state, run, item, previous)
-            run = state.run(run_id)
-            item = item_for(run, sid)
             previous = latest(item)
-        rebase = _rebase.prepare(repo, run, item) if rebasing else {}
+        snapshot = None if reverify else _landing._check_instance(state, run["target_ref"], run["instance_id"])
+        rebase = _rebase.prepare(repo, run, item, snapshot) if rebasing else {}
         resume, work_findings = self._resume(item, previous, work_retry, resume)
         base = item["pending_rebase"]["target_tip"] if rebasing else slice_base(run, item)
         if reverify and not self._candidate(item, base):
@@ -171,7 +170,7 @@ class SliceRounds:
         if "recovery" in item and not rebasing:
             item["generation"] += 1
         attempt["runner_authority"] = runner_authority_for(self.config_dir)
-        self._authorize(request, run, item, attempt, number, rebase)
+        self._authorize(request, run, item, attempt, number, rebase, snapshot)
         attempt["started_at"] = _records.utc_now()
         attempt["owner_pid"] = os.getpid()
         item["rounds"].append(attempt)
@@ -195,11 +194,10 @@ class SliceRounds:
             raise
 
     @staticmethod
-    def _authorize(request, run, item, attempt, number, rebase):
+    def _authorize(request, run, item, attempt, number, rebase, snapshot):
         state, run_id, sid, reverify = request.state, request.run_id, request.sid, request.reverify
         if not reverify:
             policy = _worker_policy(request, run, item)
-            snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
             deterministic = "replay_tree" in attempt or "edits" in attempt["spec"] and not rebase
             budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts,
                                       snapshot.contract, deterministic=deterministic)
@@ -313,7 +311,7 @@ class SliceRounds:
                 leases.finish(item, attempt)
         return row
 
-    def _save(self, state, run_id, sid, attempt, *, finished, prior_turn=None, recovering=False):
+    def _save(self, state, run_id, sid, attempt, *, finished, prior_turn=None):
         """Reload and compare the active round inside the caller's slice transaction."""
         run = state.run(run_id)
         _records.require_active_branch(state, run["target_ref"], run=run)
@@ -322,7 +320,10 @@ class SliceRounds:
         if (not previous or previous["round_id"] != attempt["round_id"] or previous["state"] != "started"
                 or previous.get("owner_pid") != attempt.get("owner_pid")):
             raise BbxError("round", "ROUND_CONFLICT", sid)
-        row = self._save_lease(state, run, item, previous, attempt, finished, prior_turn)
+        self._persist_round(state, run, item, attempt, finished=finished, prior_turn=prior_turn)
+
+    def _persist_round(self, state, run, item, attempt, *, finished, prior_turn=None, recovering=False):
+        row = self._save_lease(state, run, item, latest(item), attempt, finished, prior_turn)
         _budget.update_usage(item, attempt)
         item["rounds"][-1] = attempt
         if finished:
@@ -355,7 +356,9 @@ class SliceRounds:
                 recovered.update(self._audit(repo, run, item, previous))
         except BbxError as exc:
             recovered["recovery_error"] = exc.to_payload()
-        self._save(state, run["run_id"], item["slice_id"], recovered, finished=True, recovering=True)
+        # The slice transaction still owns the snapshot prepared for manual dispatch.
+        # Commit checkout retirement and recovery together, even if the next start fails.
+        self._persist_round(state, run, item, recovered, finished=True, recovering=True)
 
     def run(self, request: RoundRequest):
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid

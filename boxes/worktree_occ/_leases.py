@@ -77,19 +77,23 @@ def _unstarted_identity(attempt, row):
         return None
     states = attempt["attempt_states"]
     *previous, key = _budget.authorizations(attempt)
+    settled_child = (row["attempt_id"] in previous and attempt.get("context_rounds")
+                     and states.get(key) == "unused")
     if (any(states.get(identity) != "started" for identity in previous)
-            or states.get(key) not in ("authorized", "unknown")):
+            or not settled_child and states.get(key) not in ("authorized", "unknown")):
         return None
     return AttemptIdentity(row["request_id"], key, row["lease_id"], row["generation"])
 
 
-def _refund_unstarted(item, row, proof):
+def _settle_unstarted(item, row, proof):
     attempt = latest(item)
     identity = _unstarted_identity(attempt, row)
     if not identity or not proof.proves_unstarted(identity):
         return False
-    attempt["attempt_states"][identity.attempt_id] = "unused"
-    _budget.update_usage(item, attempt)
+    # A continuation can already be settled when the host loses the terminal save.
+    if attempt["attempt_states"][identity.attempt_id] != "unused":
+        attempt["attempt_states"][identity.attempt_id] = "unused"
+        _budget.update_usage(item, attempt)
     return True
 
 
@@ -421,8 +425,9 @@ class LeaseKernel(WorkerCamp):
             run, item, current = _load(state, run_id, sid, lease_id)
             if current != row:
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
-            if proof.reason == "not_started" or proof.unstarted is not None:
-                if not _refund_unstarted(item, current, proof):
+            if (proof.reason == "not_started" or proof.unstarted is not None
+                    or prior and attempt["attempt_states"].get(binding["attempt_id"]) == "unused"):
+                if not _settle_unstarted(item, current, proof):
                     return {"ok": False, **current}
             if not prior or proof.reason != "not_started":
                 leases.bind(current, proof.pool_instance_id, proof.thread_id, proof.turn_id)

@@ -96,8 +96,7 @@ def update_spec(config, state, run, item, value):
         for attempt in item["rounds"]:
             if not attempt.get("pinned_oid") or not publication_pending(run, item, attempt):
                 continue
-            if (attempt["dispatch_kind"] == "reverify" and "runner_authority" not in attempt
-                    and "dynamic_read_pins" not in attempt):
+            if candidate.legacy_reverify(attempt):
                 # Stable reverify has no dispatch. Its exporter owns this same HEAD.
                 owner = candidate.legacy_exporter(item, attempt)
                 if not owner or attempt["state"] != "finished" or not publication_pending(run, item, owner):

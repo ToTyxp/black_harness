@@ -12,6 +12,35 @@ from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
+    def test_stable_reverify_cannot_withdraw_a_damaged_pure_git_export(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={
+            "edits": [dict(op="create", path="src/one", new="first")]})
+        engine.run_slice(self.repo, "batch", "one")
+        staged = engine.reverify_slice(self.repo, "batch", "one", auto_stage=True)
+        state = self.repo_state
+        run = state.run("batch")
+        worker, verified = run["slices"]["one"]["rounds"]
+        del verified["dynamic_read_pins"]
+        authority = verified.pop("runner_authority")
+        for row, changes, code in (
+                (verified, dict(runner_authority=authority), "STAGED_CHAIN_MISMATCH"),
+                (worker, dict(candidate_delta={}), "GIT_FENCE_DENY"),
+                (worker, dict(base_sha=staged["staged_oid"]), "GIT_FENCE_DENY"),
+                (worker, dict(pinned_oid=self.base), "GIT_FENCE_DENY")):
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                state.save_run(run)
+                with self.assertRaises(BbxError) as denied:
+                    engine.recast_slice(self.repo, "batch", "one")
+                self.assertEqual(denied.exception.code, code)
+                self.assertEqual(state.run("batch"), run)
+                self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
+        state.save_run(run)
+        reset = engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
+        self.assertIsNone(_git.ref_oid(self.repo, staged["staged_ref"]))
+
     def test_published_batch_survives_new_protection_without_replay(self):
         engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "one")

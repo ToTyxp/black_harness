@@ -38,7 +38,7 @@ def check_tree(repo, tip):
         spellings[key] = path
 
 
-def _operations(manifest, scope):
+def _operations(manifest, scope, *, phase="audit"):
     try:
         items = parse_deliverables(manifest)
         if manifest != [asdict(entry) for entry in items]:
@@ -55,7 +55,7 @@ def _operations(manifest, scope):
                 check_path(path, scope)
             except ValueError as exc:
                 code = "PROTECTED_PATH" if str(exc).startswith("Protected path:") else "GIT_FENCE_DENY"
-                raise BbxError("audit", code, str(exc)) from exc
+                raise BbxError(phase, code, str(exc)) from exc
             operations[path] = op
     return operations
 
@@ -120,7 +120,7 @@ def replay_manifest(repo, target, tree, manifest, conflicts, scope):
                 del delta[source], delta[dest]
         result.extend(dict(path=path, op=row["op"], from_path=None) for path, row in delta.items())
         if result:
-            _operations(result, scope)
+            _operations(result, scope, phase="rebase")
         return result
     except ValueError as exc:
         raise BbxError("rebase", "GIT_FENCE_DENY", str(exc)) from exc
@@ -188,10 +188,19 @@ def exporter(item, attempt):
     return original
 
 
+def legacy_reverify(attempt):
+    return (attempt["dispatch_kind"] == "reverify" and "runner_authority" not in attempt
+            and "dynamic_read_pins" not in attempt and "candidate_delta" not in attempt)
+
+
 def legacy_exporter(item, attempt):
-    """A stable export and its reuse must both predate pins and audited deltas."""
+    """Stable reverify has no runner or pins, but can reuse a pure Git export."""
     original = exporter(item, attempt)
-    if any("dynamic_read_pins" in row or "candidate_delta" in row for row in (original, attempt)):
+    if attempt["round_id"] == original["round_id"]:
+        return original if "dynamic_read_pins" not in original and "candidate_delta" not in original else None
+    if (not legacy_reverify(attempt) or original.get("candidate_round_id") != original["round_id"]
+            or original.get("fence_ok") is not True or original["state"] != "finished"
+            or ("dynamic_read_pins" in original) != ("candidate_delta" in original)):
         return None
     return original
 
@@ -229,13 +238,10 @@ def check_origin(repo, run, item, attempt):
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
 
 
-def audit(repo, run, item, attempt):
-    """Validate the persisted OID and original round identity independently of the draft."""
-    check_origin(repo, run, item, attempt)
+def _audit_delta(repo, attempt, original):
     base, tip = attempt["base_sha"], attempt["pinned_oid"]
     scope = attempt["spec"]["scope"]
     try:
-        original = owner(item, attempt)
         delta = _delta(repo, base, tip, original["turn"]["deliverables"], scope)
         if delta != original.get("candidate_delta"):
             raise ValueError("Candidate differs from the frozen delta")
@@ -243,5 +249,28 @@ def audit(repo, run, item, attempt):
         check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
     except ValueError as exc:
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
+    return entries
+
+
+def audit_retirement(repo, run, item, attempt):
+    """Missing pins exclude publication. Withdrawal still checks all available export evidence."""
+    if "dynamic_read_pins" in attempt:
+        audit(repo, run, item, attempt)
+        return
+    check_origin(repo, run, item, attempt)
+    original = legacy_exporter(item, attempt)
+    if original is None:
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    if "candidate_delta" in original:
+        if original["spec"]["scope"] != attempt["spec"]["scope"]:
+            _operations(original["turn"]["deliverables"], original["spec"]["scope"])
+        _audit_delta(repo, attempt, original)
+
+
+def audit(repo, run, item, attempt):
+    """Validate the persisted OID and original round identity independently of the draft."""
+    check_origin(repo, run, item, attempt)
+    tip = attempt["pinned_oid"]
+    entries = _audit_delta(repo, attempt, owner(item, attempt))
     return {"head_sha": tip, "full_commits": [tip], "delta_commits": [] if tip == attempt["expected_head_sha"] else [tip],
             "touched_paths": sorted(path for path, _, _ in entries), "fence_ok": True, "clean": True}

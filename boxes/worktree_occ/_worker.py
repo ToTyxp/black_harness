@@ -5,7 +5,7 @@ import stat
 
 from contracts.policies.model_policy import get_worker_context_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
-from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
+from vocab import BbxError, TEMP_FAILURE_EXIT_CODE, WORKER_CWD_DIR
 
 from . import _budget, _context_pack, _git as g
 from ._spec import spec_fields
@@ -91,7 +91,7 @@ def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, prev
     try:
         if not number:
             prompt = _prompt(repo, state, run, item, attempt, policy)
-        cwd = directory(state.workspace_root / ".worker-cwd", create=True)
+        cwd = directory(state.workspace_root / WORKER_CWD_DIR, create=True)
         if cwd.resolve() != cwd or stat.S_IMODE(cwd.stat().st_mode) != 0o700 or any(cwd.iterdir()):
             raise BbxError("worktree", "WORKER_PATH_DENY", str(cwd))
     except (OSError, ValueError) as exc:

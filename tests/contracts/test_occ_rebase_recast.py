@@ -13,11 +13,50 @@ from boxes.worktree_occ._state import read_json, write_json
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccRecastExam(OccTestBase):
+    def test_mixed_replay_rechecks_clean_rename_before_resolving_text_conflict(self):
+        (self.repo / "src/input").write_text("input")
+        (self.repo / "src/shared").write_text("shared")
+        commit_paths(self.repo, "Inputs", "src")
+        for name, dest, code in (("outside", "outside", "GIT_FENCE_DENY"),
+                                 ("protected", "src/guarded", "PROTECTED_PATH"),
+                                 ("live", "src/new", "GIT_FENCE_DENY")):
+            with self.subTest(dest=dest):
+                worker = Mock(side_effect=lambda request: complete(request, "src/input", "src/shared"))
+                engine = WorktreeOccEngine(worker)
+                engine.branch_configure(self.repo, name, BranchContract(max_attempts=2))
+                run = engine.batch_init(self.repo, branch=name, run_id=name, slices=[dict(
+                    slice_id="one", intent="Modify", verify_cmd="test -f base.txt", context_refs=["base.txt"],
+                    scope=dict(allowed=["src/**"], protected=["src/guarded"]))])["run"]
+                first = self.run_and_stage(engine, "one", run_id=name)
+                before = self.repo_state.run(name)["slices"]["one"]
+                self.assertTrue(first["dynamic_read_pins"])
+                child = Path(run["child_wt"])
+                (child / "src/input").rename(child / dest)
+                (child / "src/shared").write_text("other")
+                commit_paths(child, "Rename and conflict", ".")
+                if name == "live":
+                    engine.branch_configure(self.repo, name, BranchContract(max_attempts=2, protect=(dest,)))
+                with self.assertRaises(BbxError) as conflict:
+                    engine.land_batch(self.repo, name)
+                self.assertEqual(conflict.exception.code, "BATCH_CONFLICT")
+                with self.assertRaises(BbxError) as denied:
+                    engine.run_slice(self.repo, name, "one", rebase_target=True)
+                self.assertEqual(denied.exception.code, code)
+                reset = engine.recast_slice(self.repo, name, "one")
+                self.assertEqual(reset["replay_failure"], dict(denied.exception.to_payload(), target_tip=_git.head(child)))
+                self.assertEqual(reset["old_staged_oid"], first["staged_oid"])
+                self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+                after = self.repo_state.run(name)["slices"]["one"]
+                self.assertEqual(after["rounds"], before["rounds"])
+                self.assertEqual(after["attempts_used"], 1)
+                worker.assert_called_once()
+                engine.settle_context_leases(self.unexpected_worker)
+
     def test_process_exit_before_rebase_publication_is_reconciled_after_retry(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         run = self.init(engine, "one")

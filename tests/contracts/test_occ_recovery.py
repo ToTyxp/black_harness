@@ -13,6 +13,30 @@ from vocab import BbxError
 
 
 class OccRecoveryExam(OccTestBase):
+    def test_interrupted_recovery_retires_physical_binding_before_next_authorization(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "one")
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(self.repo, "batch", "one")
+        state = self.repo_state
+        run = state.run("batch")
+        item = run["slices"]["one"]
+        previous, = item["rounds"]
+        del previous["dynamic_read_pins"], previous["candidate_delta"]
+        item.update(workspace_generation=1, workspace_timing={}, generation=2)
+        state.save_run(run)
+        with patch.object(engine._rounds, "_authorize", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(self.repo, "batch", "one", continue_turn=True, fresh_session=True)
+        recovered = state.run("batch")["slices"]["one"]
+        self.assertEqual(recovered["rounds"][0]["state"], "finished")
+        self.assertIsNone(recovered["workspace_generation"])
+        draft = dict(generation=1, base_sha=item["base_sha"], head_sha=item["head_sha"])
+        self.assertEqual(recovered["retired_workspace"], draft)
+        self.assertTrue(engine.run_slice(self.repo, "batch", "one", continue_turn=True, fresh_session=True)["ok"])
+        after = state.run("batch")["slices"]["one"]
+        self.assertIsNone(after["workspace_generation"])
+        self.assertEqual(after["retired_workspace"], draft)
+
     def test_lost_round_ends_only_after_stop_confirmation(self):
         engine = WorktreeOccEngine(lambda request: TurnResult(False, 75, start_unknown=True))
         self.init(engine, "lost")

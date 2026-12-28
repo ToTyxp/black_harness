@@ -8,7 +8,18 @@ from . import _budget, _candidate_tree as candidate, _git as g, _landing, _stage
 from ._spec import latest, slice_base
 
 
-def _replay(repo, run, item, target, base, source):
+def _replay_target(repo, item, target, attempt, manifest, protect):
+    """Check the clean part of a mixed replay before budgeting any conflict resolution."""
+    base, source = attempt["base_sha"], attempt["pinned_oid"]
+    scope = item["spec"]["scope"]
+    tree, conflicts = _landing._replay(repo, target, base, source, scope, rebase_manifest=manifest)
+    paths = {row["path"] for row in conflicts}
+    deliverables = candidate.replay_manifest(repo, target, tree, manifest, paths, scope)
+    _stage.check_protection(repo, item["slice_id"], target, tree, protect)
+    return tree, conflicts, deliverables
+
+
+def _replay(repo, run, item, target, base, source, protect):
     sid = item["slice_id"]
     result = {}
     if source != base:
@@ -18,14 +29,12 @@ def _replay(repo, run, item, target, base, source):
             raise BbxError("rebase", "CANDIDATE_MISMATCH", sid)
         candidate.audit(repo, run, item, original)
         manifest = candidate.owner(item, original)["turn"]["deliverables"]
-        tree, conflicts = _landing._replay(repo, target, base, source, item["spec"]["scope"],
-                                            rebase_manifest=manifest)
+        tree, conflicts, deliverables = _replay_target(repo, item, target, original, manifest, protect)
         paths = {row["path"] for row in conflicts}
         # Context packing pins only the resolved paths anew against the target.
         result["dynamic_read_pins"] = []
         candidate.inherit_pins(result, original, resolved=paths)
-        result["prior_deliverables"] = candidate.replay_manifest(
-            repo, target, tree, manifest, paths, item["spec"]["scope"])
+        result["prior_deliverables"] = deliverables
         if conflicts:
             result.update(rebase_conflicts=conflicts, conflict_tree=tree)
         else:
@@ -40,15 +49,14 @@ def require_unreplayable(repo, run, item, attempt, snapshot):
     target = g.ref_oid(repo, run["target_ref"])
     if not target:
         raise BbxError("recast", "TARGET_BRANCH_MISSING", run["target_ref"])
+    # Source ownership failures never count as evidence against the target.
+    manifest = candidate.owner(item, attempt)["turn"]["deliverables"]
     try:
         protect = _landing.publication_protection(run, snapshot)
         _stage.check_pins(repo, target, item, attempt)
         _stage.check_protection(repo, sid, base, source, protect)
         if target != base and g.ancestor(repo, base, target):
-            manifest = candidate.owner(item, attempt)["turn"]["deliverables"]
-            tree, conflicts = _landing._replay(repo, target, base, source, attempt["spec"]["scope"],
-                                              rebase_manifest=manifest)
-            _stage.check_protection(repo, sid, target, tree, protect)
+            _, conflicts, _ = _replay_target(repo, item, target, attempt, manifest, protect)
             if conflicts:
                 _budget.check_frozen(run, snapshot.contract)
                 _budget.check_remaining(run, item)
@@ -56,6 +64,7 @@ def require_unreplayable(repo, run, item, attempt, snapshot):
         if (exc.phase, exc.code) not in {
             ("lease", "BRANCH_CONTRACT_CHANGED"), ("lease", "API_PIN_DRIFT"),
             ("audit", "UNSAFE_TREE"),
+            ("rebase", "GIT_FENCE_DENY"), ("rebase", "PROTECTED_PATH"),
             ("land", "EMPTY_DELTA"), ("land", "GIT_FENCE_DENY"), ("rebase", "REBASE_NON_TEXT_CONFLICT"),
             ("context", "CONTEXT_ROUNDS_EXCEEDED"), ("budget", "BUDGET_ATTEMPTS_EXHAUSTED"),
             ("budget", "BUDGET_DEADLINE_EXCEEDED"), ("budget", "BRANCH_BUDGET_CHANGED"),
@@ -86,7 +95,8 @@ def validate_pending(repo, run, item, *, discard=False):
     return target
 
 
-def prepare(repo, run, item):
+def prepare(repo, run, item, snapshot):
+    protect = _landing.publication_protection(run, snapshot)
     base, source = slice_base(run, item), item["head_sha"]
     pending = item["pending_rebase"]
     if pending:
@@ -95,6 +105,7 @@ def prepare(repo, run, item):
         if previous.get("pinned_oid") and previous["base_sha"] == target:
             # A crash after export can reuse even a mixed conflict resolution without another turn.
             candidate.audit(repo, run, item, previous)
+            _stage.check_protection(repo, item["slice_id"], target, previous["pinned_oid"], protect)
             return dict(replay_tree=g.line(repo, "rev-parse", previous["pinned_oid"] + "^{tree}"),
                         prior_deliverables=candidate.owner(item, previous)["turn"]["deliverables"],
                         dynamic_read_pins=list(previous["dynamic_read_pins"]))
@@ -108,7 +119,7 @@ def prepare(repo, run, item):
         item["pending_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
                                       old_staged_oid=staged, archive=None)
         item["generation"] += 1
-    return _replay(repo, run, item, target, base, source)
+    return _replay(repo, run, item, target, base, source, protect)
 
 
 def finish(repo, run, item, attempt):

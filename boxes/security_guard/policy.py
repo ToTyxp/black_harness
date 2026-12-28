@@ -21,7 +21,7 @@ from contracts.primitives.path_rules import (
 from contracts.primitives.runtime_env import (
     expand_host_user as expand_path, resolve_codex_home, resolve_host_home, resolve_pool_socket_path,
 )
-from vocab import APPROVAL_POLICY_FILENAME
+from vocab import APPROVAL_POLICY_FILENAME, WORKER_CWD_DIR
 from vocab.ids import CHILD_WORKTREES_DIR, WORKTREE_ROOT_PREFIX
 
 from .defaults import APPROVAL_POLICY_MAX_BYTES, SLICE_WORKTREE_SCAN_MAX_DEPTH
@@ -337,7 +337,7 @@ def _worker_checkout_denied_paths(repo: str, cwd: str) -> set[str]:
     for root in Path(repo).parent.iterdir():
         if not fold(root.name).startswith(WORKTREE_ROOT_PREFIX):
             continue
-        if Path(cwd) == root / ".worker-cwd":
+        if Path(cwd) == root / WORKER_CWD_DIR:
             # Reserve children even before the first branch checkout exists.
             denied.update(path_forms(str(root / CHILD_WORKTREES_DIR)))
             for entry in root.iterdir():

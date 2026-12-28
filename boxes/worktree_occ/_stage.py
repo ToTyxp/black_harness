@@ -66,12 +66,7 @@ def recast_source(repo, run, item):
         if not rebase or not imported or replacement.get("pinned_oid") != imported:
             raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
         candidate.audit(repo, run, item, replacement)
-    if "dynamic_read_pins" not in attempt:
-        candidate.check_origin(repo, run, item, attempt)
-        if candidate.legacy_exporter(item, attempt) is None:
-            raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
-    else:
-        candidate.audit(repo, run, item, attempt)
+    candidate.audit_retirement(repo, run, item, attempt)
     return attempt
 
 

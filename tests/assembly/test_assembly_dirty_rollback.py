@@ -675,7 +675,45 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
+    def test_forward_recast_withdraws_stable_reverify_of_inline_export(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        branch = "feat/mixed"
+        child = Path(self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")["child_wt"])
+        args = ("mixed", "one")
+        self.runtime.occ.batch_init(self.repo, branch=branch, run_id="mixed", slices=[dict(
+            slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true",
+            edits=[dict(op="create", path="one", new="inline")])])
+        first = self.cli("run", *args)
+        self.assertEqual(first["dynamic_read_pins"], [])
+        self.publish("--rollback", stable)
+        checked = self.cli("reverify", *args, "--auto-stage")
+        self.assertEqual(checked["staged_oid"], first["pinned_oid"])
+        self.assertNotIn("dynamic_read_pins", checked)
+        self.publish("--target-sha", current)
+        self.assertEqual(self.cli("land-batch", "mixed", error=True)["code"], "CANDIDATE_REBUILD_REQUIRED")
+        reset = self.cli("recast", *args)
+        self.assertEqual(reset["old_staged_oid"], first["pinned_oid"])
+        self.assertEqual(reset["old_staged_round_id"], checked["round_id"])
+        self.assertFalse((child / "one").exists())
+        self.cli("run", *args, "--auto-stage")
+        self.cli("land-batch", "mixed")
+        self.assertEqual((child / "one").read_text(), "inline")
+
+    def test_second_rollback_cannot_dispatch_on_interrupted_physical_workspace(self):
+        self._physical_round_trip(interrupted=True)
+
     def test_second_rollback_cannot_dispatch_on_recast_physical_workspace(self):
+        self._physical_round_trip(interrupted=False)
+
+    def _physical_round_trip(self, *, interrupted):
         if not (REPO_ROOT / ".git").exists() or not shutil.which("jj"):
             self.skipTest("Creating a stable physical workspace requires Git history and jj")
         self.paths(self.home)
@@ -691,21 +729,30 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         script = """
 from pathlib import Path
 import sys
-from boxes.worktree_occ import WorktreeOccEngine
+from unittest.mock import patch
+from boxes.worktree_occ import WorktreeOccEngine, _verify
 from contracts.ports.runner_contract import DeliverableItem, TurnResult
 
 def deliver(request):
     (Path(request.cwd) / "one").write_text("original")
     return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem("one", "add"),))
 
-repo, branch = sys.argv[1:]
+repo, branch, interrupted = sys.argv[1:]
 engine = WorktreeOccEngine(deliver)
 engine.batch_init(repo, branch=branch, run_id="physical", slices=[
     dict(slice_id="one", scope={"allowed": ["one"]}, intent="Edit", verify_cmd="true")])
 result = engine.run_slice(repo, "physical", "one")
 assert result["ok"], result
+if interrupted == "True":
+    with patch.object(_verify, "verify", side_effect=KeyboardInterrupt):
+        try:
+            engine.run_slice(repo, "physical", "one")
+        except KeyboardInterrupt:
+            assert engine.status(repo, "physical")["run"]["slices"]["one"]["rounds"][-1]["pinned_oid"]
+        else:
+            raise AssertionError("Expected local verification to be interrupted")
 """
-        proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch],
+        proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch, str(interrupted)],
                               cwd=self.runtime_dir, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         args = ("physical", "one")
@@ -713,21 +760,32 @@ assert result["ok"], result
         draft = Path(before["wt_real"]) / "one"
         self.assertEqual(draft.read_text(), "original")
         self.publish("--target-sha", current)
-        self.cli("recast", *args)
-        update = dict(scope=dict(allowed=["one"], protected=[]), verify_cmd="false",
-                      edits=[dict(op="create", path="one", new="replacement")])
-        self.cli("update-spec", *args, "--patch", json.dumps(update))
-        failed = self.cli("run", *args, error=True)
-        self.assertTrue(failed["fence_ok"])
-        self.assertFalse(failed["verify"]["ok"])
-        self.assertEqual(failed["dynamic_read_pins"], [])
+        if interrupted:
+            self.assertEqual(before["rounds"][-1]["state"], "started")
+            with patch.object(self.runtime.runner, "run_turn", side_effect=lambda req, **kw: complete(req, "one")):
+                resumed = self.local("run", str(self.repo), *args, "--continue", "--fresh-session")
+            self.assertTrue(resumed["ok"])
+            self.assertEqual(resumed["dynamic_read_pins"], [])
+        else:
+            self.cli("recast", *args)
+            update = dict(scope=dict(allowed=["one"], protected=[]), verify_cmd="false",
+                          edits=[dict(op="create", path="one", new="replacement")])
+            self.cli("update-spec", *args, "--patch", json.dumps(update))
+            failed = self.cli("run", *args, error=True)
+            self.assertTrue(failed["fence_ok"])
+            self.assertFalse(failed["verify"]["ok"])
+            self.assertEqual(failed["dynamic_read_pins"], [])
+        retired = self.cli("status", "physical")["run"]["slices"]["one"]
+        self.assertIsNone(retired["workspace_generation"])
+        self.assertEqual(retired["retired_workspace"], {key: before[key] for key in ("generation", "base_sha", "head_sha")})
+        self.assertFalse(retired["staged_oid"])
         self.publish("--rollback", stable)
         denied = self.cli("run", *args, error=True)
         self.assertIn(denied["reason"], ("JJ_FAILED", "WORKER_GIT_DENY"))
         self.assertFalse(denied["turn"]["started_attempt_ids"])
         self.assertFalse(denied["attempt_states"])
         after = self.cli("status", "physical")["run"]["slices"]["one"]
-        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertEqual(after["attempts_used"], retired["attempts_used"])
         self.assertEqual(draft.read_text(), "original")
         self.publish("--target-sha", current)
         tip = self.submit_and_wait(branch, "done", "true")["landed_oid"]

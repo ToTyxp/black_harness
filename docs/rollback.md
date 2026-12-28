@@ -27,13 +27,13 @@
 
 **墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 读取时按白名单验型并剥离退役字段，拒收未知键。合入记录跨代可读，历史审查不作当前授信。
 
-**提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
+**提交与重放**。批次落盘授权首次派发。请求索引写失败报 `lease_index_warning`，原参重放补索引并返回原票，异参报 `REQUEST_CONFLICT`。归档前核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
 
-**回滚阻断**。排空后核验 `<config_dir>/context-leases/` 配置、代次和续读停止证明。变基预登记核对工作区和回合后核销未派发票据。`branch --reset` 在新快照累计被替换实例。清理后凭同分支永久回执及实例、提交匹配的历史核销合入和被替换实例的非活跃记录。`abort` 后可复验的动态读集候选、过期编辑及未完成变基报 `CONTEXT_LEASE_PENDING`，用 `wait`、`land-batch` 或 `recast` [结清](../boxes/conductor/rules/WORKFLOWS.md)。
+**回滚阻断**。排空后核验 `<config_dir>/context-leases/` 配置、代次与逐票停止证明。`unused` 续读尾票仍须证明未启动，前序扣费保留。变基预登记验工作区和回合后核销未派发票据。`branch --reset` 累计被替换实例。清理后凭同支永久回执及实例、提交匹配的历史核销合入和被替换实例的非活跃记录。`abort` 后可复验的动态读集候选、过期编辑及未完成变基报 `CONTEXT_LEASE_PENDING`，用 `wait`、`land-batch` 或 `recast` [结清](../boxes/conductor/rules/WORKFLOWS.md)。
 
-**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。旧 `reverify` 无运行器身份，改编辑时核验原导出回合。旧暂存、中断变基或重铸用 `bbx recast` 保留草稿并撤销。已停未就绪片可直接 `bbx run`。纯 Git 变基用 `--rebase-target` 或 `--continue` 重入。
+**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。稳定版 `reverify` 无运行器身份，改编辑或撤销暂存须验原导出回合，撤销纯 Git 候选还须核对基线、OID 和冻结差异。`bbx recast` 撤销旧暂存、中断变基或重铸，保留草稿。已停未就绪片可直接 `bbx run`。纯 Git 变基用 `--rebase-target` 或 `--continue` 重入。
 
-**虚拟切片**。初始化先执行 `git_fence`，置 `ready=true`，`wt_real` 不建目录。`turn.deliverables` 仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，遇虚拟切片跳过建区，报 `WORKER_GIT_DENY`。纯 Git 重铸清空 `workspace_generation`，再次回滚时旧绑定失效，`attempts_used` 不增，无可写工兵。
+**虚拟切片**。初始化先验 `git_fence`，置 `ready=true`，不建 `wt_real`。`turn.deliverables` 仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，虚拟片跳过建区报 `WORKER_GIT_DENY`。纯 Git 接管清空 `workspace_generation`，退役与恢复同快照落盘。再次回滚无可写工兵，`attempts_used` 不增。
 
 **副手快照**。稳定版按 `.git/bbx/delegation_branches/` 识别保留工作树。父子封存且委派结清后，全量 GC 在 `.git/bbx/archive/delegation_branches/` 为快照建同名硬链接，保留原路径。活动范围查询按设备和 inode 跳过同一快照。同名重开原子替换后，GC 清除失效链接并补齐缺项。
 
@@ -54,9 +54,9 @@
 
 ## 双向脏态验收
 
-运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback`。[tests/assembly/test_assembly_dirty_rollback.py](../tests/assembly/test_assembly_dirty_rollback.py) 遍历稳定名单，每次往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
+运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback` [遍历稳定名单](../tests/assembly/test_assembly_dirty_rollback.py)，往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
 
-- **队长续接**。按规范主工作树路径和实例 ID 锁定单一绑定。主工作树改名会改变绑定键，旧会话不自动迁移。关联工作树与大小写别名共用主键，任一版本首发后另一版须续接同一会话和队长，同一契约版本下拒绝重复首发和会话或层级冲突。
+- **队长续接**。按主工作树规范路径与实例 ID 绑定，改名换键，旧会话不自动迁移。关联工作树与大小写别名共用主键。跨版续接同一会话和队长，同契约版本拒绝重复首发、会话或层级冲突。
 - **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类合成键及 `.keys-v2` 索引。
 - **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。重放 `merge-main` 墓碑并干跑 `bbx gc`。回放钩子仅新增一条响应，核验 `.keys-v2` 与日账本一致。
 - **HEAD 接回**。两版均只写合成幂等键，前滚后重放仍命中原回执。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。
