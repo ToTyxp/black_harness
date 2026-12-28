@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _context_pack, _worker
 from contracts.policies.model_policy import get_worker_context_policy
-from contracts.ports.worktree_contract import BranchContract
+from contracts.ports.worktree_contract import BranchContract, WorkerEvents
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
 from contracts.primitives.batch_edits import BatchEdit, ContextRead
 from tests._support.lease import LeaseKernelBase, spec
@@ -15,6 +15,28 @@ from tests.contracts._occ_test_base import commit_paths, parsed_prompt
 
 
 class ContextExam(LeaseKernelBase):
+    def test_initial_context_failure_settles_only_the_submit_reservation(self):
+        events = []
+
+        def reserve(repo, key):
+            events.append(("reserve", key))
+            return "reserved"
+
+        def finish(repo, result, started, key):
+            events.append((result.reason, key))
+            return "finished"
+
+        self.engine = WorktreeOccEngine(self.unexpected_worker, worker_events=WorkerEvents(reserve, finish))
+        original = dict(spec("one"), context_refs=["base.txt:1-99"])
+        ticket, = self.submit("context", original).tickets
+        result = self.job(ticket.lease_id)
+        self.assertEqual(result["turn"]["preflight_event_id"], "finished")
+        self.assertEqual(result["attempt_states"], {})
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
+        self.assertEqual(self.repo_state.run(ticket.run_id)["slices"]["one"]["attempts_used"], 0)
+        self.assertTrue(self.submit("context", original).replayed)
+        self.assertEqual(events, [("reserve", ticket.attempt_id), ("INVALID_CONTEXT_RANGE", ticket.attempt_id)])
+
     def bind(self, request, turn):
         key = request.budget.attempt_id
         self.assertEqual(self.engine.worker_request_id(request), "context")
@@ -173,6 +195,27 @@ class ContextExam(LeaseKernelBase):
         commit_paths(self.child, "API drift", "src/protected.txt")
         self.check_error("API_PIN_DRIFT", self.engine.land_batch, self.repo, ticket.run_id)
         self.assertFalse((self.child / "src/keep").exists())
+
+    def test_rebase_without_a_candidate_preserves_resumed_session_reads(self):
+        def worker(request):
+            if request.session_id:
+                self.assertEqual(request.session_id, "session")
+                return self.edit_worker(request)
+            return TurnResult(True, 0, worker_state="blocked", session_id="session")
+
+        self.engine = WorktreeOccEngine(worker)
+        self.init(self.engine, "one")
+        first = self.engine.run_slice(self.repo, "batch", "one")
+        self.engine.update_spec(self.repo, "batch", "one", patch={"context_refs": []})
+        (self.child / "base.txt").write_text("changed")
+        commit_paths(self.child, "Change dependency", "base.txt")
+        second = self.engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        self.assertTrue(second["staged"], second)
+        self.assertEqual(second["dynamic_read_pins"], first["dynamic_read_pins"])
+        self.check_error("API_PIN_DRIFT", self.engine.land_batch, self.repo, "batch")
+        self.engine.recast_slice(self.repo, "batch", "one")
+        self.engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse((self.child / "src/one.txt").exists())
 
     def test_abort_requires_stopped_evidence_for_each_context_turn(self):
         def worker(request):

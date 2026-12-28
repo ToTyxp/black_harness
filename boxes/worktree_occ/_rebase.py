@@ -1,6 +1,8 @@
 """Journal target replay until its replacement commit has been persisted and audited."""
 
-from vocab import BbxError
+from pathlib import Path
+
+from vocab import BbxError, parse_commit_oid
 
 from . import _candidate_tree as candidate, _git as g, _landing, _stage
 from ._spec import latest, slice_base
@@ -20,7 +22,8 @@ def _replay(repo, run, item, target, base, source):
                                             rebase_manifest=manifest)
         paths = {row["path"] for row in conflicts}
         # Context packing pins only the resolved paths anew against the target.
-        result["dynamic_read_pins"] = [pin for pin in original["dynamic_read_pins"] if pin["path"] not in paths]
+        result["dynamic_read_pins"] = []
+        candidate.inherit_pins(result, original, resolved=paths)
         result["prior_deliverables"] = candidate.replay_manifest(
             repo, target, tree, manifest, paths, item["spec"]["scope"])
         if conflicts:
@@ -30,14 +33,32 @@ def _replay(repo, run, item, target, base, source):
     return result
 
 
+def validate_pending(repo, run, item, *, discard=False):
+    pending = item["pending_rebase"]
+    sid = item["slice_id"]
+    base = slice_base(run, item)
+    target = parse_commit_oid(pending["target_tip"], phase="rebase")
+    if (pending["old_base_sha"] != base or pending["old_head_sha"] != item["head_sha"]
+            or target == base or not g.ancestor(repo, base, target)):
+        raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
+    if "old_staged_oid" in pending:
+        if (pending["archive"] is not None
+                or pending["old_staged_oid"] != (item["staged_oid"] or item["pending_stage"])):
+            raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
+    else:
+        # The stable writer journals before removing its staged ref and moving the draft.
+        archive = Path(item["wt_real"]).parent / f".recast-{sid}-g{item['generation']}"
+        if (not discard or pending["archive"] != str(archive) or archive.is_symlink()
+                or pending["session_id"] != item["session_id"] or pending["patch_exported"] is not False):
+            raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
+    return target
+
+
 def prepare(repo, run, item):
     base, source = slice_base(run, item), item["head_sha"]
     pending = item["pending_rebase"]
     if pending:
-        if ("old_staged_oid" not in pending or pending["old_base_sha"] != base
-                or pending["old_head_sha"] != source):
-            raise BbxError("rebase", "REBASE_INTERRUPTED", item["slice_id"])
-        target = pending["target_tip"]
+        target = validate_pending(repo, run, item)
         previous = latest(item)
         if previous.get("pinned_oid") and previous["base_sha"] == target:
             # A crash after export can reuse even a mixed conflict resolution without another turn.
@@ -54,6 +75,7 @@ def prepare(repo, run, item):
         staged = _stage.checked_stage(repo, run, item)
         item["pending_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
                                       old_staged_oid=staged, archive=None)
+        item.setdefault("workspace_generation", item["generation"])
         item["generation"] += 1
     return _replay(repo, run, item, target, base, source)
 

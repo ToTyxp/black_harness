@@ -3,18 +3,75 @@
 from vocab import BbxError
 
 from . import _candidate_tree as candidate, _git as g, _lease_state as leases
-from ._spec import _require_run_open, item_for, latest, require_open
+from ._snapshots import read_pins
+from ._spec import _require_run_open, item_for, latest, require_open, slice_base
 
 
-def checked_stage(repo, run, item):
+def checked_stage(repo, run, item, *, retiring=False):
     staged, pending = item["staged_oid"], item["pending_stage"]
     ref = g.staged_ref(run["run_id"], item["slice_id"])
     oid = g.ref_oid(repo, ref)
     expected = staged or pending
-    valid_refs = (None, pending) if pending else (staged,)
+    valid_refs = (None, expected) if pending or retiring else (staged,)
     if staged and pending or oid not in valid_refs or expected and expected != item["head_sha"]:
         raise BbxError("stage", "STAGE_SHA_MISMATCH", ref)
     return expected
+
+
+def check_pins(repo, tip, item, attempt):
+    if recovery := item.get("recovery"):
+        read_pins(repo, tip, recovery["read_pins"])
+    read_pins(repo, tip, candidate.require_pins(attempt))
+
+
+def _check_source(run, item, oid):
+    pending = item["pending_rebase"]
+    generation = item["generation"] - int(bool(pending and "old_staged_oid" in pending))
+    attempt = next((a for a in reversed(item["rounds"]) if a.get("generation") == generation), None)
+    if (not attempt or not attempt["ok"] or not attempt["fence_ok"] or attempt["state"] != "finished"
+            or attempt.get("owner_pid") or not attempt.get("ended_at")
+            or attempt["base_sha"] != slice_base(run, item) or attempt["spec"] != item["spec"]
+            or attempt["spec_version"] != item["spec_version"] or attempt["full_commits"] != [oid]
+            or attempt["pinned_oid"] != oid or item["head_sha"] != oid
+            or item["staged_round_id"] != (attempt["round_id"] if item["staged_oid"] else None)):
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    return attempt
+
+
+def recast_source(repo, run, item):
+    """Retire only a proven legacy, interrupted or drifted stage."""
+    rebase = item["pending_rebase"]
+    retiring = bool(item["pending_recast"] or rebase)
+    oid = checked_stage(repo, run, item, retiring=retiring)
+    if not oid:
+        return None
+    attempt = _check_source(run, item, oid)
+    sid = item["slice_id"]
+    imported = g.ref_oid(repo, g.imported_ref(run["run_id"], sid))
+    if imported != oid:
+        replacement = latest(item)
+        if not rebase or not imported or replacement.get("pinned_oid") != imported:
+            raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
+        candidate.audit(repo, run, item, replacement)
+    if "dynamic_read_pins" not in attempt:
+        candidate.check_origin(repo, run, item, attempt)
+        owner = candidate.exporter(item, attempt)
+        if "dynamic_read_pins" in owner or "candidate_delta" in owner or "candidate_delta" in attempt:
+            raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
+    else:
+        candidate.audit(repo, run, item, attempt)
+        if not retiring:
+            tip = g.ref_oid(repo, run["target_ref"])
+            if not tip:
+                raise BbxError("recast", "TARGET_BRANCH_MISSING", run["target_ref"])
+            try:
+                check_pins(repo, tip, item, attempt)
+            except BbxError as exc:
+                if exc.code != "API_PIN_DRIFT":
+                    raise
+            else:
+                raise BbxError("run", "SLICE_ALREADY_STAGED", sid)
+    return oid
 
 
 def retire(repo, run, item, expected):
@@ -63,6 +120,7 @@ def stage(repo, state, run_id, sid):
         if (not attempt.get("ok") or pending != attempt["pinned_oid"] or pending != item["head_sha"]
                 or attempt["spec_version"] != item["spec_version"]):
             raise BbxError("stage", "NO_VERIFIED_ROUND", sid)
+        checked_stage(repo, run, item)
         candidate.audit(repo, run, item, attempt)
         if not item["pending_stage"]:
             item["pending_stage"] = pending

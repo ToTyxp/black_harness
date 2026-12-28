@@ -29,9 +29,9 @@
 
 **提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
 
-**回滚阻断**。按 `<config_dir>/context-leases/` 复核配置与代次，续读逐票确认停止后中止。首轮或补读的动态依赖随候选保留。遇 `CONTEXT_LEASE_PENDING`，用 `bbx abort` 核实停止、`bbx wait` 吸纳、`bbx land-batch` 合流或 `bbx recast` 撤销未暂存候选。
+**回滚阻断**。按 `<config_dir>/context-leases/` 核验配置和代次，续读逐票确认停止。未完成的变基与候选动态依赖阻断回滚。遇 `CONTEXT_LEASE_PENDING`，用 `bbx abort` 核实停止、`bbx wait` 吸纳、`bbx land-batch` 合流或 `bbx recast` 撤销未暂存、读集漂移或变基中断的候选。
 
-**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。旧暂存或中断重铸用 `bbx recast` 核验归属、保留草稿并解除暂存。未就绪且已停的切片可直接 `bbx run`。新回合重新合成、审计、验测。变基中断可用 `--rebase-target` 或 `--continue` 重入。
+**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。旧暂存、中断变基或重铸用 `bbx recast` 核验归属、保留草稿并解除暂存。未就绪且已停的切片可直接 `bbx run`。新回合重建并复验。纯 Git 变基可用 `--rebase-target` 或 `--continue` 重入。
 
 **虚拟切片**。初始化先执行 `git_fence`，置 `ready=true`，`wt_real` 不建目录。落盘 `turn.deliverables` 每项仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，遇 `ESCALATED` 或仅初始化的虚拟切片跳过建区，绑定检查报 `WORKER_GIT_DENY`。核对 `attempts_used` 不增、无可写工兵启动、无 `wt-*` 落盘。需续跑时前滚。
 

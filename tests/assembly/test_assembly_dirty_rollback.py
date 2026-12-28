@@ -15,7 +15,7 @@ from assembly.container import build_runtime
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
-from boxes.worktree_occ import _legacy_jj_gc
+from boxes.worktree_occ import _candidate_tree, _legacy_jj_gc
 from contracts.primitives.batch_edits import ContextRead
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
@@ -522,6 +522,20 @@ print(json.dumps(dict(event="result", result=result)))
         self.assertFalse((child / "one").exists())
         change(child, "README.md", "drift")
         self.cli("land-batch", "manual")
+        inline = dict(spec, edits=[dict(op="create", path="one-more", new="inline")],
+                      scope=dict(allowed=["one-more"]))
+        occ.batch_init(self.repo, branch=branch, run_id="inline", slices=[inline])
+        first = occ.run_slice(self.repo, "inline", "one", auto_stage=True)
+        self.assertTrue(first["staged"])
+        self.assertEqual(first["dynamic_read_pins"], [])
+        change(child, "README.md", "advance")
+        with patch.object(_candidate_tree, "export", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            occ.run_slice(self.repo, "inline", "one", rebase_target=True)
+        self.publish("--rollback", stable, pending=True)
+        self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+        self.cli("run", "inline", "one", "--continue", "--auto-stage")
+        self.cli("land-batch", "inline")
+        self.assertEqual((child / "one-more").read_text(), "inline")
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
@@ -597,7 +611,7 @@ ticket, = runtime.occ.submit(
 result = runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 assert result["ok"], result
 from boxes.worktree_occ import _git
-for name in ("staged", "pending", "recasting"):
+for name in ("staged", "pending", "recasting", "rebasing"):
     run = runtime.occ.batch_init(repo, branch=branch, run_id=name, slices=[
         dict(slice_id="old", scope={"allowed": [name]}, intent="Edit", verify_cmd="true")])["run"]
     if name == "recasting":
@@ -621,6 +635,17 @@ for name in ("staged", "pending", "recasting"):
                 assert result["staged"], result
             except KeyboardInterrupt:
                 assert runtime.occ.status(repo, name)["run"]["slices"]["old"]["pending_stage"]
+        if name == "rebasing":
+            path = Path(run["slices"]["old"]["wt_real"])
+            path.mkdir(parents=True)
+            (path / "draft").write_text("preserve")
+            _git.git(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+            with patch.object(_jj_backend, "rebuild", side_effect=KeyboardInterrupt):
+                try:
+                    runtime.occ.run_slice(repo, name, "old", rebase_target=True)
+                except KeyboardInterrupt:
+                    assert runtime.occ.status(repo, name)["run"]["slices"]["old"]["pending_rebase"]
+                    assert not _git.ref_oid(repo, _git.staged_ref(name, "old"))
 failed = runtime.occ.submit(repo, branch=branch, request_id="unready", run_id="unready", slices=[
     dict(slice_id="old", scope={"allowed": ["unready"]}, intent="Retry", verify_cmd="true")])
 runtime.occ.handoff_camp(repo, failed, failure="JOB_HOST_START_FAILED")
@@ -643,7 +668,7 @@ print(ticket.lease_id)
         self.cli("run", legacy["run_id"], "old", "--auto-stage")
         self.cli("land-batch", legacy["run_id"], "--handoff")
         self.assertEqual(target.read_text(), "rebuilt")
-        for name in ("staged", "pending", "recasting", "unready"):
+        for name in ("staged", "pending", "recasting", "rebasing", "unready"):
             with self.subTest(name=name):
                 before = self.cli("status", name)["run"]["slices"]["old"]
                 self.cli("recast", name, "old")
@@ -651,9 +676,13 @@ print(ticket.lease_id)
                 self.assertTrue(after["ready"])
                 self.assertEqual(after["rounds"], before["rounds"])
                 self.assertIsNone(after["pending_recast"])
+                self.assertIsNone(after["pending_rebase"])
                 self.assertIsNone(after["pending_stage"])
                 self.assertIsNone(after["staged_oid"])
-                if name == "recasting":
+                if name == "rebasing":
+                    self.assertEqual(after["recasts"][-1]["abandoned_rebase"], before["pending_rebase"])
+                    self.assertEqual((Path(before["wt_real"]) / "draft").read_text(), "preserve")
+                elif name == "recasting":
                     self.assertEqual(after["recasts"][-1], before["pending_recast"])
                     self.assertEqual((Path(before["wt_real"]) / "draft").read_text(), "preserve")
                 elif name == "unready":

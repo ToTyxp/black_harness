@@ -406,7 +406,7 @@ class LeaseKernel(WorkerCamp):
                     _stop_attempt(attempt)
                 leases.transition(row, "ABORTED", reason)
                 leases.save_run(state, run)
-                if attempt and attempt.get("lease_id") == lease_id:
+                if attempt and attempt.get("lease_id") == lease_id and not item["pending_rebase"]:
                     leases.forget_context(self._config_dir, lease_id)
                 return {"ok": True, **row}
             # Fence all further starts, results and exports before asking the pool.
@@ -432,7 +432,7 @@ class LeaseKernel(WorkerCamp):
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
                 _stop_attempt(attempt)
             leases.save_run(state, run)
-            if attempt and attempt.get("lease_id") == lease_id:
+            if attempt and attempt.get("lease_id") == lease_id and not item["pending_rebase"]:
                 leases.forget_context(self._config_dir, lease_id)
             return {"ok": True, **current}
 

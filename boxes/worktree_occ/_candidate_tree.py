@@ -173,10 +173,10 @@ def require_pins(attempt):
     return attempt["dynamic_read_pins"]
 
 
-def inherit_pins(attempt, source):
+def inherit_pins(attempt, source, *, resolved=()):
     pins = attempt["dynamic_read_pins"]
     for pin in require_pins(source):
-        if pin not in pins:
+        if pin["path"] not in resolved and pin not in pins:
             pins.append(pin)
 
 

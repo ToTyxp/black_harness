@@ -21,7 +21,7 @@
 ### 派工与纯 Git 候选合成
 
 1. `bbx_submit` 按 `request_id` 幂等登记并预扣额度。原参返回原票，异参报 `REQUEST_CONFLICT`。`LeaseTicket` 与 `TicketBinding` 绑定请求、实例、批次、切片、租约、代次与尝试。每批一宿主，`handoff_camp` 登记共享 PID 后发 `GO`，逐片记 `host_released`。`SubmitResult.replayed` 为布尔值，批内租约 ID 非空唯一，代次为正整数。启动失败转 `ESCALATED`。
-2. 非空内联 `SliceSpec.edits` 跳过模型和热池。省略时宿主有界打包一手计划、`prior_review` 和根规则，从冻结 `base_sha` 读取 `context_refs`。精确小文件与 `path:start-end` 内联，大文件或宽匹配给符号骨架，行号从 1 起、两端含。非文本列入 `omitted_non_text`。
+2. 非空 `SliceSpec.edits` 跳过模型和热池。否则限量打包计划、`prior_review`、根规则与冻结 `base_sha` 的 `context_refs`。失败按原票结算，不扣次数。小文件与 `path:start-end` 内联，大文件或宽匹配给符号骨架，行号从 1 起、含两端。非文本列入 `omitted_non_text`。
 3. `worker:readonly` 禁用 Shell。`need_context` 返回 `edits=[]` 与非空 `reads`（`path`、`start_line`、`end_line`），同租约、代次和会话补读基线，不扣 `max_attempts`。`model-policy.json` 的 `worker_context` 限初始包、单文件、每轮条数与字节、累计字节和轮次，超限升级 `CONTEXT_ROUNDS_EXCEEDED`。
 4. `completed` 返回 `reads=[]` 与非空 `edits`，`blocked` 与 `failed` 两数组均空。两种编辑来源共用 [batch_edits](../../contracts/primitives/batch_edits.py)。`create` 显式新建，`edit` 用唯一非空且互不重叠的基线锚点。`delete` 与 `rename` 可原样处理非 UTF-8 普通文件。拒绝软链、gitlink、链式或互换重命名及空差异。
 5. 宿主在内存应用编辑，写 blob 前限 `2 MiB`，以 `git commit-tree -p <base_sha>` 铸造候选。审计从基线与候选独立核验 `old_mode`、`new_mode`、`op`、`source_oid`、范围、保护与签名，重命名检查双端。
@@ -29,7 +29,7 @@
 ### 等待与吸纳
 
 1. `bbx_wait` 用 `wait_any` 限时等任一未处置租约，可用 `lease_ids` 限定范围。默认 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
-2. 先验尖端、读集、OID、摘要和范围。`local_verify` 验切片候选，`join_verify` 验合流结果。变基用唯一合并基点和 `histogram` 执行 `git merge-tree`，按目标差异重建清单并复审，干净非空直接重铸复验。继承读集，仅重绑消解路径。仅同权限普通 UTF-8 文本冲突给工兵 `rebase_conflicts`，删改、重命名、模式和非文本冲突直接升级 `REBASE_NON_TEXT_CONFLICT`。
+2. 先验尖端、读集、OID、摘要和范围。`local_verify` 验切片候选，`join_verify` 验合流结果。变基按唯一合并基点和 `histogram` 执行 `git merge-tree`，按目标差异重建清单复审，干净非空则重铸复验。重放和续接继承读集，仅重绑消解路径。同权限普通 UTF-8 文本冲突给工兵 `rebase_conflicts`，删改、重命名、模式和非文本冲突直接升级 `REBASE_NON_TEXT_CONFLICT`。
 3. 锁外在独立临时检出执行 `verify_cmd`。私有 `.git` 仅含候选提交及树和文件，分离 `HEAD` 与索引锚定候选。复核跟踪文件、索引与引用，允许未跟踪产物。成功日志明确零测试且无执行正证据才判空测。复锁重核实例、代次、租约、规约、保护、读集与尖端，CAS 吸纳到 `child_wt` 后释租。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验原候选，内联编辑变化须重新合成。
 
 ## 3. 状态与不变式

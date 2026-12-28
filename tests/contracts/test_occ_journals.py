@@ -122,6 +122,18 @@ class StateExam(OccTestBase):
 
 
 class ArchivedLeaseExam(LeaseKernelBase):
+    def test_reset_retires_only_the_previous_instances_context(self):
+        self.init(self.engine, "one")
+        self.run_and_stage(self.engine, "one")
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="New"), reset=True)
+        self.init(self.engine, "two", run_id="current")
+        self.run_and_stage(self.engine, "two", run_id="current")
+        self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases, self.unexpected_worker)
+        self.engine.land_batch(self.repo, "current")
+        self.engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse(list(_lease_state.context_locators(self.engine._config_dir)))
+        self.check_error("BRANCH_INSTANCE_MISMATCH", self.engine.land_batch, self.repo, "batch")
+
     def test_committed_request_survives_unwritable_indexes_and_replays_once(self):
         state = self.repo_state
         index = state.request_path("retry")

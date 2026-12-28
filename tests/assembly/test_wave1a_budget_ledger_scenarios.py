@@ -17,6 +17,25 @@ from tests.assembly._assembly_test_base import RuntimeTestBase
 from tests.assembly.fixtures import ledger_rows
 
 
+class ContextLedgerTests(RuntimeTestBase):
+    def test_context_rejection_finishes_the_reserved_ticket_without_a_start(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        occ = self.runtime.occ
+        spec = dict(slice_id="one", intent="read", context_refs=["missing.txt:1-1"],
+                    scope=dict(allowed=["result.txt"]), verify_cmd="true")
+        with patch.object(self.runtime.runner, "run_turn") as worker:
+            ticket, = occ.submit(repo, branch="delivery", request_id="context", slices=[spec]).tickets
+            result = occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
+            worker.assert_not_called()
+        self.assertEqual(result["reason"], "CONTEXT_NOT_FOUND")
+        events = [r for r in ledger_rows(self.log_dir) if r["component"] == "codex_runner"]
+        self.assertEqual([r["action"] for r in events], ["turn_preflight", "turn_failed"])
+        key = ticket.attempt_id
+        self.assertEqual([r["correlation_id"] for r in events], [key, key])
+        self.assertEqual(events[-1]["idempotency_key"], key + ":finish")
+
+
 class BudgetLedgerTests(RuntimeTestBase):
     def setUp(self):
         super().setUp()

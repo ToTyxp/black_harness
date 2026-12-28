@@ -90,7 +90,7 @@ def context_locators(config):
 
 
 def track_context(config, repo, row):
-    """Publish the locator before authorizing a child turn or persisting a dependent candidate."""
+    """Register rollback-sensitive journals, context turns and candidates before publication."""
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = _context_root(config, create=True)
     _state.sync_directory(config)
@@ -103,11 +103,20 @@ def publication_pending(run, item, attempt):
     if (run["landed"] or run.get("merged_verified_sha")
             or item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {})):
         return False
+    if item["pending_rebase"] and attempt["generation"] == item["generation"]:
+        # The stable runtime interprets this journal as a physical workspace rebuild.
+        return True
     oid = attempt.get("pinned_oid")
     return bool(oid and attempt.get("dynamic_read_pins") and (
         oid in (item["pending_stage"], item["staged_oid"], item["head_sha"])
-        or attempt["state"] == "started"
-        or item["pending_rebase"] and attempt["generation"] == item["generation"]))
+        or attempt["state"] == "started"))
+
+
+def _retired_instance(state, run):
+    snapshot = _records.read_instance(state, _records.instance_path(state, run["target_ref"]))
+    return snapshot is not None and (
+        snapshot.record["instance_id"] != run["instance_id"] or snapshot.record.get("merged_verified_sha")
+        or snapshot.lease and snapshot.lease.state != "ACTIVE")
 
 
 def rollback_attempt(config, state, locator):
@@ -119,11 +128,12 @@ def rollback_attempt(config, state, locator):
             or not attempt or attempt["generation"] != locator.generation
             or attempt.get("runner_authority") != runner_authority_for(config)):
         raise BbxError("rollback", "LEASE_MISMATCH", key)
-    if publication_pending(run, item, attempt):
+    row = item.get("lease")
+    live = row and row["lease_id"] == key and row["state"] in OPEN_LEASE_STATES
+    if publication_pending(run, item, attempt) and (live or not _retired_instance(state, run)):
         detail = f"CONTEXT_LEASE_PENDING {locator.run_id}/{locator.slice_id} {key}"
         raise BbxError("rollback", "CONTEXT_LEASE_PENDING", detail)
-    row = item.get("lease")
-    if not row or row["lease_id"] != key or row["state"] not in OPEN_LEASE_STATES:
+    if not live:
         forget_context(config, key)
         return None
     require_owner(run, item, key, row["state"])
@@ -135,7 +145,7 @@ def rollback_attempt(config, state, locator):
 def retire_candidates(config, item):
     """Only after a durable landing or recast can all candidate locators be retired."""
     for attempt in item["rounds"]:
-        if attempt.get("dynamic_read_pins") and attempt.get("pinned_oid") and attempt.get("lease_id"):
+        if attempt.get("lease_id") and "dynamic_read_pins" in attempt:
             forget_context(config, attempt["lease_id"])
 
 

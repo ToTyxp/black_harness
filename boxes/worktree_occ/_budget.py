@@ -213,9 +213,11 @@ class WorkerBudget(WorkerBudgetPort):
             "started_attempt_ids": [key for key in reserved if self.states[key] == "started"],
             "unknown_attempt_ids": [key for key in reserved if self.states[key] == "unknown"],
         })
-        if self.events:
+        if self.events and (reserved or self.preflight_reserved):
             for key in reserved[:-1]:
                 self.events.finish(self.repo, TurnResult(False, 1, reason="tier_retry"), self.started, key)
-            event = self.events.finish(self.repo, turn, self.started, reserved[-1] if reserved else None)
+            # Submit reserves the first event before context packing can authorize a turn.
+            key = reserved[-1] if reserved else self.budget.attempt_id
+            event = self.events.finish(self.repo, turn, self.started, key)
             turn = replace(turn, preflight_event_id=turn.preflight_event_id or event or None)
         return turn

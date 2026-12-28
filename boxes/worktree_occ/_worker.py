@@ -62,7 +62,7 @@ def _prompt(repo, state, run, item, attempt, policy):
     return _context_pack.encode(payload, policy.max_initial_bytes)
 
 
-def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, previous):
+def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, previous, policy):
     reservation = attempt
     if number:
         budget = attempt["budget"]
@@ -88,9 +88,16 @@ def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, prev
 
     quota = _budget.WorkerBudget(repo, reservation, save, rounds.worker_events)
     budget = quota.budget
-    cwd = directory(state.workspace_root / ".worker-cwd", create=True)
-    if cwd.resolve() != cwd or stat.S_IMODE(cwd.stat().st_mode) != 0o700 or any(cwd.iterdir()):
-        raise BbxError("worktree", "WORKER_PATH_DENY", str(cwd))
+    try:
+        if not number:
+            prompt = _prompt(repo, state, run, item, attempt, policy)
+        cwd = directory(state.workspace_root / ".worker-cwd", create=True)
+        if cwd.resolve() != cwd or stat.S_IMODE(cwd.stat().st_mode) != 0o700 or any(cwd.iterdir()):
+            raise BbxError("worktree", "WORKER_PATH_DENY", str(cwd))
+    except (OSError, ValueError) as exc:
+        return quota.settle(TurnResult(False, 1, phase="context", reason="INVALID_CONTEXT", detail=str(exc)))
+    except BbxError as exc:
+        return quota.settle(TurnResult(False, exc.exit_code, phase=exc.phase, reason=exc.code, detail=str(exc)))
     request = TurnRequest(
         cwd=str(cwd), repo=str(repo), prompt=prompt, sandbox="readonly", role="worker",
         model=budget.frozen_model, effort=attempt["effort"],
@@ -135,9 +142,9 @@ def dispatch(rounds, repo, state, run, item, attempt):
     try:
         if attempt.get("reason"):
             raise BbxError("budget", attempt["reason"])
-        prompt = _prompt(repo, state, run, item, attempt, policy)
+        prompt = None
         while True:
-            turn = _turn(rounds, repo, state, run, item, attempt, prompt, session, number, turn)
+            turn = _turn(rounds, repo, state, run, item, attempt, prompt, session, number, turn, policy)
             if not turn.ok or not turn.can_release_checkout:
                 return turn
             if turn.worker_state != "need_context":

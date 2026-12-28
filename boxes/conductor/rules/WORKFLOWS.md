@@ -145,7 +145,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 - **`bbx_land_batch`**。设置 `handoff=true` 先合入兼容切片并返回 `pending_slices` 和 `conflicted_slices`，后续整合按队长规程执行。完整合流模式遇到共享验测失败时阻断目标引用推进。
 - **`bbx_update_spec`**。补丁含 `edits` 时须同时提交完整 `scope`（`allowed`、`protected`），保留锁内全部保护项。改范围须重核 `X` 互斥。编辑变化后用 `bbx_run` 重新合成。
 - **`bbx_reverify`**：候选提交未变且仅修正 `verify_cmd` 或清理脏树时直接复验落票，也可完成 `pending_stage`。
-- **`recast` / `gc`（CLI 专用）**：越界历史或损坏元数据用 `recast` 重铸；`gc` 查看可回收工作树、引用与已封存分支快照，仅主控可用 `gc --apply`执行清理。
+- **`recast` / `gc`（CLI 专用）**。历史越界、元数据损坏、读集漂移或变基中断可用 `recast` 重铸。`gc` 查看可回收工作树、引用与已封存分支快照，仅主控可用 `gc --apply` 执行清理。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx status <repo> <run_id> <slice_id>

@@ -14,6 +14,36 @@ from vocab import BbxError
 
 
 class OccRecastExam(OccTestBase):
+    def test_interrupted_inline_rebase_blocks_rollback_until_recast(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        run = self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={
+            "edits": [dict(op="create", path="src/one", new="first")]})
+        first = self.run_and_stage(engine, "one")
+        self.assertEqual(first["dynamic_read_pins"], [])
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+        with patch.object(type(self.repo_state), "save_run", side_effect=OSError), self.assertRaises(OSError):
+            engine.run_slice(self.repo, "batch", "one", rebase_target=True)
+        engine.settle_context_leases(self.unexpected_worker)
+        self.assertIsNone(self.repo_state.run("batch")["slices"]["one"]["pending_rebase"])
+        with patch.object(_candidate_tree, "export", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(self.repo, "batch", "one", rebase_target=True)
+        with self.assertRaises(BbxError) as blocked:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+        _git.publish_ref(self.repo, first["staged_ref"], self.base)
+        with self.assertRaises(BbxError) as foreign:
+            engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(foreign.exception.code, "STAGE_SHA_MISMATCH")
+        self.assertEqual(_git.ref_oid(self.repo, first["staged_ref"]), self.base)
+        _git.publish_ref(self.repo, first["staged_ref"], first["staged_oid"])
+        result = engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(result["abandoned_rebase"]["old_head_sha"], first["staged_oid"])
+        self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+        engine.settle_context_leases(self.unexpected_worker)
+        self.assertTrue(engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)["ok"])
+        engine.land_batch(self.repo, "batch")
+
     def test_rebase_interruption_keeps_staged_source_and_exhausted_budget(self):
         for name, interrupt, retry in (("export", "export", dict(rebase_target=True)),
                                        ("audit", "audit", dict(continue_turn=True))):

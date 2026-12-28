@@ -4,7 +4,7 @@ from pathlib import Path
 
 from vocab import BbxError
 
-from . import _budget, _candidate_tree as candidate, _git as g, _landing, _lease_state as leases, _stage
+from . import _budget, _git as g, _landing, _lease_state as leases, _rebase, _stage
 from ._spec import latest, require_open, slice_base
 
 
@@ -40,29 +40,6 @@ def ready(repo, state, run, sid, item, fence):
     item["ready"] = True
 
 
-def _legacy_stage(repo, run, item, pending):
-    sid = item["slice_id"]
-    oid = item["staged_oid"] or item["pending_stage"]
-    attempt = latest(item)
-    if not attempt or "dynamic_read_pins" in attempt or "candidate_delta" in attempt:
-        raise BbxError("run", "SLICE_ALREADY_STAGED", sid)
-    if (not attempt["ok"] or not attempt["fence_ok"] or attempt["state"] != "finished"
-            or attempt.get("owner_pid") or not attempt.get("ended_at") or attempt["generation"] != item["generation"]
-            or attempt["base_sha"] != slice_base(run, item) or attempt["spec"] != item["spec"]
-            or attempt["spec_version"] != item["spec_version"] or attempt["full_commits"] != [oid]
-            or attempt["pinned_oid"] != oid or item["head_sha"] != oid
-            or item["staged_round_id"] != (attempt["round_id"] if item["staged_oid"] else None)
-            or g.ref_oid(repo, g.imported_ref(run["run_id"], sid)) != oid):
-        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
-    candidate.check_origin(repo, run, item, attempt)
-    owner = candidate.exporter(item, attempt)
-    if "dynamic_read_pins" in owner or "candidate_delta" in owner:
-        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
-    if not pending:
-        _stage.checked_stage(repo, run, item)
-    return oid
-
-
 def recast(repo, state, run, sid, reason, fence):
     if sid not in run["slices"]:
         raise BbxError("state", "SLICE_NOT_FOUND", sid)
@@ -70,13 +47,16 @@ def recast(repo, state, run, sid, reason, fence):
     _budget.require_idle(item)
     leases.prepare_manual(run, item)
     pending = item["pending_recast"]
-    require_open(run, item, recast=True)
+    rebase = item["pending_rebase"]
+    require_open(run, item, recast=True, rebase=bool(rebase))
     if item["ready"]:
         _validate(repo, state, run, sid, item, fence)
     else:
         ready(repo, state, run, sid, item, fence)
     rid = run["run_id"]
-    staged = _legacy_stage(repo, run, item, pending) if item["staged_oid"] or item["pending_stage"] else None
+    if rebase:
+        _rebase.validate_pending(repo, run, item, discard=True)
+    staged = _stage.recast_source(repo, run, item)
     if pending:
         archive = Path(pending["archive"]) if pending["archive"] else None
         if (pending["previous_head_sha"] != item["head_sha"] or pending.get("old_staged_oid") != staged
@@ -97,11 +77,14 @@ def recast(repo, state, run, sid, reason, fence):
             leases.save_run(state, run)
     if staged:
         _stage.retire(repo, run, item, staged)
+    if rebase:
+        pending["abandoned_rebase"] = rebase
     previous = latest(item)
     if previous and previous["state"] == "started":
         previous.update(state="finished", ok=False, reason="SLICE_RECAST")
     item.setdefault("workspace_generation", item["generation"])
-    item.update(pending_recast=None, head_sha=slice_base(run, item), session_id=None, generation=item["generation"] + 1,
+    item.update(pending_recast=None, pending_rebase=None, head_sha=slice_base(run, item), session_id=None,
+                generation=item["generation"] + 1,
                 recast_after_round_id=previous["round_id"] if previous else None)
     item.setdefault("recasts", []).append(pending)
     leases.save_run(state, run)

@@ -161,8 +161,9 @@ class SliceRounds:
             "dispatch_kind": "reverify" if reverify else "worker",
             "session_id": item["session_id"] if (resume or reverify) and not request.fresh_session else None,
         }
-        if attempt["session_id"] and previous and previous["base_sha"] == base:
-            candidate.inherit_pins(attempt, previous)
+        if attempt["session_id"] and previous:
+            resolved = {row["path"] for row in rebase.get("rebase_conflicts", ())}
+            candidate.inherit_pins(attempt, previous, resolved=resolved)
         if reverify:
             self._reuse_candidate(item, attempt)
         if work_findings is not None:
@@ -174,13 +175,22 @@ class SliceRounds:
         attempt["started_at"] = _records.utc_now()
         attempt["owner_pid"] = os.getpid()
         item["rounds"].append(attempt)
+        self._persist_start(state, run, item, attempt)
+        return run, item, attempt
+
+    def _persist_start(self, state, run, item, attempt):
+        run_id, sid = run["run_id"], item["slice_id"]
+        rebasing = bool(item["pending_rebase"])
         try:
+            if rebasing:
+                leases.track_context(self.config_dir, state.primary, item["lease"])
             leases.save_run(state, run)
         except BaseException:
             # The rename may have succeeded before the directory sync failed.
-            self._release_interrupted(state, run_id, sid, attempt)
+            saved = self._release_interrupted(state, run_id, sid, attempt)
+            if rebasing and not saved:
+                leases.forget_context(self.config_dir, attempt["lease_id"])
             raise
-        return run, item, attempt
 
     @staticmethod
     def _authorize(request, run, item, attempt, number, rebase):
@@ -199,6 +209,8 @@ class SliceRounds:
                 if asdict(budget) != item["reservation"] or row["attempt_id"] != budget.attempt_id:
                     raise BbxError("lease", "LEASE_MISMATCH", sid)
             elif not deterministic and _budget.parallel_limit_reached(state, run):
+                if item["pending_rebase"]:
+                    raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
                 attempt["reason"] = "BUDGET_PARALLEL_EXCEEDED"
             _budget.prepare(item, attempt, budget)
             attempt["effort"] = policy.effort
@@ -215,10 +227,11 @@ class SliceRounds:
     def _release_interrupted(state, run_id, sid, attempt):
         # Retain the last durable candidate and charges for recovery.
         run = state.run(run_id)
-        item = item_for(run, sid)
+        item = run["slices"][sid]
         row = latest(item)
-        if (row and row["round_id"] == attempt["round_id"] and row["state"] == "started"
-                and row.get("owner_pid") == os.getpid()):
+        if not row or row["round_id"] != attempt["round_id"] or row.get("lease_id") != attempt.get("lease_id"):
+            return False
+        if row["state"] == "started" and row.get("owner_pid") == os.getpid():
             row.pop("owner_pid")
             if item.get("lease", {}).get("state") == "ACTIVE" and "reservation" not in item:
                 if "turn" not in row and row.get("attempt_states"):
@@ -226,6 +239,7 @@ class SliceRounds:
                 else:
                     del item["lease"]
             leases.save_run(state, run)
+        return True
 
     @staticmethod
     def _last_worker(item):
@@ -320,7 +334,7 @@ class SliceRounds:
                 _rebase.finish(state.primary, run, item, attempt)
             item["session_id"] = resumable_turn_session_id(attempt)
         leases.save_run(state, run)
-        if (finished and attempt.get("lease_id") and (attempt.get("context_rounds") or attempt.get("dynamic_read_pins"))
+        if (finished and attempt.get("lease_id")
                 and not leases.publication_pending(run, item, attempt)
                 and ("lease" not in item or item["lease"]["state"] == "ESCALATED")):
             leases.forget_context(self.config_dir, attempt["lease_id"])
