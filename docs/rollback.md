@@ -2,12 +2,12 @@
 
 ## 准入与切流
 
-[assembly/_defaults.py](../assembly/_defaults.py) 的 `STABLE_RELEASES` 是回滚准入的唯一真源，稳定基线为 `3a2f9d53a8a7c4eef1735763785249425c3a2826`。切流只切换运行时和编排规则。配置、日志、业务仓与恢复凭据留在原处，资源归属见[生命周期](lifecycle.md)。
+[assembly/_defaults.py](../assembly/_defaults.py) 的 `STABLE_RELEASES` 仅允许回滚至 `3a2f9d53a8a7c4eef1735763785249425c3a2826`。切流仅换运行时与编排规则。配置、日志、业务仓与恢复凭据不动，见[生命周期](lifecycle.md)。
 
 1. 记录 `releases/current` 的完整提交、插件链接和活动租约。确认本地 Git 有目标对象，保留原提交供前滚。发布脚本触发人工确认。
-2. 给 `scripts/publish-release.sh` 传入 `--rollback 3a2f9d53a8a7c4eef1735763785249425c3a2826`。[发布器](../scripts/publish-release.sh)在排空前拒绝名单外目标，即使目录已存在。名单内目录缺失时从本地 Git 以 `from_git=True` 导出。现存快照损坏则停止，不覆盖现场。
+2. [发布器](../scripts/publish-release.sh)接收 `--rollback 3a2f9d53a8a7c4eef1735763785249425c3a2826`。排空前拒绝名单外目标，即使目录已存在。缺盘从本地 Git 以 `from_git=True` 导出，快照损坏则停。
 3. [构建器](../assembly/build_release.py)核验只读权限、两件套布局与六个运行盒。排空前核验 `ARCHIVE_SUBDIR`、`WORKSPACE_ID_FILE` 与 `text_budget.py`，非回滚还须 `batch_edits.py`。隔离解释器加载目标快照自身的守卫、模型、审查策略。发布器核对目标与当前快照的配置根，准备失败保持原指针。
-4. 排空 OCC 写入，回滚时核验续读租约，再持启动锁排空旧池，原子替换唯一指针并接通插件链接。换链异常恢复原链接。释放启动锁后冒烟，失败时二次排空再恢复。若二次排空或恢复失败，停止操作，核实实际指针、插件链接及池状态，禁止假定已回退。
+4. 排空 OCC 写入，回滚时核验动态依赖，再持启动锁排空旧池，原子替换唯一指针并接通插件链接。换链异常恢复原链接。释放启动锁后冒烟，失败时二次排空再恢复。二次排空或恢复失败则停，核实指针、插件链接与池状态。
 5. 核对 `bbx status <repo>` 的批次、租约和合入历史。前滚执行 `./scripts/publish-release.sh --target-sha <完整提交>`，再核对状态、事件回放和 `bbx gc <repo>` 干跑结果。
 
 冒烟后保留 `current + prev + STABLE_RELEASES`。`prev` 仅留上代，不自动取得 `--rollback` 资格。其余移出清理，告警须核实残留。
@@ -23,15 +23,15 @@
 
 ## 兼容代码的退役条件
 
-**快照布局随名单换代**。仅支持 `bbx-runtime` 与 `bbx-conductor` 两件套。名单不再依赖某布局时，删除专用导出、验证与挂载分支，同步测试。
+**快照布局随名单换代**。仅支持 `bbx-runtime` 与 `bbx-conductor`。布局退出名单即删专用导出、验证与挂载分支，同步测试。
 
-**墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 对退役字段按固定白名单校验类型并在读取时剥离。未知键或错型仍拒收。永久合入记录跨代保留读取路径，历史审查不作当前授信。
+**墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 读取时按白名单验型并剥离退役字段。拒收未知键或错型。合入记录跨代可读，历史审查不作当前授信。
 
 **提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
 
-**续读交接**。按 `<config_dir>/context-leases/` 定位批次，复核签发配置与租约代次，逐票确认停止后中止。遇 `CONTEXT_LEASE_PENDING` 先用 `bbx abort` 核实停止或 `bbx wait` 处理 `SUBMITTED`，再回滚。
+**回滚阻断**。按 `<config_dir>/context-leases/` 复核配置与代次，续读逐票确认停止后中止。首轮或补读的动态依赖随候选保留。遇 `CONTEXT_LEASE_PENDING`，用 `bbx abort` 核实停止、`bbx wait` 吸纳、`bbx land-batch` 合流或 `bbx recast` 撤销未暂存候选。
 
-**前滚候选**。稳定版候选缺动态读集与冻结差异，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。用 `bbx run` 新开回合合成、审计和验测。
+**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。旧暂存或中断重铸用 `bbx recast` 核验归属、保留草稿并解除暂存。未就绪且已停的切片可直接 `bbx run`。新回合重新合成、审计、验测。变基中断可用 `--rebase-target` 或 `--continue` 重入。
 
 **虚拟切片**。初始化先执行 `git_fence`，置 `ready=true`，`wt_real` 不建目录。落盘 `turn.deliverables` 每项仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，遇 `ESCALATED` 或仅初始化的虚拟切片跳过建区，绑定检查报 `WORKER_GIT_DENY`。核对 `attempts_used` 不增、无可写工兵启动、无 `wt-*` 落盘。需续跑时前滚。
 

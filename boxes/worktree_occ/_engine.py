@@ -15,13 +15,13 @@ from contracts.ports.worktree_contract import (
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _journals, _landing, _snapshots, _git as g, _merge, _review, _verify
-from . import _budget, _gc, _delegations
+from . import _budget, _gc, _delegations, _recast
 from . import _lease_state as leases, _records
 from ._leases import LeaseKernel
 from ._rounds import RoundRequest, SliceRounds
 from ._spec import (
-    _bind_spec, _covers_protection, _manifest, _patched_spec, item_for, latest, missing_spec,
-    protection_keys, require_open, slice_base, spec_fields, staged_round,
+    _bind_spec, _covers_protection, _manifest, _patched_spec, item_for, missing_spec,
+    protection_keys, require_open, spec_fields, staged_round,
 )
 from ._status import _repository_status
 
@@ -49,7 +49,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         validate_verify_command=None, active_cow_paths=None, config_dir: Path | None = None,
     ):
         self._config_dir = (config_dir or resolve_config_dir()).resolve()
-        self._rounds = SliceRounds(worker_turn, worker_events, self.bind_lease, self._config_dir)
+        self._rounds = SliceRounds(worker_turn, worker_events, self.bind_lease, self._config_dir, git_fence)
         self._active_cow_paths = active_cow_paths
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
@@ -216,29 +216,18 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
             _records.require_active_branch(state, run["target_ref"], run=run)
-            item = item_for(run, slice_id)
-            _budget.require_idle(item)
-            leases.prepare_manual(run, item)
-            require_open(run, item)
-            if item["slice_id"] != slice_id or item["wt_real"] != str(g.worker_path(state, run_id, slice_id)):
-                raise BbxError("recast", "WORKER_PATH_DENY", slice_id)
-            base = slice_base(run, item)
-            imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
-            pending = {"archive": None, "reason": reason, "previous_head_sha": item["head_sha"],
-                       "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
-            previous = latest(item)
-            if previous and previous["state"] == "started":
-                previous.update(state="finished", ok=False, reason="SLICE_RECAST")
-            item.update(pending_recast=None, head_sha=base, session_id=None, generation=item["generation"] + 1,
-                        recast_after_round_id=previous["round_id"] if previous else None)
-            item.setdefault("recasts", []).append(pending)
-            leases.save_run(state, run)
-            return {"run_id": run_id, "slice_id": slice_id, "head_sha": base, **pending}
+            result = _recast.recast(repo, state, run, slice_id, reason, self._fence)
+            leases.retire_candidates(self._config_dir, run["slices"][slice_id])
+            return result
 
     def land_batch(self, repo: Path, run_id: str, *, handoff=False):
         run_id = parse_run_id(run_id, phase="land")
         repo, state = g.repository(repo)
-        return {"run_id": run_id, **_landing.land(repo, state, run_id, handoff=handoff)}
+        landed = _landing.land(repo, state, run_id, handoff=handoff)
+        run = state.run(run_id)
+        for sid in landed["slice_heads"]:
+            leases.retire_candidates(self._config_dir, run["slices"][sid])
+        return {"run_id": run_id, **landed}
 
     def takeover_delegation(self, repo, *, branch, draft_sha):
         repo, state = g.repository(repo)

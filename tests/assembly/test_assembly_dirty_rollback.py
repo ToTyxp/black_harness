@@ -24,7 +24,7 @@ from contracts.primitives.runtime_env import lead_binding_key, resolve_pool_sock
 from tests._support.lease import crash_before_connect
 from tests._support.sandbox import reap_sandbox, sandbox_env
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
-from tests.assembly.fixtures import git, ledger_rows
+from tests.assembly.fixtures import change, git, ledger_rows
 from tests.contracts._occ_test_base import complete
 from vocab import WORKTREE_ROOT_PREFIX
 
@@ -484,6 +484,47 @@ print(json.dumps(dict(event="result", result=result)))
             self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
             self.assertLess(decode.call_count, 2 * STATUS_RUNS_LIMIT)
 
+    def test_rollback_blocks_initial_context_submission_and_manual_stage(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        branch = "feat/context"
+        self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")
+        occ = self.runtime.occ
+        spec = dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true",
+                    context_refs=["README.md"])
+
+        def worker(request, *, request_id):
+            return complete(request, "one")
+
+        with patch.object(self.runtime.runner, "run_turn", worker):
+            ticket, = occ.submit(self.repo, branch=branch, request_id="first", slices=[spec]).tickets
+            self.assertTrue(occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)["ok"])
+            child = Path(occ.status(self.repo, ticket.run_id)["run"]["child_wt"])
+            change(child, "README.md", "drift")
+            self.publish("--rollback", stable, pending=True)
+            self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+            self.assertEqual(self.cli("wait", "--branch", branch, "--lease-ids", ticket.lease_id,
+                                      "--timeout-sec", "0", error=True)["reason"], "API_PIN_DRIFT")
+            self.cli("recast", ticket.run_id, "one")
+            occ.batch_init(self.repo, branch=branch, run_id="manual", slices=[spec])
+            self.assertTrue(occ.run_slice(self.repo, "manual", "one", auto_stage=True)["staged"])
+        change(child, "README.md", "more drift")
+        self.publish("--rollback", stable, pending=True)
+        self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+        self.assertEqual(self.cli("land-batch", "manual", error=True)["code"], "API_PIN_DRIFT")
+        self.assertFalse((child / "one").exists())
+        change(child, "README.md", "drift")
+        self.cli("land-batch", "manual")
+        self.publish("--rollback", stable)
+        self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
+
     def test_interrupted_context_and_legacy_submission_across_cutover(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
@@ -543,9 +584,10 @@ patch.object(_jj_backend, "_create_workspace", return_value={}).start()
 patch.object(_jj_backend, "inspect_worker_binding", return_value=(draft, draft.parent)).start()
 patch.object(_jj_backend, "inspect_worker", return_value=draft).start()
 
+name = "legacy"
 def deliver(request, *, request_id):
-    (draft / "legacy").write_text("legacy")
-    return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem("legacy", "add"),))
+    (draft / name).write_text("legacy")
+    return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem(name, "add"),))
 
 runtime.runner.run_turn = deliver
 ticket, = runtime.occ.submit(
@@ -554,6 +596,34 @@ ticket, = runtime.occ.submit(
 ).tickets
 result = runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 assert result["ok"], result
+from boxes.worktree_occ import _git
+for name in ("staged", "pending", "recasting"):
+    run = runtime.occ.batch_init(repo, branch=branch, run_id=name, slices=[
+        dict(slice_id="old", scope={"allowed": [name]}, intent="Edit", verify_cmd="true")])["run"]
+    if name == "recasting":
+        path = Path(run["slices"]["old"]["wt_real"])
+        path.mkdir(parents=True)
+        (path / "draft").write_text("preserve")
+        with patch.object(_jj_backend, "rebuild", side_effect=KeyboardInterrupt):
+            try:
+                runtime.occ.recast_slice(repo, name, "old", reason="damaged")
+            except KeyboardInterrupt:
+                assert runtime.occ.status(repo, name)["run"]["slices"]["old"]["pending_recast"]
+    else:
+        publish = _git.publish_ref
+        def interrupt(repo, ref, oid):
+            publish(repo, ref, oid)
+            if name == "pending" and ref == _git.staged_ref(name, "old"):
+                raise KeyboardInterrupt
+        with patch.object(_git, "publish_ref", interrupt):
+            try:
+                result = runtime.occ.run_slice(repo, name, "old", auto_stage=True)
+                assert result["staged"], result
+            except KeyboardInterrupt:
+                assert runtime.occ.status(repo, name)["run"]["slices"]["old"]["pending_stage"]
+failed = runtime.occ.submit(repo, branch=branch, request_id="unready", run_id="unready", slices=[
+    dict(slice_id="old", scope={"allowed": ["unready"]}, intent="Retry", verify_cmd="true")])
+runtime.occ.handoff_camp(repo, failed, failure="JOB_HOST_START_FAILED")
 print(ticket.lease_id)
 """
         proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch, self.tmp / "draft"],
@@ -573,6 +643,30 @@ print(ticket.lease_id)
         self.cli("run", legacy["run_id"], "old", "--auto-stage")
         self.cli("land-batch", legacy["run_id"], "--handoff")
         self.assertEqual(target.read_text(), "rebuilt")
+        for name in ("staged", "pending", "recasting", "unready"):
+            with self.subTest(name=name):
+                before = self.cli("status", name)["run"]["slices"]["old"]
+                self.cli("recast", name, "old")
+                after = self.cli("status", name)["run"]["slices"]["old"]
+                self.assertTrue(after["ready"])
+                self.assertEqual(after["rounds"], before["rounds"])
+                self.assertIsNone(after["pending_recast"])
+                self.assertIsNone(after["pending_stage"])
+                self.assertIsNone(after["staged_oid"])
+                if name == "recasting":
+                    self.assertEqual(after["recasts"][-1], before["pending_recast"])
+                    self.assertEqual((Path(before["wt_real"]) / "draft").read_text(), "preserve")
+                elif name == "unready":
+                    self.assertFalse(before["ready"])
+                    self.assertEqual(after["recovery"], before["lease"])
+                else:
+                    self.assertEqual(after["recasts"][-1]["old_staged_oid"], before["head_sha"])
+                patch_spec = dict(scope=dict(allowed=[name], protected=[]),
+                                  edits=[dict(op="create", path=name, new="fresh")])
+                self.cli("update-spec", name, "old", "--patch", json.dumps(patch_spec))
+                self.cli("run", name, "old", "--auto-stage")
+                self.cli("land-batch", name)
+                self.assertEqual((target.parent / name).read_text(), "fresh")
 
     def test_stable_round_trip(self):
         self.assertEqual(STABLE_RELEASES, ("3a2f9d53a8a7c4eef1735763785249425c3a2826",))

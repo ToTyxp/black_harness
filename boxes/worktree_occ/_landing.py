@@ -187,9 +187,7 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
     heads = dict(prior.get("slice_heads", {}))
     commit_map = list(prior.get("commit_map", []))
-    pending = [sid for sid in run["planned_slices"] if sid not in heads and (
-        not run["slices"][sid]["staged_oid"] or run["slices"][sid].get("pending_rebase")
-    )]
+    pending = [sid for sid in run["planned_slices"] if sid not in heads and not leases.publishable(run["slices"][sid])]
     if pending and not handoff:
         raise BbxError("land", "SLICES_NOT_STAGED", ", ".join(pending))
     used, path_commands, checks, conflicts, diagnostics = {}, {}, [], [], {}
@@ -319,6 +317,12 @@ def _check_landing_protection(repo, run, prepared, protect):
                                f"{exc}. Redispatch slice {row['slice_id']} with current protection.") from exc
 
 
+def _legacy_publication(run, prepared):
+    prior = (run.get("partial_landed") or {}).get("slice_heads", {})
+    return any("dynamic_read_pins" not in _staged_attempt(run, sid)
+               for sid in prepared["slice_heads"] if sid not in prior)
+
+
 def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
@@ -335,7 +339,8 @@ def land(repo, state, run_id, *, handoff=False):
             prepared = run["pending_landing"]
             if prepared:
                 handoff = prepared.get("mode") == "handoff"
-                if "request" in run:
+                # An unpublished legacy journal must return to candidate validation before CAS.
+                if "request" in run or _legacy_publication(run, prepared):
                     if reconcile_landing(repo, state, run):
                         _finish_landing(repo, state, run, prepared)
                         return prepared

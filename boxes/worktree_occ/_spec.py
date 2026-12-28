@@ -106,13 +106,13 @@ def _require_run_open(run, *, phase):
         raise BbxError(phase, "RUN_CLOSED", run["run_id"])
 
 
-def require_open(run, item, *, rebase=False):
+def require_open(run, item, *, rebase=False, recast=False):
     _require_run_open(run, phase="run")
     if item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {}):
         raise BbxError("run", "SLICE_ALREADY_LANDED", item["slice_id"])
-    if not rebase and (item["staged_oid"] or item["pending_stage"]):
+    if not rebase and not recast and (item["staged_oid"] or item["pending_stage"]):
         raise BbxError("run", "SLICE_ALREADY_STAGED", item["slice_id"])
-    if item["pending_recast"]:
+    if item["pending_recast"] and not recast:
         raise BbxError("run", "RECAST_INTERRUPTED", item["slice_id"])
     if item.get("pending_rebase") and not rebase:
         raise BbxError("run", "REBASE_INTERRUPTED", item["slice_id"])

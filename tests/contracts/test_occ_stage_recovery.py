@@ -2,15 +2,77 @@
 
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
+from boxes.worktree_occ import _git, _stage
 from tests.contracts._occ_test_base import OccTestBase, complete, interrupt_at_staged_ref, interrupt_reverify_stage
 from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
+    def test_recast_rejects_foreign_stage_and_resumes_after_ref_removal(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "old")
+        first = self.run_and_stage(engine, "old")
+        ref = first["staged_ref"]
+        state = self.repo_state
+        run = state.run("batch")
+        item = run["slices"]["old"]
+        attempt, = item["rounds"]
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(self.repo, "batch", "old")
+        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
+        del attempt["dynamic_read_pins"], attempt["candidate_delta"]
+        state.save_run(run)
+        _git.publish_ref(self.repo, ref, self.base)
+        with self.assertRaises(BbxError) as mismatch:
+            engine.recast_slice(self.repo, "batch", "old")
+        self.assertEqual(mismatch.exception.code, "STAGE_SHA_MISMATCH")
+        self.assertEqual(_git.ref_oid(self.repo, ref), self.base)
+        self.assertEqual(state.run("batch"), run)
+        _git.publish_ref(self.repo, ref, first["staged_oid"])
+        retire = _stage.retire
+
+        def interrupt(*args):
+            retire(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(_stage, "retire", interrupt), self.assertRaises(KeyboardInterrupt):
+            engine.recast_slice(self.repo, "batch", "old", reason="rebuild")
+        self.assertIsNone(_git.ref_oid(self.repo, ref))
+        with self.assertRaises(BbxError):
+            engine.land_batch(self.repo, "batch")
+        result = engine.recast_slice(self.repo, "batch", "old")
+        self.assertEqual(result["reason"], "rebuild")
+        self.assertEqual(result["old_staged_oid"], first["staged_oid"])
+        self.assertEqual(state.run("batch")["slices"]["old"]["rounds"], item["rounds"])
+        self.run_and_stage(engine, "old")
+        engine.land_batch(self.repo, "batch")
+
+    def test_recast_requires_settling_an_interrupted_legacy_landing(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "old")
+        child = Path(run["child_wt"])
+        self.run_and_stage(engine, "old")
+        with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch")
+        state = self.repo_state
+        pending = state.run("batch")
+        attempt, = pending["slices"]["old"]["rounds"]
+        del attempt["dynamic_read_pins"], attempt["candidate_delta"]
+        state.save_run(pending)
+        with self.assertRaises(BbxError) as closed:
+            engine.recast_slice(self.repo, "batch", "old")
+        self.assertEqual(closed.exception.code, "RUN_CLOSED")
+        self.assertEqual(state.run("batch"), pending)
+        with self.assertRaises(BbxError) as error:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(error.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        self.assertIsNone(state.run("batch")["pending_landing"])
+        self.assertFalse((child / "src/old.txt").exists())
+        engine.recast_slice(self.repo, "batch", "old")
+
     def test_reverify_finishes_pending_stage_without_dispatch_or_verification(self):
         dispatch = Mock(side_effect=self.edit_worker)
         engine = WorktreeOccEngine(dispatch)
@@ -22,6 +84,9 @@ class OccStageRecoveryExam(OccTestBase):
         oid = pending["pending_stage"]
         self.assertIsNotNone(oid)
         self.assertIsNone(pending["staged_oid"])
+        with self.assertRaises(BbxError) as rollback:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(rollback.exception.code, "CONTEXT_LEASE_PENDING")
 
         dispatch.assert_called_once()
         dispatch.reset_mock()

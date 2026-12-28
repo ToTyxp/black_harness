@@ -8,7 +8,7 @@ import os
 from time import monotonic, sleep
 from uuid import uuid4
 
-from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, runner_authority_for
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
@@ -310,22 +310,12 @@ class LeaseKernel(WorkerCamp):
             repo, state = g.repository(locator.repo)
             rid, sid, key = locator.run_id, locator.slice_id, locator.lease_id
             with state.slice_transaction(rid, sid):
-                run = state.run(rid)
-                item = run["slices"][sid]
-                row = item.get("lease")
-                attempt = next((a for a in item["rounds"] if a.get("lease_id") == key), None)
-                if (str(repo) != locator.repo or not attempt or attempt["generation"] != locator.generation
-                        or attempt.get("runner_authority") != runner_authority_for(self._config_dir)):
-                    raise BbxError("rollback", "LEASE_MISMATCH", key)
-                if row and row["lease_id"] == key and row["state"] in OPEN_LEASE_STATES:
-                    leases.require_owner(run, item, key, row["state"])
-                    if (attempt != latest(item) or row["state"] == "SUBMITTED"
-                            or not attempt.get("context_rounds")
-                            or set(_budget.authorizations(attempt)) != attempt["attempt_states"].keys()):
-                        raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
-                else:
-                    leases.forget_context(self._config_dir, key)
+                live = leases.rollback_attempt(self._config_dir, state, locator)
+                if not live:
                     continue
+                row, attempt = live
+                if set(_budget.authorizations(attempt)) != attempt["attempt_states"].keys():
+                    raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
             result = self.abort_lease(repo, branch=row["branch"], lease_id=key, reason="RUNTIME_ROLLBACK",
                                       confirm_stopped=confirm_stopped)
             if result["state"] != "ABORTED":
@@ -416,7 +406,7 @@ class LeaseKernel(WorkerCamp):
                     _stop_attempt(attempt)
                 leases.transition(row, "ABORTED", reason)
                 leases.save_run(state, run)
-                if attempt and attempt.get("context_rounds"):
+                if attempt and attempt.get("lease_id") == lease_id:
                     leases.forget_context(self._config_dir, lease_id)
                 return {"ok": True, **row}
             # Fence all further starts, results and exports before asking the pool.
@@ -442,7 +432,7 @@ class LeaseKernel(WorkerCamp):
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
                 _stop_attempt(attempt)
             leases.save_run(state, run)
-            if attempt and attempt.get("context_rounds"):
+            if attempt and attempt.get("lease_id") == lease_id:
                 leases.forget_context(self._config_dir, lease_id)
             return {"ok": True, **current}
 
@@ -469,7 +459,8 @@ class LeaseKernel(WorkerCamp):
             for row in found:
                 if row.state == "SUBMITTED":
                     result = _absorb(repo, state, row)
-                    leases.forget_context(self._config_dir, row.lease_id)
+                    if result["state"] == "ABSORBED":
+                        leases.forget_context(self._config_dir, row.lease_id)
                     return {**result, **summaries[row.lease_id]}
             for row in found:
                 if row.state != "ACTIVE":

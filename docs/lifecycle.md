@@ -22,7 +22,7 @@
 | 宿主 · [只读咨询](../assembly/bbx_cli.py) | 缓存根下 `bbx-consults/consult_<UTC日期>_<随机串>.md` 与 `.md.partial` | 原子改名发布，以文件修改时间判冷 | 成功保留全文，失败保留已抢救正文 | 跳过在途临时文件、符号链接与热文件 | 全量 GC 仅收至少 14 天未改的归档常规文件，预览不建目录或锁 |
 | 宿主 · [审查归档](../boxes/worktree_occ/) 与[队长通信](../boxes/agy_relay/__init__.py) | `bbx-reviews/inst_*`、配置根下 `<config_dir>/leads/` 绑定 | 实例、Codex 分支绑定键及绑定锁 | 保留报告和续接信息 | 热项、活跃项或忙锁跳过 | 仅收本仓封存实例至少 14 天未改的归档和绑定，复核锁文件，排除会话目录 |
 | 事实账本 · [存储](../boxes/fact_ledger/storage.py) 与[索引](../boxes/fact_ledger/_index.py) | 按日 JSONL、`.keys-v2` | `<log_dir>/.events.lock` 串行追加，索引核验文件身份、偏移与尾锚 | 批写重放按命中日文件补刷后释锁 | 追加前处理残尾，缓存失效从原文重建 | 保留事实，禁止 GC 删账或改写 `.keys-v1` |
-| 宿主 · [续读租约](../boxes/worktree_occ/_leases.py) | `<config_dir>/context-leases/*.json` | 续读授权前登记 | 结清撤销 | 存疑保留 | [回滚](rollback.md)复核批次 |
+| [OCC](../boxes/worktree_occ/_leases.py) | `<config_dir>/context-leases/*.json` | 续读授权或动态读集候选落盘前登记 | 结清撤销 | 存疑保留 | [回滚](rollback.md)复核 |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |
 
 **工作树归属**。OCC 在仓外复用 `<workspace_root>/.worker-cwd`（`0700` 空目录）。虚拟 `wt_real` 不建目录。只读核验 `.git/bbx/workspace_id` 与 `<workspace_root>/.bbx-workspace.json`，拷贝冲突即拒绝。写事务持策略锁复核并绑定。同盘搬家核对设备和 inode，执行 `git worktree repair` 并[更新路径](rollback.md)。

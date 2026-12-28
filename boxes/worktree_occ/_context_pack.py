@@ -142,7 +142,7 @@ def initial(repo, state, run, attempt, policy):
     return dict(context=blocks, omitted_non_text=omitted, documents=documents)
 
 
-def supplement(repo, attempt, reads, policy, number, total):
+def supplement(repo, attempt, reads, policy, number, total, identity):
     if number > policy.max_context_rounds or len(reads) > policy.max_reads_per_round:
         raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED")
     base = attempt["base_sha"]
@@ -155,4 +155,4 @@ def supplement(repo, attempt, reads, policy, number, total):
         blocks.append(_block(read, text))
         _pin(attempt, read.path, entry)
     limit = min(policy.max_read_bytes_per_round, policy.max_total_read_bytes - total)
-    return encode(dict(base_sha=base, context=blocks), limit)
+    return encode(dict(identity, context=blocks), limit)

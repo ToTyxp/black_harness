@@ -11,6 +11,7 @@ from time import time
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
+from contracts.ports.runner_contract import runner_authority_for
 from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
 from vocab import LEASES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
@@ -89,12 +90,53 @@ def context_locators(config):
 
 
 def track_context(config, repo, row):
-    """Publish a rollback locator before the first context authorization becomes durable."""
+    """Publish the locator before authorizing a child turn or persisting a dependent candidate."""
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
     root = _context_root(config, create=True)
     _state.sync_directory(config)
     locator = ContextLocator(str(repo), row["run_id"], row["slice_id"], row["lease_id"], row["generation"])
     _state.write_json(root / _context_name(locator.lease_id), asdict(locator))
+
+
+def publication_pending(run, item, attempt):
+    """A synchronous HEAD can still be staged via reverify without a live lease."""
+    if (run["landed"] or run.get("merged_verified_sha")
+            or item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {})):
+        return False
+    oid = attempt.get("pinned_oid")
+    return bool(oid and attempt.get("dynamic_read_pins") and (
+        oid in (item["pending_stage"], item["staged_oid"], item["head_sha"])
+        or attempt["state"] == "started"
+        or item["pending_rebase"] and attempt["generation"] == item["generation"]))
+
+
+def rollback_attempt(config, state, locator):
+    run = state.run(locator.run_id)
+    item = run["slices"][locator.slice_id]
+    key = locator.lease_id
+    attempt = next((a for a in item["rounds"] if a.get("lease_id") == key), None)
+    if (str(state.primary) != locator.repo or item["slice_id"] != locator.slice_id
+            or not attempt or attempt["generation"] != locator.generation
+            or attempt.get("runner_authority") != runner_authority_for(config)):
+        raise BbxError("rollback", "LEASE_MISMATCH", key)
+    if publication_pending(run, item, attempt):
+        detail = f"CONTEXT_LEASE_PENDING {locator.run_id}/{locator.slice_id} {key}"
+        raise BbxError("rollback", "CONTEXT_LEASE_PENDING", detail)
+    row = item.get("lease")
+    if not row or row["lease_id"] != key or row["state"] not in OPEN_LEASE_STATES:
+        forget_context(config, key)
+        return None
+    require_owner(run, item, key, row["state"])
+    if attempt != item["rounds"][-1] or row["state"] == "SUBMITTED" or not attempt.get("context_rounds"):
+        raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
+    return row, attempt
+
+
+def retire_candidates(config, item):
+    """Only after a durable landing or recast can all candidate locators be retired."""
+    for attempt in item["rounds"]:
+        if attempt.get("dynamic_read_pins") and attempt.get("pinned_oid") and attempt.get("lease_id"):
+            forget_context(config, attempt["lease_id"])
 
 
 def forget_context(config, key):
@@ -257,6 +299,10 @@ def require_manual_publication(run):
         raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])
 
 
+def publishable(item):
+    return item["staged_oid"] and not item["pending_rebase"] and not item["pending_recast"]
+
+
 def check_publication(state, run):
     """Reacquire write scopes under policy_lock for the staged batch CAS."""
     _records.require_active_branch(state, run["target_ref"], run=run)
@@ -266,7 +312,7 @@ def check_publication(state, run):
     occupied = occupied_scopes(state, run["target_ref"], owned)
     reservations = {}
     for sid, item in run["slices"].items():
-        if not item["staged_oid"] or sid in prior:
+        if sid in prior or not publishable(item):
             continue
         if "request" in run and "recovery" not in item:
             raise BbxError("lease", "LEASE_REQUIRED", sid)

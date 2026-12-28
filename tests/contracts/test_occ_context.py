@@ -68,7 +68,7 @@ class ContextExam(LeaseKernelBase):
             context_refs=["base.txt:1-1"], plan=str(self.child / "src/protected.txt")))
         with patch.object(_context_pack.g, "output", wraps=_context_pack.g.output) as output:
             initial = _context_pack.initial(self.repo, self.repo_state, dict(child_wt=str(self.child)), attempt, policy)
-            _context_pack.supplement(self.repo, attempt, (ContextRead("base.txt", 1, 1),), policy, 1, 0)
+            _context_pack.supplement(self.repo, attempt, (ContextRead("base.txt", 1, 1),), policy, 1, 0, {})
         self.assertEqual(initial["documents"]["plan"], "contract\n")
         first, second = [call.args for call in output.call_args_list if "ls-tree" in call.args]
         self.assertIn("--literal-pathspecs", first)
@@ -95,6 +95,8 @@ class ContextExam(LeaseKernelBase):
         self.assertTrue(result["ok"], result)
         self.assertEqual([r.budget.attempt_id for r in calls], [ticket.attempt_id, ticket.attempt_id + ":ctx1"])
         self.assertEqual(calls[1].session_id, "thread")
+        for key in ("instance_id", "run_id", "slice_id", "round_id", "base_sha"):
+            self.assertEqual(parsed_prompt(calls[1])[key], parsed_prompt(calls[0])[key])
         self.assertEqual(parsed_prompt(calls[1])["context"][0]["text"], "1: base\n")
         item = self.repo_state.run(ticket.run_id)["slices"]["one"]
         self.assertEqual(item["attempts_used"], 1)
@@ -111,6 +113,38 @@ class ContextExam(LeaseKernelBase):
         with self.verifier(side_effect=drift):
             receipt = self.wait(ticket.lease_id)
         self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
+        self.assertFalse((self.child / "src/one.txt").exists())
+
+    def test_blocked_reuse_preserves_supplement_through_continuation(self):
+        calls = []
+
+        def worker(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return self.edit_worker(request)
+            if len(calls) == 4:
+                self.assertEqual(request.session_id, "thread")
+                return self.edit_worker(request)
+            key = request.budget.attempt_id
+            request.on_pool_binding(PoolBinding("pool", "thread", key, request.lease_id, request.generation))
+            request.confirm_start(key)
+            if len(calls) == 2:
+                return TurnResult(True, 0, worker_state="need_context", session_id="thread",
+                                  reads=(ContextRead("src/protected.txt", 1, 1),))
+            return TurnResult(True, 0, worker_state="blocked", session_id="thread")
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "one")
+        first = engine.run_slice(self.repo, "batch", "one")
+        blocked = engine.run_slice(self.repo, "batch", "one")
+        self.assertEqual(first["pinned_oid"], blocked["pinned_oid"])
+        self.assertEqual([p["path"] for p in first["dynamic_read_pins"]], ["base.txt"])
+        final = engine.run_slice(self.repo, "batch", "one", continue_turn=True, auto_stage=True)
+        self.assertTrue(final["staged"], final)
+        self.assertEqual([p["path"] for p in final["dynamic_read_pins"]], ["base.txt", "src/protected.txt"])
+        (self.child / "src/protected.txt").write_text("drift")
+        commit_paths(self.child, "Change dependency", "src/protected.txt")
+        self.check_error("API_PIN_DRIFT", engine.land_batch, self.repo, "batch")
         self.assertFalse((self.child / "src/one.txt").exists())
 
     def test_mixed_rebase_inherits_supplement_pins_except_resolved_path(self):
@@ -198,7 +232,7 @@ class ContextExam(LeaseKernelBase):
             (reads, policy, policy.max_total_read_bytes - 1),
         ):
             self.check_error("CONTEXT_ROUNDS_EXCEEDED", _context_pack.supplement,
-                             self.repo, attempt, batch, limits, 1, total)
+                             self.repo, attempt, batch, limits, 1, total, {})
 
     def test_unstarted_child_does_not_refund_the_parent_turn(self):
         def worker(request):

@@ -173,34 +173,39 @@ def require_pins(attempt):
     return attempt["dynamic_read_pins"]
 
 
-def owner(item, attempt):
-    """Bind every reuse to the worker that exported the commit, including after reverify."""
-    require_pins(attempt)
+def inherit_pins(attempt, source):
+    pins = attempt["dynamic_read_pins"]
+    for pin in require_pins(source):
+        if pin not in pins:
+            pins.append(pin)
+
+
+def exporter(item, attempt):
     original = next((row for row in item["rounds"] if row["round_id"] == attempt["candidate_round_id"]), None)
     if (not original or original.get("pinned_oid") != attempt["pinned_oid"]
             or original["base_sha"] != attempt["base_sha"] or original["dispatch_kind"] != "worker"):
         raise BbxError("audit", "GIT_FENCE_DENY", "Candidate round binding mismatch")
+    return original
+
+
+def owner(item, attempt):
+    """Bind every reuse to the worker that exported the commit, including after reverify."""
+    require_pins(attempt)
+    original = exporter(item, attempt)
     require_pins(original)
     if "candidate_delta" not in original or original["spec"].get("edits") != item["spec"].get("edits"):
         raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", "Run the current specification again")
     return original
 
 
-def audit(repo, run, item, attempt):
-    """Validate the persisted OID and original round identity independently of the draft."""
+def check_origin(repo, run, item, attempt):
+    """Prove ownership even for a retired format that cannot be published."""
     base, tip = attempt["base_sha"], attempt["pinned_oid"]
     if g.line(repo, "rev-list", "-1", "--parents", tip).split() != [tip, base]:
         raise BbxError("audit", "NON_LINEAR_HISTORY", tip)
-    scope = attempt["spec"]["scope"]
     identity = run["run_id"], item["slice_id"], attempt["candidate_round_id"]
     try:
         check_tree(repo, tip)
-        original = owner(item, attempt)
-        delta = _delta(repo, base, tip, original["turn"]["deliverables"], scope)
-        if delta != original.get("candidate_delta"):
-            raise ValueError("Candidate differs from the frozen delta")
-        entries = [(path, row["new_mode"].encode(), row["oid"].encode()) for path, row in delta.items()]
-        check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
         raw = g.output(repo, "cat-file", "commit", tip)
         body_lines(raw.partition(b"\n\n")[2].decode(), identity)
         expected = f"{g.IDENTITY_CONFIG['user.name']} <{g.IDENTITY_CONFIG['user.email']}>".encode()
@@ -208,6 +213,22 @@ def audit(repo, run, item, attempt):
                    if line.startswith((b"author ", b"committer "))]
         if authors != [expected, expected]:
             raise ValueError("Unexpected candidate identity")
+    except ValueError as exc:
+        raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
+
+
+def audit(repo, run, item, attempt):
+    """Validate the persisted OID and original round identity independently of the draft."""
+    check_origin(repo, run, item, attempt)
+    base, tip = attempt["base_sha"], attempt["pinned_oid"]
+    scope = attempt["spec"]["scope"]
+    try:
+        original = owner(item, attempt)
+        delta = _delta(repo, base, tip, original["turn"]["deliverables"], scope)
+        if delta != original.get("candidate_delta"):
+            raise ValueError("Candidate differs from the frozen delta")
+        entries = [(path, row["new_mode"].encode(), row["oid"].encode()) for path, row in delta.items()]
+        check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
     except ValueError as exc:
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
     return {"head_sha": tip, "full_commits": [tip], "delta_commits": [] if tip == attempt["expected_head_sha"] else [tip],

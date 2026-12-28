@@ -2,14 +2,92 @@
 
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
-from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
+from boxes.worktree_occ import _candidate_tree, _git
+from contracts.ports.runner_contract import TurnResult
+from contracts.ports.worktree_contract import BranchContract
+from contracts.primitives.batch_edits import BatchEdit
+from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccRecastExam(OccTestBase):
+    def test_rebase_interruption_keeps_staged_source_and_exhausted_budget(self):
+        for name, interrupt, retry in (("export", "export", dict(rebase_target=True)),
+                                       ("audit", "audit", dict(continue_turn=True))):
+            with self.subTest(name=name):
+                engine = WorktreeOccEngine(self.edit_worker)
+                engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1))
+                run = self.init(engine, name, run_id=name)
+                first = self.run_and_stage(engine, name, run_id=name)
+                command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+                recovered = WorktreeOccEngine(self.unexpected_worker)
+                target, method = ((_candidate_tree, "export") if interrupt == "export"
+                                  else (recovered._rounds, "_audit"))
+                with patch.object(target, method, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    recovered.run_slice(self.repo, name, name, rebase_target=True, auto_stage=True)
+                item = self.repo_state.run(name)["slices"][name]
+                self.assertEqual(item["base_sha"], run["base_sha"])
+                self.assertEqual(item["staged_oid"], first["pinned_oid"])
+                self.assertEqual(_git.ref_oid(self.repo, first["staged_ref"]), first["pinned_oid"])
+                with self.assertRaises(BbxError):
+                    recovered.land_batch(self.repo, name)
+                result = recovered.run_slice(self.repo, name, name, auto_stage=True, **retry)
+                self.assertTrue(result["staged"], result)
+                item = self.repo_state.run(name)["slices"][name]
+                self.assertIsNone(item["pending_rebase"])
+                self.assertEqual((item["attempts_used"], item["generation"]), (1, 2))
+                self.assertEqual(item["base_sha"], _git.head(run["child_wt"]))
+                recovered.land_batch(self.repo, name)
+
+    def test_rebase_recovers_persisted_mixed_resolution_without_redispatch(self):
+        worker = Mock(side_effect=[
+            TurnResult(True, 0, worker_state="completed", edits=(
+                BatchEdit("create", "src/clean", new="keep"), BatchEdit("edit", "base.txt", "base", "mine"))),
+            TurnResult(True, 0, worker_state="completed", edits=(BatchEdit("edit", "base.txt", "other", "both"),)),
+        ])
+        engine = WorktreeOccEngine(worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2))
+        run = self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={"scope": {"allowed": ["base.txt", "src/clean"]}})
+        self.run_and_stage(engine, "one")
+        child = Path(run["child_wt"])
+        (child / "base.txt").write_text("other")
+        command(child, "commit", "-am", "Conflict")
+        with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        result = engine.run_slice(self.repo, "batch", "one", continue_turn=True, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(worker.call_count, 2)
+        engine.land_batch(self.repo, "batch")
+        self.assertEqual((child / "base.txt").read_text(), "both")
+        self.assertEqual((child / "src/clean").read_text(), "keep")
+
+    def test_unready_escalation_requires_release_and_fence(self):
+        fence = Mock()
+        engine = WorktreeOccEngine(self.edit_worker, git_fence=fence)
+        spec = dict(slice_id="one", intent="Edit", verify_cmd="test -f base.txt", scope={"allowed": ["src/**"]})
+        receipt = engine.submit(self.repo, branch="delivery", request_id="retry", slices=[spec])
+        engine.handoff_camp(self.repo, receipt, failure="JOB_HOST_START_FAILED")
+        state = self.repo_state
+        run = state.run(receipt.run_id)
+        item = run["slices"]["one"]
+        item.update(ready=False, host_released=False)
+        state.save_run(run)
+        fence.reset_mock()
+        with self.assertRaises(BbxError):
+            engine.run_slice(self.repo, receipt.run_id, "one")
+        item["host_released"] = True
+        state.save_run(run)
+        fence.reset_mock()
+        row = engine.run_slice(self.repo, receipt.run_id, "one", auto_stage=True)
+        self.assertTrue(row["staged"], row)
+        fence.assert_called_once_with(self.repo / ".git")
+        self.assertFalse(Path(item["wt_real"]).exists())
+        self.assertEqual(state.run(receipt.run_id)["request"], run["request"])
+
     def test_reverify_and_recast_keep_committed_progress(self):
         turns = []
 

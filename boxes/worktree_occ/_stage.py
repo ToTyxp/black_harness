@@ -6,6 +6,28 @@ from . import _candidate_tree as candidate, _git as g, _lease_state as leases
 from ._spec import _require_run_open, item_for, latest, require_open
 
 
+def checked_stage(repo, run, item):
+    staged, pending = item["staged_oid"], item["pending_stage"]
+    ref = g.staged_ref(run["run_id"], item["slice_id"])
+    oid = g.ref_oid(repo, ref)
+    expected = staged or pending
+    valid_refs = (None, pending) if pending else (staged,)
+    if staged and pending or oid not in valid_refs or expected and expected != item["head_sha"]:
+        raise BbxError("stage", "STAGE_SHA_MISMATCH", ref)
+    return expected
+
+
+def retire(repo, run, item, expected):
+    """Only the journaled ref can disappear between the journal write and final snapshot."""
+    ref = g.staged_ref(run["run_id"], item["slice_id"])
+    actual = g.ref_oid(repo, ref)
+    if expected != (item["staged_oid"] or item["pending_stage"]) or actual not in (None, expected):
+        raise BbxError("stage", "STAGE_SHA_MISMATCH", ref)
+    if actual:
+        g.git(repo, "update-ref", "--no-deref", "-d", ref, actual)
+    item.update(staged_oid=None, staged_round_id=None, pending_stage=None)
+
+
 def receipt(repo, state, run_id, sid, result, auto_stage):
     if result["ok"] and auto_stage:
         try:
@@ -19,6 +41,8 @@ def stage(repo, state, run_id, sid):
     # The caller holds the slice lock. The pending record survives a crash between ref and state writes.
     run = state.run(run_id)
     item = item_for(run, sid)
+    if item["pending_recast"]:
+        raise BbxError("stage", "RECAST_INTERRUPTED", sid)
     if item.get("pending_rebase"):
         raise BbxError("stage", "REBASE_INTERRUPTED", sid)
     staged = item["staged_oid"]

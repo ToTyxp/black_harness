@@ -26,6 +26,11 @@ WORKER_HARNESS_INSTRUCTIONS = (
 )
 
 
+def _identity(run, item, attempt):
+    return dict(instance_id=run["instance_id"], run_id=run["run_id"], slice_id=item["slice_id"],
+                round_id=attempt["round_id"], base_sha=attempt["base_sha"])
+
+
 def _prompt(repo, state, run, item, attempt, policy):
     frozen_spec = attempt["spec"]
     prompt_spec = spec_fields(frozen_spec)
@@ -39,9 +44,7 @@ def _prompt(repo, state, run, item, attempt, policy):
         background = contract["base_ref"] != g.MAIN_REF and "branch_goal" in prompt_spec
         prompt_spec["plan_role"] = "background_only" if background else "primary"
     payload = {
-        "instance_id": run["instance_id"],
-        "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
-        "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
+        **_identity(run, item, attempt), "expected_head_sha": attempt["expected_head_sha"],
         "spec_version": attempt["spec_version"], **prompt_spec,
         "findings": attempt["findings"] or "", "note": attempt["note"],
     }
@@ -145,7 +148,8 @@ def dispatch(rounds, repo, state, run, item, attempt):
                 raise BbxError("worker", "INVALID_WORKER_RECEIPT")
             session = turn.session_id
             number += 1
-            prompt = _context_pack.supplement(repo, attempt, turn.reads, policy, number, total)
+            prompt = _context_pack.supplement(repo, attempt, turn.reads, policy, number, total,
+                                              _identity(run, item, attempt))
             total += len(prompt.encode())
     except (OSError, ValueError) as exc:
         return TurnResult(False, 1, phase="context", reason="INVALID_CONTEXT", detail=str(exc))
