@@ -30,12 +30,9 @@ def ready(repo, state, run, sid, item, fence):
         return
     require_open(run, item)
     _validate(repo, state, run, sid, item, fence)
-    recovery = item.get("recovery")
     if (item["ready"] is not False or item["rounds"] or item["attempts_used"] or item["session_id"]
             or item["head_sha"] != run["base_sha"] or item["base_sha"] != run["base_sha"]
-            or "request" in run and (not recovery or recovery["state"] != "ESCALATED"
-                or item.get("host_released") is not True
-                or any(recovery[key] for key in ("pool_instance_id", "thread_id", "turn_id", "candidate_oid")))):
+            or "request" in run and not leases.unstarted_recovery(item)):
         raise BbxError("recast", "SLICE_NOT_READY", sid)
     item["ready"] = True
 
@@ -112,8 +109,8 @@ def recast(repo, state, run, sid, reason, fence):
         _stage.retire(repo, run, item, staged)
     if rebase:
         pending["abandoned_rebase"] = rebase
-        if imported:
-            pending["abandoned_imported_oid"] = imported
+    if imported:
+        pending["abandoned_imported_oid"] = imported
     _reset(run, item, pending, "SLICE_RECAST")
     leases.save_run(state, run)
     return {"run_id": rid, "slice_id": sid, "head_sha": item["head_sha"], **pending}

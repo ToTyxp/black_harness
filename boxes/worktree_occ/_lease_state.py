@@ -223,6 +223,13 @@ def require_owner(run, item, lease_id, expected="ACTIVE"):
     return row
 
 
+def unstarted_recovery(item):
+    row = item.get("recovery")
+    return (isinstance(row, dict) and row["state"] == "ESCALATED" and item.get("host_released") is True
+            and all(row[key] is None for key in (
+                "pool_instance_id", "thread_id", "turn_id", "candidate_oid", "manifest_sha256")))
+
+
 def prepare_manual(run, item):
     """Retire only a settled escalation. The original request and tickets stay immutable."""
     row = item.get("lease")

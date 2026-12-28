@@ -150,6 +150,43 @@ class OccGcExam(OccTestBase):
         self.assertEqual(reset["previous_head_sha"], first["staged_oid"])
         self.check_import_archived(self.seal_delivery("unused"), ref)
 
+    def test_recast_after_interrupted_inline_verification_archives_audited_import(self):
+        self.init(self.engine, "old", run_id="unused")
+        args = self.repo, "unused", "old"
+        self.engine.update_spec(*args, patch={"edits": [dict(op="create", path="src/old", new="old")]})
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(*args)
+        ref = _git.imported_ref("unused", "old")
+        imported = _git.ref_oid(self.repo, ref)
+        state = self.repo_state
+        run = state.run("unused")
+        item = run["slices"]["old"]
+        attempt, = item["rounds"]
+        self.assertEqual(imported, attempt["pinned_oid"])
+        self.assertNotEqual(imported, item["head_sha"])
+        for change in (dict(candidate_delta={}), dict(candidate_round_id="r2"), dict(generation=2),
+                       dict(expected_head_sha=imported), dict(fence_ok=True)):
+            with self.subTest(change=change), patch.dict(attempt, change):
+                state.save_run(run)
+                with self.assertRaises(BbxError):
+                    self.engine.recast_slice(*args)
+                self.assertEqual(state.run("unused"), run)
+                self.assertEqual(_git.ref_oid(self.repo, ref), imported)
+        state.save_run(run)
+        reset = self.engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_imported_oid"], imported)
+        self.assertNotIn("abandoned_rebase", reset)
+        self.assertEqual(reset["previous_head_source"], "ledger")
+        self.assertEqual(reset["previous_head_sha"], item["head_sha"])
+        self.assertEqual(state.run("unused")["slices"]["old"]["attempts_used"], 0)
+        self.assertEqual(_git.ref_oid(self.repo, ref), imported)
+        hot = self.seal_delivery("unused")
+        _git.publish_ref(self.repo, ref, _git.head(self.repo))
+        self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
+        self.assertTrue(hot.exists())
+        _git.publish_ref(self.repo, ref, imported)
+        self.check_import_archived(hot, ref)
+
     def test_aborted_job_import_requires_its_own_export_before_collection(self):
         self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
         ticket, = self.engine.submit(self.repo, branch="delivery", request_id="abort", slices=[spec("old")]).tickets

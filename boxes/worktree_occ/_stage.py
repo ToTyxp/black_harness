@@ -50,6 +50,13 @@ def _check_source(run, item, oid, pending):
     return attempt
 
 
+def spec_follows(previous, row):
+    version = row["spec_version"]
+    return (type(version) is int and type(previous["spec_version"]) is int and version >= previous["spec_version"]
+            and row["spec"]["instance_id"] == previous["spec"]["instance_id"]
+            and (version > previous["spec_version"] or row["spec"] == previous["spec"]))
+
+
 def matches_rebase_spec(pending, row):
     return (row["spec_version"] == pending.get("spec_version")
             and leases.digest(row["spec"]) == pending.get("spec_sha256"))
@@ -107,12 +114,30 @@ def resume_export(repo, run, item):
     return imported
 
 
+def _interrupted_import(repo, run, item):
+    attempt = latest(item)
+    if not attempt or attempt["state"] != "started" or not attempt.get("pinned_oid"):
+        return None
+    # Legacy exports have no frozen delta to authorize collection.
+    if "dynamic_read_pins" not in attempt and "candidate_delta" not in attempt:
+        return None
+    imported = g.ref_oid(repo, g.imported_ref(run["run_id"], item["slice_id"]))
+    # A crash before publication can leave an older ref, including one retained by a recast.
+    if imported == item["head_sha"] or imported != attempt["pinned_oid"]:
+        return None
+    if not spec_follows(attempt, item):
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    return candidate.audit_interrupted_export(repo, run, item, attempt, phase="recast")
+
+
 def recast_source(repo, run, item, rebase):
     """Prove the staged source and imported ref before considering withdrawal."""
     retiring = bool(item["pending_recast"] or rebase)
     oid = checked_stage(repo, run, item, retiring=retiring)
+    if not oid and not rebase:
+        return None, _interrupted_import(repo, run, item)
     attempt = _check_source(run, item, oid, rebase) if oid else None
-    imported = pending_export(repo, run, item, retiring=True) if oid or rebase else None
+    imported = pending_export(repo, run, item, retiring=True)
     if attempt:
         candidate.audit_retirement(repo, run, item, attempt)
     return oid, imported and imported["pinned_oid"]

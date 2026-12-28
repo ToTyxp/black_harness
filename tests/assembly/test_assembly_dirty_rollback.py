@@ -779,16 +779,32 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         return current, child
 
     def test_stable_rejections_after_interrupted_recovery_rebase_allow_only_withdrawal(self):
+        self.check_recovery_withdrawal(host_failed=False)
+
+    def test_stable_reverify_after_unstarted_ticket_and_scope_change_allows_withdrawal(self):
+        self.check_recovery_withdrawal(host_failed=True)
+
+    def check_recovery_withdrawal(self, *, host_failed):
         current, branch, child = self.recovery_branch()
         stable, = STABLE_RELEASES
         occ = self.runtime.occ
-        spec = dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="false")
-        ticket, = occ.submit(self.repo, branch=branch, request_id="recover", slices=[spec]).tickets
+        allowed = ["one", "two"] if host_failed else ["one"]
+        spec = dict(slice_id="one", intent="Edit", scope=dict(allowed=allowed), verify_cmd="false")
+        receipt = occ.submit(self.repo, branch=branch, request_id="recover", slices=[spec])
+        ticket, = receipt.tickets
         rid = ticket.run_id
         with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request, **kw: complete(request, "one")):
-            first = occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+            if host_failed:
+                occ.handoff_camp(self.repo, receipt, failure="JOB_HOST_START_FAILED")
+                occ.recast_slice(self.repo, rid, "one")
+                occ.update_spec(self.repo, rid, "one", patch={"scope": {"allowed": ["one"]}})
+                first = occ.run_slice(self.repo, rid, "one")
+            else:
+                first = occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
         self.assertFalse(first["local_verify"]["ok"])
-        self.assertEqual(occ.status(self.repo, rid)["run"]["slices"]["one"]["lease"]["state"], "ESCALATED")
+        lease = occ.status(self.repo, rid)["run"]["slices"]["one"]["recovery" if host_failed else "lease"]
+        self.assertEqual(lease["state"], "ESCALATED")
+        self.assertEqual(lease["write_scope"], allowed)
         change(child, "README.md", "advance")
         with patch.object(_verify, "verify", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             occ.run_slice(self.repo, rid, "one", rebase_target=True)

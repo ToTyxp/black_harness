@@ -12,6 +12,33 @@ from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
+    def test_interrupted_import_retires_under_its_frozen_scope_after_spec_change(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "one")
+        args = self.repo, "batch", "one"
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(*args)
+        before = self.repo_state.run("batch")["slices"]["one"]
+        engine.update_spec(*args, patch={"scope": {"allowed": ["src/other"]}})
+        reset = engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_imported_oid"], before["rounds"][0]["pinned_oid"])
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertEqual(after["spec"]["scope"]["allowed"], ["src/other"])
+        self.assertEqual(after["rounds"][0]["spec"], before["spec"])
+
+    def test_interruption_before_import_does_not_claim_a_previous_recast_ref(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "one")
+        args = self.repo, "batch", "one"
+        first = engine.run_slice(*args)
+        engine.recast_slice(*args)
+        with patch.object(_git, "publish_ref", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(*args)
+        reset = engine.recast_slice(*args)
+        self.assertNotIn("abandoned_imported_oid", reset)
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), first["pinned_oid"])
+
     def test_reverified_stage_requires_an_intact_export_for_withdrawal(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         self.init(engine, "one")

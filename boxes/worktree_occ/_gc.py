@@ -20,7 +20,7 @@ from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR, WORK
 
 from . import _candidate_tree as candidate, _delegations, _journals, _landing, _snapshots, _git as g
 from . import _legacy_jj_gc as jj, _lease_state as leases, _records
-from ._spec import latest, pending_rebase, slice_base
+from ._spec import latest, pending_rebase
 from ._state import State, directory, pending_landing, read_json, scan, sync_directory, write_json
 
 
@@ -242,16 +242,11 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, primary_g
 
 
 def _aborted_import(repo, run, item, attempt):
-    """The pre-verification save pins the export before the final HEAD save."""
     lease = leases.require_owner(run, item, attempt["lease_id"], "ABORTED")
-    if (attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
-            or attempt["generation"] != lease["generation"] or attempt["budget"]["attempt_id"] != lease["attempt_id"]
-            or attempt["base_sha"] != slice_base(run, item) or attempt["expected_head_sha"] != item["head_sha"]
-            or attempt["head_sha"] != item["head_sha"] or attempt["spec_version"] != item["spec_version"]
+    if (attempt["budget"]["attempt_id"] != lease["attempt_id"] or attempt["spec_version"] != item["spec_version"]
             or attempt["spec"] != item["spec"]):
         raise BbxError("gc", "CANDIDATE_MISMATCH", item["slice_id"])
-    candidate.audit_export_retirement(repo, run, item, attempt)
-    return attempt["pinned_oid"]
+    return candidate.audit_interrupted_export(repo, run, item, attempt, phase="gc")
 
 
 def _imported_heads(repo, run, item, ref, disposed, out):
@@ -259,7 +254,7 @@ def _imported_heads(repo, run, item, ref, disposed, out):
     for row in item.get("recasts", ()):
         if row.get("previous_head_source") == "imported_ref":
             heads.add(row["previous_head_sha"])
-        if row.get("abandoned_rebase") and row.get("abandoned_imported_oid"):
+        if row.get("abandoned_imported_oid"):
             heads.add(row["abandoned_imported_oid"])
     attempt = latest(item)
     if (disposed and attempt and attempt["state"] == "started" and attempt.get("pinned_oid")

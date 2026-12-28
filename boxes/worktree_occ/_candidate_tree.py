@@ -12,7 +12,7 @@ from contracts.primitives.path_rules import fold, is_metadata_path, repo_path
 from vocab import BbxError
 
 from . import _edits, _git as g
-from ._spec import edits_stripped
+from ._spec import edits_stripped, slice_base
 from .hooks.rules import BLOB_LIMIT, F3_FORMAT, MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
@@ -265,6 +265,18 @@ def audit_export_retirement(repo, run, item, original):
     require_pins(original)
     check_origin(repo, run, item, original)
     _audit_delta(repo, original, original)
+
+
+def audit_interrupted_export(repo, run, item, attempt, *, phase):
+    """The pre-verification snapshot pins the export while HEAD still names its predecessor."""
+    if (attempt["state"] != "started" or attempt["round_id"] != f"r{len(item['rounds'])}"
+            or attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
+            or type(attempt["generation"]) is not int or attempt["generation"] != item["generation"]
+            or attempt["base_sha"] != slice_base(run, item) or attempt["expected_head_sha"] != item["head_sha"]
+            or attempt["head_sha"] != item["head_sha"]):
+        raise BbxError(phase, "CANDIDATE_MISMATCH", item["slice_id"])
+    audit_export_retirement(repo, run, item, attempt)
+    return attempt["pinned_oid"]
 
 
 def audit_retirement(repo, run, item, attempt):

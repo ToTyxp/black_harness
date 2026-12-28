@@ -66,15 +66,27 @@ def _rebase_end(item, pending):
     return end
 
 
-def _spec_follows(previous, row):
-    version = row["spec_version"]
-    return (type(version) is int and version >= previous["spec_version"]
-            and row["spec"]["instance_id"] == previous["spec"]["instance_id"]
-            and (version > previous["spec_version"] or row["spec"] == previous["spec"]))
+def _rejected_worker(row, used):
+    """Stable dispatch records runner authority before it can authorize a worker."""
+    turn = row["turn"]
+    return (row["dispatch_kind"] == "worker" and "pinned_oid" not in row and "candidate_round_id" not in row
+            and row["fence_ok"] is None and row["attempt_state"] == "rejected" and row["attempt_states"] == {}
+            and row["attempt_no"] == used + 1 and turn["ok"] is False and turn["worker_state"] is None
+            and turn["reason"] == row["reason"] and not turn["metrics"].get("turn_started")
+            and all(turn["metrics"][key] == [] for key in (
+                "authorized_attempt_ids", "started_attempt_ids", "unknown_attempt_ids")))
+
+
+def _rejected_reverify(row, base, head, source_id):
+    failure, turn = row["failure"], row["turn"]
+    return (head != base and row["pinned_oid"] == head and row["candidate_round_id"] == source_id
+            and row["fence_ok"] is False and failure["phase"] == "audit" and failure["code"] == row["reason"]
+            and not row.keys() & {"runner_authority", "attempt_states", "attempt_state", "budget"}
+            and row["lease_id"] and turn["ok"] is True and turn["worker_state"] == "completed"
+            and turn["metrics"] == {})
 
 
 def _rejected_round(row, base, head, source_id, used):
-    """Stable dispatch records runner authority before it can authorize a worker."""
     turn = row["turn"]
     if (row["state"] != "finished" or not row["ended_at"] or "owner_pid" in row
             or row["ok"] is not False or row["staged"] is not False or not row["reason"]
@@ -87,18 +99,8 @@ def _rejected_round(row, base, head, source_id, used):
             or turn["pool_instance_id"] is not None or turn["turn_id"] is not None):
         return False
     if row["dispatch_kind"] == "reverify":
-        failure = row["failure"]
-        return (head != base and row["pinned_oid"] == head and row["candidate_round_id"] == source_id
-                and row["fence_ok"] is False and failure["phase"] == "audit" and failure["code"] == row["reason"]
-                and not row.keys() & {"runner_authority", "attempt_states", "attempt_state", "budget"}
-                and row["lease_id"] and turn["ok"] is True and turn["worker_state"] == "completed"
-                and turn["metrics"] == {})
-    return (row["dispatch_kind"] == "worker" and "pinned_oid" not in row and "candidate_round_id" not in row
-            and row["fence_ok"] is None and row["attempt_state"] == "rejected" and row["attempt_states"] == {}
-            and row["attempt_no"] == used + 1 and turn["ok"] is False and turn["worker_state"] is None
-            and turn["reason"] == row["reason"] and not turn["metrics"].get("turn_started")
-            and all(turn["metrics"][key] == [] for key in (
-                "authorized_attempt_ids", "started_attempt_ids", "unknown_attempt_ids")))
+        return _rejected_reverify(row, base, head, source_id)
+    return _rejected_worker(row, used)
 
 
 def _recovery_matches(run, item, pending):
@@ -106,14 +108,23 @@ def _recovery_matches(run, item, pending):
     if (not isinstance(recovery, dict) or type(recovery.get("generation")) is not int
             or not 0 < recovery["generation"] < pending["generation"]):
         return False
-    # Validate the retired lease against the immutable submit ticket at its original generation.
     first = item["rounds"][0]
-    submitted = dict(slice_id=item["slice_id"], lease=recovery,
-                     generation=recovery["generation"], spec=first["spec"])
+    generation = recovery["generation"]
+    if type(first["generation"]) is not int or first["generation"] < generation:
+        return False
+    if first["generation"] == generation:
+        if first["lease_id"] != recovery["lease_id"] or first["budget"]["attempt_id"] != recovery["attempt_id"]:
+            return False
+        spec = first["spec"]
+    else:
+        # A host failure leaves no submitted round. Manual dispatch can freeze a different scope.
+        scope = recovery["write_scope"]
+        if not leases.unstarted_recovery(item) or not leases.check_scope(scope, []):
+            return False
+        spec = {"scope": {"allowed": scope}}
+    submitted = dict(slice_id=item["slice_id"], lease=recovery, generation=generation, spec=spec)
     leases.require_owner(run, submitted, recovery["lease_id"], "ESCALATED")
-    return (first["generation"] > recovery["generation"]
-            or first["generation"] == recovery["generation"] and first["lease_id"] == recovery["lease_id"]
-            and first["budget"]["attempt_id"] == recovery["attempt_id"])
+    return True
 
 
 def _matches_recasts(item, pending, count, last_reset):
@@ -142,7 +153,7 @@ def _matches_history(run, item, pending, end, source_id):
     count, last_reset = 0, None
     for number, row in enumerate(rounds[end:], end + 1):
         if (row["round_id"] != f"r{number}" or type(row["generation"]) is not int
-                or not _spec_follows(previous, row) or "lease_id" in row and row["lease_id"] in seen):
+                or not _stage.spec_follows(previous, row) or "lease_id" in row and row["lease_id"] in seen):
             return False
         gap = row["generation"] - previous["generation"] - step
         if gap < 0:
@@ -156,7 +167,7 @@ def _matches_history(run, item, pending, end, source_id):
         seen.add(row.get("lease_id"))
         previous = row
     remaining = item["generation"] - previous["generation"]
-    return (remaining >= 0 and _spec_follows(previous, item)
+    return (remaining >= 0 and _stage.spec_follows(previous, item)
             and _matches_recasts(item, pending, count + remaining, previous["round_id"] if remaining else last_reset))
 
 

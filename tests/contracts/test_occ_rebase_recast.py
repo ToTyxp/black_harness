@@ -526,16 +526,11 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
 
 
 class JoinRecoveryExam(LeaseKernelBase):
-    def test_recast_audits_rejections_before_and_after_stable_reset(self):
-        ticket, = self.submit("recover", spec("one")).tickets
-        args = self.repo, ticket.run_id, "one"
-        with self.verifier(return_value=1):
-            self.assertFalse(self.job(ticket.lease_id)["ok"])
+    def interrupted_rebase_with_stable_reverify(self, rid):
         command(self.child, "commit", "--allow-empty", "-m", "Advance")
         with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.engine.run_slice(*args, rebase_target=True)
-        state = self.repo_state
-        run = state.run(ticket.run_id)
+            self.engine.run_slice(self.repo, rid, "one", rebase_target=True)
+        run = self.repo_state.run(rid)
         item = run["slices"]["one"]
         source, replay = item["rounds"]
         head = item["head_sha"]
@@ -550,6 +545,51 @@ class JoinRecoveryExam(LeaseKernelBase):
                       reason="GIT_FENCE_DENY", failure=denied, base_sha=item["base_sha"], expected_head_sha=head,
                       head_sha=head, pinned_oid=head, candidate_round_id=source["round_id"])
         item["rounds"].append(failed)
+        return run
+
+    def test_recast_checks_unstarted_ticket_separately_from_narrower_manual_round(self):
+        receipt = self.submit("recover", spec("one", "src/**"))
+        self.engine.handoff_camp(self.repo, receipt, failure="JOB_HOST_START_FAILED")
+        args = self.repo, receipt.run_id, "one"
+        self.engine.recast_slice(*args)
+        self.engine.update_spec(*args, patch={"scope": spec("one")["scope"]})
+        self.assertTrue(self.engine.run_slice(*args)["ok"])
+        run = self.interrupted_rebase_with_stable_reverify(receipt.run_id)
+        item = run["slices"]["one"]
+        recovery = item["recovery"]
+        self.assertEqual(recovery["write_scope"], ["src/**"])
+        self.assertGreater(item["rounds"][0]["generation"], recovery["generation"])
+        binding = run["request"]["receipt"]["tickets"][0]["binding"]
+        state = self.repo_state
+        for record, changes in (
+                (recovery, dict(write_scope=[])), (recovery, dict(write_scope=["../invalid"])),
+                (recovery, dict(write_scope="src/**")), (recovery, dict(lease_id="other")),
+                (binding, dict(attempt_id="other")), (recovery, dict(pool_instance_id="pool")),
+                (recovery, dict(thread_id="thread")), (recovery, dict(turn_id="turn")),
+                (recovery, dict(candidate_oid=item["head_sha"])), (recovery, dict(manifest_sha256="digest"))):
+            with self.subTest(changes=changes), patch.dict(record, changes):
+                state.save_run(run)
+                with self.assertRaises(BbxError):
+                    self.engine.recast_slice(*args)
+                self.assertEqual(state.run(receipt.run_id), run)
+        state.save_run(run)
+        self.check_error("REBASE_INTERRUPTED", self.engine.run_slice, *args, rebase_target=True)
+        reset = self.engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_imported_oid"], item["rounds"][1]["pinned_oid"])
+        after = state.run(receipt.run_id)["slices"]["one"]
+        for key in ("rounds", "recovery", "attempts_used"):
+            self.assertEqual(after[key], item[key])
+
+    def test_recast_audits_rejections_before_and_after_stable_reset(self):
+        ticket, = self.submit("recover", spec("one")).tickets
+        args = self.repo, ticket.run_id, "one"
+        with self.verifier(return_value=1):
+            self.assertFalse(self.job(ticket.lease_id)["ok"])
+        state = self.repo_state
+        run = self.interrupted_rebase_with_stable_reverify(ticket.run_id)
+        item = run["slices"]["one"]
+        source, replay, failed = item["rounds"]
+        head = item["head_sha"]
         ref = _git.imported_ref(ticket.run_id, "one")
         # The stable reset consumes generation 4. The next manual dispatch consumes 5 without starting.
         item.update(generation=5, head_sha=item["base_sha"], recast_after_round_id="r3",
@@ -566,6 +606,7 @@ class JoinRecoveryExam(LeaseKernelBase):
         for record, changes in (
                 (source, dict(candidate_delta={})), (replay, dict(candidate_delta={})),
                 (item["recovery"], dict(lease_id="foreign")), (item["recovery"], dict(state="ACTIVE")),
+                (item["recovery"], dict(write_scope=["src/**"])),
                 (failed, dict(generation=4)), (failed, dict(candidate_round_id="r2")),
                 (failed, dict(pinned_oid=replay["pinned_oid"])), (failed, dict(failure={})),
                 (failed, dict(turn={})), (failed, dict(spec_version=2)), (failed, dict(fence_ok=True)),
