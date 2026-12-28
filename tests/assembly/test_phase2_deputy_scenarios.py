@@ -12,9 +12,10 @@ from unittest.mock import patch
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.worktree_occ import _verify
 from contracts.cli.cli_contract import mcp_args_to_cli_argv
-from contracts.ports.runner_contract import DeliverableItem, PoolBinding, StopConfirmation, TurnResult
+from contracts.ports.runner_contract import PoolBinding, StopConfirmation, TurnResult
 from tests.assembly._assembly_test_base import ALIGNED_ISSUES, PASS, RuntimeTestBase
 from tests.assembly.fixtures import change, git
+from tests.contracts._occ_test_base import complete
 from vocab import BbxError
 
 
@@ -82,8 +83,7 @@ class DeputyScenarios(RuntimeTestBase):
     @staticmethod
     def worker(request, *, request_id):
         path, = json.loads(request.prompt)["scope"]["allowed"]
-        (Path(request.cwd) / path).write_text("delivered\n")
-        return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem(path, "add"),))
+        return complete(request, path, contents={path: "delivered\n"})
 
     @contextmanager
     def pending_turn(self, ticket):

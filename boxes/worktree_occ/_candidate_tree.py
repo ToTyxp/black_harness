@@ -1,5 +1,6 @@
 """Build and audit a single runtime-owned commit from a worker manifest."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 import os
 from pathlib import Path
@@ -59,6 +60,16 @@ def _operations(manifest, scope):
     return operations
 
 
+@contextmanager
+def temporary_index(repo, seed, *, work_tree=None):
+    with tempfile.TemporaryDirectory(prefix="bbx-index-") as temp:
+        env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
+        if work_tree is not None:
+            env["GIT_WORK_TREE"] = str(work_tree)
+        g.git(repo, "read-tree", seed, env=env)
+        yield env
+
+
 def _tree(repo, base, edits, scope, seed):
     removed, updated = _edits.apply(repo, base, edits, scope)
     for path, (_, data) in updated.items():
@@ -68,9 +79,7 @@ def _tree(repo, base, edits, scope, seed):
         check_python_syntax_batch({e.path: updated[e.path][1] for e in edits if e.op in ("create", "edit")})
     except (SyntaxError, ValueError, OverflowError) as exc:
         raise BbxError("audit", "INVALID_EDITS", str(exc)) from exc
-    with tempfile.TemporaryDirectory(prefix="bbx-index-") as temp:
-        env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
-        g.git(repo, "read-tree", seed, env=env)
+    with temporary_index(repo, seed) as env:
         entries = [os.fsencode(f"0 {'0' * len(base)}\t{path}\0") for path in sorted(removed)]
         for path, (mode, data) in updated.items():
             oid = g.line(repo, "hash-object", "-w", "--stdin", input=data)

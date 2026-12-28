@@ -42,7 +42,8 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
             envelope = json.loads(request.prompt)
             cwd = Path(request.cwd)
             payloads.append(envelope)
-            if request.sandbox == "worktree":
+            if request.role == "worker":
+                self.assertEqual(request.sandbox, "readonly")
                 self.assertEqual(envelope["plan"], str(plan))
                 self.assertNotIn("goal", envelope)
                 self.assertNotIn("gate", envelope)
@@ -50,9 +51,8 @@ class AssemblyBranchDeliveryTests(_assembly_test_base.RuntimeTestBase):
                 prior = envelope.get("prior_review")
                 text = "fixed" if prior else "draft"
                 if prior:
-                    self.assertEqual(json.loads(Path(prior).read_bytes())["verdict"], "ISSUES_FOUND")
-                (cwd / "feature.txt").write_text(text + "\n", encoding="utf-8")
-                return complete(request, "feature.txt")
+                    self.assertEqual(json.loads(envelope["documents"]["prior_review"])["verdict"], "ISSUES_FOUND")
+                return complete(request, "feature.txt", contents={"feature.txt": text + "\n"})
             self.assertEqual(request.sandbox, "cow")
             self.assertNotEqual(cwd, child)
             self.assertEqual(git(cwd, "rev-parse", "HEAD").stdout.strip(), envelope["head_sha"])
@@ -159,7 +159,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
             self.cli("review", *args)
         self.cli("merge-main", str(repo), "feat/tree", head)
-        self.assertTrue(worker.exists())
+        self.assertFalse(worker.exists())
         self.cli("merge-main", str(repo), "feat/tree", head, "--cleanup")
         self.assertFalse(worker.exists())
 
@@ -192,10 +192,8 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         def deliver(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             prompt = json.loads(request.prompt)
             [filename] = prompt["scope"]["allowed"]
-            cwd = Path(request.cwd)
             workers_ready.wait(timeout=5)
-            (cwd / filename).write_text("delivered\n", encoding="utf-8")
-            return complete(request, filename)
+            return complete(request, filename, contents={filename: "delivered\n"})
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=deliver):
             with patch("assembly.bbx_cli.launch_jobs"):
@@ -214,8 +212,8 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             run = self.cli("status", str(repo), submitted["run_id"])["run"]
             worker = Path(run["slices"]["s1"]["wt_real"])
             workers.add(worker)
-            store = git(worker, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-            graphs.add(Path(store).parent)
+            graphs.add(worker.parent.parent / ".branches" / run["instance_id"] / "branch_jj")
+            self.assertFalse(worker.exists())
             journals.add(repo / ".git/bbx/jj" / f"{run['instance_id']}.json")
         self.assertEqual(len(graphs), 2)
 
@@ -272,8 +270,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertFalse(checkouts["right"].exists())
         self.assertEqual(git(trunk_wt, "rev-parse", "HEAD").stdout.strip(), final_head)
         self.assertEqual(self.cli("gc", str(repo), "--apply")["removed_clones"], [])
-        self.assertTrue(all((graph / ".git/objects").is_dir() for graph in graphs))
-        self.assertTrue(all(journal.is_file() for journal in journals))
+        self.assertFalse(any(path.exists() for path in workers | graphs | journals))
 
         with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
             aggregate = self.cli("review", *trunk_args)
@@ -344,8 +341,8 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(self.cli("status", str(repo))["branches"], [])
         if not cleanup:
             collected = self.cli("gc", str(repo), "--apply")
-            self.assertEqual(set(map(Path, collected["removed_clones"])), workers)
-            self.assertEqual(set(map(Path, collected["removed_graphs"])), graphs)
+            self.assertEqual(collected["removed_clones"], [])
+            self.assertEqual(collected["removed_graphs"], [])
         self.assertFalse(any(path.exists() for path in workers | graphs | journals))
         actions = [row["action"] for row in ledger_rows(self.log_dir) if row["action"].startswith("merge_")]
         self.assertEqual(actions, ["merge_branch", "merge_branch", "merge_main"])

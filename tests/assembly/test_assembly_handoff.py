@@ -29,7 +29,7 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         slices = [
             {
                 "slice_id": sid,
-                "intent": f"SLICE_EDIT={SHARED_FILE}:2:{sid}",
+                "intent": f"SLICE_EDIT={SHARED_FILE}:3:{sid}",
                 "scope": {"allowed": [SHARED_FILE]},
                 "verify_cmd": f"test -s {SHARED_FILE}",
             }
@@ -52,7 +52,17 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(code, 1, batch)
         self.assertEqual((batch["state"], batch["reason"]), ("ESCALATED", "VERIFY_NONZERO_EXIT"))
         init = self._local_bbx(rt, "status", str(repo), run_id)
-        original = init["run"]["slices"]["right"]["rounds"][0]["turn"]["session_id"]
+        right = init["run"]["slices"]["right"]
+        first, = right["rounds"]
+        original = first["turn"]["session_id"]
+        attempt = submitted["tickets"][0]["attempt_id"]
+        self.assertEqual((right["attempts_used"], first["context_rounds"]), (1, 1))
+        self.assertEqual(set(first["attempt_states"]), {attempt, f"{attempt}:ctx1"})
+        self.assertNotEqual(first["prior_turn_ids"][attempt], first["turn"]["turn_id"])
+        self.assertEqual(right["lease"]["read_pins"], [])
+        self.assertEqual(first["dynamic_read_pins"], [{
+            "path": SHARED_FILE, "blob_oid": git(repo, "rev-parse", f"{first['base_sha']}:{SHARED_FILE}").stdout.strip(),
+        }])
 
         rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == batch["preflight_event_id"])
@@ -85,9 +95,7 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(resumed["turn"]["session_id"], original)
         workers = {Path(item["wt_real"]) for item in init["run"]["slices"].values()}
         workers.add(Path(left_run["slices"]["left"]["wt_real"]))
-        right_wt = Path(init["run"]["slices"]["right"]["wt_real"])
-        prior_patch = right_wt / ".task-tmp" / "prior-slice.patch"
-        self.assertIn("+right\n", prior_patch.read_text(encoding="utf-8"))
+        self.assertFalse(any(path.exists() for path in workers))
         final = self._local_bbx(rt, "land-batch", str(repo), run_id, "--handoff")
         self.assertFalse(final["partial"])
         review_for_merge(self, repo, branch, final["landed_oid"])
@@ -96,5 +104,5 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual((repo / SHARED_FILE).read_text(encoding="utf-8").splitlines()[2], "left+right")
         gc = self._local_bbx(rt, "gc", str(repo), "--apply")
         self.assertEqual(gc.get("warnings", []), [])
-        self.assertEqual(set(map(Path, gc["removed_clones"])), workers)
+        self.assertEqual(gc["removed_clones"], [])
         self.assertFalse(any(path.exists() for path in workers))

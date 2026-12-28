@@ -6,8 +6,6 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import signal
-import sys
 from threading import Event
 from unittest.mock import patch
 
@@ -16,7 +14,7 @@ from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.transport import LineReader, control
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import encode
-from boxes.worktree_occ import WorktreeOccEngine, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ._state import State
 from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, StopConfirmation, TurnResult
@@ -38,39 +36,26 @@ class SalvageFakeCodex(FakeCodex):
 
     def open_thread(self, method, request_id, params):
         self.thread_method = method
-        self.cwd = Path(params["cwd"])
         self.reply(request_id, thread_response(params, "worker-session"))
-
-    def write_tail_draft(self):
-        # Only detach produces these edits. OCC must wait for them before inspecting the draft.
-        (self.cwd / "src/worker.txt").write_text("saved during detach\n", encoding="utf-8")
-        (self.cwd / "src/scratch.txt").touch()
-
-    def stop_after_draft(self, _signal, _frame):
-        self.write_tail_draft()
-        sys.exit(0)
 
     def start_turn(self, method, request_id, params):
         prompt = json.loads(params["input"][0]["text"])
         attempt = prompt["round_id"]
         turn = {"id": attempt}
-        if attempt == "r1" and self.interrupt_behavior != "ack":
-            signal.signal(signal.SIGTERM, self.stop_after_draft)
         with self.log_path.open("a", encoding="utf-8") as log:
             event = {"event": "turn", "pid": os.getpid(), "method": self.thread_method}
             log.write(json.dumps(event) + "\n")
         self.reply(request_id, {"turn": turn})
         if attempt == "r2":
             assert prompt["expected_head_sha"] == prompt["base_sha"]
-            (self.cwd / "src/scratch.txt").unlink()
-            receipt = {"state": "completed", "summary": "Recovered the draft", "assumptions": [],
-                       "deliverables": [{"path": "src/worker.txt", "op": "add", "from_path": None}]}
+            receipt = {"state": "completed", "summary": "Recovered", "assumptions": [], "reads": [],
+                       "edits": [{"path": "src/worker.txt", "op": "create", "from_path": None,
+                                  "old": None, "new": "saved on resume\n"}]}
             turn.update(status="completed", items=[{"type": "agentMessage", "text": json.dumps(receipt)}])
             self.notice("turn/completed", threadId="worker-session", turn=turn)
 
     def interrupt(self, method, request_id, params):
         if self.interrupt_behavior == "ack":
-            self.write_tail_draft()
             self.reply(request_id)
             self.notice("turn/completed", threadId=params["threadId"],
                         turn={"id": params["turnId"], "status": "interrupted"})
@@ -87,9 +72,6 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
         self.occ = self.runtime.occ
         self.occ.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
         # The runner receives an isolated fixture directory. No candidate should ever be exported.
-        self.enterContext(patch.object(_jj_backend, "require_version"))
-        self.enterContext(patch.object(_jj_backend, "_create_workspace", return_value={}))
-        self.enterContext(patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.cwd, self.root)))
         self.ticket, = self.occ.submit(
             self.repo, branch="delivery", request_id="queued",
             slices=[dict(slice_id="worker", scope={"allowed": ["src/**"]}, intent="Edit", verify_cmd="true")],
@@ -106,7 +88,7 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
 
         self.enterContext(patch.object(Pool, "_admit_waiters", observe))
         self.executor = self.enterContext(ThreadPoolExecutor(2))
-        blocker = replace(self.request, prompt="Idle turn", role="worker", sandbox="worktree",
+        blocker = replace(self.request, prompt="Idle turn", role="worker", sandbox="readonly",
                           lease_id="blocker", generation=1, timeout_sec=10)
         self.active = self.executor.submit(self.runner.run_turn, blocker)
         self.blocker = self.wait_binding("blocker")
@@ -203,7 +185,7 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
             self.assertEqual(self.item()["attempts_used"], 1)
         receipt.write_bytes(saved)
         self.assert_refunded()
-        replay = replace(self.request, role="worker", sandbox="worktree", lease_id=self.ticket.lease_id,
+        replay = replace(self.request, role="worker", sandbox="readonly", lease_id=self.ticket.lease_id,
                          generation=self.ticket.generation, budget=BudgetEnvelope(attempt_id=self.ticket.attempt_id))
         self.assertEqual(self.runner.run_turn(replay, request_id=self.ticket.request_id).reason, "lease_busy")
         self.assertEqual(len(self.log("thread/start")), 1)
@@ -391,7 +373,7 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         events = Turn.events
 
         async def expire_first_turn(turn, deadline):
-            # The app-server has acknowledged r1 and installed its SIGTERM handler.
+            # The app-server has acknowledged r1.
             if turn.turn_id == "r1":
                 snapshot = turn.snapshot()
                 self.assertEqual((snapshot["instance_id"], snapshot["run_id"]), (run["instance_id"], "batch"))
@@ -416,8 +398,8 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         if interrupt == "ack":
             self.assertTrue(self.runner.confirm_turn_stopped(**binding).confirmed)
             self.assertEqual(first["reason"], "turn_timeout", first)
-            self.assertTrue(first["fence_ok"], first)
-            self.assertEqual(first["dirty_paths"], ["src/scratch.txt", "src/worker.txt"])
+            self.assertIsNone(first["fence_ok"])
+            self.assertFalse(Path(run["slices"]["worker"]["wt_real"]).exists())
         else:
             self.assertEqual(first["reason"], "RESULT_UNKNOWN")
             self.assertFalse(first["fence_ok"])
@@ -450,7 +432,7 @@ class RunnerTimeoutSalvageTests(LiveRunnerTestBase, OccTestBase):
         oid = resumed["staged_oid"]
         self.assertEqual(command(self.repo, "rev-parse", f"{oid}^").stdout.strip(), self.base)
         self.assertEqual(resumed["touched_paths"], ["src/worker.txt"])
-        self.assertEqual(command(self.repo, "show", f"{oid}:src/worker.txt").stdout, "saved during detach\n")
+        self.assertEqual(command(self.repo, "show", f"{oid}:src/worker.txt").stdout, "saved on resume\n")
         initial, continuation = self.log("turn")
         self.assertEqual((initial["method"], continuation["method"]), ("thread/start", "thread/resume"))
         self.assertEqual(initial["pid"] == continuation["pid"], interrupt == "ack")

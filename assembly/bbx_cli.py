@@ -319,7 +319,8 @@ def _handle_submit(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
     agy_session_dir = _session_from_plan(plan, args.agy_session)
     batch_protect = args.protect or []
     slices = _submit_slices(args)
-    _check_host_paths(rt, "submit", {"slices": slices})
+    if slices:
+        _check_host_paths(rt, "submit", {"slices": slices, "protect": batch_protect})
     _check_verifiers(rt, "submit", args.repo, {"verify_cmd": args.verify_cmd, "slices": slices})
     for item in slices:
         spec = item.get("spec", item)

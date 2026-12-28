@@ -79,24 +79,25 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             self.assertEqual(request.prompt.count(str(plan)), 1)
             for source in (str(plan), objective, (repo / "AGENTS.md").read_text().strip()):
                 self.assertNotIn(source, request.instructions)
-            self.assertNotIn(objective, request.prompt)
             cwd = Path(request.cwd)
-            if request.sandbox == "worktree":
+            if request.role == "worker":
+                self.assertEqual(request.sandbox, "readonly")
                 self.assertEqual(envelope["plan"], str(plan))
                 self.assertEqual(envelope["plan_role"], "primary")
                 self.assertNotIn("branch_goal", envelope)
                 self.assertNotIn("goal", envelope)
                 self.assertNotIn("prior_review", envelope)
-                self.assertEqual(request.role, "worker")
+                self.assertEqual(envelope["documents"], {"plan": objective})
+                self.assertEqual(envelope["context"][0]["text"], "1: Repository rules belong in this file.\n")
                 self.assertNotIn("gate", envelope)
                 self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
                 self.assertEqual(envelope["verify_cmd"], gate)
                 self.assertEqual(envelope["scope"]["protected"], ["AGENTS.md"])
                 self.assertEqual(envelope["agy_session_dir"], str(session))
                 self.assertNotIn("agy_session_dir_instructions", envelope)
-                (cwd / "feature.txt").write_text("verified\n", encoding="utf-8")
-                return complete(request, "feature.txt")
+                return complete(request, "feature.txt", contents={"feature.txt": "verified\n"})
 
+            self.assertNotIn(objective, request.prompt)
             self.assertEqual(request.role, "review")
             self.assertEqual(request.sandbox, "cow")
             self.assertEqual(request.effort, "high")
@@ -147,8 +148,8 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         def turn(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
             envelope = json.loads(request.prompt)
             envelopes.append(envelope)
-            cwd = Path(request.cwd)
-            if request.sandbox == "worktree":
+            if request.role == "worker":
+                self.assertEqual(request.sandbox, "readonly")
                 self.assertEqual(envelope["branch_goal"], goal)
                 self.assertNotIn("goal", envelope)
                 self.assertNotIn("plan", envelope)
@@ -157,8 +158,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
                 self.assertEqual(envelope["verify_cmd"], "true")
                 self.assertEqual(envelope["scope"]["protected"], ["README.md"])
                 filename = envelope["slice_id"] + ".txt"
-                (cwd / filename).write_text(filename + "\n", encoding="utf-8")
-                return complete(request, filename)
+                return complete(request, filename, contents={filename: filename + "\n"})
             self.assertEqual(envelope["objective"]["branch_goal"], goal)
             self.assertNotIn("plan", envelope["objective"])
             self.assertEqual(envelope["preflight_checks"]["gate_verified"]["command"], gate)
@@ -207,9 +207,7 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         gate = "test -s standalone.txt"
 
         def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
-            cwd = Path(request.cwd)
-            (cwd / "standalone.txt").write_text("delivered\n", encoding="utf-8")
-            return complete(request, "standalone.txt")
+            return complete(request, "standalone.txt", contents={"standalone.txt": "delivered\n"})
 
         with patch.object(rt.runner, "run_turn", side_effect=worker):
             waited = self._submit_wait(*args, "--request-id", "initial", "--allow", "standalone.txt",

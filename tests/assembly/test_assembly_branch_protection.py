@@ -21,11 +21,17 @@ class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
                     base = self.init_repo(repo, {"format.txt": algorithm})
                 with patch.dict(os.environ, GIT_DEFAULT_HASH=default):
                     run = self.runtime.occ.batch_init(repo, branch="feat/hash", slices=[
-                        {"slice_id": "one", "verify_cmd": "true", "scope": {"allowed": ["format.txt"]}},
+                        {"slice_id": "one", "intent": "Update format", "verify_cmd": "true",
+                         "scope": {"allowed": ["format.txt"]},
+                         "edits": [{"op": "edit", "path": "format.txt", "old": algorithm, "new": "updated"}]},
                     ])["run"]
-                draft = Path(run["slices"]["one"]["wt_real"])
-                self.assertEqual(git(draft, "rev-parse", "--show-object-format").stdout.strip(), algorithm)
-                self.assertEqual(git(draft, "rev-parse", "HEAD").stdout.strip(), base)
+                    result = self.runtime.occ.run_slice(repo, run["run_id"], "one")
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(git(repo, "rev-parse", result["pinned_oid"] + "^").stdout.strip(), base)
+                self.assertFalse(Path(run["slices"]["one"]["wt_real"]).exists())
+                child = Path(run["child_wt"])
+                self.assertEqual(git(child, "rev-parse", "--show-object-format").stdout.strip(), algorithm)
+                self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), base)
 
     def test_old_batches_land_by_actual_changes_after_protection_upsert(self) -> None:
         repo = self.tmp / "upsert"
@@ -44,9 +50,7 @@ class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
         def worker(request, *, request_id=None):
             payload = json.loads(request.prompt)
             filename, = payload["scope"]["allowed"]
-            cwd = Path(request.cwd)
-            (cwd / filename).write_text("delivered\n", encoding="utf-8")
-            return complete(request, filename)
+            return complete(request, filename, contents={filename: "delivered\n"})
 
         batch("safe", ("one", "safe.txt"))
         batch("blocked", ("one", "frozen.txt"))

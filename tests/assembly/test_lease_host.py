@@ -19,7 +19,7 @@ from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.transport import LAUNCH_LOCK, LOCK
 from boxes.codex_runner.turn import Turn
 from boxes.codex_runner.wire import MESSAGE_LIMIT
-from boxes.worktree_occ import WorktreeOccEngine, _jj_backend, _state
+from boxes.worktree_occ import WorktreeOccEngine, _state
 from contracts.ports.runner_contract import (
     JOB_HOST_GO_TIMEOUT_SEC, AttemptIdentity, BudgetEnvelope, TurnResult, runner_authority_for,
 )
@@ -134,7 +134,7 @@ class LeaseHostExam(LeaseKernelBase):
                 bbx_job_host.launch_jobs(self.runtime, self.repo, receipt)
         spawn.assert_called_once()
 
-    def test_failed_launch_preserves_unprepared_tickets(self):
+    def test_failed_launch_preserves_virtual_tickets(self):
         result = self.submit("lost", spec("one"), spec("two"))
         self.assertEqual(len(self.engine.open_leases(self.repo, "delivery")), 2)
         with patch.object(bbx_job_host, "subprocess") as module:
@@ -144,7 +144,7 @@ class LeaseHostExam(LeaseKernelBase):
         self.assertEqual(replace(result, replayed=True), self.submit("lost", spec("one"), spec("two")))
         for item in self.repo_state.run(result.run_id)["slices"].values():
             self.assertEqual((item["lease"]["state"], item["lease"]["detail"], item["ready"]),
-                             ("ESCALATED", "JOB_HOST_START_FAILED", False))
+                             ("ESCALATED", "JOB_HOST_START_FAILED", True))
 
     def test_launch_interrupted_after_registration_never_restarts_batch(self):
         result = self.submit("crash", spec("one"), spec("two"))
@@ -189,9 +189,6 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
         with patch("assembly.container.CodexRunner", return_value=self.runner):
             self.runtime = build_runtime(config_dir=self.config, log_dir=self.root / "logs")
         self.engine = self.runtime.occ
-        self.enterContext(patch.object(_jj_backend, "require_version"))
-        self.enterContext(patch.object(_jj_backend, "_create_workspace", return_value={}))
-        self.enterContext(patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.cwd, self.root)))
         self.receipt = self.submit("camp", spec("worker"))
         self.ticket, = self.receipt.tickets
 

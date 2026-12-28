@@ -15,7 +15,7 @@ def spec(sid, pattern=None, pins=()):
             "intent": "Write one file", "read_pins": pins, "verify_cmd": DEFAULT_VERIFY_CMD}
 
 
-def crash_before_connect(runtime_dir, repo, branch, config, logs):
+def crash_before_connect(runtime_dir, repo, branch, config, logs, *, legacy=False):
     """Leave a charged worker behind using only the selected runtime's own code."""
     script = """
 from dataclasses import asdict
@@ -26,23 +26,24 @@ import sys
 from unittest.mock import patch
 
 from assembly.container import build_runtime
-from boxes.worktree_occ import _jj_backend
 
-repo, branch, config, logs = sys.argv[1:]
+repo, branch, config, logs, legacy = sys.argv[1:]
 runtime = build_runtime(config_dir=Path(config), log_dir=Path(logs))
-with (patch.object(_jj_backend, "require_version"),
-      patch.object(_jj_backend, "_create_workspace", return_value={}),
-      patch.object(_jj_backend, "inspect_worker_binding", return_value=(Path(repo), Path(repo).parent))):
-    ticket, = runtime.occ.submit(
-        repo, branch=branch, request_id="preconnect",
-        slices=[dict(slice_id="worker", scope={"allowed": ["preconnect"]}, intent="Edit", verify_cmd="true")],
-    ).tickets
-    print(json.dumps(asdict(ticket)), flush=True)
-    runtime.runner.run_turn = lambda *args, **kwargs: os._exit(17)
-    runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
+if legacy == "True":
+    from boxes.worktree_occ import _jj_backend
+    patch.object(_jj_backend, "require_version").start()
+    patch.object(_jj_backend, "_create_workspace", return_value={}).start()
+    patch.object(_jj_backend, "inspect_worker_binding", return_value=(Path(repo), Path(repo).parent)).start()
+ticket, = runtime.occ.submit(
+    repo, branch=branch, request_id="preconnect",
+    slices=[dict(slice_id="worker", scope={"allowed": ["preconnect"]}, intent="Edit", verify_cmd="true")],
+).tickets
+print(json.dumps(asdict(ticket)), flush=True)
+runtime.runner.run_turn = lambda *args, **kwargs: os._exit(17)
+runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 """
     child = subprocess.run(
-        [sys.executable, "-B", "-c", script, repo, branch, config, logs],
+        [sys.executable, "-B", "-c", script, repo, branch, config, logs, str(legacy)],
         cwd=runtime_dir, capture_output=True, text=True, timeout=20,
     )
     if child.returncode != 17:

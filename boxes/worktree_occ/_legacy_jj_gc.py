@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 import stat
 import subprocess
-import tempfile
 
 from contracts.primitives.atomic_io import rmtree_owned
 from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab import JJ_SUBDIR, BbxError
 
 from . import _git as g
+from ._candidate_tree import temporary_index
 from ._git import worker_path
 from ._state import directory, read_json, sync_directory
 
@@ -160,10 +160,8 @@ def reclaimable(repo, worker, item):
     """Only collect drafts whose files still match the frozen candidate."""
     if g.head(worker) != item["base_sha"] or g.git(worker, "diff", "--quiet", "--cached", check=False).returncode:
         return False
-    with tempfile.TemporaryDirectory(prefix="bbx-gc-") as temp:
-        env = {"GIT_INDEX_FILE": str(Path(temp) / "index"), "GIT_WORK_TREE": str(worker)}
-        tip = item["head_sha"]
-        g.git(repo, "read-tree", tip, env=env)
+    tip = item["head_sha"]
+    with temporary_index(repo, tip, work_tree=worker) as env:
         if g.git(repo, "diff", "--quiet", "--no-ext-diff", tip, "--", env=env, check=False).returncode:
             return False
         if next(g._untrusted_ignored(repo, tip, env=env), None) is not None:

@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -92,16 +91,41 @@ def serve_stdio(server, *args):
             peer.dispatch(json.loads(line))
 
 
-def edit_shared_file(cwd, rel, line, value, rebase):
-    target = cwd / rel
-    lines = target.read_text(encoding="utf-8").splitlines()
-    if rebase:
-        patch = (cwd / ".task-tmp/prior-slice.patch").read_text(encoding="utf-8")
-        if f"+{value}" not in patch.splitlines():
-            raise ValueError(f"Expected the exported patch to contain {value!r}")
-        value = f"{lines[line]}+{value}"
-    lines[line] = value
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+def worker_receipt(prompt, intent):
+    target = re.search(r"SLICE_TARGET=(\S+)", intent)
+    shared = re.search(r"SLICE_EDIT=([^\s:]+):(\d+):([\w-]+)", intent)
+    receipt = dict(state="blocked", summary="No target specified", assumptions=[], edits=[], reads=[])
+    if not (target or shared):
+        return receipt
+    path = (shared or target).group(1)
+    first = prompt["round_id"] == "r1"
+    if first and "BLOCK_FIRST" in intent:
+        return dict(receipt, summary="Missing verifier")
+    context = {block["path"]: block for block in prompt["context"]}
+    old = None
+    if shared:
+        line, value = int(shared[2]), shared[3]
+        if "rebase_conflicts" in prompt:
+            conflict, = prompt["rebase_conflicts"]
+            if conflict["path"] != path or conflict["candidate"].splitlines()[line - 1] != value:
+                raise ValueError("Unexpected conflict candidate")
+            current = conflict["target"].splitlines()[line - 1]
+            new = f"{current}+{value}\n"
+            old = current + "\n"
+        elif path not in context:
+            read = dict(path=path, start_line=line, end_line=line)
+            return dict(receipt, state="need_context", reads=[read], summary="Read shared line")
+        else:
+            old = context[path]["text"].removeprefix(f"{line}: ")
+            new = value + "\n"
+    else:
+        if path in context:
+            old = "".join(row.split(": ", 1)[1] for row in context[path]["text"].splitlines(keepends=True))
+        new = "unverified\n" if first and "HEAL_VERIFY" in intent else f"delivered {path}\n"
+        if path.endswith(".py"):
+            new = "# " + new
+    edit = dict(op="create" if old is None else "edit", path=path, old=old, new=new, from_path=None)
+    return dict(receipt, state="completed", summary=f"Delivered {path}", edits=[edit])
 
 
 def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, multi_agent, interrupted):
@@ -152,46 +176,8 @@ def handle_turn(notice, tid, turn_id, cwd, prompt_text, prompt, instructions, mu
             while len(list(bdir.glob("entered-*"))) < 2 and time.monotonic() < deadline:
                 time.sleep(0.03)
 
-        target_match = re.search(r"SLICE_TARGET=([^\s\",]+)", prompt_text)
-        edit_match = re.search(r"SLICE_EDIT=([^\s:\" ,]+):(\d+):([\w-]+)", prompt_text)
-        if target_match or edit_match:
-            state = "completed"
-            op = "modify"
-            if edit_match:
-                rel, line, value = edit_match.groups()
-                edit_shared_file(cwd, rel, int(line), value, ".task-tmp/prior-slice.patch" in prompt["note"])
-            else:
-                rel = target_match.group(1)
-                target = cwd / rel
-                tracked = subprocess.run(
-                    ["git", "cat-file", "-e", f"{prompt['base_sha']}:{rel}"], cwd=cwd, capture_output=True,
-                )
-                op = "modify" if tracked.returncode == 0 else "add"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                first = prompt["round_id"] == "r1"
-                content = "unverified" if first and "HEAL_VERIFY" in prompt_text else f"delivered {rel}"
-                target.write_text(f"{content}\n", encoding="utf-8")
-                if first and "BLOCK_WITH_IGNORED_ARTIFACTS" in prompt_text:
-                    for rel_artifact, contents in (
-                        ("node_modules/pkg/a.js", "// dependency\n"),
-                        ("node_modules/pkg/.gitignore", "*.js\n"),
-                        ("packages/a/dist/out.js", "// build output\n"),
-                    ):
-                        artifact = cwd / rel_artifact
-                        artifact.parent.mkdir(parents=True, exist_ok=True)
-                        artifact.write_text(contents, encoding="utf-8")
-                    state = "blocked"
-            out_text = json.dumps({
-                "state": state,
-                "summary": ("verify_cmd ./missing-verifier failed because the executable is missing."
-                            if state == "blocked" else f"Delivered {rel}"),
-                "assumptions": [],
-                "deliverables": [{"path": rel, "op": op, "from_path": None}],
-            })
-        elif isinstance(prompt, dict) and "round_id" in prompt and "slice_id" in prompt:
-            out_text = json.dumps({
-                "state": "blocked", "summary": "No target specified", "assumptions": [], "deliverables": [],
-            })
+        if isinstance(prompt, dict) and "round_id" in prompt and "slice_id" in prompt:
+            out_text = json.dumps(worker_receipt(prompt, prompt_text))
         elif "ALIGNED_REVIEW" in prompt_text:
             out_text = json.dumps({
                 "verdict": "PASS", "intent_aligned": True, "problem_summary": "Aligned review.",
@@ -279,6 +265,7 @@ class AssemblyFakeCodex(FakeCodex):
         seq = next(self.ids)
         tid = params.get("threadId") or f"00000000-0000-4000-8000-{seq:012d}"
         self.threads[tid] = {
+            **self.threads.get(tid, {}),
             "cwd": settings["cwd"],
             "instructions": params.get("developerInstructions", ""),
             "multi_agent": params.get("config", {}).get("features", {}).get("multi_agent", False),
@@ -306,11 +293,16 @@ class AssemblyFakeCodex(FakeCodex):
             prompt = json.loads(prompt_text)
         except ValueError:
             prompt = None
-        if isinstance(prompt, dict) and "round_id" in prompt and isinstance(prompt.get("intent"), str):
+        if isinstance(prompt, dict) and "round_id" in prompt:
+            thread["worker"] = prompt
+            prompt_text = prompt.get("intent", "")
+        elif isinstance(prompt, dict) and "context" in prompt and "worker" in thread:
+            if prompt["base_sha"] != thread["worker"]["base_sha"]:
+                raise ValueError("Supplement changed the frozen base")
+            prompt = {**thread["worker"], **prompt}
             prompt_text = prompt["intent"]
-        if "TRACE_START" in prompt_text:
-            (cwd / ".task-tmp").mkdir(exist_ok=True)
-            with (cwd / ".task-tmp/starts").open("a") as stream:
+        if trace := re.search(r"TRACE_START=(\S+)", prompt_text):
+            with Path(trace[1]).open("a") as stream:
                 print(params.get("effort"), params.get("serviceTier"), file=stream)
         thread["prompt"] = prompt_text
         if "TIER_RETRY" in prompt_text and params.get("serviceTier") == "ultrafast":

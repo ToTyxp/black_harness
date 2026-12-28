@@ -22,6 +22,7 @@ class BudgetLedgerTests(RuntimeTestBase):
         super().setUp()
         self.enterContext(patch.dict(os.environ, self._env()))
         self.request_no = 0
+        self.trace = self.tmp / "starts"
         self.repo = self.tmp / "repo"
         self.init_repo(self.repo)
 
@@ -154,7 +155,7 @@ class BudgetLedgerTests(RuntimeTestBase):
                 return message
 
             with self.subTest(confirmed=confirmed), patch.object(LineReader, "read", disconnect):
-                result = self.failed_job(submit_args, "--intent", "TRACE_START SLICE_TARGET=result.txt")
+                result = self.failed_job(submit_args, "--intent", "SLICE_TARGET=result.txt")
             self.assertEqual(result["state"], "UNKNOWN")
             rid = result["run_id"]
             item = self.runtime.occ.status(self.repo, rid)["run"]["slices"]["s1"]
@@ -238,14 +239,15 @@ class BudgetLedgerTests(RuntimeTestBase):
             for scenario in ("TIER_RETRY", "VERIFY_RETRY"):
                 with self.subTest(limit=limit, scenario=scenario):
                     before = len(ledger_rows(self.log_dir))
-                    result = self.failed_job(submit_args, "--intent", f"TRACE_START {scenario} SLICE_TARGET=result.txt")
+                    intent = f"TRACE_START={self.trace} {scenario} SLICE_TARGET=result.txt"
+                    result = self.failed_job(submit_args, "--intent", intent)
                     if scenario == "VERIFY_RETRY" and limit == 2:
                         self.retry_verification(result)
                     run = self.runtime.occ.status(self.repo, result["run_id"])["run"]
                     self.assertEqual(run["slices"]["s1"]["attempts_used"], limit)
-                    trace = Path(run["slices"]["s1"]["wt_real"]) / ".task-tmp/starts"
-                    self.assertTrue(trace.exists(), result)
-                    starts = trace.read_text().splitlines()
+                    self.assertTrue(self.trace.exists(), result)
+                    starts = self.trace.read_text().splitlines()
+                    self.trace.unlink()
                     self.assertEqual(len(starts), limit, (starts, result))
                     rows = ledger_rows(self.log_dir)[before:]
                     reservations = [r["correlation_id"] for r in rows if r["action"] == "turn_preflight"]
@@ -260,7 +262,7 @@ class BudgetLedgerTests(RuntimeTestBase):
 
     def test_run_reuses_frozen_attempt_count(self):
         submit_args = self.branch(1)
-        result = self.failed_job(submit_args, "--intent", "TRACE_START SLICE_TARGET=result.txt")
+        result = self.failed_job(submit_args, "--intent", "SLICE_TARGET=result.txt")
         with patch.object(self.runtime.runner, "run_turn") as runner:
             retry = self._local_bbx(
                 self.runtime, "run", str(self.repo), result["run_id"], "s1", "--expect-round", "1", expected_code=1,
@@ -276,13 +278,12 @@ class BudgetLedgerTests(RuntimeTestBase):
 
     def test_verify_retry_does_not_exceed_effort_ceiling(self):
         submit_args = self.branch(2, "medium")
-        result = self.failed_job(submit_args, "--intent", "TRACE_START SLICE_TARGET=result.txt")
+        result = self.failed_job(submit_args, "--intent", f"TRACE_START={self.trace} SLICE_TARGET=result.txt")
         self.retry_verification(result)
         run = self.runtime.occ.status(self.repo, result["run_id"])["run"]
         item = run["slices"]["s1"]
-        self.assertTrue(item["rounds"][0]["ok"])
-        self.assertEqual(item["rounds"][1]["reason"], "VERIFY_NONZERO_EXIT")
-        self.assertEqual((Path(item["wt_real"]) / ".task-tmp/starts").read_text().splitlines(), ["medium ultrafast"] * 2)
+        self.assertEqual([r["reason"] for r in item["rounds"]], ["VERIFY_NONZERO_EXIT"] * 2)
+        self.assertEqual(self.trace.read_text().splitlines(), ["medium ultrafast"] * 2)
         self.assertEqual(sum(r["action"] == "turn_preflight" for r in ledger_rows(self.log_dir)), 2)
 
     def test_retry_reservation_failure_stops_second_start(self):
@@ -298,11 +299,12 @@ class BudgetLedgerTests(RuntimeTestBase):
             return append(event)
 
         with patch.object(self.runtime.ledger, "append_event", side_effect=fail_second):
-            result = self.failed_job(submit_args, "--intent", "TRACE_START TIER_RETRY SLICE_TARGET=result.txt")
+            intent = f"TRACE_START={self.trace} TIER_RETRY SLICE_TARGET=result.txt"
+            result = self.failed_job(submit_args, "--intent", intent)
         self.assertEqual(len(reservations), 2)
         self.assertEqual(result["detail"], "LEDGER_WRITE_FAILED")
         item = self.runtime.occ.status(self.repo, result["run_id"])["run"]["slices"]["s1"]
-        self.assertEqual((Path(item["wt_real"]) / ".task-tmp/starts").read_text().splitlines(), ["medium ultrafast"])
+        self.assertEqual(self.trace.read_text().splitlines(), ["medium ultrafast"])
         self.assertEqual(item["rounds"][0]["turn"]["metrics"]["started_attempt_ids"], reservations[:1])
 
     def test_directory_fsync_failure_revokes_unsent_authorization(self):

@@ -195,10 +195,11 @@ class AsyncScenarios(AssemblyTestBase):
         self.release.touch()
         self.wait(ticket, "DIRTY_WORKTREE")
         tip = commit(child, "-am", "Change API")
-        self.wait(ticket, "API_PIN_DRIFT")
+        code, result = self._run_bbx("wait", str(self.repo), *self.options, "--lease-ids", ticket["lease_id"])
+        self.assertEqual((code, result["state"], result["reason"]), (1, "ESCALATED", "API_PIN_DRIFT"))
         self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), tip)
         self.assertFalse((child / "result").exists())
-        self.assertEqual(self.leases()[0].state, "SUBMITTED")
+        self.assertFalse(self.leases())
 
     def test_s2_parallel_wait_rechecks_tip_after_verification(self):
         child = self.configure()
@@ -207,6 +208,8 @@ from pathlib import Path
 import os
 import time
 root = Path({str(self.tmp)!r})
+if not (root / "joining").exists():
+    raise SystemExit(0)
 (root / f"verified-{{os.getpid()}}").touch()
 deadline = time.monotonic() + 15
 while not (root / "publish").exists():
@@ -221,6 +224,7 @@ while not (root / "publish").exists():
         for job in jobs:
             self.ready_for_wait(job)
         tickets = [job["tickets"][0] for job in jobs]
+        (self.tmp / "joining").touch()
         with ThreadPoolExecutor(2) as pool:
             waits = [pool.submit(self.wait, ticket, "BRANCH_CAS_FAILED") for ticket in tickets]
             self.until(lambda: len(list(self.tmp.glob("verified-*"))) == 2)
@@ -285,8 +289,8 @@ raise SystemExit(bbx_cli.main())
         script = """
 import os
 from assembly import bbx_cli
-from boxes.worktree_occ import _jj_backend
-_jj_backend.create_worker = lambda *args: os._exit(75)
+from boxes.worktree_occ import _worker
+_worker.dispatch = lambda *args: os._exit(75)
 def claim(rt, repo, receipt):
     rt.occ.handoff_camp(repo, receipt, job_pid=os.getpid())
     rt.occ.run_camp(repo, receipt)

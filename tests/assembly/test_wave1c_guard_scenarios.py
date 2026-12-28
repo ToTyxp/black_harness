@@ -24,6 +24,7 @@ from contracts.ports.guard_contract import (
     RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL,
     RpcApprovalRequest, TurnSandboxRequest,
 )
+from contracts.ports.worktree_contract import BranchContract
 from scripts.checks.check_guard_ssot import scan_repository
 from tests.assembly._assembly_test_base import AssemblyTestBase, REPO_ROOT, RuntimeTestBase
 from tests._support.fake_codex_server import thread_settings
@@ -45,17 +46,17 @@ class GuardProfileBase(RuntimeTestBase):
         self.repo.mkdir()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), CODEX_HOME=str(self.source)))
 
-    def profile(self, name, cwd, role, graph=None):
+    def profile(self, name, cwd, role):
         return self.runtime.guard.resolve_turn_sandbox(TurnSandboxRequest(
-            role, "worktree" if graph else "cow", str(cwd), str(self.repo),
+            role, "readonly" if role == "worker" else "cow", str(cwd), str(self.repo),
             config_dir=str(self.cfg_dir), codex_home=str(self.source), profile_name=name,
-            graph_dir=str(graph) if graph else None, turn_tmp=str(self.tmp / f"tmp-{name}"),
+            turn_tmp=None if role == "worker" else str(self.tmp / f"tmp-{name}"),
         ))
 
     def approval(self, policy, method, **params):
         return self.runtime.guard.evaluate_rpc_approval(RpcApprovalRequest(
-            method, params, policy.cwd, policy.repo, readonly=False, role=policy.role, sandbox=policy.sandbox,
-            sandbox_policy=policy,
+            method, params, policy.cwd, policy.repo, readonly=policy.sandbox == "readonly",
+            role=policy.role, sandbox=policy.sandbox, sandbox_policy=policy,
         ))
 
 
@@ -76,23 +77,35 @@ class GuardProfiles(GuardProfileBase):
             self.runtime.guard.resolve_turn_sandbox(replace(req, turn_tmp=str(alias / "turn")))
 
     def test_s1_s2_thread_profiles_and_rpc_share_the_role_boundary(self):
-        graph = self.tmp / "branch_jj"
         for role in ("worker", "review", "exec"):
             with self.subTest(role=role):
                 cwd = self.tmp / role
                 cwd.mkdir()
-                policy = self.profile(role, cwd, role, graph if role == "worker" else None)
+                policy = self.profile(role, cwd, role)
                 params = _thread_params({"instructions": ""}, policy, None)
                 settings = thread_settings(params)
                 self.assertEqual(settings["activePermissionProfile"]["id"], role)
                 fs = params["config"]["permissions"][role]["filesystem"]
-                self.assertEqual(fs[str(cwd / ".git")], "write" if role == "exec" else "read")
                 self.assertEqual(fs[str(self.source / "config.toml")], "none")
                 self.assertEqual(fs[str(self.cfg_dir)], "none")
                 if role == "worker":
-                    self.assertEqual(fs[str(graph / ".git")], "read")
-                    for root in (graph, cwd):
-                        self.assertEqual(fs[str(root / ".jj")], "none")
+                    self.assertEqual(settings["sandbox"]["type"], "readOnly")
+                    self.assertEqual(fs[str(self.repo)], "none")
+                    self.assertEqual(fs[str(cwd / ".git")], "none")
+                    self.assertFalse(policy.writable_roots)
+                    self.assertEqual(params["config"]["project_doc_max_bytes"], 0)
+                    for feature in ("shell_tool", "unified_exec", "unified_exec_tty", "shell_snapshot",
+                                    "multi_agent", "multi_agent_v2"):
+                        self.assertIs(params["config"]["features"][feature], False)
+                    for method, args in (
+                        (RPC_COMMAND_APPROVAL, {"command": "git status"}),
+                        (RPC_FILE_CHANGE_APPROVAL, {"grantRoot": str(cwd)}),
+                        (RPC_PERMISSIONS_APPROVAL, {"permissions": permission(cwd)}),
+                    ):
+                        result = self.approval(policy, method, **args)
+                        self.assertEqual((result.accept, result.rule), (False, "guard:rpc.worker_tools_denied"))
+                    continue
+                self.assertEqual(fs[str(cwd / ".git")], "write" if role == "exec" else "read")
                 for command in ("git status", "git switch main", "git reset --hard", "git commit -m probe"):
                     result = self.approval(policy, RPC_COMMAND_APPROVAL, command=command)
                     allowed = command == "git status" or role == "exec"
@@ -138,16 +151,14 @@ class CodexSeatbelt(GuardProfileBase):
                  f"[permissions.{name}.filesystem]"]
         lines.extend(f"{json.dumps(k)} = {json.dumps(v)}" for k, v in profile["filesystem"].items())
         (home / "config.toml").write_text("\n".join(lines) + "\n")
-        Path(policy.turn_tmp).mkdir(mode=0o700, exist_ok=True)
+        if policy.turn_tmp:
+            Path(policy.turn_tmp).mkdir(mode=0o700, exist_ok=True)
         env = dict(os.environ, CODEX_HOME=str(home), LC_ALL="C", **config["shell_environment_policy"]["set"])
         result = subprocess.run([self.codex, "sandbox", "-P", name, "--", *command], cwd=policy.cwd,
                                 env=env, capture_output=True, text=True, timeout=25)
         if denied:
             self.assertNotEqual(result.returncode, 0, command)
             error = r"Operation not permitted|Permission denied"
-            # jj can report an absent repository when Seatbelt hides its metadata.
-            if command == ("jj", "status"):
-                error += r"|no jj repo|not a jj repo"
             self.assertRegex(result.stderr, error, command)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -158,52 +169,24 @@ class CodexSeatbelt(GuardProfileBase):
         self.sandbox(policy, sys.executable, "-B", "-c",
                      "import tempfile; tempfile.NamedTemporaryFile(dir='/private/tmp').close()", denied=True)
 
-    def test_s1_parallel_linked_workers(self):
-        graph = shutil.copytree(self.repo, self.tmp / "branch_jj")
-        self.enterContext(patch.dict(os.environ, JJ_CONFIG=os.devnull, JJ_USER="Probe", JJ_EMAIL="test@example.org"))
-        subprocess.run(["jj", "git", "init", "--colocate", "."], cwd=graph, check=True, capture_output=True, timeout=15)
-        workers = []
-        for name in ("left", "right"):
-            cwd = self.tmp / name
-            subprocess.run(["jj", "workspace", "add", "--colocate", "-r", self.base, "--name", name, str(cwd)],
-                           cwd=graph, check=True, capture_output=True, timeout=15)
-            self.assertTrue((cwd / ".git").is_file())
-            self.assertTrue((cwd / ".jj/repo").is_file())
-            subprocess.run(["jj", "status"], cwd=cwd, check=True, capture_output=True, timeout=15)
-            workers.append(self.profile(name, cwd, "worker", graph))
+    def test_s1_worker_cannot_read_primary_or_child_checkout(self):
+        self.runtime.occ.branch_configure(self.repo, "delivery", BranchContract(goal="Deliver"))
+        checkout = self.runtime.occ.resolve_child_worktree(self.repo, "delivery").child_wt
+        cwd = checkout.parent.parent / ".worker-cwd"
+        cwd.mkdir(mode=0o700)
+        worker = self.profile("worker", cwd, "worker")
         sensitive = [self.source / p for p in ("auth.json", ".env", "config.toml", "proxy-switcher-backups/key")]
         sensitive.append(self.cfg_dir / "private")
         for path in sensitive:
             path.parent.mkdir(exist_ok=True)
             path.write_text("fixture")
 
-        def exercise(worker, sibling):
-            self.sandbox(worker, "/bin/sh", "-ec", """
-                echo draft > draft
-                echo private > "$TMPDIR/ready"
-                git status --short
-                git diff
-                git log -1
-                for i in {1..100}; do
-                    if test -f "$1/ready"; then exit 0; fi
-                    sleep 0.05
-                done
-                exit 1
-            """, "probe", sibling.turn_tmp)
-            for file in (".git", graph / ".git/probe", Path(sibling.cwd) / "probe",
-                         Path(sibling.turn_tmp) / "probe", self.repo / "probe"):
-                self.sandbox(worker, "/bin/sh", "-c", ': >> "$1"', "probe", str(file), denied=True)
-            self.assert_shared_tmp_denied(worker)
-            for path in (graph / ".jj/repo/store/git_target", Path(worker.cwd) / ".jj/repo", *sensitive):
-                self.sandbox(worker, "cat", str(path), denied=True)
-            self.sandbox(worker, "git", "commit", "--allow-empty", "-m", "probe", denied=True)
-            self.sandbox(worker, "jj", "status", denied=True)
-
-        with ThreadPoolExecutor(2) as pool:
-            list(pool.map(exercise, workers, reversed(workers)))
-        for worker in workers:
-            self.assertEqual((Path(worker.turn_tmp) / "ready").read_text(), "private\n")
-            self.assertEqual((Path(worker.cwd) / "draft").read_text(), "draft\n")
+        for path in (self.repo / "README.md", checkout / "README.md", *sensitive):
+            self.assertTrue(path.is_file())
+            self.sandbox(worker, "cat", str(path), denied=True)
+        self.sandbox(worker, "touch", str(cwd / "probe"), denied=True)
+        self.assert_shared_tmp_denied(worker)
+        self.assertFalse(list(cwd.iterdir()))
 
     def test_s2_cow_git_writes_are_exclusive_to_exec(self):
         for role in ("exec", "review"):

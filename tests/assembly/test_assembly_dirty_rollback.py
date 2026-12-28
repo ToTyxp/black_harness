@@ -14,6 +14,7 @@ from assembly.container import build_runtime
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
+from boxes.worktree_occ import _legacy_jj_gc
 from contracts.cli.cli_contract import derive_mcp_timeouts
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
@@ -80,10 +81,7 @@ class DirtyRollbackTests(RuntimeTestBase):
 
     def submit_and_wait(self, branch, name, verify, *, scope=None):
         def worker(request, *, request_id=None):
-            target = Path(request.cwd) / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("delivered\n")
-            return complete(request, name)
+            return complete(request, name, contents={name: "delivered\n"})
 
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             return self._submit_wait(str(self.repo), "--branch", branch, "--request-id", name, "--allow", scope or name,
@@ -117,6 +115,10 @@ class DirtyRollbackTests(RuntimeTestBase):
         failed = self.submit_and_wait(self.branch, "failed", "false")
         self.assertEqual(failed["state"], "ESCALATED")
         self.failed_run = failed["run_id"]
+        self.runtime.occ.batch_init(
+            self.repo, branch=self.branch, run_id="virtual",
+            slices=[dict(slice_id="s1", scope={"allowed": ["unused"]}, intent="Unused", verify_cmd="true")],
+        )
         self.args = ("--branch", self.branch, "--request-id", "lost", "--allow", "lost",
                      "--verify-cmd", "true", "--intent", "Deliver lost")
         with patch("assembly.bbx_cli.launch_jobs") as launch:
@@ -354,8 +356,7 @@ print(json.dumps(dict(event="result", result=result)))
         state = repo / ".git/bbx"
         index = state / "requests" / (sha256(b"once").hexdigest() + ".json")
         index.parent.mkdir()
-        with (patch("boxes.worktree_occ._jj_backend.require_version"),
-              patch("assembly.bbx_job_host.subprocess") as host):
+        with patch("assembly.bbx_job_host.subprocess") as host:
             host.Popen.return_value.pid = os.getpid()
             index.parent.chmod(0o500)
             try:
@@ -394,6 +395,26 @@ print(json.dumps(dict(event="result", result=result)))
         root = worker.parent.parent
         graph = root / ".branches" / snapshot["instance_id"] / "branch_jj"
         journal = state / "jj" / (snapshot["instance_id"] + ".json")
+        # Reconstruct a linked Git checkout and supply the legacy metadata and read-only query results.
+        graph.mkdir(parents=True)
+        git(graph, "init", "--quiet", "--template=")
+        git(graph, "fetch", str(self.repo), run["base_sha"])
+        git(graph, "worktree", "add", "--detach", str(worker), run["base_sha"])
+        (worker / "done").write_text("delivered\n")
+        journal.parent.mkdir(exist_ok=True)
+        journal.write_text(json.dumps({"expected_op_id": "current"}))
+        name = _legacy_jj_gc.workspace_name(run, run["slices"]["s1"])
+        metadata = {graph / ".jj/repo/store/git_target": "../../../.git", worker / ".jj/repo": str(graph / ".jj/repo")}
+        read = _legacy_jj_gc._file
+
+        def query(cwd, flag, *args):
+            self.assertEqual((cwd, flag), (graph, "--ignore-working-copy"))
+            return {("op", "log"): "current", ("workspace", "list"): f"default\n{name}",
+                    ("workspace", "root"): str(worker)}[args[:2]]
+
+        self.enterContext(patch.object(_legacy_jj_gc, "_jj", side_effect=query))
+        self.enterContext(patch.object(_legacy_jj_gc, "_file",
+                                       side_effect=lambda path: metadata[path] if path in metadata else read(path)))
         # Keep the registered graph and workers at their original absolute paths.
         (state / "workspace_id").write_text("0123456789abcdef")
         binding = root / ".bbx-workspace.json"
@@ -508,7 +529,7 @@ print(json.dumps(dict(event="result", result=result)))
         self.check_index(events)
         self.check_keys(2, sessions=3)
 
-        legacy = crash_before_connect(self.runtime_dir, self.repo, self.branch, self.cfg, self.logs)
+        legacy = crash_before_connect(self.runtime_dir, self.repo, self.branch, self.cfg, self.logs, legacy=True)
         stale = self.releases / ("b" * 40)
         stale.mkdir()
         self.publish("--target-sha", head)
@@ -595,13 +616,33 @@ print(json.dumps(dict(event="result", result=result)))
 
     def recover(self):
         status = self.cli("status")
-        self.assertEqual(status["total_runs"], 3)
+        self.assertEqual(status["total_runs"], 4)
         self.assertEqual(status["merges"][0]["verified_sha"], self.merge_args["verified_sha"])
         leases = {row["lease_id"]: row["state"] for branch in status["branches"] for row in branch["open_leases"]}
         lease_id = self.ticket["lease_id"]
         self.assertEqual(leases[lease_id], "UNKNOWN")
         failed = self.cli("status", self.failed_run)["run"]
         self.assertEqual(failed["slices"]["s1"]["lease"]["state"], "ESCALATED")
+        turn = failed["slices"]["s1"]["rounds"][0]["turn"]
+        self.assertEqual(turn["deliverables"], [{"op": "add", "path": "failed", "from_path": None}])
+        for rid, code in ((self.ticket["run_id"], "LEASE_REQUIRED"), (self.failed_run, "WORKER_GIT_DENY"),
+                          ("virtual", "WORKER_GIT_DENY")):
+            with self.subTest(run_id=rid):
+                before = self.cli("status", rid)["run"]["slices"]["s1"]
+                self.assertTrue(before["ready"])
+                worker = Path(before["wt_real"])
+                self.assertFalse(worker.exists())
+                denied = self.cli("run", rid, "s1", error=True)
+                if code == "LEASE_REQUIRED":
+                    self.assertEqual(denied["code"], code, denied)
+                else:
+                    self.assertEqual(denied["reason"], code, denied)
+                    self.assertFalse(denied["turn"]["started_attempt_ids"])
+                    self.assertFalse(denied["attempt_states"])
+                after = self.cli("status", rid)["run"]["slices"]["s1"]
+                self.assertEqual(after["attempts_used"], before["attempts_used"])
+                self.assertEqual(len(after["rounds"]), len(before["rounds"]) + int(code == "WORKER_GIT_DENY"))
+                self.assertFalse(worker.exists())
         aborted = self.cli("abort", "--branch", self.branch, "--lease-id", lease_id)
         self.assertEqual(aborted["state"], "ABORTED")
         replay = self.cli("submit", *self.args)

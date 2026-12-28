@@ -18,7 +18,7 @@ BBX（BlackBox Execution）是一个**面向多 Agent 协同交互的专用 Harn
 
 ## 在 Codex 项目中启用 BBX
 
-macOS 本地项目可由 Codex 主控负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支用一个 AGY 通信会话联系原生队长，队长向 Codex 工兵派工。先登录 AGY，启用同一快照的 `bbx-runtime` 与 `bbx-conductor`，确认 Codex 工兵环境可用。切片派工依赖 jj，最低版本见 [MIN_JJ_VERSION](vocab/protocol.py)。
+macOS 本地项目可由 Codex 主控负责计划、登记分支、派遣 AGY 队长、验收与交付。每个分支用一个 AGY 通信会话联系原生队长，队长向 Codex 工兵派工。先登录 AGY，启用同一快照的 `bbx-runtime` 与 `bbx-conductor`，确认 Codex 工兵环境可用。工兵只读冻结的 Git 上下文，可按行补读。宿主根据工兵返回的编辑或切片内联的 `edits` 合成候选树并隔离验测。
 
 ```bash
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx-codex-mode enable /path/to/repo

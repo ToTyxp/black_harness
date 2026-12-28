@@ -6,7 +6,6 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 import os
-from pathlib import Path
 from shlex import join
 import subprocess
 import textwrap
@@ -233,9 +232,7 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self._local_bbx(rt, "branch", *args, "--goal", "Deliver done.txt", "--gate", gate)
 
         def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
-            cwd = Path(request.cwd)
-            (cwd / "done.txt").write_text("delivered\n", encoding="utf-8")
-            return complete(request, "done.txt")
+            return complete(request, "done.txt", contents={"done.txt": "delivered\n"})
 
         with patch.object(rt.runner, "run_turn", side_effect=worker):
             waited = self._submit_wait(*args, "--request-id", "initial", "--allow", "done.txt", "--verify-cmd", gate)

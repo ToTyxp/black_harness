@@ -3,11 +3,10 @@
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 from unittest.mock import patch
 
-from contracts.ports.runner_contract import DeliverableItem, TurnRequest, TurnResult
+from contracts.ports.runner_contract import TurnRequest, TurnResult
+from contracts.primitives.batch_edits import BatchEdit
 from tests.assembly._assembly_test_base import ALIGNED_ISSUES, PASS, RuntimeTestBase
 from tests.assembly.fixtures import commit, git
 
@@ -21,78 +20,33 @@ class OccScenarios(RuntimeTestBase):
     def cli(self, command: str, *args: str, expected_code: int = 0) -> dict:
         return self._local_bbx(self.runtime, command, str(self.repo), *args, expected_code=expected_code)
 
-    def test_dispatch_requires_supported_jj_before_creating_workspaces(self) -> None:
-        self.init_repo(self.repo)
-        tools = self.tmp / "bin"
-        tools.mkdir()
-        (tools / "git").symlink_to(shutil.which("git"))
-        with patch.dict(os.environ, PATH=str(tools)), patch.object(self.runtime.runner, "run_turn") as worker:
-            for case in ("missing", "old"):
-                with self.subTest(case=case):
-                    if case == "old":
-                        jj = tools / "jj"
-                        jj.write_text("#!/bin/sh\necho 'jj 0.47.9'\n")
-                        jj.chmod(0o755)
-                    denied = self.cli("submit", "--request-id", case, "--allow", "result", "--branch", "feat/check",
-                                      "--intent", "Add result", "--verify-cmd", "test -s result", expected_code=1)
-                    self.assertEqual((denied["phase"], denied["code"]), ("worktree", "JJ_VERSION_UNSUPPORTED"))
-                    worker.assert_not_called()
-                    self.assertEqual(git(self.repo, "branch", "--list", "feat/check").stdout, "")
-        self.assertFalse((self.repo / ".jj").exists())
-
-    def test_repeated_slice_lands_on_new_base_while_retaining_first_draft(self) -> None:
-        base = self.init_repo(self.repo, {
-            "value": "initial\n",
-            "Makefile": "check-fast:\n\ttest -f .git && test -d .jj\n\tgit diff --check\n\tgrep -qx $(VALUE) value\n",
-        })
-        drafts = []
+    def test_repeated_slice_uses_updated_base_and_preserves_first_candidate(self) -> None:
+        base = self.init_repo(self.repo, {"value": "initial\n"})
+        previous = "initial"
+        candidates = []
 
         def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
-            draft = Path(request.cwd)
-            drafts.append(draft)
+            self.assertEqual((request.role, request.sandbox), ("worker", "readonly"))
+            self.assertFalse(list(Path(request.cwd).iterdir()))
             prompt = json.loads(request.prompt)
             self.assertEqual((prompt["run_id"], prompt["slice_id"], prompt["base_sha"]), (run_id, "s1", base))
-            self.assertEqual(git(draft, "rev-parse", "HEAD").stdout.strip(), base)
-            self.assertEqual((draft / "value").read_text(), previous + "\n")
-            self.assertFalse((draft / "notes").exists())
-            (draft / "notes").write_text(run_id)
-            (draft / "value").write_text(run_id + "\n")
-            check = subprocess.run(["make", "check-fast", f"VALUE={run_id}"], cwd=draft,
-                                   capture_output=True, text=True, timeout=10)
-            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-            return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem("value", "modify"),))
+            self.assertEqual(prompt["context"][0]["text"], f"1: {previous}\n")
+            edit = BatchEdit("edit", "value", old=previous, new=run_id)
+            return TurnResult(True, 0, worker_state="completed", edits=(edit,))
 
-        previous = "initial"
         with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
             for run_id in ("first", "second"):
                 waited = self._submit_wait(str(self.repo), "--branch", "feat/check", "--run-id", run_id,
                                            "--request-id", run_id, "--intent", "Update value", "--allow", "value",
-                                           "--verify-cmd", f"grep -qx {run_id} value")
+                                           "--context-refs", "value:1-1", "--verify-cmd", f"grep -qx {run_id} value")
                 run = self.cli("status", run_id)["run"]
                 self.assertEqual(run["base_sha"], base)
                 self.assertNotEqual(waited["landed_oid"], base)
                 self.assertEqual(git(self.repo, "rev-parse", "feat/check").stdout.strip(), waited["landed_oid"])
-                self.assertFalse((Path(run["child_wt"]) / ".jj").exists())
-                timing = run["slices"]["s1"]["workspace_timing"]
-                self.assertGreaterEqual(timing["lock_wait_ms"], 0)
-                self.assertGreater(timing["workspace_add_ms"], 0)
-                self.assertGreaterEqual(timing["worker_ready_ms"], timing["workspace_add_ms"])
-                if run_id == "first":
-                    self.assertGreater(timing["cold_init_ms"], 0)
-                else:
-                    self.assertEqual(timing["cold_init_ms"], 0)
+                self.assertFalse(Path(run["slices"]["s1"]["wt_real"]).exists())
+                candidates.append(waited["candidate_oid"])
                 base, previous = waited["landed_oid"], run_id
-
-        first, second = drafts
-        self.assertNotEqual(first, second)
-        self.assertEqual((first / "notes").read_text(), "first")
-        self.assertEqual((first / "value").read_text(), "first\n")
-        for name, draft in (("first", first), ("second", second)):
-            root = subprocess.check_output(
-                ["jj", "--ignore-working-copy", "workspace", "root", "--name", f"{name}__s1__g1"],
-                cwd=second, text=True, timeout=10,
-            )
-            self.assertEqual(Path(root.strip()), draft)
+        self.assertEqual([git(self.repo, "show", f"{oid}:value").stdout for oid in candidates], ["first\n", "second\n"])
         self.assertFalse((self.repo / ".jj").exists())
 
     def test_stage_and_land_only_manifest_operations(self) -> None:
@@ -100,25 +54,17 @@ class OccScenarios(RuntimeTestBase):
             "src/edit": "original\n", "src/delete": "obsolete\n", "src/old": "move me\n",
             "src/protected": "frozen\n",
         })
-        manifest = (DeliverableItem("src/new", "add"), DeliverableItem("src/edit", "modify"),
-                    DeliverableItem("src/delete", "delete"), DeliverableItem("src/moved", "rename", "src/old"))
+        edits = (BatchEdit("create", "src/new", new="draft new\n"),
+                 BatchEdit("edit", "src/edit", old="original", new="draft edit"),
+                 BatchEdit("delete", "src/delete"), BatchEdit("rename", "src/moved", from_path="src/old"))
         run = self.runtime.occ.batch_init(
             self.repo, branch="feat/files", run_id="files", slices=[{"slice_id": "s1", "spec": {
                 "intent": "Update files", "scope": {"allowed": ["src/**"], "protected": ["src/protected"]},
                 "verify_cmd": "test ! -e src/debug_junk.py && grep -qx frozen src/protected && test -s src/new",
             }}],
         )["run"]
-        draft = Path(run["slices"]["s1"]["wt_real"]) / "src"
-
-        def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
-            self.assertEqual(Path(request.cwd) / "src", draft)
-            for path in ("edit", "new", "debug_junk.py", "protected"):
-                (draft / path).write_text(f"draft {path}\n")
-            (draft / "delete").unlink()
-            (draft / "old").rename(draft / "moved")
-            return TurnResult(True, 0, worker_state="completed", deliverables=manifest)
-
-        with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
+        turn = TurnResult(True, 0, worker_state="completed", edits=edits)
+        with patch.object(self.runtime.runner, "run_turn", return_value=turn):
             result = self.cli("run", "files", "s1", "--auto-stage")
         self.assertTrue(result["staged"] and result["verify"]["ok"])
         oid = result["staged_oid"]
@@ -135,22 +81,18 @@ class OccScenarios(RuntimeTestBase):
         self.assertEqual({p.name: p.read_text() for p in (child / "src").iterdir()}, {
             "edit": "draft edit\n", "new": "draft new\n", "moved": "move me\n", "protected": "frozen\n",
         })
-        self.assertEqual((draft / "debug_junk.py").read_text(), "draft debug_junk.py\n")
-        self.assertEqual((draft / "protected").read_text(), "draft protected\n")
-        self.assertEqual(git(draft, "check-ignore", "debug_junk.py", check=False).returncode, 1)
+        self.assertFalse(Path(run["slices"]["s1"]["wt_real"]).exists())
 
     def test_missing_protected_and_blocked_manifests_publish_nothing(self) -> None:
         base = self.init_repo(self.repo, {"src/protected": "frozen\n"})
-        protected = DeliverableItem("src/protected", "modify")
+        protected = BatchEdit("edit", "src/protected", old="frozen", new="draft")
 
         def worker(request: TurnRequest, *, request_id: str | None = None) -> TurnResult:
-            (Path(request.cwd) / "src/new").write_text("draft\n")
-            (Path(request.cwd) / protected.path).write_text("draft\n")
-            return TurnResult(True, 0, worker_state=state, deliverables=manifest)
+            return TurnResult(True, 0, worker_state=state, edits=edits)
 
-        for run_id, state, manifest, reason in (
+        for run_id, state, edits, reason in (
             ("missing", "completed", (), "DELIVERABLES_MISSING"),
-            ("protected", "completed", (DeliverableItem("src/new", "add"), protected), "PROTECTED_PATH"),
+            ("protected", "completed", (BatchEdit("create", "src/new", new="draft"), protected), "PROTECTED_PATH"),
             ("blocked", "blocked", (), "WORKER_NOT_COMPLETED"),
         ):
             with self.subTest(run_id=run_id), patch.object(self.runtime.runner, "run_turn", side_effect=worker) as model:

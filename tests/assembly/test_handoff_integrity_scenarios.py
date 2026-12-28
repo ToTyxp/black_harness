@@ -240,8 +240,7 @@ class ChildReviewScenarios(_HandoffBase):
 class WorkerAndTransportScenarios(_HandoffBase):
     @staticmethod
     def feature_worker(request, *, request_id=None):
-        (Path(request.cwd) / "feature.txt").write_text("done\n")
-        return complete(request, "feature.txt")
+        return complete(request, "feature.txt", contents={"feature.txt": "done\n"})
 
     def run_launched_job(self, host, branch, submitted):
         ticket, = submitted["tickets"]
@@ -276,7 +275,8 @@ class WorkerAndTransportScenarios(_HandoffBase):
                 self.assertEqual(run.call_args.kwargs["request_id"], suffix)
                 turn = run.call_args.args[0]
                 self.assertEqual(turn.role, "worker")
-                self.assertTrue(turn.graph_dir)
+                self.assertEqual(turn.sandbox, "readonly")
+                self.assertFalse(list(Path(turn.cwd).iterdir()))
                 payload = json.loads(turn.prompt)
                 self.assertEqual(payload.get("intent"), intent)
                 self.assertNotIn("goal", payload)

@@ -72,9 +72,8 @@ class ObserverSubprojectTests(RuntimeTestBase):
         def worker(request, *, request_id):
             request.confirm_start(request.budget.attempt_id)
             request.confirm_start(request.reserve_attempt(request.budget.attempt_id))
-            (Path(request.cwd) / "ready.txt").write_text("ready")
-            return complete(request, "ready.txt", session_id="worker-session", summary="private-summary",
-                            assumptions=("private-assumption",))
+            return complete(request, "ready.txt", contents={"ready.txt": "ready"}, session_id="worker-session",
+                            summary="private-summary", assumptions=("private-assumption",))
 
         spec = {"slice_id": "ready", "intent": "Add ready", "scope": {"allowed": ["ready.txt"]},
                 "verify_cmd": "test -s ready.txt"}
@@ -246,7 +245,7 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         config = path.parent
         pool = Pool(config, {}, {}, pid=os.getpid())
         self.assertNotEqual(pool.token, pool.observer_token)
-        live = {"role": "worker", "sandbox": "worktree", "is_write": True, "repo_name": "repo",
+        live = {"role": "worker", "sandbox": "readonly", "is_write": True, "repo_name": "repo",
                 "branch": "feat/plan", "slice_id": "ready", "lease_id": "lease", "generation": 1}
         frame = pool.status(public=True)
         frame.update(active_turns=1, active_write_turns=1, queued_write_turns=2, queued_read_turns=3,

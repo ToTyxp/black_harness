@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
+import sys
 from unittest.mock import patch
 
 from contracts.ports.runner_contract import TurnRequest, TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from tests.assembly import _assembly_test_base
-from tests.assembly.fixtures import git, ledger_rows
+from tests.assembly.fixtures import git, ledger_rows, mcp_session
 from tests.contracts._occ_test_base import complete, interrupt_reverify_stage
 
 
@@ -22,10 +24,54 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
     @staticmethod
     def _deliver_file(request: TurnRequest, filename: str, content: str, *,
                       session_id: str | None = None) -> TurnResult:
-        target = Path(request.cwd) / filename
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return complete(request, filename, session_id=session_id)
+        return complete(request, filename, contents={filename: content}, session_id=session_id)
+
+    def test_snapshot_inline_submission_without_jj_or_worker(self) -> None:
+        repo = self.tmp / "direct"
+        self.init_repo(repo)
+        tools = self.tmp / "bin"
+        tools.mkdir()
+        (tools / "git").symlink_to(shutil.which("git"))
+        (tools / "python3").symlink_to(sys.executable)
+        target = dict(repo=str(repo), branch="feat/check")
+        slices = [dict(slice_id="direct", intent="Create result", scope={"allowed": ["result"]},
+                       edits=[dict(op="create", path="result", new="done\n")], verify_cmd="test -s result")]
+        with mcp_session(self.bbx_bin.with_name("bbx-mcp"), dict(os.environ, PATH=str(tools))) as session:
+            session.call("bbx_submit", **target, request_id="direct", slices=slices)
+            submitted = session.receive()["result"]
+            self.assertFalse(submitted["isError"], submitted)
+            receipt = json.loads(submitted["content"][0]["text"])
+            ticket, = receipt["tickets"]
+            session.call("bbx_wait", 2, **target, lease_ids=[ticket["lease_id"]], timeout_sec=20)
+            waited = session.receive(timeout=30)["result"]
+            self.assertFalse(waited["isError"], waited)
+            result = json.loads(waited["content"][0]["text"])
+        self.assertEqual(result["state"], "ABSORBED")
+        self.assertTrue(result["local_verify"]["ok"] and result["join_verify"]["ok"])
+        run = self.runtime.occ.status(repo, receipt["run_id"])["run"]
+        item = run["slices"]["direct"]
+        self.assertEqual(item["attempts_used"], 0)
+        self.assertFalse(Path(item["wt_real"]).exists())
+        self.assertEqual((Path(run["child_wt"]) / "result").read_text(), "done\n")
+        self.assertFalse(any(row["component"] == "codex_runner" for row in ledger_rows(self.log_dir)))
+
+    def test_batch_protect_rejects_inline_rename_before_launch(self) -> None:
+        repo = self.tmp / "inline"
+        self.init_repo(repo)
+        edit = {"op": "rename", "from_path": "README.md", "path": "guide.md"}
+        spec = {"intent": "Rename", "scope": {"allowed": ["README.md", "guide.md"]},
+                "edits": [edit], "verify_cmd": "true"}
+        slices = json.dumps([{"slice_id": "one", "spec": spec}])
+        with patch("assembly.bbx_cli.launch_jobs") as launch:
+            for endpoint in ("README.md", "guide.md"):
+                denied = self._local_bbx(
+                    self.runtime, "submit", str(repo), "--branch", "feat/docs", "--request-id", "move",
+                    "--slices", slices, "--protect", endpoint, expected_code=2,
+                )
+                self.assertEqual(denied["code"], "HOST_PATH_DISALLOWED")
+                self.assertIn("protected path", denied["error"])
+            launch.assert_not_called()
+        self.assertEqual(self.runtime.occ.status(repo)["total_runs"], 0)
 
     def test_runner_rejects_incomplete_worker_receipt_before_export(self) -> None:
         repo = self.tmp / "invalid-receipt"
@@ -154,7 +200,8 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             )
         first = self.runtime.occ.status(repo, "batch")["run"]["slices"]["one"]["rounds"][0]
         self.assertEqual((waited["state"], waited["reason"]), ("ESCALATED", "VERIFY_NONZERO_EXIT"))
-        self.assertFalse(waited["verify"]["ok"])
+        self.assertFalse(waited["local_verify"]["ok"])
+        self.assertNotIn("join_verify", waited)
         rows = ledger_rows(self.log_dir)
         event = next(row for row in rows if row["event_id"] == waited["preflight_event_id"])
         self.assertEqual((event["action"], event["exit_code"], event["anomaly_type"]), ("wait", 1, "TOOL_EXEC_ERROR"))

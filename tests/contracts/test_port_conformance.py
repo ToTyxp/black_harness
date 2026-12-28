@@ -128,9 +128,9 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertIs(self.runner_args["sandbox_resolver"], self.guard.resolve_turn_sandbox)
         self.assertIs(self.runner_args["seatbelt_denied_paths"], self.guard.worker_seatbelt_denied_paths)
         self.assertIs(self.worker["git_fence"], self.guard.check_git_fence)
-        repo = str(self.tmp)
-        req = TurnRequest(repo, repo, "work", role="worker", sandbox="worktree", lease_id="lease",
-                          generation=3, budget=BudgetEnvelope(attempt_id="attempt"))
+        repo = str(self.tmp / "repo")
+        req = TurnRequest(str(self.tmp / ".worker-cwd"), repo, "work", role="worker", sandbox="readonly",
+                          lease_id="lease", generation=3, budget=BudgetEnvelope(attempt_id="attempt"))
         self.occ.worker_request_id.return_value = "request"
         self.ledger.append_event.side_effect = ["reserved", "finished"]
         turn = self.runner.run_turn.return_value = TurnResult(True, 0, preflight_event_id="reserved")

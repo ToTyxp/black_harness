@@ -17,7 +17,7 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.enterContext(patch.dict("os.environ", self._env()))
         rt = self.runtime
         repo = self.tmp / "blocked"
-        start = self.init_repo(repo, {".gitignore": "node_modules/\ndist/\n"})
+        start = self.init_repo(repo)
         branch, run_id, slice_id = "feat/blocked", "blocked", "s1"
         target = "ready.txt"
         verify_cmd = f"grep -qx 'delivered {target}' {target}"
@@ -25,26 +25,23 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
                         "--goal", f"Deliver {target}", "--gate", verify_cmd)
         waited = self._submit_wait(
             str(repo), "--branch", branch, "--run-id", run_id, "--request-id", run_id,
-            "--intent", f"SLICE_TARGET={target} BLOCK_WITH_IGNORED_ARTIFACTS",
+            "--intent", f"SLICE_TARGET={target} BLOCK_FIRST",
             "--allow", target, "--verify-cmd", "./missing-verifier", expected_code=1,
         )
         self.assertEqual((waited["state"], waited["slice_id"]), ("ESCALATED", slice_id))
         status = self._local_bbx(rt, "status", str(repo), run_id, slice_id)
         [blocked] = status["run"]["slices"][slice_id]["rounds"]
         self.assertEqual((blocked["round_id"], blocked["turn"]["worker_state"]), ("r1", "blocked"))
-        self.assertTrue(blocked["fence_ok"], blocked)
-        self.assertFalse(blocked["staged"], blocked)
-        pinned = blocked["pinned_oid"]
-        self.assertEqual(blocked["delta_commits"], [pinned])
-        self.assertEqual(blocked["touched_paths"], [target])
+        self.assertIsNone(blocked["fence_ok"])
+        self.assertFalse(blocked["staged"])
+        self.assertNotIn("pinned_oid", blocked)
+        self.assertEqual(blocked["delta_commits"], [])
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), start)
 
         wt = Path(status["run"]["slices"][slice_id]["wt_real"])
         child_wt = Path(status["run"]["child_wt"])
         self.assertEqual(child_wt.parent.name, "children")
-        artifacts = ["node_modules/pkg/a.js", "node_modules/pkg/.gitignore", "packages/a/dist/out.js"]
-        self.assertTrue(all((wt / path).is_file() for path in artifacts))
-        self.assertEqual(git(wt, "check-ignore", "--", *artifacts).stdout.splitlines(), artifacts)
+        self.assertFalse(wt.exists())
 
         before = ledger_rows(self.log_dir)
         worker = [row for row in before if row["component"] == "codex_runner"]
@@ -80,12 +77,14 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         )
         self.assertEqual(updated["spec_version"], blocked["spec_version"] + 1)
         self.assertEqual(updated["spec"], {**status["run"]["slices"][slice_id]["spec"], "verify_cmd": verify_cmd})
-        recovered = self._local_bbx(rt, *reverify_args)
-        self.assertEqual((recovered["round_id"], recovered["dispatch_kind"]), ("r2", "reverify"))
-        self.assertTrue(recovered["clean"] and recovered["verify"]["ok"], recovered)
+        denied = self._local_bbx(rt, *reverify_args, expected_code=1)
+        self.assertEqual(denied["code"], "NO_COMPLETED_CANDIDATE")
+        recovered = self._local_bbx(rt, "run", str(repo), run_id, slice_id, "--continue", "--auto-stage")
+        self.assertEqual((recovered["round_id"], recovered["dispatch_kind"]), ("r2", "worker"))
+        self.assertTrue(recovered["clean"] and recovered["local_verify"]["ok"], recovered)
         self.assertTrue(recovered["staged"], recovered)
-        self.assertEqual(recovered["staged_oid"], pinned)
-        self.assertTrue(all((wt / path).is_file() for path in artifacts))
+        self.assertEqual(recovered["staged_oid"], recovered["pinned_oid"])
+        self.assertFalse(wt.exists())
 
         landed = self._local_bbx(rt, "land-batch", str(repo), run_id, "--handoff")
         self.assertTrue(landed["advanced"], landed)
@@ -99,8 +98,8 @@ class AssemblyBlockedRecoveryTests(_assembly_test_base.AssemblyTestBase):
         self.assertEqual(git(repo, "diff", "--name-only", start, landed_oid).stdout.splitlines(), [target])
         self.assertEqual((repo / target).read_text(encoding="utf-8"), f"delivered {target}\n")
         self.assertEqual(git(repo, "status", "--porcelain").stdout, "")
-        self.assertFalse(any((repo / path).exists() for path in artifacts))
 
         rows = ledger_rows(self.log_dir)[len(before):]
-        self.assertEqual([row["event_id"] for row in rows if row["component"] == "codex_runner"],
-                         [review["preflight_event_id"]])
+        turns = [row for row in rows if row["component"] == "codex_runner"]
+        self.assertEqual([row["action"] for row in turns[:2]], ["turn_preflight", "turn_complete"])
+        self.assertEqual([row["event_id"] for row in turns[2:]], [review["preflight_event_id"]])
