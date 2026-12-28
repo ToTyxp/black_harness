@@ -117,7 +117,7 @@ def _submit_specs(args: Mapping) -> Iterator[Mapping]:
     if not isinstance(slices, list) or not slices:
         raise ValueError("Expected inline slices.")
     for item in slices:
-        if not isinstance(item, Mapping) or ("spec" in item and item.keys() - {"slice_id", "spec"}):
+        if not isinstance(item, Mapping) or ("spec" in item and item.keys() - {"slice_id", "read_pins", "spec"}):
             raise ValueError("Invalid or ambiguous slice.")
         spec = item.get("spec", item)
         if not isinstance(spec, Mapping):

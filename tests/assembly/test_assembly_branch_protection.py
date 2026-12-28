@@ -13,6 +13,27 @@ from tests.contracts._occ_test_base import complete
 
 
 class AssemblyBranchProtectionTests(_assembly_test_base.RuntimeTestBase):
+    def test_nested_submit_replays_with_static_read_pins(self) -> None:
+        repo = self.tmp / "nested"
+        self.init_repo(repo, {"api.txt": "stable"})
+        rt = self.runtime
+        branch = "feat/nested"
+        self._local_bbx(rt, "branch", str(repo), "--branch", branch, "--goal", "Deliver", "--gate", "true")
+        spec = {"intent": "Create output", "verify_cmd": "true", "scope": {"allowed": ["out.txt"]},
+                "edits": [{"op": "create", "path": "out.txt", "new": "done"}]}
+        slices = [{"slice_id": "one", "read_pins": ["api.txt"], "spec": spec}]
+        args = ("submit", str(repo), "--branch", branch, "--request-id", "nested", "--slices", json.dumps(slices))
+        with patch("assembly.bbx_cli.launch_jobs"):
+            first = self._local_bbx(rt, *args)
+            replay = self._local_bbx(rt, *args)
+        self.assertFalse(first["replayed"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["tickets"], first["tickets"])
+        run = rt.occ.status(repo, replay["run_id"])["run"]
+        self.assertEqual(run["slices"]["one"]["lease"]["read_pins"], [
+            {"path": "api.txt", "blob_oid": git(repo, "rev-parse", "HEAD:api.txt").stdout.strip()},
+        ])
+
     def test_workspace_inherits_repository_hash_even_when_default_changes(self) -> None:
         for algorithm, default in (("sha1", "sha256"), ("sha256", "sha1")):
             with self.subTest(algorithm=algorithm):

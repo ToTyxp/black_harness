@@ -625,6 +625,15 @@ class BranchBbxTests(_SecurityGuardTestCase):
         self.assert_bbx("deny", "submit", {**submit, "slices": [item]})
         self.assert_bbx("deny", "update-spec", {**update, "patch": {"edits": [create]}})
 
+    def test_nested_submit_accepts_outer_read_pins_but_rejects_duplicate_write_fields(self):
+        spec = {"scope": {"allowed": ["src/**"]}, "edits": [{"op": "create", "path": "src/new", "new": "ok"}]}
+        item = {"slice_id": "one", "read_pins": ["api.py"], "spec": spec}
+        for outer in ({}, {"scope": spec["scope"]}, {"edits": spec["edits"]}):
+            with self.subTest(outer=outer):
+                args = {"slices": [{**item, **outer}]}
+                reason = self.guard.validate_bbx_paths("submit", args, str(self.repo))
+                self.assertEqual(reason is None, not outer, reason)
+
     def test_decoded_inline_edits_use_batch_contract_and_slice_scope(self):
         scope = {"allowed": ["src/**"], "protected": ["src/private/**"]}
         create = {"op": "create", "path": "src/new", "new": ""}
