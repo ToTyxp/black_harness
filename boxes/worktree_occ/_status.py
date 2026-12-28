@@ -18,6 +18,7 @@ def wait_receipt(run, lease):
     summary = {"ok": lease.state == "ABSORBED", **asdict(lease)}
     if lease.state == "ESCALATED":
         summary["reason"] = lease.detail
+    landing = None
     if lease.state == "ABSORBED":
         landing = run["landed"] or run["partial_landed"]
         summary["landed_oid"] = landing["slice_heads"][lease.slice_id]
@@ -31,14 +32,51 @@ def wait_receipt(run, lease):
                 summary["local_verify"] = attempt["local_verify"]
             if "join_verify" in attempt and lease.state in ("ABSORBED", "ESCALATED"):
                 summary.update(verify=attempt["join_verify"], join_verify=attempt["join_verify"])
+            if lease.state == "ABSORBED":
+                group_ids = attempt.get("group_lease_ids")
+                group_oid = attempt.get("group_landed_oid")
+                if group_ids is None and landing and landing.get("mode") == "absorb_group" and lease.lease_id in landing.get("lease_ids", ()):
+                    group_ids = list(landing["lease_ids"])
+                    group_oid = landing["landed_oid"]
+                if group_ids is not None:
+                    summary["group_lease_ids"] = list(group_ids)
+                    summary["group_landed_oid"] = group_oid
+            if lease.state == "ESCALATED":
+                if "failure_attribution" in attempt:
+                    summary["failure_attribution"] = attempt["failure_attribution"]
+                elif "local_verify" in attempt and not attempt["local_verify"]["ok"]:
+                    lv = attempt["local_verify"]
+                    summary["failure_attribution"] = {
+                        "failure_class": "local_candidate_failure",
+                        "tree_oid": attempt.get("pinned_oid") or lease.candidate_oid,
+                        "failed_cmd": lv["command"],
+                        "contributing_slices": [lease.slice_id],
+                    }
             summary.update(worker_state=turn["worker_state"], summary=turn["summary"],
                            fence_ok=attempt.get("fence_ok"))
     return summary
 
 
+def _live_instance(repo, state, target):
+    data = _records.read_instance(state, _records.instance_path(state, target), unsealed_only=True)
+    if data is None or g.ref_oid(repo, target) is None:
+        return None
+    if data.lease is not None:
+        if data.lease.state != "ACTIVE":
+            return None
+        return data.record["instance_id"], data.lease.generation
+    return data.record["instance_id"], None
+
+
 def _is_live_run(run, current_instance):
-    return (not run.get("merged_verified_sha") and current_instance is not None
-            and run.get("instance_id") == current_instance)
+    if run.get("merged_verified_sha") or current_instance is None:
+        return False
+    instance_id, generation = current_instance
+    if run.get("instance_id") != instance_id:
+        return False
+    if generation is not None:
+        return run.get("delegation_generation") == generation
+    return "delegation_generation" not in run
 
 
 def _run_state(run, current_instance):
@@ -89,7 +127,7 @@ def _repository_status(repo, state):
             for lease in _lease_state.open_in_run(run):
                 leases.setdefault(target, []).append(asdict(lease))
             if not run.get("merged_verified_sha") and target not in instances:
-                instances[target] = _records.instance(state, target)
+                instances[target] = _live_instance(repo, state, target)
             current_instance = instances.get(target)
             planned = run["planned_slices"]
             landed = run.get("landed") or run.get("partial_landed") or {}
