@@ -13,6 +13,7 @@ from boxes.worktree_occ._state import read_json, write_json
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
+from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -173,7 +174,7 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(reset["replay_failure"]["code"], expired.exception.code)
         engine.settle_context_leases(self.unexpected_worker)
 
-    def test_changed_frozen_budget_permits_withdrawal_only_on_text_conflict(self):
+    def test_changed_frozen_budget_requires_publication_failure(self):
         engine = WorktreeOccEngine(self.edit_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2))
         run = self.init(engine, "one")
@@ -206,7 +207,41 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(after["attempts_used"], before["attempts_used"])
         engine.settle_context_leases(self.unexpected_worker)
 
-    def test_rebase_recovers_persisted_mixed_resolution_without_redispatch(self):
+    def test_changed_budget_blocks_clean_replay_after_shared_join_failure(self):
+        shared = "src/shared"
+        lines = [f"line {i}\n" for i in range(20)]
+        (self.repo / shared).write_text("".join(lines))
+        commit_paths(self.repo, "Shared input", shared)
+
+        def worker(request):
+            sid = parsed_prompt(request)["slice_id"]
+            changed = lines.copy()
+            changed[0 if sid == "first" else -1] = sid + "\n"
+            return complete(request, shared, contents={shared: "".join(changed)})
+
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "first", "second")
+        self.run_and_stage(engine, "first")
+        engine.land_batch(self.repo, "batch", handoff=True)
+        staged = self.run_and_stage(engine, "second")
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=3))
+        args = self.repo, "batch", "second"
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(*args)
+        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
+        with self.verifier(return_value=1), self.assertRaises(BbxError) as failed:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(failed.exception.code, "SHARED_MERGE_VERIFY_FAILED")
+        with self.assertRaises(BbxError) as changed:
+            engine.run_slice(*args, rebase_target=True)
+        self.assertEqual(changed.exception.code, "BRANCH_BUDGET_CHANGED")
+        reset = engine.recast_slice(*args)
+        target = _git.head(run["child_wt"])
+        self.assertEqual(reset["replay_failure"], dict(changed.exception.to_payload(), target_tip=target))
+        self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
+        engine.settle_context_leases(self.unexpected_worker)
+
+    def interrupted_mixed_resolution(self):
         worker = Mock(side_effect=[
             TurnResult(True, 0, worker_state="completed", edits=(
                 BatchEdit("create", "src/clean", new="keep"), BatchEdit("edit", "base.txt", "base", "mine"))),
@@ -216,18 +251,65 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2))
         run = self.init(engine, "one")
         engine.update_spec(self.repo, "batch", "one", patch={"scope": {"allowed": ["base.txt", "src/clean"]}})
-        self.run_and_stage(engine, "one")
+        first = self.run_and_stage(engine, "one")
         child = Path(run["child_wt"])
         (child / "base.txt").write_text("other")
         command(child, "commit", "-am", "Conflict")
         with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        state = self.repo_state
+        interrupted = state.run("batch")
+        with patch.dict(interrupted["slices"]["one"]["rounds"][-1], generation=3):
+            state.save_run(interrupted)
+            with self.assertRaises(BbxError) as denied:
+                engine.run_slice(self.repo, "batch", "one", continue_turn=True)
+            self.assertEqual(denied.exception.code, "CANDIDATE_MISMATCH")
+            self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), first["staged_oid"])
+        state.save_run(interrupted)
+        with (patch.object(_candidate_tree, "export", side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            engine.run_slice(self.repo, "batch", "one", continue_turn=True)
+        item = self.repo_state.run("batch")["slices"]["one"]
+        _, resolved, interrupted = item["rounds"]
+        self.assertTrue(resolved["fence_ok"])
+        self.assertTrue(resolved["dynamic_read_pins"])
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), resolved["pinned_oid"])
+        self.assertNotIn("pinned_oid", interrupted)
+        self.assertEqual(item["attempts_used"], 2)
+        self.assertEqual(worker.call_count, 2)
+        return WorktreeOccEngine(self.unexpected_worker), child, first, resolved
+
+    def test_rebase_recovers_persisted_mixed_resolution_without_redispatch(self):
+        engine, child, _, resolved = self.interrupted_mixed_resolution()
         result = engine.run_slice(self.repo, "batch", "one", continue_turn=True, auto_stage=True)
         self.assertTrue(result["staged"], result)
-        self.assertEqual(worker.call_count, 2)
+        self.assertEqual(result["dynamic_read_pins"], resolved["dynamic_read_pins"])
+        self.assertEqual(self.repo_state.run("batch")["slices"]["one"]["attempts_used"], 2)
         engine.land_batch(self.repo, "batch")
         self.assertEqual((child / "base.txt").read_text(), "both")
         self.assertEqual((child / "src/clean").read_text(), "keep")
+        engine.settle_context_leases(self.unexpected_worker)
+
+    def test_recast_checks_imported_export_across_repeated_interruptions(self):
+        engine, child, first, resolved = self.interrupted_mixed_resolution()
+        state = self.repo_state
+        run = state.run("batch")
+        original = run["slices"]["one"]["rounds"][1]
+        for changes in (dict(generation=3), dict(base_sha=self.base), dict(candidate_round_id="r1")):
+            with self.subTest(changes=changes), patch.dict(original, changes):
+                state.save_run(run)
+                with self.assertRaises(BbxError) as denied:
+                    engine.recast_slice(self.repo, "batch", "one")
+                self.assertEqual(denied.exception.code, "STAGED_CHAIN_MISMATCH")
+                self.assertEqual(_git.ref_oid(self.repo, first["staged_ref"]), first["staged_oid"])
+        state.save_run(run)
+        reset = engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(reset["abandoned_rebase"]["target_tip"], _git.head(child))
+        self.assertEqual(reset["old_staged_oid"], first["staged_oid"])
+        self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), resolved["pinned_oid"])
+        self.assertEqual(state.run("batch")["slices"]["one"]["attempts_used"], 2)
+        engine.settle_context_leases(self.unexpected_worker)
 
     def test_unready_escalation_requires_release_and_fence(self):
         fence = Mock()
@@ -309,6 +391,98 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(caught.exception.code, "WORKER_PATH_DENY")
         self.assertFalse(Path(other).exists())
         self.assertIsNone(state.run("batch")["slices"]["alpha"]["pending_recast"])
+
+
+class JoinRecoveryExam(LeaseKernelBase):
+    def submit_candidate(self):
+        self.deadline = time() + 3600
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1, deadline_ts=self.deadline))
+        (self.child / "AGENTS.md").write_text("Rules")
+        commit_paths(self.child, "Rules", "AGENTS.md")
+        ticket, = self.submit("recover", spec("one")).tickets
+        self.rid = ticket.run_id
+        result = self.job(ticket.lease_id)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([pin["path"] for pin in result["dynamic_read_pins"]], ["AGENTS.md"])
+        return ticket.lease_id
+
+    def test_failed_join_needs_both_current_evidence_and_denied_clean_replay(self):
+        key = self.submit_candidate()
+        command(self.child, "rm", "base.txt")
+        command(self.child, "commit", "-m", "Remove unpinned verification dependency")
+        failed = self.wait(key)
+        self.assertEqual(failed["reason"], "VERIFY_NONZERO_EXIT")
+        self.engine = WorktreeOccEngine(self.unexpected_worker)
+        first = self.engine.reverify_slice(self.repo, self.rid, "one", auto_stage=True)
+        self.assertTrue(first["staged"], first)
+        args = self.repo, self.rid, "one"
+        self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, *args)
+        command(self.child, "commit", "--allow-empty", "-m", "New target")
+        with patch.object(_budget, "time", return_value=self.deadline):
+            self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, *args)
+        self.check_error("VERIFY_NONZERO_EXIT", self.engine.land_batch, self.repo, self.rid)
+        before = self.repo_state.run(self.rid)["slices"]["one"]
+        self.assertEqual(before["join_failure"]["target_tip"], _git.head(self.child))
+        self.assertEqual(before["join_failure"]["staged_oid"], first["staged_oid"])
+        self.assertFalse(before["rounds"][-1]["join_verify"]["ok"])
+        self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, *args)
+        self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases, self.unexpected_worker)
+        with patch.object(_budget, "time", return_value=self.deadline):
+            self.check_error("BUDGET_DEADLINE_EXCEEDED", self.engine.run_slice, *args, rebase_target=True)
+            reset = self.engine.recast_slice(*args)
+        self.assertEqual(reset["replay_failure"]["code"], "BUDGET_DEADLINE_EXCEEDED")
+        self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+        after = self.repo_state.run(self.rid)["slices"]["one"]
+        self.assertEqual(after["rounds"], before["rounds"])
+        self.assertEqual(after["attempts_used"], 1)
+        self.engine.settle_context_leases(self.unexpected_worker)
+
+    def test_same_base_join_failure_survives_reverify_of_export_only(self):
+        key = self.submit_candidate()
+        with self.verifier(return_value=1):
+            self.assertEqual(self.wait(key)["reason"], "VERIFY_NONZERO_EXIT")
+        args = self.repo, self.rid, "one"
+        staged = self.engine.reverify_slice(*args, auto_stage=True)
+        self.assertTrue(staged["staged"], staged)
+        state = self.repo_state
+        run = state.run(self.rid)
+        item = run["slices"]["one"]
+        for row, changes in ((item["join_failure"], dict(staged_oid=self.base)),
+                             (item["rounds"][0]["join_verify"], dict(ok=True)),
+                             (item["rounds"][0]["join_verify"], dict(command="different"))):
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                state.save_run(run)
+                self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, *args)
+        state.save_run(run)
+        self.check_error("REBASE_TARGET_UNCHANGED", self.engine.run_slice, *args, rebase_target=True)
+        reset = self.engine.recast_slice(*args)
+        self.assertEqual(reset["replay_failure"]["code"], "REBASE_TARGET_UNCHANGED")
+        self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
+        self.engine.settle_context_leases(self.unexpected_worker)
+
+    def test_manual_join_failure_binds_failed_command_and_peer_candidates(self):
+        tickets = self.submit("group", spec("one"), dict(spec("two"), verify_cmd="true")).tickets
+        rid = tickets[0].run_id
+        with self.verifier(return_value=1):
+            for ticket in tickets:
+                self.job(ticket.lease_id)
+                self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
+        with self.verifier(return_value=0):
+            for sid in ("one", "two"):
+                self.assertTrue(self.engine.reverify_slice(self.repo, rid, sid, auto_stage=True)["staged"])
+        with self.verifier(return_value=1):
+            self.check_error("VERIFY_NONZERO_EXIT", self.engine.land_batch, self.repo, rid)
+        self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, self.repo, rid, "two")
+        state = self.repo_state
+        run = state.run(rid)
+        peers = run["slices"]["one"]["join_failure"]["peers"]
+        self.assertEqual(peers, {"two": run["slices"]["two"]["staged_oid"]})
+        with patch.dict(peers, two=self.base):
+            state.save_run(run)
+            self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, self.repo, rid, "one")
+        state.save_run(run)
+        reset = self.engine.recast_slice(self.repo, rid, "one")
+        self.assertEqual(reset["replay_failure"]["code"], "REBASE_TARGET_UNCHANGED")
 
 
 if __name__ == "__main__":

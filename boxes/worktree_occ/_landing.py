@@ -142,6 +142,30 @@ def _shared_failure(repo, tip, commands):
     return None
 
 
+def record_join_failure(item, attempt, target, result, peers):
+    """Keep the verification on its round across reverify of the same export."""
+    attempt["join_verify"] = result
+    item["join_failure"] = dict(target_tip=target, staged_oid=attempt["pinned_oid"],
+                                round_id=attempt["round_id"], peers=peers)
+
+
+def failed_join(run, item, attempt, target):
+    binding = item.get("join_failure")
+    if not binding or binding["target_tip"] != target or binding["staged_oid"] != attempt["pinned_oid"]:
+        return False
+    for sid, oid in binding["peers"].items():
+        peer = run["slices"][sid]
+        if not leases.publishable(peer) or peer["staged_oid"] != oid:
+            return False
+    row = next((a for a in reversed(item["rounds"]) if a["round_id"] == binding["round_id"]), None)
+    if (not row or row.get("pinned_oid") != binding["staged_oid"]
+            or row.get("candidate_round_id") != attempt["candidate_round_id"]):
+        return False
+    result = row.get("join_verify")
+    return bool(result and result["ok"] is False and result["reason"]
+                and result["command"] == row["spec"]["verify_cmd"] == attempt["spec"]["verify_cmd"])
+
+
 def _prepare(repo, run, current, *, handoff):
     replay_shared = set()
     while True:
@@ -236,22 +260,20 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
             path_commands.setdefault(fold(path), set()).add(cmd)
     partial = bool(pending or conflicts)
     advanced = tip != current
+    failure = None
     if advanced and "request" in run:
         commands = {_staged_attempt(run, sid)["spec"]["verify_cmd"] for sid in heads
                     if sid not in prior.get("slice_heads", {})}
-        if failure := _shared_failure(repo, tip, commands):
-            result = failure["verify"]
-            raise BbxError("land", result["reason"], result["output_tail"])
+        failure = _shared_failure(repo, tip, commands)
     elif advanced and shared and not replay_shared:
-        if failure := _shared_failure(repo, tip, _shared_commands(shared, path_commands)):
-            if handoff:
-                return None, {fold(path) for path in shared}
-            result = failure["verify"]
-            raise BbxError("land", failure["code"], f"{result['command']}: {result['reason']}\n{result['output_tail']}")
+        failure = _shared_failure(repo, tip, _shared_commands(shared, path_commands))
+        if failure and handoff:
+            return None, {fold(path) for path in shared}
     return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,
             "mode": "handoff" if handoff else "full", "commit_map": commit_map, "slice_heads": heads,
             "shared_paths_merged": sorted(shared), "partial": partial, "advanced": advanced,
             "pending_slices": pending, "conflicted_slices": conflicts, "staged_checks": checks,
+            **({"join_failure": failure} if failure else {}),
             **({"conflict_diagnostics": diagnostics} if diagnostics else {})}, None
 
 
@@ -322,6 +344,25 @@ def _check_landing_protection(repo, run, prepared, protect):
             check_protection(repo, row["slice_id"], oid + "^", oid, protect)
 
 
+def _reject_join(repo, state, run, prepared):
+    failure = prepared["join_failure"]
+    result = failure["verify"]
+    prior = (run["partial_landed"] or {}).get("slice_heads", {})
+    sources = {row["slice_id"]: row["source_oid"] for row in prepared["commit_map"] if row["slice_id"] not in prior}
+    for ref, oid in prepared["staged_checks"]:
+        if g.ref_oid(repo, ref) != oid:
+            raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
+    for sid in sources:
+        attempt = _staged_attempt(run, sid)
+        if attempt["spec"]["verify_cmd"] == result["command"]:
+            peers = {key: oid for key, oid in sources.items() if key != sid}
+            record_join_failure(run["slices"][sid], attempt, prepared["current_tip"], result, peers)
+    leases.save_run(state, run)
+    if "request" in run:
+        raise BbxError("land", result["reason"], result["output_tail"])
+    raise BbxError("land", failure["code"], f"{result['command']}: {result['reason']}\n{result['output_tail']}")
+
+
 def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
@@ -352,6 +393,8 @@ def land(repo, state, run_id, *, handoff=False):
 
         def record():
             _clear_prepared(repo, run)
+            for sid in prepared["slice_heads"]:
+                run["slices"][sid].pop("join_failure", None)
             run["publication_leases"] = [asdict(row) for sid, row in reservations.items()
                                          if sid in prepared["slice_heads"]]
             run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
@@ -369,6 +412,8 @@ def land(repo, state, run_id, *, handoff=False):
                     continue
                 if g.ref_oid(repo, target) != current:
                     raise BbxError("land", "BRANCH_CAS_FAILED", target)
+                if "join_failure" in prepared:
+                    _reject_join(repo, state, run, prepared)
                 if prepared["landed_oid"] is None:
                     _clear_prepared(repo, run)
                     return prepared

@@ -29,35 +29,32 @@ def check_budget(contract: BranchContract, model: str | None, effort: str | None
         raise BbxError("budget", "BUDGET_REJECTED", exit_code=2)
 
 
-def check_remaining(run, item, *, deterministic=False):
+def check_dispatch(run, item, contract, *, deterministic, model=None, effort=None):
+    """Only worker attempts are waived for deterministic dispatch."""
     limits = run["branch_contract"]
+    for key in ("frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts"):
+        if limits[key] != getattr(contract, key):
+            raise BbxError("budget", "BRANCH_BUDGET_CHANGED", run["target_ref"])
+    frozen = limits["frozen_model"]
+    cap = limits["max_effort"] or AUTO_ESCALATE_MAX_EFFORT
+    if frozen and model is not None and model != frozen:
+        raise BbxError("budget", "BUDGET_MODEL_MISMATCH", model)
+    if effort is not None and WORKER_REASONING_EFFORTS.index(effort) > WORKER_REASONING_EFFORTS.index(cap):
+        raise BbxError("budget", "BUDGET_EFFORT_EXCEEDED", effort)
     deadline, maximum = limits["deadline_ts"], limits["max_attempts"]
     if deadline is not None and time() >= deadline:
         raise BbxError("budget", "BUDGET_DEADLINE_EXCEEDED")
     if not deterministic and maximum is not None and item["attempts_used"] >= maximum:
         raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
-
-
-def check_frozen(run, contract):
-    limits = run["branch_contract"]
-    for key in ("frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts"):
-        if limits[key] != getattr(contract, key):
-            raise BbxError("budget", "BRANCH_BUDGET_CHANGED", run["target_ref"])
-    return limits
+    return limits, cap
 
 
 def envelope(run, item, model, effort, requested, contract, *, deterministic=False):
-    limits = check_frozen(run, contract)
+    limits, cap = check_dispatch(run, item, contract, deterministic=deterministic, model=model, effort=effort)
     frozen = limits["frozen_model"]
-    cap = limits["max_effort"] or AUTO_ESCALATE_MAX_EFFORT
     deadline = limits["deadline_ts"]
     maximum = limits["max_attempts"]
     used = item["attempts_used"]
-    if frozen and model is not None and model != frozen:
-        raise BbxError("budget", "BUDGET_MODEL_MISMATCH", model)
-    if WORKER_REASONING_EFFORTS.index(effort) > WORKER_REASONING_EFFORTS.index(cap):
-        raise BbxError("budget", "BUDGET_EFFORT_EXCEEDED", effort)
-    check_remaining(run, item, deterministic=deterministic)
     scope = f"{run['instance_id']}:{run['run_id']}:{item['slice_id']}:{item['generation']}"
     remaining = min(requested, maximum - used) if maximum is not None and not deterministic else requested
     parallel = min(limits["max_parallel"] or F3_MAX_PARALLEL_SLOTS, F3_MAX_PARALLEL_SLOTS)

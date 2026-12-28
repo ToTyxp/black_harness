@@ -101,6 +101,30 @@ class ContextExam(LeaseKernelBase):
         reply = _context_pack.supplement(self.repo, attempt, (read,), policy, 1, 0, {})
         self.assertEqual(json.loads(reply)["context"], [inline])
 
+    def test_missing_exact_refs_are_diagnostic_only_on_the_frozen_base(self):
+        prompts = []
+
+        def worker(request):
+            prompts.append(parsed_prompt(request))
+            return self.edit_worker(request)
+
+        self.engine = WorktreeOccEngine(worker)
+        refs = ["future", "missing/*", "base.txt", "future", "other"]
+        ticket, = self.submit("context", dict(spec("one"), context_refs=refs)).tickets
+        (self.child / "future").write_text("new")
+        commit_paths(self.child, "After freeze", "future")
+        row = self.job(ticket.lease_id)
+        self.assertTrue(row["ok"], row)
+        self.assertEqual(prompts[0]["missing_context_refs"], ["future", "other"])
+        self.assertEqual(row["missing_context_refs"], prompts[0]["missing_context_refs"])
+        self.assertEqual([pin["path"] for pin in row["dynamic_read_pins"]], ["base.txt"])
+        receipt = self.wait(ticket.lease_id)
+        self.assertEqual(receipt["state"], "ABSORBED")
+        self.assertEqual(receipt["missing_context_refs"], row["missing_context_refs"])
+        ranged, = self.submit("range", dict(spec("two"), context_refs=["other:1-1"])).tickets
+        self.assertEqual(self.job(ranged.lease_id)["reason"], "CONTEXT_NOT_FOUND")
+        self.assertEqual(len(prompts), 1)
+
     def test_exact_context_reads_use_batched_literal_paths(self):
         policy = get_worker_context_policy()
         page = "app/[id]/page.tsx"

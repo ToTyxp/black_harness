@@ -341,6 +341,8 @@ class SliceRounds:
             leases.retire_settled(self.config_dir, run, item, attempt)
 
     def _audit(self, repo, run, item, attempt):
+        if item["pending_rebase"] and not _stage.is_pending_export(item, attempt):
+            raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
         result = candidate.audit(repo, run, item, attempt)
         g.publish_ref(repo, g.imported_ref(run["run_id"], item["slice_id"]), attempt["pinned_oid"])
         return result
@@ -355,6 +357,9 @@ class SliceRounds:
             if previous.get("pinned_oid"):
                 recovered.update(self._audit(repo, run, item, previous))
         except BbxError as exc:
+            # A failed import must not turn a persisted resolution into another worker dispatch.
+            if item["pending_rebase"]:
+                raise
             recovered["recovery_error"] = exc.to_payload()
         # The slice transaction still owns the snapshot prepared for manual dispatch.
         # Commit checkout retirement and recovery together, even if the next start fails.

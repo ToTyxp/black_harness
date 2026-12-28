@@ -86,10 +86,12 @@ def _references(repo, base, refs, files):
             for path, entry in tree.items():
                 if matches(path, ref.path):
                     yield ContextRef(path), entry, True
+        else:
+            yield ref, None, False
 
 
 def initial(repo, state, run, attempt, policy):
-    blocks, omitted = [], []
+    blocks, omitted, missing = [], [], []
     spec = attempt["spec"]
     refs = [parse_context_ref(raw) for raw in spec["context_refs"]]
     conflicts = attempt.get("rebase_conflicts", ())
@@ -111,6 +113,9 @@ def initial(repo, state, run, attempt, policy):
         _pin(attempt, path, files[path])
     remaining = policy.max_initial_bytes
     for ref, entry, broad in dict.fromkeys(_references(repo, base, refs, files)):
+        if entry is None:
+            missing.append(ref.path)
+            continue
         text = text_blob(repo, entry)
         if entry.mode != "160000":
             _pin(attempt, ref.path, entry)
@@ -143,7 +148,8 @@ def initial(repo, state, run, attempt, policy):
                 raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
             _pin(attempt, name, files[name])
             documents[key] = text
-    return dict(context=blocks, omitted_non_text=omitted, documents=documents)
+    attempt["missing_context_refs"] = missing
+    return dict(context=blocks, omitted_non_text=omitted, missing_context_refs=missing, documents=documents)
 
 
 def supplement(repo, attempt, reads, policy, number, total, identity):

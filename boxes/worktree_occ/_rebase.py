@@ -5,7 +5,7 @@ from pathlib import Path
 from vocab import BbxError, parse_commit_oid
 
 from . import _budget, _candidate_tree as candidate, _git as g, _landing, _stage
-from ._spec import latest, slice_base
+from ._spec import slice_base
 
 
 def _replay_target(repo, item, target, attempt, manifest, protect):
@@ -42,8 +42,13 @@ def _replay(repo, run, item, target, base, source, protect):
     return result
 
 
+def _require_advance(base, target):
+    if target == base:
+        raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
+
+
 def require_unreplayable(repo, run, item, attempt, snapshot):
-    """Only a proven publication or resolution failure releases an audited stage."""
+    """A dispatch limit alone cannot release a publishable stage."""
     sid = item["slice_id"]
     base, source = attempt["base_sha"], attempt["pinned_oid"]
     target = g.ref_oid(repo, run["target_ref"])
@@ -55,16 +60,18 @@ def require_unreplayable(repo, run, item, attempt, snapshot):
         protect = _landing.publication_protection(run, snapshot)
         _stage.check_pins(repo, target, item, attempt)
         _stage.check_protection(repo, sid, base, source, protect)
-        if target != base and g.ancestor(repo, base, target):
-            _, conflicts, _ = _replay_target(repo, item, target, attempt, manifest, protect)
-            if conflicts:
-                _budget.check_frozen(run, snapshot.contract)
-                _budget.check_remaining(run, item)
+        if g.ancestor(repo, base, target):
+            conflicts = []
+            if target != base:
+                _, conflicts, _ = _replay_target(repo, item, target, attempt, manifest, protect)
+            if conflicts or _landing.failed_join(run, item, attempt, target):
+                _require_advance(base, target)
+                _budget.check_dispatch(run, item, snapshot.contract, deterministic=not conflicts)
     except BbxError as exc:
         if (exc.phase, exc.code) not in {
             ("lease", "BRANCH_CONTRACT_CHANGED"), ("lease", "API_PIN_DRIFT"),
             ("audit", "UNSAFE_TREE"),
-            ("rebase", "GIT_FENCE_DENY"), ("rebase", "PROTECTED_PATH"),
+            ("rebase", "GIT_FENCE_DENY"), ("rebase", "PROTECTED_PATH"), ("rebase", "REBASE_TARGET_UNCHANGED"),
             ("land", "EMPTY_DELTA"), ("land", "GIT_FENCE_DENY"), ("rebase", "REBASE_NON_TEXT_CONFLICT"),
             ("context", "CONTEXT_ROUNDS_EXCEEDED"), ("budget", "BUDGET_ATTEMPTS_EXHAUSTED"),
             ("budget", "BUDGET_DEADLINE_EXCEEDED"), ("budget", "BRANCH_BUDGET_CHANGED"),
@@ -101,20 +108,16 @@ def prepare(repo, run, item, snapshot):
     pending = item["pending_rebase"]
     if pending:
         target = validate_pending(repo, run, item)
-        previous = latest(item)
-        if previous.get("pinned_oid") and previous["base_sha"] == target:
-            # A crash after export can reuse even a mixed conflict resolution without another turn.
-            candidate.audit(repo, run, item, previous)
+        if previous := _stage.pending_export(repo, run, item):
             _stage.check_protection(repo, item["slice_id"], target, previous["pinned_oid"], protect)
             return dict(replay_tree=g.line(repo, "rev-parse", previous["pinned_oid"] + "^{tree}"),
-                        prior_deliverables=candidate.owner(item, previous)["turn"]["deliverables"],
+                        prior_deliverables=previous["turn"]["deliverables"],
                         dynamic_read_pins=list(previous["dynamic_read_pins"]))
     else:
         target = g.ref_oid(repo, run["target_ref"])
         if not target or not g.ancestor(repo, base, target):
             raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
-        if target == base:
-            raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
+        _require_advance(base, target)
         staged = _stage.checked_stage(repo, run, item)
         item["pending_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
                                       old_staged_oid=staged, archive=None)

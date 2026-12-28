@@ -25,6 +25,8 @@ def wait_receipt(run, lease):
         attempt = item["rounds"][-1]
         if attempt.get("lease_id") == lease.lease_id and "turn" in attempt:
             turn = attempt["turn"]
+            if attempt.get("missing_context_refs"):
+                summary["missing_context_refs"] = attempt["missing_context_refs"]
             if "local_verify" in attempt:
                 summary["local_verify"] = attempt["local_verify"]
             if "join_verify" in attempt and lease.state in ("ABSORBED", "ESCALATED"):

@@ -66,7 +66,7 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 - 从快照继承 `plan`、`goal`、`agy_session_dir` 与最新 `prior_review`。只读明确引用的计划和报告，禁扫会话日志。`plan_role="background_only"` 时以 `branch_goal` 为主。批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集。
 - 单批至多 4 片并行。所有并行分支与委派共用单热池，在途写工兵软上限为 12，总回合槽位为 16。每条目标分支只设一名 `bbx_wait` 吸纳者。
 - 传 `repo`、`branch`、唯一 `request_id` 和聚焦离线 `verify_cmd`。同号原参返回原票，异参报 `REQUEST_CONFLICT`。CLI 保存每片完整票据，MCP 保存整份回执。还原 `binding` 需 `request_id`、`run_id`、`ticket_defaults` 与 `tickets[i]`（含 `slice_id`、`lease_id`、`generation` 和 `attempt_id`）。票据只证明登记成功。遇 `lease_index_warning` 或断连，保留原票继续等，禁止换号重派。`evidence_incomplete=true` 时须查完整回执或归档报告，禁止推定通过。
-- 单片用 `allow`。工兵在 `worker:readonly` 中禁用 Shell。`context_refs` 传仓库相对路径、通配或 `path:start-end`（冻结 `base_sha`，从 1 起，两端含）。大文件或宽匹配先看骨架。`need_context` 在同租约同会话用 `reads`（`path`、`start_line`、`end_line`）补读，不扣返工次数，超限报 `CONTEXT_ROUNDS_EXCEEDED`。
+- 单片用 `allow`。`worker:readonly` 禁 Shell。`context_refs` 按 `base_sha` 读仓内相对路径、通配或 `path:start-end`（从 1 起，含两端）。缺文件列入 `missing_context_refs`，指定行段则报错。大文件或宽匹配先看骨架。`need_context` 同租约同会话用 `reads`（`path`、`start_line`、`end_line`）补读，不扣返工次数，超限报 `CONTEXT_ROUNDS_EXCEEDED`。
 - 多片用扁平 `slices` 数组。同支同基准、写集互斥且可共进退时合批，减少重复准入。需独立发票或首票即触发下游时逐片提交。各片填 `slice_id`、`scope.allowed`，按需加 `intent`、`context_refs` 与 `read_pins`，缺省 `verify_cmd` 继承顶层值。禁混传顶层 `allow`、`context_refs` 或 `read_pins`。队长用[内联示例](../agents/bbx-squad-lead.md#3-多波次派工与自治恢复)，CLI 脚本可用 `--slices-file`。
 - `ScopeLease` 的 `X` 按路径排他写，覆盖新建与重命名双端。NFD 与大小写折叠后不能证明互斥时合片或分波。`R-pin` 固定 `read_pins`，实际读取另记 `dynamic_read_pins`，不改原票。
 - 省略 `edits` 由工兵提出编辑。已知精确改动可在 `slices[]` 或 `bbx_update_spec` 的 `patch` 内传非空 `edits`，跳过模型。每项指定 `op` 与 `path`。`create` 给 `new` 全文，`edit` 给唯一非空 `old` 与替换 `new`，`delete` 删除原文件，`rename` 从 `from_path` 移到 `path`。内联 `edits` 禁传 `null` 或 `[]`。宿主统一合成纯 Git 候选并审计。
@@ -141,11 +141,11 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 - 本机用户在 BBX 仓根运行 `./bbx-observer/bin/bbx-observer` 或 `make observe` 启动只读面板。队长与副队长禁借面板读取会话日志。非活动记录默认展示 6 小时，`UNKNOWN` 与坏记录计数非零时常驻告警。长任务收尾须凭 `bbx_status` 与未决清单核销，禁凭空白面板推定无失败。`bbx status --pool` 返回 `reachable=false` 表示失联，不能判定空闲。
 - 恢复时禁止无租约启动或发布。
 
-- **`bbx_run`**：`continue=true` 恢复绑定会话，可传 `findings` 并设 `auto_stage=true`；`rebase_target=true` 先确定性变基，干净非空直接重铸复验。仅同权限普通 UTF-8 文本冲突交工兵，其余报 `REBASE_NON_TEXT_CONFLICT`。
+- **`bbx_run`**。`continue=true` 续会话，可传 `findings`、设 `auto_stage=true`。`rebase_target=true` 变基，干净非空则重铸复验。仅同权限普通 UTF-8 文本冲突交工兵，其余报 `REBASE_NON_TEXT_CONFLICT`。
 - **`bbx_land_batch`**。中断后重试对账，撤销未发布日志并重检。读集漂移或共享验测失败阻断完整合流。`handoff=true` 先合入兼容片，返回 `pending_slices`、`conflicted_slices` 和 `conflict_diagnostics`。
 - **`bbx_update_spec`**。补丁含 `edits` 时须同时提交完整 `scope`（`allowed`、`protected`），保留锁内全部保护项。改范围须重核 `X` 互斥。编辑变化后用 `bbx_run` 重新合成。
 - **`bbx_reverify`**。候选未变，仅改 `verify_cmd` 或清理脏树时复验落票，也可完成 `pending_stage`。
-- **`recast` / `gc`（仅 CLI）**。越界、元数据损坏、读集漂移、变基中断、保护拒写、恢复批次契约失效、`EMPTY_DELTA`、`REBASE_NON_TEXT_CONFLICT` 或文本冲突遇预算耗尽或变更时，`recast` 核验后撤销，保留证据和用量。`gc` 列出可回收工作树、引用和封存快照，仅主控可用 `gc --apply`。
+- **`recast` / `gc`（仅 CLI）**。`recast` 可撤销中断变基或无法发布且无法变基的暂存，保留证据与用量。合流验测失败须匹配目标和候选，且同基线、超期或预算变更。干净重放免扣次数。`gc` 列出可回收工作树、引用和封存快照，仅主控可用 `gc --apply`。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx status <repo> <run_id> <slice_id>

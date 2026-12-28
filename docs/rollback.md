@@ -31,7 +31,7 @@
 
 **回滚阻断**。排空后核验 `<config_dir>/context-leases/` 配置、代次与逐票停止证明。`unused` 续读尾票仍须证明未启动，前序扣费保留。变基预登记验工作区和回合后核销未派发票据。`branch --reset` 累计被替换实例。清理后凭同支永久回执及实例、提交匹配的历史核销合入和被替换实例的非活跃记录。`abort` 后可复验的动态读集候选、过期编辑及未完成变基报 `CONTEXT_LEASE_PENDING`，用 `wait`、`land-batch` 或 `recast` [结清](../boxes/conductor/rules/WORKFLOWS.md)。
 
-**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。稳定版 `reverify` 无运行器身份，改编辑或撤销暂存须验原导出回合，撤销纯 Git 候选还须核对基线、OID 和冻结差异。`bbx recast` 撤销旧暂存、中断变基或重铸，保留草稿。已停未就绪片可直接 `bbx run`。纯 Git 变基用 `--rebase-target` 或 `--continue` 重入。
+**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。稳定版 `reverify` 无运行器身份，改编辑或撤销暂存须验原导出回合，撤销纯 Git 候选还须核对基线、OID 和冻结差异。`bbx recast` 撤销旧暂存、中断变基或重铸，保留草稿。已停未就绪片可直接 `bbx run`。纯 Git 变基用 `--rebase-target` 或 `--continue` 重入。续跑和撤销按代次、目标及 `imported` OID 回查导出回合。
 
 **虚拟切片**。初始化先验 `git_fence`，置 `ready=true`，不建 `wt_real`。`turn.deliverables` 仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，虚拟片跳过建区报 `WORKER_GIT_DENY`。纯 Git 接管清空 `workspace_generation`，退役与恢复同快照落盘。再次回滚无可写工兵，`attempts_used` 不增。
 
