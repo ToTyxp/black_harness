@@ -175,6 +175,22 @@ def runs(state):
     return [run for _, run in state.iter_runs_with_mtime()]
 
 
+def lease_binding(row):
+    return {key: row[key] for key in ("request_id", "lease_id", "generation", "instance_id", "run_id",
+                                      "slice_id", "attempt_id", "pool_instance_id", "thread_id", "turn_id")}
+
+
+def host_exited(pid):
+    if type(pid) is int and pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (OSError, OverflowError):
+            pass
+    return False
+
+
 def open_for(state, target):
     return tuple(row for run in state.hot_runs() if run["target_ref"] == target for row in open_in_run(run))
 

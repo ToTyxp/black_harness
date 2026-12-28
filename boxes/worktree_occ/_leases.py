@@ -20,13 +20,9 @@ from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
 from ._state import pending_landing, read_json
 from . import _records
+from ._lease_state import host_exited as _host_exited, lease_binding as _binding, locate_lease as _locate, pending_leases as _pending_leases
 from ._rounds import RoundRequest, _stop_attempt, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
-
-
-def _binding(row):
-    return {key: row[key] for key in ("request_id", "lease_id", "generation", "instance_id", "run_id",
-                                      "slice_id", "attempt_id", "pool_instance_id", "thread_id", "turn_id")}
 
 
 def _never_dispatched(run, item, row):
@@ -55,17 +51,6 @@ def _never_dispatched(run, item, row):
     return item["claimed"] is True and len(item["rounds"]) <= 1 and (
         item.get("host_released") is True or _host_exited(row["job_pid"])
     )
-
-
-def _host_exited(pid):
-    if type(pid) is int and pid > 0:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except (OSError, OverflowError):
-            pass
-    return False
 
 
 def _unstarted_identity(attempt, row):
@@ -149,15 +134,6 @@ def _ticket(row):
         "lease_id", "request_id", "branch", "instance_id", "run_id", "slice_id", "generation", "state",
         "attempt_id",
     )}, binding=TicketBinding(**_binding(row)))
-
-
-def _locate(state, lease_id, target=None):
-    for run in state.hot_runs():
-        if target is None or run["target_ref"] == target:
-            for sid, item in run["slices"].items():
-                if (row := item.get("lease")) and row["lease_id"] == lease_id:
-                    return run["run_id"], sid
-    raise BbxError("lease", "LEASE_NOT_FOUND", str(lease_id))
 
 
 def _request_run(runs, request_id):
@@ -254,26 +230,6 @@ def _abort_reverify(state, run, row, attempt, reason):
     return {"ok": stopped, **row}
 
 
-def _pending_leases(state, target, instance_id, wanted):
-    found = []
-    for run in state.hot_runs():
-        if run["target_ref"] != target or "request" not in run:
-            continue
-        if run["instance_id"] != instance_id:
-            continue
-        for item in run["slices"].values():
-            if not (row := item.get("lease")):
-                continue
-            unreported = row["state"] == "ESCALATED" and not item.get("reported")
-            if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
-                lease = leases.projected(row)
-                if (pending_landing(run) or {}).get("lease_id") == row["lease_id"]:
-                    found.insert(0, lease)
-                else:
-                    found.append(lease)
-    return found
-
-
 class LeaseKernel(WorkerCamp):
     """The composition root launches hosts only for a fresh registration."""
 
@@ -307,6 +263,7 @@ class LeaseKernel(WorkerCamp):
             receipt = {"ok": result.ok, "request_id": request_id, "run_id": run_id,
                        "tickets": [asdict(ticket) for ticket in tickets]}
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
+            leases.retire_reported_absorbed(state, target, run["instance_id"], exclude_run_id=run_id)
             return _publish_submit(state, run, result)
 
     def settle_context_leases(self, confirm_stopped):
@@ -396,10 +353,19 @@ class LeaseKernel(WorkerCamp):
         repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         run_id, sid = _locate(state, lease_id, target)
-        with state.slice_transaction(run_id, sid):
+        with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
+            run = state.run(run_id)
+            pending = pending_landing(run) or {}
+            if pending.get("mode") == "absorb_group" and lease_id in pending.get("lease_ids", ()):
+                for group_sid in sorted({r["slice_id"] for r in run.get("publication_leases", ())} | {sid}):
+                    stack.enter_context(state.slice_lock(run_id, group_sid))
+                if completed := _recover_landing(repo, state, run, lease_id, mark_reported=False):
+                    return completed
+            else:
+                stack.enter_context(state.slice_lock(run_id, sid))
             run, item, row = _load(state, run_id, sid, lease_id)
             if (pending_landing(run) or {}).get("lease_id") == lease_id:
-                if completed := _recover_landing(repo, state, run, row):
+                if completed := _recover_landing(repo, state, run, lease_id, mark_reported=False):
                     return completed
             if row["state"] not in OPEN_LEASE_STATES:
                 return {"ok": row["state"] == "ABORTED", **row}
@@ -464,22 +430,25 @@ class LeaseKernel(WorkerCamp):
                     found[index] = _park_lost(state, row)
             for row in found:
                 if row.state == "SUBMITTED":
-                    return _absorb(repo, state, row)
-            for row in found:
-                if row.state != "ACTIVE":
-                    with state.slice_transaction(row.run_id, row.slice_id):
-                        run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
-                        if not delegation and _records.instance(state, target) != row.instance_id:
-                            raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
-                        if current["state"] == "ESCALATED" and not item.get("reported"):
-                            item["reported"] = True
-                            leases.save_run(state, run)
-                        return wait_receipt(run, leases.projected(current))
-            if expired or not found:
-                return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
-            remaining = deadline - monotonic()
-            if remaining > 0:
-                sleep(min(remaining, 0.1))
+                    if receipt := _absorb(repo, state, row, wanted=wanted):
+                        return receipt
+                    break
+            else:
+                for row in found:
+                    if row.state != "ACTIVE":
+                        with state.slice_transaction(row.run_id, row.slice_id):
+                            run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
+                            if not delegation and _records.instance(state, target) != row.instance_id:
+                                raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
+                            if current["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported"):
+                                item["reported"] = True
+                                leases.save_run(state, run)
+                            return wait_receipt(run, leases.projected(current))
+                if expired or not found:
+                    return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
+                remaining = deadline - monotonic()
+                if remaining > 0:
+                    sleep(min(remaining, 0.1))
 
 
 def _park_lost(state, lease):
