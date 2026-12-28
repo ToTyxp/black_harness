@@ -28,9 +28,10 @@
 
 ### 等待与吸纳
 
-1. `bbx_wait` 用 `wait_any` 等待租约，可限 `lease_ids`。默认 `DEFAULT_WAIT_TIMEOUT_SEC`，超时或断连可续等。
-2. 先验 OID、摘要与范围。`local_verify` 验切片候选，`join_verify` 验合流结果。变基用 `pending_f3_rebase` 记目标，按唯一合并基点和 `histogram` 执行 `git merge-tree`，重建清单复审，干净非空则重铸复验。重放和续接继承读集，仅重绑消解路径。同权限普通 UTF-8 文本冲突给工兵 `rebase_conflicts`，删改、重命名、模式和非文本冲突直接升级 `REBASE_NON_TEXT_CONFLICT`。
-3. 锁外在独立临时检出执行 `verify_cmd`。同次合流按提交和命令复用失败结果。私有 `.git` 仅含候选及其树和文件，分离 `HEAD` 与索引锚定候选。复核跟踪文件、索引与引用，允许未跟踪产物。成功日志明确零测试且无执行正证据才判空测。复锁重核实例、代次、租约、规约、保护、读集与尖端，CAS 吸纳到 `child_wt` 后释租。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验原候选，内联编辑变化须重新合成。
+1. `bbx_wait` 调用 `wait_any`，可限 `lease_ids`，默认 `DEFAULT_WAIT_TIMEOUT_SEC`。超时、断连可续等。
+2. 先验 OID、摘要、范围。`local_verify` 验切片，`join_verify` 验合流。`pending_f3_rebase` 记变基目标。`git merge-tree` 用唯一基点与 `histogram`，重建清单复审，干净非空则重铸复验。重放、续接沿用读集，仅重绑消解路径。仅同模式普通 UTF-8 文本冲突交工兵 `rebase_conflicts`，其余升级 `REBASE_NON_TEXT_CONFLICT`。
+3. 锁外执行 `verify_cmd`。同提交多命令在单次 `verify_many` 内共用单提交模板，各用私有 CoW 副本，`max_parallel_verifies` 限并发。`.git` 仅含候选及其树和文件，分离 `HEAD` 与索引锚定候选。复核跟踪文件、索引与引用，允许未跟踪产物。成功日志报零测试且无执行证据才判空测。
+4. 同次合流按 `(tip, cmd)` 缓存成败，按命令字典序报首败。复锁核验实例、代次、租约、规约、保护、读集与尖端，CAS 吸纳到 `child_wt` 后释租。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验原候选，内联编辑变更须重铸。
 
 ## 3. 状态与不变式
 

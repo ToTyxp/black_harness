@@ -312,6 +312,18 @@ class RepositoryArchitectureTests(unittest.TestCase):
         for token in ("ready=true", "LEASE_REQUIRED", "WORKER_GIT_DENY", "attempts_used"):
             self.assertIn(f"`{token}`", rollback)
 
+    def test_wait_and_absorb_documents_isolated_verification(self):
+        root = Path(__file__).resolve().parents[2]
+        execution = (root / EXECUTION).read_text(encoding="utf-8")
+        _, heading, rest = execution.partition("\n### 等待与吸纳\n")
+        self.assertTrue(heading, EXECUTION)
+        section = rest.partition("\n##")[0]
+        for phrase in ("同提交多命令", "单次 `verify_many` 内共用单提交模板", "私有 CoW 副本",
+                       "`max_parallel_verifies` 限并发", "同次合流按 `(tip, cmd)` 缓存成败",
+                       "按命令字典序报首败"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
+
     def test_repository(self):
         self.assertEqual(index.main(["--check"]), 0)
         self.assertEqual(gate.main([]), 0)
