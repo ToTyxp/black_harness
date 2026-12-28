@@ -202,7 +202,7 @@ def _repair_worktrees(repo, state):
                 git(graph, "worktree", "repair")
 
 
-def check_workspace_binding(state, key, *, legacy_child=None):
+def check_workspace_binding(state, key, *, legacy_child=None, raw_parent=None):
     path = directory(state.workspace_root) / WORKSPACE_BINDING_FILE
     info = state.common.stat()
     expected = dict(version=1, workspace_id=key, common_git=str(state.common),
@@ -216,11 +216,19 @@ def check_workspace_binding(state, key, *, legacy_child=None):
             raise BbxError("state", "WORKSPACE_ROOT_CONFLICT", str(path))
     elif key != _path_workspace_id(state.common):
         if legacy_child is not None:
-            _check_renamed_workspace(state, key, legacy_child)
+            if not _same_workspace_alias(state, key, raw_parent):
+                _check_renamed_workspace(state, key, legacy_child)
         elif any(scan(state.workspace_root)):
             # An identifier copied before binding cannot claim an occupied root.
             raise BbxError("state", "WORKSPACE_ROOT_CONFLICT", str(path))
     return path, record, expected
+
+
+def _same_workspace_alias(state, key, raw_parent):
+    if raw_parent is None or not state.common.is_relative_to(state.workspace_root.parent):
+        return False
+    alias = raw_parent / state.common.relative_to(state.workspace_root.parent)
+    return alias.resolve() == alias and _path_workspace_id(alias) == key and state.common.samefile(alias)
 
 
 def _check_renamed_workspace(state, key, child):

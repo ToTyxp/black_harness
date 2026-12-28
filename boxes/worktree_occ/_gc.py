@@ -180,7 +180,7 @@ def _disposed(run, sid, merge):
     return bool(run["landed"] and sid in run["landed"]["slice_heads"])
 
 
-def _worker(repo, state, run, item, fence, out, eligible, locks):
+def _worker(repo, state, run, item, fence, out, eligible, locks, primary_graph):
     wt = jj.validate_worker_directory(state, run, item)
     if not wt.exists():
         return eligible, None
@@ -190,13 +190,13 @@ def _worker(repo, state, run, item, fence, out, eligible, locks):
     clean = False
     if eligible:
         worker = jj.inspect_worker(state, run, item, fence)
-        jj.verify_operation(state, run)
+        jj.verify_operation(state, run, fence, primary_graph)
         clean = _candidate_tree.reclaimable(repo, worker, item)
     out["clones"].append({"wt_real": str(wt), "reclaimable": clean})
     return clean, wt
 
 
-def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, legacy):
+def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, primary_graph):
     clean = {}
     start = len(out["clones"])
     rid = run["run_id"]
@@ -214,18 +214,19 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, legacy):
                     raise BbxError("gc", "RUN_CHANGED", rid)
             for sid, item in run["slices"].items():
                 eligible = stable and _disposed(run, sid, merge)
-                safe, wt = _worker(repo, state, run, item, fence, out, eligible, locks if remove else None)
+                safe, wt = _worker(repo, state, run, item, fence, out, eligible,
+                                   locks if remove else None, primary_graph)
                 if safe:
                     clean[sid] = wt
             # Keep the inspected workspaces locked through the entire batch decision.
-            if legacy and len(clean) != len(run["slices"]):
+            if primary_graph is not None and len(clean) != len(run["slices"]):
                 for row in out["clones"][start:]:
                     row["reclaimable"] = False
                 return None
             if remove:
                 for sid, wt in clean.items():
                     if wt is not None:
-                        jj.remove_worker(state, run, run["slices"][sid], fence)
+                        jj.remove_worker(state, run, run["slices"][sid], fence, primary_graph)
                         out["removed_clones"].append(str(wt))
         except (OSError, ValueError, BbxError) as exc:
             detail = f"{exc.code}: {exc}" if isinstance(exc, BbxError) else str(exc)
@@ -243,12 +244,12 @@ def _imported_heads(item):
     return heads
 
 
-def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, legacy=False, owned=True):
+def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, primary_graph=None, owned=True):
     rid = parse_run_id(run["run_id"])
     identity = run["instance_id"]
     stable = eligible and not run["pending_landing"] and all(map(_stable, run["slices"].values()))
     merged_run = merge is not None and rid in merge["run_ids"]
-    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply and owned, legacy)
+    clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply and owned, primary_graph)
     if clean is None:
         stable = False
         clean = {}
@@ -281,28 +282,30 @@ def _legacy_absent(state, legacy, run, child):
 
 def _batch_state(state, run, batches):
     roots = set()
+    raw_parents = set()
     for item in run["slices"].values():
         raw = Path(item["wt_real"])
         root = raw.parent.parent
         if root.is_symlink() or root.resolve() != root:
             raise BbxError("gc", "WORKER_PATH_DENY", str(raw))
         roots.add(resolve_canonical_path(root))
+        raw_parents.add(root.parent)
     if not roots or roots == {state.workspace_root}:
         return state, True
     root = next(iter(roots))
     key = root.name.removeprefix(WORKTREE_ROOT_PREFIX)
-    if (len(roots) != 1 or root.parent != state.workspace_root.parent or key == root.name
-            or not re.fullmatch("[0-9a-f]{16}", key)):
+    if (len(roots) != 1 or len(raw_parents) != 1 or root.parent != state.workspace_root.parent
+            or key == root.name or not re.fullmatch("[0-9a-f]{16}", key)):
         raise BbxError("gc", "WORKER_PATH_DENY", str(root))
     legacy = next((local for local in batches if local.workspace_root == root), State(state.common, root))
     child = _snapshots.child_path(legacy, run["target_ref"])
     if _legacy_absent(state, legacy, run, child):
         return legacy, False
-    g.check_workspace_binding(legacy, key, legacy_child=child)
+    g.check_workspace_binding(legacy, key, legacy_child=child, raw_parent=raw_parents.pop())
     return legacy, True
 
 
-def _collect_graphs(batches, runs, fence, out, eligible, apply):
+def _collect_graphs(primary, batches, runs, fence, out, eligible, apply):
     identity = runs[0]["instance_id"]
     locations = []
     for state in batches:
@@ -312,12 +315,15 @@ def _collect_graphs(batches, runs, fence, out, eligible, apply):
         if eligible and apply and any(jj.worker_path(state, run["run_id"], sid).exists()
                                       for run in runs for sid in run["slices"]):
             eligible = False
+    # Keep the journal owner available until all older graphs are gone.
+    locations.sort(key=lambda local: local is primary)
     # With no graph left, the journal alone may remain after interrupted cleanup.
-    locations = locations or [next(iter(batches))]
+    locations = locations or [primary]
     for index, state in enumerate(locations):
         local = [run for run in runs if run["run_id"] in batches[state]]
         owner = {"instance_id": identity, "slices": {}}
         collected = jj.collect_graph(state, local or [owner], fence, out, eligible=eligible, apply=apply,
+                                     primary_graph=jj._graph(primary, owner) if state is not primary else None,
                                      last=index == len(locations) - 1)
         if not collected:
             eligible = False
@@ -339,7 +345,7 @@ def _graphs(repo, state, groups, cleared, before, fence, out, apply, batches):
             changed.add(key)
         eligible = key in cleared and key not in changed
         try:
-            if not _collect_graphs(batches, runs, fence, out, eligible, apply):
+            if not _collect_graphs(state, batches, runs, fence, out, eligible, apply):
                 cleared.discard(key)
         except (OSError, ValueError, BbxError) as exc:
             cleared.discard(key)
@@ -465,8 +471,10 @@ def _empty_legacy(state, runs, settled, out, apply):
     paths = [root / rid for rid in runs if rid in settled]
     paths.extend(branches / key for key in sorted(set(runs.values())) if key.startswith("inst_")
                  and Path(key).name == key)
-    for path in (*paths, branches, root):
-        if path.is_dir() and path.resolve() == path and not any(path.iterdir()):
+    children = directory(root / CHILD_WORKTREES_DIR)
+    delegations = directory(children / DELEGATION_WORKTREES_DIR)
+    for path in (*paths, branches, delegations, children, root):
+        if path.resolve() == path and path.is_dir() and not any(path.iterdir()):
             _path(out, "directories", path, True, apply, Path.rmdir)
 
 
@@ -566,7 +574,7 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
             out["warnings"].append({"run_id": run["run_id"], "detail": str(exc)})
             local, eligible, owned = state, False, False
         if _batch(repo, local, run, fence, out, eligible, merged.get(key), apply, owners,
-                  legacy=local is not state, owned=owned):
+                  primary_graph=jj._graph(state, run) if local is not state else None, owned=owned):
             settled.add(run["run_id"])
     cleared = {key for key, group in groups.items() if all(r["run_id"] in settled for r in group)}
     changed = _graphs(repo, state, groups, cleared, before, fence, out, apply, batches)

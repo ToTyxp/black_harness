@@ -269,13 +269,19 @@ def _workspace_names(graph):
     return set(_jj(graph, "--ignore-working-copy", "workspace", "list", "-T", 'name ++ "\\n"').splitlines())
 
 
-def _forget(state, run, item, fence):
+def _forget(state, run, item, fence, primary_graph=None):
     graph = _graph(state, run)
     name = workspace_name(run, item)
     # All callers hold the graph lock.
     _check_store(graph, fence)
+    journal = _journal(state, run)
+    superseded = _superseded(graph, journal, fence, primary_graph)
     if name in _workspace_names(graph):
-        _mutate(graph, _journal(state, run), "--ignore-working-copy", "workspace", "forget", name)
+        args = ("--ignore-working-copy", "workspace", "forget", name)
+        if superseded:
+            _jj(graph, *args)
+        else:
+            _mutate(graph, journal, *args)
 
 
 def rebuild(repo, state, run, item, pending, fence):
@@ -305,18 +311,32 @@ def _rebuild(repo, state, run, item, pending, fence):
             "workspace_timing": timings}
 
 
-def verify_operation(state, run):
-    _require_operation(_graph(state, run), _journal(state, run), recover=False)
+def _superseded(graph, journal, fence, primary_graph):
+    # The caller checks the local store. Only the primary graph may advance its journal.
+    if primary_graph is None or not os.path.lexists(primary_graph):
+        return False
+    _check_store(primary_graph, fence)
+    _require_operation(primary_graph, journal, recover=False)
+    if not _operation(graph):
+        raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
+    return True
 
 
-def remove_worker(state, run, item, fence):
+def verify_operation(state, run, fence, primary_graph):
+    graph = _graph(state, run)
+    journal = _journal(state, run)
+    if not _superseded(graph, journal, fence, primary_graph):
+        _require_operation(graph, journal, recover=False)
+
+
+def remove_worker(state, run, item, fence, primary_graph=None):
     path = validate_worker_directory(state, run, item)
     with state.instance_jj_lock(run["instance_id"]):
-        _forget(state, run, item, fence)
+        _forget(state, run, item, fence, primary_graph)
         rmtree_owned(path)
 
 
-def collect_graph(state, runs, fence, inventory, *, eligible, apply, last=True):
+def collect_graph(state, runs, fence, inventory, *, eligible, apply, last=True, primary_graph=None):
     owner = runs[0]
     identity = owner["instance_id"]
     graph = _graph(state, owner)
@@ -327,14 +347,15 @@ def collect_graph(state, runs, fence, inventory, *, eligible, apply, last=True):
         return True
     lock = state.instance_jj_lock(identity) if eligible and apply else nullcontext()
     with lock:
-        return _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply, last)
+        return _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply, last, primary_graph)
 
 
-def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply, last):
+def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, apply, last, primary_graph):
     identity = runs[0]["instance_id"]
     if eligible and graph.exists():
         _check_store(graph, fence)
-        _require_operation(graph, journal, recover=apply)
+        if not _superseded(graph, journal, fence, primary_graph):
+            _require_operation(graph, journal, recover=apply)
         paths = {graph}
         names = {"default"}
         for run in runs:

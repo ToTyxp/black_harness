@@ -13,7 +13,7 @@ from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DI
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.primitives.runtime_env import resolve_canonical_path
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
-from vocab import COLD_ARCHIVE_RETENTION_SEC, POLICY_LOCK_FILE
+from vocab import BbxError, COLD_ARCHIVE_RETENTION_SEC, POLICY_LOCK_FILE, WORKTREE_ROOT_PREFIX
 
 
 class OccGcExam(OccTestBase):
@@ -324,7 +324,7 @@ class OccGcExam(OccTestBase):
         self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
         binding.unlink()
 
-        def remove(local, batch, item, fence):
+        def remove(local, batch, item, fence, primary_graph):
             self.assertEqual(local.workspace_root, legacy)
             workers[item["slice_id"]].rmdir()
 
@@ -345,6 +345,101 @@ class OccGcExam(OccTestBase):
         self.assertEqual(result["removed_graphs"], [str(graph)])
         self.assertFalse(journal.exists())
         self.assertFalse(legacy.exists())
+
+    def _legacy_graphs(self, *, alias=False, dirty=False):
+        raw = self.root.with_name(self.root.name.swapcase()) if alias else self.root
+        if alias and (not raw.exists() or resolve_canonical_path(raw) != self.root):
+            self.skipTest("requires case-insensitive storage with canonical spelling")
+        with (patch.object(_jj_backend, "require_version"),
+              patch.object(_jj_backend, "_create_workspace", return_value={})):
+            runs = [self.init(self.engine, "one")]
+            if dirty:
+                runs.append(self.init(self.engine, "two", run_id="draft"))
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
+        state = self.repo_state
+        self.assertFalse(Path(runs[0]["child_wt"]).exists())
+        (state.workspace_root / ".bbx-workspace.json").unlink()
+        key = _git._path_workspace_id(raw / state.common.relative_to(self.root))
+        legacy = self.root / f"{WORKTREE_ROOT_PREFIX}{key}"
+        (legacy / "children/delegations").mkdir(parents=True)
+        names = {"default"}
+        for batch in runs:
+            run = state.run(batch["run_id"])
+            item, = run["slices"].values()
+            path = legacy / run["run_id"] / Path(item["wt_real"]).name
+            path.mkdir(parents=True)
+            item["wt_real"] = str(raw / path.relative_to(self.root))
+            state.save_run(run)
+            names.add(_jj_backend.workspace_name(run, item))
+        if not alias:
+            (state.root / "workspace_id").write_text("Moved_repo-123456")
+        current = self.repo_state
+        _git.ensure_workspace_identity(self.repo, current)
+        primary = _jj_backend._graph(current, run)
+        old = legacy / primary.relative_to(current.workspace_root)
+        for graph in (old,) if alias else (old, primary):
+            graph.mkdir(parents=True)
+            command(graph, "init", "--quiet", "--template=")
+        journal = _jj_backend._journal(state, run, create=True)
+        write_json(journal, {"expected_op_id": "old" if alias else "primary"})
+
+        def forget(graph, *args):
+            self.assertEqual(graph, old)
+            self.assertEqual(args[:-1], ("--ignore-working-copy", "workspace", "forget"))
+            names.remove(args[-1])
+
+        for name, effect in (
+            ("inspect_worker", lambda local, batch, item, fence: resolve_canonical_path(item["wt_real"])),
+            ("_operation", lambda graph: "old" if graph == old else "primary"),
+            ("_workspace_names", lambda graph: names if graph == old else {"default"}),
+            ("_jj", forget),
+        ):
+            self.enterContext(patch.object(_jj_backend, name, side_effect=effect))
+        self.enterContext(patch.object(_jj_backend, "_check_store"))
+        self.enterContext(patch.object(_gc._candidate_tree, "reclaimable",
+                                       side_effect=lambda repo, worker, item: worker.parent.name != "draft"))
+        return legacy, old, primary, journal
+
+    def test_unbound_case_alias_without_child_rejects_copy(self):
+        legacy, old, _, journal = self._legacy_graphs(alias=True)
+        copy = shutil.copytree(self.repo, self.root / "copy")
+        (copy / ".git/bbx/workspace_id").unlink()
+        state = self.repo_state
+        with patch.object(Path, "samefile", return_value=False), self.assertRaises(BbxError) as conflict:
+            _gc._batch_state(state, state.run("batch"), {})
+        self.assertEqual(conflict.exception.code, "WORKSPACE_ROOT_CONFLICT")
+        denied = self.engine.gc(copy, apply=True)
+        self.assertTrue(denied["warnings"])
+        self.assertFalse(denied["removed_clones"])
+        self.assertTrue(old.exists() and journal.exists())
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertFalse(result["warnings"])
+        self.assertEqual(result["removed_graphs"], [str(old)])
+        self.assertFalse(legacy.exists())
+
+    def test_split_graphs_remove_journal_after_primary(self):
+        legacy, old, primary, journal = self._legacy_graphs()
+        write_json(journal, {"expected_op_id": "unknown"})
+        denied = self.engine.gc(self.repo, apply=True)
+        self.assertTrue(denied["warnings"])
+        self.assertFalse(denied["removed_clones"])
+        write_json(journal, {"expected_op_id": "primary"})
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertFalse(result["warnings"])
+        self.assertEqual(result["removed_graphs"], [str(old), str(primary)])
+        self.assertFalse(journal.exists() or legacy.exists() or primary.exists())
+
+    def test_split_graphs_keep_primary_for_dirty_legacy_batch(self):
+        legacy, old, primary, journal = self._legacy_graphs(dirty=True)
+        original = journal.read_bytes()
+        for expected in ([str(legacy / "batch/wt-one")], []):
+            result = self.engine.gc(self.repo, apply=True)
+            self.assertFalse(result["warnings"])
+            self.assertEqual(result["removed_clones"], expected)
+            self.assertFalse(result["removed_graphs"])
+            self.assertTrue(old.exists() and primary.exists() and (legacy / "draft/wt-two").exists())
+            self.assertEqual(journal.read_bytes(), original)
 
     def test_cleaned_unbound_run_archives_after_repository_rename(self):
         run = self.init(self.engine, "one")
