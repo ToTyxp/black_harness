@@ -6,10 +6,10 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
+from boxes.worktree_occ import _git, _rounds
 from contracts.ports.runner_contract import StopConfirmation, TurnResult
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
-from vocab import BbxError
+from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
 
 
 class OccRecoveryExam(OccTestBase):
@@ -51,6 +51,66 @@ class OccRecoveryExam(OccTestBase):
         _git.publish_ref(self.repo, ref, oid)
         state.save_run(run)
         return engine, args, item, ref, oid, draft
+
+    def check_first_dispatch_after_reset(self, engine, args, run, ref, oid, draft):
+        item = run["slices"]["one"]
+        self.repo_state.save_run(run)
+        self.assertEqual(_git.ref_oid(self.repo, ref), oid)
+        result = engine.run_slice(*args, expect_round=len(item["rounds"]), auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(result["expected_head_sha"], item["base_sha"])
+        self.assertNotEqual(result["staged_oid"], oid)
+        self.assertEqual(_git.ref_oid(self.repo, ref), result["staged_oid"])
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["retired_imports"], [oid])
+        self.assertEqual(after["rounds"][:-1], item["rounds"])
+        self.assertEqual(after["attempts_used"], item["attempts_used"] + 1)
+        self.assertEqual(after["generation"], item["generation"])
+        self.assertEqual(after["retired_workspace"], dict(generation=item["workspace_generation"],
+                                                         base_sha=item["base_sha"], head_sha=item["head_sha"]))
+        for key in ("rebases", "recasts"):
+            self.assertEqual(after.get(key), item.get(key))
+        self.assertEqual(draft.read_bytes(), b"uncommitted work")
+
+    def test_first_dispatch_after_legacy_rebase_and_worker_timeout(self):
+        engine, args, _, ref, _, draft = self.interrupted_legacy_import(replacement=True, pinned=False)
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        # The interrupted replacement has a manifest but the ref still names the first export.
+        oid = item["head_sha"]
+        _git.publish_ref(self.repo, ref, oid)
+        item["rounds"][-1].update(state="finished", reason="SLICE_REBASED")
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+        target = _git.head(run["child_wt"])
+        journal = dict(old_base_sha=self.base, old_head_sha=oid, target_tip=target, patch_exported=True,
+                       session_id=item["session_id"], archive=str(draft.parent.parent / ".recast-one-g2"))
+        item.update(generation=3, workspace_generation=3, base_sha=target, head_sha=target, rebases=[journal])
+        # A stable timeout can pass the draft fence without publishing any candidate.
+        turn = _rounds._turn_data(TurnResult(False, TURN_TIMEOUT_EXIT_CODE, reason="turn_timeout"))
+        item["rounds"].append(dict(round_id="r3", state="finished", ended_at="stopped", generation=3,
+                                   spec=item["spec"], spec_version=item["spec_version"], dispatch_kind="worker",
+                                   head_sha=target, expected_head_sha=target, base_sha=target, fence_ok=True,
+                                   ok=False, staged=False, turn=turn, reason=turn["reason"], delta_commits=[]))
+        item["attempts_used"] += 1
+        for record, change in ((journal, dict(old_head_sha=self.base)), (journal, dict(target_tip=self.base)),
+                               (item["rounds"][-1], dict(pinned_oid=target, candidate_round_id="r3"))):
+            with self.subTest(change=change), patch.dict(record, change):
+                self.repo_state.save_run(run)
+                with self.assertRaises(BbxError):
+                    engine.run_slice(*args)
+                self.assertEqual(self.repo_state.run("batch"), run)
+                self.assertEqual(_git.ref_oid(self.repo, ref), oid)
+        self.check_first_dispatch_after_reset(engine, args, run, ref, oid, draft)
+
+    def test_first_dispatch_after_legacy_recast_during_verification(self):
+        engine, args, _, ref, oid, draft = self.interrupted_legacy_import(replacement=True)
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        item["rounds"][-1].update(state="finished", reason="SLICE_RECAST")
+        journal = dict(previous_head_sha=item["head_sha"], previous_head_source="ledger")
+        item.update(generation=3, workspace_generation=3, head_sha=self.base, session_id=None,
+                    recast_after_round_id="r2", recasts=[journal])
+        self.check_first_dispatch_after_reset(engine, args, run, ref, oid, draft)
 
     def test_interrupted_recovery_retires_physical_binding_before_next_authorization(self):
         engine, args, item, ref, oid, draft = self.interrupted_legacy_import()

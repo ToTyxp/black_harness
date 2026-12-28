@@ -119,39 +119,36 @@ def resume_export(repo, run, item):
     return imported
 
 
-def _unchanged_head(row, base, head):
-    """A failed dispatch or interrupted reuse can leave the preceding import in place."""
-    if (row["base_sha"] != base or row["expected_head_sha"] != head or row.get("fence_ok")
-            or row.get("pinned_oid") not in (None, head) or row.get("candidate_round_id") == row["round_id"]):
-        return False
-    if row["state"] == "started":
-        return not row.get("ok") and ("head_sha" not in row or row["head_sha"] == head)
-    return (row["state"] == "finished" and row["ok"] is False and row["head_sha"] == head
-            and row.get("ended_at") and "owner_pid" not in row)
+def _check_import_round(item, index, row, following):
+    # Manual dispatch consumes a generation even without a workspace reset.
+    step = int("recovery" in item and following is not item)
+    if (row["round_id"] != f"r{index + 1}" or type(row["generation"]) is not int
+            or not 0 < row["generation"] <= following["generation"] - step
+            or row["state"] == "started" and following is not item or not spec_follows(row, following)
+            or row.get("pinned_oid") and not row.get("candidate_round_id")):
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
 
 
 def interrupted_import(repo, run, item):
-    """Walk back to the most recent new export without crossing a reset or another import."""
+    """Resets move HEAD. Only an audited publication supersedes an earlier import."""
     imported = g.ref_oid(repo, g.imported_ref(run["run_id"], item["slice_id"]))
-    base, head = slice_base(run, item), item["head_sha"]
-    if _matches_import(item, base, head, imported):
+    if _matches_import(item, slice_base(run, item), item["head_sha"], imported):
         return None
-    rounds, following, generation = item["rounds"], item, item["generation"]
+    rounds, following = item["rounds"], item
     for index in reversed(range(len(rounds))):
         row = rounds[index]
-        if (not imported or row["round_id"] != f"r{index + 1}" or row["round_id"] == item.get("recast_after_round_id")
-                or type(row["generation"]) is not int or row["generation"] != generation
-                or row["state"] == "started" and following is not item or not spec_follows(row, following)):
+        pinned = row.get("pinned_oid")
+        if not imported or row.get("fence_ok") is True and pinned and pinned != imported:
             break
-        if candidate.audit_interrupted_export(repo, run, item, row, phase="recast", imported=imported):
+        _check_import_round(item, index, row, following)
+        if candidate.claim_retired_import(repo, run, item, row, imported):
             if index and not spec_follows(rounds[index - 1], row):
                 break
             return imported
-        if not _unchanged_head(row, base, head):
-            break
         following = row
-        # Manual recovery of a ticket advances once per new dispatch.
-        generation -= int("recovery" in item)
+    else:
+        if any(candidate.unpinned_legacy_export(item, row) for row in rounds):
+            raise BbxError("audit", "GIT_FENCE_DENY", "Candidate round binding mismatch")
     raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
 
 

@@ -13,7 +13,9 @@ from vocab import BbxError
 
 from . import _edits, _git as g
 from ._spec import edits_stripped, slice_base
-from .hooks.rules import BLOB_LIMIT, F3_FORMAT, MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
+from .hooks.rules import (
+    BLOB_LIMIT, F3_FORMAT, MAX_BLOB_BYTES, TRAILERS, body_lines, check_changes, check_path, raw_changes,
+)
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
 
@@ -307,34 +309,85 @@ def audit_export_retirement(repo, run, item, original):
     check_inline_export(repo, original)
 
 
-def _unpinned_legacy_export(item, row):
+def unpinned_legacy_export(item, row):
     """Only a physical worker receipt can bind an unpinned import by its own commit trailers."""
-    return ("retired_workspace" in item and not row.keys() & {"dynamic_read_pins", "candidate_delta"}
+    return ("retired_workspace" in item and not row.keys() & {"pinned_oid", "dynamic_read_pins", "candidate_delta"}
             and row["dispatch_kind"] == "worker" and row.get("turn", {}).get("deliverables")
             and ("candidate_round_id" not in row or row["candidate_round_id"] == row["round_id"]))
 
 
-def audit_interrupted_export(repo, run, item, attempt, *, phase, imported=None):
-    """Return the proven OID, or None for a round that does not claim the requested ref."""
-    unpinned = imported is not None and "pinned_oid" not in attempt
-    if unpinned:
-        if not _unpinned_legacy_export(item, attempt):
-            return None
-        # The ref supplies the missing OID only for retirement. Never backfill the ledger.
-        attempt = dict(attempt, pinned_oid=imported, candidate_round_id=attempt["round_id"])
-    elif imported is not None and attempt["pinned_oid"] != imported:
-        return None
-    failed_recovery = (attempt["state"] == "finished" and attempt["reason"] == "ROUND_INTERRUPTED"
-                       and (unpinned or attempt.get("recovery_error")) and attempt.get("ended_at")
-                       and "owner_pid" not in attempt)
-    if (not (attempt["state"] == "started" or failed_recovery)
-            or attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
-            or type(attempt["generation"]) is not int or not 0 < attempt["generation"] <= item["generation"]
-            or attempt["base_sha"] != slice_base(run, item) or attempt["expected_head_sha"] != item["head_sha"]
-            or attempt["head_sha"] != item["head_sha"]):
+def _interrupted(row, *, unpinned=False, reset=False):
+    if (row["fence_ok"] is not None or row["ok"] is not False or row["staged"] is not False
+            or row["head_sha"] != row["expected_head_sha"]):
+        return False
+    if row["state"] == "started":
+        return True
+    if row["state"] != "finished" or "owner_pid" in row:
+        return False
+    if reset and row["reason"] in ("SLICE_RECAST", "SLICE_REBASED"):
+        return True
+    return (row["reason"] == "ROUND_INTERRUPTED" and (unpinned or bool(row.get("recovery_error")))
+            and bool(row.get("ended_at")))
+
+
+def audit_interrupted_export(repo, run, item, attempt, *, phase):
+    """Collection of an aborted lease requires its own current, persisted candidate."""
+    if (not _interrupted(attempt) or type(attempt["generation"]) is not int
+            or not 0 < attempt["generation"] <= item["generation"]
+            or attempt["base_sha"] != slice_base(run, item) or attempt["head_sha"] != item["head_sha"]):
         raise BbxError(phase, "CANDIDATE_MISMATCH", item["slice_id"])
     audit_export_retirement(repo, run, item, attempt)
     return attempt["pinned_oid"]
+
+
+def _reset_export(repo, run, item, row):
+    """Bind the old ledger HEAD to a workspace reset without making the export reusable."""
+    base = slice_base(run, item)
+    if item["head_sha"] != base or row["generation"] >= item["generation"]:
+        return False
+    old = row["base_sha"]
+    if old != base and not g.ancestor(repo, old, base):
+        return False
+    # Later resets can only move between bare bases without another publication.
+    head = base
+    for entry in reversed(item.get("rebases", ())):
+        if base == old:
+            break
+        if entry.get("target_tip") != base or head != base:
+            return False
+        base, head = entry.get("old_base_sha"), entry.get("old_head_sha")
+        if base == old and head == row["head_sha"]:
+            return True
+    if base != old or head != base:
+        return False
+    return any(entry.get("previous_head_sha") == row["head_sha"] and entry.get("previous_head_source") == "ledger"
+               for entry in item.get("recasts", ()))
+
+
+def claim_retired_import(repo, run, item, row, imported):
+    """Prove the original export only. Reuses and unrelated interruptions leave the search open."""
+    unpinned = "pinned_oid" not in row
+    if unpinned:
+        if not unpinned_legacy_export(item, row):
+            return None
+        trailer = f"{TRAILERS[-1]}: {row['round_id']}".encode()
+        if trailer not in g.output(repo, "cat-file", "commit", imported).splitlines():
+            return None
+        # Supply the missing binding for this audit only. Never backfill the ledger.
+        row = dict(row, pinned_oid=imported, candidate_round_id=row["round_id"])
+    elif row["pinned_oid"] != imported or row["candidate_round_id"] != row["round_id"]:
+        return None
+    reset = _reset_export(repo, run, item, row)
+    if row["fence_ok"] is True:
+        valid = (reset and not unpinned and row["state"] == "finished" and row.get("ended_at")
+                 and "owner_pid" not in row and row["head_sha"] == imported and row["full_commits"] == [imported])
+    else:
+        current = row["base_sha"] == slice_base(run, item) and row["head_sha"] == item["head_sha"]
+        valid = (current or reset) and _interrupted(row, unpinned=unpinned, reset=reset)
+    if not valid:
+        raise BbxError("recast", "CANDIDATE_MISMATCH", item["slice_id"])
+    audit_export_retirement(repo, run, item, row)
+    return imported
 
 
 def retired_imports(item):
