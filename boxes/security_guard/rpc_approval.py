@@ -95,7 +95,7 @@ def _turn_policy(req: RpcApprovalRequest) -> TurnSandboxPolicy:
         return policy
     return resolve_turn_sandbox(TurnSandboxRequest(
         role=req.role, sandbox=req.sandbox, cwd=req.cwd, repo=req.repo,
-        config_dir=req.config_dir or None, turn_tmp=req.turn_tmp or None, graph_dir=req.graph_dir or None,
+        config_dir=req.config_dir or None, turn_tmp=req.turn_tmp or None,
     ))
 
 
@@ -122,6 +122,8 @@ def _command_denial(
 
 
 def _evaluate(req: RpcApprovalRequest) -> RpcApprovalDecision:
+    if req.role == "worker" or (req.sandbox_policy is not None and req.sandbox_policy.role == "worker"):
+        return RpcApprovalDecision(False, "Worker tools are disabled.", "guard:rpc.worker_tools_denied")
     if req.method not in RPC_APPROVAL_METHODS:
         return RpcApprovalDecision(False, "Unsupported RPC approval method.", "guard:rpc.invalid_request")
     params = _mapping(req.params)

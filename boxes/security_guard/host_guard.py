@@ -24,8 +24,8 @@ from vocab.ids import MAIN_REF, parse_branch_ref
 from ._auth import authenticate
 from ._bbx_policy import (
     _bbx_payload_denial, _branch_status, _check_branch_bbx, _confirmation_message, _deputy_status,
-    _effective_protect, _host_denial, _inline_cli_args, _lead_delegation_allowed, _reserved_branch, _session_scratch,
-    _submit_denial, _write_scope,
+    _effective_protect, _host_denial, _inline_cli_args, _inline_edit_denial, _lead_delegation_allowed,
+    _reserved_branch, _session_scratch, _submit_denial, _write_scope,
 )
 from ._file_policy import _is_directory
 from ._git_scan import git_invocation, git_overrides
@@ -285,6 +285,10 @@ def _bbx_verdict(
         return _host_denial("Reserved delegation branch.", "guard:host.branch_protect")
     if reason := _bbx_payload_denial(subcommand, args, cwd, protected, lead=lock is not None):
         return _host_denial(reason)
+    if subcommand in ("submit", "update-spec"):
+        inherited = _effective_protect(lock, status) if lock and status else ()
+        if denial := _inline_edit_denial(args, inherited, deputy=lock is not None and lock.role == "deputy"):
+            return denial
     if lock is not None:
         if status is None:
             return _host_denial("Missing branch binding.", "guard:host.branch_protect")

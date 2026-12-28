@@ -12,9 +12,10 @@ from contracts.ports.guard_contract import (
     BranchBindingLookup, BranchWorktreeStatus, ExtractedBbxCommand, GuardVerdict, HostToolRequest, SubagentLock,
 )
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR
+from contracts.primitives.batch_edits import parse_batch_edits
 from contracts.primitives.json_strict import loads_strict
 from contracts.primitives.path_rules import (
-    compile_scope, is_metadata_path, matches_path_globs, scope_contains, scope_patterns, strict_shrink,
+    allows_path, compile_scope, is_metadata_path, matches_path_globs, scope_contains, scope_patterns, strict_shrink,
     write_scopes_overlap,
 )
 from contracts.primitives.runtime_env import resolve_host_home
@@ -111,15 +112,59 @@ def _write_scope(lock: SubagentLock, status: BranchWorktreeStatus) -> BranchWrit
     )
 
 
-def _submit_scopes(args: Mapping) -> Iterator[list[str]]:
-    if "slices" not in args:
-        yield scope_patterns(args.get("allow", ()))
-        return
+def _submit_specs(args: Mapping) -> Iterator[Mapping]:
     slices = args["slices"]
     if not isinstance(slices, list) or not slices:
         raise ValueError("Expected inline slices.")
     for item in slices:
+        if not isinstance(item, Mapping) or ("spec" in item and item.keys() - {"slice_id", "spec"}):
+            raise ValueError("Invalid or ambiguous slice.")
         spec = item.get("spec", item)
+        if not isinstance(spec, Mapping):
+            raise ValueError("Invalid slice spec.")
+        yield spec
+
+
+def _inline_edit_denial(
+    args: Mapping, inherited: tuple[str, ...] = (), *, deputy: bool = False,
+) -> GuardVerdict | None:
+    """Check concrete edits against their own slice, including both rename endpoints."""
+    outside = "guard:deputy.outside_allow" if deputy else "guard:host.branch_protect"
+    protect = "guard:deputy.protect" if deputy else "guard:host.branch_protect"
+    try:
+        if "slices" in args:
+            specs = _submit_specs(args)
+        elif isinstance(args.get("patch"), Mapping):
+            specs = (args["patch"],)
+        else:
+            return None
+        batch_protect = _protect_patterns(args.get("protect"))
+        for spec in specs:
+            if "edits" not in spec:
+                continue
+            # A patch without an explicit scope cannot prove ownership at this boundary.
+            scope = spec["scope"]
+            allowed = compile_scope(scope["allowed"])
+            local = scope["protected"] if "patch" in args else scope.get("protected", ())
+            protected = tuple(dict.fromkeys((*inherited, *batch_protect, *scope_patterns(local))))
+            for edit in parse_batch_edits(spec["edits"]):
+                for path in (edit.path, edit.from_path):
+                    if path is None:
+                        continue
+                    if not allows_path(path, allowed):
+                        return _host_denial("Inline edit is outside the slice scope.", outside)
+                    if matches_path_globs(path, protected):
+                        return _host_denial("Inline edit targets a protected path.", protect)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return _host_denial("Invalid inline edits or unverifiable slice scope.", outside)
+    return None
+
+
+def _submit_scopes(args: Mapping) -> Iterator[list[str]]:
+    if "slices" not in args:
+        yield scope_patterns(args.get("allow", ()))
+        return
+    for spec in _submit_specs(args):
         yield scope_patterns(spec.get("scope", {}).get("allowed", ()))
 
 
@@ -166,10 +211,8 @@ def _covers_protect(required: tuple[str, ...], inherited: tuple[str, ...], args:
     missing = set(required) - covered
     if not missing:
         return True
-    slices = args.get("slices")
-    return isinstance(slices, list) and bool(slices) and all(
-        isinstance(spec := item.get("spec", item), Mapping) and missing.issubset(_protect_patterns(_scope_protect(spec)))
-        for item in slices
+    return "slices" in args and all(
+        missing.issubset(_protect_patterns(_scope_protect(spec))) for spec in _submit_specs(args)
     )
 
 
@@ -392,6 +435,8 @@ def validate_bbx_paths(
 ) -> str | None:
     """Apply the host path policy to direct CLI operands before consuming them."""
     try:
+        if denial := _inline_edit_denial(args):
+            return denial.reason
         paths = ProtectedPaths.for_host(resolve_host_home(), host_role="subagent" if subcommand == "consult" else "coordinator")
         return _bbx_path_denial(
             subcommand, args, cwd, paths, child_wt=child_wt, review_archive=review_archive,

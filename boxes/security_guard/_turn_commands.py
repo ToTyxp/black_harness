@@ -51,17 +51,12 @@ def _rpc_git_admin_denied(cwd: str, paths: ProtectedPaths, policy: TurnSandboxPo
                 str(admin), include_ancestors=True, write=writes,
             ):
                 return True
-            # Only the OCC-bound worktree has an independently verified gitfile.
-            if admin.is_file() and not (policy.graph_dir and str(folder) == policy.cwd):
+            if admin.is_file():
                 return True
             if os.path.lexists(admin / "commondir"):
                 return True
             if str(folder) == policy.cwd:
                 break
-    if policy.graph_dir:
-        store = os.path.join(policy.graph_dir, ".git")
-        if not contained(store, policy.graph_dir) or protected.touches(store, include_ancestors=True, write=writes):
-            return True
     return False
 
 
@@ -74,7 +69,7 @@ def _rpc_git_denial(parsed: ParsedSegment, policy: TurnSandboxPolicy) -> Command
         or subcommand == "cat-file" and _flag_present(parsed.git_args, frozenset({"--filters", "--follow-symlinks"}))
     ):
         return CommandCheck(
-            "Git operation is outside this turn. Workers must report changes in deliverables.",
+            "Git operation is outside this turn.",
             rule="guard:rpc.git_write_denied",
         )
     if subcommand == "bisect" and "run" in parsed.git_args:

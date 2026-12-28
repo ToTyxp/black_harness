@@ -19,7 +19,7 @@ from .bbx_command import parse_invocation
 from .command_policy import ASK_BBX, FORCE_ASK_BBX, force_ask_flag, inspect_shell
 from ._bbx_policy import (
     _LEASE_COMMANDS, _bbx_payload_denial, _branch_status, _confirmation_message, _host_denial, _inline_cli_args,
-    _reserved_branch, _submit_denial,
+    _inline_edit_denial, _reserved_branch, _submit_denial,
 )
 from .policy import SLICE_WORKTREE_WRITE_DENY, ProtectedPaths, absolute
 from .shell_guard import split_commands
@@ -55,8 +55,11 @@ def _register_branch(repo: Path, args: dict, binding: BranchBindingLookup) -> st
 
 
 def _active_instance(repo: Path, args: dict, binding: BranchBindingLookup) -> str:
-    if binding.active_branch(repo, args["branch"]).coordinator != "codex":
+    snapshot = binding.active_branch(repo, args["branch"])
+    if snapshot.coordinator != "codex":
         return "This operation requires a Codex branch instance."
+    if "slices" in args and (denial := _inline_edit_denial(args, snapshot.contract.protect)):
+        return denial.reason
     return ""
 
 
@@ -99,6 +102,8 @@ def _inspect_bbx(
         if reason := check(repo, args, binding):
             return _host_denial(reason, "guard:host.branch_protect")
     if command == "submit" and (denial := _submit_denial(args)):
+        return denial
+    if command == "update-spec" and (denial := _inline_edit_denial(args)):
         return denial
     # merge-main asks only at the OCC boundary, which revalidates after the user responds.
     flag = force_ask_flag(command, args)

@@ -59,19 +59,18 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
     config = Path(_directory(req.config_dir, "config_dir")) if req.config_dir else None
     denied = worker_seatbelt_denied_paths(
         config, home=home, codex_home=req.codex_home, codex_bin=req.codex_bin, checkout=cwd,
+        worker_repo=repo if req.role == "worker" else None,
     )
     readonly = worker_readonly_paths(home)
     git_dir = os.path.join(cwd, ".git")
     filesystem: dict[str, SandboxAccess] = {":root": template.root_access}
     env = dict(template.env_set)
     writable = []
-    graph = None
-    if req.sandbox == "worktree":
-        graph = _directory(req.graph_dir, "graph_dir")
-        if _overlap(graph, cwd):
-            raise ValueError("graph_dir must be independent of the worker checkout")
-        filesystem[os.path.join(graph, ".git")] = role.graph_git_dir_access
-        filesystem[os.path.join(graph, ".jj")] = role.graph_jj_dir_access
+    if req.role == "worker":
+        if _overlap(cwd, repo) or any(within(fold(cwd), fold(root)) for root in denied):
+            raise ValueError("Worker cwd must be isolated from checkouts and protected roots")
+        filesystem[git_dir] = role.git_dir_access
+        filesystem[os.path.join(cwd, ".jj")] = role.jj_dir_access
     if template.cwd_access != template.root_access:
         filesystem[cwd] = template.cwd_access
     if template.cwd_access == "write":
@@ -81,7 +80,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
             raise ValueError("Writable checkout is under a protected root")
         writable.append(cwd)
         filesystem[git_dir] = role.git_dir_access
-        if graph or os.path.lexists(os.path.join(cwd, ".jj")):
+        if os.path.lexists(os.path.join(cwd, ".jj")):
             filesystem[os.path.join(cwd, ".jj")] = role.jj_dir_access
         for root in readonly:
             if within(root, cwd):
@@ -92,7 +91,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         tmp = _directory(req.turn_tmp, "turn_tmp")
         reserved = (*denied, *readonly, *_host_reservations(home), expand_path(RUNS_ROOT, home),
                     str(config) if config else None, req.codex_bin,
-                    cwd, repo, graph, "/tmp", "/private/tmp")
+                    cwd, repo, "/tmp", "/private/tmp")
         shared = os.environ.get("TMPDIR")
         if (shared and tmp == str(resolve_canonical_path(shared))) or any(
             root and _overlap(req.turn_tmp, root) for root in reserved
@@ -115,7 +114,7 @@ def resolve_turn_sandbox(req: TurnSandboxRequest) -> TurnSandboxPolicy:
     git_access = filesystem.get(git_dir, role.git_dir_access)
     return TurnSandboxPolicy(
         profile_name=req.profile_name or f"bbx_{req.role}_{req.sandbox}", policy_id=role.policy_id,
-        role=req.role, sandbox=req.sandbox, cwd=cwd, repo=repo, turn_tmp=tmp, graph_dir=graph,
+        role=req.role, sandbox=req.sandbox, cwd=cwd, repo=repo, turn_tmp=tmp,
         filesystem=filesystem, writable_roots=tuple(writable), denied_roots=tuple(sorted(denied)),
         network_access=template.network_access, env_set=env, git_dir_access=git_access,
         allow_git_write=role.allow_git_write and git_access == "write", allow_jj=role.allow_jj,

@@ -292,7 +292,7 @@ def _local_denied_paths(config: Path, checkout: str, home: Path) -> set[str]:
 
 def worker_seatbelt_denied_paths(
     config_dir: Path | None = None, *, home: Path | None = None, codex_home: str | None = None,
-    codex_bin: str | None = None, checkout: str = "",
+    codex_bin: str | None = None, checkout: str = "", worker_repo: str | None = None,
 ) -> frozenset[str]:
     """Freeze lexical and resolved paths for the pool profile and turn approvals."""
     home = resolve_host_home() if home is None else home
@@ -302,6 +302,8 @@ def worker_seatbelt_denied_paths(
     paths = (*CREDENTIAL_ROOTS, *CODEX_SENSITIVE_PATHS, *_WORKER_ROOTS,
              *(os.path.join(source, name) for source in sources for name in _PATHS.codex_home_sensitive_entries))
     denied = {form for path in paths for form in path_forms(expand_path(path, home))}
+    if worker_repo is not None:
+        denied.update(_worker_checkout_denied_paths(worker_repo, checkout))
     pool_roots = set()
     if config_dir is not None:
         pool_roots.update(path_forms(str(config_dir)))
@@ -327,6 +329,23 @@ def worker_seatbelt_denied_paths(
 
 def worker_readonly_paths(home: Path) -> frozenset[str]:
     return frozenset(form for path in WORKER_READONLY_ROOTS for form in path_forms(expand_path(path, home)))
+
+
+def _worker_checkout_denied_paths(repo: str, cwd: str) -> set[str]:
+    """Keep the isolated cwd usable without exposing sibling checkouts."""
+    denied = {repo}
+    for root in Path(repo).parent.iterdir():
+        if not fold(root.name).startswith(WORKTREE_ROOT_PREFIX):
+            continue
+        if Path(cwd) == root / ".worker-cwd":
+            # Reserve children even before the first branch checkout exists.
+            denied.update(path_forms(str(root / CHILD_WORKTREES_DIR)))
+            for entry in root.iterdir():
+                if str(entry) != cwd:
+                    denied.update(path_forms(str(entry)))
+        else:
+            denied.update(path_forms(str(root)))
+    return denied
 
 
 def _directory_denial(

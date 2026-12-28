@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from boxes.security_guard import SecurityGuard
 from contracts.cli.cli_contract import mcp_args_to_cli_argv, mcp_tool_name
 from contracts.ports.guard_contract import BranchBindingLookup, BranchWorktreeStatus, HostToolRequest
-from contracts.ports.worktree_contract import BranchInstanceSnapshot
+from contracts.ports.worktree_contract import BranchContract, BranchInstanceSnapshot
 from vocab import BranchRef, WORKTREE_ROOT_PREFIX
 
 
@@ -156,6 +156,31 @@ class CodexGuardTests(unittest.TestCase):
                     self.assertEqual(self.inspect(tool, args, child=True), "deny")
                     self.assertEqual(self.shell(source, child=True), "deny")
                     self.assertEqual(self.inspect(tool, {**args, "repo": str(self.repo.parent)}), "deny")
+
+    def test_inline_edits_are_checked_before_dispatch_or_confirmation(self):
+        self.binding.active_branch.return_value = BranchInstanceSnapshot(
+            BranchRef("refs/heads/" + self.branch), "instance", coordinator="codex",
+            contract=BranchContract(protect=("src/frozen",)),
+        )
+        submit = {"repo": str(self.repo), "branch": self.branch, "request_id": "req"}
+        update = {"repo": str(self.repo), "run_id": "run-1", "slice_id": "one"}
+        scope = {"allowed": ["src/**"], "protected": ["src/private/**"]}
+        for source, target, valid in (
+            ("src/a", "src/b", True), ("other/a", "src/b", False),
+            ("src/a", "other/b", False), ("src/private/a", "src/b", False),
+        ):
+            spec = {"scope": scope, "edits": [{"op": "rename", "path": target, "from_path": source}]}
+            for command, args, success in (
+                ("submit", {**submit, "slices": [{"slice_id": "one", **spec}]}, "abstain"),
+                ("update-spec", {**update, "patch": spec}, "ask"),
+            ):
+                with self.subTest(command=command, source=source, target=target):
+                    expected = success if valid else "deny"
+                    argv, _ = mcp_args_to_cli_argv(command, args, stdin_threshold_bytes=sys.maxsize)
+                    self.assertEqual(self.shell(shlex.join([*self.cli, *argv])), expected)
+                    self.assertEqual(self.inspect(mcp_tool_name(command), args), expected)
+        item = {"slice_id": "one", "scope": scope, "edits": [{"op": "delete", "path": "src/frozen"}]}
+        self.assertEqual(self.inspect("bbx_submit", {**submit, "slices": [item]}), "deny")
 
     def test_delegate_requires_enabled_project_and_codex_parent_for_cli_and_mcp(self):
         for parent in (self.branch + "--sub", "feat/api--dep"):
