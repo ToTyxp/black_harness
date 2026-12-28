@@ -102,6 +102,48 @@ class ContextExam(LeaseKernelBase):
         reply = _context_pack.supplement(self.repo, attempt, (read,), policy, 1, 0, {})
         self.assertEqual(json.loads(reply)["context"], [inline])
 
+    def supplement(self, *reads):
+        attempt = dict(base_sha=_git.head(self.child), dynamic_read_pins=[])
+        reply = _context_pack.supplement(self.repo, attempt, reads, get_worker_context_policy(), 1, 0, {})
+        return json.loads(reply)["context"], attempt["dynamic_read_pins"]
+
+    def test_supplement_clamps_end_to_last_source_line(self):
+        (self.child / "lines").write_bytes(b"first\r\nsecond")
+        commit_paths(self.child, "Lines", "lines")
+        blocks, pins = self.supplement(ContextRead("lines", 2, 99))
+        self.assertEqual(blocks, [dict(path="lines", size=13, line_count=2, start_line=2, end_line=2,
+                                       text="2: second")])
+        self.assertEqual([pin["path"] for pin in pins], ["lines"])
+
+    def test_supplement_pins_empty_file_at_first_line(self):
+        (self.child / "empty").write_bytes(b"")
+        commit_paths(self.child, "Empty", "empty")
+        blocks, pins = self.supplement(ContextRead("empty", 1, 99))
+        self.assertEqual(blocks, [dict(path="empty", size=0, line_count=0, text="")])
+        oid = _git.output(self.child, "rev-parse", "HEAD:empty").decode().strip()
+        self.assertEqual(pins, [dict(path="empty", blob_oid=oid)])
+
+    def test_supplement_rejects_start_past_end(self):
+        (self.child / "empty").write_bytes(b"")
+        commit_paths(self.child, "Empty", "empty")
+        for path in ("empty", "base.txt"):
+            with self.subTest(path=path):
+                self.check_error("INVALID_CONTEXT_RANGE", self.supplement, ContextRead(path, 2, 99))
+
+    def test_supplement_reports_missing_without_pinning_or_stopping(self):
+        blocks, pins = self.supplement(ContextRead("missing", 1, 99), ContextRead("base.txt", 1, 1))
+        self.assertEqual(blocks[0], dict(path="missing", missing=True))
+        self.assertEqual(blocks[1]["text"], "1: base\n")
+        self.assertEqual([pin["path"] for pin in pins], ["base.txt"])
+
+    def test_supplement_rejects_existing_non_text(self):
+        (self.child / "binary").write_bytes(b"\0")
+        (self.child / "link").symlink_to("base.txt")
+        commit_paths(self.child, "Non-text", "binary", "link")
+        for path in ("binary", "link"):
+            with self.subTest(path=path):
+                self.check_error("CONTEXT_NOT_TEXT", self.supplement, ContextRead(path, 1, 99))
+
     def test_missing_exact_refs_are_diagnostic_only_on_the_frozen_base(self):
         prompts = []
 

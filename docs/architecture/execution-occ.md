@@ -22,7 +22,7 @@
 
 1. `bbx_submit` 按 `request_id` 预扣，原参返原票，异参报 `REQUEST_CONFLICT`。`LeaseTicket`、`TicketBinding` 绑定请求、实例、批次、切片、租约、代次和尝试。每批一宿主，`handoff_camp` 登记 PID 后发 `GO`，逐片记 `host_released`。启动失败转 `ESCALATED`。
 2. 非空 `SliceSpec.edits` 跳过模型和热池。否则打包计划、`prior_review`、根规则及 `base_sha` 的 `context_refs`，失败不扣次数。小文件和 `path:start-end` 内联，大文件或宽匹配给骨架，非文本列入 `omitted_non_text`。
-3. `worker:readonly` 禁 Shell。`need_context` 仅填 `reads`（`path`、`start_line`、`end_line`，从 1 起含两端），原租约、代次和会话补读，不扣 `max_attempts`。`worker_context` 限包量和轮次，超限报 `CONTEXT_ROUNDS_EXCEEDED`。
+3. `worker:readonly` 禁 Shell。`need_context` 仅填 `reads`（`path`、`start_line`、`end_line`，从 1 起含两端），沿用租约、代次和会话，不扣 `max_attempts`。补读尾行越界时钳至末行，空文件从第 1 行读仍钉入读集，缺文件仅返 `missing=true`。`worker_context` 限包量和轮次，超限报 `CONTEXT_ROUNDS_EXCEEDED`。
 4. `completed` 仅填非空 `edits`，`blocked`、`failed` 两数组均空。内联与工兵编辑共用 [batch_edits](../../contracts/primitives/batch_edits.py)。`create` 新建，`edit` 锚点唯一、非空、互斥。`delete`、`rename` 支持非 UTF-8 普通文件。拒绝软链、gitlink、链式或互换重命名及空差异。
 5. 宿主在内存编辑，写 blob 前限 `2 MiB`。`git commit-tree -p <base_sha>` 铸造候选，末行写 `Format: f3-pure-git`。独立审计模式、操作、源 OID、范围、保护和签名，重命名验双端。
 

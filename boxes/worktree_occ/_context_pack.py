@@ -45,16 +45,18 @@ def _symbols(path, text, lines):
             for i, line in enumerate(lines, 1) if (match := symbol.match(line))]
 
 
-def _block(ref, text, inline=True):
+def _block(ref, text, inline=True, *, clamp_end=False):
     # Python source lines end at LF, CRLF or CR. Preserve the original terminators.
     lines = StringIO(text, newline="").readlines()
     block = dict(path=ref.path, size=len(text.encode()), line_count=len(lines))
     if not inline:
         return dict(block, symbols=_symbols(ref.path, text, lines))
-    if not lines and ref.start_line is None:
+    if not lines and (ref.start_line is None or (clamp_end and ref.start_line == 1)):
         return dict(block, text="")
     start, end = ref.start_line or 1, ref.end_line or len(lines)
-    if end > len(lines):
+    if clamp_end:
+        end = min(end, len(lines))
+    if start > len(lines) or end > len(lines):
         raise BbxError("context", "INVALID_CONTEXT_RANGE", ref.path)
     return dict(block, start_line=start, end_line=end,
                 text="".join(f"{i}: {lines[i-1]}" for i in range(start, end + 1)))
@@ -160,9 +162,12 @@ def supplement(repo, attempt, reads, policy, number, total, identity):
     blocks = []
     for read in reads:
         entry = files.get(read.path)
-        if not entry or (text := text_blob(repo, entry)) is None:
+        if entry is None:
+            blocks.append(dict(path=read.path, missing=True))
+            continue
+        if (text := text_blob(repo, entry)) is None:
             raise BbxError("context", "CONTEXT_NOT_TEXT", read.path)
-        blocks.append(_block(read, text))
+        blocks.append(_block(read, text, clamp_end=True))
         _pin(attempt, read.path, entry)
     limit = min(policy.max_read_bytes_per_round, policy.max_total_read_bytes - total)
     return encode(dict(identity, context=blocks), limit)
