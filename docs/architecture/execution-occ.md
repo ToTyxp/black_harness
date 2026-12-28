@@ -35,7 +35,7 @@
 5. 复锁验实例、代次、租约、规约、保护、读集和尖端。单片写 `pending_landing`，多片写 `pending_f3_landing`（`mode="absorb_group"`、`lease_ids`、`group_verifies`），由 `publication_leases` 占位。单次 CAS 校验各源引用并推进分支，全组转 `ABSORBED`，逐片记 `join_verify`。
 6. 首票附 `group_lease_ids` 和 `group_landed_oid`，续等直接返回同组余票。同支新批将已吸纳旧票标为已报。
 
-`failure_attribution` 含 `failure_class`、`tree_oid`、`failed_cmd` 和 `contributing_slices`。源候选自验失败为 `local_candidate_failure`，同树同命令结果矛盾为 `nondeterministic_command`。单独重放破坏已通过的前序门禁为 `regression_obligation`，自身命令仅在推进后的基线上失败为 `interaction_failure`，前缀与首败片各自通过、合并失败为 `multi_candidate_interaction`。
+`failure_attribution` 含 `failure_class`、`tree_oid`、`failed_cmd` 和 `contributing_slices`。源候选自验失败为 `local_candidate_failure`，同树同命令结果矛盾为 `nondeterministic_command`。组验与单独重放均破坏已吸纳片门禁为 `regression_obligation`，自身命令仅在推进后的基线上失败为 `interaction_failure`，前缀与首败片各自通过、合并失败为 `multi_candidate_interaction`。交叉失败且证据不足时报 `inconclusive_attribution`，附 `probe_failure`。
 
 `pending_f3_rebase` 记变基目标。`git merge-tree` 用唯一基点，干净非空则重铸复验。续接沿用读集，仅重绑消解路径。仅同模式普通 UTF-8 文本冲突交工兵 `rebase_conflicts`，其余报 `REBASE_NON_TEXT_CONFLICT`。`bbx_reverify` 复验原候选，编辑变更须重铸。
 

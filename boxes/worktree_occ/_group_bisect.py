@@ -1,4 +1,4 @@
-"""Memoized order-preserving bisection and five-class failure attribution."""
+"""Memoized order-preserving bisection and evidence-based failure attribution."""
 
 from dataclasses import asdict, dataclass
 
@@ -101,7 +101,7 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
         return _attr("nondeterministic_command", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
     obligations = [*prior_slices, *((item.slice_id, item.verify_cmd) for item in group[:rank - 1])]
-    regression = _failed_obligation(tree_r, obligations, memo)
+    regression = _failed_obligation(tree_r, prior_slices, memo)
     if rank == 1:
         if regression is not None:
             return _regression(tree_r, regression, obligations, candidate)
@@ -112,7 +112,8 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     except BbxError as exc:
         if exc.code not in ("BATCH_CONFLICT", "EMPTY_DELTA"):
             raise
-        return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
+        return _attr("inconclusive_attribution", tree_r, failed_cmd,
+                     [item.slice_id for item in group[:rank]]), failed_res
 
     u_probe = sorted(prior_cmds | {candidate.verify_cmd})
     probe_cmd, _ = _verify_prefix(repo, probe_oid, u_probe, memo)
@@ -127,7 +128,15 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     own = memo[probe_oid, candidate.verify_cmd]
     if not own.ok:
         return _attr("interaction_failure", probe_oid, candidate.verify_cmd, [candidate.slice_id]), own
-    return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
+    contributors = dict.fromkeys([*_owners(prior_slices, probe_cmd),
+                                  *(item.slice_id for item in group[:rank])])
+    attribution = _attr("inconclusive_attribution", tree_r, failed_cmd, contributors)
+    attribution["probe_failure"] = {
+        "tree_oid": probe_oid,
+        "failed_cmd": probe_cmd,
+        "verify": verify_dict(memo[probe_oid, probe_cmd]),
+    }
+    return attribution, failed_res
 
 
 def _verified_prior(memo, oid, commands):

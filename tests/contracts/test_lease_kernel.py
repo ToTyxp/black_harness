@@ -1440,6 +1440,115 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.check_error("DIRTY_WORKTREE", self.wait, four.lease_id)
         self.abort(four.lease_id)
 
+    def _drift_first_ready_slice(self, explicit):
+        one, two = self.submit("drift-first", spec("one", pins=["base.txt"]), spec("two")).tickets
+        for ticket in (one, two):
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        (self.child / "base.txt").write_text("drift\n")
+        commit_paths(self.child, "Advance pinned input", "base.txt")
+        first = self.wait(one.lease_id) if explicit else self.wait()
+        self.assertEqual((first["lease_id"], first["state"], first["reason"]),
+                         (one.lease_id, "ESCALATED", "API_PIN_DRIFT"))
+        self.assertFalse((self.child / "src/one.txt").exists())
+        self.assertEqual((self.child / "src/two.txt").read_text(), "two\n")
+        items = self.repo_state.run(one.run_id)["slices"]
+        self.assertIs(items["one"]["reported"], True)
+        self.assertIs(items["two"]["reported"], False)
+        self.assertEqual(items["two"]["lease"]["state"], "ABSORBED")
+        with patch.object(_verify, "verify_many", side_effect=AssertionError("duplicate verification")):
+            self.assertEqual(self.wait()["lease_id"], two.lease_id)
+            self.assertEqual(self.wait(one.lease_id), first)
+        self.assertEqual(self.wait()["pending"], [])
+
+    def test_unfiltered_wait_publishes_healthy_peer_before_reporting_first_drift(self):
+        self._drift_first_ready_slice(False)
+
+    def test_explicit_wait_for_drift_publishes_healthy_peer(self):
+        self._drift_first_ready_slice(True)
+
+    def test_drift_during_join_rebuilds_group_without_reporting_peer(self):
+        one, two = self.submit("drift-recheck", spec("one", pins=["base.txt"]), spec("two")).tickets
+        for ticket in (one, two):
+            self.job(ticket.lease_id)
+        verify_many = _verify.verify_many
+        changed = False
+
+        def advance_during_join(*args, **kwargs):
+            nonlocal changed
+            result = verify_many(*args, **kwargs)
+            if not changed:
+                changed = True
+                (self.child / "base.txt").write_text("new input\n")
+                commit_paths(self.child, "Change pin during verification", "base.txt")
+            return result
+
+        with patch.object(_verify, "verify_many", side_effect=advance_during_join):
+            receipt = self.wait(one.lease_id)
+        self.assertEqual(receipt["reason"], "API_PIN_DRIFT")
+        self.assertFalse((self.child / "src/one.txt").exists())
+        self.assertTrue((self.child / "src/two.txt").exists())
+        self.assertEqual(self.wait()["lease_id"], two.lease_id)
+        self.assertEqual(self.wait()["pending"], [])
+
+    def test_concurrent_waiters_claim_distinct_remaining_group_receipts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        one, two, three = self.submit("claim-group", spec("one"), spec("two"), spec("three")).tickets
+        for ticket in (one, two, three):
+            self.job(ticket.lease_id)
+        self.assertEqual(self.wait()["lease_id"], one.lease_id)
+        scanned = Barrier(2, timeout=10)
+
+        def scan_together(*args, **kwargs):
+            journals, found = _lease_state.pending_leases(*args, **kwargs)
+            if found and found[0].lease_id == two.lease_id:
+                scanned.wait()
+            return journals, found
+
+        with (patch("boxes.worktree_occ._leases._pending_leases", side_effect=scan_together),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            waits = [pool.submit(self.wait) for _ in range(2)]
+            receipts = [future.result() for future in waits]
+        self.assertCountEqual([r["lease_id"] for r in receipts], [two.lease_id, three.lease_id])
+        self.assertEqual(self.wait()["pending"], [])
+        for receipt in receipts:
+            self.assertEqual(self.wait(receipt["lease_id"]), receipt)
+
+    def test_unfiltered_wait_rescans_when_submitted_ticket_was_claimed_after_scan(self):
+        one, two = self.submit("claim-submitted", spec("one"), spec("two")).tickets
+        for ticket in (one, two):
+            self.job(ticket.lease_id)
+        competing = []
+
+        def settle_after_scan(*args, **kwargs):
+            result = _lease_state.pending_leases(*args, **kwargs)
+            if not competing:
+                competing.append(one.lease_id)
+                self.assertEqual(self.wait()["lease_id"], one.lease_id)
+            return result
+
+        with patch("boxes.worktree_occ._leases._pending_leases", side_effect=settle_after_scan):
+            self.assertEqual(self.wait()["lease_id"], two.lease_id)
+        self.assertEqual(self.wait()["pending"], [])
+
+    def test_single_receipt_keeps_its_own_group_head_after_later_group_lands(self):
+        one, two, three = self.submit("single-head", spec("one"), spec("two"), spec("three")).tickets
+        self.job(one.lease_id)
+        first = self.wait(one.lease_id)
+        first_head = _git.head(self.child)
+        self.assertEqual(first["group_lease_ids"], [one.lease_id])
+        self.assertEqual(first["group_landed_oid"], first_head)
+        self.assertEqual(first["landed_oid"], first_head)
+        self.assertEqual(self.wait(one.lease_id), first)
+        for ticket in (two, three):
+            self.job(ticket.lease_id)
+        group = self.wait(two.lease_id)
+        self.assertEqual(group["group_lease_ids"], [two.lease_id, three.lease_id])
+        self.assertNotEqual(group["group_landed_oid"], first_head)
+        self.assertEqual(self.wait(one.lease_id), first)
+        self.assertEqual(self.wait()["lease_id"], three.lease_id)
+
     def test_unfiltered_wait_skips_delivered_single_ticket_without_reported_field(self):
         one, two = self.submit("single-upgrade", spec("one"), spec("two")).tickets
         self.job(one.lease_id)

@@ -318,6 +318,39 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         self.assertEqual(third["state"], "ABSORBED")
         self.assertTrue((self.child / "src/three.txt").exists())
 
+    def test_crossed_group_and_probe_failures_preserve_both_results(self):
+        prior_cmd = "test ! -f src/two.txt || test -f src/one.txt"
+        own_cmd = "test ! -f src/one.txt"
+        prior, one, two = self.submit(
+            "crossed-failures",
+            {**spec("prior"), "verify_cmd": prior_cmd},
+            {**spec("one"), "verify_cmd": "test -f src/one.txt"},
+            {**spec("two"), "verify_cmd": own_cmd},
+        ).tickets
+        self.assertTrue(self.job(prior.lease_id)["ok"])
+        self.assertEqual(self.wait(prior.lease_id)["state"], "ABSORBED")
+        for ticket in (one, two):
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        failed = self.wait(two.lease_id)
+        self.assertEqual(failed["state"], "ESCALATED")
+        self.assertTrue((self.child / "src/one.txt").exists())
+        self.assertFalse((self.child / "src/two.txt").exists())
+        self.assertEqual(self.wait(one.lease_id)["state"], "ABSORBED")
+        attribution = failed["failure_attribution"]
+        self.assertEqual(attribution["failure_class"], "inconclusive_attribution")
+        self.assertEqual(attribution["contributing_slices"], ["prior", "one", "two"])
+        self.assertEqual(attribution["failed_cmd"], own_cmd)
+        self.assertEqual(failed["join_verify"]["command"], own_cmd)
+        self.assertFalse(failed["join_verify"]["ok"])
+        probe = attribution["probe_failure"]
+        self.assertEqual(set(probe), {"tree_oid", "failed_cmd", "verify"})
+        self.assertNotEqual(probe["tree_oid"], attribution["tree_oid"])
+        self.assertEqual(probe["failed_cmd"], prior_cmd)
+        self.assertEqual(probe["verify"]["command"], prior_cmd)
+        self.assertFalse(probe["verify"]["ok"])
+        self.assertEqual(set(probe["verify"]), set(failed["join_verify"]))
+        self.assertEqual(self.wait(two.lease_id), failed)
+
     def test_interaction_failure_against_advanced_tip_preserves_healthy_prefix(self):
         cmd_two = "grep -q base base.txt && test -f src/two.txt"
         t1, t2 = self.submit(

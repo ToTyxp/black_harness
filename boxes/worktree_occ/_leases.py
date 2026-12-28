@@ -409,6 +409,25 @@ class LeaseKernel(WorkerCamp):
             raise BbxError("lease", "BAD_LEASE_IDS")
         wanted = set(lease_ids)
         deadline = monotonic() + timeout_sec
+
+        def claim(run, candidates, *, persist=True):
+            """Claim one eligible receipt while holding the run and candidate slice locks."""
+            for sid in run["planned_slices"]:
+                if sid not in candidates:
+                    continue
+                item = run["slices"][sid]
+                current = item["lease"]
+                if wanted and current["lease_id"] not in wanted:
+                    continue
+                if leases.unreported(item, current):
+                    item["reported"] = True
+                    if persist:
+                        leases.save_run(state, run)
+                elif not wanted:
+                    continue
+                return leases.projected(current)
+            return None
+
         while True:
             delegation = _records.require_active_branch(state, target)
             instance_id = delegation.child_instance_id if delegation else _records.instance(state, target)
@@ -434,17 +453,18 @@ class LeaseKernel(WorkerCamp):
                     sleep(min(remaining, 0.1))
                 continue
             if row.state == "SUBMITTED":
-                if receipt := _absorb(repo, state, row, wanted=wanted):
+                if receipt := _absorb(repo, state, row, claim=claim):
                     return receipt
                 continue
             with state.slice_transaction(row.run_id, row.slice_id):
                 run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
                 if not delegation and _records.instance(state, target) != row.instance_id:
                     raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
-                if leases.unreported(item, current):
-                    item["reported"] = True
-                    leases.save_run(state, run)
-                return wait_receipt(run, leases.projected(current))
+                if current["state"] in ("ACTIVE", "UNKNOWN"):
+                    return wait_receipt(run, leases.projected(current))
+                selected = claim(run, (row.slice_id,))
+                if selected is not None:
+                    return wait_receipt(run, selected)
 
 
 def _park_lost(state, lease):

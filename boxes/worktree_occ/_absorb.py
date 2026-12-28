@@ -65,7 +65,7 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
     return tip, protect
 
 
-def _settle(repo, state, run, prepared, rows, failure, report_id=None):
+def _settle(repo, state, run, prepared, rows, failure, *, claim=None, drifted_sids=()):
     """Commit the prefix and its first failure in one run snapshot."""
     for row in rows:
         sid = row["slice_id"]
@@ -86,18 +86,17 @@ def _settle(repo, state, run, prepared, rows, failure, report_id=None):
             if failure[key] is not None:
                 latest(item)[key] = failure[key]
         rows = [*rows, row]
-    reported = None
-    for row in rows:
-        selected = row["lease_id"] == report_id
-        run["slices"][row["slice_id"]]["reported"] = selected
-        if selected:
-            reported = row
+    settled = {row["slice_id"] for row in rows}
+    for sid in settled:
+        run["slices"][sid]["reported"] = False
+    # Drift was saved before verification and may already have been claimed.
+    reported = claim(run, settled.union(drifted_sids), persist=False) if claim else None
     if prepared is not None:
         prepared.pop("first_failure", None)
         _landing._finish_landing(repo, state, run, prepared)
     else:
         leases.save_run(state, run)
-    return wait_receipt(run, leases.projected(reported)) if reported else None
+    return wait_receipt(run, reported) if reported else None
 
 
 def _journal_rows(run, pending):
@@ -256,31 +255,42 @@ def _replay_group(repo, run_snap, validated, tip):
     return replayed, None
 
 
-def _recheck_group(repo, state, run_snap, sids, tip, protect, target_lease):
+def _recheck_group(repo, state, run_snap, sids, tip, protect, drifted_sids):
     run_id = run_snap["run_id"]
     current = state.run(run_id)
+    if leases.absorption_journal(current):
+        return None
+    if any(current["slices"][sid].get("lease", {}).get("state") in ("ABSORBED", "ESCALATED")
+           for sid in sids):
+        return None
     if (pending_landing(current) or current["partial_landed"] != run_snap["partial_landed"]
             or current["target_ref"] != run_snap["target_ref"] or current["landed"]):
         raise BbxError("lease", "LEASE_MISMATCH", sids[0])
+    for sid, lease_id in drifted_sids.items():
+        leases.require_owner(current, current["slices"][sid], lease_id, "ESCALATED")
+    changed = False
     for sid in sids:
         orig = run_snap["slices"][sid]
         _, draft, owned = _owned(state, current, sid, orig["lease"]["lease_id"])
         expected = {**orig, "host_released": True} if draft.get("host_released") else orig
         if draft != expected:
             raise BbxError("lease", "LEASE_MISMATCH", sid)
-        checked = _validate(repo, state, current, draft, owned, mark_reported=(sid == target_lease.slice_id))
+        checked = _validate(repo, state, current, draft, owned, mark_reported=False)
         if checked is None:
-            if sid == target_lease.slice_id:
-                return None, wait_receipt(current, leases.projected(owned))
-            raise BbxError("lease", "BRANCH_CAS_FAILED", current["target_ref"])
-        if checked != (tip, protect):
-            raise BbxError("lease", "BRANCH_CAS_FAILED", current["target_ref"])
+            drifted_sids[sid] = owned["lease_id"]
+            continue
+        changed |= checked != (tip, protect)
         if g.ref_oid(repo, g.imported_ref(run_id, sid)) != owned["candidate_oid"]:
             raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
-    return current, None
+    if any(sid in drifted_sids for sid in sids):
+        # Removing a member invalidates the verified tree and all its descendants.
+        return None
+    if changed:
+        raise BbxError("lease", "BRANCH_CAS_FAILED", current["target_ref"])
+    return current
 
 
-def _prepare_snapshot(repo, state, lease):
+def _prepare_snapshot(repo, state, lease, claim, drifted_sids):
     run_id, target_sid, target_id = lease.run_id, lease.slice_id, lease.lease_id
     with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
         run = state.run(run_id)
@@ -292,40 +302,49 @@ def _prepare_snapshot(repo, state, lease):
         target_row = run["slices"][target_sid].get("lease")
         if not target_row or target_row["lease_id"] != target_id:
             raise BbxError("lease", "LEASE_MISMATCH", target_sid)
-        if target_row["state"] != "SUBMITTED":
+        if target_row["state"] != "SUBMITTED" and target_sid not in drifted_sids:
             stack.enter_context(state.slice_lock(run_id, target_sid))
-            _, target_item, target_row = _owned(state, run, target_sid, target_id)
+            _, _, target_row = _owned(state, run, target_sid, target_id)
             if target_row["state"] not in ("ESCALATED", "ABSORBED"):
                 raise BbxError("lease", "LEASE_MISMATCH", target_sid)
-            if not target_item.get("reported"):
-                target_item["reported"] = True
-                leases.save_run(state, run)
-            return "done", wait_receipt(run, leases.projected(target_row))
+            selected = claim(run, (target_sid,))
+            return "done", wait_receipt(run, selected) if selected else None
         g_sids = [sid for sid in run["planned_slices"]
                   if (r := run["slices"][sid].get("lease")) and r["state"] == "SUBMITTED"]
-        for sid in sorted(g_sids):
+        for sid in sorted(set(g_sids).union(drifted_sids)):
             stack.enter_context(state.slice_lock(run_id, sid))
+        for sid, lease_id in drifted_sids.items():
+            leases.require_owner(run, run["slices"][sid], lease_id, "ESCALATED")
         validated, tip, protect = [], None, None
         for sid in g_sids:
             _, item, row = _owned(state, run, sid, run["slices"][sid]["lease"]["lease_id"])
-            checked = _validate(repo, state, run, item, row, mark_reported=(sid == target_sid))
+            checked = _validate(repo, state, run, item, row, mark_reported=False)
             if checked is None:
-                if sid == target_sid:
-                    return "done", wait_receipt(run, leases.projected(row))
+                drifted_sids[sid] = row["lease_id"]
                 continue
             if validated and checked != (tip, protect):
                 raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
             tip, protect = checked
             validated.append(sid)
+        if not validated:
+            selected = claim(run, (target_sid,))
+            return "done", wait_receipt(run, selected) if selected else None
         g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
         return "ready", (run, validated, tip, protect)
 
 
-def _absorb(repo, state, lease, *, wanted=()):
-    kind, payload = _prepare_snapshot(repo, state, lease)
-    if kind == "done":
-        return payload
-    run_snap, validated, tip, protect = payload
+def _absorb(repo, state, lease, *, claim):
+    drifted_sids = {}
+    while True:
+        kind, payload = _prepare_snapshot(repo, state, lease, claim, drifted_sids)
+        if kind == "done":
+            return payload
+        retry, receipt = _publish_snapshot(repo, state, *payload, claim, drifted_sids)
+        if not retry:
+            return receipt
+
+
+def _publish_snapshot(repo, state, run_snap, validated, tip, protect, claim, drifted_sids):
     replayed, conflict = _replay_group(repo, run_snap, validated, tip)
     failed_info = None
     if not replayed:
@@ -346,14 +365,13 @@ def _absorb(repo, state, lease, *, wanted=()):
     involved = [c.slice_id for c in healthy] + ([failed_info[0]] if failed_info else [])
     run_id = run_snap["run_id"]
     with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
-        for sid in sorted(involved):
+        for sid in sorted(set(involved).union(drifted_sids)):
             stack.enter_context(state.slice_lock(run_id, sid))
-        current, early = _recheck_group(repo, state, run_snap, involved, tip, protect, lease)
-        if early is not None:
-            return early
+        current = _recheck_group(repo, state, run_snap, involved, tip, protect, drifted_sids)
+        if current is None:
+            return True, None
         slices = current["slices"]
         rows = [slices[c.slice_id]["lease"] for c in healthy]
-        report_id = lease.lease_id if wanted else slices[involved[0]]["lease"]["lease_id"]
         failure = None
         if failed_info is not None:
             sid, reason, verify, attribution = failed_info
@@ -373,4 +391,6 @@ def _absorb(repo, state, lease, *, wanted=()):
             g.advance(repo, current["target_ref"], tip, prepared["landed_oid"],
                       verify=tuple((c.ref, c.source_oid) for c in healthy), require_checkout=True, record=record)
             _landing.restore_group(current)
-        return _settle(repo, state, current, prepared, rows, failure, report_id)
+        receipt = _settle(repo, state, current, prepared, rows, failure,
+                          claim=claim, drifted_sids=drifted_sids)
+        return False, receipt
