@@ -1277,9 +1277,23 @@ class LeaseRecoveryExam(LeaseKernelBase):
         state = self.repo_state
         pending = state.run(one.run_id)
         self.assertEqual(pending["pending_f3_landing"]["mode"], "absorb_group")
-        self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], [one.lease_id, two.lease_id])
-        self.assertNotIn("lease", pending["slices"]["one"])
-        with patch.dict(pending["slices"]["two"], {"recovery": pending["publication_leases"][1]}):
+        anchor = pending["pending_f3_landing"]["anchor_lease"]
+        self.assertEqual((anchor["lease_id"], anchor["state"]), (one.lease_id, "SUBMITTED"))
+        slot = pending["slices"]["one"]["lease"]
+        self.assertEqual(slot, {**anchor, "state": "UNKNOWN", "detail": "",
+                                "pool_instance_id": f"publishing-{one.run_id}"})
+        self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], [two.lease_id])
+        self.assertNotIn("lease", pending["slices"]["two"])
+        self.assertCountEqual([(r.lease_id, r.state) for r in self.engine.open_leases(self.repo, "delivery")],
+                              [(one.lease_id, "SUBMITTED"), (two.lease_id, "SUBMITTED")])
+        journals, found = _lease_state.pending_leases(state, pending["target_ref"], pending["instance_id"], ())
+        self.assertEqual(journals, [one.run_id])
+        self.assertEqual([(r.lease_id, r.state) for r in found],
+                         [(one.lease_id, "SUBMITTED"), (two.lease_id, "SUBMITTED")])
+        for change in ({"state": "ABORTED"}, {"lease_id": two.lease_id}):
+            with patch.dict(slot, change):
+                self.check_error("LEASE_MISMATCH", _landing.restore_group, pending)
+        with patch.dict(pending["slices"]["two"], {"recovery": pending["publication_leases"][0]}):
             self.assertRaises(BbxError, _lease_state.require_manual_publication, pending)
         self.check_error("LEASE_REQUIRED", self.engine.land_batch, self.repo, one.run_id)
         aborted = self.abort(one.lease_id)
@@ -1305,6 +1319,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.assertEqual(settled["group_lease_ids"], [three.lease_id, four.lease_id])
             self.assertEqual(settled["group_landed_oid"], tip)
             self.assertEqual(self.wait(four.lease_id)["state"], "ABSORBED")
+        self.assertNotIn("anchor_lease", state.run(three.run_id)["landed"])
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
     def _failing_prefix(self, size):
@@ -1330,8 +1345,12 @@ class LeaseRecoveryExam(LeaseKernelBase):
                 self.assertEqual(journal["mode"], "absorb_group")
                 self.assertEqual(journal["lease_ids"], [t.lease_id for t in prefix])
                 self.assertEqual(set(journal["group_verifies"]), {t.slice_id for t in prefix})
+                anchor = journal["anchor_lease"]
+                self.assertEqual((anchor["lease_id"], anchor["state"]), (prefix[0].lease_id, "SUBMITTED"))
+                slot = pending["slices"][prefix[0].slice_id]["lease"]
+                self.assertEqual((slot["lease_id"], slot["state"]), (prefix[0].lease_id, "UNKNOWN"))
                 self.assertEqual([r["lease_id"] for r in pending["publication_leases"]],
-                                 [*journal["lease_ids"], failed.lease_id])
+                                 [*journal["lease_ids"][1:], failed.lease_id])
                 evidence = journal["first_failure"]
                 self.assertEqual(evidence["lease_id"], failed.lease_id)
                 self.assertEqual(evidence["failure_attribution"]["failure_class"], "multi_candidate_interaction")
@@ -1353,6 +1372,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
                 self.assertIsNone(settled["pending_landing"])
                 self.assertIsNone(settled["pending_f3_landing"])
                 self.assertNotIn("publication_leases", settled)
+                self.assertNotIn("anchor_lease", settled["partial_landed"])
 
     def test_legacy_group_with_independently_aborted_failure_releases_published_prefix(self):
         prefix, failed = self._failing_prefix(2)
@@ -1361,6 +1381,9 @@ class LeaseRecoveryExam(LeaseKernelBase):
         state = self.repo_state
         with state.policy_lock(), state.run_lock(failed.run_id):
             run = state.run(failed.run_id)
+            anchor = run["pending_f3_landing"].pop("anchor_lease")
+            del run["slices"][anchor["slice_id"]]["lease"]
+            run["publication_leases"].insert(0, anchor)
             row = run["publication_leases"].pop()
             _lease_state.transition(row, "ABORTED", "withdrawn")
             run["slices"][failed.slice_id]["lease"] = row
@@ -1439,6 +1462,28 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.assertEqual(selected["group_landed_oid"], receipt["group_landed_oid"])
         self.check_error("DIRTY_WORKTREE", self.wait, four.lease_id)
         self.abort(four.lease_id)
+
+    def test_unreported_failure_precedes_ready_suffix_on_dirty_checkout(self):
+        one, two, three = self.submit(
+            "failure-first", dict(spec("one"), verify_cmd="test ! -f src/two.txt"),
+            dict(spec("two"), verify_cmd="test -f src/two.txt"), spec("three"),
+        ).tickets
+        for ticket in (one, two, three):
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        self.assertEqual(self.wait(one.lease_id)["state"], "ABSORBED")
+        items = self.repo_state.run(one.run_id)["slices"]
+        self.assertEqual(items["two"]["lease"]["state"], "ESCALATED")
+        self.assertIs(items["two"]["reported"], False)
+        self.assertEqual(items["three"]["lease"]["state"], "SUBMITTED")
+        (self.child / "base.txt").write_text("dirty\n")
+        with (patch.object(_landing, "_replay", side_effect=AssertionError("unexpected replay")),
+              patch.object(_verify, "verify_many", side_effect=AssertionError("unexpected check"))):
+            receipt = self.wait()
+        self.assertEqual((receipt["lease_id"], receipt["state"]), (two.lease_id, "ESCALATED"))
+        self.assertEqual(receipt["failure_attribution"]["failure_class"], "multi_candidate_interaction")
+        self.assertEqual(receipt["failure_attribution"], items["two"]["rounds"][-1]["failure_attribution"])
+        self.check_error("DIRTY_WORKTREE", self.wait)
+        self.abort(three.lease_id)
 
     def _drift_first_ready_slice(self, explicit):
         one, two = self.submit("drift-first", spec("one", pins=["base.txt"]), spec("two")).tickets

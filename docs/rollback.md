@@ -33,7 +33,7 @@
 
 **候选隔离**。已结算候选、暂存和中断变基允许回滚。纯 Git 提交在 `Verify` 后写 `Format: f3-pure-git`，稳定版 `wait`、`reverify` 和 `land-batch` 审计时报 `GIT_FENCE_DENY`。变基用 `pending_f3_rebase`，稳定版只认 `pending_rebase`。前滚用 `run --rebase-target` 或 `run --continue` 续跑。
 
-**合流中断**。单租约用 `pending_landing`、`lease_id`，稳定版 `wait`、`abort` 可对账。与之互斥的 `pending_f3_landing` 供 `land-batch` 和多租约吸纳共用。后者记 `mode="absorb_group"`、`lease_ids` 和逐片 `group_verifies`，由 `publication_leases` 占位。
+**合流中断**。单租约用 `pending_landing`、`lease_id`，稳定版 `wait`、`abort` 可对账。互斥的 `pending_f3_landing` 供 `land-batch` 和多租约吸纳共用。后者记 `mode="absorb_group"`、`lease_ids` 和逐片 `group_verifies`。首片原租约存 `anchor_lease`，原槽以绑定 `publishing-<run_id>` 的 `UNKNOWN` 哨兵阻断稳定版单独撤销和混合批次手动合流，其余成员由 `publication_leases` 占位。
 
 **组对账**。稳定版 `open_leases` 保锁，`wait`、`abort`、`land-batch` 均拒绝放行。前滚后 `wait` 或 `abort` 查组提交从目标分支是否可达。可达则全组补结为 `ABSORBED`，未发布则恢复检出，全组回到 `SUBMITTED`。重入不重复发布，`land-batch` 禁接管。
 

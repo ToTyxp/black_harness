@@ -93,15 +93,32 @@ def _settle(repo, state, run, prepared, rows, failure, *, claim=None, drifted_si
     reported = claim(run, settled.union(drifted_sids), persist=False) if claim else None
     if prepared is not None:
         prepared.pop("first_failure", None)
+        prepared.pop("anchor_lease", None)
         _landing._finish_landing(repo, state, run, prepared)
     else:
         leases.save_run(state, run)
     return wait_receipt(run, reported) if reported else None
 
 
+def publication_prefix(run, pending):
+    """Published IDs exclude the failure, which may still reside in its slice."""
+    rows = leases.group_rows(run, pending)
+    ids = pending["lease_ids"]
+    prefix = rows[:len(ids)]
+    expected = list(ids)
+    failure = pending.get("first_failure")
+    if failure and not run["slices"][failure["slice_id"]].get("lease"):
+        expected.append(failure["lease_id"])
+    if (not ids or len(rows) < 2 or len(set(expected)) != len(expected)
+            or [row["lease_id"] for row in rows] != expected
+            or {row["slice_id"] for row in prefix} != set(pending["group_verifies"])):
+        raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
+    return prefix
+
+
 def _journal_rows(run, pending):
     if pending.get("mode") == "absorb_group":
-        return leases.publication_prefix(run, pending)
+        return publication_prefix(run, pending)
     rows = [row for item in run["slices"].values()
             if (row := item.get("lease")) and row["lease_id"] == pending["lease_id"]]
     if len(rows) != 1 or pending["slice_heads"].get(rows[0]["slice_id"]) != pending["landed_oid"]:
@@ -371,7 +388,6 @@ def _publish_snapshot(repo, state, run_snap, validated, tip, protect, claim, dri
         if current is None:
             return True, None
         slices = current["slices"]
-        rows = [slices[c.slice_id]["lease"] for c in healthy]
         failure = None
         if failed_info is not None:
             sid, reason, verify, attribution = failed_info
@@ -385,12 +401,20 @@ def _publish_snapshot(repo, state, run_snap, validated, tip, protect, claim, dri
 
             def record():
                 if prepared.get("mode") == "absorb_group":
-                    current["publication_leases"] = [slices[sid].pop("lease") for sid in involved]
+                    # Stable manual publication checks slice slots. An unprovable pool binding
+                    # also prevents an independent abort of the reserved first member.
+                    first = slices[involved[0]]
+                    anchor = first.pop("lease")
+                    prepared["anchor_lease"] = dict(anchor)
+                    first["lease"] = {**anchor, "state": "UNKNOWN", "detail": "",
+                                      "pool_instance_id": f"publishing-{run_id}"}
+                    current["publication_leases"] = [slices[sid].pop("lease") for sid in involved[1:]]
                 _landing.record_landing(repo, state, current, prepared)
 
             g.advance(repo, current["target_ref"], tip, prepared["landed_oid"],
                       verify=tuple((c.ref, c.source_oid) for c in healthy), require_checkout=True, record=record)
             _landing.restore_group(current)
+        rows = [slices[c.slice_id]["lease"] for c in healthy]
         receipt = _settle(repo, state, current, prepared, rows, failure,
                           claim=claim, drifted_sids=drifted_sids)
         return False, receipt

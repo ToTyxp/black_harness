@@ -164,8 +164,10 @@ def projected(row, *, check_pid=True):
 
 
 def open_in_run(run):
-    for item in run["slices"].values():
-        if (row := item.get("lease")) and row["state"] in OPEN_LEASE_STATES:
+    anchor = _group_anchor(run, run.get("pending_f3_landing"))
+    for sid, item in run["slices"].items():
+        row = anchor if anchor and anchor["slice_id"] == sid else item.get("lease")
+        if row and row["state"] in OPEN_LEASE_STATES:
             yield projected(row)
     for row in run.get("publication_leases", ()):
         yield projected(row)
@@ -219,20 +221,23 @@ def absorption_journal(run):
     return None
 
 
-def publication_prefix(run, pending):
-    """Published IDs exclude the failure, which may still reside in its slice."""
+def _group_anchor(run, pending):
+    if not pending or pending.get("mode") != "absorb_group":
+        return None
+    anchor = pending.get("anchor_lease")
+    if anchor is not None:
+        sid = anchor["slice_id"]
+        slot = run["slices"].get(sid, {}).get("lease")
+        if (not slot or slot.get("state") != "UNKNOWN" or slot.get("lease_id") != anchor["lease_id"]
+                or anchor["state"] != "SUBMITTED"):
+            raise BbxError("lease", "LEASE_MISMATCH", sid)
+    return anchor
+
+
+def group_rows(run, pending=None):
+    anchor = _group_anchor(run, pending or run.get("pending_f3_landing"))
     rows = run.get("publication_leases", ())
-    ids = pending["lease_ids"]
-    prefix = rows[:len(ids)]
-    expected = list(ids)
-    failure = pending.get("first_failure")
-    if failure and not run["slices"][failure["slice_id"]].get("lease"):
-        expected.append(failure["lease_id"])
-    if (not ids or len(rows) < 2 or len(set(expected)) != len(expected)
-            or [row["lease_id"] for row in rows] != expected
-            or {row["slice_id"] for row in prefix} != set(pending["group_verifies"])):
-        raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
-    return prefix
+    return [anchor, *rows] if anchor is not None else list(rows)
 
 
 def unreported(item, row):
@@ -251,7 +256,7 @@ def pending_leases(state, target, instance_id, wanted):
         if run["target_ref"] != target or "request" not in run or run["instance_id"] != instance_id:
             continue
         pending = absorption_journal(run)
-        publishing = {row["slice_id"]: row for row in run.get("publication_leases", ())} if pending else {}
+        publishing = {row["slice_id"]: row for row in group_rows(run, pending)} if pending else {}
         matched = False
         for sid in run["planned_slices"]:
             item = run["slices"][sid]
@@ -264,7 +269,7 @@ def pending_leases(state, target, instance_id, wanted):
             if not wanted and row["state"] not in OPEN_LEASE_STATES and not outstanding:
                 continue
             matched = True
-            if outstanding and row["state"] == "ABSORBED":
+            if outstanding and row["state"] in ("ABSORBED", "ESCALATED"):
                 ready.append(projected(row))
             elif row["state"] == "SUBMITTED":
                 submitted.append(projected(row))
