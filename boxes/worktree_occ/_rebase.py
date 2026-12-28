@@ -19,14 +19,17 @@ def _replay_target(repo, item, target, attempt, manifest, protect):
     return tree, conflicts, deliverables
 
 
+def _source(item, base, source):
+    for row in reversed(item["rounds"]):
+        if row.get("pinned_oid") == source and row.get("fence_ok") is True and row["base_sha"] == base:
+            return row
+    raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
+
+
 def _replay(repo, run, item, target, base, source, protect):
-    sid = item["slice_id"]
     result = {}
     if source != base:
-        original = next((a for a in reversed(item["rounds"]) if a.get("pinned_oid") == source
-                         and a.get("fence_ok") and a["base_sha"] == base), None)
-        if not original:
-            raise BbxError("rebase", "CANDIDATE_MISMATCH", sid)
+        original = _source(item, base, source)
         candidate.audit(repo, run, item, original)
         manifest = candidate.owner(item, original)["turn"]["deliverables"]
         tree, conflicts, deliverables = _replay_target(repo, item, target, original, manifest, protect)
@@ -47,33 +50,112 @@ def _require_advance(base, target):
         raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
 
 
-def _matches_source(item, pending, discard):
+def _failed_reverify(row, pending, original, previous, item):
+    head = pending["old_head_sha"]
+    failure = row.get("failure")
+    version = row.get("spec_version")
+    if (type(version) is not int or not previous["spec_version"] <= version <= item["spec_version"]
+            or version == previous["spec_version"] and row["spec"] != previous["spec"]
+            or version == item["spec_version"] and row["spec"] != item["spec"]):
+        return False
+    return (row["dispatch_kind"] == "reverify" and row["state"] == "finished"
+            and row.get("ended_at") and "owner_pid" not in row and row.get("lease_id")
+            and "dynamic_read_pins" not in row and "runner_authority" not in row and "candidate_delta" not in row
+            and row["turn"]["ok"] is True and row["turn"]["worker_state"] == "completed"
+            and row.get("ok") is False and row.get("fence_ok") is False and row.get("staged") is False
+            and isinstance(failure, dict) and failure.get("phase") == "audit"
+            and failure.get("code") == row.get("reason") == "GIT_FENCE_DENY"
+            and row["base_sha"] == pending["old_base_sha"] and row["expected_head_sha"] == head
+            and row.get("head_sha") == row.get("pinned_oid") == head
+            and row.get("candidate_round_id") == original["round_id"])
+
+
+def _recovery_matches(run, item, pending):
+    recovery = item.get("recovery")
+    if (not isinstance(recovery, dict) or type(recovery.get("generation")) is not int
+            or not 0 < recovery["generation"] < pending["generation"]):
+        return False
+    # Validate the retired lease against the immutable submit ticket at its original generation.
+    first = item["rounds"][0]
+    submitted = dict(slice_id=item["slice_id"], lease=recovery,
+                     generation=recovery["generation"], spec=first["spec"])
+    leases.require_owner(run, submitted, recovery["lease_id"], "ESCALATED")
+    return (first["generation"] > recovery["generation"]
+            or first["generation"] == recovery["generation"] and first["lease_id"] == recovery["lease_id"]
+            and first["budget"]["attempt_id"] == recovery["attempt_id"])
+
+
+def _matches_recasts(item, pending, generation):
+    count = item["generation"] - generation
+    head, base = pending["old_head_sha"], pending["old_base_sha"]
+    if not count:
+        return item["head_sha"] == head
+    history = item.get("recasts", ())
+    if (not 0 < count <= len(history) or item["head_sha"] != base
+            or item.get("recast_after_round_id") != item["rounds"][-1]["round_id"]):
+        return False
+    for entry in history[-count:]:
+        if entry["previous_head_sha"] != head or entry["previous_head_source"] not in ("ledger", "imported_ref"):
+            return False
+        head = base
+    return True
+
+
+def _retirement_matches(repo, run, item, pending):
+    """Account for each generation after the frozen replay, exclusively for withdrawal."""
+    rounds = item["rounds"]
+    end = len(rounds)
+    while end and rounds[end - 1]["dispatch_kind"] == "reverify":
+        end -= 1
+    if not end or not _stage.matches_rebase_round(pending, rounds[end - 1]):
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    generation = pending["generation"]
+    base, head = pending["old_base_sha"], pending["old_head_sha"]
+    if pending["old_staged_oid"]:
+        return generation == item["generation"] and head == item["head_sha"] and end == len(rounds)
+    if head == base:
+        return end == len(rounds) and _matches_recasts(item, pending, generation)
+
+    original = candidate.exporter(item, _source(item, base, head))
+    if (original.get("fence_ok") is not True or original["state"] != "finished"
+            or type(original.get("generation")) is not int or not 0 < original["generation"] < generation
+            or original.get("head_sha") != head or original.get("full_commits") != [head]):
+        return False
+    candidate.audit_export_retirement(repo, run, item, original)
+    if end < len(rounds) and "request" in run and not _recovery_matches(run, item, pending):
+        return False
+    previous = rounds[end - 1]
+    for number, row in enumerate(rounds[end:], end + 1):
+        # Only manual recovery of a submitted ticket increments the stable writer's generation.
+        generation += int("request" in run)
+        if (row["round_id"] != f"r{number}" or type(row.get("generation")) is not int
+                or row["generation"] != generation or row.get("lease_id") == previous.get("lease_id")
+                or not _failed_reverify(row, pending, original, previous, item)):
+            return False
+        previous = row
+    return _matches_recasts(item, pending, generation)
+
+
+def _matches_source(repo, run, item, pending, discard):
     if "old_staged_oid" not in pending:
         return pending["old_head_sha"] == item["head_sha"]
     generation, version = pending.get("generation"), pending.get("spec_version")
-    if (type(generation) is not int or type(version) is not int or generation < 2 or version < 1
+    if (type(generation) is not int or type(item["generation"]) is not int or generation < 2
+            or type(version) is not int or version < 1
             or pending["old_staged_oid"] != (item["staged_oid"] or item["pending_stage"])):
         return False
     if not _stage.matches_rebase_spec(pending, item) and not (discard and version < item["spec_version"]):
         return False
-    if generation == item["generation"]:
-        return pending["old_head_sha"] == item["head_sha"]
-    # A stable recast resets HEAD and advances the generation without closing this journal.
-    count = item["generation"] - generation
-    history = item.get("recasts", ())
-    return (discard and not pending["old_staged_oid"] and 0 < count <= len(history)
-            and item["head_sha"] == pending["old_base_sha"]
-            and history[-count]["previous_head_sha"] == pending["old_head_sha"]
-            and item.get("recast_after_round_id") in {
-                row["round_id"] for row in item["rounds"] if row.get("generation") == generation})
+    if discard:
+        return _retirement_matches(repo, run, item, pending)
+    return generation == item["generation"] and pending["old_head_sha"] == item["head_sha"]
 
 
-def validate_pending(repo, run, item, *, discard=False):
-    pending = pending_rebase(item)
+def _validate_pending(repo, run, item, pending, *, discard=False):
     sid = item["slice_id"]
     base = slice_base(run, item)
     target = parse_commit_oid(pending["target_tip"], phase="rebase")
-    if (pending["old_base_sha"] != base or not _matches_source(item, pending, discard)
+    if (pending["old_base_sha"] != base or not _matches_source(repo, run, item, pending, discard)
             or target == base or not g.ancestor(repo, base, target)):
         raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
     if "old_staged_oid" not in pending:
@@ -85,12 +167,22 @@ def validate_pending(repo, run, item, *, discard=False):
     return target
 
 
+def recast_source(repo, run, item, pending):
+    """Prove journal evolution and both refs before persisting any withdrawal."""
+    try:
+        if pending:
+            _validate_pending(repo, run, item, pending, discard=True)
+        return _stage.recast_source(repo, run, item, pending)
+    except (KeyError, TypeError) as exc:
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"]) from exc
+
+
 def prepare(repo, run, item, snapshot):
     protect = _landing.publication_protection(run, snapshot)
     base, source = slice_base(run, item), item["head_sha"]
     pending = pending_rebase(item)
     if pending:
-        target = validate_pending(repo, run, item)
+        target = _validate_pending(repo, run, item, pending)
         if previous := _stage.resume_export(repo, run, item):
             _stage.check_protection(repo, item["slice_id"], target, previous["pinned_oid"], protect)
             return dict(replay_tree=g.line(repo, "rev-parse", previous["pinned_oid"] + "^{tree}"),

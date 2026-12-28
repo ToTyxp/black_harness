@@ -755,7 +755,7 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertNotIn("publication_leases", after)
         self.assertEqual(after["slices"]["one"]["attempts_used"], item["attempts_used"])
 
-    def interrupted_batch(self, **fields):
+    def recovery_branch(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -765,10 +765,52 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/interrupted"
-        self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true", "--max-attempts", "2")
-        run = self.runtime.occ.batch_init(self.repo, branch=branch, run_id="batch", slices=[dict(
-            slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true", **fields)])["run"]
-        return current, Path(run["child_wt"])
+        result = self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true", "--max-attempts", "2")
+        return current, branch, Path(result["child_wt"])
+
+    def interrupted_batch(self, **fields):
+        current, branch, child = self.recovery_branch()
+        self.runtime.occ.batch_init(self.repo, branch=branch, run_id="batch", slices=[dict(
+            slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true", **fields)])
+        return current, child
+
+    def test_stable_reverify_after_interrupted_recovery_rebase_allows_only_withdrawal(self):
+        current, branch, child = self.recovery_branch()
+        stable, = STABLE_RELEASES
+        occ = self.runtime.occ
+        spec = dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="false")
+        ticket, = occ.submit(self.repo, branch=branch, request_id="recover", slices=[spec]).tickets
+        rid = ticket.run_id
+        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request, **kw: complete(request, "one")):
+            first = occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        self.assertFalse(first["local_verify"]["ok"])
+        self.assertEqual(occ.status(self.repo, rid)["run"]["slices"]["one"]["lease"]["state"], "ESCALATED")
+        change(child, "README.md", "advance")
+        with patch.object(_verify, "verify", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            occ.run_slice(self.repo, rid, "one", rebase_target=True)
+        before = occ.status(self.repo, rid)["run"]["slices"]["one"]
+        imported = _git.ref_oid(self.repo, _git.imported_ref(rid, "one"))
+        self.assertEqual(imported, before["rounds"][-1]["pinned_oid"])
+        self.assertNotEqual(imported, first["pinned_oid"])
+        self.publish("--rollback", stable)
+        for step in (1, 2):
+            denied = self.cli("reverify", rid, "one", error=True)
+            self.assertEqual(denied["reason"], "GIT_FENCE_DENY")
+            self.assertEqual(denied["generation"], before["generation"] + step)
+            self.assertEqual(denied["pinned_oid"], first["pinned_oid"])
+        self.publish("--target-sha", current)
+        failed = self.cli("status", rid)["run"]["slices"]["one"]
+        self.assertEqual(self.cli("run", rid, "one", "--continue", error=True)["code"], "REBASE_INTERRUPTED")
+        reset = self.cli("recast", rid, "one")
+        self.assertEqual(reset["abandoned_imported_oid"], imported)
+        self.assertEqual(reset["abandoned_rebase"], before["pending_f3_rebase"])
+        after = self.cli("status", rid)["run"]["slices"]["one"]
+        self.assertIsNone(after["pending_f3_rebase"])
+        self.assertEqual(after["head_sha"], before["base_sha"])
+        self.assertEqual(after["rounds"], failed["rounds"])
+        self.assertEqual(after["recovery"], before["recovery"])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertEqual(self.cli("reverify", rid, "one", error=True)["code"], "NO_COMPLETED_CANDIDATE")
 
     def test_stable_reverify_charges_interrupted_context_export_once(self):
         current, _ = self.interrupted_batch()

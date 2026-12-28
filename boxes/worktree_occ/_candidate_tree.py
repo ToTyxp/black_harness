@@ -253,8 +253,15 @@ def _audit_delta(repo, attempt, original):
     return entries
 
 
-def audit_rebase_retirement(repo, run, item, original):
-    """A journal-bound export is withdrawn under its own frozen scope."""
+def is_export(row):
+    return (row["dispatch_kind"] == "worker" and row.get("candidate_round_id") == row["round_id"]
+            and row["turn"]["ok"] is True and row["turn"]["worker_state"] == "completed")
+
+
+def audit_export_retirement(repo, run, item, original):
+    """Prove a worker's own export under its frozen scope, without authorizing reuse."""
+    if not is_export(original):
+        raise BbxError("audit", "GIT_FENCE_DENY", "Candidate round binding mismatch")
     require_pins(original)
     check_origin(repo, run, item, original)
     _audit_delta(repo, original, original)

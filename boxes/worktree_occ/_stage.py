@@ -37,9 +37,8 @@ def check_protection(repo, sid, parent, tree, protect):
                        f"{exc}. Redispatch slice {sid} with current protection.") from exc
 
 
-def _check_source(run, item, oid):
-    pending = pending_rebase(item)
-    generation = item["generation"] - int(bool(pending and "old_staged_oid" in pending))
+def _check_source(run, item, oid, pending):
+    generation = pending["generation"] - 1 if pending and "old_staged_oid" in pending else item["generation"]
     attempt = next((a for a in reversed(item["rounds"]) if a.get("generation") == generation), None)
     if (not attempt or not attempt["ok"] or not attempt["fence_ok"] or attempt["state"] != "finished"
             or attempt.get("owner_pid") or not attempt.get("ended_at")
@@ -56,14 +55,15 @@ def matches_rebase_spec(pending, row):
             and leases.digest(row["spec"]) == pending.get("spec_sha256"))
 
 
-def _is_pending_export(item, row, *, retiring=False):
-    pending = pending_rebase(item)
+def matches_rebase_round(pending, row):
     return ("old_staged_oid" in pending and row.get("generation") == pending.get("generation")
-            and matches_rebase_spec(pending, row)
+            and row["dispatch_kind"] == "worker" and matches_rebase_spec(pending, row)
             and row["base_sha"] == pending["target_tip"]
-            and row["expected_head_sha"] == row["base_sha"]
-            and row.get("candidate_round_id") == row["round_id"] and row["dispatch_kind"] == "worker"
-            and row["turn"]["ok"] and row["turn"]["worker_state"] == "completed"
+            and row["expected_head_sha"] == row["base_sha"])
+
+
+def _is_pending_export(item, row, *, retiring=False):
+    return (matches_rebase_round(pending_rebase(item), row) and candidate.is_export(row)
             and (retiring or row["generation"] == item["generation"]
                  and row["spec_version"] == item["spec_version"] and row["spec"] == item["spec"]))
 
@@ -79,7 +79,7 @@ def pending_export(repo, run, item, *, retiring=False):
         for row in reversed(item["rounds"]):
             if row.get("pinned_oid") == imported and _is_pending_export(item, row, retiring=retiring):
                 if retiring:
-                    candidate.audit_rebase_retirement(repo, run, item, row)
+                    candidate.audit_export_retirement(repo, run, item, row)
                 else:
                     candidate.audit(repo, run, item, row)
                 return row
@@ -107,12 +107,11 @@ def resume_export(repo, run, item):
     return imported
 
 
-def recast_source(repo, run, item):
+def recast_source(repo, run, item, rebase):
     """Prove the staged source and imported ref before considering withdrawal."""
-    rebase = pending_rebase(item)
     retiring = bool(item["pending_recast"] or rebase)
     oid = checked_stage(repo, run, item, retiring=retiring)
-    attempt = _check_source(run, item, oid) if oid else None
+    attempt = _check_source(run, item, oid, rebase) if oid else None
     imported = pending_export(repo, run, item, retiring=True) if oid or rebase else None
     if attempt:
         candidate.audit_retirement(repo, run, item, attempt)

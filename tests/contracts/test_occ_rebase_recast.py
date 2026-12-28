@@ -526,6 +526,53 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
 
 
 class JoinRecoveryExam(LeaseKernelBase):
+    def test_recast_requires_contiguous_failed_reverification_of_the_recovery_source(self):
+        ticket, = self.submit("recover", spec("one")).tickets
+        args = self.repo, ticket.run_id, "one"
+        with self.verifier(return_value=1):
+            self.assertFalse(self.job(ticket.lease_id)["ok"])
+        command(self.child, "commit", "--allow-empty", "-m", "Advance")
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(*args, rebase_target=True)
+        state = self.repo_state
+        run = state.run(ticket.run_id)
+        item = run["slices"]["one"]
+        source, replay = item["rounds"]
+        head = item["head_sha"]
+        # Stable recovery closes the interrupted export, then audits the pre-rebase HEAD.
+        denied = BbxError("audit", "GIT_FENCE_DENY").to_payload()
+        replay.update(state="finished", ended_at="stopped", reason="ROUND_INTERRUPTED", recovery_error=denied)
+        item["generation"] += 1
+        failed = dict(round_id="r3", dispatch_kind="reverify", generation=item["generation"], lease_id="verify",
+                      spec=item["spec"], spec_version=item["spec_version"], state="finished", ended_at="stopped",
+                      turn=dict(ok=True, worker_state="completed"), ok=False, staged=False, fence_ok=False,
+                      reason="GIT_FENCE_DENY", failure=denied, base_sha=item["base_sha"], expected_head_sha=head,
+                      head_sha=head, pinned_oid=head, candidate_round_id=source["round_id"])
+        item["rounds"].append(failed)
+        ref = _git.imported_ref(ticket.run_id, "one")
+        for record, changes in (
+                (source, dict(candidate_delta={})), (replay, dict(candidate_delta={})),
+                (item["recovery"], dict(lease_id="foreign")), (item["recovery"], dict(state="ACTIVE")),
+                (failed, dict(generation=4)), (failed, dict(candidate_round_id="r2")),
+                (failed, dict(pinned_oid=replay["pinned_oid"])), (failed, dict(failure={})),
+                (failed, dict(turn={})), (failed, dict(spec_version=2)), (failed, dict(fence_ok=True)),
+                (failed, dict(dynamic_read_pins=[])), (item, dict(generation=4))):
+            with self.subTest(changes=changes), patch.dict(record, changes):
+                state.save_run(run)
+                with self.assertRaises(BbxError):
+                    self.engine.recast_slice(*args)
+                self.assertEqual(state.run(ticket.run_id), run)
+                self.assertEqual(_git.ref_oid(self.repo, ref), replay["pinned_oid"])
+        item.update(generation=4, head_sha=item["base_sha"], recast_after_round_id="r3",
+                    recasts=[dict(previous_head_sha=head, previous_head_source="ledger")])
+        state.save_run(run)
+        self.check_error("REBASE_INTERRUPTED", self.engine.run_slice, *args, rebase_target=True)
+        reset = self.engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_imported_oid"], replay["pinned_oid"])
+        after = state.run(ticket.run_id)["slices"]["one"]
+        self.assertEqual(after["rounds"], item["rounds"])
+        self.assertEqual(after["attempts_used"], 1)
+
     def submit_candidate(self):
         self.deadline = time() + 3600
         self.engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1, deadline_ts=self.deadline))

@@ -9,9 +9,11 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc
 from boxes.worktree_occ._state import write_json
+from contracts.ports.runner_contract import StopConfirmation
 from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR, STATUS_RUNS_LIMIT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
 from contracts.primitives.runtime_env import resolve_canonical_path
+from tests._support.lease import spec
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError, COLD_ARCHIVE_RETENTION_SEC, POLICY_LOCK_FILE, WORKTREE_ROOT_PREFIX
 
@@ -146,21 +148,60 @@ class OccGcExam(OccTestBase):
         reset = self.engine.recast_slice(self.repo, "unused", "old")
         self.assertEqual(reset["abandoned_imported_oid"], imported)
         self.assertEqual(reset["previous_head_sha"], first["staged_oid"])
+        self.check_import_archived(self.seal_delivery("unused"), ref)
+
+    def test_aborted_job_import_requires_its_own_export_before_collection(self):
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
+        ticket, = self.engine.submit(self.repo, branch="delivery", request_id="abort", slices=[spec("old")]).tickets
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        aborted = self.engine.abort_lease(self.repo, branch="delivery", lease_id=ticket.lease_id,
+                                         confirm_stopped=lambda _: StopConfirmation(True, "stopped"))
+        self.assertEqual(aborted["state"], "ABORTED")
+        state = self.repo_state
+        item = state.run(ticket.run_id)["slices"]["old"]
+        attempt, = item["rounds"]
+        ref = _git.imported_ref(ticket.run_id, "old")
+        imported = _git.ref_oid(self.repo, ref)
+        self.assertEqual(imported, attempt["pinned_oid"])
+        self.assertNotEqual(imported, item["head_sha"])
+        self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
+        hot = self.seal_delivery(ticket.run_id)
+        foreign = _git.head(self.repo)
+        _git.publish_ref(self.repo, ref, foreign)
+        self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), foreign)
+        _git.publish_ref(self.repo, ref, imported)
+        run = state.run(ticket.run_id)
+        attempt, = run["slices"]["old"]["rounds"]
+        for change in (dict(candidate_delta={}), dict(lease_id="foreign"), dict(candidate_round_id="r2")):
+            with self.subTest(change=change), patch.dict(attempt, change):
+                state.save_run(run)
+                os.utime(hot, ns=(1, 1))
+                self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
+                self.assertTrue(hot.exists())
+        state.save_run(run)
+        self.check_import_archived(hot, ref)
+
+    def seal_delivery(self, rid):
         self.init(self.engine, "one")
         self.run_and_stage(self.engine, "one")
         landed = self.engine.land_batch(self.repo, "batch")
         self.approve_delivery(self.engine)
         self.engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
         state = self.repo_state
-        hot = state.subdir("runs") / "unused.json"
-        os.utime(hot, ns=(1, 1))
         for number in range(STATUS_RUNS_LIMIT):
             state.save_run(dict(state.run("batch"), run_id=f"recent{number}", slices={}, planned_slices=[]))
+        return state.subdir("runs") / f"{rid}.json"
+
+    def check_import_archived(self, hot, ref):
+        os.utime(hot, ns=(1, 1))
+        self.assertIn(ref, [row["ref"] for row in self.engine.gc(self.repo)["refs"] if row["reclaimable"]])
         result = self.engine.gc(self.repo, apply=True)
         self.assertIn(ref, result["removed_refs"])
         self.assertIsNone(_git.ref_oid(self.repo, ref))
         self.assertFalse(hot.exists())
-        self.assertTrue((state.archive("runs") / hot.name).is_file())
+        self.assertTrue((self.repo_state.archive("runs") / hot.name).is_file())
 
     def test_discarded_recasts_keep_archives_and_require_imported_evidence(self):
         self.init(self.engine, "one")

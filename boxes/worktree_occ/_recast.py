@@ -91,9 +91,7 @@ def recast(repo, state, run, sid, reason, fence):
     else:
         ready(repo, state, run, sid, item, fence)
     rid = run["run_id"]
-    if rebase:
-        _rebase.validate_pending(repo, run, item, discard=True)
-    staged, imported = _stage.recast_source(repo, run, item)
+    staged, imported = _rebase.recast_source(repo, run, item, rebase)
     if pending:
         archive = Path(pending["archive"]) if pending["archive"] else None
         if (pending["previous_head_sha"] != item["head_sha"] or pending.get("old_staged_oid") != staged

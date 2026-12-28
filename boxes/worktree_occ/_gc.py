@@ -18,9 +18,9 @@ from vocab import (
 )
 from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR, WORKSPACE_BINDING_FILE
 
-from . import _delegations, _journals, _landing, _snapshots, _git as g
+from . import _candidate_tree as candidate, _delegations, _journals, _landing, _snapshots, _git as g
 from . import _legacy_jj_gc as jj, _lease_state as leases, _records
-from ._spec import latest, pending_rebase
+from ._spec import latest, pending_rebase, slice_base
 from ._state import State, directory, pending_landing, read_json, scan, sync_directory, write_json
 
 
@@ -92,10 +92,14 @@ def _consults(out, apply):
             continue
 
 
+def _stopped(lease, attempt):
+    return lease == "ABORTED" and "owner_pid" not in attempt and bool(attempt.get("ended_at"))
+
+
 def _stable(item):
     attempt = latest(item) or {}
     lease = item.get("lease", {}).get("state")
-    stopped = lease == "ABORTED" and "owner_pid" not in attempt and bool(attempt.get("ended_at"))
+    stopped = _stopped(lease, attempt)
     released = lease in ("ABORTED", "ESCALATED", "ABSORBED") and (not attempt or stopped)
     return ((item["ready"] or released) and (attempt.get("state") != "started" or stopped)
             and not (item.get("pending_stage") or pending_rebase(item) or item.get("pending_recast")))
@@ -237,13 +241,34 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, primary_g
     return clean
 
 
-def _imported_heads(item):
+def _aborted_import(repo, run, item, attempt):
+    """The pre-verification save pins the export before the final HEAD save."""
+    lease = leases.require_owner(run, item, attempt["lease_id"], "ABORTED")
+    if (attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
+            or attempt["generation"] != lease["generation"] or attempt["budget"]["attempt_id"] != lease["attempt_id"]
+            or attempt["base_sha"] != slice_base(run, item) or attempt["expected_head_sha"] != item["head_sha"]
+            or attempt["head_sha"] != item["head_sha"] or attempt["spec_version"] != item["spec_version"]
+            or attempt["spec"] != item["spec"]):
+        raise BbxError("gc", "CANDIDATE_MISMATCH", item["slice_id"])
+    candidate.audit_export_retirement(repo, run, item, attempt)
+    return attempt["pinned_oid"]
+
+
+def _imported_heads(repo, run, item, ref, disposed, out):
     heads = {item["head_sha"]}
     for row in item.get("recasts", ()):
         if row.get("previous_head_source") == "imported_ref":
             heads.add(row["previous_head_sha"])
         if row.get("abandoned_rebase") and row.get("abandoned_imported_oid"):
             heads.add(row["abandoned_imported_oid"])
+    attempt = latest(item)
+    if (disposed and attempt and attempt["state"] == "started" and attempt.get("pinned_oid")
+            and _stopped(item.get("lease", {}).get("state"), attempt)):
+        try:
+            if g.ref_oid(repo, ref) == attempt["pinned_oid"]:
+                heads.add(_aborted_import(repo, run, item, attempt))
+        except (BbxError, KeyError, TypeError, ValueError, OSError) as exc:
+            out["warnings"].append({"ref": ref, "detail": str(exc)})
     return heads
 
 
@@ -262,7 +287,8 @@ def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, prim
     for sid, item in run["slices"].items():
         disposed = disposable and (sid in clean or (merged_run and _disposed(run, sid, merge)))
         owners[g.staged_ref(rid, sid)] = identity, (item["staged_oid"],), disposed
-        owners[g.imported_ref(rid, sid)] = identity, _imported_heads(item), disposed
+        ref = g.imported_ref(rid, sid)
+        owners[ref] = identity, _imported_heads(repo, run, item, ref, disposed, out), disposed
     owners[_landing.prepared_ref(run)] = identity, (_landing.prepared_oid(run),), disposable and (cleared or bool(merge))
     if owned and cleared and merged_run:
         for path in _dirs(state.workspace_root / rid, ".recast-*"):
