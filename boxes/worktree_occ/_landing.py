@@ -135,17 +135,25 @@ def _shared_owners(shared, path_owners):
     return {sid for path in shared for sid in path_owners.get(fold(path), ())}
 
 
-def _shared_failure(repo, tip, run, owners, failures):
-    commands = {_staged_attempt(run, sid)["spec"]["verify_cmd"] for sid in owners}
-    for cmd in sorted(commands):
-        # Handoff may reconstruct exactly the failed batch as its last prefix.
-        if (tip, cmd) in failures:
-            return failures[tip, cmd]
-        result = _verify.verify(repo, tip, cmd)
-        if not result.ok:
-            failure = {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": asdict(result)}
-            failures[tip, cmd] = failure
-            return failure
+def _shared_failure(repo, tip, run, owners, memo):
+    commands = sorted({_staged_attempt(run, sid)["spec"]["verify_cmd"] for sid in owners})
+    pending = []
+    for cmd in commands:
+        if (tip, cmd) not in memo:
+            pending.append(cmd)
+        elif memo[tip, cmd] is not None:
+            # Only unknown commands preceding the cached failure can change attribution.
+            break
+    if pending:
+        results = _verify.verify_many(repo, tip, pending)
+        for cmd in pending:
+            result = results[cmd]
+            memo[tip, cmd] = None if result.ok else {
+                "code": "SHARED_MERGE_VERIFY_FAILED", "verify": asdict(result),
+            }
+    for cmd in commands:
+        if memo[tip, cmd] is not None:
+            return memo[tip, cmd]
     return None
 
 

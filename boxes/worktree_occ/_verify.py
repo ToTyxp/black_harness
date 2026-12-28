@@ -1,13 +1,21 @@
 """Materialize committed objects and run frozen checks in a clean temporary checkout."""
 
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import ContextVar
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
-from threading import current_thread, main_thread
+from threading import Lock, current_thread, main_thread
+import time
+
+from contracts.policies.model_policy import get_max_parallel_verifies
+from contracts.primitives import atomic_io
 
 from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
 from contracts.primitives.runtime_env import expand_host_user, resolve_cache_dir, resolve_host_home, toolchain_env
@@ -29,7 +37,7 @@ def _pin_git(repo, oid, target, entries):
     fmt = g.line(repo, "rev-parse", "--show-object-format")
     g.git(target, "init", "--quiet", "--template=", f"--object-format={fmt}")
     with tempfile.TemporaryFile() as pack:
-        subprocess.run(g.git_command(repo, "pack-objects", "--stdout"), env=g.git_env(),
+        subprocess.run(g.git_command(repo, "pack-objects", "-q", "--stdout"), env=g.git_env(),
                        input=b"\n".join(objects) + b"\n", stdout=pack, check=True)
         pack.seek(0)
         subprocess.run(g.git_command(target, "index-pack", "--stdin"), env=g.git_env(),
@@ -83,6 +91,40 @@ def _checkout(repo, oid, target):
             raise ValueError(f"Verification symlink escapes the checkout: {link.relative_to(target)}")
 
 
+class _ProcessGroups:
+    """Own the live sessions of one batch, including launches racing cancellation."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.active = set()
+        self.stopped = False
+
+    def register(self, pid):
+        with self.lock:
+            if self.stopped:
+                _signal_group(pid, signal.SIGTERM)
+                _signal_group(pid, signal.SIGKILL)
+            else:
+                self.active.add(pid)
+
+    def finish(self, pid):
+        with self.lock:
+            if pid in self.active:
+                _signal_group(pid, signal.SIGKILL)
+                self.active.remove(pid)
+
+    def cancel(self):
+        with self.lock:
+            self.stopped = True
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                for pid in self.active:
+                    _signal_group(pid, sig)
+            self.active.clear()
+
+
+_batch_groups = ContextVar("verification_groups", default=None)
+
+
 def _execute(checkout, writable, command, log):
     home = resolve_host_home()
     env = {"LANG": os.environ.get("LANG", "en_US.UTF-8"), "PORT": "0",
@@ -109,6 +151,7 @@ def _execute(checkout, writable, command, log):
             if waiting:
                 raise SystemExit(128 + signum)
 
+    groups = _batch_groups.get()
     previous_sigterm = None
     if current_thread() is main_thread():
         previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
@@ -117,6 +160,8 @@ def _execute(checkout, writable, command, log):
                               stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                               start_new_session=True) as process:
             try:
+                if groups is not None:
+                    groups.register(process.pid)
                 waiting = True
                 if terminated:
                     raise SystemExit(128 + signal.SIGTERM)
@@ -134,7 +179,10 @@ def _execute(checkout, writable, command, log):
             finally:
                 waiting = False
                 # The shell may exit successfully while descendants still hold the checkout.
-                _signal_group(process.pid, signal.SIGKILL)
+                if groups is None:
+                    _signal_group(process.pid, signal.SIGKILL)
+                else:
+                    groups.finish(process.pid)
                 if process.returncode is None:
                     process.wait()
     finally:
@@ -215,7 +263,122 @@ def _log_facts(log, checkout):
     return zero_test_evidence and not positive_test_evidence, tuple(sorted(paths)), newlines
 
 
+def _clone_checkout(template, target):
+    if sys.platform == "darwin":
+        try:
+            copied = subprocess.run(["/bin/cp", "-cRP", str(template), str(target)],
+                                    stderr=subprocess.PIPE, check=False)
+        except OSError as exc:
+            logging.warning("Cannot launch checkout clone: %s", exc)
+        else:
+            if copied.returncode == 0:
+                return
+        if target.exists():
+            atomic_io.rmtree_owned(target)
+    shutil.copytree(template, target, symlinks=True)
+
+
+_SETUP_ERRORS = (BbxError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError)
+
+
+def _elapsed_ms(start):
+    return int((time.perf_counter() - start) * 1000)
+
+
+def _private_check(template, oid, command, groups, template_ms):
+    start = time.perf_counter()
+    token = _batch_groups.set(groups)
+    result = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
+            root = Path(scratch).resolve()
+            checkout = root / "checkout"
+            _clone_checkout(template, checkout)
+            if groups.stopped:
+                raise RuntimeError("Verification cancelled")
+            result = _run_check(checkout, command, root, oid, None, start=start, template_ms=template_ms)
+    except _SETUP_ERRORS as exc:
+        if result is None:
+            return _setup_failed(command, exc, start, template_ms)
+        logging.warning("Verification cleanup failed: %s", exc)
+    finally:
+        _batch_groups.reset(token)
+    return result
+
+
+def _parallel_checks(template, oid, commands, workers, template_ms):
+    groups = _ProcessGroups()
+    previous = {}
+    interrupted = None
+
+    def remember(signum, _frame):
+        # Never raise inside executor submission, a registry lock or thread shutdown.
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bbx-verify")
+    try:
+        if current_thread() is main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous[sig] = signal.signal(sig, remember)
+        futures = {}
+        for cmd in commands:
+            if interrupted is not None:
+                break
+            futures[cmd] = pool.submit(_private_check, template, oid, cmd, groups, template_ms)
+        pending = set(futures.values())
+        while pending and interrupted is None:
+            # A recording signal handler does not interrupt a restarted condition wait.
+            done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()
+        if interrupted is None:
+            return {cmd: future.result() for cmd, future in futures.items()}
+    except BaseException:
+        groups.cancel()
+        raise
+    finally:
+        try:
+            if interrupted is not None:
+                groups.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        # Include signals delivered during the last result collection or shutdown.
+        if interrupted == signal.SIGTERM:
+            raise SystemExit(128 + interrupted)
+        if interrupted == signal.SIGINT:
+            raise KeyboardInterrupt
+
+
+def verify_many(repo, oid, commands, *, max_parallel=None):
+    unique = sorted(set(commands))
+    if not unique:
+        return {}
+    if len(unique) == 1:
+        return {unique[0]: verify(repo, oid, unique[0])}
+    limit = get_max_parallel_verifies() if max_parallel is None else max_parallel
+    if type(limit) is not int or limit < 1:
+        raise ValueError("Expected a positive verification concurrency limit")
+    start = time.perf_counter()
+    results = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="bbx-verify-template-") as scratch:
+            template = Path(scratch).resolve() / "checkout"
+            template.mkdir()
+            _checkout(repo, oid, template)
+            results = _parallel_checks(template, oid, unique, min(limit, len(unique)), _elapsed_ms(start))
+    except _SETUP_ERRORS as exc:
+        if results is None:
+            return {cmd: _setup_failed(cmd, exc, start) for cmd in unique}
+        logging.warning("Verification template cleanup failed: %s", exc)
+    return results
+
+
 def verify(repo, oid, command) -> VerifyResult:
+    start = time.perf_counter()
     result = None
     try:
         with tempfile.TemporaryDirectory(prefix="bbx-verify-") as scratch:
@@ -223,33 +386,37 @@ def verify(repo, oid, command) -> VerifyResult:
             checkout = root / "checkout"
             checkout.mkdir()
             _checkout(repo, oid, checkout)
-            result = _run_check(checkout, command, root, oid, None)
-    except (BbxError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+            result = _run_check(checkout, command, root, oid, None, start=start)
+    except _SETUP_ERRORS as exc:
         if result is None:
-            return _setup_failed(command, exc)
+            return _setup_failed(command, exc, start)
         logging.warning("Verification cleanup failed: %s", exc)
     return result
 
 
 def verify_checkout(checkout: Path, command: str) -> VerifyResult:
+    start = time.perf_counter()
     try:
         head = g.head(checkout)
         main = g.ref_oid(checkout, g.MAIN_REF)
-        return verify_at(checkout, command, head, g.MAIN_REF, main)
-    except (BbxError, OSError, RuntimeError, ValueError) as exc:
-        return _setup_failed(command, exc)
+        return verify_at(checkout, command, head, g.MAIN_REF, main, start=start)
+    except _SETUP_ERRORS as exc:
+        return _setup_failed(command, exc, start)
 
 
-def verify_at(checkout, command, head, base_ref, base_sha) -> VerifyResult:
+def verify_at(checkout, command, head, base_ref, base_sha, *, start=None) -> VerifyResult:
+    if start is None:
+        start = time.perf_counter()
     try:
         with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as handle:
             gate_checkout = handle.checkout
             main = base_sha if base_ref == g.MAIN_REF else g.ref_oid(gate_checkout, g.MAIN_REF)
-            result = _run_check(gate_checkout, command, gate_checkout.parent, head, main, base_ref, base_sha)
+            result = _run_check(gate_checkout, command, gate_checkout.parent, head, main, base_ref, base_sha,
+                                start=start)
             handle.mark_stopped()
             return result
-    except (BbxError, OSError, RuntimeError, ValueError) as exc:
-        return _setup_failed(command, exc)
+    except _SETUP_ERRORS as exc:
+        return _setup_failed(command, exc, start)
 
 
 def _check_pinned_checkout(checkout, head, main):
@@ -269,8 +436,9 @@ def _check_pinned_checkout(checkout, head, main):
         raise ValueError("Gate changed the tracked checkout or index.")
 
 
-def _setup_failed(command, exc):
-    return VerifyResult(False, 1, command, str(exc), "VERIFY_SETUP_FAILED", False)
+def _setup_failed(command, exc, start, template_ms=0):
+    return VerifyResult(False, 1, command, str(exc), "VERIFY_SETUP_FAILED", False,
+                        setup_ms=template_ms + _elapsed_ms(start))
 
 
 def _budget_utf8_stream(log, newlines):
@@ -281,12 +449,19 @@ def _budget_utf8_stream(log, newlines):
     return clip_utf8_edges(first, log.read(VERIFY_OUTPUT_TAIL_BYTES), length, newlines, VERIFY_OUTPUT_TAIL_BYTES)
 
 
-def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sha=None):
+def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sha=None, *,
+               start=None, template_ms=0):
+    if start is None:
+        start = time.perf_counter()
     writable = root / "tmp"
     writable.mkdir(mode=0o700)
     changed = False
     with (root / "output").open("w+b") as log:
+        executing = time.perf_counter()
+        setup_ms = template_ms + int((executing - start) * 1000)
         rc = _execute(checkout, writable, command, log)
+        checking = time.perf_counter()
+        exec_ms = int((checking - executing) * 1000)
         try:
             _check_pinned_checkout(checkout, head, main)
             if base_ref != g.MAIN_REF and g.ref_oid(checkout, base_ref) != base_sha:
@@ -298,8 +473,10 @@ def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sh
         log.seek(0)
         empty, paths, newlines = _log_facts(log, checkout)
         tail = _budget_utf8_stream(log, newlines)
+    postcheck_ms = _elapsed_ms(checking)
     if changed:
-        return VerifyResult(False, rc or 1, command, tail, "VERIFY_CHECKOUT_CHANGED", False, paths)
+        return VerifyResult(False, rc or 1, command, tail, "VERIFY_CHECKOUT_CHANGED", False, paths,
+                            setup_ms, exec_ms, postcheck_ms)
     vacuous = rc == 0 and empty
     if rc == TURN_TIMEOUT_EXIT_CODE:
         reason = "VERIFY_TIMEOUT"
@@ -307,4 +484,4 @@ def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sh
         reason = "VERIFY_NONZERO_EXIT"
     else:
         reason = "VERIFY_VACUOUS" if vacuous else ""
-    return VerifyResult(not reason, rc, command, tail, reason, vacuous, paths)
+    return VerifyResult(not reason, rc, command, tail, reason, vacuous, paths, setup_ms, exec_ms, postcheck_ms)

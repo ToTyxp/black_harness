@@ -1,6 +1,11 @@
 """Managed checkout retention and local gate cleanup."""
 
+from concurrent.futures import wait
 from io import BytesIO
+import os
+import signal
+import subprocess
+from threading import Barrier, Event, Lock, current_thread, main_thread
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _verify
@@ -35,6 +40,146 @@ class CowExam(OccTestBase):
         self.assertTrue(result.ok, result)
         self.assertTrue(set(paths).issubset(result.matched_repo_paths))
         self.assertEqual(command(self.repo, "symbolic-ref", "HEAD").stdout.strip(), "refs/heads/main")
+
+    def test_many_builds_one_quiet_template_and_isolates_writers(self):
+        (self.repo / "alias").symlink_to("base.txt")
+        commit_paths(self.repo, "Link", "alias")
+        head = command(self.repo, "rev-parse", "HEAD").stdout.strip()
+        barrier = Barrier(2, timeout=15)
+        roots = set()
+        run = subprocess.run
+        packs = []
+
+        def observe(argv, **kwargs):
+            if "pack-objects" in argv:
+                packs.append(argv)
+            return run(argv, **kwargs)
+
+        def check(checkout, writable, frozen, log):
+            roots.add(writable)
+            self.assertEqual(writable.parent, checkout.parent)
+            self.assertTrue((checkout / "alias").is_symlink())
+            for path in checkout.rglob("*"):
+                if path.is_file():
+                    self.assertEqual(path.lstat().st_nlink, 1, path)
+            self.assertEqual(command(checkout, "rev-list", "--count", "--all").stdout.strip(), "1")
+            self.assertEqual((checkout / ".git/shallow").read_text().strip(), head)
+            self.assertNotEqual(command(checkout, "symbolic-ref", "-q", "HEAD", check=False).returncode, 0)
+            self.assertNotEqual(command(checkout, "cat-file", "-e", self.base, check=False).returncode, 0)
+            self.assertFalse((checkout / ".git/objects/info/alternates").exists())
+            self.assertFalse(command(checkout, "remote").stdout)
+            if frozen == "dirty":
+                (checkout / "base.txt").write_text("changed")
+            barrier.wait()
+            if frozen == "clean":
+                self.assertEqual((checkout / "base.txt").read_text(), "base\n")
+            return 0
+
+        with patch.object(subprocess, "run", new=observe), self.verifier(side_effect=check):
+            results = _verify.verify_many(self.repo, head, ["dirty", "clean", "dirty"], max_parallel=2)
+        self.assertEqual(list(results), ["clean", "dirty"])
+        self.assertTrue(results["clean"].ok, results)
+        self.assertEqual(results["dirty"].reason, "VERIFY_CHECKOUT_CHANGED")
+        self.assertEqual(len(roots), 2)
+        self.assertFalse(any(root.exists() for root in roots))
+        self.assertEqual(len(packs), 1)
+        self.assertIn("-q", packs[0])
+
+    def test_clone_removes_partial_copy_before_independent_fallback(self):
+        source, target = self.root / "source", self.root / "copy"
+        source.mkdir()
+        (source / "file").write_text("original")
+        (source / "link").symlink_to("file")
+
+        def failed(argv, **kwargs):
+            self.assertEqual(argv, ["/bin/cp", "-cRP", str(source), str(target)])
+            target.mkdir()
+            (target / "partial").touch()
+            return subprocess.CompletedProcess(argv, 1)
+
+        with patch.object(_verify.sys, "platform", "darwin"), patch.object(subprocess, "run", new=failed):
+            _verify._clone_checkout(source, target)
+        self.assertFalse((target / "partial").exists())
+        self.assertTrue((target / "link").is_symlink())
+        self.assertEqual((target / "file").stat().st_nlink, 1)
+        (target / "file").write_text("copy")
+        self.assertEqual((source / "file").read_text(), "original")
+
+    def test_empty_single_template_failure_and_serial_policy(self):
+        with patch.object(_verify, "_clone_checkout") as clone:
+            self.assertEqual(_verify.verify_many(self.repo, self.base, []), {})
+            result = _verify.verify_many(self.repo, self.base, [DEFAULT_VERIFY_CMD] * 2)[DEFAULT_VERIFY_CMD]
+            self.assertTrue(result.ok)
+            clone.assert_not_called()
+        with patch.object(_verify, "_checkout", side_effect=ValueError("bad tree")) as build:
+            failed = _verify.verify_many(self.repo, self.base, ["b", "a"])
+            build.assert_called_once()
+        self.assertEqual([r.reason for r in failed.values()], ["VERIFY_SETUP_FAILED"] * 2)
+        workers = set()
+
+        def check(*args):
+            workers.add(current_thread())
+            return 0
+
+        with patch.object(_verify, "get_max_parallel_verifies", return_value=1), self.verifier(side_effect=check):
+            results = _verify.verify_many(self.repo, self.base, ["b", "a", "c"])
+        self.assertEqual(len(workers), 1)
+        for item in [result, *results.values(), _verify.verify_checkout(self.repo, DEFAULT_VERIFY_CMD)]:
+            self.assertTrue(item.ok, item)
+            for value in (item.setup_ms, item.exec_ms, item.postcheck_ms):
+                self.assertIs(type(value), int)
+                self.assertGreaterEqual(value, 0)
+            self.assertGreater(item.setup_ms, 0)
+
+    def test_interruption_broadcasts_before_join_and_restores_handlers(self):
+        register = _verify._ProcessGroups.register
+        send = _verify._signal_group
+        for sig, error in ((signal.SIGTERM, SystemExit), (signal.SIGINT, KeyboardInterrupt)):
+            with self.subTest(sig=sig):
+                previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+                ready = Event()
+                lock = Lock()
+                workers = {}
+                broadcasts = []
+                entered = False
+
+                def registered(groups, pid):
+                    register(groups, pid)
+                    with lock:
+                        workers[pid] = current_thread()
+                        if len(workers) == 2:
+                            ready.set()
+
+                def observe(pid, signum):
+                    broadcasts.append((pid, signum, current_thread()))
+                    send(pid, signum)
+
+                def interrupt(pending, **kwargs):
+                    nonlocal entered
+                    self.assertIs(current_thread(), main_thread())
+                    if not entered:
+                        entered = True
+                        self.assertTrue(ready.wait(15), "both verification groups must be registered")
+                        self.assertIsNot(signal.getsignal(sig), previous[sig])
+                        # Deliver on the protected main thread while both sessions are live.
+                        signal.raise_signal(sig)
+                    return wait(pending, **kwargs)
+
+                with patch.object(_verify._ProcessGroups, "register", new=registered), \
+                        patch.object(_verify, "_signal_group", new=observe), \
+                        patch.object(_verify, "wait", new=interrupt), self.assertRaises(error) as caught:
+                    _verify.verify_many(self.repo, self.base, ["exec sleep 30", "exec sleep 31"], max_parallel=2)
+                self.assertTrue(entered)
+                if sig == signal.SIGTERM:
+                    self.assertEqual(caught.exception.code, 128 + sig)
+                self.assertEqual([s for _, s, _ in broadcasts], [signal.SIGTERM] * 2 + [signal.SIGKILL] * 2)
+                for sent in (signal.SIGTERM, signal.SIGKILL):
+                    self.assertEqual({pid for pid, s, t in broadcasts if s == sent and t is main_thread()}, set(workers))
+                for pid, thread in workers.items():
+                    self.assertFalse(thread.is_alive())
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(pid, 0)
+                self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
 
     def test_changed_gate_evidence_has_one_preview(self):
         for change in ("echo change >base.txt", "git rm --cached base.txt",
