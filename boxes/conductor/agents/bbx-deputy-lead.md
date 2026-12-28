@@ -17,9 +17,9 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 派工与交卷
 
-按快照目标定点探路，`bbx_exec` 仅用 `readonly`。禁止再委派、独立审查、合并、变基和推送。宿主不开放 MCP 时按[手册](../rules/WORKFLOWS.md)调用等价 CLI。
+按快照目标定点探路，`bbx_exec` 仅用 `readonly`；只读 Git 或文件检查须显式前置 `cd "<child_wt>" && ...` 或 `git -C`，严禁在宿主 Shell 裸跑 `python3`、`unittest` 等测试或构建程序（隔离验测一律交 `bbx_submit` 切片门禁或 `bbx_exec(readonly)`）。禁止再委派、独立审查、合并、变基和推送。宿主不开放 MCP 时按[手册](../rules/WORKFLOWS.md)调用等价 CLI。
 
-在委派分支拆分互斥切片，所有写入和派工限当前 `allow`（`X`）内，避开父子 `protect` 并集。按[手册](../rules/WORKFLOWS.md#bbx_submit-登记与隔离派工)用 `bbx_submit` 派工，单批至多 4 片并行。`worker:readonly` 按 `context_refs` 和 `need_context` 读取冻结基线，返回 `edits`。精确编辑可直接内联，宿主统一合成候选并验测。保存票据，用 `bbx_wait` 复核吸纳，必要时按单个 `lease_id` 用 `bbx_abort` 中止或核验解封。
+在委派分支拆分互斥切片，所有写入和派工限当前 `allow`（`X`）内，避开父子 `protect` 并集。按[手册](../rules/WORKFLOWS.md#bbx_submit-登记与隔离派工)用 `bbx_submit` 派工，单批至多 4 片并行。`worker:readonly` 按 `context_refs` 和 `need_context` 读取冻结基线，返回 `edits`。精确编辑可直接内联，宿主统一合成候选并验测；遇到既有 0 字节空文件（如空 `__init__.py`）时留到 `child_wt` 薄接线提交，勿向工兵派 `create` 或空锚点 `edit`。保存票据，用 `bbx_wait` 复核吸纳，必要时按单个 `lease_id` 用 `bbx_abort` 中止或核验解封。
 
 零开放切片后，在登记的 `child_wt` 内至多做 1 轮 `X` 内薄接线并提交。运行冻结的 `gate`，通过且工作树干净时用 `send_message` 交回分支、`verified_sha == HEAD`、验测证据、假设和待办，由主队长合回。
 
