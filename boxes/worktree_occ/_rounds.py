@@ -160,11 +160,15 @@ class SliceRounds:
             "dispatch_kind": "reverify" if reverify else "worker",
             "session_id": item["session_id"] if (resume or reverify) and not request.fresh_session else None,
         }
-        if attempt["session_id"] and previous:
-            resolved = {row["path"] for row in rebase.get("rebase_conflicts", ())}
-            candidate.inherit_pins(attempt, previous, resolved=resolved)
         if reverify:
-            self._reuse_candidate(item, attempt)
+            candidate.reuse(item, attempt)
+        elif attempt["session_id"]:
+            # Reverification keeps the session ID but never sends context to the model.
+            source = self._last_worker(item)
+            if not source or resumable_turn_session_id(source) != attempt["session_id"]:
+                raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", "No matching worker session")
+            resolved = {row["path"] for row in rebase.get("rebase_conflicts", ())}
+            candidate.inherit_pins(attempt, source, resolved=resolved)
         if work_findings is not None:
             attempt["findings"] = work_findings
         if "recovery" in item and not rebasing:
@@ -435,7 +439,7 @@ class SliceRounds:
                 oid = candidate.export(repo, run, item, attempt, turn.edits, tree=attempt.get("replay_tree"))
                 attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])
             if turn.worker_state == "blocked":
-                self._reuse_candidate(item, attempt)
+                candidate.reuse(item, attempt)
             # Persist the exact candidate before audit or verification. Recovery never rereads a draft.
             with state.slice_transaction(run["run_id"], item["slice_id"]):
                 self._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
@@ -451,15 +455,3 @@ class SliceRounds:
             attempt.update(failure=exc.to_payload(), reason=exc.code)
         attempt["state"] = "finished"
         return attempt
-
-    @staticmethod
-    def _reuse_candidate(item, attempt):
-        for row in reversed(item["rounds"]):
-            if (row.get("fence_ok") and row.get("pinned_oid") == item["head_sha"]
-                    and row["base_sha"] == attempt["base_sha"] and row.get("candidate_round_id")):
-                candidate.owner(item, row)
-                candidate.inherit_pins(attempt, row)
-                attempt.update(pinned_oid=row["pinned_oid"], candidate_round_id=row["candidate_round_id"])
-                return
-        if attempt["dispatch_kind"] == "reverify":
-            raise BbxError("reverify", "NO_COMPLETED_CANDIDATE")

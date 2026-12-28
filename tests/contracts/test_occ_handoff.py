@@ -46,7 +46,7 @@ class OccHandoffExam(OccTestBase):
 
         with patch.object(_git, "advance", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
             engine.land_batch(self.repo, "batch", handoff=True)
-        pending = state.run("batch")["pending_landing"]
+        pending = state.run("batch")["pending_f3_landing"]
         self.assertEqual(pending["mode"], "handoff")
         self.assertEqual(_git.head(child), pending["landed_oid"])
         with patch.object(_git, "advance") as unexpected:
@@ -57,7 +57,7 @@ class OccHandoffExam(OccTestBase):
         self.assertIsNone(zero["landed_oid"])
         self.assertFalse(zero["advanced"])
         self.assertEqual(zero["pending_slices"], ["later"])
-        self.assertIsNone(state.run("batch")["pending_landing"])
+        self.assertIsNone(state.run("batch")["pending_f3_landing"])
         self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
         self.run_and_stage(engine, "later")
         with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):

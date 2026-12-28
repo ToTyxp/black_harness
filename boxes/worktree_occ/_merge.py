@@ -25,7 +25,7 @@ from ._journals import (
 from ._landing import _finish_landing
 from ._records import child_ref
 from ._review import _aligned_review, _unique_merge_base, _plan_sha256, review_status
-from ._state import write_json
+from ._state import pending_landing, write_json
 from .hooks.rules import check_path
 
 
@@ -348,7 +348,7 @@ def _dispositions(repo, state, runs, identity, verified):
     for run_id, run in runs.items():
         if run["instance_id"] != identity:
             continue
-        interrupted = run["pending_landing"]
+        interrupted = pending_landing(run)
         if interrupted and g.ancestor(repo, interrupted["landed_oid"], verified):
             _finish_landing(repo, state, run, interrupted)
         landed = run["landed"] or run.get("partial_landed")

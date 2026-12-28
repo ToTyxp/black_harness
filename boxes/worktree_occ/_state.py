@@ -69,12 +69,23 @@ def read_json_with_mtime(path):
         raise BbxError("state", "BAD_STATE_RECORD", f"{path}: {exc}") from exc
 
 
+def pending_landing(run):
+    """A run has at most one publication journal, regardless of its writer."""
+    legacy = run.get("pending_landing")
+    pending = run.get("pending_f3_landing")
+    if legacy is not None and pending is not None:
+        raise BbxError("state", "BAD_STATE_RECORD", f"Conflicting landing journals: {run['run_id']}")
+    return legacy if legacy is not None else pending
+
+
 def _read_run_with_mtime(path, run_id, *, required=True):
     snapshot = read_json_with_mtime(path)
     if snapshot is not None and snapshot[1].get("run_id") != run_id:
         raise BbxError("state", "RUN_ID_CASE_CONFLICT", run_id)
     if required and snapshot is None:
         raise BbxError("state", "RUN_NOT_FOUND", run_id)
+    if snapshot is not None:
+        pending_landing(snapshot[1])
     return snapshot
 
 

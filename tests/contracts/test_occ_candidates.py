@@ -113,6 +113,7 @@ class OccCandidateExam(OccTestBase):
         (self.repo / "AGENTS.md").write_text("Rules")
         commit_paths(self.repo, "Input", path, "AGENTS.md")
         for case, code in (("delete", "REBASE_NON_TEXT_CONFLICT"), ("binary", "REBASE_NON_TEXT_CONFLICT"),
+                           ("unanchored", "REBASE_NON_TEXT_CONFLICT"),
                            ("mode", "REBASE_NON_TEXT_CONFLICT"), ("empty", "EMPTY_DELTA"),
                            ("oversize", "CONTEXT_ROUNDS_EXCEEDED"), ("attempts", "BUDGET_ATTEMPTS_EXHAUSTED")):
             with self.subTest(case=case):
@@ -131,6 +132,8 @@ class OccCandidateExam(OccTestBase):
                     file.unlink()
                 elif case == "binary":
                     file.write_bytes(b"\xff\n")
+                elif case == "unanchored":
+                    file.write_bytes(b"")
                 elif case == "mode":
                     file.write_text("target\n")
                     file.chmod(0o755)

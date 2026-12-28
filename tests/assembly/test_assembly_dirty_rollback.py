@@ -27,7 +27,7 @@ from tests._support.lease import crash_before_connect
 from tests._support.sandbox import reap_sandbox, sandbox_env
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
 from tests.assembly.fixtures import change, git, ledger_rows
-from tests.contracts._occ_test_base import complete
+from tests.contracts._occ_test_base import OccTestBase, complete
 from vocab import WORKTREE_ROOT_PREFIX
 
 
@@ -620,7 +620,17 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.cli("run", "inline", "one", "--continue", "--auto-stage")
         self.cli("land-batch", "inline")
         self.assertEqual((child / "one-more").read_text(), "inline")
+        submitted = dict(spec, edits=[dict(op="create", path="pending", new="unpublished")],
+                         scope=dict(allowed=["pending"]))
+        ticket, = occ.submit(self.repo, branch=branch, request_id="pending", slices=[submitted]).tickets
+        self.assertTrue(occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)["ok"])
+        with OccTestBase().interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            occ.wait_any(self.repo, branch=branch, lease_ids=[ticket.lease_id], timeout_sec=0)
+        self.assertTrue((child / "pending").exists())
         self.publish("--rollback", stable)
+        self.assertEqual(self.cli("abort", "--branch", branch, "--lease-id", ticket.lease_id)["state"], "ABORTED")
+        self.assertFalse((child / "pending").exists())
+        self.assertFalse(git(child, "status", "--porcelain").stdout)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
     def test_failed_candidate_allows_rollback_before_and_after_cleanup(self):
@@ -689,6 +699,61 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
                 self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), target)
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
+
+    def test_session_export_survives_stable_reverify_and_interrupted_batch_publication(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        base = self.init_repo(self.repo)
+        branch = "feat/session"
+        child = Path(self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")["child_wt"])
+        occ = self.runtime.occ
+        occ.batch_init(self.repo, branch=branch, run_id="batch", slices=[dict(
+            slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true",
+            context_refs=["README.md"])])
+
+        def worker(request, *, request_id):
+            return complete(request, "one", session_id="session")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker) as dispatch:
+            first = occ.run_slice(self.repo, "batch", "one")
+            self.assertTrue(first["dynamic_read_pins"])
+            oid = first["pinned_oid"]
+            self.publish("--rollback", stable)
+            denied = self.cli("reverify", "batch", "one", "--auto-stage", error=True)
+            self.assertEqual(denied["reason"], "GIT_FENCE_DENY")
+            item = self.cli("status", "batch")["run"]["slices"]["one"]
+            self.assertEqual(item["session_id"], "session")
+            self.assertNotIn("dynamic_read_pins", item["rounds"][-1])
+            self.publish("--target-sha", current)
+            checked = occ.reverify_slice(self.repo, "batch", "one", auto_stage=True, expect_round=2)
+            self.assertEqual(checked["staged_oid"], oid)
+            self.assertEqual(checked["candidate_round_id"], first["round_id"])
+            self.assertEqual(checked["dynamic_read_pins"], first["dynamic_read_pins"])
+            dispatch.assert_called_once()
+        with OccTestBase().interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            occ.land_batch(self.repo, "batch")
+        before = occ.status(self.repo, "batch")["run"]
+        self.assertIsNone(before["pending_landing"])
+        self.assertEqual(before["pending_f3_landing"]["landed_oid"], oid)
+        self.assertTrue(before["publication_leases"])
+        self.assertEqual((child / "one").read_text(), "one\n")
+        self.publish("--rollback", stable)
+        self.assertEqual(self.cli("land-batch", "batch", error=True)["code"], "GIT_FENCE_DENY")
+        self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), base)
+        self.assertEqual(self.cli("status", "batch")["run"], before)
+        self.publish("--target-sha", current)
+        self.assertEqual(self.cli("land-batch", "batch")["landed_oid"], oid)
+        self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), oid)
+        after = occ.status(self.repo, "batch")["run"]
+        self.assertIsNone(after["pending_f3_landing"])
+        self.assertNotIn("publication_leases", after)
+        self.assertEqual(after["slices"]["one"]["attempts_used"], item["attempts_used"])
 
     def test_stable_reverify_and_dispatch_reject_inline_export(self):
         if not (REPO_ROOT / ".git").exists():

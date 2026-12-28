@@ -80,7 +80,7 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
         self.assertFalse(path.exists())
         self.assertEqual(_git.head(child), self.base)
-        self.assertIsNone(self.repo_state.run("batch")["pending_landing"])
+        self.assertIsNone(self.repo_state.run("batch")["pending_f3_landing"])
         self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
         self.assertFalse(engine.open_leases(self.repo, "delivery"))
         self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
@@ -130,6 +130,7 @@ class OccStageRecoveryExam(OccTestBase):
             engine.land_batch(self.repo, "batch")
         state = self.repo_state
         pending = state.run("batch")
+        pending["pending_landing"] = pending.pop("pending_f3_landing")
         attempt, = pending["slices"]["old"]["rounds"]
         del attempt["dynamic_read_pins"], attempt["candidate_delta"]
         state.save_run(pending)
@@ -146,6 +147,26 @@ class OccStageRecoveryExam(OccTestBase):
         with self.assertRaises(BbxError) as damaged:
             engine.recast_slice(self.repo, "batch", "old")
         self.assertEqual(damaged.exception.code, "GIT_FENCE_DENY")
+
+    def test_ambiguous_landing_journals_cannot_release_or_publish_a_reservation(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "one")
+        child = Path(run["child_wt"])
+        staged = self.run_and_stage(engine, "one")
+        with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch")
+        state = self.repo_state
+        pending = state.run("batch")
+        state.save_run(dict(pending, pending_landing=pending["pending_f3_landing"]))
+        for operation in (engine.land_batch, engine.status):
+            with self.assertRaises(BbxError) as denied:
+                operation(self.repo, "batch")
+            self.assertEqual(denied.exception.code, "BAD_STATE_RECORD")
+        self.assertEqual(_git.head(child), self.base)
+        self.assertEqual(_git.ref_oid(self.repo, _landing.prepared_ref(run)), staged["staged_oid"])
+        state.save_run(pending)
+        self.assertTrue(engine.open_leases(self.repo, "delivery"))
+        self.assertEqual(engine.land_batch(self.repo, "batch")["landed_oid"], staged["staged_oid"])
 
     def test_reverify_finishes_pending_stage_without_dispatch_or_verification(self):
         dispatch = Mock(side_effect=self.edit_worker)

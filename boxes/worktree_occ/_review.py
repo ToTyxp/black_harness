@@ -21,7 +21,7 @@ from ._clones import cow_sandbox_at
 from ._snapshots import load_branch_snapshot, registered_child, save_branch_snapshot
 from ._journals import _branch_runs, branch_policy
 from ._records import utc_now
-from ._state import directory, sync_directory, write_json
+from ._state import directory, pending_landing, sync_directory, write_json
 
 
 _REVIEW_PATH_DIFF = ("diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "-z")
@@ -106,7 +106,7 @@ def _has_direct_runs(repo, state, snapshot, head_sha):
     for run in _branch_runs(state, snapshot.target_ref).values():
         if run["instance_id"] != snapshot.instance_id:
             continue
-        pending = (run.get("pending_landing") or {}).get("landed_oid")
+        pending = (pending_landing(run) or {}).get("landed_oid")
         if run.get("landed") or run.get("partial_landed") or (pending and g.ancestor(repo, pending, head_sha)):
             return True
     return False

@@ -271,7 +271,7 @@ def check_publication(state, run):
             run["instance_id"], run["run_id"], sid, item["generation"], "SUBMITTED", tuple(scope),
             attempt_id=attempt.get("budget", {}).get("attempt_id", ""), candidate_oid=item["staged_oid"],
         )
-    if pending := run["pending_landing"]:
+    if pending := _state.pending_landing(run):
         expected = {sid: row for sid, row in reservations.items() if sid in pending["slice_heads"]}
         if not expected or expected != {row["slice_id"]: projected(row) for row in run.get("publication_leases", ())}:
             raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])

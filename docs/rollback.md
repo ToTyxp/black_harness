@@ -31,9 +31,11 @@
 
 **回滚阻断**。`<config_dir>/context-leases/` 仅在首次 `need_context` 续读前登记，回合结算或 `ABORTED` 落盘后清除。排空后核验仓库、运行器、代次和逐票停止证明。`unused` 续读尾票仍须证明未启动，前序扣费保留。无法确认停止时报 `CONTEXT_LEASE_PENDING`，保留占位与指针。
 
-**候选隔离**。已结算候选、暂存和中断变基允许回滚。纯 Git 提交在 `Verify` 后写 `Format: f3-pure-git`。稳定版只接受三行正文，`wait`、`reverify` 和 `land-batch` 审计时报 `GIT_FENCE_DENY`。纯 Git 变基独占 `pending_f3_rebase`，稳定版只认 `pending_rebase`。前滚用 `run --rebase-target` 或 `run --continue` 续跑。
+**候选隔离**。已结算候选、暂存和中断变基允许回滚。纯 Git 提交在 `Verify` 后写 `Format: f3-pure-git`，稳定版 `wait`、`reverify` 和 `land-batch` 审计时报 `GIT_FENCE_DENY`。变基用 `pending_f3_rebase`，稳定版只认 `pending_rebase`。前滚用 `run --rebase-target` 或 `run --continue` 续跑。
 
-**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。`update-spec` 更改内联编辑时，核验旧导出，尖端退至基线，撤销原因记为 `SUPERSEDED_LEGACY_CANDIDATE`。`bbx recast` 核验来源和引用后可撤销未合流暂存、中断变基或重铸，保留回合、用量与草稿。已停未就绪片可直接 `bbx run`。
+**合流中断**。`land-batch` 写 `pending_f3_landing`，保留发布占位，稳定版仍须审计。单租约吸纳写 `pending_landing` 供稳定版 `wait` 和 `abort` 对账。两者互斥。前滚核对目标引用，已发布则结算，未发布则恢复检出并重审。
+
+**前滚**。复验沿用原导出读集，续接继承工兵读集。旧候选缺读集时 `bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。`update-spec` 更改内联编辑时核验旧导出，退至基线并记 `SUPERSEDED_LEGACY_CANDIDATE`。`bbx recast` 核验来源和引用后可撤销未合流暂存、中断变基或重铸，保留回合、用量与草稿。已停未就绪片可直接 `bbx run`。
 
 **虚拟切片**。初始化先验 `git_fence`，置 `ready=true`，不建 `wt_real`。`turn.deliverables` 仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，虚拟片（含 `--rebase-target`）报 `WORKER_GIT_DENY`。纯 Git 接管清空 `workspace_generation`，退役与恢复同快照落盘。再次回滚无可写工兵，`attempts_used` 不增。
 
@@ -49,16 +51,16 @@
 
 ## 破窗里程碑换代
 
-1. 若新格式无法由在册版本安全消费，暂停引入破坏性写入，列明受影响状态、未结作业、恢复路径与失去的回滚目标，记录决策并取得明确批准。
-2. 先发布能读取两代状态、仍能与现有基线互操作的过渡里程碑。验证真实提交可从本地 Git 导出，保留可恢复的磁盘副本，核对未结租约与历史墓碑。
-3. 将通过验收的完整提交纳入 `STABLE_RELEASES`，逐个验证名单成员。明确退出旧基线后再启用新写法，同步删去无调用方的快照兼容分支并更新本文。禁止临时跳过准入或清空状态换取绿灯。
+1. 在册版本无法安全读取新格式时暂停引入新写法，列明受影响状态、未结作业、恢复路径与失去的回滚目标，记录决策并取得明确批准。
+2. 先发布兼读两代状态且与基线互通的版本。验证提交可从本地 Git 导出，保留磁盘备份，核对未结租约与墓碑。
+3. 将验收通过的完整提交纳入 `STABLE_RELEASES`，逐个验证。旧基线退出后才启用新写法，删除无用兼容分支并更新本文。禁止跳过准入或清空状态。
 4. 双向验收切流、恢复、前滚与裁剪。安全未证则维持原写法与基线。
 
 ## 双向脏态验收
 
 运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback` [遍历稳定名单](../tests/assembly/test_assembly_dirty_rollback.py)，往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
 
-- **队长续接**。按主工作树规范路径与实例 ID 绑定，改名换键，旧会话不自动迁移。关联工作树与大小写别名共用主键。跨版续接同一会话和队长，同契约版本拒绝重复首发、会话或层级冲突。
+- **队长续接**。主工作树规范路径与实例 ID 定键，关联树与大小写别名共用，改名不迁移。跨版续接原会话和队长，同契约版本拒绝重复首发、会话或层级冲突。
 - **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类合成键及 `.keys-v2` 索引。
 - **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。重放 `merge-main` 墓碑并干跑 `bbx gc`。回放钩子仅新增一条响应，核验 `.keys-v2` 与日账本一致。
-- **HEAD 接回**。两版均只写合成幂等键，前滚后重放仍命中原回执。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。
+- **HEAD 接回**。两版只写合成幂等键，重放命中原回执。核对保留快照，干跑识别孤儿引用，回收后核对删除结果与永久证据。

@@ -21,7 +21,7 @@ from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR, WORK
 from . import _delegations, _journals, _landing, _snapshots, _git as g
 from . import _legacy_jj_gc as jj, _lease_state as leases, _records
 from ._spec import latest, pending_rebase
-from ._state import State, directory, read_json, scan, sync_directory, write_json
+from ._state import State, directory, pending_landing, read_json, scan, sync_directory, write_json
 
 
 def _dirs(root, pattern="*"):
@@ -247,7 +247,7 @@ def _imported_heads(item):
 def _batch(repo, state, run, fence, out, eligible, merge, apply, owners, *, primary_graph=None, owned=True):
     rid = parse_run_id(run["run_id"])
     identity = run["instance_id"]
-    stable = eligible and not run["pending_landing"] and all(map(_stable, run["slices"].values()))
+    stable = eligible and pending_landing(run) is None and all(map(_stable, run["slices"].values()))
     merged_run = merge is not None and rid in merge["run_ids"]
     clean = _inspect_batch(repo, state, run, fence, out, stable, merge, apply and owned, primary_graph)
     if clean is None:

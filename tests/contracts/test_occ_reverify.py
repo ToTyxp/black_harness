@@ -9,6 +9,40 @@ from vocab import BbxError
 
 
 class OccReverifyExam(OccTestBase):
+    def test_session_and_candidate_skip_failed_reverify_but_require_worker_pins(self):
+        calls = []
+
+        def worker(request):
+            calls.append(request.session_id)
+            return complete(request, session_id="thread")
+
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "one")
+        first = engine.run_slice(self.repo, "batch", "one")
+        engine.reverify_slice(self.repo, "batch", "one")
+        state = self.repo_state
+        run = state.run("batch")
+        original, rejected = run["slices"]["one"]["rounds"]
+        rejected.update(ok=False, fence_ok=False, reason="GIT_FENCE_DENY")
+        del rejected["dynamic_read_pins"], rejected["runner_authority"]
+        pins = original.pop("dynamic_read_pins")
+        state.save_run(run)
+        with self.assertRaises(BbxError) as denied:
+            engine.reverify_slice(self.repo, "batch", "one")
+        self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        original["dynamic_read_pins"] = pins
+        state.save_run(run)
+        verified = engine.reverify_slice(self.repo, "batch", "one")
+        self.assertEqual(verified["pinned_oid"], first["pinned_oid"])
+        self.assertEqual(verified["dynamic_read_pins"], pins)
+        self.assertEqual(calls, [None])
+        state.save_run(run)
+        engine.update_spec(self.repo, "batch", "one", patch={"context_refs": []})
+        resumed = engine.run_slice(self.repo, "batch", "one", continue_turn=True)
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertEqual(resumed["dynamic_read_pins"], pins)
+        self.assertEqual(calls, [None, "thread"])
+
     def test_only_retirement_accepts_a_three_line_legacy_export(self):
         engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "one")

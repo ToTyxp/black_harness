@@ -64,7 +64,7 @@ class OccDeliveryMergeExam(OccTestBase):
         self.run_and_stage(engine, "recover")
         with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             engine.land_batch(self.repo, "batch")
-        pending = engine.status(self.repo, "batch")["run"]["pending_landing"]
+        pending = engine.status(self.repo, "batch")["run"]["pending_f3_landing"]
         resumed = engine.land_batch(self.repo, "batch")
         self.assertEqual(resumed["landed_oid"], pending["landed_oid"])
         self.approve_delivery(engine)
@@ -92,7 +92,7 @@ class OccDeliveryMergeExam(OccTestBase):
             engine.land_batch(self.repo, "batch")
         self.assertEqual(err.exception.code, "BATCH_CONFLICT")
         self.assertEqual(command(Path(run["child_wt"]), "rev-parse", "HEAD").stdout.strip(), self.base)
-        self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_landing"])
+        self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_f3_landing"])
 
     def test_recovered_reader_rejects_pin_changed_by_prior_slice_in_same_batch(self):
         dependency = "src/writer.txt"
@@ -123,7 +123,7 @@ class OccDeliveryMergeExam(OccTestBase):
             engine.land_batch(self.repo, run_id)
         self.assertEqual(err.exception.code, "API_PIN_DRIFT")
         self.assertEqual(_git.head(child), before)
-        self.assertIsNone(engine.status(self.repo, run_id)["run"]["pending_landing"])
+        self.assertIsNone(engine.status(self.repo, run_id)["run"]["pending_f3_landing"])
 
     def prepare_shared_batch(self, *, write_skew):
         lines = [f"base {index}\n".encode() for index in range(40)]
@@ -174,7 +174,7 @@ class OccDeliveryMergeExam(OccTestBase):
             self.assertEqual(err.exception.code, "SHARED_MERGE_VERIFY_FAILED")
             self.assertEqual(checked, [{"s1", "s2", "s3", "s4"}])
             self.assertEqual(_git.head(child), run["base_sha"])
-            self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_landing"])
+            self.assertIsNone(engine.status(self.repo, "batch")["run"]["pending_f3_landing"])
 
             checked.clear()
             receipt = engine.land_batch(self.repo, "batch", handoff=True)

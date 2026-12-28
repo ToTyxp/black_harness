@@ -11,6 +11,7 @@ from contracts.primitives.path_rules import compile_scope, fold, scope_patterns
 from vocab import HEADS_PREFIX, BbxError, parse_slice_id
 
 from . import _git as g
+from ._state import pending_landing
 from .hooks.rules import check_path
 
 
@@ -102,7 +103,7 @@ def item_for(run, sid):
 
 
 def _require_run_open(run, *, phase):
-    if run["landed"] is not None or run["pending_landing"] is not None or run.get("merged_verified_sha"):
+    if run["landed"] is not None or pending_landing(run) is not None or run.get("merged_verified_sha"):
         raise BbxError(phase, "RUN_CLOSED", run["run_id"])
 
 

@@ -214,7 +214,7 @@ class OccWorkRetryExam(OccTestBase):
                 if not retry:
                     return TurnResult(False, 75, reason="TURN_INTERRUPTED")
                 state = engine.status(self.repo, "retry")["run"]
-                self.assertIsNone(state["pending_landing"])
+                self.assertIsNone(state["pending_f3_landing"])
                 if interruption != "dirty":
                     self.assertEqual(state["partial_landed"]["slice_heads"]["ready"], first_oid)
             return complete(request, assumptions=(sid,))
@@ -239,7 +239,9 @@ class OccWorkRetryExam(OccTestBase):
         elif interruption == "crash":
             with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
                 engine.land_batch(self.repo, "retry", handoff=True)
-            pending = engine.status(self.repo, "retry")["run"]["pending_landing"]
+            journal = engine.status(self.repo, "retry")["run"]
+            self.assertIsNone(journal["pending_landing"])
+            pending = journal["pending_f3_landing"]
             self.assertTrue(pending["partial"])
             self.assertEqual(_git.head(child), self.base)
             self.assertEqual((child / "src/ready.txt").read_text(), "ready\n")

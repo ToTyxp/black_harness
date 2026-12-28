@@ -106,6 +106,7 @@ function verification(row, item, bound, landing) {
 }
 
 function summarizeRun(run, updated, turns) {
+  if (run.pending_landing != null && run.pending_f3_landing != null) throw new QueryError('INVALID_RUN');
   const slices = [], worker_rounds = [], leases = [];
   const landing = run.landed ?? run.partial_landed;
   const committed = new Set(Object.keys(landing?.slice_heads ?? {}));

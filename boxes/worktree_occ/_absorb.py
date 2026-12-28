@@ -7,6 +7,7 @@ from vocab import BbxError
 
 from . import _candidate_tree, _landing, _snapshots, _git as g, _lease_state as leases, _records, _verify
 from ._spec import latest
+from ._state import pending_landing
 from ._status import wait_receipt
 
 
@@ -65,7 +66,7 @@ def _finish(repo, state, run, row, prepared):
 
 def _recover_landing(repo, state, run, row):
     """Resolve the WAL before applying today's branch contract to any new publication."""
-    pending = run["pending_landing"]
+    pending = pending_landing(run)
     if pending.get("lease_id") != row["lease_id"]:
         raise BbxError("lease", "LANDING_PENDING", run["run_id"])
     attempt = latest(run["slices"][row["slice_id"]])
@@ -86,7 +87,7 @@ def _absorb(repo, state, lease):
         run, item, row = _load(state, run_id, sid, key)
         if leases.projected(row) != lease:
             raise BbxError("lease", "LEASE_MISMATCH", sid)
-        if run["pending_landing"] and (completed := _recover_landing(repo, state, run, row)):
+        if pending_landing(run) and (completed := _recover_landing(repo, state, run, row)):
             return completed
         validation = _validate(repo, state, run, item, row)
         if validation is None:
@@ -105,7 +106,7 @@ def _absorb(repo, state, lease):
         current, draft, owned = _load(state, run_id, sid, key)
         # A host may finish unwinding during verification without changing the candidate.
         expected = {**item, "host_released": True} if draft.get("host_released") else item
-        if (draft != expected or current["pending_landing"] or current["partial_landed"] != run["partial_landed"]
+        if (draft != expected or pending_landing(current) or current["partial_landed"] != run["partial_landed"]
                 or current["target_ref"] != run["target_ref"] or current["landed"]):
             raise BbxError("lease", "LEASE_MISMATCH", sid)
         checked = _validate(repo, state, current, draft, owned)
@@ -154,10 +155,7 @@ def _absorb(repo, state, lease):
             return wait_receipt(current, leases.projected(owned))
 
         def record():
-            _landing._clear_prepared(repo, current)
-            current.update(pending_landing=prepared, prepared_oid=merged)
-            leases.save_run(state, current)
-            g.publish_ref(repo, _landing.prepared_ref(current), merged)
+            _landing.record_landing(repo, state, current, prepared)
 
         g.advance(repo, run["target_ref"], tip, merged, verify=((ref, source),), require_checkout=True,
                   record=record)

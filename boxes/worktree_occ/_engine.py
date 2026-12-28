@@ -131,7 +131,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             "contract_version": snapshot.contract_version,
             "branch_contract": _snapshots.stored_contract(snapshot.contract),
             "child_wt": child_wt, "planned_slices": list(manifest), "manifest": manifest, "slices": {},
-            "pending_landing": None, "landed": None, "partial_landed": None,
+            "pending_landing": None, "pending_f3_landing": None, "landed": None, "partial_landed": None,
         }
         if delegation:
             run["delegation_generation"] = delegation.generation

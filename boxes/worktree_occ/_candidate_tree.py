@@ -202,6 +202,22 @@ def owner(item, attempt):
     return original
 
 
+def reuse(item, attempt):
+    """Reuse the audited worker receipt, including any extra reads from a blocked turn."""
+    for row in reversed(item["rounds"]):
+        if (row["dispatch_kind"] == "worker" and row.get("fence_ok")
+                and row.get("pinned_oid") == item["head_sha"] and row["base_sha"] == attempt["base_sha"]
+                and row.get("candidate_round_id")):
+            original = owner(item, row)
+            inherit_pins(attempt, original)
+            if row is not original:
+                inherit_pins(attempt, row)
+            attempt.update(pinned_oid=original["pinned_oid"], candidate_round_id=original["round_id"])
+            return
+    if attempt["dispatch_kind"] == "reverify":
+        raise BbxError("reverify", "NO_COMPLETED_CANDIDATE")
+
+
 def check_origin(repo, run, item, attempt, *, legacy=False):
     """Prove ownership even for a retired format that cannot be published."""
     base, tip = attempt["base_sha"], attempt["pinned_oid"]

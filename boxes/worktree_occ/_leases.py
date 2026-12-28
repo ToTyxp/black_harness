@@ -18,7 +18,7 @@ from . import _budget, _journals, _landing, _snapshots, _lease_state as leases
 from ._status import wait_receipt
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
-from ._state import read_json
+from ._state import pending_landing, read_json
 from . import _records
 from ._rounds import RoundRequest, _stop_attempt, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
@@ -264,7 +264,7 @@ def _pending_leases(state, target, instance_id, wanted):
             unreported = row["state"] == "ESCALATED" and not item.get("reported")
             if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
                 lease = leases.projected(row)
-                if (run["pending_landing"] or {}).get("lease_id") == row["lease_id"]:
+                if (pending_landing(run) or {}).get("lease_id") == row["lease_id"]:
                     found.insert(0, lease)
                 else:
                     found.append(lease)
@@ -395,7 +395,7 @@ class LeaseKernel(WorkerCamp):
         run_id, sid = _locate(state, lease_id, target)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, lease_id)
-            if (run["pending_landing"] or {}).get("lease_id") == lease_id:
+            if (pending_landing(run) or {}).get("lease_id") == lease_id:
                 if completed := _recover_landing(repo, state, run, row):
                     return completed
             if row["state"] not in OPEN_LEASE_STATES:

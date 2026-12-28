@@ -12,6 +12,7 @@ from . import _context_pack, _edits, _git as g, _lease_state as leases, _records
 from ._candidate_tree import audit, changes, check_tree
 from ._stage import check_pins, check_protection
 from ._spec import staged_round
+from ._state import pending_landing
 from .hooks.rules import check_changes
 from ._snapshots import load_branch_snapshot, registered_child
 
@@ -48,7 +49,7 @@ def _path_group(used, paths):
 
 
 def _text_conflicts(repo, raw, parent, tip, commit, manifest):
-    """Accept only content conflicts at unchanged regular-file paths."""
+    """Resolution requires an unchanged regular-file path and a nonempty target anchor."""
     stages = {}
     for row in raw.split(b"\0")[1:]:
         if not row:
@@ -69,7 +70,7 @@ def _text_conflicts(repo, raw, parent, tip, commit, manifest):
         conflict = {"path": path}
         for side, entry in zip(("base", "target", "candidate"), entries):
             text = _context_pack.text_blob(repo, entry) if entry else ""
-            if text is None:
+            if text is None or (side == "target" and not text):
                 raise BbxError("rebase", "REBASE_NON_TEXT_CONFLICT", path)
             conflict[side] = text
         conflicts.append(conflict)
@@ -280,9 +281,24 @@ def _clear_prepared(repo, run):
         g.git(repo, "update-ref", "--no-deref", "-d", ref, oid)
 
 
+def record_landing(repo, state, run, prepared):
+    if pending_landing(run) is not None:
+        raise BbxError("lease", "LANDING_PENDING", run["run_id"])
+    _clear_prepared(repo, run)
+    # Stable wait/abort reconcile a submitted lease. Stable land-batch can instead
+    # publish a pending_landing directly, so batch journals must stay invisible to it.
+    if "lease_id" in prepared:
+        run["pending_landing"] = prepared
+    else:
+        run["pending_f3_landing"] = prepared
+    run["prepared_oid"] = prepared["landed_oid"]
+    leases.save_run(state, run)
+    g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
+
+
 def reconcile_landing(repo, state, run):
     """Return true for a published WAL entry. Cancel only a provably unpublished checkout."""
-    pending = run["pending_landing"]
+    pending = pending_landing(run)
     target, landed = run["target_ref"], pending["landed_oid"]
     prior = (run.get("partial_landed") or {}).get("landed_oid")
     anchor = g.ref_oid(repo, prepared_ref(run))
@@ -306,11 +322,15 @@ def reconcile_landing(repo, state, run):
     if published:
         return True
     _clear_prepared(repo, run)
-    run["pending_landing"] = None
-    run.pop("prepared_oid")
+    _settle_journal(state, run)
+    return False
+
+
+def _settle_journal(state, run):
+    run.update(pending_landing=None, pending_f3_landing=None)
+    run.pop("prepared_oid", None)
     run.pop("publication_leases", None)
     leases.save_run(state, run)
-    return False
 
 
 def _finish_landing(repo, state, run, prepared):
@@ -318,10 +338,7 @@ def _finish_landing(repo, state, run, prepared):
         run["partial_landed"] = prepared
     else:
         run.update(landed=prepared, partial_landed=None)
-    run["pending_landing"] = None
-    run.pop("prepared_oid", None)
-    run.pop("publication_leases", None)
-    leases.save_run(state, run)
+    _settle_journal(state, run)
     _clear_prepared(repo, run)
 
 
@@ -347,7 +364,7 @@ def land(repo, state, run_id, *, handoff=False):
             leases.check_publication(state, run)
             target = run["target_ref"]
             snapshot = _check_instance(state, target, run["instance_id"])
-            if pending := run["pending_landing"]:
+            if pending := pending_landing(run):
                 handoff = pending.get("mode") == "handoff"
                 if reconcile_landing(repo, state, run):
                     _finish_landing(repo, state, run, pending)
@@ -362,12 +379,9 @@ def land(repo, state, run_id, *, handoff=False):
         _check_landing_protection(repo, run, prepared, protect)
 
         def record():
-            _clear_prepared(repo, run)
             run["publication_leases"] = [asdict(row) for sid, row in reservations.items()
                                          if sid in prepared["slice_heads"]]
-            run.update(pending_landing=prepared, prepared_oid=prepared["landed_oid"])
-            leases.save_run(state, run)
-            g.publish_ref(repo, prepared_ref(run), prepared["landed_oid"])
+            record_landing(repo, state, run, prepared)
 
         try:
             with state.policy_lock(), state.run_lock(run_id):
