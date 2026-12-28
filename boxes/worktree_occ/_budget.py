@@ -98,40 +98,49 @@ def preflight(events, repo, key):
 
 def prepare(item, attempt, budget):
     attempt.update(generation=item["generation"], attempt_no=item["attempts_used"] + 1,
-                   budget=asdict(budget), attempt_state="pending", attempt_states={})
+                   budget=asdict(budget), attempt_state="pending", attempt_states={}, context_attempt_states={})
 
 
 def context_id(base, number):
     return f"{base}:ctx{number}"
 
 
+def all_attempt_states(attempt):
+    """Read every authorization, including continuations outside the logical budget."""
+    return attempt.get("attempt_states", {}) | attempt.get("context_attempt_states", {})
+
+
+def set_attempt_state(attempt, key, value):
+    states = attempt["attempt_states"]
+    if key not in states:
+        states = attempt["context_attempt_states"]
+    states[key] = value
+
+
 def authorizations(attempt):
     """Recover dispatch order independently of snapshot key sorting."""
     base = attempt["budget"]["attempt_id"]
     count = attempt.get("context_rounds", 0)
-    tiers = len(attempt["attempt_states"]) - count
+    tiers = len(attempt["attempt_states"])
     return ([next_attempt_id(base, i) for i in range(tiers)]
             + [context_id(base, i + 1) for i in range(count)])
 
 
 def charged(attempt):
-    states = attempt["attempt_states"]
-    return sum(value != "unused" for key, value in states.items()
-               if not key.startswith(attempt["budget"]["attempt_id"] + ":ctx"))
+    return sum(value != "unused" for value in attempt["attempt_states"].values())
 
 
 def update_usage(item, attempt):
     """Recompute from the round's starting balance so repeated saves are idempotent."""
     if attempt["dispatch_kind"] != "worker":
         return
-    states = attempt["attempt_states"]
     used = charged(attempt)
     item["attempts_used"] = attempt["attempt_no"] - 1 + used
     if "turn" in attempt:
         # Interrupted authorizations without a final report remain charged.
-        for key, value in states.items():
+        for key, value in all_attempt_states(attempt).items():
             if value == "authorized":
-                states[key] = "unknown"
+                set_attempt_state(attempt, key, "unknown")
         attempt["attempt_state"] = "consumed" if used else "rejected"
     elif used:
         attempt["attempt_state"] = "reserved"

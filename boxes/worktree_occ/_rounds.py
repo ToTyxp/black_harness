@@ -227,7 +227,7 @@ class SliceRounds:
         if row["state"] == "started" and row.get("owner_pid") == os.getpid():
             row.pop("owner_pid")
             if item.get("lease", {}).get("state") == "ACTIVE" and "reservation" not in item:
-                if "turn" not in row and row.get("attempt_states"):
+                if "turn" not in row and _budget.all_attempt_states(row):
                     leases.transition(item["lease"], "UNKNOWN", "ROUND_INTERRUPTED")
                 else:
                     del item["lease"]
@@ -286,7 +286,7 @@ class SliceRounds:
             # The reporting turn is already parked with its peers. Only its loss evidence may settle.
             lost = finished and _pool_lost(attempt["turn"])
             row = leases.require_owner(run, item, attempt["lease_id"], "UNKNOWN" if lost else "ACTIVE")
-            if len(attempt.get("attempt_states", {})) > len(previous.get("attempt_states", {})) > 0:
+            if len(_budget.all_attempt_states(attempt)) > len(_budget.all_attempt_states(previous)) > 0:
                 if prior_turn is not None and (
                         not row["pool_instance_id"] or not row["turn_id"]
                         or row["thread_id"] != prior_turn.session_id

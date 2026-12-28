@@ -51,28 +51,40 @@ def _check_source(run, item, oid):
     return attempt
 
 
-def _is_pending_export(item, row):
-    return (row.get("generation") == item["generation"] and row["base_sha"] == pending_rebase(item)["target_tip"]
+def matches_rebase_spec(pending, row):
+    return (row["spec_version"] == pending.get("spec_version")
+            and leases.digest(row["spec"]) == pending.get("spec_sha256"))
+
+
+def _is_pending_export(item, row, *, retiring=False):
+    pending = pending_rebase(item)
+    return ("old_staged_oid" in pending and row.get("generation") == pending.get("generation")
+            and matches_rebase_spec(pending, row)
+            and row["base_sha"] == pending["target_tip"]
             and row["expected_head_sha"] == row["base_sha"]
             and row.get("candidate_round_id") == row["round_id"] and row["dispatch_kind"] == "worker"
             and row["turn"]["ok"] and row["turn"]["worker_state"] == "completed"
-            and row["spec_version"] == item["spec_version"] and row["spec"] == item["spec"])
+            and (retiring or row["generation"] == item["generation"]
+                 and row["spec_version"] == item["spec_version"] and row["spec"] == item["spec"]))
 
 
-def pending_export(repo, run, item):
+def pending_export(repo, run, item, *, retiring=False):
     """A later interrupted replay need not have reached export itself."""
     sid = item["slice_id"]
     imported = g.ref_oid(repo, g.imported_ref(run["run_id"], sid))
-    if imported == item["head_sha"]:
-        return None
     pending = pending_rebase(item)
+    if imported == (pending["old_head_sha"] if pending else item["head_sha"]):
+        return None
     if pending and imported:
         for row in reversed(item["rounds"]):
-            if row.get("pinned_oid") == imported and _is_pending_export(item, row):
-                candidate.audit(repo, run, item, row)
+            if row.get("pinned_oid") == imported and _is_pending_export(item, row, retiring=retiring):
+                if retiring:
+                    candidate.audit_rebase_retirement(repo, run, item, row)
+                else:
+                    candidate.audit(repo, run, item, row)
                 return row
     # A fresh slice can still have an imported ref retained by a previous recast.
-    if pending and item["head_sha"] == pending["old_base_sha"]:
+    if pending and pending["old_head_sha"] == pending["old_base_sha"]:
         return None
     raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
 
@@ -101,7 +113,7 @@ def recast_source(repo, run, item):
     retiring = bool(item["pending_recast"] or rebase)
     oid = checked_stage(repo, run, item, retiring=retiring)
     attempt = _check_source(run, item, oid) if oid else None
-    imported = pending_export(repo, run, item) if oid or rebase else None
+    imported = pending_export(repo, run, item, retiring=True) if oid or rebase else None
     if attempt:
         candidate.audit_retirement(repo, run, item, attempt)
     return oid, imported and imported["pinned_oid"]

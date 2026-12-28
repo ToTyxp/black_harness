@@ -16,7 +16,7 @@ from assembly.container import build_runtime
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
-from boxes.worktree_occ import _candidate_tree, _legacy_jj_gc
+from boxes.worktree_occ import _candidate_tree, _git, _legacy_jj_gc, _verify
 from contracts.policies.model_policy import get_worker_context_policy
 from contracts.primitives.batch_edits import ContextRead
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT, SliceScope, SliceSpec
@@ -754,6 +754,105 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertIsNone(after["pending_f3_landing"])
         self.assertNotIn("publication_leases", after)
         self.assertEqual(after["slices"]["one"]["attempts_used"], item["attempts_used"])
+
+    def interrupted_batch(self, **fields):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        branch = "feat/interrupted"
+        self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true", "--max-attempts", "2")
+        run = self.runtime.occ.batch_init(self.repo, branch=branch, run_id="batch", slices=[dict(
+            slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true", **fields)])["run"]
+        return current, Path(run["child_wt"])
+
+    def test_stable_reverify_charges_interrupted_context_export_once(self):
+        current, _ = self.interrupted_batch()
+        stable, = STABLE_RELEASES
+        occ = self.runtime.occ
+        args = self.repo, "batch", "one"
+
+        def worker(request, *, request_id):
+            key = request.budget.attempt_id
+            binding = PoolBinding("pool", "thread", key, request.lease_id, request.generation)
+            request.on_pool_binding(binding)
+            request.confirm_start(key)
+            record_stop(self.cfg_dir, request_id, key, binding)
+            if request.session_id:
+                return complete(request, "one", session_id="thread")
+            return TurnResult(True, 0, worker_state="need_context", session_id="thread",
+                              reads=(ContextRead("README.md", 1, 1),))
+
+        with (patch.object(self.runtime.runner, "run_turn", worker),
+              patch.object(_verify, "verify", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt)):
+            occ.run_slice(*args)
+        before = occ.status(self.repo, "batch")["run"]["slices"]["one"]
+        attempt, = before["rounds"]
+        parent = attempt["budget"]["attempt_id"]
+        self.assertEqual((attempt["state"], before["attempts_used"]), ("started", 1))
+        self.assertEqual(attempt["attempt_states"], {parent: "started"})
+        self.assertEqual(attempt["context_attempt_states"], {parent + ":ctx1": "started"})
+        self.assertNotIn("lease", before)
+        self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
+        self.publish("--rollback", stable)
+        denied = self.cli("reverify", "batch", "one", error=True)
+        self.assertEqual(denied["code"], "NO_COMPLETED_CANDIDATE")
+        recovered = self.cli("status", "batch")["run"]["slices"]["one"]
+        row, = recovered["rounds"]
+        self.assertEqual(row["recovery_error"]["code"], "GIT_FENCE_DENY")
+        self.assertEqual(recovered["attempts_used"], 1)
+        for field in ("attempt_states", "context_attempt_states", "prior_turn_ids", "pinned_oid"):
+            self.assertEqual(row[field], attempt[field])
+        self.publish("--target-sha", current)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request, **kw: complete(request, "one")):
+            result = occ.run_slice(*args, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(result["attempt_no"], 2)
+        self.assertEqual(occ.status(self.repo, "batch")["run"]["slices"]["one"]["attempts_used"], 2)
+
+    def test_stable_verify_patch_allows_withdrawing_interrupted_rebase_export(self):
+        edits = [dict(op="create", path="one", new="initial")]
+        current, child = self.interrupted_batch(edits=edits)
+        stable, = STABLE_RELEASES
+        occ = self.runtime.occ
+        args = self.repo, "batch", "one"
+        first = occ.run_slice(*args)
+        change(child, "README.md", "advance")
+        with patch.object(_verify, "verify", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            occ.run_slice(*args, rebase_target=True)
+        before = occ.status(self.repo, "batch")["run"]["slices"]["one"]
+        pending = before["pending_f3_rebase"]
+        exported = before["rounds"][-1]
+        self.assertIsNone(before["staged_oid"])
+        self.assertEqual(before["head_sha"], first["pinned_oid"])
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), exported["pinned_oid"])
+        self.assertNotEqual(exported["pinned_oid"], first["pinned_oid"])
+        for key in ("generation", "spec_version"):
+            self.assertEqual(pending[key], exported[key])
+        self.publish("--rollback", stable)
+        updated = self.cli("update-spec", "batch", "one", "--patch", json.dumps({"verify_cmd": "test -f one"}))
+        self.assertNotIn("edits", updated["spec"])
+        self.assertGreater(updated["spec_version"], pending["spec_version"])
+        self.publish("--target-sha", current)
+        self.assertEqual(self.cli("run", "batch", "one", "--continue", error=True)["code"], "SPEC_INCOMPLETE")
+        reset = self.cli("recast", "batch", "one")
+        self.assertEqual(reset["abandoned_imported_oid"], exported["pinned_oid"])
+        self.assertEqual(reset["abandoned_rebase"], pending)
+        after = self.cli("status", "batch")["run"]["slices"]["one"]
+        self.assertIsNone(after["pending_f3_rebase"])
+        self.assertEqual(after["head_sha"], before["base_sha"])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertEqual(after["rounds"], [before["rounds"][0], dict(
+            exported, state="finished", ok=False, reason="SLICE_RECAST")])
+        occ.update_spec(*args, patch={"edits": [dict(op="create", path="one", new="replacement")]})
+        self.assertEqual(self.cli("reverify", "batch", "one", error=True)["code"], "NO_COMPLETED_CANDIDATE")
+        rebuilt = occ.run_slice(*args, auto_stage=True)
+        self.assertNotEqual(rebuilt["staged_oid"], exported["pinned_oid"])
+        self.assertEqual(git(self.repo, "show", rebuilt["staged_oid"] + ":one").stdout, "replacement")
 
     def test_stable_verify_patch_requires_restoring_inline_edits_before_dispatch(self):
         if not (REPO_ROOT / ".git").exists():

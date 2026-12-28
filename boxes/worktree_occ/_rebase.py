@@ -4,7 +4,7 @@ from pathlib import Path
 
 from vocab import BbxError, parse_commit_oid
 
-from . import _candidate_tree as candidate, _git as g, _landing, _stage
+from . import _candidate_tree as candidate, _git as g, _landing, _lease_state as leases, _stage
 from ._spec import pending_rebase, slice_base
 
 
@@ -47,18 +47,36 @@ def _require_advance(base, target):
         raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
 
 
+def _matches_source(item, pending, discard):
+    if "old_staged_oid" not in pending:
+        return pending["old_head_sha"] == item["head_sha"]
+    generation, version = pending.get("generation"), pending.get("spec_version")
+    if (type(generation) is not int or type(version) is not int or generation < 2 or version < 1
+            or pending["old_staged_oid"] != (item["staged_oid"] or item["pending_stage"])):
+        return False
+    if not _stage.matches_rebase_spec(pending, item) and not (discard and version < item["spec_version"]):
+        return False
+    if generation == item["generation"]:
+        return pending["old_head_sha"] == item["head_sha"]
+    # A stable recast resets HEAD and advances the generation without closing this journal.
+    count = item["generation"] - generation
+    history = item.get("recasts", ())
+    return (discard and not pending["old_staged_oid"] and 0 < count <= len(history)
+            and item["head_sha"] == pending["old_base_sha"]
+            and history[-count]["previous_head_sha"] == pending["old_head_sha"]
+            and item.get("recast_after_round_id") in {
+                row["round_id"] for row in item["rounds"] if row.get("generation") == generation})
+
+
 def validate_pending(repo, run, item, *, discard=False):
     pending = pending_rebase(item)
     sid = item["slice_id"]
     base = slice_base(run, item)
     target = parse_commit_oid(pending["target_tip"], phase="rebase")
-    if (pending["old_base_sha"] != base or pending["old_head_sha"] != item["head_sha"]
+    if (pending["old_base_sha"] != base or not _matches_source(item, pending, discard)
             or target == base or not g.ancestor(repo, base, target)):
         raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
-    if "old_staged_oid" in pending:
-        if pending["old_staged_oid"] != (item["staged_oid"] or item["pending_stage"]):
-            raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
-    else:
+    if "old_staged_oid" not in pending:
         # The stable writer journals before removing its staged ref and moving the draft.
         archive = Path(item["wt_real"]).parent / f".recast-{sid}-g{item['generation']}"
         if (not discard or pending["archive"] != str(archive) or archive.is_symlink()
@@ -84,9 +102,10 @@ def prepare(repo, run, item, snapshot):
             raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
         _require_advance(base, target)
         staged = _stage.checked_stage(repo, run, item)
-        item["pending_f3_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
-                                         old_staged_oid=staged)
         item["generation"] += 1
+        item["pending_f3_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
+                                         old_staged_oid=staged, generation=item["generation"],
+                                         spec_version=item["spec_version"], spec_sha256=leases.digest(item["spec"]))
     return _replay(repo, run, item, target, base, source, protect)
 
 

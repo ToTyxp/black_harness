@@ -87,6 +87,7 @@ def rollback_attempt(config, state, locator):
     # In that window the snapshot still binds the parent turn.
     if (attempt != latest(item) or attempt["generation"] != row["generation"]
             or not attempt.get("attempt_states") or attempt["budget"]["attempt_id"] != row["attempt_id"]
+            or len(attempt.get("context_attempt_states", {})) != attempt.get("context_rounds", 0)
             or not attempt.get("context_rounds") and not all(
                 row[field] for field in ("pool_instance_id", "thread_id", "turn_id"))):
         raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")

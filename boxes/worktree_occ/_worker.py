@@ -72,7 +72,7 @@ def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, prev
     def save():
         with state.slice_transaction(run["run_id"], item["slice_id"]):
             if number:
-                attempt["attempt_states"].update(reservation["attempt_states"])
+                attempt["context_attempt_states"].update(reservation["attempt_states"])
                 attempt["context_rounds"] = number
             rounds._save(state, run["run_id"], item["slice_id"], attempt, finished=False, prior_turn=previous)
 
@@ -130,7 +130,7 @@ def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, prev
         turn = replace(turn, pool_instance_id=bound.pool_instance_id, turn_id=bound.turn_id)
     result = quota.settle(turn)
     if number:
-        attempt["attempt_states"].update(quota.states)
+        attempt["context_attempt_states"].update(quota.states)
     return result
 
 

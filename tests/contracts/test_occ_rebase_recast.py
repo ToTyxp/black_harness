@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _budget, _candidate_tree, _git
+from boxes.worktree_occ import _budget, _candidate_tree, _git, _verify
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
@@ -18,6 +18,27 @@ from vocab import BbxError
 
 
 class OccRecastExam(OccTestBase):
+    def test_divergent_renames_of_one_source_reject_rebase_without_dispatch(self):
+        (self.repo / "src/input").write_text("shared content\n")
+        commit_paths(self.repo, "Input", "src/input")
+        worker = Mock(side_effect=self.unexpected_worker)
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "one")
+        args = self.repo, "batch", "one"
+        engine.update_spec(*args, patch={"edits": [dict(op="rename", from_path="src/input", path="src/mine")]})
+        staged = self.run_and_stage(engine, "one")
+        child = Path(run["child_wt"])
+        (child / "src/input").rename(child / "src/theirs")
+        commit_paths(child, "Upstream rename", "src")
+        before = self.repo_state.run("batch")["slices"]["one"]
+        with self.assertRaises(BbxError) as conflict:
+            engine.run_slice(*args, rebase_target=True)
+        self.assertEqual(conflict.exception.code, "REBASE_NON_TEXT_CONFLICT")
+        worker.assert_not_called()
+        self.assertEqual(before["attempts_used"], 0)
+        self.assertEqual(self.repo_state.run("batch")["slices"]["one"], before)
+        self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
+
     def test_mixed_replay_rechecks_clean_rename_before_resolving_text_conflict(self):
         (self.repo / "src/input").write_text("input")
         (self.repo / "src/shared").write_text("shared")
@@ -363,7 +384,8 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         state = self.repo_state
         run = state.run("batch")
         original = run["slices"]["one"]["rounds"][1]
-        for changes in (dict(generation=3), dict(base_sha=self.base), dict(candidate_round_id="r1")):
+        for changes in (dict(generation=3), dict(base_sha=self.base), dict(candidate_round_id="r1"),
+                        dict(spec_version=0), dict(spec=dict(original["spec"], intent="different"))):
             with self.subTest(changes=changes), patch.dict(original, changes):
                 state.save_run(run)
                 with self.assertRaises(BbxError) as denied:
@@ -379,6 +401,47 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), resolved["pinned_oid"])
         self.assertEqual(state.run("batch")["slices"]["one"]["attempts_used"], 2)
         engine.settle_context_leases(self.unexpected_worker)
+
+    def test_stable_recast_advances_generation_without_authorizing_reuse(self):
+        worker = Mock(side_effect=self.edit_worker)
+        engine = WorktreeOccEngine(worker)
+        run = self.init(engine, "one")
+        args = self.repo, "batch", "one"
+        first = engine.run_slice(*args)
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+        with patch.object(_verify, "verify", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(*args, rebase_target=True)
+        state = self.repo_state
+        snapshot = state.run("batch")
+        item = snapshot["slices"]["one"]
+        exported = item["rounds"][-1]
+        pending = item["pending_f3_rebase"]
+        # The stable writer closes the round and resets HEAD, preserving the unknown journal.
+        exported.update(state="finished", ok=False, reason="SLICE_RECAST")
+        item.update(generation=item["generation"] + 1, head_sha=item["base_sha"], session_id=None,
+                    recast_after_round_id=exported["round_id"],
+                    recasts=[dict(previous_head_sha=first["pinned_oid"], previous_head_source="ledger")])
+        state.save_run(snapshot)
+        with self.assertRaises(BbxError) as stale:
+            engine.run_slice(*args, rebase_target=True)
+        self.assertEqual(stale.exception.code, "REBASE_INTERRUPTED")
+        for record, change, code in (
+                (item["recasts"][0], dict(previous_head_sha=self.base), "REBASE_INTERRUPTED"),
+                (exported, dict(candidate_delta={}), "GIT_FENCE_DENY")):
+            with patch.dict(record, change):
+                state.save_run(snapshot)
+                with self.assertRaises(BbxError) as denied:
+                    engine.recast_slice(*args)
+                self.assertEqual(denied.exception.code, code)
+                self.assertEqual(state.run("batch"), snapshot)
+        state.save_run(snapshot)
+        reset = engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_rebase"], pending)
+        self.assertEqual(reset["abandoned_imported_oid"], exported["pinned_oid"])
+        after = state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rounds"], item["rounds"])
+        self.assertEqual(after["attempts_used"], 1)
+        worker.assert_called_once()
 
     def test_unready_escalation_requires_release_and_fence(self):
         fence = Mock()

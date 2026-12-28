@@ -280,10 +280,13 @@ class ContextExam(LeaseKernelBase):
         self.engine.settle_context_leases(self.unexpected_worker)
         self.assertFalse((self.child / "src/one.txt").exists())
 
-    def interrupt_continuation(self):
+    def interrupt_continuation(self, turns=("first", "second")):
+        pending = iter(turns)
+
         def worker(request):
-            binding = self.bind(request, "second" if request.session_id else "first")
-            if request.session_id:
+            turn = next(pending)
+            binding = self.bind(request, turn)
+            if turn == turns[-1]:
                 raise KeyboardInterrupt
             return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead("base.txt", 1, 1),), **binding)
 
@@ -338,6 +341,42 @@ class ContextExam(LeaseKernelBase):
         self.assertFalse(locator.exists())
         self.assertEqual(keys, [ticket.attempt_id + ":ctx1", ticket.attempt_id])
 
+    def test_abort_after_two_reads_requires_the_intermediate_turn_proof(self):
+        ticket, locator = self.interrupt_continuation(("first", "second", "third"))
+        parent = ticket.attempt_id
+        first, second = parent + ":ctx1", parent + ":ctx2"
+        item = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        attempt, = item["rounds"]
+        self.assertEqual(attempt["attempt_states"], {parent: "started"})
+        self.assertEqual(attempt["context_attempt_states"], {first: "started", second: "started"})
+        self.assertEqual(attempt["prior_turn_ids"], {parent: "first", first: "second"})
+        self.assertEqual(item["lease"]["turn_id"], "third")
+        proofs = {second: "third", parent: "first", first: "first"}
+        seen = {}
+
+        def confirm(binding):
+            key = binding["attempt_id"]
+            seen[key] = binding["turn_id"]
+            return StopConfirmation(True, "stopped", "pool", "thread", proofs[key])
+
+        state = self.repo_state
+        snapshot = state.run(ticket.run_id)
+        with patch.dict(snapshot["slices"]["one"]["rounds"][0], context_rounds=1):
+            state.save_run(snapshot)
+            self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases, confirm)
+            self.check_error("LEASE_MISMATCH", self.abort, ticket.lease_id, confirm)
+            self.assertFalse(seen)
+        state.save_run(snapshot)
+        self.assertEqual(self.abort(ticket.lease_id, confirm)["state"], "UNKNOWN")
+        self.assertTrue(locator.exists())
+        proofs[first] = "second"
+        seen.clear()
+        self.engine.settle_context_leases(confirm)
+        self.assertEqual(seen, proofs)
+        self.assertFalse(locator.exists())
+        settled = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        self.assertEqual((settled["lease"]["state"], settled["attempts_used"]), ("ABORTED", 1))
+
     def test_moved_workspace_rebinds_only_a_proven_inflight_continuation(self):
         parent = self.root / "project"
         self.repo = shutil.copytree(self.template, parent / "repo")
@@ -367,7 +406,8 @@ class ContextExam(LeaseKernelBase):
                           return_value=replace(get_worker_context_policy(), max_context_rounds=1)):
             row = self.job(ticket.lease_id)
         self.assertEqual(row["reason"], "CONTEXT_ROUNDS_EXCEEDED")
-        self.assertEqual(len(row["attempt_states"]), 2)
+        self.assertEqual(row["attempt_states"], {ticket.attempt_id: "started"})
+        self.assertEqual(row["context_attempt_states"], {ticket.attempt_id + ":ctx1": "started"})
         self.assertFalse(list((self.engine._config_dir / "context-leases").glob("*.json")))
         self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
 
@@ -419,5 +459,5 @@ class ContextExam(LeaseKernelBase):
         self.assertTrue(self.abort(ticket.lease_id, confirm)["ok"])
         item = self.repo_state.run(ticket.run_id)["slices"]["one"]
         self.assertEqual(item["attempts_used"], 1)
-        self.assertEqual(item["rounds"][0]["attempt_states"],
-                         {ticket.attempt_id: "started", child.attempt_id: "unused"})
+        self.assertEqual(item["rounds"][0]["attempt_states"], {ticket.attempt_id: "started"})
+        self.assertEqual(item["rounds"][0]["context_attempt_states"], {child.attempt_id: "unused"})

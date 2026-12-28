@@ -57,7 +57,8 @@ class AssemblyHandoffTests(_assembly_test_base.AssemblyTestBase):
         original = first["turn"]["session_id"]
         attempt = submitted["tickets"][0]["attempt_id"]
         self.assertEqual((right["attempts_used"], first["context_rounds"]), (1, 1))
-        self.assertEqual(set(first["attempt_states"]), {attempt, f"{attempt}:ctx1"})
+        self.assertEqual(first["attempt_states"], {attempt: "started"})
+        self.assertEqual(first["context_attempt_states"], {f"{attempt}:ctx1": "started"})
         self.assertNotEqual(first["prior_turn_ids"][attempt], first["turn"]["turn_id"])
         self.assertEqual(right["lease"]["read_pins"], [])
         self.assertEqual(first["dynamic_read_pins"], [{

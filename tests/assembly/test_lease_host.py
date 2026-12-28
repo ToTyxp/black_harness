@@ -81,7 +81,8 @@ class LeaseHostExam(LeaseKernelBase):
         self.assertEqual((result["state"], result["pool_instance_id"]), ("ABORTED", "parent-pool"))
         item = self.repo_state.run(ticket["run_id"])["slices"]["worker"]
         self.assertEqual(item["attempts_used"], 1)
-        self.assertEqual(item["rounds"][-1]["attempt_states"], {parent: "started", parent + ":ctx1": "unused"})
+        self.assertEqual(item["rounds"][-1]["attempt_states"], {parent: "started"})
+        self.assertEqual(item["rounds"][-1]["context_attempt_states"], {parent + ":ctx1": "unused"})
 
     def test_killed_camp_parks_all_twelve_tickets_in_one_scan(self):
         receipt = self.submit("batch", *(spec(f"s{i}") for i in range(12)))
@@ -320,7 +321,7 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
             child = self.ticket.attempt_id + ":ctx1"
             self.assertEqual(item["lease"]["state"], "UNKNOWN")
             self.assertEqual(attempt["turn"]["reason"], "POOL_BINDING_MISMATCH")
-            self.assertEqual(attempt["attempt_states"][child], "unused")
+            self.assertEqual(attempt["context_attempt_states"][child], "unused")
             self.assertEqual(item["attempts_used"], 1)
 
             def incomplete(binding):
@@ -343,8 +344,9 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
         self.assertEqual(row["state"], "ABORTED", row)
         self.assertEqual(row["pool_instance_id"], responses[0].pool_instance_id)
         self.assertEqual(self.item()["attempts_used"], 1)
-        self.assertEqual(self.item()["rounds"][-1]["attempt_states"],
-                         {self.ticket.attempt_id: "started", self.ticket.attempt_id + ":ctx1": "unused"})
+        attempt = self.item()["rounds"][-1]
+        self.assertEqual(attempt["attempt_states"], {self.ticket.attempt_id: "started"})
+        self.assertEqual(attempt["context_attempt_states"], {self.ticket.attempt_id + ":ctx1": "unused"})
 
     def test_late_camp_cannot_dispatch_after_online_absence_fence(self):
         pool = self.runner.run_turn(self.request)

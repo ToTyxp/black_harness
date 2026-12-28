@@ -253,6 +253,13 @@ def _audit_delta(repo, attempt, original):
     return entries
 
 
+def audit_rebase_retirement(repo, run, item, original):
+    """A journal-bound export is withdrawn under its own frozen scope."""
+    require_pins(original)
+    check_origin(repo, run, item, original)
+    _audit_delta(repo, original, original)
+
+
 def audit_retirement(repo, run, item, attempt):
     """Missing pins exclude publication. Withdrawal still checks all available export evidence."""
     if "dynamic_read_pins" in attempt:

@@ -36,7 +36,7 @@ def _never_dispatched(run, item, row):
         return False
     attempt = latest(item)
     if attempt and (attempt.get("lease_id") != row["lease_id"] or attempt.get("generation") != row["generation"]
-                    or attempt.get("attempt_states") != {}):
+                    or attempt.get("attempt_states") != {} or attempt.get("context_attempt_states")):
         return False
     if "request" not in run or "recovery" in item:
         # Batch and recovery workers acquire their lease with the round's own budget.
@@ -75,7 +75,7 @@ def _unstarted_identity(attempt, row):
             or attempt["generation"] != row["generation"] or attempt["budget"]["attempt_id"] != row["attempt_id"]
             or not attempt["attempt_states"]):
         return None
-    states = attempt["attempt_states"]
+    states = _budget.all_attempt_states(attempt)
     *previous, key = _budget.authorizations(attempt)
     settled_child = (row["attempt_id"] in previous and attempt.get("context_rounds")
                      and states.get(key) == "unused")
@@ -91,8 +91,8 @@ def _settle_unstarted(item, row, proof):
     if not identity or not proof.proves_unstarted(identity):
         return False
     # A continuation can already be settled when the host loses the terminal save.
-    if attempt["attempt_states"][identity.attempt_id] != "unused":
-        attempt["attempt_states"][identity.attempt_id] = "unused"
+    if _budget.all_attempt_states(attempt)[identity.attempt_id] != "unused":
+        _budget.set_attempt_state(attempt, identity.attempt_id, "unused")
         _budget.update_usage(item, attempt)
     return True
 
@@ -100,8 +100,11 @@ def _settle_unstarted(item, row, proof):
 def _stop_binding(row, attempt):
     binding = _binding(row)
     prior = []
-    if attempt and attempt.get("lease_id") == row["lease_id"] and attempt.get("attempt_states"):
-        *keys, binding["attempt_id"] = _budget.authorizations(attempt)
+    if attempt and attempt.get("lease_id") == row["lease_id"] and (states := _budget.all_attempt_states(attempt)):
+        ordered = _budget.authorizations(attempt)
+        if (attempt.get("context_rounds") or attempt.get("context_attempt_states")) and set(ordered) != states.keys():
+            raise BbxError("lease", "LEASE_MISMATCH", row["slice_id"])
+        *keys, binding["attempt_id"] = ordered
         prior = [(key, attempt.get("prior_turn_ids", {}).get(key)) for key in keys]
         if prior and row["turn_id"] is None:
             binding["thread_id"] = None
@@ -316,7 +319,7 @@ class LeaseKernel(WorkerCamp):
                 if not live:
                     continue
                 row, attempt = live
-                if set(_budget.authorizations(attempt)) != attempt["attempt_states"].keys():
+                if set(_budget.authorizations(attempt)) != _budget.all_attempt_states(attempt).keys():
                     raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
             result = self.abort_lease(repo, branch=row["branch"], lease_id=key, reason="RUNTIME_ROLLBACK",
                                       confirm_stopped=confirm_stopped)
@@ -359,7 +362,7 @@ class LeaseKernel(WorkerCamp):
                         not row["pool_instance_id"] or request.expected_pool_instance_id != row["pool_instance_id"]
                         or request.session_id != row["thread_id"])
                     or attempt.get("owner_pid") != os.getpid()
-                    or attempt["attempt_states"].get(request.budget.attempt_id) != "authorized"):
+                    or _budget.all_attempt_states(attempt).get(request.budget.attempt_id) != "authorized"):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             return row["request_id"]
 
@@ -375,14 +378,14 @@ class LeaseKernel(WorkerCamp):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             if attempt_id is not None and (
                     not attempt or not attempt["attempt_states"] or _budget.authorizations(attempt)[-1] != attempt_id
-                    or attempt["attempt_states"].get(attempt_id) != "authorized"
+                    or _budget.all_attempt_states(attempt).get(attempt_id) != "authorized"
                     or binding.turn_id in attempt.get("prior_turn_ids", {}).values()):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             late = (row["state"] == "UNKNOWN" and binding.thread_id and binding.turn_id
                     and attempt and attempt["state"] == "started" and attempt.get("owner_pid") == os.getpid()
                     and attempt.get("lease_id") == binding.lease_id and attempt["generation"] == binding.generation
                     and attempt["budget"]["attempt_id"] == row["attempt_id"]
-                    and attempt["attempt_states"].get(attempt_id) == "authorized")
+                    and _budget.all_attempt_states(attempt).get(attempt_id) == "authorized")
             if ((not late and leases.projected(row).state != "ACTIVE") or row["generation"] != binding.generation
                     or type(binding.generation) is not int or not binding.pool_instance_id):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
@@ -426,7 +429,7 @@ class LeaseKernel(WorkerCamp):
             if current != row:
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             if (proof.reason == "not_started" or proof.unstarted is not None
-                    or prior and attempt["attempt_states"].get(binding["attempt_id"]) == "unused"):
+                    or prior and _budget.all_attempt_states(attempt).get(binding["attempt_id"]) == "unused"):
                 if not _settle_unstarted(item, current, proof):
                     return {"ok": False, **current}
             if not prior or proof.reason != "not_started":
