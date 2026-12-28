@@ -149,7 +149,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                 "base_sha": base, "head_sha": base, "ready": True,
                 "wt_real": str(g.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
                 "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
-                "pending_rebase": None, "generation": 1, "attempts_used": 0,
+                "pending_rebase": None, "pending_f3_rebase": None, "generation": 1, "attempts_used": 0,
             }
         if persist:
             leases.save_run(state, run)
@@ -208,7 +208,9 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                     raise BbxError("spec", "BRANCH_PROTECTION_REQUIRED",
                                    "The updated scope must include the current branch protection.")
             if value != item["spec"]:
-                leases.update_spec(self._config_dir, state, run, item, value)
+                _recast.supersede_legacy(state.primary, run, item, value)
+                item.update(spec=value, spec_version=item["spec_version"] + 1)
+                leases.save_run(state, run)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
                     "missing": missing_spec(value)}
 
@@ -218,17 +220,12 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
             _records.require_active_branch(state, run["target_ref"], run=run)
-            result = _recast.recast(repo, state, run, slice_id, reason, self._fence)
-            leases.retire_candidates(self._config_dir, run["slices"][slice_id])
-            return result
+            return _recast.recast(repo, state, run, slice_id, reason, self._fence)
 
     def land_batch(self, repo: Path, run_id: str, *, handoff=False):
         run_id = parse_run_id(run_id, phase="land")
         repo, state = self._repository(repo)
         landed = _landing.land(repo, state, run_id, handoff=handoff)
-        run = state.run(run_id)
-        for sid in landed["slice_heads"]:
-            leases.retire_candidates(self._config_dir, run["slices"][sid])
         return {"run_id": run_id, **landed}
 
     def takeover_delegation(self, repo, *, branch, draft_sha):

@@ -12,7 +12,7 @@ from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
-    def test_stable_reverify_cannot_withdraw_a_damaged_pure_git_export(self):
+    def test_reverified_stage_requires_an_intact_export_for_withdrawal(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         self.init(engine, "one")
         engine.update_spec(self.repo, "batch", "one", patch={
@@ -22,10 +22,8 @@ class OccStageRecoveryExam(OccTestBase):
         state = self.repo_state
         run = state.run("batch")
         worker, verified = run["slices"]["one"]["rounds"]
-        del verified["dynamic_read_pins"]
-        authority = verified.pop("runner_authority")
         for row, changes, code in (
-                (verified, dict(runner_authority=authority), "STAGED_CHAIN_MISMATCH"),
+                (verified, dict(candidate_round_id="missing"), "GIT_FENCE_DENY"),
                 (worker, dict(candidate_delta={}), "GIT_FENCE_DENY"),
                 (worker, dict(base_sha=staged["staged_oid"]), "GIT_FENCE_DENY"),
                 (worker, dict(pinned_oid=self.base), "GIT_FENCE_DENY")):
@@ -36,6 +34,12 @@ class OccStageRecoveryExam(OccTestBase):
                 self.assertEqual(denied.exception.code, code)
                 self.assertEqual(state.run("batch"), run)
                 self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
+        with patch.dict(verified):
+            del verified["dynamic_read_pins"], verified["runner_authority"]
+            state.save_run(run)
+            with self.assertRaises(BbxError) as mismatch:
+                engine.recast_slice(self.repo, "batch", "one")
+            self.assertEqual(mismatch.exception.code, "STAGED_CHAIN_MISMATCH")
         state.save_run(run)
         reset = engine.recast_slice(self.repo, "batch", "one")
         self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
@@ -80,11 +84,8 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
         self.assertFalse(engine.open_leases(self.repo, "delivery"))
         self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
-        with self.assertRaises(BbxError) as blocked:
-            engine.settle_context_leases(self.unexpected_worker)
-        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
-        reset = engine.recast_slice(self.repo, "batch", "one")
-        self.assertEqual(reset["replay_failure"]["code"], rejected.exception.code)
+        engine.settle_context_leases(self.unexpected_worker)
+        engine.recast_slice(self.repo, "batch", "one")
         engine.settle_context_leases(self.unexpected_worker)
 
     def test_recast_rejects_foreign_stage_and_resumes_after_ref_removal(self):
@@ -95,12 +96,6 @@ class OccStageRecoveryExam(OccTestBase):
         state = self.repo_state
         run = state.run("batch")
         item = run["slices"]["old"]
-        attempt, = item["rounds"]
-        with self.assertRaises(BbxError) as denied:
-            engine.recast_slice(self.repo, "batch", "old")
-        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
-        del attempt["dynamic_read_pins"], attempt["candidate_delta"]
-        state.save_run(run)
         _git.publish_ref(self.repo, ref, self.base)
         with self.assertRaises(BbxError) as mismatch:
             engine.recast_slice(self.repo, "batch", "old")
@@ -147,7 +142,10 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertEqual(error.exception.code, "CANDIDATE_REBUILD_REQUIRED")
         self.assertIsNone(state.run("batch")["pending_landing"])
         self.assertFalse((child / "src/old.txt").exists())
-        engine.recast_slice(self.repo, "batch", "old")
+        # Stripping frozen evidence cannot make a marked export a legacy commit.
+        with self.assertRaises(BbxError) as damaged:
+            engine.recast_slice(self.repo, "batch", "old")
+        self.assertEqual(damaged.exception.code, "GIT_FENCE_DENY")
 
     def test_reverify_finishes_pending_stage_without_dispatch_or_verification(self):
         dispatch = Mock(side_effect=self.edit_worker)
@@ -160,9 +158,7 @@ class OccStageRecoveryExam(OccTestBase):
         oid = pending["pending_stage"]
         self.assertIsNotNone(oid)
         self.assertIsNone(pending["staged_oid"])
-        with self.assertRaises(BbxError) as rollback:
-            engine.settle_context_leases(self.unexpected_worker)
-        self.assertEqual(rollback.exception.code, "CONTEXT_LEASE_PENDING")
+        engine.settle_context_leases(self.unexpected_worker)
 
         dispatch.assert_called_once()
         dispatch.reset_mock()

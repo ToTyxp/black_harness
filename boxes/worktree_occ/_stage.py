@@ -4,7 +4,7 @@ from vocab import BbxError
 
 from . import _candidate_tree as candidate, _git as g, _lease_state as leases
 from ._snapshots import read_pins
-from ._spec import _require_run_open, item_for, latest, require_open, slice_base
+from ._spec import _require_run_open, item_for, latest, pending_rebase, require_open, slice_base
 from .hooks.rules import check_changes
 
 
@@ -38,7 +38,7 @@ def check_protection(repo, sid, parent, tree, protect):
 
 
 def _check_source(run, item, oid):
-    pending = item["pending_rebase"]
+    pending = pending_rebase(item)
     generation = item["generation"] - int(bool(pending and "old_staged_oid" in pending))
     attempt = next((a for a in reversed(item["rounds"]) if a.get("generation") == generation), None)
     if (not attempt or not attempt["ok"] or not attempt["fence_ok"] or attempt["state"] != "finished"
@@ -52,7 +52,7 @@ def _check_source(run, item, oid):
 
 
 def _is_pending_export(item, row):
-    return (row.get("generation") == item["generation"] and row["base_sha"] == item["pending_rebase"]["target_tip"]
+    return (row.get("generation") == item["generation"] and row["base_sha"] == pending_rebase(item)["target_tip"]
             and row["expected_head_sha"] == row["base_sha"]
             and row.get("candidate_round_id") == row["round_id"] and row["dispatch_kind"] == "worker"
             and row["turn"]["ok"] and row["turn"]["worker_state"] == "completed"
@@ -65,7 +65,7 @@ def pending_export(repo, run, item):
     imported = g.ref_oid(repo, g.imported_ref(run["run_id"], sid))
     if imported == item["head_sha"]:
         return None
-    pending = item["pending_rebase"]
+    pending = pending_rebase(item)
     if pending and imported:
         for row in reversed(item["rounds"]):
             if row.get("pinned_oid") == imported and _is_pending_export(item, row):
@@ -78,7 +78,7 @@ def pending_export(repo, run, item):
 
 
 def import_candidate(repo, run, item, attempt):
-    if item["pending_rebase"] and not _is_pending_export(item, attempt):
+    if pending_rebase(item) and not _is_pending_export(item, attempt):
         raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
     result = candidate.audit(repo, run, item, attempt)
     g.publish_ref(repo, g.imported_ref(run["run_id"], item["slice_id"]), attempt["pinned_oid"])
@@ -97,10 +97,12 @@ def resume_export(repo, run, item):
 
 def recast_source(repo, run, item):
     """Prove the staged source and imported ref before considering withdrawal."""
-    rebase = item["pending_rebase"]
+    rebase = pending_rebase(item)
     retiring = bool(item["pending_recast"] or rebase)
     oid = checked_stage(repo, run, item, retiring=retiring)
     if not oid:
+        if rebase:
+            pending_export(repo, run, item)
         return None
     attempt = _check_source(run, item, oid)
     pending_export(repo, run, item)
@@ -134,7 +136,7 @@ def stage(repo, state, run_id, sid):
     item = item_for(run, sid)
     if item["pending_recast"]:
         raise BbxError("stage", "RECAST_INTERRUPTED", sid)
-    if item.get("pending_rebase"):
+    if pending_rebase(item):
         raise BbxError("stage", "REBASE_INTERRUPTED", sid)
     staged = item["staged_oid"]
     ref = g.staged_ref(run_id, sid)

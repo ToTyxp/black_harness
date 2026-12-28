@@ -2,29 +2,14 @@
 
 import unittest
 
-from boxes.worktree_occ import WorktreeOccEngine
+from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _git
 from contracts.ports.runner_contract import TurnResult
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccReverifyExam(OccTestBase):
-    def test_missing_authority_on_current_reverify_is_not_legacy(self):
-        engine = WorktreeOccEngine(self.edit_worker)
-        self.init(engine, "one")
-        engine.run_slice(self.repo, "batch", "one")
-        engine.reverify_slice(self.repo, "batch", "one")
-        state = self.repo_state
-        run = state.run("batch")
-        del run["slices"]["one"]["rounds"][-1]["runner_authority"]
-        state.save_run(run)
-        with self.assertRaises(BbxError) as mismatch:
-            engine.update_spec(self.repo, "batch", "one", patch={
-                "edits": [dict(op="create", path="src/one.txt", new="replacement")]})
-        self.assertEqual(mismatch.exception.code, "LEASE_MISMATCH")
-        self.assertEqual(state.run("batch"), run)
-
-    def test_legacy_reverify_fences_changed_edits_through_its_exporter(self):
+    def test_only_retirement_accepts_a_three_line_legacy_export(self):
         engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "one")
         engine.run_slice(self.repo, "batch", "one")
@@ -33,22 +18,44 @@ class OccReverifyExam(OccTestBase):
         run = state.run("batch")
         item = run["slices"]["one"]
         worker, verified = item["rounds"]
-        for row in item["rounds"]:
-            del row["dynamic_read_pins"]
-            (engine._config_dir / "context-leases" / (row["lease_id"] + ".json")).unlink()
-        del worker["candidate_delta"], verified["runner_authority"]
-        state.save_run(run)
-        patch = dict(edits=[dict(op="create", path="src/one.txt", new="rebuilt")])
-        engine.update_spec(self.repo, "batch", "one", patch=patch)
-        self.assertEqual(state.run("batch")["slices"]["one"]["rounds"], item["rounds"])
-        with self.assertRaises(BbxError) as pending:
-            engine.settle_context_leases(self.unexpected_worker)
-        self.assertEqual(pending.exception.code, "CONTEXT_LEASE_PENDING")
-        with self.assertRaises(BbxError) as denied:
-            engine.reverify_slice(self.repo, "batch", "one")
-        self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        raw = _git.output(self.repo, "cat-file", "commit", item["head_sha"])
+        marker = b"Format: f3-pure-git\n"
+        self.assertEqual(raw.count(marker), 1)
+        for replacement in (b"Format: other\n", marker * 2, b""):
+            oid = _git.line(self.repo, "hash-object", "-w", "-t", "commit", "--stdin",
+                            input=raw.replace(marker, replacement))
+            item["head_sha"] = oid
+            for row in item["rounds"]:
+                row.update(pinned_oid=oid, head_sha=oid, full_commits=[oid])
+            with self.subTest(replacement=replacement), self.assertRaises(BbxError) as rejected:
+                _candidate_tree.audit(self.repo, run, item, verified)
+            self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
+        del worker["dynamic_read_pins"], worker["candidate_delta"]
+        del verified["dynamic_read_pins"], verified["runner_authority"]
+        _git.publish_ref(self.repo, _git.imported_ref("batch", "one"), oid)
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                if interrupted:
+                    verified.update(state="started", ok=False, fence_ok=None)
+                state.save_run(run)
+                engine.update_spec(self.repo, "batch", "one", patch={
+                    "edits": [dict(op="create", path="src/one.txt", new="replacement")]})
+                saved = state.run("batch")["slices"]["one"]
+                self.assertEqual(saved["recasts"][-1]["reason"], "SUPERSEDED_LEGACY_CANDIDATE")
+                self.assertEqual(saved["recasts"][-1]["previous_head_sha"], oid)
+                self.assertEqual(saved["head_sha"], self.base)
+                self.assertIsNone(saved["session_id"])
+                self.assertEqual(saved["attempts_used"], item["attempts_used"])
+                if interrupted:
+                    last = saved["rounds"][-1]
+                    self.assertEqual((last["state"], last["reason"]), ("finished", "SUPERSEDED_LEGACY_CANDIDATE"))
+                else:
+                    self.assertEqual(saved["rounds"], item["rounds"])
+                with self.assertRaises(BbxError) as denied:
+                    engine.reverify_slice(self.repo, "batch", "one")
+                self.assertEqual(denied.exception.code, "NO_COMPLETED_CANDIDATE")
         self.assertTrue(engine.run_slice(self.repo, "batch", "one")["ok"])
-        engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse(list((engine._config_dir / "context-leases").glob("*.json")))
 
     def test_blocked_without_a_previous_candidate_cannot_reverify(self):
         engine = WorktreeOccEngine(lambda req: TurnResult(True, 0, worker_state="blocked"))

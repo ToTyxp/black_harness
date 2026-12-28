@@ -431,8 +431,6 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         "base_ref": snapshot.contract.base_ref, "delegation_id": snapshot.contract.delegation_id,
         "merged_at": _records.utc_now(),
     }
-    if "reset_instances" in times:
-        history["reset_instances"] = times["reset_instances"]
     if subbranch:
         evidence = asdict(row)
         for field in ("changed_files", "merge_parents"):

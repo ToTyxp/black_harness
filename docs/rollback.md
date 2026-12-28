@@ -7,7 +7,7 @@
 1. 记录 `releases/current` 的完整提交、插件链接与活动租约。确认本地 Git 有目标对象，保留原提交供前滚。发布须人工确认。
 2. [发布器](../scripts/publish-release.sh)接收 `--rollback 3a2f9d53a8a7c4eef1735763785249425c3a2826`。排空前拒绝名单外目标。快照缺失时从本地 Git 以 `from_git=True` 导出，损坏则停。
 3. [构建器](../assembly/build_release.py)核验只读权限、两件套布局与六个运行盒。排空前核验 `ARCHIVE_SUBDIR`、`WORKSPACE_ID_FILE` 与 `text_budget.py`，非回滚还须 `batch_edits.py`。隔离解释器加载目标快照自身的守卫、模型、审查策略。发布器核对目标与当前快照的配置根，准备失败保持原指针。
-4. 排空 OCC 写入，回滚时核验动态依赖，再持启动锁排空旧池，原子替换唯一指针并接通插件链接。换链异常恢复原链接。释放启动锁后冒烟，失败时二次排空再恢复。二次排空或恢复失败则停，核实指针、插件链接与池状态。
+4. 排空 OCC 写入，回滚时核验续读租约，再持启动锁排空旧池，原子替换唯一指针并接通插件链接。换链异常恢复原链接。释放启动锁后冒烟，失败时二次排空再恢复。二次排空或恢复失败则停，核实指针、插件链接与池状态。
 5. 核对 `bbx status <repo>` 的批次、租约和合入历史。前滚执行 `./scripts/publish-release.sh --target-sha <完整提交>`，再核对状态、事件回放和 `bbx gc <repo>` 干跑结果。
 
 冒烟后保留 `current + prev + STABLE_RELEASES`。`prev` 仅留上代，不自动取得 `--rollback` 资格。其余移出清理，告警须核实残留。
@@ -29,11 +29,13 @@
 
 **提交与重放**。批次落盘授权首次派发。请求索引写失败报 `lease_index_warning`，原参重放补索引并返回原票，异参报 `REQUEST_CONFLICT`。归档前核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
 
-**回滚阻断**。排空后核验 `<config_dir>/context-leases/` 配置、代次与逐票停止证明。`unused` 续读尾票仍须证明未启动，前序扣费保留。变基预登记验工作区和回合后核销未派发票据。`branch --reset` 累计被替换实例。清理后凭同支永久回执及实例、提交匹配的历史核销合入和被替换实例的非活跃记录。`abort` 后可复验的动态读集候选、过期编辑及未完成变基报 `CONTEXT_LEASE_PENDING`，用 `wait`、`land-batch` 或 `recast` [结清](../boxes/conductor/rules/WORKFLOWS.md)。
+**回滚阻断**。`<config_dir>/context-leases/` 仅在首次 `need_context` 续读前登记，回合结算或 `ABORTED` 落盘后清除。排空后核验仓库、运行器、代次和逐票停止证明。`unused` 续读尾票仍须证明未启动，前序扣费保留。无法确认停止时报 `CONTEXT_LEASE_PENDING`，保留占位与指针。
 
-**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。稳定版 `reverify` 无运行器身份，改编辑或撤销暂存须验原导出回合，撤销纯 Git 候选还须核对基线、OID 和冻结差异。`bbx recast` 撤销旧暂存、中断变基或重铸，保留草稿。已停未就绪片可直接 `bbx run`。纯 Git 变基用 `--rebase-target` 或 `--continue` 重入。续跑和撤销按代次、目标及 `imported` OID 回查导出回合。
+**候选隔离**。已结算候选、暂存和中断变基允许回滚。纯 Git 提交在 `Verify` 后写 `Format: f3-pure-git`。稳定版只接受三行正文，`wait`、`reverify` 和 `land-batch` 审计时报 `GIT_FENCE_DENY`。纯 Git 变基独占 `pending_f3_rebase`，稳定版只认 `pending_rebase`。前滚用 `run --rebase-target` 或 `run --continue` 续跑。
 
-**虚拟切片**。初始化先验 `git_fence`，置 `ready=true`，不建 `wt_real`。`turn.deliverables` 仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，虚拟片跳过建区报 `WORKER_GIT_DENY`。纯 Git 接管清空 `workspace_generation`，退役与恢复同快照落盘。再次回滚无可写工兵，`attempts_used` 不增。
+**前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。`update-spec` 更改内联编辑时，核验旧导出，尖端退至基线，撤销原因记为 `SUPERSEDED_LEGACY_CANDIDATE`。`bbx recast` 核验来源和引用后可撤销未合流暂存、中断变基或重铸，保留回合、用量与草稿。已停未就绪片可直接 `bbx run`。
+
+**虚拟切片**。初始化先验 `git_fence`，置 `ready=true`，不建 `wt_real`。`turn.deliverables` 仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，虚拟片（含 `--rebase-target`）报 `WORKER_GIT_DENY`。纯 Git 接管清空 `workspace_generation`，退役与恢复同快照落盘。再次回滚无可写工兵，`attempts_used` 不增。
 
 **副手快照**。稳定版按 `.git/bbx/delegation_branches/` 识别保留工作树。父子封存且委派结清后，全量 GC 在 `.git/bbx/archive/delegation_branches/` 为快照建同名硬链接，保留原路径。活动范围查询按设备和 inode 跳过同一快照。同名重开原子替换后，GC 清除失效链接并补齐缺项。
 

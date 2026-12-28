@@ -4,8 +4,8 @@ from pathlib import Path
 
 from vocab import BbxError, parse_commit_oid
 
-from . import _budget, _candidate_tree as candidate, _git as g, _landing, _stage
-from ._spec import slice_base
+from . import _candidate_tree as candidate, _git as g, _landing, _stage
+from ._spec import pending_rebase, slice_base
 
 
 def _replay_target(repo, item, target, attempt, manifest, protect):
@@ -47,42 +47,8 @@ def _require_advance(base, target):
         raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
 
 
-def require_unreplayable(repo, run, item, attempt, snapshot):
-    """A dispatch limit alone cannot release a publishable stage."""
-    sid = item["slice_id"]
-    base, source = attempt["base_sha"], attempt["pinned_oid"]
-    target = g.ref_oid(repo, run["target_ref"])
-    if not target:
-        raise BbxError("recast", "TARGET_BRANCH_MISSING", run["target_ref"])
-    # Source ownership failures never count as evidence against the target.
-    manifest = candidate.owner(item, attempt)["turn"]["deliverables"]
-    try:
-        protect = _landing.publication_protection(run, snapshot)
-        _stage.check_pins(repo, target, item, attempt)
-        _stage.check_protection(repo, sid, base, source, protect)
-        if g.ancestor(repo, base, target):
-            conflicts = []
-            if target != base:
-                _, conflicts, _ = _replay_target(repo, item, target, attempt, manifest, protect)
-            if conflicts or _landing.failed_join(run, item, attempt, target):
-                _require_advance(base, target)
-                _budget.check_dispatch(run, item, snapshot.contract, deterministic=not conflicts)
-    except BbxError as exc:
-        if (exc.phase, exc.code) not in {
-            ("lease", "BRANCH_CONTRACT_CHANGED"), ("lease", "API_PIN_DRIFT"),
-            ("audit", "UNSAFE_TREE"),
-            ("rebase", "GIT_FENCE_DENY"), ("rebase", "PROTECTED_PATH"), ("rebase", "REBASE_TARGET_UNCHANGED"),
-            ("land", "EMPTY_DELTA"), ("land", "GIT_FENCE_DENY"), ("rebase", "REBASE_NON_TEXT_CONFLICT"),
-            ("context", "CONTEXT_ROUNDS_EXCEEDED"), ("budget", "BUDGET_ATTEMPTS_EXHAUSTED"),
-            ("budget", "BUDGET_DEADLINE_EXCEEDED"), ("budget", "BRANCH_BUDGET_CHANGED"),
-        }:
-            raise
-        return {"target_tip": target, **exc.to_payload()}
-    raise BbxError("run", "SLICE_ALREADY_STAGED", sid)
-
-
 def validate_pending(repo, run, item, *, discard=False):
-    pending = item["pending_rebase"]
+    pending = pending_rebase(item)
     sid = item["slice_id"]
     base = slice_base(run, item)
     target = parse_commit_oid(pending["target_tip"], phase="rebase")
@@ -90,8 +56,7 @@ def validate_pending(repo, run, item, *, discard=False):
             or target == base or not g.ancestor(repo, base, target)):
         raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
     if "old_staged_oid" in pending:
-        if (pending["archive"] is not None
-                or pending["old_staged_oid"] != (item["staged_oid"] or item["pending_stage"])):
+        if pending["old_staged_oid"] != (item["staged_oid"] or item["pending_stage"]):
             raise BbxError("rebase", "REBASE_INTERRUPTED", sid)
     else:
         # The stable writer journals before removing its staged ref and moving the draft.
@@ -105,7 +70,7 @@ def validate_pending(repo, run, item, *, discard=False):
 def prepare(repo, run, item, snapshot):
     protect = _landing.publication_protection(run, snapshot)
     base, source = slice_base(run, item), item["head_sha"]
-    pending = item["pending_rebase"]
+    pending = pending_rebase(item)
     if pending:
         target = validate_pending(repo, run, item)
         if previous := _stage.resume_export(repo, run, item):
@@ -119,18 +84,18 @@ def prepare(repo, run, item, snapshot):
             raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
         _require_advance(base, target)
         staged = _stage.checked_stage(repo, run, item)
-        item["pending_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
-                                      old_staged_oid=staged, archive=None)
+        item["pending_f3_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
+                                         old_staged_oid=staged)
         item["generation"] += 1
     return _replay(repo, run, item, target, base, source, protect)
 
 
 def finish(repo, run, item, attempt):
-    pending = item["pending_rebase"]
+    pending = pending_rebase(item)
     if not attempt.get("fence_ok") or not attempt.get("pinned_oid"):
         return
     if pending["target_tip"] != attempt["base_sha"] or attempt["pinned_oid"] != attempt["head_sha"]:
         raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
     _stage.retire(repo, run, item, pending["old_staged_oid"])
     item.setdefault("rebases", []).append(pending)
-    item.update(base_sha=attempt["base_sha"], head_sha=attempt["head_sha"], pending_rebase=None)
+    item.update(base_sha=attempt["base_sha"], head_sha=attempt["head_sha"], pending_f3_rebase=None)

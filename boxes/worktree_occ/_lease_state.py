@@ -13,10 +13,10 @@ from uuid import uuid4
 from contracts.primitives.json_strict import dumps_bytes_strict
 from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
-from vocab import LEASES_SUBDIR, MERGES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
+from vocab import LEASES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
-from . import _candidate_tree as candidate, _locators, _records, _state
-from ._snapshots import merge_receipts, reset_instances
+from . import _locators, _records, _state
+from ._spec import latest, pending_rebase
 
 
 def _digest_value(value):
@@ -63,97 +63,24 @@ def context_locators(config):
     return _locators.scan(config)
 
 
-def publication_pending(run, item, attempt):
-    """A synchronous HEAD can still be staged via reverify without a live lease."""
-    if (run["landed"] or run.get("merged_verified_sha")
-            or item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {})):
-        return False
-    if "reservation" in item and item["lease"]["state"] == "ABORTED":
-        # An aborted submission cannot enter manual recovery. A manual round can.
-        return False
-    if item["pending_rebase"] and attempt["generation"] == item["generation"]:
-        # The stable runtime interprets this journal as a physical workspace rebuild.
-        return True
-    oid = attempt.get("pinned_oid")
-    sensitive = attempt.get("dynamic_read_pins") or candidate.edits_changed(attempt["spec"], item["spec"])
-    return bool(oid and sensitive and (
-        oid in (item["pending_stage"], item["staged_oid"], item["head_sha"])
-        or attempt["state"] == "started"))
-
-
-def retire_settled(config, run, item, attempt):
-    if (attempt and attempt.get("lease_id") and not publication_pending(run, item, attempt)
-            and item.get("lease", {}).get("state") not in OPEN_LEASE_STATES):
+def retire_settled(config, item, attempt):
+    if attempt.get("context_rounds") and item.get("lease", {}).get("state") not in ("ACTIVE", "UNKNOWN"):
         _locators.forget(config, attempt["lease_id"])
-
-
-def update_spec(config, state, run, item, value):
-    changed = candidate.edits_changed(item["spec"], value)
-    item.update(spec=value, spec_version=item["spec_version"] + 1)
-    if changed:
-        # The stable verifier can reuse a HEAD or recover an interrupted export
-        # without checking the frozen edits. Fence those OIDs before the rename.
-        for attempt in item["rounds"]:
-            if not attempt.get("pinned_oid") or not publication_pending(run, item, attempt):
-                continue
-            if candidate.legacy_reverify(attempt):
-                # Stable reverify has no dispatch. Its exporter owns this same HEAD.
-                owner = candidate.legacy_exporter(item, attempt)
-                if not owner or attempt["state"] != "finished" or not publication_pending(run, item, owner):
-                    raise BbxError("spec", "CANDIDATE_REBUILD_REQUIRED", "Run bbx recast before changing edits")
-                continue
-            _locators.track(config, state, run, item, attempt)
-    save_run(state, run)
-
-
-def _retired_instance(state, run):
-    snapshot = _records.read_instance(state, _records.instance_path(state, run["target_ref"]))
-    if snapshot is not None:
-        return (snapshot.record["instance_id"] != run["instance_id"] or snapshot.record.get("merged_verified_sha")
-                or snapshot.lease and snapshot.lease.state != "ACTIVE")
-    # Cleanup removes the snapshot. Reset history is authoritative only alongside
-    # the permanent receipt of the exact successor that published it.
-    for path, receipt in merge_receipts(state.subdir(MERGES_SUBDIR), run["target_ref"]):
-        if receipt.instance_id == run["instance_id"]:
-            return True
-        history = _state.read_json(path.with_suffix(".history"))
-        if (history and history.get("target_ref") == receipt.target_ref
-                and history.get("instance_id") == receipt.instance_id
-                and history.get("verified_sha") == receipt.verified_sha
-                and run["instance_id"] in reset_instances(history)):
-            return True
-    return False
 
 
 def rollback_attempt(config, state, locator):
     run = state.run(locator.run_id)
     key = locator.lease_id
     attempt = _locators.validate(config, state, run, locator, state.primary)
-    if attempt is None:
-        # Writers are drained. Only a proven unpublished preregistration can be absent.
-        _locators.forget(config, key)
-        return None
     item = run["slices"][locator.slice_id]
     row = item.get("lease")
-    live = row and row["lease_id"] == key and row["state"] in OPEN_LEASE_STATES
-    reserved = any(lease["lease_id"] == key for lease in run.get("publication_leases", ()))
-    if reserved or (publication_pending(run, item, attempt) and (live or not _retired_instance(state, run))):
-        detail = f"CONTEXT_LEASE_PENDING {locator.run_id}/{locator.slice_id} {key}"
-        raise BbxError("rollback", "CONTEXT_LEASE_PENDING", detail)
-    if not live:
+    if not row or row["lease_id"] != key or row["state"] not in ("ACTIVE", "UNKNOWN"):
         _locators.forget(config, key)
         return None
     require_owner(run, item, key, row["state"])
-    if attempt != item["rounds"][-1] or row["state"] == "SUBMITTED" or not attempt.get("context_rounds"):
+    if attempt != latest(item) or not attempt.get("context_rounds"):
         raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
     return row, attempt
-
-
-def retire_candidates(config, item):
-    """Only after a durable landing or recast can all candidate locators be retired."""
-    for attempt in item["rounds"]:
-        if attempt.get("lease_id") and "dynamic_read_pins" in attempt:
-            _locators.forget(config, attempt["lease_id"])
 
 
 def save_run(state, run):
@@ -314,7 +241,7 @@ def require_manual_publication(run):
 
 
 def publishable(item):
-    return item["staged_oid"] and not item["pending_rebase"] and not item["pending_recast"]
+    return item["staged_oid"] and not pending_rebase(item) and not item["pending_recast"]
 
 
 def check_publication(state, run):

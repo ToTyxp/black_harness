@@ -12,7 +12,7 @@ from vocab import TEMP_FAILURE_EXIT_CODE, BbxError
 
 from . import _budget, _candidate_tree as candidate, _landing, _edits, _verify
 from . import _locators, _rebase, _recast, _stage, _worker, _records, _lease_state as leases
-from ._spec import item_for, latest, missing_spec, require_open, slice_base
+from ._spec import item_for, latest, missing_spec, pending_rebase, require_open, slice_base
 from ._state import State
 
 
@@ -134,7 +134,7 @@ class SliceRounds:
         repo, state, sid = request.repo, request.state, request.sid
         reverify, work_retry = request.reverify, request.work_retry
         item = item_for(run, sid)
-        rebasing = request.rebase_target or bool(request.continuation and item["pending_rebase"])
+        rebasing = request.rebase_target or bool(request.continuation and pending_rebase(item))
         require_open(run, item, rebase=rebasing)
         number = _validate_round_preflight(item, request.expect_round, request.continuation)
         previous = latest(item)
@@ -150,7 +150,7 @@ class SliceRounds:
         snapshot = None if reverify else _landing._check_instance(state, run["target_ref"], run["instance_id"])
         rebase = _rebase.prepare(repo, run, item, snapshot) if rebasing else {}
         resume, work_findings = self._resume(item, previous, work_retry, resume)
-        base = item["pending_rebase"]["target_tip"] if rebasing else slice_base(run, item)
+        base = pending_rebase(item)["target_tip"] if rebasing else slice_base(run, item)
         if reverify and not self._candidate(item, base):
             raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", self._reverify_denial(item, base))
         attempt = {
@@ -179,18 +179,11 @@ class SliceRounds:
 
     def _persist_start(self, state, run, item, attempt):
         run_id, sid = run["run_id"], item["slice_id"]
-        rebasing = bool(item["pending_rebase"])
         try:
-            if rebasing:
-                _locators.track(self.config_dir, state, run, item, attempt, preregister=True)
             leases.save_run(state, run)
-            if rebasing:
-                _locators.track(self.config_dir, state, run, item, attempt)
         except BaseException:
             # The rename may have succeeded before the directory sync failed.
-            saved = self._release_interrupted(state, run_id, sid, attempt)
-            if rebasing and not saved:
-                _locators.forget(self.config_dir, attempt["lease_id"])
+            self._release_interrupted(state, run_id, sid, attempt)
             raise
 
     @staticmethod
@@ -209,7 +202,7 @@ class SliceRounds:
                 if asdict(budget) != item["reservation"] or row["attempt_id"] != budget.attempt_id:
                     raise BbxError("lease", "LEASE_MISMATCH", sid)
             elif not deterministic and _budget.parallel_limit_reached(state, run):
-                if item["pending_rebase"]:
+                if pending_rebase(item):
                     raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
                 attempt["reason"] = "BUDGET_PARALLEL_EXCEEDED"
             _budget.prepare(item, attempt, budget)
@@ -230,7 +223,7 @@ class SliceRounds:
         item = run["slices"][sid]
         row = latest(item)
         if not row or row["round_id"] != attempt["round_id"] or row.get("lease_id") != attempt.get("lease_id"):
-            return False
+            return
         if row["state"] == "started" and row.get("owner_pid") == os.getpid():
             row.pop("owner_pid")
             if item.get("lease", {}).get("state") == "ACTIVE" and "reservation" not in item:
@@ -239,7 +232,7 @@ class SliceRounds:
                 else:
                     del item["lease"]
             leases.save_run(state, run)
-        return True
+            leases.retire_settled(state.config_dir, item, row)
 
     @staticmethod
     def _last_worker(item):
@@ -305,8 +298,6 @@ class SliceRounds:
                 key = _budget.authorizations(previous)[-1]
                 attempt.setdefault("prior_turn_ids", {})[key] = row["turn_id"]
                 row["turn_id"] = None
-            if not finished and attempt.get("pinned_oid") and attempt["dynamic_read_pins"]:
-                _locators.track(self.config_dir, state, run, item, attempt)
             if finished:
                 leases.finish(item, attempt)
         return row
@@ -331,17 +322,17 @@ class SliceRounds:
                 attempt.pop("owner_pid")
             else:
                 _stop_attempt(attempt)
-            if not item["pending_rebase"]:
+            if not pending_rebase(item):
                 item["head_sha"] = attempt["head_sha"]
             elif not recovering:
                 _rebase.finish(state.primary, run, item, attempt)
             item["session_id"] = resumable_turn_session_id(attempt)
         leases.save_run(state, run)
         if finished:
-            leases.retire_settled(self.config_dir, run, item, attempt)
+            leases.retire_settled(self.config_dir, item, attempt)
 
     def _audit(self, repo, run, item, attempt):
-        if item["pending_rebase"]:
+        if pending_rebase(item):
             _stage.pending_export(repo, run, item)
         return _stage.import_candidate(repo, run, item, attempt)
 
@@ -356,7 +347,7 @@ class SliceRounds:
                 recovered.update(self._audit(repo, run, item, previous))
         except BbxError as exc:
             # A failed import must not turn a persisted resolution into another worker dispatch.
-            if item["pending_rebase"]:
+            if pending_rebase(item):
                 raise
             recovered["recovery_error"] = exc.to_payload()
         # The slice transaction still owns the snapshot prepared for manual dispatch.

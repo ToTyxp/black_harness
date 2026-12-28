@@ -106,6 +106,15 @@ def _require_run_open(run, *, phase):
         raise BbxError(phase, "RUN_CLOSED", run["run_id"])
 
 
+def pending_rebase(item):
+    legacy = item.get("pending_rebase")
+    pending = item.get("pending_f3_rebase")
+    if (legacy is not None and (pending is not None or "old_staged_oid" in legacy)
+            or pending is not None and "old_staged_oid" not in pending):
+        raise BbxError("rebase", "REBASE_INTERRUPTED", item["slice_id"])
+    return legacy if legacy is not None else pending
+
+
 def require_open(run, item, *, rebase=False, recast=False):
     _require_run_open(run, phase="run")
     if item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {}):
@@ -114,7 +123,7 @@ def require_open(run, item, *, rebase=False, recast=False):
         raise BbxError("run", "SLICE_ALREADY_STAGED", item["slice_id"])
     if item["pending_recast"] and not recast:
         raise BbxError("run", "RECAST_INTERRUPTED", item["slice_id"])
-    if item.get("pending_rebase") and not rebase:
+    if pending_rebase(item) and not rebase:
         raise BbxError("run", "REBASE_INTERRUPTED", item["slice_id"])
 
 

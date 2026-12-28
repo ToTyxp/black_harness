@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import shutil
 import stat
 from unittest.mock import patch
 
@@ -162,6 +163,7 @@ class ContextExam(LeaseKernelBase):
         def worker(request):
             calls.append(request)
             binding = self.bind(request, str(len(calls)))
+            self.assertEqual(locator.exists(), bool(request.session_id))
             if len(calls) == 1:
                 return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead("base.txt", 1, 1),),
                                   **binding)
@@ -171,8 +173,11 @@ class ContextExam(LeaseKernelBase):
         self.engine = WorktreeOccEngine(worker)
         original = spec("one", pins=["src/protected.txt"])
         ticket, = self.submit("context", original).tickets
+        locator = self.engine._config_dir / "context-leases" / (ticket.lease_id + ".json")
         result = self.job(ticket.lease_id)
         self.assertTrue(result["ok"], result)
+        self.assertFalse(locator.exists())
+        self.engine.settle_context_leases(self.unexpected_worker)
         self.assertEqual([r.budget.attempt_id for r in calls], [ticket.attempt_id, ticket.attempt_id + ":ctx1"])
         self.assertEqual(calls[1].session_id, "thread")
         for key in ("instance_id", "run_id", "slice_id", "round_id", "base_sha", "intent"):
@@ -275,7 +280,7 @@ class ContextExam(LeaseKernelBase):
         self.engine.settle_context_leases(self.unexpected_worker)
         self.assertFalse((self.child / "src/one.txt").exists())
 
-    def test_abort_requires_stopped_evidence_for_each_context_turn(self):
+    def interrupt_continuation(self):
         def worker(request):
             binding = self.bind(request, "second" if request.session_id else "first")
             if request.session_id:
@@ -286,16 +291,41 @@ class ContextExam(LeaseKernelBase):
         ticket, = self.submit("context", spec("one")).tickets
         with self.assertRaises(KeyboardInterrupt):
             self.job(ticket.lease_id)
+        return ticket, self.engine._config_dir / "context-leases" / (ticket.lease_id + ".json")
+
+    def test_abort_requires_stopped_evidence_for_each_context_turn(self):
+        ticket, locator = self.interrupt_continuation()
         keys = []
 
         def confirm(binding):
             keys.append(binding["attempt_id"])
             return StopConfirmation(True, "stopped", "pool", "thread", binding["turn_id"])
 
+        self.assertTrue(locator.exists())
         self.assertFalse(self.abort(ticket.lease_id, lambda row: confirm(dict(row, turn_id="second")))["ok"])
+        self.assertTrue(locator.exists())
         keys.clear()
         self.assertTrue(self.abort(ticket.lease_id, confirm)["ok"])
+        self.assertFalse(locator.exists())
         self.assertEqual(keys, [ticket.attempt_id + ":ctx1", ticket.attempt_id])
+
+    def test_moved_workspace_rebinds_only_a_proven_inflight_continuation(self):
+        parent = self.root / "project"
+        self.repo = shutil.copytree(self.template, parent / "repo")
+        _, path = self.interrupt_continuation()
+        locator = json.loads(path.read_bytes())
+        self.repo = parent.rename(self.root / "moved") / "repo"
+        path.write_text(json.dumps(dict(locator, generation=locator["generation"] + 1)))
+        args = self.repo, "delivery", BranchContract(goal="Delivery")
+        self.check_error("LEASE_MISMATCH", self.engine.branch_configure, *args)
+        path.write_text(json.dumps(locator))
+        self.engine.branch_configure(*args)
+        self.assertEqual(json.loads(path.read_bytes()), dict(locator, repo=str(self.repo)))
+        self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases, lambda _: None)
+        self.assertTrue(path.exists())
+        self.engine.settle_context_leases(
+            lambda row: StopConfirmation(True, "stopped", "pool", "thread", row["turn_id"]))
+        self.assertFalse(path.exists())
 
     def test_budgets_escalate_without_an_extra_authorization(self):
         def worker(request):
@@ -309,6 +339,7 @@ class ContextExam(LeaseKernelBase):
             row = self.job(ticket.lease_id)
         self.assertEqual(row["reason"], "CONTEXT_ROUNDS_EXCEEDED")
         self.assertEqual(len(row["attempt_states"]), 2)
+        self.assertFalse(list((self.engine._config_dir / "context-leases").glob("*.json")))
         self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
 
     def test_missing_live_binding_cannot_authorize_a_context_round(self):

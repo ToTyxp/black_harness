@@ -20,7 +20,7 @@ from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR, WORK
 
 from . import _delegations, _journals, _landing, _snapshots, _git as g
 from . import _legacy_jj_gc as jj, _lease_state as leases, _records
-from ._spec import latest
+from ._spec import latest, pending_rebase
 from ._state import State, directory, read_json, scan, sync_directory, write_json
 
 
@@ -98,7 +98,7 @@ def _stable(item):
     stopped = lease == "ABORTED" and "owner_pid" not in attempt and bool(attempt.get("ended_at"))
     released = lease in ("ABORTED", "ESCALATED", "ABSORBED") and (not attempt or stopped)
     return ((item["ready"] or released) and (attempt.get("state") != "started" or stopped)
-            and not any(item.get(key) for key in ("pending_stage", "pending_rebase", "pending_recast")))
+            and not (item.get("pending_stage") or pending_rebase(item) or item.get("pending_recast")))
 
 
 def _locks(state, runs):

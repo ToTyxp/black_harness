@@ -90,9 +90,7 @@ class OccHandoffExam(OccTestBase):
         self.assertEqual((diagnostic["code"], diagnostic["error"]), ("API_PIN_DRIFT", dependency))
         self.assertFalse((child / "src/reader.txt").exists())
         self.assertEqual((child / dependency).read_text(), "writer\n")
-        with self.assertRaises(BbxError) as blocked:
-            engine.settle_context_leases(self.unexpected_worker)
-        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+        engine.settle_context_leases(self.unexpected_worker)
         engine.recast_slice(self.repo, "batch", "reader")
         engine.settle_context_leases(self.unexpected_worker)
         retry = engine.run_slice(self.repo, "batch", "reader", rebase_target=True, auto_stage=True)

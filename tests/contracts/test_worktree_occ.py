@@ -68,7 +68,7 @@ class WorktreeOccExam(OccTestBase):
             command(self.repo, "config", "--local", f"bbx.{key}", value)
         for location in (hooks, runtime / "hooks"):
             message = self.root / "message"
-            message.write_text("test(sample): hook\n\nIntent: A\nApproach: B\nVerify: C\n", encoding="utf-8")
+            message.write_text("test(sample): hook\n\nIntent: A\nApproach: B\nVerify: C\nFormat: f3-pure-git\n", encoding="utf-8")
             result = subprocess.run([location / "commit-msg", message], cwd=self.repo / "src", env=env,
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

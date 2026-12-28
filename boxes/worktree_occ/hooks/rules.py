@@ -12,6 +12,7 @@ from contracts.primitives.path_rules import (
 MAX_BLOB_BYTES = load_guard_policy().limits.max_blob_bytes
 _MIB = 1 << 20
 BLOB_LIMIT = f"{MAX_BLOB_BYTES // _MIB} MiB" if MAX_BLOB_BYTES % _MIB == 0 else f"{MAX_BLOB_BYTES} bytes"
+F3_FORMAT = "Format: f3-pure-git"
 TRAILERS = ("BBX-Run", "BBX-Slice", "BBX-Round")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HEADER = re.compile(r"(?:feat|fix|refactor|test|docs|chore)\(([^)]+)\): \S.*")
@@ -157,7 +158,7 @@ def read_blob_sizes(blobs, git):
     return sizes
 
 
-def body_lines(message, identity, *, stamp=False):
+def body_lines(message, identity, *, stamp=False, legacy=False):
     if any(not IDENTIFIER.fullmatch(value) or ".." in value or value.endswith(".lock") for value in identity):
         raise ValueError("Invalid BBX round identity")
     lines = [line for line in message.splitlines() if not line.startswith("#")]
@@ -173,6 +174,9 @@ def body_lines(message, identity, *, stamp=False):
     if not actual and not stamp:
         raise ValueError("Missing BBX round trailers")
     body = [line for line in (lines[1:-4] if actual else lines[1:]) if line.strip()]
+    if not legacy:
+        if not body or body.pop() != F3_FORMAT:
+            raise ValueError(f"Commit body must end with {F3_FORMAT}")
     fields = [line.partition(":") for line in body]
     if [key for key, _, _ in fields] != ["Intent", "Approach", "Verify"]:
         raise ValueError("Commit body requires Intent, Approach and Verify lines in order")

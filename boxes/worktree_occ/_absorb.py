@@ -147,7 +147,7 @@ def _absorb(repo, state, lease):
         if owned["state"] == "ESCALATED":
             return wait_receipt(current, leases.projected(owned))
         if not verified.ok:
-            _landing.record_join_failure(draft, latest(draft), tip, prepared["verify"], {})
+            latest(draft)["join_verify"] = prepared["verify"]
             leases.transition(owned, "ESCALATED", verified.reason)
             draft["reported"] = True
             leases.save_run(state, current)

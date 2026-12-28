@@ -486,7 +486,7 @@ print(json.dumps(dict(event="result", result=result)))
             self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
             self.assertLess(decode.call_count, 2 * STATUS_RUNS_LIMIT)
 
-    def test_rollback_fences_aborted_verification_and_superseded_inline_edits_across_move(self):
+    def test_rollback_allows_aborted_verification_and_superseded_inline_edits_across_move(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -522,7 +522,8 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
                                   confirm_stopped=lambda _: StopConfirmation(True, "stopped"))
         self.assertEqual(aborted["state"], "ABORTED")
         change(child, "README.md", "drift")
-        self.publish("--rollback", stable, pending=True)
+        self.publish("--rollback", stable)
+        self.publish("--target-sha", current)
         self.cli("reverify", "verify", "one", "--auto-stage")
         self.assertEqual(self.cli("land-batch", "verify", error=True)["code"], "API_PIN_DRIFT")
         self.cli("recast", "verify", "one")
@@ -536,7 +537,10 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertTrue(first["ok"])
         self.assertEqual(first["dynamic_read_pins"], [])
         occ.update_spec(self.repo, "inline", "one", patch={"edits": edits("B")})
-        self.publish("--rollback", stable, pending=True)
+        self.publish("--rollback", stable)
+        denied = self.cli("reverify", "inline", "one", "--auto-stage", error=True)
+        self.assertEqual(denied["reason"], "GIT_FENCE_DENY")
+        self.publish("--target-sha", current)
         self.assertEqual(self.cli("reverify", "inline", "one", "--auto-stage", error=True)["code"],
                          "CANDIDATE_REBUILD_REQUIRED")
         self.cli("run", "inline", "one", "--auto-stage")
@@ -553,7 +557,7 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
-    def test_rollback_blocks_initial_context_submission_and_manual_stage(self):
+    def test_stable_audit_rejects_submitted_staged_and_rebasing_exports(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -577,16 +581,20 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
             self.assertTrue(occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)["ok"])
             child = Path(occ.status(self.repo, ticket.run_id)["run"]["child_wt"])
             change(child, "README.md", "drift")
-            self.publish("--rollback", stable, pending=True)
-            self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+            self.publish("--rollback", stable)
+            denied = self.cli("wait", "--branch", branch, "--lease-ids", ticket.lease_id, "--timeout-sec", "0",
+                              error=True)
+            self.assertEqual(denied["code"], "GIT_FENCE_DENY")
+            self.publish("--target-sha", current)
             self.assertEqual(self.cli("wait", "--branch", branch, "--lease-ids", ticket.lease_id,
                                       "--timeout-sec", "0", error=True)["reason"], "API_PIN_DRIFT")
             self.cli("recast", ticket.run_id, "one")
             occ.batch_init(self.repo, branch=branch, run_id="manual", slices=[spec])
             self.assertTrue(occ.run_slice(self.repo, "manual", "one", auto_stage=True)["staged"])
         change(child, "README.md", "more drift")
-        self.publish("--rollback", stable, pending=True)
-        self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+        self.publish("--rollback", stable)
+        self.assertEqual(self.cli("land-batch", "manual", error=True)["code"], "GIT_FENCE_DENY")
+        self.publish("--target-sha", current)
         self.assertEqual(self.cli("land-batch", "manual", error=True)["code"], "API_PIN_DRIFT")
         self.assertFalse((child / "one").exists())
         change(child, "README.md", "drift")
@@ -600,15 +608,22 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         change(child, "README.md", "advance")
         with patch.object(_candidate_tree, "export", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             occ.run_slice(self.repo, "inline", "one", rebase_target=True)
-        self.publish("--rollback", stable, pending=True)
-        self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+        self.publish("--rollback", stable)
+        before = self.cli("status", "inline")["run"]["slices"]["one"]
+        self.assertIsNone(before["pending_rebase"])
+        self.assertTrue(before["pending_f3_rebase"])
+        denied = self.cli("run", "inline", "one", "--rebase-target", error=True)
+        self.assertEqual(denied["code"], "WORKER_GIT_DENY")
+        self.assertEqual(self.cli("status", "inline")["run"]["slices"]["one"], before)
+        self.assertFalse(Path(before["wt_real"]).exists())
+        self.publish("--target-sha", current)
         self.cli("run", "inline", "one", "--continue", "--auto-stage")
         self.cli("land-batch", "inline")
         self.assertEqual((child / "one-more").read_text(), "inline")
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
-    def test_rollback_after_cleanup_retires_failed_candidate_outside_merged_batch(self):
+    def test_failed_candidate_allows_rollback_before_and_after_cleanup(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -622,14 +637,15 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.local("branch", str(self.repo), "--branch", branch, "--goal", "Deliver", "--gate", "true")
         failed = self.submit_and_wait(branch, "old", "false")
         self.assertEqual(failed["state"], "ESCALATED")
-        self.publish("--rollback", stable, pending=True)
+        self.publish("--rollback", stable)
+        self.publish("--target-sha", current)
         tip = self.submit_and_wait(branch, "new", "true")["landed_oid"]
         review_for_merge(self, self.repo, branch, tip)
         self.local("merge-main", str(self.repo), branch, tip, "--cleanup")
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
-    def test_rollback_requires_explicit_withdrawal_of_unpublishable_stages(self):
+    def test_rollback_preserves_unpublishable_stages_for_explicit_withdrawal(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -665,17 +681,16 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
                     target = change(child, "one", content)
                 failure = self.cli("land-batch", case, error=True)
                 self.assertEqual(failure["code"], code if case == "protected" else "BATCH_CONFLICT")
-                self.publish("--rollback", stable, pending=True)
-                self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+                self.publish("--rollback", stable)
+                self.assertEqual(self.cli("land-batch", case, error=True)["code"], "GIT_FENCE_DENY")
+                self.publish("--target-sha", current)
                 reset = self.cli("recast", case, "one", "--reason", "Withdraw")
-                self.assertEqual(reset["replay_failure"]["code"], code)
-                self.assertEqual(reset["replay_failure"]["target_tip"], target)
                 self.assertEqual(reset["old_staged_oid"], first["staged_oid"])
                 self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), target)
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
-    def test_forward_recast_withdraws_stable_reverify_of_inline_export(self):
+    def test_stable_reverify_and_dispatch_reject_inline_export(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         self.paths(self.home)
@@ -694,15 +709,17 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         first = self.cli("run", *args)
         self.assertEqual(first["dynamic_read_pins"], [])
         self.publish("--rollback", stable)
-        checked = self.cli("reverify", *args, "--auto-stage")
-        self.assertEqual(checked["staged_oid"], first["pinned_oid"])
-        self.assertNotIn("dynamic_read_pins", checked)
-        self.publish("--target-sha", current)
-        self.assertEqual(self.cli("land-batch", "mixed", error=True)["code"], "CANDIDATE_REBUILD_REQUIRED")
-        reset = self.cli("recast", *args)
-        self.assertEqual(reset["old_staged_oid"], first["pinned_oid"])
-        self.assertEqual(reset["old_staged_round_id"], checked["round_id"])
+        checked = self.cli("reverify", *args, "--auto-stage", error=True)
+        self.assertEqual(checked["reason"], "GIT_FENCE_DENY")
+        denied = self.cli("run", *args, error=True)
+        self.assertEqual(denied["reason"], "WORKER_GIT_DENY")
+        self.assertFalse(denied["attempt_states"])
+        item = self.cli("status", "mixed")["run"]["slices"]["one"]
+        self.assertIsNone(item["staged_oid"])
+        self.assertEqual(item["attempts_used"], 0)
+        self.assertFalse(Path(item["wt_real"]).exists())
         self.assertFalse((child / "one").exists())
+        self.publish("--target-sha", current)
         self.cli("run", *args, "--auto-stage")
         self.cli("land-batch", "mixed")
         self.assertEqual((child / "one").read_text(), "inline")
@@ -931,7 +948,10 @@ print(ticket.lease_id)
         patch_spec = dict(scope=dict(allowed=["reverified"], protected=[]),
                           edits=[dict(op="create", path="reverified", new="fresh")])
         self.cli("update-spec", "reverified", "old", "--patch", json.dumps(patch_spec))
-        self.publish("--rollback", stable, pending=True)
+        self.publish("--rollback", stable)
+        denied = self.cli("reverify", "reverified", "old", "--auto-stage", error=True)
+        self.assertEqual(denied["code"], "NO_COMPLETED_CANDIDATE")
+        self.publish("--target-sha", current)
         self.cli("run", "reverified", "old", "--auto-stage")
         self.cli("land-batch", "reverified")
         self.assertEqual((target.parent / "reverified").read_text(), "fresh")

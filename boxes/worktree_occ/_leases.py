@@ -19,7 +19,7 @@ from ._status import wait_receipt
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
 from ._state import read_json
-from . import _locators, _records
+from . import _records
 from ._rounds import RoundRequest, _stop_attempt, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
 
@@ -409,7 +409,7 @@ class LeaseKernel(WorkerCamp):
                 leases.transition(row, "ABORTED", reason)
                 leases.save_run(state, run)
                 if attempt and attempt.get("lease_id") == lease_id:
-                    leases.retire_settled(self._config_dir, run, item, attempt)
+                    leases.retire_settled(self._config_dir, item, attempt)
                 return {"ok": True, **row}
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
@@ -436,7 +436,7 @@ class LeaseKernel(WorkerCamp):
                 _stop_attempt(attempt)
             leases.save_run(state, run)
             if attempt and attempt.get("lease_id") == lease_id:
-                leases.retire_settled(self._config_dir, run, item, attempt)
+                leases.retire_settled(self._config_dir, item, attempt)
             return {"ok": True, **current}
 
     def wait_any(self, repo, *, branch, lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC):
@@ -461,10 +461,7 @@ class LeaseKernel(WorkerCamp):
                     found[index] = _park_lost(state, row)
             for row in found:
                 if row.state == "SUBMITTED":
-                    result = _absorb(repo, state, row)
-                    if result["state"] == "ABSORBED":
-                        _locators.forget(self._config_dir, row.lease_id)
-                    return result
+                    return _absorb(repo, state, row)
             for row in found:
                 if row.state != "ACTIVE":
                     with state.slice_transaction(row.run_id, row.slice_id):

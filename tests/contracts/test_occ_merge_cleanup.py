@@ -22,10 +22,8 @@ class OccMergeCleanupExam(OccTestBase):
         parent = self.root / "project"
         parent.mkdir()
         self.repo = self.repo.rename(parent / "repo")
-        retired = []
         for rid in ("first", "second"):
-            run = self.init(engine, rid, run_id=rid)
-            retired.append(run["instance_id"])
+            self.init(engine, rid, run_id=rid)
             self.assertTrue(self.run_and_stage(engine, rid, run_id=rid)["dynamic_read_pins"])
             engine.branch_configure(self.repo, "delivery", BranchContract(goal="New"), reset=True)
         self.repo = parent.rename(self.root / "moved") / "repo"
@@ -35,24 +33,10 @@ class OccMergeCleanupExam(OccTestBase):
         self.approve_delivery(engine)
         receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         self.assertIsNone(_snapshots.load_branch_snapshot(self.repo_state, receipt.target_ref))
-        history = self.merge_history(receipt)
-        self.assertEqual(history["reset_instances"], retired)
-        locators = list((engine._config_dir / "context-leases").glob("*.json"))
-        self.assertEqual(len(locators), 2)
-        self.assertTrue(all(json.loads(path.read_bytes())["repo"] == str(self.repo) for path in locators))
-        path = Path(receipt.merge_record).with_suffix(".history")
-        for invalid in (dict(instance_id=retired[0]), dict(verified_sha=self.base), dict(target_ref="refs/heads/other"),
-                        dict(reset_instances=[])):
-            write_json(path, {**history, **invalid})
-            with self.assertRaises(BbxError) as pending:
-                engine.settle_context_leases(self.unexpected_worker)
-            self.assertEqual(pending.exception.code, "CONTEXT_LEASE_PENDING")
-            self.assertTrue(all(locator.exists() for locator in locators))
-        write_json(path, history)
+        self.assertFalse(list((engine._config_dir / "context-leases").glob("*.json")))
         engine.settle_context_leases(self.unexpected_worker)
-        self.assertFalse(any(locator.exists() for locator in locators))
 
-    def test_only_matching_permanent_receipt_retires_unlanded_candidate_after_cleanup(self):
+    def test_failed_candidate_needs_no_locator_before_or_after_cleanup(self):
         engine = WorktreeOccEngine(self.edit_worker)
         ticket, = engine.submit(self.repo, branch="delivery", request_id="failed", slices=[
             dict(spec("old"), context_refs=["base.txt"], verify_cmd="false"),
@@ -66,21 +50,6 @@ class OccMergeCleanupExam(OccTestBase):
         receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
         self.assertEqual(receipt.run_ids, ("batch",))
         self.assertIsNone(_snapshots.load_branch_snapshot(self.repo_state, receipt.target_ref))
-        path = Path(receipt.merge_record)
-        pending = path.rename(path.with_name(f".{path.stem}.pending"))
-        record = json.loads(pending.read_bytes())
-        write_json(path, {key: record[key] for key in ("target_ref", "instance_id", "verified_sha")})
-        with self.assertRaises(BbxError) as incomplete:
-            engine.settle_context_leases(self.unexpected_worker)
-        self.assertEqual(incomplete.exception.code, "MERGE_RECORD_CONFLICT")
-        path.unlink()
-        for change in (None, dict(instance_id="inst_other"), dict(target_ref="refs/heads/feat/other")):
-            if change:
-                write_json(path, {**record, **change})
-            with self.assertRaises(BbxError) as blocked:
-                engine.settle_context_leases(self.unexpected_worker)
-            self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
-        pending.replace(path)
         engine.settle_context_leases(self.unexpected_worker)
         self.assertFalse(list((self.home / "config/context-leases").glob("*.json")))
         self.assertFalse(self.repo_state.run(ticket.run_id).get("merged_verified_sha"))

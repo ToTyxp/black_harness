@@ -12,7 +12,7 @@ from contracts.primitives.path_rules import fold, is_metadata_path, repo_path
 from vocab import BbxError
 
 from . import _edits, _git as g
-from .hooks.rules import BLOB_LIMIT, MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
+from .hooks.rules import BLOB_LIMIT, F3_FORMAT, MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
 
@@ -158,7 +158,7 @@ def export(repo, run, item, attempt, edits, *, tree=None):
         title = intent[:90]
         message = (f"feat({sid}): {title}\n\nIntent: {intent}\n"
                    f"Approach: Export {len(manifest)} declared changes against {base}\n"
-                   "Verify: Run the frozen slice check on this candidate")
+                   f"Verify: Run the frozen slice check on this candidate\n{F3_FORMAT}")
         stamped = "\n".join(body_lines(message, identity, stamp=True)) + "\n"
         return g.line(repo, "-c", f"user.name={g.IDENTITY_CONFIG['user.name']}",
                       "-c", f"user.email={g.IDENTITY_CONFIG['user.email']}", "commit-tree", "--no-gpg-sign",
@@ -188,23 +188,6 @@ def exporter(item, attempt):
     return original
 
 
-def legacy_reverify(attempt):
-    return (attempt["dispatch_kind"] == "reverify" and "runner_authority" not in attempt
-            and "dynamic_read_pins" not in attempt and "candidate_delta" not in attempt)
-
-
-def legacy_exporter(item, attempt):
-    """Stable reverify has no runner or pins, but can reuse a pure Git export."""
-    original = exporter(item, attempt)
-    if attempt["round_id"] == original["round_id"]:
-        return original if "dynamic_read_pins" not in original and "candidate_delta" not in original else None
-    if (not legacy_reverify(attempt) or original.get("candidate_round_id") != original["round_id"]
-            or original.get("fence_ok") is not True or original["state"] != "finished"
-            or ("dynamic_read_pins" in original) != ("candidate_delta" in original)):
-        return None
-    return original
-
-
 def edits_changed(frozen, current):
     return frozen.get("edits") != current.get("edits")
 
@@ -219,7 +202,7 @@ def owner(item, attempt):
     return original
 
 
-def check_origin(repo, run, item, attempt):
+def check_origin(repo, run, item, attempt, *, legacy=False):
     """Prove ownership even for a retired format that cannot be published."""
     base, tip = attempt["base_sha"], attempt["pinned_oid"]
     if g.line(repo, "rev-list", "-1", "--parents", tip).split() != [tip, base]:
@@ -228,7 +211,7 @@ def check_origin(repo, run, item, attempt):
     try:
         check_tree(repo, tip)
         raw = g.output(repo, "cat-file", "commit", tip)
-        body_lines(raw.partition(b"\n\n")[2].decode(), identity)
+        body_lines(raw.partition(b"\n\n")[2].decode(), identity, legacy=legacy)
         expected = f"{g.IDENTITY_CONFIG['user.name']} <{g.IDENTITY_CONFIG['user.email']}>".encode()
         authors = [line.split(b" ", 1)[1].rsplit(b" ", 2)[0] for line in raw.partition(b"\n\n")[0].splitlines()
                    if line.startswith((b"author ", b"committer "))]
@@ -257,14 +240,15 @@ def audit_retirement(repo, run, item, attempt):
     if "dynamic_read_pins" in attempt:
         audit(repo, run, item, attempt)
         return
-    check_origin(repo, run, item, attempt)
-    original = legacy_exporter(item, attempt)
-    if original is None:
+    original = exporter(item, attempt)
+    if ("candidate_delta" in original or "dynamic_read_pins" in original
+            or original.get("candidate_round_id") != original["round_id"]):
         raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
-    if "candidate_delta" in original:
-        if original["spec"]["scope"] != attempt["spec"]["scope"]:
-            _operations(original["turn"]["deliverables"], original["spec"]["scope"])
-        _audit_delta(repo, attempt, original)
+    if original["round_id"] != attempt["round_id"] and (
+            attempt["dispatch_kind"] != "reverify" or "runner_authority" in attempt
+            or "candidate_delta" in attempt or original.get("fence_ok") is not True or original["state"] != "finished"):
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    check_origin(repo, run, item, attempt, legacy=True)
 
 
 def audit(repo, run, item, attempt):

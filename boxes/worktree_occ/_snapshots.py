@@ -234,28 +234,16 @@ def stored_contract(contract):
     return record
 
 
-def reset_instances(record):
-    if "reset_instances" not in record:
-        return ()
-    identities = record["reset_instances"]
-    if (not isinstance(identities, list) or not all(isinstance(key, str) and key for key in identities)
-            or record["instance_id"] in identities or len(set(identities)) != len(identities)):
-        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", record["instance_id"])
-    return tuple(identities)
-
-
 def _instance_history(state, snapshot, *, replaces=None):
     previous = read_json(_instance_path(state, snapshot.target_ref))
     if replaces is not None and (not previous or previous["instance_id"] != replaces
                                  or previous["target_ref"] != snapshot.target_ref):
         raise BbxError("child", "BRANCH_INSTANCE_MISMATCH", snapshot.target_ref)
-    if previous and previous["instance_id"] == (replaces or snapshot.instance_id):
+    if previous and previous["instance_id"] == snapshot.instance_id:
         gate = previous.get("gate_evidence")
         if not isinstance(gate, dict) or gate.get("instance_id") != previous["instance_id"]:
             gate = {}
-        if replaces is not None:
-            return {"created_at": _records.utc_now(), "reset_instances": [*reset_instances(gate), replaces]}
-        return {key: gate[key] for key in ("created_at", "ended_at", "review_times", "reset_instances") if key in gate}
+        return {key: gate[key] for key in ("created_at", "ended_at", "review_times") if key in gate}
     return {"created_at": _records.utc_now()}
 
 
