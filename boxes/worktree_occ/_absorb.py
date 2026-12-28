@@ -13,7 +13,10 @@ from ._status import wait_receipt
 
 
 def _load(state, run_id, sid, lease_id):
-    run = state.run(run_id)
+    return _owned(state, state.run(run_id), sid, lease_id)
+
+
+def _owned(state, run, sid, lease_id):
     item = run["slices"][sid]
     row = item.get("lease")
     if not row or row["lease_id"] != lease_id:
@@ -25,10 +28,14 @@ def _load(state, run_id, sid, lease_id):
     return run, item, row
 
 
+def _check_pins(repo, tip, row, attempt):
+    _snapshots.read_pins(repo, tip, [*row["read_pins"], *attempt["dynamic_read_pins"]])
+
+
 def _validate(repo, state, run, item, row, *, mark_reported=True):
     sid = item["slice_id"]
-    _records.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
-    leases.require_owner(run, item, row["lease_id"], "SUBMITTED")
+    if row["state"] != "SUBMITTED":
+        raise BbxError("lease", "LEASE_MISMATCH", sid)
     snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
     protect = _landing.publication_protection(run, snapshot)
     attempt = latest(item)
@@ -47,7 +54,7 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
     try:
         _candidate_tree.owner(item, attempt)
-        _snapshots.read_pins(repo, tip, [*row["read_pins"], *attempt["dynamic_read_pins"]])
+        _check_pins(repo, tip, row, attempt)
     except BbxError as exc:
         if exc.code not in ("API_PIN_DRIFT", "CANDIDATE_REBUILD_REQUIRED"):
             raise
@@ -59,81 +66,95 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
     return tip, protect
 
 
-def _finish(repo, state, run, row, prepared, *, mark_reported=True):
-    item = run["slices"][row["slice_id"]]
-    leases.transition(row, "ABSORBED")
-    latest(item)["join_verify"] = prepared["verify"]
-    if mark_reported:
-        item["reported"] = True
-    _landing._finish_landing(repo, state, run, prepared)
-    return wait_receipt(run, leases.projected(row))
-
-
-def _finish_group(repo, state, run, pending, target_lease_id, *, mark_reported=True):
-    lease_ids = pending["lease_ids"]
-    verifies = pending["group_verifies"]
-    by_id = {row["lease_id"]: row for row in run.get("publication_leases", ())}
-    target_row = None
-    for lid in lease_ids:
-        row = by_id[lid]
+def _settle(repo, state, run, prepared, rows, failure, report_id=None):
+    """Commit the prefix and its first failure in one run snapshot."""
+    for row in rows:
         sid = row["slice_id"]
         item = run["slices"][sid]
         item["lease"] = row
         leases.transition(row, "ABSORBED")
         attempt = latest(item)
-        attempt["join_verify"] = verifies[sid]
-        attempt["group_lease_ids"] = list(lease_ids)
-        attempt["group_landed_oid"] = pending["landed_oid"]
-        if lid == target_lease_id:
-            if mark_reported:
-                item["reported"] = True
-            target_row = row
-    _landing._finish_landing(repo, state, run, pending)
-    return wait_receipt(run, leases.projected(target_row))
+        if prepared.get("mode") == "absorb_group":
+            attempt["join_verify"] = prepared["group_verifies"][sid]
+            attempt["group_lease_ids"] = list(prepared["lease_ids"])
+            attempt["group_landed_oid"] = prepared["landed_oid"]
+        else:
+            attempt["join_verify"] = prepared["verify"]
+    if failure is not None:
+        item = run["slices"][failure["slice_id"]]
+        row = leases.require_owner(run, item, failure["lease_id"], "SUBMITTED")
+        leases.transition(row, "ESCALATED", failure["reason"])
+        for key in ("join_verify", "failure_attribution"):
+            if failure[key] is not None:
+                latest(item)[key] = failure[key]
+        rows = [*rows, row]
+    reported = next((row for row in rows if row["lease_id"] == report_id), None)
+    if reported:
+        run["slices"][reported["slice_id"]]["reported"] = True
+    if prepared is not None:
+        prepared.pop("first_failure", None)
+        _landing._finish_landing(repo, state, run, prepared)
+    else:
+        leases.save_run(state, run)
+    return wait_receipt(run, leases.projected(reported)) if reported else None
 
 
-def _recover_landing(repo, state, run, lease_id, *, mark_reported=True):
-    """Resolve the WAL before applying today's branch contract to any new publication."""
-    pending = pending_landing(run)
+def _journal_rows(run, pending):
     if pending.get("mode") == "absorb_group":
-        lease_ids = pending.get("lease_ids", ())
-        if lease_id not in lease_ids:
-            raise BbxError("lease", "LANDING_PENDING", run["run_id"])
-        pub = {row["lease_id"]: row for row in run.get("publication_leases", ())}
-        if list(pub) != list(lease_ids):
+        rows = run.get("publication_leases", ())
+        ids = [row["lease_id"] for row in rows]
+        if (len(ids) < 2 or len(set(ids)) != len(ids) or ids != pending["lease_ids"]
+                or {row["slice_id"] for row in rows} != set(pending["group_verifies"])):
             raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
-        for lid in lease_ids:
-            row = pub[lid]
-            sid = row["slice_id"]
-            item = run["slices"][sid]
-            attempt = latest(item)
-            if (row["state"] != "SUBMITTED" or item.get("lease") is not None
-                    or not attempt or attempt.get("lease_id") != lid
-                    or sid not in pending["slice_heads"]):
-                raise BbxError("lease", "LEASE_MISMATCH", sid)
-            for key in ("join_verify", "group_lease_ids", "group_landed_oid"):
-                attempt.pop(key, None)
-        _landing._check_instance(state, run["target_ref"], run["instance_id"])
-        if _landing.reconcile_landing(repo, state, run):
-            return _finish_group(repo, state, run, pending, lease_id, mark_reported=mark_reported)
-        return None
-    if pending.get("lease_id") != lease_id:
-        raise BbxError("lease", "LANDING_PENDING", run["run_id"])
-    sid = next((s for s, item in run["slices"].items()
-                if (item.get("lease") or {}).get("lease_id") == lease_id), None)
-    if sid is None:
+        return rows
+    rows = [row for item in run["slices"].values()
+            if (row := item.get("lease")) and row["lease_id"] == pending["lease_id"]]
+    if len(rows) != 1 or pending["slice_heads"].get(rows[0]["slice_id"]) != pending["landed_oid"]:
         raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
-    row = run["slices"][sid]["lease"]
-    attempt = latest(run["slices"][sid])
-    if (row["state"] != "SUBMITTED" or not attempt or attempt.get("lease_id") != lease_id
-            or pending["slice_heads"].get(sid) != pending["landed_oid"]):
+    return rows
+
+
+def _journal_attempt(run, sid, lease_id):
+    item = run["slices"][sid]
+    row = leases.require_owner(run, item, lease_id, "SUBMITTED")
+    attempt = latest(item)
+    if (not attempt or attempt.get("lease_id") != lease_id or attempt["generation"] != row["generation"]
+            or attempt["pinned_oid"] != row["candidate_oid"]):
         raise BbxError("lease", "LEASE_MISMATCH", sid)
+    return attempt
+
+
+def _recover_landing(repo, state, run, stack, *, abort_sid=None):
+    """Lock the complete run journal before selecting any caller's receipt."""
+    pending = leases.absorption_journal(run)
+    rows = _journal_rows(run, pending) if pending else ()
+    failure = pending.get("first_failure") if pending else None
+    affected = {row["slice_id"] for row in rows}
+    if failure:
+        affected.add(failure["slice_id"])
+    for sid in sorted(affected | ({abort_sid} if abort_sid is not None else set())):
+        stack.enter_context(state.slice_lock(run["run_id"], sid))
+    if not pending:
+        return False
+    for row in rows:
+        sid = row["slice_id"]
+        item = run["slices"][sid]
+        if sid not in pending["slice_heads"] or (pending.get("mode") == "absorb_group" and item.get("lease")):
+            raise BbxError("lease", "LEASE_MISMATCH", sid)
+        item["lease"] = row
+        attempt = _journal_attempt(run, sid, row["lease_id"])
+        for key in ("join_verify", "group_lease_ids", "group_landed_oid"):
+            attempt.pop(key, None)
+    if failure:
+        sid = failure["slice_id"]
+        if sid in pending["slice_heads"]:
+            raise BbxError("lease", "LEASE_MISMATCH", sid)
+        _journal_attempt(run, sid, failure["lease_id"])
     _landing._check_instance(state, run["target_ref"], run["instance_id"])
-    # Only _finish can promote a journal's verification to a settled success.
-    attempt.pop("join_verify", None)
-    if _landing.reconcile_landing(repo, state, run):
-        return _finish(repo, state, run, row, pending, mark_reported=mark_reported)
-    return None
+    if not _landing.reconcile_landing(repo, state, run):
+        return False
+    _settle(repo, state, run, pending, rows, failure)
+    return abort_sid in affected
 
 
 def _prior_obligations(run):
@@ -196,9 +217,11 @@ def _replay_group(repo, run_snap, validated, tip):
         source = row["candidate_oid"]
         ref = g.imported_ref(run_id, sid)
         try:
+            if cur_tip != tip:
+                _check_pins(repo, cur_tip, row, attempt)
             merged = _landing._replay(repo, cur_tip, run_snap["base_sha"], source, attempt["spec"]["scope"])
         except BbxError as exc:
-            if exc.code not in ("BATCH_CONFLICT", "EMPTY_DELTA"):
+            if exc.code not in ("BATCH_CONFLICT", "EMPTY_DELTA", "API_PIN_DRIFT"):
                 raise
             return replayed, (sid, exc.code)
         cur_tip = merged
@@ -217,8 +240,8 @@ def _recheck_group(repo, state, run_snap, sids, tip, protect, target_lease):
             or current["target_ref"] != run_snap["target_ref"] or current["landed"]):
         raise BbxError("lease", "LEASE_MISMATCH", sids[0])
     for sid in sids:
-        _, draft, owned = _load(state, run_id, sid, run_snap["slices"][sid]["lease"]["lease_id"])
         orig = run_snap["slices"][sid]
+        _, draft, owned = _owned(state, current, sid, orig["lease"]["lease_id"])
         expected = {**orig, "host_released": True} if draft.get("host_released") else orig
         if draft != expected:
             raise BbxError("lease", "LEASE_MISMATCH", sid)
@@ -236,49 +259,43 @@ def _recheck_group(repo, state, run_snap, sids, tip, protect, target_lease):
 
 def _prepare_snapshot(repo, state, lease):
     run_id, target_sid, target_id = lease.run_id, lease.slice_id, lease.lease_id
-    for _ in range(2):
-        with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
-            run = state.run(run_id)
-            if pending := pending_landing(run):
-                group_sids = ({r["slice_id"] for r in run.get("publication_leases", ())}
-                              if pending.get("mode") == "absorb_group" else set())
-                for sid in sorted(group_sids | {target_sid}):
-                    stack.enter_context(state.slice_lock(run_id, sid))
-                if completed := _recover_landing(repo, state, run, target_id, mark_reported=True):
-                    return "done", completed
+    with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
+        run = state.run(run_id)
+        if pending_landing(run):
+            if not leases.absorption_journal(run):
+                raise BbxError("lease", "LANDING_PENDING", run_id)
+            _recover_landing(repo, state, run, stack)
+            return "done", None
+        target_row = run["slices"][target_sid].get("lease")
+        if not target_row or target_row["lease_id"] != target_id:
+            raise BbxError("lease", "LEASE_MISMATCH", target_sid)
+        if target_row["state"] != "SUBMITTED":
+            stack.enter_context(state.slice_lock(run_id, target_sid))
+            _, target_item, target_row = _owned(state, run, target_sid, target_id)
+            if target_row["state"] not in ("ESCALATED", "ABSORBED"):
+                raise BbxError("lease", "LEASE_MISMATCH", target_sid)
+            if not target_item.get("reported"):
+                target_item["reported"] = True
+                leases.save_run(state, run)
+            return "done", wait_receipt(run, leases.projected(target_row))
+        g_sids = [sid for sid in run["planned_slices"]
+                  if (r := run["slices"][sid].get("lease")) and r["state"] == "SUBMITTED"]
+        for sid in sorted(g_sids):
+            stack.enter_context(state.slice_lock(run_id, sid))
+        validated, tip, protect = [], None, None
+        for sid in g_sids:
+            _, item, row = _owned(state, run, sid, run["slices"][sid]["lease"]["lease_id"])
+            checked = _validate(repo, state, run, item, row, mark_reported=(sid == target_sid))
+            if checked is None:
+                if sid == target_sid:
+                    return "done", wait_receipt(run, leases.projected(row))
                 continue
-            target_item = run["slices"][target_sid]
-            target_row = target_item.get("lease")
-            if not target_row or target_row["lease_id"] != target_id:
-                raise BbxError("lease", "LEASE_MISMATCH", target_sid)
-            if target_row["state"] != "SUBMITTED":
-                stack.enter_context(state.slice_lock(run_id, target_sid))
-                run, target_item, target_row = _load(state, run_id, target_sid, target_id)
-                if target_row["state"] in ("ESCALATED", "ABSORBED"):
-                    if not target_item.get("reported"):
-                        target_item["reported"] = True
-                        leases.save_run(state, run)
-                    return "done", wait_receipt(run, leases.projected(target_row))
-                raise BbxError("lease", "LEASE_MISMATCH", target_sid)
-            g_sids = [sid for sid in run["planned_slices"]
-                      if (r := run["slices"][sid].get("lease")) and r["state"] == "SUBMITTED"]
-            for sid in sorted(g_sids):
-                stack.enter_context(state.slice_lock(run_id, sid))
-            validated, tip, protect = [], None, None
-            for sid in g_sids:
-                item = run["slices"][sid]
-                row = item["lease"]
-                _load(state, run_id, sid, row["lease_id"])
-                checked = _validate(repo, state, run, item, row, mark_reported=(sid == target_sid))
-                if checked is None:
-                    if sid == target_sid:
-                        return "done", wait_receipt(run, leases.projected(row))
-                    continue
-                tip, protect = checked
-                validated.append(sid)
-            g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
-            return "ready", (state.run(run_id), validated, tip, protect)
-    raise BbxError("lease", "LANDING_PENDING", run_id)
+            if validated and checked != (tip, protect):
+                raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
+            tip, protect = checked
+            validated.append(sid)
+        g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
+        return "ready", (run, validated, tip, protect)
 
 
 def _absorb(repo, state, lease, *, wanted=()):
@@ -311,47 +328,26 @@ def _absorb(repo, state, lease, *, wanted=()):
         current, early = _recheck_group(repo, state, run_snap, involved, tip, protect, lease)
         if early is not None:
             return early
+        slices = current["slices"]
+        rows = [slices[c.slice_id]["lease"] for c in healthy]
+        report_id = lease.lease_id if wanted else slices[involved[0]]["lease"]["lease_id"]
+        failure = None
+        if failed_info is not None:
+            sid, reason, verify, attribution = failed_info
+            failure = {"slice_id": sid, "lease_id": slices[sid]["lease"]["lease_id"], "reason": reason,
+                       "join_verify": verify, "failure_attribution": attribution}
         prepared = _prepared_record(current, tip, healthy, group_results) if healthy else None
         if prepared is not None:
             _landing._check_landing_protection(repo, current, prepared, protect)
+            if failure is not None:
+                # The failed lease stays reserved until the prefix is known to be published.
+                prepared["first_failure"] = failure
 
             def record():
                 if len(healthy) >= 2:
-                    current["publication_leases"] = [
-                        current["slices"][c.slice_id].pop("lease") for c in healthy
-                    ]
+                    current["publication_leases"] = [slices[c.slice_id].pop("lease") for c in healthy]
                 _landing.record_landing(repo, state, current, prepared)
 
             g.advance(repo, current["target_ref"], tip, prepared["landed_oid"],
                       verify=tuple((c.ref, c.source_oid) for c in healthy), require_checkout=True, record=record)
-
-        report_failed = False
-        if failed_info is not None:
-            fsid, freason, fverify, fattr = failed_info
-            fitem = current["slices"][fsid]
-            frow = fitem["lease"]
-            leases.transition(frow, "ESCALATED", freason)
-            if fverify is not None:
-                latest(fitem)["join_verify"] = fverify
-            if fattr is not None:
-                latest(fitem)["failure_attribution"] = fattr
-            report_failed = (not healthy and not wanted) or (frow["lease_id"] == lease.lease_id)
-            if report_failed:
-                fitem["reported"] = True
-
-        if prepared is not None:
-            report_healthy = any(c.lease_id == lease.lease_id for c in healthy)
-            if len(healthy) == 1:
-                receipt = _finish(repo, state, current, current["slices"][healthy[0].slice_id]["lease"],
-                                  prepared, mark_reported=report_healthy)
-            else:
-                target_lid = lease.lease_id if report_healthy else healthy[0].lease_id
-                receipt = _finish_group(repo, state, current, prepared, target_lid, mark_reported=report_healthy)
-            if report_healthy:
-                return receipt
-        else:
-            leases.save_run(state, current)
-
-        if report_failed:
-            return wait_receipt(current, leases.projected(current["slices"][failed_info[0]]["lease"]))
-        return None
+        return _settle(repo, state, current, prepared, rows, failure, report_id)

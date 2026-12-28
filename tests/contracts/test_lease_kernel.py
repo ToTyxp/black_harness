@@ -206,6 +206,46 @@ class LeaseAdmissionExam(LeaseKernelBase):
         self.assertFalse((self.child / "src/one.txt").exists())
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def test_dynamic_pin_drift_during_join_persists_escalation_and_releases_scope(self):
+        ticket, = self.submit("pin-race", dict(spec("one"), context_refs=["base.txt"])).tickets
+        self.job(ticket.lease_id)
+        before = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        self.assertTrue(before["rounds"][-1]["dynamic_read_pins"])
+
+        def drift(*args):
+            (self.child / "base.txt").write_text("changed during join\n")
+            commit_paths(self.child, "Change dependency", "base.txt")
+            return 0
+
+        with self.verifier(side_effect=drift):
+            receipt = self.wait(ticket.lease_id)
+        self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
+        item = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        self.assertEqual(item["lease"]["state"], "ESCALATED")
+        self.assertEqual(item["lease"]["detail"], "API_PIN_DRIFT")
+        self.assertTrue(item["reported"])
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery"), ())
+        self.assertEqual(self.wait(ticket.lease_id), receipt)
+        self.assertFalse((self.child / "src/one.txt").exists())
+
+    def test_group_replay_checks_static_and_dynamic_pins_on_actual_parent(self):
+        for name, reader in (("static", spec("reader", pins=["base.txt"])),
+                             ("dynamic", dict(spec("reader"), context_refs=["base.txt"]))):
+            with self.subTest(name=name):
+                old = (self.child / "base.txt").read_text()
+                writer = dict(spec("writer", "base.txt"), verify_cmd="true", edits=[
+                    {"op": "edit", "path": "base.txt", "old": old, "new": name + "\n"},
+                ])
+                first, second = self.submit(name, writer, reader).tickets
+                for ticket in (first, second):
+                    self.assertTrue(self.job(ticket.lease_id)["ok"])
+                failed = self.wait(second.lease_id)
+                self.assertEqual((failed["state"], failed["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
+                self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+                self.assertEqual((self.child / "base.txt").read_text(), name + "\n")
+                self.assertFalse((self.child / "src/reader.txt").exists())
+                self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
     def test_tip_race_and_pending_publication_recover_without_export(self):
         ticket, = self.submit("race", spec("one")).tickets
         key = ticket.lease_id
@@ -1267,6 +1307,79 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.assertEqual(self.wait(four.lease_id)["state"], "ABSORBED")
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def _failing_prefix(self, size):
+        suffix = f"bad{size}"
+        prefix = [dict(spec(f"good{size}{index}"), verify_cmd=f"test ! -f src/{suffix}.txt")
+                  for index in range(size)]
+        tickets = self.submit(f"prefix-{size}", *prefix,
+                              dict(spec(suffix), verify_cmd=f"test -f src/{suffix}.txt")).tickets
+        for ticket in tickets:
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        return tickets[:-1], tickets[-1]
+
+    def test_wait_failed_ticket_recovers_published_single_and_group_prefix_once(self):
+        for size in (1, 2):
+            with self.subTest(size=size):
+                prefix, failed = self._failing_prefix(size)
+                with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+                    self.wait(failed.lease_id)
+                tip = _git.head(self.child)
+                pending = self.repo_state.run(failed.run_id)
+                if size == 1:
+                    journal = pending["pending_landing"]
+                    self.assertEqual(journal["lease_id"], prefix[0].lease_id)
+                else:
+                    journal = pending["pending_f3_landing"]
+                    self.assertEqual(journal["mode"], "absorb_group")
+                    self.assertEqual(journal["lease_ids"], [t.lease_id for t in prefix])
+                    self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], journal["lease_ids"])
+                evidence = journal["first_failure"]
+                self.assertEqual(evidence["lease_id"], failed.lease_id)
+                self.assertEqual(evidence["failure_attribution"]["failure_class"], "multi_candidate_interaction")
+                self.assertEqual(pending["slices"][failed.slice_id]["lease"]["state"], "SUBMITTED")
+                with (patch.object(_git, "advance", side_effect=AssertionError("duplicate CAS")),
+                      patch.object(_verify, "verify_many", side_effect=AssertionError("duplicate verification"))):
+                    receipt = self.wait(failed.lease_id)
+                    self.assertEqual(receipt["lease_id"], failed.lease_id)
+                    self.assertEqual(receipt["state"], "ESCALATED")
+                    self.assertEqual(receipt["failure_attribution"], evidence["failure_attribution"])
+                    self.assertEqual(receipt["join_verify"], evidence["join_verify"])
+                    self.assertEqual(self.wait(failed.lease_id), receipt)
+                    for member in prefix:
+                        self.assertEqual(self.wait()["lease_id"], member.lease_id)
+                self.assertEqual(_git.head(self.child), tip)
+                self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+                settled = self.repo_state.run(failed.run_id)
+                self.assertIsNone(settled["pending_landing"])
+                self.assertIsNone(settled["pending_f3_landing"])
+                self.assertNotIn("publication_leases", settled)
+
+    def test_abort_failed_ticket_cancels_unpublished_group_without_promoting_evidence(self):
+        prefix, failed = self._failing_prefix(2)
+        with self.interrupt_after_checkout(self.child), self.assertRaises(KeyboardInterrupt):
+            self.wait(failed.lease_id)
+        self.assertEqual(self.abort(failed.lease_id)["state"], "ABORTED")
+        run = self.repo_state.run(failed.run_id)
+        self.assertIsNone(run["pending_f3_landing"])
+        self.assertEqual(_git.head(self.child), self.base)
+        self.assertNotIn("failure_attribution", run["slices"][failed.slice_id]["rounds"][-1])
+        for member in prefix:
+            item = run["slices"][member.slice_id]
+            self.assertEqual(item["lease"]["state"], "SUBMITTED")
+            self.assertNotIn("join_verify", item["rounds"][-1])
+        self.assertEqual(self.wait(prefix[0].lease_id)["group_lease_ids"], [t.lease_id for t in prefix])
+
+    def test_abort_prefix_after_publication_preserves_unreported_failure(self):
+        prefix, failed = self._failing_prefix(2)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.wait(failed.lease_id)
+        self.assertEqual(self.abort(prefix[0].lease_id)["state"], "ABSORBED")
+        with patch.object(_verify, "verify_many", side_effect=AssertionError("duplicate verification")):
+            receipt = self.wait(failed.lease_id)
+        self.assertEqual(receipt["state"], "ESCALATED")
+        self.assertEqual(receipt["failure_attribution"]["failure_class"], "multi_candidate_interaction")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
     def test_absorb_group_abort_after_advance_settles_all_members(self):
         one, two = self.submit("wal-abort-adv", spec("one"), spec("two")).tickets
         self.job(one.lease_id)
@@ -1279,6 +1392,33 @@ class LeaseRecoveryExam(LeaseKernelBase):
         first_receipt = self.wait()
         self.assertEqual(first_receipt["group_landed_oid"], tip)
         self.assertEqual(self.wait()["landed_oid"], tip)
+
+    def test_streaming_ready_slice_cannot_block_prior_unreported_receipts(self):
+        one, two, three, four = self.submit("stream", *(spec(s) for s in ("one", "two", "three", "four"))).tickets
+        for ticket in (one, two, three):
+            self.job(ticket.lease_id)
+        verify_many = _verify.verify_many
+        arriving = [four]
+
+        def finish_during_join(*args, **kwargs):
+            if arriving:
+                self.job(arriving.pop().lease_id)
+            return verify_many(*args, **kwargs)
+
+        with patch.object(_verify, "verify_many", side_effect=finish_during_join):
+            receipt = self.wait(one.lease_id)
+        self.assertEqual(receipt["group_lease_ids"], [one.lease_id, two.lease_id, three.lease_id])
+        self.assertEqual(self.engine.open_leases(self.repo, "delivery")[0].state, "SUBMITTED")
+        (self.child / "base.txt").write_text("dirty\n")
+        with (patch.object(_landing, "_replay", side_effect=AssertionError("unexpected replay")),
+              patch.object(_verify, "verify_many", side_effect=AssertionError("unexpected check"))):
+            self.assertEqual(self.wait()["lease_id"], two.lease_id)
+            selected = self.engine.wait_any(self.repo, branch="delivery", timeout_sec=0,
+                                            lease_ids=[four.lease_id, three.lease_id])
+            self.assertEqual(selected["lease_id"], three.lease_id)
+            self.assertEqual(selected["group_landed_oid"], receipt["group_landed_oid"])
+        self.check_error("DIRTY_WORKTREE", self.wait, four.lease_id)
+        self.abort(four.lease_id)
 
     def test_new_submit_retires_unreported_absorbed_group_members(self):
         one, two = self.submit("group-one", spec("one"), spec("two")).tickets

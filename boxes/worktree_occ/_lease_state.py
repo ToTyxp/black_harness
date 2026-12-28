@@ -209,27 +209,42 @@ def locate_lease(state, lease_id, target=None):
     raise BbxError("lease", "LEASE_NOT_FOUND", str(lease_id))
 
 
+def absorption_journal(run):
+    pending = _state.pending_landing(run)
+    if pending and ("lease_id" in pending or pending.get("mode") == "absorb_group"):
+        return pending
+    return None
+
+
 def pending_leases(state, target, instance_id, wanted):
-    pub_found, found = [], []
+    """Reconcile matching runs first, then drain settled receipts before starting another group."""
+    journals, ready, submitted, other = [], [], [], []
     for run in state.hot_runs():
         if run["target_ref"] != target or "request" not in run or run["instance_id"] != instance_id:
             continue
-        pending = _state.pending_landing(run) or {}
-        if pending.get("mode") == "absorb_group":
-            for row in run.get("publication_leases", ()):
-                if not wanted or row["lease_id"] in wanted:
-                    pub_found.append(projected(row))
-        for item in run["slices"].values():
-            if not (row := item.get("lease")):
+        pending = absorption_journal(run)
+        publishing = {row["slice_id"]: row for row in run.get("publication_leases", ())} if pending else {}
+        matched = False
+        for sid in run["planned_slices"]:
+            item = run["slices"][sid]
+            row = publishing.get(sid) or item.get("lease")
+            if not row:
                 continue
             unreported = row["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported")
-            if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
-                lease = projected(row)
-                if pending.get("lease_id") == row["lease_id"]:
-                    found.insert(0, lease)
-                else:
-                    found.append(lease)
-    return pub_found + found
+            if wanted and row["lease_id"] not in wanted:
+                continue
+            if not wanted and row["state"] not in OPEN_LEASE_STATES and not unreported:
+                continue
+            matched = True
+            if unreported and row["state"] == "ABSORBED":
+                ready.append(projected(row))
+            elif row["state"] == "SUBMITTED":
+                submitted.append(projected(row))
+            else:
+                other.append(projected(row))
+        if matched and pending:
+            journals.append(run["run_id"])
+    return journals, ready + submitted + other
 
 
 def retire_reported_absorbed(state, target, instance_id, *, exclude_run_id=None):

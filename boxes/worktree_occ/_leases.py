@@ -18,7 +18,7 @@ from . import _budget, _journals, _landing, _snapshots, _lease_state as leases
 from ._status import wait_receipt
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
-from ._state import pending_landing, read_json
+from ._state import read_json
 from . import _records
 from ._lease_state import host_exited as _host_exited, lease_binding as _binding, locate_lease as _locate, pending_leases as _pending_leases
 from ._rounds import RoundRequest, _stop_attempt, _worker_policy
@@ -230,6 +230,18 @@ def _abort_reverify(state, run, row, attempt, reason):
     return {"ok": stopped, **row}
 
 
+def _finish_abort(config, state, run, item, row, reason):
+    attempt = latest(item)
+    owned = attempt and attempt.get("lease_id") == row["lease_id"]
+    if owned:
+        _stop_attempt(attempt)
+    leases.transition(row, "ABORTED", reason)
+    leases.save_run(state, run)
+    if owned:
+        leases.retire_settled(config, item, attempt)
+    return {"ok": True, **row}
+
+
 class LeaseKernel(WorkerCamp):
     """The composition root launches hosts only for a fresh registration."""
 
@@ -355,31 +367,17 @@ class LeaseKernel(WorkerCamp):
         run_id, sid = _locate(state, lease_id, target)
         with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
             run = state.run(run_id)
-            pending = pending_landing(run) or {}
-            if pending.get("mode") == "absorb_group" and lease_id in pending.get("lease_ids", ()):
-                for group_sid in sorted({r["slice_id"] for r in run.get("publication_leases", ())} | {sid}):
-                    stack.enter_context(state.slice_lock(run_id, group_sid))
-                if completed := _recover_landing(repo, state, run, lease_id, mark_reported=False):
-                    return completed
-            else:
-                stack.enter_context(state.slice_lock(run_id, sid))
+            settled = _recover_landing(repo, state, run, stack, abort_sid=sid)
             run, item, row = _load(state, run_id, sid, lease_id)
-            if (pending_landing(run) or {}).get("lease_id") == lease_id:
-                if completed := _recover_landing(repo, state, run, lease_id, mark_reported=False):
-                    return completed
+            if settled:
+                return wait_receipt(run, leases.projected(row))
             if row["state"] not in OPEN_LEASE_STATES:
                 return {"ok": row["state"] == "ABORTED", **row}
             attempt = latest(item)
             if attempt and attempt["dispatch_kind"] == "reverify":
                 return _abort_reverify(state, run, row, attempt, reason)
             if row["state"] == "SUBMITTED" or _never_dispatched(run, item, row):
-                if attempt and attempt.get("lease_id") == lease_id:
-                    _stop_attempt(attempt)
-                leases.transition(row, "ABORTED", reason)
-                leases.save_run(state, run)
-                if attempt and attempt.get("lease_id") == lease_id:
-                    leases.retire_settled(self._config_dir, item, attempt)
-                return {"ok": True, **row}
+                return _finish_abort(self._config_dir, state, run, item, row, reason)
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
             leases.save_run(state, run)
@@ -400,13 +398,7 @@ class LeaseKernel(WorkerCamp):
                     return {"ok": False, **current}
             if not prior or proof.reason != "not_started":
                 leases.bind(current, proof.pool_instance_id, proof.thread_id, proof.turn_id)
-            leases.transition(current, "ABORTED", reason)
-            if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
-                _stop_attempt(attempt)
-            leases.save_run(state, run)
-            if attempt and attempt.get("lease_id") == lease_id:
-                leases.retire_settled(self._config_dir, item, attempt)
-            return {"ok": True, **current}
+            return _finish_abort(self._config_dir, state, run, item, current, reason)
 
     def wait_any(self, repo, *, branch, lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC):
         repo, state = self._repository(repo)
@@ -421,34 +413,38 @@ class LeaseKernel(WorkerCamp):
             delegation = _records.require_active_branch(state, target)
             instance_id = delegation.child_instance_id if delegation else _records.instance(state, target)
             expired = monotonic() >= deadline
-            found = _pending_leases(state, target, instance_id, wanted)
+            journals, found = _pending_leases(state, target, instance_id, wanted)
             if wanted - {row.lease_id for row in found}:
                 raise BbxError("lease", "LEASE_NOT_FOUND")
             # Recheck all losses before an earlier result can mask a dead camp.
             for index, row in enumerate(found):
                 if row.state == "UNKNOWN":
                     found[index] = _park_lost(state, row)
-            for row in found:
-                if row.state == "SUBMITTED":
-                    if receipt := _absorb(repo, state, row, wanted=wanted):
-                        return receipt
-                    break
-            else:
-                for row in found:
-                    if row.state != "ACTIVE":
-                        with state.slice_transaction(row.run_id, row.slice_id):
-                            run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
-                            if not delegation and _records.instance(state, target) != row.instance_id:
-                                raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
-                            if current["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported"):
-                                item["reported"] = True
-                                leases.save_run(state, run)
-                            return wait_receipt(run, leases.projected(current))
+            if journals:
+                run_id = journals[0]
+                with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
+                    _recover_landing(repo, state, state.run(run_id), stack)
+                continue
+            row = next((entry for entry in found if entry.state != "ACTIVE"), None)
+            if row is None:
                 if expired or not found:
-                    return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
+                    return {"ok": True, "timed_out": bool(found), "pending": [entry.lease_id for entry in found]}
                 remaining = deadline - monotonic()
                 if remaining > 0:
                     sleep(min(remaining, 0.1))
+                continue
+            if row.state == "SUBMITTED":
+                if receipt := _absorb(repo, state, row, wanted=wanted):
+                    return receipt
+                continue
+            with state.slice_transaction(row.run_id, row.slice_id):
+                run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
+                if not delegation and _records.instance(state, target) != row.instance_id:
+                    raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
+                if current["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported"):
+                    item["reported"] = True
+                    leases.save_run(state, run)
+                return wait_receipt(run, leases.projected(current))
 
 
 def _park_lost(state, lease):

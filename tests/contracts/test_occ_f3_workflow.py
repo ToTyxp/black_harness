@@ -133,6 +133,69 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         self.assertTrue((self.child / "src/s1.txt").exists())
         self.assertFalse((self.child / "src/forbidden.txt").exists())
 
+    def test_regression_uses_owners_of_the_reported_group_failure_when_probe_differs(self):
+        cmd_a = "test ! -f src/add.txt || test ! -f src/breaker.txt"
+        cmd_b = "test ! -f src/breaker.txt"
+        a, b, add, breaker = self.submit(
+            "two-obligations", dict(spec("a"), verify_cmd=cmd_a), dict(spec("b"), verify_cmd=cmd_b),
+            dict(spec("add"), verify_cmd="test -f src/add.txt"),
+            dict(spec("breaker"), verify_cmd="test -f src/breaker.txt"),
+        ).tickets
+        for ticket in (a, b):
+            self.job(ticket.lease_id)
+        for ticket in (a, b):
+            self.assertEqual(self.wait(ticket.lease_id)["state"], "ABSORBED")
+        for ticket in (add, breaker):
+            self.job(ticket.lease_id)
+        failures = {}
+        verify_many = _verify.verify_many
+
+        def capture(repo, oid, commands, **kwargs):
+            results = verify_many(repo, oid, commands, **kwargs)
+            failed = tuple(cmd for cmd in commands if not results[cmd].ok)
+            if failed:
+                failures[failed] = oid
+            return results
+
+        with patch.object(_verify, "verify_many", side_effect=capture):
+            receipt = self.wait(breaker.lease_id)
+        self.assertIn((cmd_b,), failures)
+        self.assertEqual(receipt["state"], "ESCALATED")
+        self.assertEqual(receipt["join_verify"]["command"], cmd_a)
+        self.assertEqual(receipt["failure_attribution"], {
+            "failure_class": "regression_obligation", "tree_oid": failures[cmd_a, cmd_b],
+            "failed_cmd": cmd_a, "contributing_slices": ["a", "breaker"],
+        })
+        self.assertNotEqual(failures[cmd_b,], failures[cmd_a, cmd_b])
+        self.assertEqual(self.wait(add.lease_id)["state"], "ABSORBED")
+
+    def test_other_run_breaking_baseline_obligation_leaves_innocent_candidate_submitted(self):
+        prior, innocent = self.submit(
+            "original", dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),
+            dict(spec("innocent"), verify_cmd="test -f src/innocent.txt"),
+        ).tickets
+        self.job(prior.lease_id)
+        self.assertEqual(self.wait(prior.lease_id)["state"], "ABSORBED")
+        self.job(innocent.lease_id)
+        other, = self.submit("advance", dict(spec("other"), verify_cmd="test -f src/other.txt")).tickets
+        self.job(other.lease_id)
+        self.assertEqual(self.wait(other.lease_id)["state"], "ABSORBED")
+        tip = _git.head(self.child)
+        with patch.object(_git, "advance", side_effect=AssertionError("baseline is failing")):
+            self.check_error("BASELINE_VERIFY_FAILED", self.wait, innocent.lease_id)
+        self.assertEqual(_git.head(self.child), tip)
+        self.assertFalse((self.child / "src/innocent.txt").exists())
+        item = self.repo_state.run(innocent.run_id)["slices"]["innocent"]
+        self.assertEqual(item["lease"]["state"], "SUBMITTED")
+        self.assertFalse(item.get("reported"))
+        self.assertNotIn("failure_attribution", item["rounds"][-1])
+        self.assertNotIn("join_verify", item["rounds"][-1])
+        open_lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual((open_lease.lease_id, open_lease.state), (innocent.lease_id, "SUBMITTED"))
+        (self.child / "src/other.txt").unlink()
+        commit_paths(self.child, "Restore prior obligation", "src/other.txt")
+        self.assertEqual(self.wait(innocent.lease_id)["state"], "ABSORBED")
+
     def test_local_candidate_and_nondeterministic_failure_attributions(self):
         bad, = self.submit("local-fail", {**spec("one"), "verify_cmd": "false"}).tickets
         bad_job = self.job(bad.lease_id)

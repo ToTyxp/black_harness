@@ -49,6 +49,11 @@ def _owners(slices, cmd):
     return seen
 
 
+def _regression(oid, result, obligations, candidate):
+    owners = _owners(obligations, result.command)
+    return _attr("regression_obligation", oid, result.command, [*owners, candidate.slice_id]), result
+
+
 def _verify_prefix(repo, tree_oid, commands, memo):
     pending = []
     for cmd in commands:
@@ -93,8 +98,7 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
 
     if rank == 1:
         if failed_cmd != candidate.verify_cmd and failed_cmd in prior_cmds:
-            owners = _owners(prior_slices, failed_cmd)
-            return _attr("regression_obligation", tree_r, failed_cmd, [*owners, candidate.slice_id]), failed_res
+            return _regression(tree_r, failed_res, prior_slices, candidate)
         return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
     try:
@@ -112,10 +116,10 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     if (probe_oid, probe_cmd) in prior_passed:
         return _attr("nondeterministic_command", probe_oid, probe_cmd, [candidate.slice_id]), probe_res
     if probe_cmd != candidate.verify_cmd and probe_cmd in prior_cmds:
-        owners = _owners(prior_slices, probe_cmd)
         if failed_cmd in prior_cmds and failed_cmd != candidate.verify_cmd:
-            return _attr("regression_obligation", tree_r, failed_cmd, [*owners, candidate.slice_id]), failed_res
-        return _attr("regression_obligation", probe_oid, probe_cmd, [*owners, candidate.slice_id]), probe_res
+            obligations = [*prior_slices, *((item.slice_id, item.verify_cmd) for item in group[:rank - 1])]
+            return _regression(tree_r, failed_res, obligations, candidate)
+        return _regression(probe_oid, probe_res, prior_slices, candidate)
     return _attr("interaction_failure", probe_oid, probe_cmd, [candidate.slice_id]), probe_res
 
 
@@ -140,10 +144,12 @@ def evaluate_group(repo, base_sha, tip, prior_slices, prior_landed_oid, group):
     if rank == 1 and prior_cmds:
         t0_cmd, t0_res = _verify_prefix(repo, tip, sorted(prior_cmds), memo)
         if t0_cmd is not None:
-            cls = "nondeterministic_command" if (tip, t0_cmd) in prior_passed else "interaction_failure"
+            if (tip, t0_cmd) not in prior_passed:
+                # No passing predecessor exists from which to attribute this failure.
+                raise BbxError("lease", "BASELINE_VERIFY_FAILED", f"{tip} {t0_cmd}\n{t0_res.output_tail}")
             return BisectOutcome(
                 (), group[0], verify_dict(t0_res),
-                _attr(cls, tip, t0_cmd, [group[0].slice_id]), {},
+                _attr("nondeterministic_command", tip, t0_cmd, [group[0].slice_id]), {},
             )
 
     attribution, report_res = _attribute(
