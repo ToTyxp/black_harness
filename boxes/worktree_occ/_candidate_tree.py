@@ -39,10 +39,10 @@ def check_tree(repo, tip):
         spellings[key] = path
 
 
-def _operations(manifest, scope, *, phase="audit"):
+def _operations(manifest, scope, *, phase="audit", legacy=False):
     try:
         items = parse_deliverables(manifest)
-        if manifest != [asdict(entry) for entry in items]:
+        if not legacy and manifest != [asdict(entry) for entry in items]:
             raise ValueError("Noncanonical deliverables")
     except ValueError as exc:
         raise BbxError("audit", "DELIVERABLES_INVALID", str(exc)) from exc
@@ -254,8 +254,12 @@ def _audit_delta(repo, attempt, original):
 
 
 def is_export(row):
-    return (row["dispatch_kind"] == "worker" and row.get("candidate_round_id") == row["round_id"]
-            and row["turn"]["ok"] is True and row["turn"]["worker_state"] == "completed")
+    if row["dispatch_kind"] != "worker" or row.get("candidate_round_id") != row["round_id"]:
+        return False
+    turn = row["turn"]
+    # A physical worker can also export partial work with a blocked receipt.
+    partial = turn["worker_state"] == "blocked" and "dynamic_read_pins" not in row and turn["deliverables"]
+    return turn["ok"] is True and (turn["worker_state"] == "completed" or bool(partial))
 
 
 def check_inline_export(repo, original):
@@ -275,20 +279,54 @@ def check_inline_export(repo, original):
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
 
 
+def _audit_legacy_export(repo, run, item, original):
+    """Physical exports bind paths to a manifest but have no frozen blob delta or read set."""
+    if "candidate_delta" in original:
+        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
+    check_origin(repo, run, item, original, legacy=True)
+    scope = original["spec"]["scope"]
+    declared = _operations(original["turn"]["deliverables"], scope, legacy=True)
+    tip = original["pinned_oid"]
+    entries = changes(repo, original["base_sha"], tip)
+    try:
+        if {path for path, _, _ in entries} != declared.keys():
+            raise ValueError("Candidate paths differ from the worker manifest")
+        check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
+    except ValueError as exc:
+        raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
+
+
 def audit_export_retirement(repo, run, item, original):
     """Prove a worker's own export under its frozen scope, without authorizing reuse."""
     if not is_export(original):
         raise BbxError("audit", "GIT_FENCE_DENY", "Candidate round binding mismatch")
-    require_pins(original)
+    if "dynamic_read_pins" not in original:
+        return _audit_legacy_export(repo, run, item, original)
     check_origin(repo, run, item, original)
     _audit_delta(repo, original, original)
     check_inline_export(repo, original)
 
 
-def audit_interrupted_export(repo, run, item, attempt, *, phase):
-    """The pre-verification snapshot pins the export while HEAD still names its predecessor."""
+def _unpinned_legacy_export(item, row):
+    """Only a physical worker receipt can bind an unpinned import by its own commit trailers."""
+    return ("retired_workspace" in item and not row.keys() & {"dynamic_read_pins", "candidate_delta"}
+            and row["dispatch_kind"] == "worker" and row.get("turn", {}).get("deliverables")
+            and ("candidate_round_id" not in row or row["candidate_round_id"] == row["round_id"]))
+
+
+def audit_interrupted_export(repo, run, item, attempt, *, phase, imported=None):
+    """Return the proven OID, or None for a round that does not claim the requested ref."""
+    unpinned = imported is not None and "pinned_oid" not in attempt
+    if unpinned:
+        if not _unpinned_legacy_export(item, attempt):
+            return None
+        # The ref supplies the missing OID only for retirement. Never backfill the ledger.
+        attempt = dict(attempt, pinned_oid=imported, candidate_round_id=attempt["round_id"])
+    elif imported is not None and attempt["pinned_oid"] != imported:
+        return None
     failed_recovery = (attempt["state"] == "finished" and attempt["reason"] == "ROUND_INTERRUPTED"
-                       and attempt.get("recovery_error") and attempt.get("ended_at") and "owner_pid" not in attempt)
+                       and (unpinned or attempt.get("recovery_error")) and attempt.get("ended_at")
+                       and "owner_pid" not in attempt)
     if (not (attempt["state"] == "started" or failed_recovery)
             or attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
             or type(attempt["generation"]) is not int or not 0 < attempt["generation"] <= item["generation"]
@@ -314,14 +352,13 @@ def audit_retirement(repo, run, item, attempt):
         audit(repo, run, item, attempt)
         return
     original = exporter(item, attempt)
-    if ("candidate_delta" in original or "dynamic_read_pins" in original
-            or original.get("candidate_round_id") != original["round_id"]):
+    if "dynamic_read_pins" in original or "candidate_delta" in attempt:
         raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
     if original["round_id"] != attempt["round_id"] and (
             attempt["dispatch_kind"] != "reverify" or "runner_authority" in attempt
-            or "candidate_delta" in attempt or original.get("fence_ok") is not True or original["state"] != "finished"):
+            or original.get("fence_ok") is not True or original["state"] != "finished"):
         raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
-    check_origin(repo, run, item, attempt, legacy=True)
+    audit_export_retirement(repo, run, item, original)
 
 
 def audit(repo, run, item, attempt):

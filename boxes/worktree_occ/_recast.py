@@ -43,7 +43,9 @@ def _record(repo, run, item, reason):
             "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
 
 
-def _reset(run, item, pending, interruption):
+def _reset(run, item, pending, interruption, imported):
+    if imported:
+        pending["abandoned_imported_oid"] = imported
     previous = latest(item)
     if previous and previous["state"] == "started":
         previous.update(state="finished", ok=False, reason=interruption)
@@ -67,10 +69,11 @@ def supersede_legacy(repo, run, item, value):
         if "dynamic_read_pins" in candidate.exporter(item, row):
             return
         _budget.require_idle(item)
-        _stage.checked_stage(repo, run, item)
-        candidate.audit_retirement(repo, run, item, row)
+        _, imported = _rebase.recast_source(repo, run, item, None)
+        if imported != row["pinned_oid"]:
+            candidate.audit_retirement(repo, run, item, row)
         reason = "SUPERSEDED_LEGACY_CANDIDATE"
-        _reset(run, item, _record(repo, run, item, reason), reason)
+        _reset(run, item, _record(repo, run, item, reason), reason, imported)
         return
 
 
@@ -109,8 +112,6 @@ def recast(repo, state, run, sid, reason, fence):
         _stage.retire(repo, run, item, staged)
     if rebase:
         pending["abandoned_rebase"] = rebase
-    if imported:
-        pending["abandoned_imported_oid"] = imported
-    _reset(run, item, pending, "SLICE_RECAST")
+    _reset(run, item, pending, "SLICE_RECAST", imported)
     leases.save_run(state, run)
     return {"run_id": rid, "slice_id": sid, "head_sha": item["head_sha"], **pending}

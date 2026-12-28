@@ -241,9 +241,6 @@ def settle_import(repo, state, run, item, *, recovering=None):
     """Record ownership before restoring HEAD, so either side of the ref CAS is recoverable."""
     if pending_rebase(item):
         return
-    # Physical drafts have their own retirement record and cannot prove a pure Git export.
-    if "retired_workspace" in item and not any("dynamic_read_pins" in row for row in item["rounds"]):
-        return
     imported = _stage.interrupted_import(repo, run, item)
     if not imported or recovering and imported == recovering.get("pinned_oid"):
         return

@@ -143,10 +143,10 @@ def interrupted_import(repo, run, item):
                 or type(row["generation"]) is not int or row["generation"] != generation
                 or row["state"] == "started" and following is not item or not spec_follows(row, following)):
             break
-        if row.get("pinned_oid") == imported:
+        if candidate.audit_interrupted_export(repo, run, item, row, phase="recast", imported=imported):
             if index and not spec_follows(rounds[index - 1], row):
                 break
-            return candidate.audit_interrupted_export(repo, run, item, row, phase="recast")
+            return imported
         if not _unchanged_head(row, base, head):
             break
         following = row

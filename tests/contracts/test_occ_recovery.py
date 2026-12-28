@@ -13,29 +13,148 @@ from vocab import BbxError
 
 
 class OccRecoveryExam(OccTestBase):
-    def test_interrupted_recovery_retires_physical_binding_before_next_authorization(self):
+    def interrupted_legacy_import(self, *, replacement=False, pinned=True):
         engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "one")
-        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            engine.run_slice(self.repo, "batch", "one")
         state = self.repo_state
         run = state.run("batch")
-        item = run["slices"]["one"]
-        previous, = item["rounds"]
-        del previous["dynamic_read_pins"], previous["candidate_delta"]
-        item.update(workspace_generation=1, workspace_timing={}, generation=2)
+        run["slices"]["one"].update(workspace_generation=1, workspace_timing={}, generation=2)
         state.save_run(run)
+        args = self.repo, "batch", "one"
+        if replacement:
+            engine.run_slice(*args)
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(*args)
+        run = state.run("batch")
+        item = run["slices"]["one"]
+        draft = Path(item["wt_real"]) / "draft"
+        draft.parent.mkdir(parents=True)
+        draft.write_bytes(b"uncommitted work")
+
+        # Stable exports omit the format line and null manifest fields.
+        head = self.base
+        for row in item["rounds"]:
+            raw = _git.output(self.repo, "cat-file", "commit", row["pinned_oid"])
+            oid = _git.line(self.repo, "hash-object", "-w", "-t", "commit", "--stdin",
+                            input=raw.replace(b"Format: f3-pure-git\n", b""))
+            del row["dynamic_read_pins"], row["candidate_delta"], row["context_attempt_states"]
+            del row["turn"]["deliverables"][0]["from_path"]
+            row.update(pinned_oid=oid, expected_head_sha=head)
+            if row["state"] == "finished":
+                row.update(full_commits=[oid], delta_commits=[oid])
+                head = oid
+            row["head_sha"] = head
+        item["head_sha"] = head
+        if not pinned:
+            del row["pinned_oid"], row["candidate_round_id"]
+        ref = _git.imported_ref("batch", "one")
+        _git.publish_ref(self.repo, ref, oid)
+        state.save_run(run)
+        return engine, args, item, ref, oid, draft
+
+    def test_interrupted_recovery_retires_physical_binding_before_next_authorization(self):
+        engine, args, item, ref, oid, draft = self.interrupted_legacy_import()
         with patch.object(engine._rounds, "_authorize", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            engine.run_slice(self.repo, "batch", "one", continue_turn=True, fresh_session=True)
-        recovered = state.run("batch")["slices"]["one"]
+            engine.run_slice(*args, continue_turn=True, fresh_session=True)
+        recovered = self.repo_state.run("batch")["slices"]["one"]
         self.assertEqual(recovered["rounds"][0]["state"], "finished")
         self.assertIsNone(recovered["workspace_generation"])
-        draft = dict(generation=1, base_sha=item["base_sha"], head_sha=item["head_sha"])
-        self.assertEqual(recovered["retired_workspace"], draft)
-        self.assertTrue(engine.run_slice(self.repo, "batch", "one", continue_turn=True, fresh_session=True)["ok"])
-        after = state.run("batch")["slices"]["one"]
+        binding = dict(generation=1, base_sha=item["base_sha"], head_sha=item["head_sha"])
+        self.assertEqual(recovered["retired_workspace"], binding)
+        self.assertEqual(recovered["retired_imports"], [oid])
+        self.assertEqual(_git.ref_oid(self.repo, ref), oid)
+        self.assertTrue(engine.run_slice(*args, continue_turn=True, fresh_session=True)["ok"])
+        after = self.repo_state.run("batch")["slices"]["one"]
         self.assertIsNone(after["workspace_generation"])
-        self.assertEqual(after["retired_workspace"], draft)
+        self.assertEqual(after["retired_workspace"], binding)
+        self.assertEqual(draft.read_bytes(), b"uncommitted work")
+
+    def check_legacy_retry(self, *, replacement, pinned, recast):
+        engine, args, before, ref, oid, draft = self.interrupted_legacy_import(replacement=replacement, pinned=pinned)
+        failure = TurnResult(False, 75, reason="TURN_INTERRUPTED", metrics={"turn_started": True})
+        with patch.object(engine._rounds, "worker_turn", return_value=failure):
+            failed = engine.run_slice(*args, continue_turn=True, fresh_session=True)
+        self.assertEqual(failed["reason"], failure.reason)
+        self.assertNotIn("pinned_oid", failed)
+        item = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(item["retired_imports"], [oid])
+        self.assertEqual(_git.ref_oid(self.repo, ref), before["head_sha"] if replacement else oid)
+        self.assertEqual(item["rounds"][:-2], before["rounds"][:-1])
+        self.assertEqual(item["rounds"][-2]["turn"], before["rounds"][-1]["turn"])
+        self.assertEqual(item["rounds"][-2]["reason"], "ROUND_INTERRUPTED")
+        self.assertEqual("pinned_oid" in item["rounds"][-2], pinned)
+        self.assertEqual(item["attempts_used"], before["attempts_used"] + 1)
+        if recast:
+            engine.recast_slice(*args)
+            reset = self.repo_state.run("batch")["slices"]["one"]
+            self.assertEqual(reset["rounds"], item["rounds"])
+            self.assertEqual(reset["attempts_used"], item["attempts_used"])
+        result = engine.run_slice(*args, expect_round=len(item["rounds"]), auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rounds"][:-1], item["rounds"])
+        self.assertEqual(after["attempts_used"], item["attempts_used"] + 1)
+        self.assertEqual(after["retired_imports"], [oid])
+        self.assertEqual(after["retired_workspace"], item["retired_workspace"])
+        self.assertEqual(draft.read_bytes(), b"uncommitted work")
+
+    def test_failed_first_dispatch_after_legacy_replacement_can_retry(self):
+        self.check_legacy_retry(replacement=True, pinned=True, recast=False)
+
+    def test_failed_first_dispatch_after_unpinned_legacy_import_can_recast(self):
+        self.check_legacy_retry(replacement=False, pinned=False, recast=True)
+
+    def test_recast_repairs_a_legacy_import_left_before_a_failed_dispatch(self):
+        engine, args, before, ref, oid, draft = self.interrupted_legacy_import(replacement=True)
+        with patch.object(engine._rounds, "worker_turn", return_value=TurnResult(False, 75)):
+            engine.run_slice(*args, continue_turn=True, fresh_session=True)
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        # Reproduce a mixed history saved without an import retirement record.
+        del item["retired_imports"]
+        _git.publish_ref(self.repo, ref, oid)
+        self.repo_state.save_run(run)
+        reset = engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_imported_oid"], oid)
+        self.assertEqual(reset["previous_head_sha"], before["head_sha"])
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rounds"], item["rounds"])
+        self.assertEqual(after["attempts_used"], item["attempts_used"])
+        self.assertEqual(draft.read_bytes(), b"uncommitted work")
+
+    def test_unpinned_legacy_import_requires_matching_origin_and_manifest(self):
+        engine, args, before, ref, oid, draft = self.interrupted_legacy_import(pinned=False)
+        raw = _git.output(self.repo, "cat-file", "commit", oid)
+        for commit in (raw.replace(b"BBX-Round: r1", b"BBX-Round: r2"),
+                       raw.replace(b"\n\nBBX-Run:", b"\nFormat: f3-pure-git\n\nBBX-Run:")):
+            foreign = _git.line(self.repo, "hash-object", "-w", "-t", "commit", "--stdin", input=commit)
+            _git.publish_ref(self.repo, ref, foreign)
+            with self.assertRaises(BbxError) as denied:
+                engine.run_slice(*args, continue_turn=True, fresh_session=True)
+            self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+            self.assertEqual(self.repo_state.run("batch")["slices"]["one"], before)
+            self.assertEqual(_git.ref_oid(self.repo, ref), foreign)
+        _git.publish_ref(self.repo, ref, oid)
+        run = self.repo_state.run("batch")
+        row, = run["slices"]["one"]["rounds"]
+        row["turn"]["deliverables"][0]["path"] = "src/other"
+        self.repo_state.save_run(run)
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(*args)
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertEqual(self.repo_state.run("batch"), run)
+        self.assertEqual(_git.ref_oid(self.repo, ref), oid)
+        self.assertEqual(draft.read_bytes(), b"uncommitted work")
+
+    def test_inline_spec_reset_accounts_for_interrupted_legacy_import(self):
+        engine, args, before, ref, oid, draft = self.interrupted_legacy_import()
+        engine.update_spec(*args, patch={"edits": [dict(op="create", path="src/one.txt", new="rebuilt")]})
+        item = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(item["recasts"][-1]["abandoned_imported_oid"], oid)
+        self.assertEqual(item["attempts_used"], before["attempts_used"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), oid)
+        self.assertTrue(engine.run_slice(*args)["ok"])
+        self.assertEqual(draft.read_bytes(), b"uncommitted work")
 
     def test_lost_round_ends_only_after_stop_confirmation(self):
         engine = WorktreeOccEngine(lambda request: TurnResult(False, 75, start_unknown=True))
