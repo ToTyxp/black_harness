@@ -337,6 +337,9 @@ class SliceRounds:
         return _stage.import_candidate(repo, run, item, attempt)
 
     def _recover(self, repo, state, run, item, previous):
+        # Check ownership before recovery can overwrite a foreign ref or close the interrupted round.
+        if not pending_rebase(item) and previous.get("pinned_oid") and "dynamic_read_pins" in previous:
+            _stage.interrupted_import(repo, run, item)
         turn = previous.get("turn") or _turn_data(
             TurnResult(False, TEMP_FAILURE_EXIT_CODE, session_id=previous["session_id"])
         )

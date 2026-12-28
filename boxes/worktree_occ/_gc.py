@@ -250,12 +250,7 @@ def _aborted_import(repo, run, item, attempt):
 
 
 def _imported_heads(repo, run, item, ref, disposed, out):
-    heads = {item["head_sha"]}
-    for row in item.get("recasts", ()):
-        if row.get("previous_head_source") == "imported_ref":
-            heads.add(row["previous_head_sha"])
-        if row.get("abandoned_imported_oid"):
-            heads.add(row["abandoned_imported_oid"])
+    heads = {item["head_sha"], *candidate.retired_imports(item)}
     attempt = latest(item)
     if (disposed and attempt and attempt["state"] == "started" and attempt.get("pinned_oid")
             and _stopped(item.get("lease", {}).get("state"), attempt)):

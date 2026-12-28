@@ -18,6 +18,97 @@ from vocab import BbxError
 
 
 class OccRecastExam(OccTestBase):
+    def interrupted_inline_replacement(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        run = self.init(engine, "one")
+        args = self.repo, "batch", "one"
+
+        def update(text):
+            engine.update_spec(*args, patch={"edits": [dict(op="create", path="src/one", new=text)]})
+
+        update("A")
+        first = engine.run_slice(*args)
+        update("B")
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.run_slice(*args)
+        update("A")
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+        item = self.repo_state.run("batch")["slices"]["one"]
+        ref = _git.imported_ref("batch", "one")
+        self.assertEqual(item["head_sha"], first["pinned_oid"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), item["rounds"][-1]["pinned_oid"])
+        return engine, args, ref, item
+
+    def test_failed_recovery_leaves_both_inline_exports_withdrawable_before_rebase(self):
+        engine, args, ref, before = self.interrupted_inline_replacement()
+        state = self.repo_state
+        for _ in range(2):
+            with self.assertRaises(BbxError) as denied:
+                engine.run_slice(*args, rebase_target=True)
+            self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+            item = state.run("batch")["slices"]["one"]
+            self.assertIsNone(item["pending_f3_rebase"])
+            self.assertEqual(item["generation"], before["generation"])
+            self.assertEqual(item["attempts_used"], before["attempts_used"])
+            self.assertEqual(len(item["rounds"]), 2)
+        engine.update_spec(*args, patch={"verify_cmd": "true"})
+        run = state.run("batch")
+        item = run["slices"]["one"]
+        first, interrupted = item["rounds"]
+        imported = interrupted["pinned_oid"]
+        self.assertEqual(interrupted["recovery_error"]["code"], "CANDIDATE_REBUILD_REQUIRED")
+        self.assertEqual(first, before["rounds"][0])
+        self.assertEqual(imported, before["rounds"][1]["pinned_oid"])
+        for row, changes in ((first, dict(candidate_delta={})), (first, dict(generation=2)),
+                             (first, dict(spec=interrupted["spec"])), (interrupted, dict(spec=first["spec"])),
+                             (interrupted, dict(candidate_delta={})), (interrupted, dict(generation=2)),
+                             (interrupted, dict(candidate_round_id="r1")), (interrupted, dict(spec_version=1))):
+            with self.subTest(round_id=row["round_id"], changes=changes), patch.dict(row, changes):
+                state.save_run(run)
+                with self.assertRaises(BbxError):
+                    engine.recast_slice(*args)
+                self.assertEqual(state.run("batch"), run)
+                self.assertEqual(_git.ref_oid(self.repo, ref), imported)
+        state.save_run(run)
+        reset = engine.recast_slice(*args)
+        self.assertEqual(reset["previous_head_sha"], before["head_sha"])
+        self.assertEqual(reset["previous_head_source"], "ledger")
+        self.assertEqual(reset["abandoned_imported_oid"], imported)
+        self.assertNotIn("abandoned_rebase", reset)
+        after = state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rounds"], item["rounds"])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), imported)
+        self.assertTrue(engine.run_slice(*args, rebase_target=True)["ok"])
+
+    def test_foreign_import_blocks_recovery_and_withdrawal_without_a_journal(self):
+        engine, args, ref, before = self.interrupted_inline_replacement()
+        _git.publish_ref(self.repo, ref, self.base)
+        for method, options in ((engine.run_slice, dict(rebase_target=True)), (engine.recast_slice, {})):
+            with self.assertRaises(BbxError) as denied:
+                method(*args, **options)
+            self.assertEqual(denied.exception.code, "STAGED_CHAIN_MISMATCH")
+            self.assertEqual(self.repo_state.run("batch")["slices"]["one"], before)
+            self.assertEqual(_git.ref_oid(self.repo, ref), self.base)
+
+    def test_rebase_recovers_matching_import_and_rejects_a_displaced_source(self):
+        engine, args, ref, before = self.interrupted_inline_replacement()
+        interrupted = before["rounds"][-1]
+        engine.update_spec(*args, patch={"edits": interrupted["spec"]["edits"]})
+        result = engine.run_slice(*args, rebase_target=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(_git.output(self.repo, "show", result["head_sha"] + ":src/one"), b"B")
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        self.assertEqual(item["rebases"][-1]["old_head_sha"], interrupted["pinned_oid"])
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance again")
+        _git.publish_ref(self.repo, ref, before["head_sha"])
+        with self.assertRaises(BbxError) as denied:
+            engine.run_slice(*args, rebase_target=True)
+        self.assertEqual(denied.exception.code, "STAGED_CHAIN_MISMATCH")
+        self.assertEqual(self.repo_state.run("batch"), run)
+        self.assertEqual(_git.ref_oid(self.repo, ref), before["head_sha"])
+
     def test_divergent_renames_of_one_source_reject_rebase_without_dispatch(self):
         (self.repo / "src/input").write_text("shared content\n")
         commit_paths(self.repo, "Input", "src/input")

@@ -19,24 +19,37 @@ def _replay_target(repo, item, target, attempt, manifest, protect):
     return tree, conflicts, deliverables
 
 
-def _source(item, base, source):
+def _source(item, base, source, generation):
     for row in reversed(item["rounds"]):
         if row.get("pinned_oid") == source and row.get("fence_ok") is True and row["base_sha"] == base:
-            return row
+            original = candidate.exporter(item, row)
+            if (not candidate.is_export(original) or not _stage.spec_follows(original, row)
+                    or not _stage.spec_follows(row, item)):
+                break
+            # Manual ticket recovery can reverify a worker export in a later generation.
+            if all(r.get("fence_ok") is True and r["state"] == "finished"
+                   and type(r.get("generation")) is int and 0 < r["generation"] <= generation
+                   and ("recovery" in item or r["generation"] == generation)
+                   and r.get("head_sha") == source and r.get("full_commits") == [source]
+                   for r in (original, row)):
+                return row, original
+            break
     raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
 
 
 def _replay(repo, run, item, target, base, source, protect):
     result = {}
     if source != base:
-        original = _source(item, base, source)
-        candidate.audit(repo, run, item, original)
-        manifest = candidate.owner(item, original)["turn"]["deliverables"]
-        tree, conflicts, deliverables = _replay_target(repo, item, target, original, manifest, protect)
+        pending = pending_rebase(item)
+        attempt, original = _source(item, base, source, pending["generation"] - 1 if pending else item["generation"])
+        candidate.audit(repo, run, item, attempt)
+        candidate.check_inline_export(repo, original)
+        manifest = original["turn"]["deliverables"]
+        tree, conflicts, deliverables = _replay_target(repo, item, target, attempt, manifest, protect)
         paths = {row["path"] for row in conflicts}
         # Context packing pins only the resolved paths anew against the target.
         result["dynamic_read_pins"] = []
-        candidate.inherit_pins(result, original, resolved=paths)
+        candidate.inherit_pins(result, attempt, resolved=paths)
         result["prior_deliverables"] = deliverables
         if conflicts:
             result.update(rebase_conflicts=conflicts, conflict_tree=tree)
@@ -180,11 +193,7 @@ def _retirement_matches(repo, run, item, pending):
         return generation == item["generation"] and head == item["head_sha"] and end == len(item["rounds"])
     source_id = None
     if head != base:
-        original = candidate.exporter(item, _source(item, base, head))
-        if (original.get("fence_ok") is not True or original["state"] != "finished"
-                or type(original.get("generation")) is not int or not 0 < original["generation"] < generation
-                or original.get("head_sha") != head or original.get("full_commits") != [head]):
-            return False
+        _, original = _source(item, base, head, generation - 1)
         candidate.audit_export_retirement(repo, run, item, original)
         source_id = original["round_id"]
     return _matches_history(run, item, pending, end, source_id)
@@ -226,7 +235,12 @@ def recast_source(repo, run, item, pending):
     try:
         if pending:
             _validate_pending(repo, run, item, pending, discard=True)
-        return _stage.recast_source(repo, run, item, pending)
+        staged, imported = _stage.recast_source(repo, run, item, pending)
+        base, head = slice_base(run, item), item["head_sha"]
+        if not pending and imported and head != base:
+            _, original = _source(item, base, head, item["generation"])
+            candidate.audit_export_retirement(repo, run, item, original)
+        return staged, imported
     except (KeyError, TypeError) as exc:
         raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"]) from exc
 
@@ -242,17 +256,18 @@ def prepare(repo, run, item, snapshot):
             return dict(replay_tree=g.line(repo, "rev-parse", previous["pinned_oid"] + "^{tree}"),
                         prior_deliverables=previous["turn"]["deliverables"],
                         dynamic_read_pins=list(previous["dynamic_read_pins"]))
-    else:
-        target = g.ref_oid(repo, run["target_ref"])
-        if not target or not g.ancestor(repo, base, target):
-            raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
-        _require_advance(base, target)
-        staged = _stage.checked_stage(repo, run, item)
-        item["generation"] += 1
-        item["pending_f3_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
-                                         old_staged_oid=staged, generation=item["generation"],
-                                         spec_version=item["spec_version"], spec_sha256=leases.digest(item["spec"]))
-    return _replay(repo, run, item, target, base, source, protect)
+        return _replay(repo, run, item, target, base, source, protect)
+    target = g.ref_oid(repo, run["target_ref"])
+    if not target or not g.ancestor(repo, base, target):
+        raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
+    _require_advance(base, target)
+    staged = _stage.rebase_source(repo, run, item)
+    replay = _replay(repo, run, item, target, base, source, protect)
+    item["generation"] += 1
+    item["pending_f3_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
+                                     old_staged_oid=staged, generation=item["generation"],
+                                     spec_version=item["spec_version"], spec_sha256=leases.digest(item["spec"]))
+    return replay
 
 
 def finish(repo, run, item, attempt):

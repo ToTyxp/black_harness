@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 
 from contracts.ports.runner_contract import parse_deliverables
-from contracts.primitives.batch_edits import check_python_syntax_batch
+from contracts.primitives.batch_edits import check_python_syntax_batch, parse_batch_edits
 from contracts.primitives.path_rules import fold, is_metadata_path, repo_path
 from vocab import BbxError
 
@@ -258,6 +258,23 @@ def is_export(row):
             and row["turn"]["ok"] is True and row["turn"]["worker_state"] == "completed")
 
 
+def check_inline_export(repo, original):
+    """A replay uses a merged tree. A direct inline export must reproduce its frozen edits."""
+    spec = original["spec"]
+    if "edits" not in spec or "prior_deliverables" in original:
+        return
+    try:
+        edits = parse_batch_edits(spec["edits"])
+        if _edits.manifest(edits) != original["turn"]["deliverables"]:
+            raise ValueError("Inline edits differ from the frozen manifest")
+        _, updated = _edits.apply(repo, original["base_sha"], edits, spec["scope"])
+        for path, (_, data) in updated.items():
+            if g.line(repo, "hash-object", "--stdin", input=data) != original["candidate_delta"][path]["oid"]:
+                raise ValueError(f"Inline edits differ from the exported blob: {path}")
+    except ValueError as exc:
+        raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
+
+
 def audit_export_retirement(repo, run, item, original):
     """Prove a worker's own export under its frozen scope, without authorizing reuse."""
     if not is_export(original):
@@ -265,11 +282,14 @@ def audit_export_retirement(repo, run, item, original):
     require_pins(original)
     check_origin(repo, run, item, original)
     _audit_delta(repo, original, original)
+    check_inline_export(repo, original)
 
 
 def audit_interrupted_export(repo, run, item, attempt, *, phase):
     """The pre-verification snapshot pins the export while HEAD still names its predecessor."""
-    if (attempt["state"] != "started" or attempt["round_id"] != f"r{len(item['rounds'])}"
+    failed_recovery = (attempt["state"] == "finished" and attempt["reason"] == "ROUND_INTERRUPTED"
+                       and attempt.get("recovery_error") and attempt.get("ended_at") and "owner_pid" not in attempt)
+    if (not (attempt["state"] == "started" or failed_recovery) or attempt["round_id"] != f"r{len(item['rounds'])}"
             or attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
             or type(attempt["generation"]) is not int or attempt["generation"] != item["generation"]
             or attempt["base_sha"] != slice_base(run, item) or attempt["expected_head_sha"] != item["head_sha"]
@@ -277,6 +297,14 @@ def audit_interrupted_export(repo, run, item, attempt, *, phase):
         raise BbxError(phase, "CANDIDATE_MISMATCH", item["slice_id"])
     audit_export_retirement(repo, run, item, attempt)
     return attempt["pinned_oid"]
+
+
+def retired_imports(item):
+    for row in item.get("recasts", ()):
+        if row.get("abandoned_imported_oid"):
+            yield row["abandoned_imported_oid"]
+        if row.get("previous_head_source") == "imported_ref":
+            yield row["previous_head_sha"]
 
 
 def audit_retirement(repo, run, item, attempt):
