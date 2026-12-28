@@ -98,10 +98,10 @@ class Turn:
         self.rpc = rpc
         self.request = request
         self.policy = TurnSandboxPolicy.from_dict(request["sandbox_policy"])
-        if (any(getattr(self.policy, key) != request.get(key) for key in ("role", "sandbox", "cwd", "repo", "graph_dir"))
+        if (any(getattr(self.policy, key) != request.get(key) for key in ("role", "sandbox", "cwd", "repo"))
                 or self.policy.network_access or self.policy.env_set.get("TMPDIR") != self.policy.turn_tmp):
             raise ValueError("Inconsistent Codex sandbox policy")
-        self.is_write = self.policy.sandbox == "worktree"
+        self.is_write = self.policy.role == "worker"
         self.identifiers = _envelope_ids(self.policy.role, request["prompt"])
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False

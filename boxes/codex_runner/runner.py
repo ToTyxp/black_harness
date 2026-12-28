@@ -478,13 +478,13 @@ class CodexRunner:
             temporary = str(resolve_canonical_path(self.turn_tmp_root) / f"turn-{token}")
         request = TurnSandboxRequest(
             role=turn["role"], sandbox=turn["sandbox"], cwd=turn["cwd"], repo=turn["repo"],
-            config_dir=str(self.config_dir), graph_dir=turn["graph_dir"], turn_tmp=temporary,
+            config_dir=str(self.config_dir), turn_tmp=temporary,
             codex_home=str(resolve_codex_home()), codex_bin=codex, profile_name=f"bbx_turn_{token}",
         )
         policy = self.sandbox_resolver(request)
         if not isinstance(policy, TurnSandboxPolicy) or any(
             getattr(policy, key) != getattr(request, key)
-            for key in ("profile_name", "role", "sandbox", "cwd", "repo", "turn_tmp", "graph_dir")
+            for key in ("profile_name", "role", "sandbox", "cwd", "repo", "turn_tmp")
         ):
             raise ValueError("Sandbox policy does not match this Codex turn")
         return policy

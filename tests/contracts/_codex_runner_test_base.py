@@ -31,7 +31,7 @@ from boxes.codex_runner.transport import check_cancelled, control, new_socket_pa
 from boxes.codex_runner.wire import MESSAGE_LIMIT, encode
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.ports.guard_contract import TurnSandboxPolicy, TurnSandboxRequest
-from contracts.ports.runner_contract import CancelCheck, TurnRequest
+from contracts.ports.runner_contract import CancelCheck, TurnRequest, WORKER_RECEIPT_SCHEMA
 from tests._support.fake_codex_server import FakeCodex
 
 
@@ -55,7 +55,7 @@ def sandbox_policy(req: TurnSandboxRequest) -> TurnSandboxPolicy:
         env["TMPDIR"] = req.turn_tmp
     return TurnSandboxPolicy(
         req.profile_name, f"guard:rpc_roles.{req.role}.{req.sandbox}", req.role, req.sandbox, req.cwd, req.repo,
-        turn_tmp=req.turn_tmp, graph_dir=req.graph_dir, filesystem=fs, env_set=env, denied_roots=tuple(denied),
+        turn_tmp=req.turn_tmp, filesystem=fs, env_set=env, denied_roots=tuple(denied),
         writable_roots=(req.cwd, req.turn_tmp) if req.turn_tmp else (),
         git_dir_access=role.git_dir_access, allow_git_write=role.allow_git_write,
     )
@@ -280,8 +280,11 @@ class ContractFakeCodex(FakeCodex):
         ):
             if structured:
                 receipt = {"state": "completed", "summary": prompt, "assumptions": ["from Codex"]}
-                if "deliverables" in structured["required"]:
-                    receipt["deliverables"] = [{"path": "new", "op": "rename", "from_path": "old"}]
+                if structured == WORKER_RECEIPT_SCHEMA:
+                    if prompt == "Request context":
+                        receipt.update(state="need_context", edits=[], reads=[dict(path="old", start_line=1, end_line=3)])
+                    else:
+                        receipt.update(edits=[dict(path="new", op="rename", from_path="old", old=None, new=None)], reads=[])
                 text = json.dumps(receipt)
             else:
                 text = prompt
@@ -573,7 +576,7 @@ class LiveRunnerTestBase(unittest.TestCase):
             self.auth_readable = True
         self.config = self.path / "runtime"
         self.repo = self.path / "repo"
-        self.cwd = self.path / "worktree"
+        self.cwd = self.path / "cwd"
         self.repo.mkdir()
         self.cwd.mkdir()
         self.enterContext(patch.dict(os.environ, {

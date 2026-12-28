@@ -137,7 +137,7 @@ class ClientSession:
                 req = RpcApprovalRequest(
                     method, params, policy.cwd, policy.repo, policy.sandbox == "readonly", str(self.config_dir),
                     role=policy.role, sandbox=policy.sandbox, turn_tmp=policy.turn_tmp or "",
-                    graph_dir=policy.graph_dir or "", sandbox_policy=policy,
+                    sandbox_policy=policy,
                 )
                 decision = self.approval_handler(req)
                 return encode({**response, "result": approval_payload(method, params, decision),

@@ -22,6 +22,14 @@ class StoppedTurn:
     request_id: str | None
     attempt_id: str | None
 
+    def matches(self, identity: AttemptIdentity) -> bool:
+        return (self.request_id, self.attempt_id) == (identity.request_id, identity.attempt_id)
+
+    def can_forget(self, config: Path) -> bool:
+        # A leased ticket's only stop proof must survive the next turn on that lease.
+        return (not self.request_id or not self.attempt_id
+                or read_stop(config, self.request_id, self.attempt_id, self.binding, lambda _: False).confirmed)
+
 
 @dataclass(frozen=True)
 class UnstartedTurn:
@@ -167,6 +175,11 @@ class PoolAdmission:
         entry = self.bindings.get(key)
         unbound = request.get("thread_id") is None and request.get("turn_id") is None
         can_withdraw = request["action"] == "interrupt" and identity is not None and unbound
+        allow_fence = request.get("allow_unstarted_fence") is True
+        # Abort may reach the pool between a completed turn and dispatch of its successor.
+        if (can_withdraw and allow_fence and isinstance(entry, StoppedTurn)
+                and not entry.matches(identity) and entry.can_forget(self.config)):
+            entry = None
         pool = request.get("pool_instance_id")
         if pool is None and (not can_withdraw or isinstance(entry, StoppedTurn)):
             return mismatch
@@ -175,7 +188,7 @@ class PoolAdmission:
         expected = entry.pool_instance_id if isinstance(entry, UnstartedTurn) else self.pool_instance_id
         if pool not in (None, expected) or not can_withdraw:
             return mismatch
-        return self._control_unstarted(entry, identity, request.get("allow_unstarted_fence") is True)
+        return self._control_unstarted(entry, identity, allow_fence)
 
     def _control_unstarted(
         self, entry: PendingTurn | UnstartedTurn | None, identity: AttemptIdentity, allow_fence: bool,
@@ -235,7 +248,6 @@ class PoolAdmission:
             return StopConfirmation(False, "binding_unknown")
         receipt = self.bindings.get((binding.lease_id, binding.generation))
         confirmed = (isinstance(receipt, StoppedTurn) and receipt.binding == binding
-                     and (not identity or (identity.request_id, identity.attempt_id) ==
-                          (receipt.request_id, receipt.attempt_id)))
+                     and (not identity or receipt.matches(identity)))
         return StopConfirmation(confirmed, "stopped" if confirmed else "stop_unconfirmed",
                                 binding.pool_instance_id, binding.thread_id, binding.turn_id)

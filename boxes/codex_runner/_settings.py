@@ -10,9 +10,16 @@ DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS = "Follow the task instructions and report t
 
 
 def _thread_params(request: dict, policy: TurnSandboxPolicy, service_tier: str | None) -> dict:
-    multi_agent = policy.sandbox != "worktree" and bool(request.get("multi_agent"))
+    if policy.role == "worker":
+        features = {
+            "shell_tool": False, "unified_exec": False, "unified_exec_tty": False,
+            "shell_snapshot": False, "multi_agent": False, "multi_agent_v2": False,
+        }
+    else:
+        multi_agent = bool(request.get("multi_agent"))
+        features = {"multi_agent": multi_agent, "multi_agent_v2": multi_agent}
     config = {
-        "features": {"multi_agent": multi_agent, "multi_agent_v2": multi_agent},
+        "features": features,
         "default_permissions": policy.profile_name,
         "permissions": {policy.profile_name: {
             "filesystem": dict(policy.filesystem), "network": {"enabled": policy.network_access},

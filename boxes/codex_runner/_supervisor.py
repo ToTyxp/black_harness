@@ -14,7 +14,7 @@ from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
 
 from ._admission import StoppedTurn, UnstartedTurn
 from ._defaults import POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
-from ._stops import read_stop, record_detaching_unstarted, record_stop, remove_start
+from ._stops import record_detaching_unstarted, record_stop, remove_start
 from .turn import Turn
 
 
@@ -48,7 +48,7 @@ def _update_turn_result(turn: Turn, result: dict, stopped: bool, key: tuple[str,
         result.update(status=TEMP_FAILURE_EXIT_CODE, reason="stop_unconfirmed")
     if turn.pool_exited and result["status"] == 0:
         result.update(status=TEMP_FAILURE_EXIT_CODE, reason="app_server_error")
-    # Timeout salvage can inspect the worktree as soon as the client receives the result.
+    # The client can retry as soon as it receives a confirmed stop.
     if result["status"] in (TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE):
         result["can_retry_salvage"] = stopped and not (turn.pool_exited and key is not None)
 
@@ -216,9 +216,5 @@ class PoolTurnSupervisor:
             if isinstance(entry, UnstartedTurn):
                 self._persist_unstarted(entry)
                 continue
-            if not isinstance(entry, StoppedTurn):
-                continue
-            if (not entry.request_id or not entry.attempt_id
-                    or read_stop(self.config, entry.request_id, entry.attempt_id,
-                                 entry.binding, lambda _: False).confirmed):
+            if isinstance(entry, StoppedTurn) and entry.can_forget(self.config):
                 del self.bindings[key]

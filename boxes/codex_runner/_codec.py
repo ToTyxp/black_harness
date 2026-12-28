@@ -2,11 +2,11 @@
 
 from dataclasses import asdict
 import math
-from pathlib import Path
 
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import resolve_role_turn_policy
-from contracts.ports.runner_contract import TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA, parse_deliverables
+from contracts.ports.runner_contract import TurnRequest, TurnResult, WORKER_RECEIPT_SCHEMA
+from contracts.primitives.batch_edits import BatchEdit, ContextRead, parse_batch_edits, parse_context_reads
 from contracts.primitives.json_strict import loads_strict
 from contracts.primitives.runtime_env import resolve_canonical_path
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE
@@ -40,7 +40,6 @@ def _request(req: TurnRequest) -> dict:
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
         "role": req.role,
-        "graph_dir": str(resolve_canonical_path(Path(req.graph_dir).resolve(strict=True))) if req.graph_dir else None,
         "model": policy.model,
         "lease_id": req.lease_id, "generation": req.generation,
         "effort": policy.effort,
@@ -80,24 +79,35 @@ def _result(req: TurnRequest, response: dict) -> TurnResult:
         )
         return finish(code, reason=response.get("reason", ""), detail=response.get("detail", ""),
                       can_retry_salvage=can_retry_salvage)
-    deliverables = ()
+    edits, reads = (), ()
     try:
         structured = loads_strict(raw)
         if req.output_schema == WORKER_RECEIPT_SCHEMA:
-            if isinstance(structured, dict) and structured.keys() == {"state", "summary", "assumptions"}:
-                return finish(70, phase="receipt", reason="DELIVERABLES_MISSING")
-            if (not isinstance(structured, dict) or structured.keys() != WORKER_RECEIPT_SCHEMA["properties"].keys()
-                    or structured["state"] not in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]
-                    or not isinstance(structured["summary"], str) or not _strings(structured["assumptions"])):
-                raise ValueError("Invalid worker receipt")
-            deliverables = parse_deliverables(structured["deliverables"], allow_empty=structured["state"] != "completed")
+            edits, reads = _worker_payload(structured)
     except ValueError:
         return finish(70, phase="receipt", reason="receipt_invalid" if raw else "receipt_missing")
     values = structured if isinstance(structured, dict) else {}
     state, summary, assumptions = (values.get(key) for key in ("state", "summary", "assumptions"))
-    return finish(0, deliverables=deliverables, worker_state=state if isinstance(state, str) else None,
+    return finish(0, edits=edits, reads=reads, worker_state=state if isinstance(state, str) else None,
                   summary=summary if isinstance(summary, str) else "",
                   assumptions=tuple(assumptions) if _strings(assumptions) else ())
+
+
+def _worker_payload(receipt: object) -> tuple[tuple[BatchEdit, ...], tuple[ContextRead, ...]]:
+    properties = WORKER_RECEIPT_SCHEMA["properties"]
+    if (not isinstance(receipt, dict) or receipt.keys() != properties.keys()
+            or receipt["state"] not in properties["state"]["enum"]
+            or not isinstance(receipt["summary"], str) or not _strings(receipt["assumptions"])):
+        raise ValueError("Invalid worker receipt")
+    edits = parse_batch_edits(receipt["edits"], allow_empty=True)
+    reads = parse_context_reads(receipt["reads"], allow_empty=True)
+    # The worker schema requires explicit nulls even for unused edit fields.
+    fields = properties["edits"]["items"]["properties"].keys()
+    if any(row.keys() != fields for row in receipt["edits"]):
+        raise ValueError("Incomplete worker edit")
+    if bool(edits) != (receipt["state"] == "completed") or bool(reads) != (receipt["state"] == "need_context"):
+        raise ValueError("Worker payload does not match state")
+    return edits, reads
 
 
 def _strings(value: object) -> bool:

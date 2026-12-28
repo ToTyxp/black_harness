@@ -16,7 +16,8 @@ from boxes.codex_runner.wire import MESSAGE_LIMIT, PoolProtocolError, encode
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
-from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, DeliverableItem, WORKER_RECEIPT_SCHEMA
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, WORKER_RECEIPT_SCHEMA
+from contracts.primitives.batch_edits import BatchEdit, ContextRead
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from tests.contracts._codex_runner_test_base import (
     APPROVALS, InProcessAppServer, LiveRunnerTestBase, sandbox_policy, thread_response,
@@ -277,7 +278,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
 
         runner = self.make_runner(approve)
         runner.sandbox_resolver = resolve
-        request = replace(self.request, sandbox="worktree", role="worker", graph_dir=str(self.repo))
+        request = replace(self.request, sandbox="cow")
         for index in range(2):
             result = runner.run_turn(request)
             self.assertTrue(result.ok, result)
@@ -291,8 +292,8 @@ class RunnerTurnTests(LiveRunnerTestBase):
             for approval, mode in approvals:
                 self.assertEqual(mode, 0o700)
                 self.assertIs(approval.sandbox_policy, policy)
-                self.assertEqual((approval.role, approval.sandbox, approval.graph_dir, approval.turn_tmp),
-                                 ("worker", "worktree", str(self.repo), policy.turn_tmp))
+                self.assertEqual((approval.role, approval.sandbox, approval.turn_tmp),
+                                 ("exec", "cow", policy.turn_tmp))
             self.assertEqual(result.metrics["policy_id"], policy.policy_id)
             self.assertEqual(result.metrics["denial_rules"], ["guard:rpc.outside_turn_sandbox"])
             self.assertEqual(result.metrics["last_denial_rule"], "guard:rpc.outside_turn_sandbox")
@@ -421,7 +422,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
 
     def test_worker_snapshot_exposes_instance_and_run_ids(self) -> None:
         ids = {"instance_id": "inst_123", "run_id": "repair", "slice_id": "one"}
-        req = replace(self.request, sandbox="worktree", role="worker", prompt=json.dumps(ids))
+        req = replace(self.request, role="worker", prompt=json.dumps(ids))
         policy = sandbox_policy(TurnSandboxRequest(
             req.role, req.sandbox, req.cwd, req.repo, profile_name="bbx_turn_test",
         ))
@@ -430,37 +431,132 @@ class RunnerTurnTests(LiveRunnerTestBase):
             snapshot = turn.snapshot(public=public)
             self.assertEqual({key: snapshot[key] for key in ids}, ids)
 
-    def test_worker_deliverables(self) -> None:
-        req = replace(self.request, sandbox="worktree", role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
-        result = self.runner.run_turn(req)
-        self.assertTrue(result.ok, result)
-        self.assertEqual(result.deliverables, (DeliverableItem("new", "rename", "old"),))
+    def test_worker_receipt_requires_state_specific_payload(self) -> None:
+        req = replace(self.request, role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
 
         def receipt(state, **fields):
-            raw = json.dumps(dict(state=state, summary="", assumptions=[], **fields))
+            raw = json.dumps({"state": state, "summary": "", "assumptions": [], **fields})
             return _result(req, {"status": 0, "final": raw})
 
-        self.assertEqual(receipt("completed").reason, "DELIVERABLES_MISSING")
-        schema = req.output_schema["properties"]["deliverables"]["items"]
-        self.assertEqual(set(schema["required"]), set(schema["properties"]))
-        self.assertEqual(schema["properties"]["from_path"]["type"], ["string", "null"])
-        for op in ("add", "modify", "delete"):
-            for fields in ({}, {"from_path": None}):
-                parsed = receipt("completed", deliverables=[{"path": "x", "op": op, **fields}])
-                self.assertEqual(parsed.deliverables, (DeliverableItem("x", op),))
-        for invalid in ([], None, [{"path": "../x", "op": "add"}], [{"path": "x", "op": "rename"}],
-                        [{"path": "x", "op": "rename", "from_path": None}],
-                        [{"path": "x", "op": "add", "from_path": "other"}],
-                        [{"path": "x", "op": "add", "extra": None}]):
-            self.assertEqual(receipt("completed", deliverables=invalid).reason, "receipt_invalid")
-        blocked = receipt("blocked", deliverables=[])
-        self.assertTrue(blocked.ok)
-        self.assertEqual(blocked.deliverables, ())
+        edits = [dict(op="create", path="new", old=None, new="text", from_path=None),
+                 dict(op="edit", path="file", old="before", new="after", from_path=None),
+                 dict(op="delete", path="old", old=None, new=None, from_path=None)]
+        reads = [dict(path="file", start_line=1, end_line=1)]
+        for state, needs_edits, needs_reads in (
+            ("completed", True, False), ("need_context", False, True),
+            ("blocked", False, False), ("failed", False, False),
+        ):
+            for batch in ([], edits):
+                for ranges in ([], reads):
+                    with self.subTest(state=state, edits=batch, reads=ranges):
+                        result = receipt(state, edits=batch, reads=ranges)
+                        if (bool(batch), bool(ranges)) != (needs_edits, needs_reads):
+                            self.assertEqual((result.exit_code, result.reason), (70, "receipt_invalid"))
+                            continue
+                        self.assertTrue(result.ok, result)
+                        self.assertEqual(result.worker_state, state)
+                        self.assertEqual(result.edits, tuple(BatchEdit(**row) for row in batch))
+                        self.assertEqual(result.reads, tuple(ContextRead(**row) for row in ranges))
+        for fields in (dict(deliverables=[]), dict(edits=[]), dict(reads=[]), dict(edits=None, reads=[]),
+                       dict(edits=[], reads=None), dict(edits=[], reads=[], extra=True),
+                       dict(edits=[], reads=[], assumptions=[1]), dict(edits=[], reads=[], summary=None)):
+            self.assertEqual(receipt("blocked", **fields).reason, "receipt_invalid")
+        self.assertEqual(receipt("unknown", edits=[], reads=[]).reason, "receipt_invalid")
+        for invalid in ([dict(op="create", path="x", new="")], [dict(edits[0], extra=None)],
+                        [dict(edits[1], old="")], [dict(edits[2], path="../x")], edits * 2):
+            self.assertEqual(receipt("completed", edits=invalid, reads=[]).reason, "receipt_invalid")
+        for invalid in (dict(start_line=True), dict(start_line=2), dict(path="../x"), dict(extra=None)):
+            self.assertEqual(receipt("need_context", edits=[], reads=[dict(reads[0], **invalid)]).reason,
+                             "receipt_invalid")
+
+    def _context_request(self):
+        return replace(self.request, role="worker", output_schema=WORKER_RECEIPT_SCHEMA,
+                       prompt="Request context", lease_id="lease", generation=1,
+                       budget=BudgetEnvelope(attempt_id="a"))
+
+    def test_worker_context_resume_tracks_each_turn_in_the_same_lease(self) -> None:
+        bindings = []
+        approvals = []
+
+        def deny(req):
+            approvals.append(req)
+            return RpcApprovalDecision(False)
+
+        self.runner.approval_handler = deny
+        request = replace(self._context_request(), multi_agent=True, on_pool_binding=bindings.append)
+        first = self.runner.run_turn(request, request_id="req")
+        self.assertTrue(first.ok, first)
+        self.assertEqual((first.worker_state, first.edits, first.reads),
+                         ("need_context", (), (ContextRead("old", 1, 3),)))
+        resume = replace(request, session_id=first.session_id, prompt="Context supplied",
+                         budget=replace(request.budget, attempt_id="a:ctx1"))
+        second = self.runner.run_turn(resume, request_id="req")
+        self.assertTrue(second.ok, second)
+        self.assertEqual((second.worker_state, second.edits, second.reads),
+                         ("completed", (BatchEdit("rename", "new", from_path="old"),), ()))
+        self.assertEqual((first.session_id, first.pool_instance_id), (second.session_id, second.pool_instance_id))
+        self.assertNotEqual(first.turn_id, second.turn_id)
+        for req, result, binding in zip((request, resume), (first, second), bindings, strict=True):
+            attempt = req.budget.attempt_id
+            self.assertEqual(result.started_attempt_ids, (attempt,))
+            self.assertEqual((binding.pool_instance_id, binding.thread_id, binding.turn_id),
+                             (result.pool_instance_id, result.session_id, result.turn_id))
+            proof = self.runner.recorded_stop("req", attempt, "lease", 1, binding.pool_instance_id,
+                                              binding.thread_id, binding.turn_id)
+            self.assertTrue(proof.confirmed, proof)
+            self.assertEqual(self.runner.run_turn(req, request_id="req").reason, "lease_busy")
+        control = dict(pool_instance_id=first.pool_instance_id, thread_id=first.session_id,
+                       lease_id="lease", generation=1)
+        self.assertFalse(self.runner.confirm_turn_stopped(**control, turn_id=first.turn_id).confirmed)
+        self.assertTrue(self.runner.confirm_turn_stopped(**control, turn_id=second.turn_id).confirmed)
+        self.assertEqual({approval.params["turnId"] for approval in approvals}, {first.turn_id, second.turn_id})
+        for approval in approvals:
+            self.assertEqual((approval.role, approval.sandbox, approval.readonly, approval.turn_tmp),
+                             ("worker", "readonly", True, ""))
+        for method in ("thread/start", "thread/resume"):
+            entry, = self.log(method)
+            config = entry["config"]
+            self.assertEqual(config["project_doc_max_bytes"], 0)
+            self.assertEqual(config["features"], dict(shell_tool=False, unified_exec=False, unified_exec_tty=False,
+                                                       shell_snapshot=False, multi_agent=False, multi_agent_v2=False))
+            self.assertNotIn("TMPDIR", config["shell_environment_policy"]["set"])
+
+    def test_previous_ticket_cannot_interrupt_running_context_turn(self) -> None:
+        request = self._context_request()
+        first = self.runner.run_turn(request, request_id="req")
+        self.assertEqual(first.worker_state, "need_context")
+        resume = replace(request, session_id=first.session_id, prompt="Idle turn", timeout_sec=5,
+                         budget=BudgetEnvelope(attempt_id="a:ctx1"))
+        with ThreadPoolExecutor(1) as executor:
+            task = executor.submit(self.runner.run_turn, resume, request_id="req")
+            binding = self.wait_binding("lease")
+            self.assertFalse(self.runner.interrupt_turn(**binding, request_id="req", attempt_id="a").confirmed)
+            self.assertFalse(self.runner.interrupt_turn(**binding, request_id="other", attempt_id="a:ctx1").confirmed)
+            proof = self.runner.interrupt_turn(**binding, request_id="req", attempt_id="a:ctx1")
+            self.assertTrue(proof.confirmed, proof)
+            self.assertEqual(proof.turn_id, binding["turn_id"])
+            self.assertEqual(task.result(2).reason, "turn_interrupted")
+
+    def test_abort_fences_context_ticket_before_resume(self) -> None:
+        request = self._context_request()
+        first = self.runner.run_turn(request, request_id="req")
+        self.assertEqual(first.worker_state, "need_context")
+        child = AttemptIdentity("req", "a:ctx1", "lease", 1)
+        control = dict(request_id="req", attempt_id=child.attempt_id, lease_id="lease", generation=1,
+                       pool_instance_id=first.pool_instance_id)
+        self.assertFalse(self.runner.interrupt_turn(**control).confirmed)
+        proof = self.runner.interrupt_turn(**control, allow_unstarted_fence=True)
+        self.assertTrue(proof.proves_unstarted(child), proof)
+        late = replace(request, session_id=first.session_id, budget=BudgetEnvelope(attempt_id=child.attempt_id))
+        self.assertEqual(self.runner.run_turn(late, request_id="req").reason, "lease_busy")
+        self.assertFalse(self.log("thread/resume"))
+        self.assertTrue(self.runner.recorded_stop("req", "a", "lease", 1, first.pool_instance_id,
+                                                  first.session_id, first.turn_id).confirmed)
 
     def test_budget_blocks_drift_and_overrides_before_start(self) -> None:
         levels = resolve_role_turn_policy("worker").allowed_efforts
         budget = BudgetEnvelope(frozen_model="fixed", max_effort=levels[0], attempt_id="first")
-        req = replace(self.request, sandbox="worktree", role="worker", model="fixed", effort=levels[0], budget=budget)
+        req = replace(self.request, role="worker", model="fixed", effort=levels[0], budget=budget)
         invalid_requests = [
             replace(req, model="other"),
             replace(req, budget=replace(budget, deadline_ts=1)),
@@ -488,7 +584,7 @@ class RunnerTurnTests(LiveRunnerTestBase):
                 reserve = Mock(side_effect=grant) if isinstance(grant, Exception) else Mock(return_value=grant)
                 budget = BudgetEnvelope(frozen_model=model, max_attempts=limit, attempt_id="a")
                 result = self.runner.run_turn(replace(
-                    self.request, sandbox="worktree", role="worker", model=model, prompt=prompt,
+                    self.request, role="worker", model=model, prompt=prompt,
                     budget=budget, reserve_attempt=reserve,
                 ))
                 self.assertEqual(result.started_attempt_ids, ids, result)
@@ -508,14 +604,13 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.assertEqual(result.metrics["requested_tier"], "default")
         self.assertEqual(result.metrics["resolved_tier"], "fast")
 
-    def test_multi_agent_toggle_is_forwarded_for_each_sandbox(self) -> None:
-        for sandbox, enabled in (("readonly", True), ("readonly", False), ("cow", True), ("cow", False), ("worktree", True)):
+    def test_exec_multi_agent_toggle_is_forwarded_for_each_sandbox(self) -> None:
+        for sandbox, enabled in (("readonly", True), ("readonly", False), ("cow", True), ("cow", False)):
             with self.subTest(sandbox=sandbox, enabled=enabled):
-                role = "worker" if sandbox == "worktree" else "exec"
-                result = self.runner.run_turn(replace(self.request, sandbox=sandbox, role=role, multi_agent=enabled))
+                result = self.runner.run_turn(replace(self.request, sandbox=sandbox, multi_agent=enabled))
                 self.assertTrue(result.ok, result)
         self.assertEqual([entry["config"]["features"] for entry in self.log("thread/start")],
-                         [{"multi_agent": enabled, "multi_agent_v2": enabled} for enabled in (True, False, True, False, False)])
+                         [{"multi_agent": enabled, "multi_agent_v2": enabled} for enabled in (True, False, True, False)])
 
     def test_stream_breaker_and_partial_interruptions(self):
         for status in ("interrupted", "turn_aborted"):

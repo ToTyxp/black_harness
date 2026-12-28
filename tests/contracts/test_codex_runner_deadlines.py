@@ -73,7 +73,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
                 queued[len(pool._waiting) - 1].set()
 
         self.enterContext(patch.object(Pool, "_admit_waiters", notify))
-        write = replace(self.request, sandbox="worktree", role="worker")
+        write = replace(self.request, role="worker")
         first = replace(write, prompt="Idle turn", lease_id="first", generation=1, timeout_sec=6)
         stalled = self.path / "stall-open"
         stalled.mkdir()
@@ -135,7 +135,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         cancelled = Event()
         bindings = []
         request = replace(
-            self.request, prompt="Unconfirmed interrupt", sandbox="worktree", role="worker",
+            self.request, prompt="Unconfirmed interrupt", sandbox="cow",
             lease_id="job", generation=1, budget=BudgetEnvelope(frozen_model="fixed", attempt_id="one"),
             on_pool_binding=bindings.append, confirm_start=lambda _: cancelled.set(), cancel_check=cancelled.is_set,
         )
@@ -204,7 +204,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         for cwd, prompt, timeout in cases:
             with self.subTest(cwd=cwd, prompt=prompt):
                 result = self.runner.run_turn(replace(
-                    self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout, sandbox="worktree", role="worker",
+                    self.request, cwd=str(cwd), prompt=prompt, timeout_sec=timeout, role="worker",
                     budget=BudgetEnvelope(frozen_model="fixed", attempt_id=prompt),
                 ))
                 self.assertEqual(result.started_attempt_ids, () if cwd.name == "stall-open" else (prompt,))
@@ -272,7 +272,7 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
 
     def test_shared_exit_marks_all_leased_turns_unknown_even_after_start_confirmation(self) -> None:
         request = replace(self.request, prompt="Idle turn", lease_id="job", generation=1, timeout_sec=6,
-                          sandbox="worktree", role="worker", budget=BudgetEnvelope(frozen_model="fixed", attempt_id="one"))
+                          role="worker", budget=BudgetEnvelope(frozen_model="fixed", attempt_id="one"))
         with ThreadPoolExecutor(max_workers=1) as executor:
             task = executor.submit(self.runner.run_turn, request)
             binding = self.wait_binding("job")

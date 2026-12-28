@@ -14,6 +14,7 @@ from boxes.codex_runner.wire import APPROVAL_METHODS, approval_payload, decode, 
 from contracts.ports.guard_contract import (
     RPC_COMMAND_APPROVAL, RPC_FILE_CHANGE_APPROVAL, RPC_PERMISSIONS_APPROVAL, RpcApprovalDecision, TurnSandboxRequest,
 )
+from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA
 from tests._support.fake_codex_server import AssemblyFakeCodex
 from tests.contracts._codex_runner_test_base import sandbox_policy
 
@@ -117,7 +118,7 @@ async def exchange(case: unittest.TestCase, home):
             frames.append(("ClientRequest", message))
         else:
             frames.append(("ClientNotification", message))
-        if message["method"] == "turn/start":
+        if message["method"] == "turn/start" and message["params"]["outputSchema"] != WORKER_RECEIPT_SCHEMA:
             original = peer.reply
 
             def reply(request_id, result):
@@ -145,14 +146,20 @@ async def exchange(case: unittest.TestCase, home):
         await app.start("codex", home, {})
     try:
         cwd = str(home)
-        policy = sandbox_policy(TurnSandboxRequest("exec", "readonly", cwd, cwd, profile_name="bbx_schema"))
         sid = None
-        for prompt in ("METERED SCHEMA_ITEMS", "TIER_RETRY"):
+        receipt = json.dumps(dict(state="need_context", summary="", assumptions=[], edits=[],
+                                  reads=[dict(path="file", start_line=1, end_line=1)]))
+        for role, prompt in (("exec", "METERED SCHEMA_ITEMS"), ("exec", "TIER_RETRY"), ("worker", "ECHO_INSTRUCTIONS")):
+            if role == "worker":
+                sid = None
+            policy = sandbox_policy(TurnSandboxRequest(role, "readonly", cwd, cwd, profile_name="bbx_schema"))
             request = {
-                "role": "exec", "sandbox": "readonly", "cwd": cwd, "repo": cwd,
-                "sandbox_policy": policy.to_dict(), "session_id": sid, "instructions": "",
+                "role": role, "sandbox": "readonly", "cwd": cwd, "repo": cwd,
+                "sandbox_policy": policy.to_dict(), "session_id": sid,
+                "instructions": receipt if role == "worker" else "",
                 "prompt": prompt, "model": "fake", "effort": "medium", "multi_agent": True,
-                "output_schema": {"type": "object"}, "timeout_sec": 5,
+                "output_schema": WORKER_RECEIPT_SCHEMA if role == "worker" else {"type": "object"},
+                "timeout_sec": 5,
             }
 
             async def approve(method, params):
@@ -161,7 +168,11 @@ async def exchange(case: unittest.TestCase, home):
 
             turn = Turn(app, request, approve, tier_candidates=("ultrafast",))
             result = await turn.run()
-            if sid is None:
+            if role == "worker":
+                case.assertEqual(result["status"], 0, result)
+                case.assertEqual(result["final"], receipt)
+                case.assertEqual(result["metrics"]["subagent_spawns"], 0)
+            elif sid is None:
                 case.assertEqual(result["status"], 0, result)
                 case.assertEqual(result["final"], "READONLY_EXEC_OK")
                 case.assertEqual(result["metrics"]["last_tool_kind"], "fileChange")

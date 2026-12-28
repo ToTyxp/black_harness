@@ -285,7 +285,7 @@ class SupervisorTests(LiveRunnerTestBase):
         self.enterContext(patch("boxes.codex_runner._supervisor.STALLED_DETACH_TIMEOUT_SEC", 0.25))
         healthy = replace(self.request, prompt="Idle turn", lease_id="healthy", generation=1, timeout_sec=6)
         stuck = replace(self.request, prompt="Unconfirmed interrupt", lease_id="stuck", generation=1,
-                        cwd=str(self.repo), sandbox="worktree", role="worker",
+                        cwd=str(self.repo), sandbox="cow",
                         budget=BudgetEnvelope(attempt_id="one"), timeout_sec=0.1)
         with ThreadPoolExecutor(2) as executor:
             sibling = executor.submit(self.runner.run_turn, healthy)
@@ -331,18 +331,19 @@ class SupervisorTests(LiveRunnerTestBase):
 
         self.enterContext(patch.object(Pool, "_admit_waiters", observe))
         self.enterContext(patch.object(Pool, "_make_turn", capture))
-        write = replace(self.request, sandbox="worktree", role="worker", model="fixed", timeout_sec=5)
+        write = replace(self.request, role="worker", model="fixed", timeout_sec=5)
         first = replace(write, prompt="Idle turn", lease_id="first", generation=1)
+        waiting_cwd = self.path / "waiting"
+        waiting_cwd.mkdir()
         with ThreadPoolExecutor(max_workers=2) as executor:
             active = executor.submit(self.runner.run_turn, first)
             binding = self.wait_binding("first")
-            waiting = executor.submit(self.runner.run_turn, replace(write, cwd=str(self.repo)))
+            waiting = executor.submit(self.runner.run_turn, replace(write, cwd=str(waiting_cwd)))
             self.assertTrue(queued.wait(2))
             self.assertNotIn("active_sandboxes", public_status)
-            self.assertEqual(set(self.runner.active_cow_paths()), {str(self.cwd.resolve()), str(self.repo.resolve())})
-            temporary, = self.runner.turn_tmp_root.glob("turn-*")
-            self.runner.gc(apply=True)
-            self.assertTrue(temporary.exists())
+            self.assertEqual(set(self.runner.active_cow_paths()), {str(self.cwd.resolve()), str(waiting_cwd.resolve())})
+            self.assertFalse(self.runner.turn_tmp_root.exists())
+            self.assertEqual((public_status["active_write_turns"], public_status["queued_write_turns"]), (1, 1))
             self.assertEqual(len(created), 1)
             self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
             self.assertFalse(active.result(2).pool_exited)

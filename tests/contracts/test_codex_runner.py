@@ -347,7 +347,7 @@ print("continued", file=sys.stderr, flush=True)
         defaults = {role: replace(resolve_role_turn_policy(role), model=model)
                     for role, model in models.items()}
         with patch("contracts.policies.model_policy.get_role_policy", side_effect=defaults.__getitem__):
-            for role, sandbox in (("review", "cow"), ("exec", "cow"), ("worker", "worktree")):
+            for role, sandbox in (("review", "cow"), ("exec", "cow"), ("worker", "readonly")):
                 with self.subTest(role=role):
                     req = TurnRequest(".", ".", "Example", role=role, sandbox=sandbox)
                     turn = _request(req)
@@ -355,10 +355,9 @@ print("continued", file=sys.stderr, flush=True)
                     self.assertEqual(turn["effort"], defaults[role].effort)
                     self.assertEqual(_request(replace(req, model="explicit"))["model"], "explicit")
 
-    def test_worktree_requires_worker_policy(self) -> None:
-        for role in ("exec", "review"):
-            with self.subTest(role=role), self.assertRaises(ValueError):
-                _request(TurnRequest(".", ".", "Example", sandbox="worktree", role=role))
+    def test_worker_requires_readonly_policy(self) -> None:
+        with self.assertRaises(ValueError):
+            _request(TurnRequest(".", ".", "Example", sandbox="cow", role="worker"))
 
     def test_timeout_salvage_requires_explicit_confirmation(self) -> None:
         request = TurnRequest(".", ".", "Example")
@@ -644,14 +643,13 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def submit(self, name, *, write=True, timeout=5, identity=None):
         cwd = str(self.root)
-        role, sandbox = ("worker", "worktree") if write else ("exec", "readonly")
-        request = TurnRequest(cwd, cwd, name, sandbox=sandbox, role=role, timeout_sec=timeout)
+        role = "worker" if write else "exec"
+        request = TurnRequest(cwd, cwd, name, role=role, timeout_sec=timeout)
         if identity:
             request = replace(request, lease_id=identity.lease_id, generation=identity.generation,
                               budget=BudgetEnvelope(attempt_id=identity.attempt_id))
         policy = sandbox_policy(TurnSandboxRequest(
-            role, sandbox, cwd, cwd, profile_name="bbx_turn_test",
-            turn_tmp=str(self.root / name) if write else None,
+            role, request.sandbox, cwd, cwd, profile_name="bbx_turn_test",
         ))
         self.release[name] = asyncio.Event()
         reader = asyncio.StreamReader()
@@ -684,7 +682,7 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         cwd = str(self.root)
         prompt = '{"branch":"feat/demo","slice_id":"one"}'
         for role, sandbox, branch, slice_id in (
-            ("worker", "worktree", None, "one"),
+            ("worker", "readonly", None, "one"),
             ("review", "cow", "feat/demo", None),
             ("exec", "readonly", None, None),
         ):
@@ -771,6 +769,13 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         control = dict(action="confirm_stopped", pool_instance_id=old, lease_id="lease", generation=1,
                        thread_id="thread", turn_id="turn")
         self.assertTrue((await self.pool._turn_control(control)).confirmed)
+        child = dict(request_id="req", attempt_id="attempt:ctx1", lease_id="lease", generation=1)
+        abort = dict(child, action="interrupt", pool_instance_id=old, allow_unstarted_fence=True)
+        self.assertFalse((await self.pool._turn_control(abort)).confirmed)
+        connection = Mock(send=AsyncMock())
+        request = dict(lease_id="lease", generation=1, request_id="req", budget={"attempt_id": child["attempt_id"]})
+        await self.pool.run_turn(dict(identity={}, turn=request), connection)
+        self.assertEqual(connection.send.await_args.args[0]["reason"], "lease_busy")
         self.pool.pool_instance_id = "replacement"
         self.pool._forget_persisted_stops()
         self.assertFalse((await self.pool._turn_control(dict(control, pool_instance_id="replacement"))).confirmed)
@@ -1149,8 +1154,8 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertEqual(live.cache_hit_rate, 0.75)
         self.assertGreater(live.recent_tok_per_sec, 0)
 
-        custom = replace(self.request, sandbox="worktree", role="worker", prompt="Custom turn", model="example-model",
-                         effort=resolve_role_turn_policy("worker").allowed_efforts[-1],
+        custom = replace(self.request, sandbox="cow", prompt="Custom turn", model="example-model",
+                         effort=execution.allowed_efforts[-1],
                          instructions="Follow the custom instructions.", output_schema=CUSTOM_SCHEMA)
         written = runner.run_turn(custom)
         self.assertTrue(written.ok, written)
@@ -1158,7 +1163,7 @@ class RunnerPoolTests(LiveRunnerTestBase):
                          ("completed", "Custom turn", ("from Codex",)))
         self.assertEqual(written.metrics["output_tokens"], 20)
         self.assertEqual(written.metrics["effort"], custom.effort)
-        self.assertEqual(written.metrics["sandbox"], "worktree")
+        self.assertEqual(written.metrics["sandbox"], "cow")
         self.assertEqual(written.metrics["model"], "example-model")
         resumed = self.runner.run_turn(replace(custom, session_id=written.session_id, prompt="Resumed"))
         self.assertTrue(resumed.ok, resumed)
@@ -1385,7 +1390,7 @@ class RunnerRotationTests(LiveRunnerTestBase):
         self.assertEqual(second.metrics.get("model"), resolve_role_turn_policy("exec").model or "rotated-model")
         self.assertEqual(len(self.log("start")), first_start_count + 1)
 
-    def test_worktree_turn_defaults_worker_effort_and_rejects_above_worker_cap(self) -> None:
+    def test_worker_effort_default_and_cap(self) -> None:
         worker = resolve_role_turn_policy("worker")
         native = next(level for level in VALID_REASONING_EFFORTS if level != worker.effort)
 
@@ -1396,7 +1401,7 @@ class RunnerRotationTests(LiveRunnerTestBase):
             ),
             encoding="utf-8",
         )
-        worker_req = replace(self.request, sandbox="worktree", role="worker", prompt="Default worker effort")
+        worker_req = replace(self.request, role="worker", prompt="Default worker effort")
         result = self.runner.run_turn(worker_req)
         self.assertTrue(result.ok, result)
         self.assertEqual(result.metrics["effort"], worker.effort)

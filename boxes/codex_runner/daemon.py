@@ -199,9 +199,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                                            lease, generation)
             existing = self.bindings.get(key)
             if isinstance(existing, StoppedTurn):
-                busy = identity is not None and (existing.request_id, existing.attempt_id) == (
-                    identity.request_id, identity.attempt_id,
-                )
+                busy = (identity is not None and existing.matches(identity)) or not existing.can_forget(self.config)
             else:
                 busy = existing is not None
             if busy or (identity and has_record(self.config, identity)):
@@ -256,7 +254,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             reader = listen()
             if result := self._pending_result(pending, reader):
                 return result
-            self._waiting[ready] = turn_request["sandbox"] == "worktree"
+            self._waiting[ready] = turn_request["sandbox_policy"]["role"] == "worker"
             self._admit_waiters()
             if ready.done():
                 await asyncio.sleep(0)  # Let the reader observe EOF even on immediate admission.
