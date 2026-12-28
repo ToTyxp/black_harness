@@ -10,7 +10,7 @@ from contracts.primitives.json_strict import dumps_strict
 from contracts.ports.runner_contract import TurnResult, runner_authority_for
 from vocab import TEMP_FAILURE_EXIT_CODE, BbxError
 
-from . import _budget, _candidate_tree as candidate, _landing, _edits, _git as g, _verify
+from . import _budget, _candidate_tree as candidate, _landing, _edits, _verify
 from . import _locators, _rebase, _recast, _stage, _worker, _records, _lease_state as leases
 from ._spec import item_for, latest, missing_spec, require_open, slice_base
 from ._state import State
@@ -341,11 +341,9 @@ class SliceRounds:
             leases.retire_settled(self.config_dir, run, item, attempt)
 
     def _audit(self, repo, run, item, attempt):
-        if item["pending_rebase"] and not _stage.is_pending_export(item, attempt):
-            raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
-        result = candidate.audit(repo, run, item, attempt)
-        g.publish_ref(repo, g.imported_ref(run["run_id"], item["slice_id"]), attempt["pinned_oid"])
-        return result
+        if item["pending_rebase"]:
+            _stage.pending_export(repo, run, item)
+        return _stage.import_candidate(repo, run, item, attempt)
 
     def _recover(self, repo, state, run, item, previous):
         turn = previous.get("turn") or _turn_data(

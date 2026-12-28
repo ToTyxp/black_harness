@@ -51,9 +51,11 @@ def _check_source(run, item, oid):
     return attempt
 
 
-def is_pending_export(item, row):
+def _is_pending_export(item, row):
     return (row.get("generation") == item["generation"] and row["base_sha"] == item["pending_rebase"]["target_tip"]
+            and row["expected_head_sha"] == row["base_sha"]
             and row.get("candidate_round_id") == row["round_id"] and row["dispatch_kind"] == "worker"
+            and row["turn"]["ok"] and row["turn"]["worker_state"] == "completed"
             and row["spec_version"] == item["spec_version"] and row["spec"] == item["spec"])
 
 
@@ -66,13 +68,31 @@ def pending_export(repo, run, item):
     pending = item["pending_rebase"]
     if pending and imported:
         for row in reversed(item["rounds"]):
-            if row.get("pinned_oid") == imported and is_pending_export(item, row):
+            if row.get("pinned_oid") == imported and _is_pending_export(item, row):
                 candidate.audit(repo, run, item, row)
                 return row
     # A fresh slice can still have an imported ref retained by a previous recast.
     if pending and item["head_sha"] == pending["old_base_sha"]:
         return None
     raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
+
+
+def import_candidate(repo, run, item, attempt):
+    if item["pending_rebase"] and not _is_pending_export(item, attempt):
+        raise BbxError("rebase", "CANDIDATE_MISMATCH", item["slice_id"])
+    result = candidate.audit(repo, run, item, attempt)
+    g.publish_ref(repo, g.imported_ref(run["run_id"], item["slice_id"]), attempt["pinned_oid"])
+    return result
+
+
+def resume_export(repo, run, item):
+    """The last export can be durable even when the imported ref still names its predecessor."""
+    imported = pending_export(repo, run, item)
+    row = latest(item)
+    if row and row.get("pinned_oid") and row.get("fence_ok") is None and row["state"] == "finished":
+        row.update(import_candidate(repo, run, item, row))
+        return row
+    return imported
 
 
 def recast_source(repo, run, item):

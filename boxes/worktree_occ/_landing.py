@@ -130,23 +130,39 @@ def _staged_attempt(run, sid):
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid) from exc
 
 
-def _shared_commands(shared, path_commands):
-    return {cmd for path in shared for cmd in path_commands.get(fold(path), ())}
+def _shared_owners(shared, path_owners):
+    return {sid for path in shared for sid in path_owners.get(fold(path), ())}
 
 
-def _shared_failure(repo, tip, commands):
+def _shared_failure(repo, tip, run, owners):
+    commands = {}
+    for sid in sorted(owners):
+        cmd = _staged_attempt(run, sid)["spec"]["verify_cmd"]
+        commands.setdefault(cmd, []).append(sid)
     for cmd in sorted(commands):
         result = _verify.verify(repo, tip, cmd)
         if not result.ok:
-            return {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": asdict(result)}
+            return {"code": "SHARED_MERGE_VERIFY_FAILED", "verify": asdict(result), "owners": commands[cmd]}
     return None
 
 
-def record_join_failure(item, attempt, target, result, peers):
+def record_join_failure(item, attempt, target, result, peers, *, landed_owner=None):
     """Keep the verification on its round across reverify of the same export."""
     attempt["join_verify"] = result
     item["join_failure"] = dict(target_tip=target, staged_oid=attempt["pinned_oid"],
                                 round_id=attempt["round_id"], peers=peers)
+    if landed_owner:
+        item["join_failure"]["landed_owner"] = landed_owner
+
+
+def _matches_landed_command(run, owner, command):
+    prior = run["partial_landed"]
+    sid = owner["slice_id"]
+    if (not prior or owner not in prior["commit_map"]
+            or prior["slice_heads"].get(sid) != owner["landed_oid"]):
+        return False
+    source = _staged_attempt(run, sid)
+    return source["pinned_oid"] == owner["source_oid"] and source["spec"]["verify_cmd"] == command
 
 
 def failed_join(run, item, attempt, target):
@@ -162,8 +178,12 @@ def failed_join(run, item, attempt, target):
             or row.get("candidate_round_id") != attempt["candidate_round_id"]):
         return False
     result = row.get("join_verify")
-    return bool(result and result["ok"] is False and result["reason"]
-                and result["command"] == row["spec"]["verify_cmd"] == attempt["spec"]["verify_cmd"])
+    if (not result or result["ok"] is not False or not result["reason"]
+            or row["spec"]["verify_cmd"] != attempt["spec"]["verify_cmd"]):
+        return False
+    if owner := binding.get("landed_owner"):
+        return _matches_landed_command(run, owner, result["command"])
+    return result["command"] == row["spec"]["verify_cmd"]
 
 
 def _prepare(repo, run, current, *, handoff):
@@ -187,8 +207,7 @@ def _candidate(repo, run, sid, tip):
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
     paths = set(audit(repo, run, item, attempt)["touched_paths"])
     check_pins(repo, tip, item, attempt)
-    scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
-    return ref, pinned, item, paths, scope, cmd
+    return ref, pinned, item, paths, attempt["spec"]["scope"]
 
 
 def _replay_candidate(repo, tip, used, item, paths, pinned, scope):
@@ -197,18 +216,18 @@ def _replay_candidate(repo, tip, used, item, paths, pinned, scope):
     return _replay(repo, tip, item["base_sha"], pinned, scope), candidate_paths
 
 
-def _check_shared(repo, candidate, paths, path_commands, cmd, replay_shared):
-    overlapping = {path for path in paths if fold(path) in path_commands}
+def _check_shared(repo, candidate, paths, path_owners, run, sid, replay_shared):
+    overlapping = {path for path in paths if fold(path) in path_owners}
     if not replay_shared:
         return overlapping, None, None
     # Text conflicts can hide shared paths until the next replay.
     discovered = {fold(path) for path in overlapping} - replay_shared
     if discovered:
         return overlapping, discovered, None
-    commands = _shared_commands(replay_shared, path_commands)
+    owners = _shared_owners(replay_shared, path_owners)
     if replay_shared.intersection(map(fold, paths)):
-        commands.add(cmd)
-    return overlapping, None, _shared_failure(repo, candidate, commands)
+        owners.add(sid)
+    return overlapping, None, _shared_failure(repo, candidate, run, owners)
 
 
 def _prepare_pass(repo, run, current, *, handoff, replay_shared):
@@ -221,21 +240,20 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
     pending = [sid for sid in run["planned_slices"] if sid not in heads and not leases.publishable(run["slices"][sid])]
     if pending and not handoff:
         raise BbxError("land", "SLICES_NOT_STAGED", ", ".join(pending))
-    used, path_commands, checks, conflicts, diagnostics = {}, {}, [], [], {}
+    used, path_owners, checks, conflicts, diagnostics = {}, {}, [], [], {}
     shared = set(prior.get("shared_paths_merged", []))
     if base != current:
         _path_group(used, {path for path, _, _ in changes(repo, base, current)})
     for row in commit_map:
-        cmd = _staged_attempt(run, row["slice_id"])["spec"]["verify_cmd"]
         source = row["source_oid"]
         for path, _, _ in changes(repo, source + "^", source):
-            path_commands.setdefault(fold(path), set()).add(cmd)
+            path_owners.setdefault(fold(path), set()).add(row["slice_id"])
     tip = current
     for sid in run["planned_slices"]:
         if sid in heads or sid in pending:
             continue
         try:
-            ref, pinned, item, paths, scope, cmd = _candidate(repo, run, sid, tip)
+            ref, pinned, item, paths, scope = _candidate(repo, run, sid, tip)
             candidate, candidate_paths = _replay_candidate(repo, tip, used, item, paths, pinned, scope)
         except BbxError as exc:
             if not handoff or exc.code not in ("BATCH_CONFLICT", "API_PIN_DRIFT", "EMPTY_DELTA"):
@@ -243,7 +261,7 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
             conflicts.append(sid)
             diagnostics[sid] = exc.to_payload()
             continue
-        overlapping, discovered, failure = _check_shared(repo, candidate, paths, path_commands, cmd, replay_shared)
+        overlapping, discovered, failure = _check_shared(repo, candidate, paths, path_owners, run, sid, replay_shared)
         if discovered:
             return None, discovered
         if failure:
@@ -257,16 +275,15 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
         checks.append([ref, pinned])
         shared.update(overlapping)
         for path in paths:
-            path_commands.setdefault(fold(path), set()).add(cmd)
+            path_owners.setdefault(fold(path), set()).add(sid)
     partial = bool(pending or conflicts)
     advanced = tip != current
     failure = None
     if advanced and "request" in run:
-        commands = {_staged_attempt(run, sid)["spec"]["verify_cmd"] for sid in heads
-                    if sid not in prior.get("slice_heads", {})}
-        failure = _shared_failure(repo, tip, commands)
+        owners = heads.keys() - prior.get("slice_heads", {}).keys()
+        failure = _shared_failure(repo, tip, run, owners)
     elif advanced and shared and not replay_shared:
-        failure = _shared_failure(repo, tip, _shared_commands(shared, path_commands))
+        failure = _shared_failure(repo, tip, run, _shared_owners(shared, path_owners))
         if failure and handoff:
             return None, {fold(path) for path in shared}
     return {"target_ref": run["target_ref"], "current_tip": current, "landed_oid": tip if advanced else None,
@@ -344,19 +361,41 @@ def _check_landing_protection(repo, run, prepared, protect):
             check_protection(repo, row["slice_id"], oid + "^", oid, protect)
 
 
+def _record_failed_join(repo, run, target, result, owners, sources):
+    prior = run["partial_landed"]
+    landed_owner = next((row for row in prior["commit_map"] if row["slice_id"] in owners), None) if prior else None
+    for sid, oid in sources.items():
+        ref = g.staged_ref(run["run_id"], sid)
+        if g.ref_oid(repo, ref) != oid:
+            raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
+        if sid not in owners and not landed_owner:
+            continue
+        peers = {key: value for key, value in sources.items() if key != sid}
+        record_join_failure(run["slices"][sid], _staged_attempt(run, sid), target, result, peers,
+                            landed_owner=None if sid in owners else landed_owner)
+
+
+def _record_handoff_failures(repo, state, run, prepared):
+    # With no advance each isolated candidate was checked alone on the unchanged target.
+    recorded = False
+    for sid, diagnostic in prepared["conflict_diagnostics"].items():
+        if diagnostic["code"] != "SHARED_MERGE_VERIFY_FAILED":
+            continue
+        owners = diagnostic.pop("owners")
+        if not prepared["advanced"]:
+            _record_failed_join(repo, run, prepared["current_tip"], diagnostic["verify"], owners,
+                                {sid: run["slices"][sid]["staged_oid"]})
+            recorded = True
+    if recorded:
+        leases.save_run(state, run)
+
+
 def _reject_join(repo, state, run, prepared):
     failure = prepared["join_failure"]
     result = failure["verify"]
     prior = (run["partial_landed"] or {}).get("slice_heads", {})
     sources = {row["slice_id"]: row["source_oid"] for row in prepared["commit_map"] if row["slice_id"] not in prior}
-    for ref, oid in prepared["staged_checks"]:
-        if g.ref_oid(repo, ref) != oid:
-            raise BbxError("land", "STAGE_SHA_MISMATCH", ref)
-    for sid in sources:
-        attempt = _staged_attempt(run, sid)
-        if attempt["spec"]["verify_cmd"] == result["command"]:
-            peers = {key: oid for key, oid in sources.items() if key != sid}
-            record_join_failure(run["slices"][sid], attempt, prepared["current_tip"], result, peers)
+    _record_failed_join(repo, run, prepared["current_tip"], result, failure["owners"], sources)
     leases.save_run(state, run)
     if "request" in run:
         raise BbxError("land", result["reason"], result["output_tail"])
@@ -414,6 +453,8 @@ def land(repo, state, run_id, *, handoff=False):
                     raise BbxError("land", "BRANCH_CAS_FAILED", target)
                 if "join_failure" in prepared:
                     _reject_join(repo, state, run, prepared)
+                if "conflict_diagnostics" in prepared:
+                    _record_handoff_failures(repo, state, run, prepared)
                 if prepared["landed_oid"] is None:
                     _clear_prepared(repo, run)
                     return prepared

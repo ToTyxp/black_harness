@@ -108,7 +108,7 @@ def prepare(repo, run, item, snapshot):
     pending = item["pending_rebase"]
     if pending:
         target = validate_pending(repo, run, item)
-        if previous := _stage.pending_export(repo, run, item):
+        if previous := _stage.resume_export(repo, run, item):
             _stage.check_protection(repo, item["slice_id"], target, previous["pinned_oid"], protect)
             return dict(replay_tree=g.line(repo, "rev-parse", previous["pinned_oid"] + "^{tree}"),
                         prior_deliverables=previous["turn"]["deliverables"],

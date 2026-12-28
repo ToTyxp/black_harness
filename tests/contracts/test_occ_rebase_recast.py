@@ -207,7 +207,7 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(after["attempts_used"], before["attempts_used"])
         engine.settle_context_leases(self.unexpected_worker)
 
-    def test_changed_budget_blocks_clean_replay_after_shared_join_failure(self):
+    def shared_handoff(self, *, deadline=None, first_command=None):
         shared = "src/shared"
         lines = [f"line {i}\n" for i in range(20)]
         (self.repo / shared).write_text("".join(lines))
@@ -220,10 +220,17 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
             return complete(request, shared, contents={shared: "".join(changed)})
 
         engine = WorktreeOccEngine(worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(deadline_ts=deadline))
         run = self.init(engine, "first", "second")
+        if first_command:
+            engine.update_spec(self.repo, "batch", "first", patch={"verify_cmd": first_command})
         self.run_and_stage(engine, "first")
         engine.land_batch(self.repo, "batch", handoff=True)
         staged = self.run_and_stage(engine, "second")
+        return engine, run, staged
+
+    def test_changed_budget_blocks_clean_replay_after_shared_join_failure(self):
+        engine, run, staged = self.shared_handoff()
         engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=3))
         args = self.repo, "batch", "second"
         with self.assertRaises(BbxError) as denied:
@@ -241,7 +248,59 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
         engine.settle_context_leases(self.unexpected_worker)
 
-    def interrupted_mixed_resolution(self):
+    def test_landed_command_blocks_remaining_candidate_only_on_verified_target(self):
+        deadline = time() + 3600
+        check = "! grep -qx second src/shared"
+        engine, run, staged = self.shared_handoff(deadline=deadline, first_command=check)
+        args = self.repo, "batch", "second"
+        target = _git.head(run["child_wt"])
+        with self.assertRaises(BbxError) as failed:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(failed.exception.code, "SHARED_MERGE_VERIFY_FAILED")
+        self.assertIn(check, str(failed.exception))
+        state = self.repo_state
+        snapshot = state.run("batch")
+        item = snapshot["slices"]["second"]
+        binding = item["join_failure"]
+        self.assertEqual(binding["peers"], {})
+        self.assertEqual(binding["landed_owner"], snapshot["partial_landed"]["commit_map"][0])
+        self.assertTrue(staged["dynamic_read_pins"])
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(*args)
+        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
+        with patch.object(_budget, "time", return_value=deadline):
+            with self.assertRaises(BbxError) as expired:
+                engine.run_slice(*args, rebase_target=True)
+            self.assertEqual(expired.exception.code, "BUDGET_DEADLINE_EXCEEDED")
+            for row, changes in ((binding["landed_owner"], dict(source_oid=self.base)),
+                                 (binding, dict(target_tip=self.base)),
+                                 (item["rounds"][-1]["join_verify"], dict(command="different"))):
+                with self.subTest(changes=changes), patch.dict(row, changes):
+                    state.save_run(snapshot)
+                    with self.assertRaises(BbxError) as stale:
+                        engine.recast_slice(*args)
+                    self.assertEqual(stale.exception.code, "SLICE_ALREADY_STAGED")
+            state.save_run(snapshot)
+            reset = engine.recast_slice(*args)
+        self.assertEqual(reset["replay_failure"], dict(expired.exception.to_payload(), target_tip=target))
+        self.assertIsNone(_git.ref_oid(self.repo, staged["staged_ref"]))
+        self.assertEqual(_git.head(run["child_wt"]), target)
+        engine.settle_context_leases(self.unexpected_worker)
+
+    def test_handoff_isolation_binds_failure_to_unchanged_target(self):
+        deadline = time() + 3600
+        check = "! grep -qx second src/shared"
+        engine, run, staged = self.shared_handoff(deadline=deadline, first_command=check)
+        isolated = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertFalse(isolated["advanced"])
+        self.assertEqual(isolated["conflict_diagnostics"]["second"]["verify"]["command"], check)
+        with patch.object(_budget, "time", return_value=deadline):
+            reset = engine.recast_slice(self.repo, "batch", "second")
+        self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
+        self.assertEqual(reset["replay_failure"]["target_tip"], _git.head(run["child_wt"]))
+        engine.settle_context_leases(self.unexpected_worker)
+
+    def mixed_conflict(self):
         worker = Mock(side_effect=[
             TurnResult(True, 0, worker_state="completed", edits=(
                 BatchEdit("create", "src/clean", new="keep"), BatchEdit("edit", "base.txt", "base", "mine"))),
@@ -255,6 +314,48 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         child = Path(run["child_wt"])
         (child / "base.txt").write_text("other")
         command(child, "commit", "-am", "Conflict")
+        return engine, child, first, worker
+
+    def test_finished_import_failure_recovers_last_paid_resolution(self):
+        engine, child, first, worker = self.mixed_conflict()
+        args = self.repo, "batch", "one"
+        ref = _git.imported_ref("batch", "one")
+        with patch.object(_git, "publish_ref", side_effect=BbxError("git", "GIT_FAILED", "locked")) as publish:
+            failed = engine.run_slice(*args, rebase_target=True, auto_stage=True)
+        self.assertEqual((failed["state"], failed["reason"]), ("finished", "GIT_FAILED"))
+        publish.assert_called_once_with(self.repo, ref, failed["pinned_oid"])
+        self.assertEqual(_git.ref_oid(self.repo, ref), first["staged_oid"])
+        self.assertTrue(failed["dynamic_read_pins"])
+        recovered = WorktreeOccEngine(self.unexpected_worker)
+        state = self.repo_state
+        snapshot = state.run("batch")
+        row = snapshot["slices"]["one"]["rounds"][-1]
+        for changes, code in ((dict(generation=3), "CANDIDATE_MISMATCH"),
+                              (dict(base_sha=self.base), "CANDIDATE_MISMATCH"),
+                              (dict(spec_version=0), "CANDIDATE_MISMATCH"),
+                              (dict(candidate_round_id="r1"), "CANDIDATE_MISMATCH"),
+                              (dict(candidate_delta={}), "GIT_FENCE_DENY")):
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                state.save_run(snapshot)
+                with self.assertRaises(BbxError) as denied:
+                    recovered.run_slice(*args, rebase_target=True)
+                self.assertEqual(denied.exception.code, code)
+                self.assertEqual(_git.ref_oid(self.repo, ref), first["staged_oid"])
+        state.save_run(snapshot)
+        result = recovered.run_slice(*args, continue_turn=True, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(result["dynamic_read_pins"], failed["dynamic_read_pins"])
+        item = state.run("batch")["slices"]["one"]
+        self.assertEqual(item["attempts_used"], 2)
+        self.assertTrue(item["rounds"][1]["fence_ok"])
+        self.assertEqual(worker.call_count, 2)
+        recovered.land_batch(self.repo, "batch")
+        self.assertEqual((child / "base.txt").read_text(), "both")
+        self.assertEqual((child / "src/clean").read_text(), "keep")
+        recovered.settle_context_leases(self.unexpected_worker)
+
+    def interrupted_mixed_resolution(self):
+        engine, child, first, worker = self.mixed_conflict()
         with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
         state = self.repo_state
