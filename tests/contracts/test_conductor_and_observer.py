@@ -19,7 +19,8 @@ from contracts.cli.cli_contract import (
 from contracts.policies.guard_policy import load_guard_policy
 from contracts.policies.model_policy import get_pool_policy, resolve_role_turn_policy
 from contracts.policies.review_policy import get_review_policy
-from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC
+from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, F3_MAX_PARALLEL_SLOTS
+from contracts.primitives.batch_edits import VALID_BATCH_EDIT_OPS, parse_context_ref
 from scripts.checks.check_model_policy import check_plan_audit_models
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -109,6 +110,7 @@ class ConductorTests(unittest.TestCase):
         exec_modes = set()
         delegate_actions = set()
         squad_examples = []
+        inline_examples = []
         squad_path = "agents/bbx-squad-lead.md"
         for name in ("rules/WORKFLOWS.md", "skills/bbx-plan-max/SKILL.md", squad_path):
             for line in self._read(name).splitlines():
@@ -124,7 +126,13 @@ class ConductorTests(unittest.TestCase):
                     if name == squad_path:
                         self.assertEqual(command, "submit")
                         self.assertTrue(options["--request-id"])
-                        squad_examples.append(json.loads(options["--slices"], object_pairs_hook=self._json_object))
+                        self.assertIn("--slices", options)
+                    if command == "submit" and "--slices" in options:
+                        slices = json.loads(options["--slices"], object_pairs_hook=self._json_object)
+                        if name == squad_path:
+                            squad_examples.append(slices)
+                        if any("edits" in item for item in slices):
+                            inline_examples.append(slices)
                     if command == "delegate":
                         delegate_actions.add(options["--action"])
                     if command == "exec":
@@ -136,12 +144,24 @@ class ConductorTests(unittest.TestCase):
         self.assertEqual(exec_modes, {("cow", ""), ("readonly", ""), ("readonly", "PLAN_AUDIT_PROMPT.md")})
         self.assertEqual(len(squad_examples), 1)
         self.assertGreaterEqual(len(squad_examples[0]), 2)
+        self.assertLessEqual(len(squad_examples[0]), F3_MAX_PARALLEL_SLOTS)
         writes = set()
         for item in squad_examples[0]:
+            refs = [parse_context_ref(ref) for ref in item["context_refs"]]
+            self.assertTrue(any(ref.start_line is not None for ref in refs))
             paths = set(item["scope"]["allowed"])
             self.assertTrue(paths)
             self.assertTrue(writes.isdisjoint(paths))
             writes.update(paths)
+        self.assertTrue(inline_examples)
+        for slices in inline_examples:
+            argv, payload = mcp_args_to_cli_argv("submit", {
+                "repo": "/path/to/repo", "branch": "feat/example", "request_id": "example-inline",
+                "verify_cmd": "make check", "slices": slices,
+            })
+            options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
+            self.assertIsNone(payload)
+            self.assertEqual(json.loads(options["--slices"]), slices)
 
     def test_workflow_mcp_entries_and_minimal_squad_examples_match_contract(self):
         workflows = self._read("rules/WORKFLOWS.md")
@@ -309,7 +329,7 @@ class ConductorTests(unittest.TestCase):
         self.assertRegex(dispatch, r"Amdahl.*全部.*同一紧耦合模块或函数环.*或.*单模块微改.*N=1")
         self.assertRegex(dispatch, r"P4_hybrid.*Wave 0.*单片冻结.*共享公开契约")
         self.assertRegex(dispatch, r"未冻结的直接相对导入边.*或.*未冻结的运行时字典键.*Wire 键.*注册表键.*合片或分波")
-        self.assertRegex(dispatch, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*jj.*共址.*slices\[\]")
+        self.assertRegex(dispatch, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*slices\[\].*写入范围.*不相交")
         self.assertRegex(dispatch, r"intent.*冻结接缝清单.*禁贴对话流水")
         self.assertRegex(dispatch, r"并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波")
         self.assertRegex(dispatch, r"LPT[^\n]*`slices\[0\]`")
@@ -320,12 +340,27 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("(GEMINI.md#动码与交付)", workflows)
         self.assertRegex(dispatch, rf"(?m)^```text\n{re.escape(RUNTIME)} submit [^\n]+ --slices '\[.*\]'\n```$")
 
+    def test_worker_guides_distinguish_inline_edits_from_context_requests(self):
+        workflows = self._read("rules/WORKFLOWS.md")
+        squad = self._read("agents/bbx-squad-lead.md")
+        for guide in (workflows, squad, self._read("rules/GEMINI.md"), self._read("prompts/CODEX.md"),
+                      self._read("agents/bbx-deputy-lead.md")):
+            for field in ("worker:readonly", "need_context", "edits"):
+                self.assertIn(field, guide)
+            self.assertNotRegex(guide, r"\bjj\b|worker:worktree|工兵自动加载")
+        for guide in (workflows, squad):
+            for field in ("path:start-end", "dynamic_read_pins", "API_PIN_DRIFT", "REBASE_NON_TEXT_CONFLICT",
+                          "local_verify", "join_verify"):
+                self.assertIn(field, guide)
+        for field in (*VALID_BATCH_EDIT_OPS, "reads", "start_line", "end_line"):
+            self.assertIn(f"`{field}`", workflows)
+
     def test_dispatch_guides_share_batch_and_waiter_limits_only(self):
         pool = get_pool_policy()
         for path in ("rules/GEMINI.md", "agents/bbx-squad-lead.md", "rules/WORKFLOWS.md", "prompts/CODEX.md"):
             with self.subTest(path=path):
                 guide = self._read(path)
-                self.assertIn("单批至多 12 片", guide)
+                self.assertIn(f"单批至多 {F3_MAX_PARALLEL_SLOTS} 片并行", guide)
                 if path == "rules/WORKFLOWS.md":
                     self.assertIn(f"所有并行分支与委派共用单热池，在途写工兵软上限为 {pool.max_active_write_turns}，"
                                   f"总回合槽位为 {pool.max_active_turns}。", guide)

@@ -17,14 +17,14 @@ flowchart LR
 ```
 
 - `contracts/` 顶层仅留 `__init__.py` 与四子包，依赖方向为 `cli → ports → policies → primitives`。命令契约定义语法与投影，Port 定义能力与交接值，策略层只定义 Schema 和加载规则。契约层禁可变全局状态。
-- `contracts/primitives/` 只收至少两个跨盒或跨层调用方共用的确定性逻辑，仅依赖标准库、`vocab/` 与自身。AST 门禁锁定唯一归属，严格 JSON 归 `json_strict`，原子写归 `atomic_io`，宿主环境与 Git 环境清理归 `runtime_env`。
+- `contracts/primitives/` 只收至少两个跨盒或跨层调用方共用的确定性逻辑，仅依赖标准库、`vocab/` 与自身。AST 门禁锁定唯一归属，严格 JSON 归 `json_strict`，原子写归 `atomic_io`，宿主环境与 Git 环境清理归 `runtime_env`，批量编辑与上下文行段归 `batch_edits`。
 - `vocab/` 仅依赖标准库，禁 I/O 与单盒枚举。`ids.py` 定义纯值 ID、Git 引用与委派分隔符 `--dep-`，`errors.py` 定义 `BbxError`，`protocol.py` 管固定协议、退出码和 `.git/bbx/` 布局。
 
 ## 2. 按域路由
 
 | 域文档 | 认领范围 | 核心接缝 | 阅读时机 |
 | --- | --- | --- | --- |
-| [执行与并发控制](architecture/execution-occ.md) | OCC、队长通信、工兵运行器与作业宿主 | 分支快照 → 租约与票据 → 候选验测与吸纳 | 调整委派、热池、写范围、合流或异常恢复 |
+| [执行与并发控制](architecture/execution-occ.md) | OCC、队长通信、工兵运行器与作业宿主 | 冻结基线 → 按需上下文与批量编辑 → 纯 Git 候选验测与吸纳 | 调整委派、热池、写范围、合流或异常恢复 |
 | [安全守卫](architecture/security-guard.md) | 守卫、编排规则、宿主钩子与确认 | 身份与分支锁 → 权限凭证 → Seatbelt 与 RPC | 改动授权、路径保护、命令审批或人工确认 |
 | [审查与交付](architecture/review-delivery.md) | 审查引擎、审查策略与契约 | 冻结快照 → 前置门禁 → 审查信封与归档回执 | 判断审查范围、失败归因、证据新鲜度或合入资格 |
 | [运行时接口与发布](architecture/runtime-surface.md) | CLI、MCP、账本、面板与快照构建 | 命令与回执投影、本机只读观测、原子切流 | 改动外部接口、事件、面板或发布流程 |
@@ -35,7 +35,7 @@ flowchart LR
 | 四层模块 | 文件、公开 Port 或盒类型 |
 | --- | --- |
 | `vocab/` | `errors.py`、`ids.py`、`protocol.py` |
-| `contracts/primitives/` | `atomic_io.py`、`json_strict.py`、`path_rules.py`、`runtime_env.py`、`schema.py`、`source_metrics.py`、`text_budget.py` |
+| `contracts/primitives/` | `atomic_io.py`、`batch_edits.py`、`json_strict.py`、`path_rules.py`、`runtime_env.py`、`schema.py`、`source_metrics.py`、`text_budget.py` |
 | `contracts/policies/` | `guard_policy.py`、`model_policy.py`、`review_policy.py` |
 | `contracts/ports/` | `guard_contract.py` → `SecurityGuardPort`、`lead_contract.py` → `LeadPort`、`ledger_contract.py` → `FactLedgerPort`、`review_contract.py` → `ReviewPort`、`runner_contract.py` → `CodexRunnerPort`、`worktree_contract.py` → `WorkerBudgetPort`, `WorktreeOccPort` |
 | `contracts/cli/` | `_cli_grammar.py`、`_cli_mcp.py`、`_cli_options.py`、`cli_contract.py`、`receipt_contract.py` |
@@ -75,7 +75,7 @@ flowchart LR
 
 1. **四层单向依赖**。盒内导入无环，各盒只依赖标准库、`vocab/`、`contracts/` 与自身。总装和实现遵守同一公开 Port，跨盒只传冻结数据类、不透明 ID 与回调，禁止私读邻盒存储或跨盒持锁。模型按 Codex 官方协议与任务信封交接。
 2. **权限不可绕过**。PAP 定义策略，PIP 提供身份、锁与工作区事实，PDP 据此裁决，PEP 在宿主钩子、线程沙箱与 RPC 执行。守卫静态校验 `verify_cmd` 与 `gate`。分支锁绑定仓库、分支和保护范围，派工、恢复与写 `child_wt` 均取锁与快照的保护并集。
-3. **锁与写所有权分离**。共享 Git 目录只按 `policy_lock → run_lock → slice_lock → instance_jj_lock` 嵌套。常规建区先持前三把锁登记意图，全释锁后仅持切片锁与实例图锁建区，再全释锁并重取前三把锁，复核租约与代次后写回。人工恢复补建工作区或重铸切片时，写入 jj 实例图期间同时持有四把锁。调用模型或 `verify_cmd` 前全部释锁。租约持续占位，`protect` 只拒写。吸纳前 OCC 独立复核候选和当前边界。
+3. **锁与写所有权分离**。OCC 锁序为 `policy_lock → run_lock → slice_lock`。模型调用与 `verify_cmd` 在锁外执行。租约持续占位，`protect` 只拒写。工兵在 `worker:readonly` 沙箱中依据冻结的 `base_sha` 请求补读或返回编辑。宿主在内存应用编辑，以 Git 对象合成候选。吸纳前 OCC 独立审计候选，重核范围、静态与动态读集和目标尖端。
 4. **交付须有实证**。开审、归档与合入前须零开放租约（`ACTIVE`、`SUBMITTED`、`UNKNOWN`）。子支凭冻结门禁交卷，只有树干可送审。合入 `main` 须 `FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`，每次均须人工确认。
 5. **单指针切流**。发布与回滚均先核验只读快照，排空旧池与旧版 OCC 写操作，再原子替换 `releases/current`。禁止混用不同快照的插件或契约。
 6. **观测永久只读**。顶层 `bbx-observer/` 独立读取磁盘事实和热池状态，禁写接口和双向同步。`bin/bbx` 不提供跨仓发现或会话轨迹读取能力。仓外治理只读追加事实与 Git 元数据，不回写仓库或阻塞交付。

@@ -271,7 +271,7 @@ function workerSummary(worker, now) {
   const { data, live, start, end, kind } = worker;
   const duration = start == null ? null : Math.max(0, Math.round(((end ?? now) - start) / 1000)) + ' 秒';
   const metrics = [
-    ['类型', kinds[kind]], ['时间', span(worker)], ['耗时', duration], ['轮次', data.round],
+    ['类型', kinds[kind]], ['沙箱', live?.sandbox], ['时间', span(worker)], ['耗时', duration], ['轮次', data.round],
     ['子线程', live?.subagent_spawns ?? data.subagent_spawns], ['退出码', data.exit_code], ['围栏通过', data.fence_ok],
     ['验测通过', data.verify_ok], ['验测原因', data.verify_reason],
     ['账本事件', data.event_id], ['审批拒绝', data.approval_red], ['拦截规则', data.denial_rules?.join(' · ') || null],

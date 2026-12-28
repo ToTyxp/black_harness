@@ -72,6 +72,25 @@ test('granted read slots include reviews and precede live turn registration', as
   assert.match(elements.get('pool').innerHTML, /热池未连接/);
 });
 
+test('worker details report the sandbox independently of the write slot', async t => {
+  const { elements, stream, listeners } = await mount(t);
+  const at = Date.now();
+  const ref = { repo: '/src', repo_name: 'src', updated_at: new Date(at).toISOString() };
+  const status = { branches: [], merges: [], events: [], runs: [] };
+  stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
+  for (const sandbox of ['readonly', 'worktree']) {
+    const turn = { role: 'worker', sandbox, is_write: true, repo: ref.repo, slice_id: 's1', elapsed_sec: 5 };
+    const pool = { running: true, active_write_turns: 1, active_read_turns: 0, live_turns: [turn] };
+    stream.pool({ data: JSON.stringify({ pool, at }) });
+    const [, id] = elements.get('timeline').innerHTML.match(/data-select="([^"]+)">\s*<title>s1 ·/);
+    const dataset = { select: id.replaceAll('&quot;', '"') };
+    listeners.click({ target: { closest: () => ({ dataset }) } });
+    const summary = elements.get('summary').innerHTML;
+    assert.match(summary, /类型<\/small>写工兵/);
+    assert.ok(summary.includes('沙箱</small>' + sandbox));
+  }
+});
+
 test('a lost deputy alert selects the unprefixed unassigned row', async t => {
   const { elements, stream, listeners } = await mount(t);
   const updated_at = new Date(Date.now() - 60000).toISOString();

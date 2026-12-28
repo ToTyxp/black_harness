@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA
 from scripts import gen_architecture_index as index
 from scripts.checks import check_architecture_docs as gate, check_docs_and_notes
 from tests._support.fixtures import change, git, init_repo
@@ -289,6 +290,28 @@ class ArchiveHistoryTests(unittest.TestCase):
 
 
 class RepositoryArchitectureTests(unittest.TestCase):
+    def test_worker_execution_and_legacy_state_are_separate(self):
+        root = Path(__file__).resolve().parents[2]
+        overview = (root / OVERVIEW).read_text(encoding="utf-8").split(END)[-1]
+        execution = (root / EXECUTION).read_text(encoding="utf-8")
+        security = (root / "docs/architecture/security-guard.md").read_text(encoding="utf-8")
+        self.assertIn("`policy_lock → run_lock → slice_lock`", overview)
+        self.assertNotRegex(overview + execution + security, r"instance_jj_lock|MIN_JJ_VERSION|worker:worktree|jj workspace")
+        for state in WORKER_RECEIPT_SCHEMA["properties"]["state"]["enum"]:
+            self.assertIn(f"`{state}`", execution)
+        for token in ("dynamic_read_pins", "API_PIN_DRIFT", "worker_context", "local_verify", "join_verify",
+                      "REBASE_NON_TEXT_CONFLICT"):
+            self.assertIn(f"`{token}`", execution)
+        for token in ("worker:readonly", ".worker-cwd", "guard:rpc.worker_tools_denied"):
+            self.assertIn(f"`{token}`", security)
+
+        lifecycle = (root / "docs/lifecycle.md").read_text(encoding="utf-8")
+        rollback = (root / "docs/rollback.md").read_text(encoding="utf-8")
+        for token in ("branch_jj", "expected_op_id", "JJ_OP_CONFLICT"):
+            self.assertIn(f"`{token}`", lifecycle)
+        for token in ("ready=true", "LEASE_REQUIRED", "WORKER_GIT_DENY", "attempts_used"):
+            self.assertIn(f"`{token}`", rollback)
+
     def test_repository(self):
         self.assertEqual(index.main(["--check"]), 0)
         self.assertEqual(gate.main([]), 0)

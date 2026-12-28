@@ -18,13 +18,13 @@
 2. CLI 输出完整严格 JSON。MCP 生产者按 [receipt_contract.py](../../contracts/cli/receipt_contract.py) 的 `MCP_OUTPUT_LIMIT_BYTES` 控制整个 UTF-8 帧，含换行。提交票据共享字段由 `SubmitResult`、`LeaseTicket` 与 `TicketBinding` 推导，消费端还原并校验身份，禁止手抄投影字段。
 3. 裁决、票据或完整 `request_id` 等证据装不下时，生产者返回 `ok=False`、`evidence_incomplete=True`。桥整包拒绝超限帧，禁止截断已编码的 JSON 或把预览当完整证据。
 4. 仅无锁宿主子代理可用 `bbx_consult` 发起只读咨询。完整结果原子归档，成功返回 `out`，失败有正文时返回 `partial_out`。超过 `CONSULT_INLINE_TEXT_BYTES` 时 `raw_text` 保留首尾并置 `raw_text_truncated=true`。
-5. 批次摘要的 `staged_slices` 只统计已暂存切片，`ready_slices` 对计划内已暂存或已有吸纳回执的切片去重计数。
+5. 批次摘要的 `staged_slices` 只统计已暂存切片，`ready_slices` 对计划内已暂存或已有吸纳回执的切片去重计数。`local_verify` 与 `join_verify` 分别投影切片和合流验测。
 
 ### 事实与观测
 
 - 总装经 `FactLedgerPort.append_event` 交接 `FactEventInput`，取回不透明事件 ID。`Stop` 锁外解析计量事件，再用 `append_events` 单锁按日批写。私有事件按日追加，工作区、会话与诊断指针留在本地。委派事件连本地记录也不保留写范围或锁头。
 - 本机用户独立启动顶层 `bbx-observer/`。服务仅在 `127.0.0.1` 接受 GET 请求，通过 SSE 推送状态。它只用 Node.js 内置模块，不启动子进程、不调用模型、不写回数据。
-- [读取器](../../bbx-observer/reader.mjs) 从按日追加的事件发现仓库，结合各仓 `.git/bbx/` 的实例、委派、批次与合流记录重建时间轴，通过热池 Unix Socket 仅请求 `status`。
+- [读取器](../../bbx-observer/reader.mjs) 从按日追加的事件发现仓库，结合各仓 `.git/bbx/` 的实例、委派、批次与合流记录重建时间轴，通过热池 Unix Socket 仅请求 `status`。工兵按角色占写槽，详情单列沙箱。工兵投影接受 `readonly` 和历史 `worktree`，两者均不计入只读探路。
 - 详情请求按记录标识校验仓库归属后才按需读取有限长度的轨迹或审查报告。拒绝符号链接和越界路径。当前回合未绑定会话时保持空值，禁止借用旧回合轨迹。
 
 ## 3. 状态与不变式

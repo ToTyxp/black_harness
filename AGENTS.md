@@ -11,6 +11,7 @@
 - **安全真源**。`guard-policy.json` 与 `contracts/policies/guard_policy.py` 定义策略。`boxes/security_guard/` 独占凭据红线、三态认证、槽 2 裁决、`git_fence`、回合沙箱签发与 RPC 审批。
 - **审查真源**。`review-policy.json` 与 `contracts/policies/review_policy.py` 定义规则。`boxes/review_engine/` 独占前置硬检、模式选择、信封构造与报告裁决。
 - **公开契约**。跨盒按 `contracts/ports/` 传不可变数据类、不透明 ID 与回调。模型按 Codex 官方协议与任务信封保留意图、假设与裁决。禁私读邻盒存储、跨盒锁与测试后门。
+- **工兵只读**。`worker:readonly` 禁 Shell 与工作树访问。工兵按冻结 `base_sha` 请求 `need_context` 或返回 `edits`。宿主按 `batch_edits` 合成纯 Git 候选树并隔离验测。
 - **单轨**。兼容或降级须事先向用户报备并留档。禁静默回退。
 
 ## 防退化编码铁律

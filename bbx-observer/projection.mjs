@@ -260,6 +260,7 @@ const LiveTurnPublic = record({
   subagent_spawns: nullable(count),
   tok_per_sec: nullable(rate),
   role: nullable(oneOf(["exec", "review", "worker"])),
+  // Older pools report worktree. A readonly worker still occupies a write slot.
   sandbox: nullable(oneOf(["readonly", "cow", "worktree"])),
   is_write: nullable(boolean),
   branch: nullable(branch),

@@ -6,7 +6,7 @@
 
 1. 记录 `releases/current` 的完整提交、插件链接和活动租约。确认本地 Git 有目标对象，保留原提交供前滚。发布脚本触发人工确认。
 2. 给 `scripts/publish-release.sh` 传入 `--rollback 3a2f9d53a8a7c4eef1735763785249425c3a2826`。[发布器](../scripts/publish-release.sh)在排空前拒绝名单外目标，即使目录已存在。名单内目录缺失时从本地 Git 以 `from_git=True` 导出。现存快照损坏则停止，不覆盖现场。
-3. [构建器](../assembly/build_release.py)核验只读权限、两件套布局与六个运行盒。排空前对回滚和显式目标统一执行 最低格式检查，要求目标协议含 `ARCHIVE_SUBDIR`、`WORKSPACE_ID_FILE` 且原语含 `text_budget.py`。隔离解释器加载目标快照自身的守卫、模型、审查策略。发布器核对目标与当前快照的配置根，准备失败保持原指针。
+3. [构建器](../assembly/build_release.py)核验只读权限、两件套布局与六个运行盒。排空前核验 `ARCHIVE_SUBDIR`、`WORKSPACE_ID_FILE` 与 `text_budget.py`，非回滚还须 `batch_edits.py`。隔离解释器加载目标快照自身的守卫、模型、审查策略。发布器核对目标与当前快照的配置根，准备失败保持原指针。
 4. 排空 OCC 写入，持启动锁排空旧池，原子替换唯一指针并接通插件链接。换链异常恢复原链接。释放启动锁后冒烟，失败时二次排空再恢复。若二次排空或恢复失败，停止操作，核实实际指针、插件链接及池状态，禁止假定已回退。
 5. 核对 `bbx status <repo>` 的批次、租约和合入历史。前滚执行 `./scripts/publish-release.sh --target-sha <完整提交>`，再核对状态、事件回放和 `bbx gc <repo>` 干跑结果。
 
@@ -28,6 +28,8 @@
 **墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 对退役字段按固定白名单校验类型并在读取时剥离。未知键或错型仍拒收。永久合入记录可跨越任意多次换代，不能随稳定版退出删除这条读取路径，也不能把历史审查提升为当前授信。
 
 **提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
+
+**虚拟切片**。初始化先执行 `git_fence`，置 `ready=true`，`wt_real` 不建目录。落盘 `turn.deliverables` 每项仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，遇 `ESCALATED` 或仅初始化的虚拟切片跳过建区，绑定检查报 `WORKER_GIT_DENY`。核对 `attempts_used` 不增、无可写工兵启动、无 `wt-*` 落盘。需续跑时前滚。
 
 **副手快照**。稳定版依靠 `.git/bbx/delegation_branches/` 识别保留的工作树。父子均封存且委派结清后，全量 GC 在 `.git/bbx/archive/delegation_branches/` 为封存快照建立同名硬链接，保留原路径。活动范围查询在解码前核对设备和 inode，仅跳过同一份快照。同名重开时原子替换使旧链接失效，全量 GC 清除失效链接并补齐缺项。
 
@@ -52,5 +54,5 @@
 
 - **队长续接**。按规范主工作树路径和实例 ID 锁定单一绑定。主工作树改名会改变绑定键，旧会话不自动迁移。关联工作树与大小写别名共用主键，任一版本首发后另一版须续接同一会话和队长，同一契约版本下拒绝重复首发和会话或层级冲突。
 - **HEAD 写入**。留下带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 和 `ESCALATED` 租约、合入回执与历史、权限为 `0600` 的观测文件、七键停止证明与 `not_started` 凭据。真实入口写入 `agy_response`、预约与完成键、五类合成键及 `.keys-v2` 索引。
-- **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。回放钩子仅新增一条响应，核验 `.keys-v2` 与日账本一致。
+- **稳定版接管**。验证名单外提交不动指针，名单内快照缺盘可导出。用稳定版查询状态，以停止证明将未知租约中止为 `ABORTED`。同请求原参取原票，异参报 `REQUEST_CONFLICT`。重放 `merge-main` 墓碑并干跑 `bbx gc`。回放钩子仅新增一条响应，核验 `.keys-v2` 与日账本一致。
 - **HEAD 接回**。两版均只写合成幂等键，前滚后重放仍命中原回执。检查快照保留集合，干跑识别孤儿引用，执行回收后核对引用删除与永久证据完整性。

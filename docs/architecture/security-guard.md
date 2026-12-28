@@ -32,11 +32,11 @@
 | `subagent` | 无锁 AGY 子代理可读写常规文件，禁写切片或启动 BBX 编排代理。仅开放 `help`、`status` 与该角色独占的 `consult`（仓库和提示词文件只读）。 |
 | `untrusted` | 坏锁、异常会话或身份不可证时禁止写入与执行。 |
 
-- [确认清单](../../boxes/conductor/rules/WORKFLOWS.md)规定主控 `merge-main` 需 `force_ask`，`update-spec` 需 `ask`。Shell 嵌套超过 `limits.nested_shell_max_depth` 时工兵禁用，其他角色须确认。确认不扩权。
+- [确认清单](../../boxes/conductor/rules/WORKFLOWS.md)规定主控 `merge-main` 需 `force_ask`，`update-spec` 需 `ask`。允许 Shell 的角色嵌套超过 `limits.nested_shell_max_depth` 须确认。确认不扩权。
 
 ### 分支锁与命令
 
-- `submit`、`update-spec` 和 `review` 核验锁头与快照保护并集。`wait`、`abort` 核验仓库和分支归属，无需重传保护范围。
+- `submit`、`update-spec` 和 `review` 核验锁头与快照保护并集。`submit` 和 `update-spec` 对内联 `edits` 预检 `scope.allowed` 与保护范围，含重命名双端。`wait`、`abort` 核验仓库和分支归属，无需重传保护范围。
 - 祖先别名可定位检出。按序解析软链与 `..`，词法与物理路径均须满足委派、保留与保护范围，禁止越界折返或经悬空链接写入。
 - 检出根整串匹配冻结门禁才授权运行器、环境前缀与子 Shell。逐段核验目录、重定向和 Git 写入。分段与变量绑定共用词法流，闭合的引号 Here-document 按数据处理，解释器输入除外。
 - 分支 Git 写方括号路径须带 `--literal-pathspecs`，配置覆盖仅准 `-c core.hooksPath=/dev/null`。合并前用临时对象库预测，工作树、索引、传入树与合并树的 `filter`、`merge` 属性均须可验证。
@@ -48,9 +48,10 @@
 
 ## 3. 状态与不变式
 
-- `exec:readonly` 全只读。可写回合限 `cwd` 和独立 `turn_tmp`（`TMPDIR`），工具链缓存由 `toolchain_env` 在该回合临时目录下派生，确认停止才回收。`worker:worktree`（含 `branch_jj`）与 `review:cow` 的 `.git` 只读、`.jj` 禁访，RPC 禁写 Git。仅 `exec:cow` 可在副本内写 Git。
+- `worker:readonly` 以仓外空目录 `.worker-cwd` 为 `cwd`，`repo` 仅标识仓库，主仓与受管检出均禁访。运行器关闭 `shell_tool`、`unified_exec`、`unified_exec_tty`、`shell_snapshot`、`multi_agent` 与 `multi_agent_v2`，`project_doc_max_bytes = 0`。工兵命令、文件变更与扩权 RPC 审批一律拒绝（`guard:rpc.worker_tools_denied`）。
+- `exec:readonly` 全只读。可写回合限 `cwd` 与 `turn_tmp`（`TMPDIR`），工具链缓存在临时目录派生，确认停止才回收。`review:cow` 的 `.git` 只读、`.jj` 禁访，RPC 禁写 Git。仅 `exec:cow` 可在副本内写 Git。
 - 池级 Seatbelt 按固定目录根禁访，不枚举会话目录。`codex_bin` 或目标落入拒绝根时配置失败。宿主与 RPC 的 `ProtectedPaths` 另按路径段检查非主控禁访序列（如 `.system_generated/logs`）。`grantRoot` 与显式写授权均核验受保护子路径。
-- 工兵、队长、副队长与无锁子代理对 `brain` 工件默认只读，可读步骤回执。无锁 AGY 子代理仅在会话 ID 与非软链转录路径一致时可写自身 `brain/<cid>/scratch/**`。主控可读会话日志。
+- 工兵通过宿主信封接收计划和报告。队长、副队长与无锁子代理对 `brain` 工件默认只读，可读步骤回执。无锁 AGY 子代理仅在会话 ID 与非软链转录路径一致时可写自身 `brain/<cid>/scratch/**`。主控可读会话日志。
 - `.git`、`.jj`、`.task-tmp` 禁作切片交付路径。提交钩子与审查预检共用 `path_rules`，保护模式先分词再对字面量做 NFD + casefold，禁写范围不释放并发占位。
 - 本机确认只接受明确肯定答复，取消、超时或不可用均停止。
 

@@ -42,11 +42,10 @@ function mockEndpoint(t, dir) {
 }
 
 test('private socket receives only status, rejects malformed and oversized responses', async () => {
-  const live = { role: 'worker', sandbox: 'worktree', is_write: true, branch: 'feat/ui', slice_id: 's', repo_name: 'repo' };
+  const live = { role: 'worker', is_write: true, branch: 'feat/ui', slice_id: 's', repo_name: 'repo' };
   const pool = { running: true, max_active_turns: 16, max_active_write_turns: 12, active_write_turns: 1,
-    active_read_turns: 0, queued_write_turns: 2, queued_read_turns: 3, live_turns: [live] };
-  let reply = JSON.stringify({ ...pool, token: 'private' });
-  function query() {
+    active_read_turns: 0, queued_write_turns: 2, queued_read_turns: 3 };
+  function query(reply) {
     const socket = new Duplex({
       read() {},
       write(data, encoding, done) {
@@ -59,9 +58,12 @@ test('private socket receives only status, rejects malformed and oversized respo
     });
     return requestStatus(socket, 'private');
   }
-  assert.deepEqual(await query(), pool);
-  for (reply of ['{"running":true,"running":false}', '{"running":true,"n":1e400}', '{}', 'x'.repeat(1024 * 1024)]) {
-    await assert.rejects(query());
+  for (const sandbox of ['readonly', 'worktree']) {
+    const status = { ...pool, live_turns: [{ ...live, sandbox }] };
+    assert.deepEqual(await query(JSON.stringify({ ...status, token: 'private' })), status);
+  }
+  for (const reply of ['{"running":true,"running":false}', '{"running":true,"n":1e400}', '{}', 'x'.repeat(1024 * 1024)]) {
+    await assert.rejects(query(reply));
   }
 });
 
@@ -381,7 +383,7 @@ test('backfills round intervals from matched ledger events, ignores legacy merge
   const endMs = Date.parse(ts);
   const startIso = new Date(endMs - 120000).toISOString();
   save(journal, [
-    { ...event, event_id: 'evt_ok', duration_ms: 120000, metrics: { policy_id: 'guard:rpc_roles.worker.worktree' } },
+    { ...event, event_id: 'evt_ok', duration_ms: 120000, metrics: { policy_id: 'guard:rpc_roles.worker.readonly' } },
     { ...event, event_id: 'evt_unk', duration_ms: 60000, metrics: { policy_id: 'guard:rpc_roles.worker.worktree' } },
   ].map(row => JSON.stringify(row)).join('\n'));
   save(join(root, 'runs/r1.json'), {
@@ -399,6 +401,7 @@ test('backfills round intervals from matched ledger events, ignores legacy merge
   save(join(repo, '.git/refs/heads/feat/ui'), '0'.repeat(40));
   const status = await readStatus(repo);
   assert.equal(status.corrupt_merges, 0);
+  assert.deepEqual(status.read_turns, []);
   assert.deepEqual(status.branches.map(b => b.instance_ref), ['current', 'legacy']);
   const [s1, s2] = status.runs[0].slices;
   assert.equal(s1.started_at, startIso);

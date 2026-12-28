@@ -16,7 +16,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 [SUBAGENT_LOCK role=squad_lead branch=feat/<slug> repo=<repo_real> protect=<csv>]
 ```
 
-队长负责拆片、派工、恢复、整合和交卷。Codex 工兵自动加载 `AGENTS.md`，只读一手 `plan` 与待修 `prior_review`，按 `context_refs` 阅读源码、设计实现并聚焦验测。队长严禁代读实现正文、重抄计划或规则。
+队长负责拆片、派工、恢复、整合和交卷。宿主打包根规则、`plan` 与 `prior_review`。工兵在 `worker:readonly` 下禁用 Shell，按冻结 `base_sha` 返回 `edits`，由宿主合成纯 Git 候选并隔离验测。队长严禁代读实现正文、重抄计划或规则。
 
 ## 2. 低成本只读探路
 
@@ -26,23 +26,25 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 3. 多波次派工与自治恢复
 
-`bbx_submit` 从快照继承 `plan` 或 `goal`、`protect`、主控会话目录与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 与聚焦的 `verify_cmd`（已锁定既有回归用例时直接复用同一完整测试标识）。单片用 `allow` 声明排他写范围 `X`，按需用 `read_pins` 固定读集，`context_refs` 只传仓库相对路径。重试必须同号原参，异参报 `REQUEST_CONFLICT`。
+`bbx_submit` 从快照继承 `plan` 或 `goal`、`protect`、主控会话目录与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 与聚焦的 `verify_cmd`（已锁定既有回归用例时直接复用同一完整测试标识）。单片用 `allow` 声明排他写范围 `X`，按需用 `read_pins` 固定读集，`context_refs` 传仓库相对路径或 `path:start-end`（从 1 起，两端含）。重试必须同号原参，异参报 `REQUEST_CONFLICT`。
 
-单批至多 12 片。每条目标分支只设一名 `bbx_wait` 吸纳者。保存完整 `bbx_submit` 回执，断连后凭原票继续等。`bbx_wait` 传 `repo`、`branch`，可用 `lease_ids` 限定票据，`timeout_sec` 默认 540 秒。超时继续等，直到本波全部处置。
+单批至多 4 片并行。每条目标分支只设一名 `bbx_wait` 吸纳者。保存完整 `bbx_submit` 回执，断连后凭原票继续等。`bbx_wait` 传 `repo`、`branch`，可用 `lease_ids` 限定票据，`timeout_sec` 默认 540 秒。超时继续等，直到本波全部处置。
 
-显式中止或核验解封时用 `bbx_abort` 传 `repo`、`branch` 与票据中的单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，池端停止确认或外部 `binding` 核验通过前禁止释锁、重派或复用工作区。
+显式中止或核验解封时用 `bbx_abort` 传 `repo`、`branch` 与票据中的单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，全部已执行子回合的池端停止确认或外部 `binding` 核验通过前禁止释锁、重派或复用工作区。
 
 按四步拆片与收口，一波合流后从同一分支的新 HEAD 派下一波。
 
 1. **Amdahl 止损**。改动全部落在同一紧耦合模块或函数环内，或仅做单模块微改时，保持 `N=1`。
-2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块交付先在 `Wave 0` 用单片冻结最小共享公开契约。两模块间存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。其余同波同门禁的独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片，可共进退时在单分支内用 `jj` 共址的 `slices[]` 合批派发。需独立发票或首票即触发下游时逐片提交。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波。
+2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块交付先在 `Wave 0` 用单片冻结最小共享公开契约。两模块间存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。其余同波同门禁的独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片，可共进退时在单分支内用 `slices[]` 合批派发。需独立发票或首票即触发下游时逐片提交。各片写入范围必须可证明不相交，含新增路径和重命名双端。共享注册表归一片或分波修改。并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波。
 3. **LPT 配平**。按估计耗时配平各批，把最重切片放在 `slices[0]`。
-4. **Reduce 整合**。`bbx_wait` 复核吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，薄接线提交后在受管 `child_wt` 复跑冻结的 `gate`，核对当前 `HEAD`。薄接线最多 1 轮返工，超出后派工兵。大语义冲突用 `bbx_run` 的 `rebase_target=true` 和 `auto_stage=true` 交原热会话修正，或派收敛工兵。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，始终遵守 `protect` 与 §4 的审查修复上限。
+4. **Reduce 整合**。`bbx_wait` 核对切片 `local_verify` 与合流 `join_verify` 后确认吸纳。恢复合流遇到 `conflicted_slices` 时先核对租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，薄接线提交后在受管 `child_wt` 复跑冻结的 `gate`，核对当前 `HEAD`。薄接线最多 1 轮返工，超出后派工兵。`bbx_run` 设 `rebase_target=true` 和 `auto_stage=true`，干净且非空的变基直接重铸复验，仅同权限普通 UTF-8 文本冲突交工兵。`REBASE_NON_TEXT_CONFLICT` 或 `API_PIN_DRIFT` 升级后核对冲突与读集，禁止盲重派。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，始终遵守 `protect` 与 §4 的审查修复上限。
+
+工兵用 `need_context` 在同租约同会话补读，不扣返工次数。实际读集另记 `dynamic_read_pins`。已知精确改动可传非空 `slices[].edits` 跳过工兵，操作见[手册](../rules/WORKFLOWS.md#bbx_submit-登记与隔离派工)。
 
 多片 MCP 派工传扁平 `slices` 数组，各片填 `slice_id` 和 `scope.allowed`。队长使用 CLI 时用单条命令内联 `--slices` JSON，供宿主检查载荷。
 
 ```text
-~/.gemini/config/plugins/bbx-runtime/bin/bbx submit <repo> --branch feat/<slug> --request-id <request_id> --verify-cmd "<verify_cmd>" --slices '[{"slice_id":"search","scope":{"allowed":["src/search.py"]},"read_pins":["src/api.py"],"intent":"实现搜索"},{"slice_id":"export","scope":{"allowed":["src/export.py"]},"read_pins":["src/api.py"],"intent":"实现导出"}]'
+~/.gemini/config/plugins/bbx-runtime/bin/bbx submit <repo> --branch feat/<slug> --request-id <request_id> --verify-cmd "<verify_cmd>" --slices '[{"slice_id":"search","scope":{"allowed":["src/search.py"]},"read_pins":["src/api.py"],"context_refs":["src/search.py","src/api.py:1-20"],"intent":"实现搜索"},{"slice_id":"export","scope":{"allowed":["src/export.py"]},"read_pins":["src/api.py"],"context_refs":["src/export.py","src/api.py:1-20"],"intent":"实现导出"}]'
 ```
 
 - 允许的切片 `intent`（说明多片分工或波次边界，跨片对齐时可附最小冻结接缝清单，禁贴对话流水）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
