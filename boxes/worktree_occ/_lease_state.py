@@ -11,15 +11,17 @@ from time import time
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
-from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
+from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease, SliceSpec
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
 from vocab import LEASES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
 from . import _locators, _records, _state
-from ._spec import latest, pending_rebase
+from ._spec import _spec_dict, latest, pending_rebase
 
 
 def _digest_value(value):
+    if isinstance(value, SliceSpec):
+        return _spec_dict(value)
     if is_dataclass(value):
         return asdict(value)
     if isinstance(value, dict):
@@ -64,7 +66,10 @@ def context_locators(config):
 
 
 def retire_settled(config, item, attempt):
-    if attempt.get("context_rounds") and item.get("lease", {}).get("state") not in ("ACTIVE", "UNKNOWN"):
+    state = item.get("lease", {}).get("state")
+    if state in ("ACTIVE", "UNKNOWN"):
+        return
+    if attempt.get("context_rounds") or state == "ABORTED" and attempt.get("attempt_states"):
         _locators.forget(config, attempt["lease_id"])
 
 
@@ -78,7 +83,12 @@ def rollback_attempt(config, state, locator):
         _locators.forget(config, key)
         return None
     require_owner(run, item, key, row["state"])
-    if attempt != latest(item) or not attempt.get("context_rounds"):
+    # The first locator precedes the snapshot authorizing the continuation.
+    # In that window the snapshot still binds the parent turn.
+    if (attempt != latest(item) or attempt["generation"] != row["generation"]
+            or not attempt.get("attempt_states") or attempt["budget"]["attempt_id"] != row["attempt_id"]
+            or not attempt.get("context_rounds") and not all(
+                row[field] for field in ("pool_instance_id", "thread_id", "turn_id"))):
         raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
     return row, attempt
 

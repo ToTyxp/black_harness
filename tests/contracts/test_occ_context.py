@@ -7,7 +7,7 @@ import shutil
 import stat
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _context_pack, _git, _worker
+from boxes.worktree_occ import WorktreeOccEngine, _context_pack, _git, _locators, _worker
 from contracts.policies.model_policy import get_worker_context_policy
 from contracts.ports.worktree_contract import BranchContract, WorkerEvents
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
@@ -292,6 +292,35 @@ class ContextExam(LeaseKernelBase):
         with self.assertRaises(KeyboardInterrupt):
             self.job(ticket.lease_id)
         return ticket, self.engine._config_dir / "context-leases" / (ticket.lease_id + ".json")
+
+    def test_rollback_after_locator_write_requires_only_the_durable_parent_stop(self):
+        track = _locators.track
+
+        def interrupt(*args):
+            track(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(_locators, "track", interrupt):
+            ticket, locator = self.interrupt_continuation()
+        item = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        attempt, = item["rounds"]
+        self.assertNotIn("context_rounds", attempt)
+        self.assertEqual(attempt["attempt_states"], {ticket.attempt_id: "started"})
+        self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases,
+                         lambda _: StopConfirmation(True, "stopped", "pool", "thread", "other"))
+        self.assertTrue(locator.exists())
+        keys = []
+
+        def confirm(binding):
+            keys.append(binding["attempt_id"])
+            return StopConfirmation(True, "stopped", "pool", "thread", "first")
+
+        self.engine.settle_context_leases(confirm)
+        self.assertEqual(keys, [ticket.attempt_id])
+        self.assertFalse(locator.exists())
+        settled = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        self.assertEqual(settled["lease"]["state"], "ABORTED")
+        self.assertEqual(settled["attempts_used"], 1)
 
     def test_abort_requires_stopped_evidence_for_each_context_turn(self):
         ticket, locator = self.interrupt_continuation()

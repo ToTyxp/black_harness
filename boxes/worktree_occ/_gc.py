@@ -239,8 +239,11 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, primary_g
 
 def _imported_heads(item):
     heads = {item["head_sha"]}
-    heads.update(row["previous_head_sha"] for row in item.get("recasts", ())
-                 if row.get("previous_head_source") == "imported_ref")
+    for row in item.get("recasts", ()):
+        if row.get("previous_head_source") == "imported_ref":
+            heads.add(row["previous_head_sha"])
+        if row.get("abandoned_rebase") and row.get("abandoned_imported_oid"):
+            heads.add(row["abandoned_imported_oid"])
     return heads
 
 

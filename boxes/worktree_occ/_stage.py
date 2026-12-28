@@ -100,14 +100,11 @@ def recast_source(repo, run, item):
     rebase = pending_rebase(item)
     retiring = bool(item["pending_recast"] or rebase)
     oid = checked_stage(repo, run, item, retiring=retiring)
-    if not oid:
-        if rebase:
-            pending_export(repo, run, item)
-        return None
-    attempt = _check_source(run, item, oid)
-    pending_export(repo, run, item)
-    candidate.audit_retirement(repo, run, item, attempt)
-    return attempt
+    attempt = _check_source(run, item, oid) if oid else None
+    imported = pending_export(repo, run, item) if oid or rebase else None
+    if attempt:
+        candidate.audit_retirement(repo, run, item, attempt)
+    return oid, imported and imported["pinned_oid"]
 
 
 def retire(repo, run, item, expected):

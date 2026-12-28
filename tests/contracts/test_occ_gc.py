@@ -134,6 +134,34 @@ class OccGcExam(OccTestBase):
                          {"refs/bbx/lost", "refs/bbx/reachable"})
         self.assertEqual(_git.ref_oid(self.repo, live), other["base_sha"])
 
+    def test_recast_after_interrupted_rebase_reclaims_audited_import_and_archives_run(self):
+        run = self.init(self.engine, "old", run_id="unused")
+        first = self.run_and_stage(self.engine, "old", run_id="unused")
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(self.repo, "unused", "old", rebase_target=True)
+        ref = _git.imported_ref("unused", "old")
+        imported = _git.ref_oid(self.repo, ref)
+        self.assertNotEqual(imported, first["staged_oid"])
+        reset = self.engine.recast_slice(self.repo, "unused", "old")
+        self.assertEqual(reset["abandoned_imported_oid"], imported)
+        self.assertEqual(reset["previous_head_sha"], first["staged_oid"])
+        self.init(self.engine, "one")
+        self.run_and_stage(self.engine, "one")
+        landed = self.engine.land_batch(self.repo, "batch")
+        self.approve_delivery(self.engine)
+        self.engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
+        state = self.repo_state
+        hot = state.subdir("runs") / "unused.json"
+        os.utime(hot, ns=(1, 1))
+        for number in range(STATUS_RUNS_LIMIT):
+            state.save_run(dict(state.run("batch"), run_id=f"recent{number}", slices={}, planned_slices=[]))
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertIn(ref, result["removed_refs"])
+        self.assertIsNone(_git.ref_oid(self.repo, ref))
+        self.assertFalse(hot.exists())
+        self.assertTrue((state.archive("runs") / hot.name).is_file())
+
     def test_discarded_recasts_keep_archives_and_require_imported_evidence(self):
         self.init(self.engine, "one")
         self.init(self.engine, "old", "unknown", run_id="unused")

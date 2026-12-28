@@ -85,11 +85,20 @@ def spec(raw):
         raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
 
 
-def missing_spec(value):
+def edits_stripped(run, item):
+    """A stable update can drop edits. Only an explicit patch can restore them."""
+    return "edits" not in item["spec"] and (
+        "edits" in run["manifest"][item["slice_id"]] or any("edits" in row["spec"] for row in item["rounds"])
+    )
+
+
+def missing_spec(run, item):
+    value = item["spec"]
     return [key for key, supplied in (
         ("intent", value["intent"] or value.get("plan") or value.get("goal")),
         ("verify_cmd", value["verify_cmd"]),
         ("scope", value["scope"]["allowed"]),
+        ("edits", not edits_stripped(run, item)),
     ) if not supplied]
 
 

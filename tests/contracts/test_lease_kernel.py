@@ -2,7 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -16,13 +16,50 @@ from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import (
     AttemptIdentity, PoolBinding, StopConfirmation, TurnResult, runner_authority_for,
 )
-from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, WorkerEvents
+from contracts.ports.worktree_contract import POLICY_LOCK_FILE, BranchContract, SliceScope, SliceSpec, WorkerEvents
+from contracts.primitives.batch_edits import BatchEdit
 from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, command, commit_paths, complete
 from vocab import BbxError
 
 
 class LeaseAdmissionExam(LeaseKernelBase):
+    def test_nested_spec_digest_omits_only_default_edits(self):
+        value = SliceSpec("Write", DEFAULT_VERIFY_CMD, SliceScope(("one",)))
+        raw = asdict(value)
+        del raw["edits"]
+        original = self.submit("same", dict(slice_id="one", spec=value))
+        replay = self.submit("same", dict(slice_id="one", spec=raw))
+        self.assertEqual(replay, replace(original, replayed=True))
+        empty = dict(slice_id="one", spec=dict(raw, edits=[]))
+        self.check_error("REQUEST_CONFLICT", self.submit, "same", empty)
+        self.check_error("BAD_SLICE_SPEC", self.submit, "empty", empty)
+        inline = replace(value, edits=(BatchEdit("create", "one", new="new"),))
+        self.check_error("REQUEST_CONFLICT", self.submit, "same", dict(slice_id="one", spec=inline))
+
+    def test_stripped_edits_are_detected_from_manifest_or_round_history(self):
+        edits = [dict(op="create", path="one", new="inline")]
+        worker = Mock()
+        engine = WorktreeOccEngine(worker)
+        for name in ("manifest", "history"):
+            args = self.repo, name, "one"
+            value = dict(slice_id="one", intent="Write", verify_cmd=DEFAULT_VERIFY_CMD, scope=dict(allowed=["one"]))
+            if name == "manifest":
+                value["edits"] = edits
+            engine.batch_init(self.repo, run_id=name, branch="delivery", slices=[value])
+            if name == "history":
+                engine.update_spec(*args, patch={"edits": edits})
+                self.assertTrue(engine.run_slice(*args)["ok"])
+            run = self.repo_state.run(name)
+            del run["slices"]["one"]["spec"]["edits"]
+            self.repo_state.save_run(run)
+            updated = engine.update_spec(*args, patch={"verify_cmd": "true"})
+            self.assertEqual(updated["missing"], ["edits"])
+            self.check_error("SPEC_INCOMPLETE", engine.run_slice, *args)
+            engine.update_spec(*args, patch={"edits": edits})
+            self.assertTrue(engine.run_slice(*args)["ok"])
+        worker.assert_not_called()
+
     def test_large_delegations_keep_independent_scope_limits(self):
         paths = []
         for deputy in ("a", "b"):

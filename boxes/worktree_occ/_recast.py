@@ -93,8 +93,7 @@ def recast(repo, state, run, sid, reason, fence):
     rid = run["run_id"]
     if rebase:
         _rebase.validate_pending(repo, run, item, discard=True)
-    source = _stage.recast_source(repo, run, item)
-    staged = source and source["pinned_oid"]
+    staged, imported = _stage.recast_source(repo, run, item)
     if pending:
         archive = Path(pending["archive"]) if pending["archive"] else None
         if (pending["previous_head_sha"] != item["head_sha"] or pending.get("old_staged_oid") != staged
@@ -115,6 +114,8 @@ def recast(repo, state, run, sid, reason, fence):
         _stage.retire(repo, run, item, staged)
     if rebase:
         pending["abandoned_rebase"] = rebase
+        if imported:
+            pending["abandoned_imported_oid"] = imported
     _reset(run, item, pending, "SLICE_RECAST")
     leases.save_run(state, run)
     return {"run_id": rid, "slice_id": sid, "head_sha": item["head_sha"], **pending}

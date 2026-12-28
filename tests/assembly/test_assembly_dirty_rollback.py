@@ -19,7 +19,7 @@ from boxes.codex_runner.home import write_private
 from boxes.worktree_occ import _candidate_tree, _legacy_jj_gc
 from contracts.policies.model_policy import get_worker_context_policy
 from contracts.primitives.batch_edits import ContextRead
-from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
+from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT, SliceScope, SliceSpec
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
 from contracts.primitives.atomic_io import file_lock
 from contracts.primitives.runtime_env import lead_binding_key, resolve_pool_socket_path
@@ -28,7 +28,7 @@ from tests._support.sandbox import reap_sandbox, sandbox_env
 from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
 from tests.assembly.fixtures import change, git, ledger_rows
 from tests.contracts._occ_test_base import OccTestBase, complete
-from vocab import WORKTREE_ROOT_PREFIX
+from vocab import BbxError, WORKTREE_ROOT_PREFIX
 
 
 SYNTHETIC_PREFIXES = ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_")
@@ -755,6 +755,41 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertNotIn("publication_leases", after)
         self.assertEqual(after["slices"]["one"]["attempts_used"], item["attempts_used"])
 
+    def test_stable_verify_patch_requires_restoring_inline_edits_before_dispatch(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        branch = "feat/inline"
+        self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")
+        occ = self.runtime.occ
+        edits = [dict(op="create", path="one", new="inline")]
+        ticket, = occ.submit(self.repo, branch=branch, request_id="inline", slices=[dict(
+            slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="false", edits=edits)]).tickets
+        args = ticket.run_id, ticket.slice_id
+        with patch.object(self.runtime.runner, "run_turn") as worker:
+            self.assertFalse(occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)["ok"])
+            failed = occ.status(self.repo, ticket.run_id)["run"]["slices"]["one"]
+            self.assertEqual(failed["lease"]["state"], "ESCALATED")
+            self.publish("--rollback", stable)
+            updated = self.cli("update-spec", *args, "--patch", json.dumps({"verify_cmd": "true"}))
+            self.assertNotIn("edits", updated["spec"])
+            self.publish("--target-sha", current)
+            before = occ.status(self.repo, ticket.run_id)["run"]["slices"]["one"]
+            with self.assertRaises(BbxError) as denied:
+                occ.run_slice(self.repo, *args)
+            self.assertEqual(denied.exception.code, "SPEC_INCOMPLETE")
+            self.assertIn("edits", str(denied.exception))
+            self.assertEqual(occ.status(self.repo, ticket.run_id)["run"]["slices"]["one"], before)
+            occ.update_spec(self.repo, *args, patch={"edits": edits})
+            self.assertTrue(occ.run_slice(self.repo, *args)["ok"])
+            worker.assert_not_called()
+
     def test_stable_reverify_and_dispatch_reject_inline_export(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
@@ -891,7 +926,7 @@ if interrupted == "True":
         self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")
         ticket, = self.runtime.occ.submit(
             self.repo, branch=branch, request_id="context",
-            slices=[dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true")],
+            slices=[dict(slice_id="one", spec=SliceSpec("Edit", "true", SliceScope(("one",))))],
         ).tickets
         bindings = {}
 
@@ -926,8 +961,9 @@ from unittest.mock import patch
 from assembly.container import build_runtime
 from boxes.worktree_occ import _jj_backend
 from contracts.ports.runner_contract import DeliverableItem, TurnResult
+from contracts.ports.worktree_contract import SliceScope, SliceSpec
 
-repo, branch, draft = sys.argv[1:]
+repo, branch, draft, lease_id = sys.argv[1:]
 draft = Path(draft)
 draft.mkdir()
 runtime = build_runtime()
@@ -936,6 +972,9 @@ patch.object(_jj_backend, "_create_workspace", return_value={}).start()
 patch.object(_jj_backend, "inspect_worker_binding", return_value=(draft, draft.parent)).start()
 patch.object(_jj_backend, "inspect_worker", return_value=draft).start()
 
+replay = runtime.occ.submit(repo, branch=branch, request_id="context",
+    slices=[dict(slice_id="one", spec=SliceSpec("Edit", "true", SliceScope(("one",))))])
+assert replay.replayed and replay.tickets[0].lease_id == lease_id, replay
 name = "legacy"
 def deliver(request, *, request_id):
     (draft / name).write_text("legacy")
@@ -944,7 +983,7 @@ def deliver(request, *, request_id):
 runtime.runner.run_turn = deliver
 ticket, = runtime.occ.submit(
     repo, branch=branch, request_id="legacy",
-    slices=[dict(slice_id="old", scope={"allowed": ["legacy"]}, intent="Edit", verify_cmd="true")],
+    slices=[dict(slice_id="old", spec=SliceSpec("Edit", "true", SliceScope(("legacy",))))],
 ).tickets
 result = runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 assert result["ok"], result
@@ -993,10 +1032,14 @@ failed = runtime.occ.submit(repo, branch=branch, request_id="unready", run_id="u
 runtime.occ.handoff_camp(repo, failed, failure="JOB_HOST_START_FAILED")
 print(ticket.lease_id)
 """
-        proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch, self.tmp / "draft"],
+        proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch, self.tmp / "draft", ticket.lease_id],
                               cwd=self.runtime_dir, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.publish("--target-sha", current)
+        replay = self.runtime.occ.submit(self.repo, branch=branch, request_id="legacy", slices=[
+            dict(slice_id="old", spec=SliceSpec("Edit", "true", SliceScope(("legacy",))))])
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.tickets[0].lease_id, proc.stdout.strip())
         legacy = self.cli("wait", "--branch", branch, "--lease-ids", proc.stdout.strip(), "--timeout-sec", "0",
                           error=True)
         self.assertEqual((legacy["state"], legacy["reason"]), ("ESCALATED", "CANDIDATE_REBUILD_REQUIRED"))

@@ -214,7 +214,7 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
     tickets = []
     for sid in run["planned_slices"]:
         item = run["slices"][sid]
-        if missing := missing_spec(item["spec"]):
+        if missing := missing_spec(run, item):
             raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
         scope = item["spec"]["scope"]["allowed"]
         occupied.append(leases.check_scope(scope, occupied))

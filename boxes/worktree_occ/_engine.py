@@ -212,7 +212,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                 item.update(spec=value, spec_version=item["spec_version"] + 1)
                 leases.save_run(state, run)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
-                    "missing": missing_spec(value)}
+                    "missing": missing_spec(run, item)}
 
     def recast_slice(self, repo: Path, run_id: str, slice_id: str, *, reason=""):
         run_id, slice_id = _ids(run_id, slice_id)

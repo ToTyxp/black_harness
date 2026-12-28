@@ -59,16 +59,12 @@ def _check_expected_round(item, expect_round):
     return number
 
 
-def _require_complete_spec(item):
-    if missing := missing_spec(item["spec"]):
-        raise BbxError("spec", "SPEC_INCOMPLETE", ", ".join(missing))
-
-
-def _validate_round_preflight(item, expect_round, continuation):
+def _validate_round_preflight(run, item, expect_round, continuation):
     number = _check_expected_round(item, expect_round)
     if continuation and not number:
         raise BbxError("round", "NO_ROUND_TO_CONTINUE", item["slice_id"])
-    _require_complete_spec(item)
+    if missing := missing_spec(run, item):
+        raise BbxError("spec", "SPEC_INCOMPLETE", "Use bbx update-spec to supply " + ", ".join(missing))
     return number
 
 
@@ -136,7 +132,7 @@ class SliceRounds:
         item = item_for(run, sid)
         rebasing = request.rebase_target or bool(request.continuation and pending_rebase(item))
         require_open(run, item, rebase=rebasing)
-        number = _validate_round_preflight(item, request.expect_round, request.continuation)
+        number = _validate_round_preflight(run, item, request.expect_round, request.continuation)
         previous = latest(item)
         interrupted = previous and previous["state"] == "started"
         can_reverify = reverify and previous and (
