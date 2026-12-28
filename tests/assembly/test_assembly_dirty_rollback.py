@@ -459,7 +459,7 @@ print(json.dumps(dict(event="result", result=result)))
             self.assertLess(decode.call_count, 2 * STATUS_RUNS_LIMIT)
 
     def test_stable_round_trip(self):
-        self.assertIn("4b09c17583b827d2f04107745086ede49190e986", STABLE_RELEASES)
+        self.assertEqual(STABLE_RELEASES, ("3a2f9d53a8a7c4eef1735763785249425c3a2826",))
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
         head = git(REPO_ROOT, "rev-parse", "HEAD").stdout.strip()
@@ -485,14 +485,12 @@ print(json.dumps(dict(event="result", result=result)))
         self.response(0)
         self.hooks()
         self.check_keys(1)
-        self.assertFalse(any(r.get("preflight_event_id", "").startswith(SYNTHETIC_PREFIXES)
-                             for r in ledger_rows(self.logs)))
         sha = self.merge_args["verified_sha"]
         self.merge_hook("lower-first", sha)
         self.check_keys(1, sessions=2)
         events = self.logs / "events"
         self.check_index(events)
-        self.assertFalse((self.releases / stable).exists())
+        self.assertEqual((self.releases / stable).exists(), head == stable)
         self.publish("--rollback", stable)
         self.check_lock_cleanup(self.ticket, sharded=True)
         self.recover()
@@ -508,8 +506,7 @@ print(json.dumps(dict(event="result", result=result)))
         self.merge_hook("stable-first", sha.upper())
         self.check_merge_sessions(sha)
         self.check_index(events)
-        dual = [r for r in ledger_rows(self.logs) if r.get("preflight_event_id", "").startswith("merge_sess_")]
-        self.assertEqual([r["preflight_event_id"] for r in dual], [f"merge_sess_stable-first_{sha[:12].upper()}"])
+        self.check_keys(2, sessions=3)
 
         legacy = crash_before_connect(self.runtime_dir, self.repo, self.branch, self.cfg, self.logs)
         stale = self.releases / ("b" * 40)
@@ -526,7 +523,7 @@ print(json.dumps(dict(event="result", result=result)))
         self.check_merge_sessions(sha)
         self.check_keys(2, sessions=3)
         self.check_index(events)
-        self.check_lock_cleanup(legacy, sharded=False)
+        self.check_lock_cleanup(legacy, sharded=True)
         self.check_legacy_authorization(legacy)
         self.collect()
 
@@ -646,6 +643,7 @@ print(json.dumps(dict(event="result", result=result)))
 
     def check_keys(self, count, sessions=1):
         rows = ledger_rows(self.logs)
+        self.assertFalse(any(r.get("preflight_event_id", "").startswith(SYNTHETIC_PREFIXES) for r in rows))
         keys = [r["idempotency_key"] for r in rows if "idempotency_key" in r]
         for prefix in SYNTHETIC_PREFIXES:
             expected = sessions if prefix in ("merge_sess_", "sess_ptr_") else 1
