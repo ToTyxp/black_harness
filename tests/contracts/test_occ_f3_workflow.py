@@ -318,6 +318,31 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         self.assertEqual(third["state"], "ABSORBED")
         self.assertTrue((self.child / "src/three.txt").exists())
 
+    def test_prefix_regression_with_prior_probe_failure_reports_prefix_owner(self):
+        prior_cmd = "test ! -f src/two.txt || test -f src/one.txt"
+        prefix_cmd = "test -f src/one.txt && test ! -f src/two.txt"
+        prior, one, two = self.submit(
+            "prefix-regression",
+            dict(spec("prior"), verify_cmd=prior_cmd),
+            dict(spec("one"), verify_cmd=prefix_cmd),
+            dict(spec("two"), verify_cmd="test -f src/two.txt"),
+        ).tickets
+        self.job(prior.lease_id)
+        self.assertEqual(self.wait(prior.lease_id)["state"], "ABSORBED")
+        for ticket in (one, two):
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        failed = self.wait(two.lease_id)
+        self.assertEqual(failed["state"], "ESCALATED")
+        self.assertEqual(failed["join_verify"]["command"], prefix_cmd)
+        self.assertFalse(failed["join_verify"]["ok"])
+        attribution = failed["failure_attribution"]
+        self.assertEqual(attribution["failure_class"], "regression_obligation")
+        self.assertEqual(attribution["failed_cmd"], prefix_cmd)
+        self.assertEqual(attribution["contributing_slices"], ["one", "two"])
+        self.assertEqual(self.wait(one.lease_id)["state"], "ABSORBED")
+        self.assertTrue((self.child / "src/one.txt").exists())
+        self.assertFalse((self.child / "src/two.txt").exists())
+
     def test_crossed_group_and_probe_failures_preserve_both_results(self):
         prior_cmd = "test ! -f src/two.txt || test -f src/one.txt"
         own_cmd = "test ! -f src/one.txt"

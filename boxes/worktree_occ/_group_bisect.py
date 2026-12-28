@@ -101,7 +101,7 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
         return _attr("nondeterministic_command", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
     obligations = [*prior_slices, *((item.slice_id, item.verify_cmd) for item in group[:rank - 1])]
-    regression = _failed_obligation(tree_r, prior_slices, memo)
+    regression = _failed_obligation(tree_r, obligations, memo)
     if rank == 1:
         if regression is not None:
             return _regression(tree_r, regression, obligations, candidate)
