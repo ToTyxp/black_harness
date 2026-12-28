@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _journals, _landing, _records, _snapshots, _git, _jj_backend
+from boxes.worktree_occ import _journals, _landing, _records, _snapshots, _git
 from boxes.worktree_occ._state import State, file_lock, write_json
 from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete
@@ -31,11 +31,9 @@ class OccBranchSnapshotExam(OccTestBase):
         contract = BranchContract(goal="Deliver", gate="test -f base.txt", max_parallel=2)
         parent = engine.branch_configure(self.repo, "delivery", contract)
         child = engine.branch_configure(self.repo, "leaf", replace(contract, base_ref=parent.target_ref))
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            for _ in range(2):
-                run = self.init(engine, "one")
-                self.assertEqual(run["branch_contract"], json.loads(json.dumps(asdict(contract))))
+        for _ in range(2):
+            run = self.init(engine, "one")
+            self.assertEqual(run["branch_contract"], json.loads(json.dumps(asdict(contract))))
         state = self.repo_state
         frozen = LegacyContract(**state.run("batch")["branch_contract"])
         self.assertEqual(frozen.max_parallel, 2)
@@ -105,24 +103,23 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(rows[child]["delegation_state"], "ACTIVE")
         self.assertNotIn("delegation_id", rows["feat/plan"])
 
-        with patch.object(_jj_backend, "require_version"):
-            for scope in ("src/**", "src/a"):
-                if scope == "src/a":
-                    engine.shrink_delegation(self.repo, branch=child, allow=[scope])
-                self.assertEqual(engine.open_leases(self.repo, "plan"), ())
-                self.assertEqual(engine.resolve_child_worktree(self.repo, "plan").active_delegation_scopes, ((scope,),))
-                with self.assertRaises(BbxError) as conflict:
-                    engine.submit(self.repo, branch="plan", request_id="parent", slices=[
-                        {"slice_id": "a", "intent": "Write", "verify_cmd": contract.gate,
-                         "scope": {"allowed": ["src/a"]}},
-                    ])
-                self.assertEqual(conflict.exception.code, "SCOPE_CONFLICT")
-                with self.assertRaises(BbxError) as review, engine.open_branch_review(self.repo, "plan"):
-                    self.fail("Review opened with a reserved parent scope")
-                self.assertEqual(review.exception.code, "OPEN_LEASES")
-                with self.assertRaises(BbxError) as merge:
-                    engine.merge_main(self.repo, "plan", tip)
-                self.assertEqual(merge.exception.code, "OPEN_LEASES")
+        for scope in ("src/**", "src/a"):
+            if scope == "src/a":
+                engine.shrink_delegation(self.repo, branch=child, allow=[scope])
+            self.assertEqual(engine.open_leases(self.repo, "plan"), ())
+            self.assertEqual(engine.resolve_child_worktree(self.repo, "plan").active_delegation_scopes, ((scope,),))
+            with self.assertRaises(BbxError) as conflict:
+                engine.submit(self.repo, branch="plan", request_id="parent", slices=[
+                    {"slice_id": "a", "intent": "Write", "verify_cmd": contract.gate,
+                     "scope": {"allowed": ["src/a"]}},
+                ])
+            self.assertEqual(conflict.exception.code, "SCOPE_CONFLICT")
+            with self.assertRaises(BbxError) as review, engine.open_branch_review(self.repo, "plan"):
+                self.fail("Review opened with a reserved parent scope")
+            self.assertEqual(review.exception.code, "OPEN_LEASES")
+            with self.assertRaises(BbxError) as merge:
+                engine.merge_main(self.repo, "plan", tip)
+            self.assertEqual(merge.exception.code, "OPEN_LEASES")
         engine.escalate_delegation(self.repo, branch=child)
         self.assertEqual(self.repo_state.records("runs"), [])
         engine.merge_main(self.repo, "plan", tip, cleanup=True)
@@ -186,12 +183,10 @@ class OccBranchSnapshotExam(OccTestBase):
         engine.branch_configure(self.repo, "plan", BranchContract())
         opened = engine.open_delegation(self.repo, branch="plan", deputy_id="api", allow=["src/**"],
                                         gate="test -f base.txt", goal="API")
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            run = engine.batch_init(self.repo, branch=opened["child_branch"], slices=[
-                {"slice_id": "one", "spec": {"intent": "Write", "verify_cmd": "test -f base.txt",
-                                             "scope": {"allowed": ["src/a"], "protected": []}}},
-            ])["run"]
+        run = engine.batch_init(self.repo, branch=opened["child_branch"], slices=[
+            {"slice_id": "one", "spec": {"intent": "Write", "verify_cmd": "test -f base.txt",
+                                         "scope": {"allowed": ["src/a"], "protected": []}}},
+        ])["run"]
         stored = LegacyContract(**self.repo_state.run(run["run_id"])["branch_contract"])
         self.assertEqual(stored.goal, "API")
         self.assertEqual(run["branch_contract"]["delegation_id"], opened["delegation_id"])
@@ -203,9 +198,7 @@ class OccBranchSnapshotExam(OccTestBase):
     def test_run_binding_does_not_fold_character_class_members_together(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         engine.branch_configure(self.repo, "delivery", BranchContract(protect=("src/[ss].py",)))
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            self.init(engine, "one")
+        self.init(engine, "one")
         self.assertTrue(engine.run_matches_branch(self.repo, "batch", "delivery", ("src/[ss].py",)))
         self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", ("src/[ß].py",)))
 
@@ -315,15 +308,6 @@ class OccBranchSnapshotExam(OccTestBase):
                     stack.pop()
             return traced
 
-        create_workspace = _jj_backend._create_workspace
-
-        def create_locked(*args, **kwargs):
-            expected = ["slice_lock", "instance_jj_lock"]
-            if args[3]["generation"] > 1:
-                expected = ["policy_lock", "run_lock", *expected]
-            self.assertEqual(stack, expected)
-            return create_workspace(*args, **kwargs)
-
         def assert_unlocked():
             self.assertEqual(stack, [])
             self.assert_execution_unlocked(state, "one")
@@ -348,11 +332,9 @@ class OccBranchSnapshotExam(OccTestBase):
               patch.object(State, "run_lock", trace("run_lock")),
               patch.object(State, "slice_lock", trace("slice_lock")),
               patch.object(State, "instance_jj_lock", trace("instance_jj_lock")),
-              patch.object(_jj_backend, "_create_workspace", side_effect=create_locked),
               self.verifier(side_effect=verify) as checks):
             self.init(engine, "one")
-            self.assertIn(("slice_lock", "instance_jj_lock"), acquisitions)
-            self.assertIn(("policy_lock", "run_lock", "slice_lock"), acquisitions)
+            self.assertFalse(any("instance_jj_lock" in locks for locks in acquisitions))
             acquisitions.clear()
             engine.update_spec(self.repo, "batch", "one", patch={"intent": "Edit one"})
             engine.recast_slice(self.repo, "batch", "one")
@@ -376,11 +358,11 @@ class OccBranchSnapshotExam(OccTestBase):
             self.assertIn(("policy_lock", "run_lock"), acquisitions)
             acquisitions.clear()
             engine.gc(self.repo, apply=True)
-            self.assertIn(("policy_lock", "run_lock", "slice_lock"), acquisitions)
+            self.assertEqual(acquisitions, {("policy_lock",)})
 
     def assert_execution_unlocked(self, state, *sids):
         paths = [state.root / ".policy.lock", state.lock_path("batch")]
-        paths.extend(state.lock_path("batch", sid) for sid in sids)
+        paths.extend(state.lock_path("batch", sid, create=True) for sid in sids)
         paths.extend(state.subdir("slots").glob("*"))
         for path in paths:
             with file_lock(path, blocking=False):
@@ -403,9 +385,14 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertTrue(result["ok"], result)
 
     def test_shared_verify_releases_locks_and_preserves_concurrent_run_updates(self):
+        path = "src/shared.txt"
+        (self.repo / path).write_text("first\nmiddle\nlast\n")
+        commit_paths(self.repo, "Independent hunks", path)
+
         def worker(request):
-            self.write_content(request, "src/shared.txt", b"shared\n")
-            return complete(request, "src/shared.txt")
+            sid = json.loads(request.prompt)["slice_id"]
+            source = "first" if sid == "left" else "last"
+            return complete(request, path, contents={path: "first\nmiddle\nlast\n".replace(source, sid)})
 
         engine = WorktreeOccEngine(worker)
         self.init(engine, "left", "right", "later")
@@ -420,7 +407,7 @@ class OccBranchSnapshotExam(OccTestBase):
 
         with self.verifier(side_effect=verify):
             landed = engine.land_batch(self.repo, "batch", handoff=True)
-        self.assertEqual(landed["shared_paths_merged"], ["src/shared.txt"])
+        self.assertEqual(landed["shared_paths_merged"], ["src/shared.txt"], landed)
         self.assertEqual(landed["pending_slices"], ["later"])
         self.assertEqual(state.run("batch")["slices"]["later"]["spec"]["intent"], "Concurrent edit")
 

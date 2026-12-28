@@ -86,15 +86,12 @@ class OccBudgetExam(OccTestBase):
         engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=1))
         run = self.init(engine, "one")
         staged = self.run_and_stage(engine, "one")
-        before = self.repo_state.run("batch")["slices"]["one"]
         command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance target")
         recovered = WorktreeOccEngine(self.unexpected_worker)
-        with self.assertRaises(BbxError) as exhausted:
-            recovered.run_slice(self.repo, "batch", "one", rebase_target=True)
-        self.assertEqual(exhausted.exception.code, "BUDGET_ATTEMPTS_EXHAUSTED")
-        item = self.repo_state.run("batch")["slices"]["one"]
-        self.assertEqual(item, before)
-        self.assertEqual(command(self.repo, "rev-parse", staged["staged_ref"]).stdout.strip(), staged["pinned_oid"])
+        retry = recovered.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        self.assertTrue(retry["staged"], retry)
+        self.assertNotEqual(retry["pinned_oid"], staged["pinned_oid"])
+        self.assertEqual(self.repo_state.run("batch")["slices"]["one"]["attempts_used"], 1)
         landed = recovered.land_batch(self.repo, "batch")
         self.assertEqual(command(self.repo, "show", f"{landed['landed_oid']}:src/one.txt").stdout, "one\n")
 
@@ -103,7 +100,6 @@ class OccBudgetExam(OccTestBase):
 
         def worker(request):
             calls.append(request)
-            self.edit(request)
             if len(calls) == 1:
                 return TurnResult(False, 75, reason="NO_COMMITS")
             return complete(request)

@@ -8,10 +8,9 @@ import shutil
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _jj_backend as jj, _landing, _lease_state, _records
+from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc as jj, _landing, _lease_state, _records
 from boxes.worktree_occ._state import read_json, write_json
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT, BranchContract
-from contracts.primitives.atomic_io import try_lock_existing
 from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import OccTestBase, DEFAULT_VERIFY_CMD
 from vocab import BbxError
@@ -99,16 +98,14 @@ class StateExam(OccTestBase):
 
     def test_graph_journal_accepts_only_the_immediate_successor(self):
         path = self.root / "graph.json"
-        write_json(path, {"expected_op_id": "before"})
-        with patch.object(jj, "_jj", side_effect=["before", KeyboardInterrupt]), self.assertRaises(KeyboardInterrupt):
-            jj._mutate(self.root, path, "git", "import")
-        self.assertEqual(read_json(path)["pending_op"], {"parent_op_id": "before", "args": ["git", "import"]})
+        pending = {"expected_op_id": "before", "pending_op": {"parent_op_id": "before", "args": ["git", "import"]}}
+        write_json(path, pending)
         with patch.object(jj, "_jj", side_effect=["after", "after\nother"]), self.assertRaises(BbxError) as err:
             jj._require_operation(self.root, path)
         self.assertEqual(err.exception.code, "JJ_OP_CONFLICT")
         with patch.object(jj, "_jj", side_effect=["after", "after\nbefore"]):
             jj._require_operation(self.root, path)
-        self.assertEqual(read_json(path), {"expected_op_id": "after"})
+        self.assertEqual(read_json(path), pending)
 
     def test_review_open_repairs_only_published_twin(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -125,8 +122,7 @@ class StateExam(OccTestBase):
 
 
 class ArchivedLeaseExam(LeaseKernelBase):
-    @patch.object(jj, "require_version")
-    def test_committed_request_survives_unwritable_indexes_and_replays_once(self, _version):
+    def test_committed_request_survives_unwritable_indexes_and_replays_once(self):
         state = self.repo_state
         index = state.request_path("retry")
         with (patch.object(type(state), "index_request", side_effect=PermissionError),
@@ -143,8 +139,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.check_error("REQUEST_CONFLICT", state.index_request, {**request, "sha256": "0" * 64})
         self.assertEqual(read_json(index), request)
 
-    @patch.object(jj, "require_version")
-    def test_archived_request_replays_without_resurrecting_run(self, _version):
+    def test_archived_request_replays_without_resurrecting_run(self):
         receipt = self.submit("Repeat", spec("one"))
         state = self.repo_state
         hot = state.subdir("runs") / f"{receipt.run_id}.json"
@@ -184,8 +179,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
         write_json(names / "reserved.json", {"run_id": "Reserved"})
         self.check_error("RUN_ID_CASE_CONFLICT", self.init, self.engine, "other", run_id="RESERVED")
 
-    @patch.object(jj, "require_version")
-    def test_hot_scopes_wait_and_status_skip_old_archives(self, _version):
+    def test_hot_scopes_wait_and_status_skip_old_archives(self):
         receipt = self.submit("live", spec("one"))
         state = self.repo_state
         cold = state.archive("runs", create=True)
@@ -322,12 +316,11 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertFalse((path.parent / cold.name).exists())
         for sid, item in run["slices"].items():
             self.assertEqual((child / f"src/{sid}.txt").read_text(), f"{sid}\n")
-            worker = jj.inspect_worker(state, run, item, None)
-            self.assertEqual(str(worker), item["wt_real"])
+            self.assertEqual(item["wt_real"], str(_git.worker_path(state, run["run_id"], sid)))
+            self.assertFalse(Path(item["wt_real"]).exists())
         self.assertFalse(self.engine.gc(self.repo)["warnings"])
 
-    @patch.object(jj, "require_version")
-    def test_gc_archives_sealed_requests_outside_the_hot_window(self, _version):
+    def test_gc_archives_sealed_requests_outside_the_hot_window(self):
         receipt = self.submit("first", spec("one"))
         self.abort(receipt.tickets[0].lease_id)
         state = self.repo_state
@@ -352,8 +345,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
             self.assertEqual(self.submit("first", spec("one")), replace(receipt, replayed=True))
             self.check_error("REQUEST_CONFLICT", self.submit, "first", spec("different"))
 
-    @patch.object(jj, "require_version")
-    def test_hot_worker_supersedes_archived_copy_until_abort(self, _version):
+    def test_hot_worker_supersedes_archived_copy_until_abort(self):
         ticket, = self.submit("first", spec("one")).tickets
         state = self.repo_state
         hot = state.subdir("runs") / f"{ticket.run_id}.json"
@@ -391,8 +383,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
     def test_bracket_scope_on_worker_and_delegation(self):
         options = dict(branch="delivery", deputy_id="api", goal="API", gate=DEFAULT_VERIFY_CMD)
         scope = ["app/[locale]/**"]
-        with patch.object(jj, "require_version"):
-            ticket, = self.submit("locale", spec("one", scope[0])).tickets
+        ticket, = self.submit("locale", spec("one", scope[0])).tickets
         self.abort(ticket.lease_id)
         opened = self.engine.open_delegation(self.repo, allow=scope, **options)
         state = self.repo_state
@@ -410,8 +401,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
         parent = next(row for row in self.engine.status(self.repo)["branches"] if row["branch"] == "feat/delivery")
         summary, = parent["delegations"]
         self.assertEqual((summary["state"], summary["write_scope"]), ("ACTIVE", tuple(scope)))
-        with patch.object(jj, "require_version"):
-            self.check_error("SCOPE_CONFLICT", self.submit, "overlap", spec("other", "app/**"))
+        self.check_error("SCOPE_CONFLICT", self.submit, "overlap", spec("other", "app/**"))
         self.check_error("SCOPE_CONFLICT", self.engine.open_delegation, self.repo, branch="delivery",
                          deputy_id="other", allow=["app/**"], goal="Other", gate=DEFAULT_VERIFY_CMD)
         self.check_error("OPEN_LEASES", self.engine.merge_main, self.repo, "delivery", self.base)
@@ -421,52 +411,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertEqual(read_json(cold)["state"], "ACTIVE")
         self.assertEqual(self.engine.resolve_child_worktree(self.repo, "delivery").active_delegation_scopes, ())
 
-    @patch.object(jj, "require_version")
-    def test_creation_reloads_siblings_and_retires_cancelled_workspace(self, _version):
-        receipt = self.submit("claim", spec("one"), spec("two"))
-        state = self.repo_state
-        run = state.run(receipt.run_id)
-        item = run["slices"]["one"]
-        with patch.object(jj, "_create_workspace") as create:
-            self.assertIsNone(jj.create_worker(self.repo, state, run, item, None))
-            create.assert_not_called()
-        item["claimed"] = True
-        item["lease"]["job_pid"] = os.getpid()
-        state.save_run(run)
-
-        def create_workspace(*args):
-            for path, expected in ((".policy.lock", "acquired"), (state.lock_path(receipt.run_id), "acquired"),
-                                   (state.lock_path(receipt.run_id, "one"), "busy"),
-                                   (f"jj-locks/{item['lease']['instance_id']}.lock", "busy")):
-                with try_lock_existing(state.root / path) as status:
-                    self.assertEqual(status, expected)
-            latest = state.run(receipt.run_id)
-            latest["slices"]["two"]["reported"] = True
-            state.save_run(latest)
-            return {"worker_ready_ms": 42}
-
-        with patch.object(jj, "_create_workspace", side_effect=create_workspace):
-            jj.create_worker(self.repo, state, run, item, None)
-        latest = state.run(receipt.run_id)
-        self.assertTrue(latest["slices"]["two"]["reported"])
-        self.assertTrue(latest["slices"]["one"]["ready"])
-
-        def cancel(*args):
-            latest = state.run(receipt.run_id)
-            latest["slices"]["two"]["lease"]["state"] = "UNKNOWN"
-            state.save_run(latest)
-            return {}
-
-        other = latest["slices"]["two"]
-        other["claimed"] = True
-        state.save_run(latest)
-        with patch.object(jj, "_create_workspace", side_effect=cancel), patch.object(jj, "remove_worker") as remove:
-            self.assertIsNone(jj.create_worker(self.repo, state, latest, other, None))
-            remove.assert_called_once()
-        self.assertFalse(state.run(receipt.run_id)["slices"]["two"]["ready"])
-
-    @patch.object(jj, "require_version")
-    def test_unpublished_landing_retires_only_the_previous_partial_anchor(self, _version):
+    def test_unpublished_landing_retires_only_the_previous_partial_anchor(self):
         receipt = self.submit("prepared", spec("one"))
         state = self.repo_state
         run = state.run(receipt.run_id)

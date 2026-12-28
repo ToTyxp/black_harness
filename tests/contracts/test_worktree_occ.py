@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git, _jj_backend, _snapshots
+from boxes.worktree_occ import _git, _snapshots
 from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import resolve_role_turn_policy
@@ -134,21 +134,14 @@ class WorktreeOccExam(OccTestBase):
                 self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                 self.assertIn(error, result.stderr)
 
-    def test_batch_init_creates_workspaces_concurrently(self):
-        create = _jj_backend.create_worker
-        started = Barrier(2, timeout=5)
-
-        def create_together(*args):
-            started.wait()
-            return create(*args)
-
-        engine = WorktreeOccEngine(self.unexpected_worker)
-        with patch.object(_jj_backend, "create_worker", side_effect=create_together) as clone:
-            run = self.init(engine, "first", "second")
-            self.assertEqual(clone.call_count, 2)
+    def test_batch_init_fences_primary_and_registers_virtual_slices(self):
+        calls = []
+        engine = WorktreeOccEngine(self.unexpected_worker, calls.append)
+        run = self.init(engine, "first", "second")
+        self.assertEqual(calls, [self.repo / ".git"])
         for item in run["slices"].values():
             self.assertTrue(item["ready"])
-            self.assertEqual(_git.head(item["wt_real"]), run["base_sha"])
+            self.assertFalse(Path(item["wt_real"]).exists())
 
     def test_host_audit_rejects_out_of_scope_protected_large_and_escaping_files(self):
         (self.repo / "src/current").symlink_to("../private")
@@ -157,18 +150,13 @@ class WorktreeOccExam(OccTestBase):
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
             name = {"outside": "base.txt", "protected": "src/protected.txt",
-                    "large": "src/big.bin", "escape": "src/link", "indirect": "src/link"}[sid]
-            if sid in ("escape", "indirect"):
-                (Path(request.cwd) / name).symlink_to("../../outside" if sid == "escape" else "current/data")
-            else:
-                size = get_guard_policy().limits.max_blob_bytes + 1 if sid == "large" else 42
-                self.write_content(request, name, b"x" * size)
-            return complete(request, name)
+                    "large": "src/big.bin", "link": "src/current"}[sid]
+            size = get_guard_policy().limits.max_blob_bytes + 1 if sid == "large" else 42
+            return complete(request, name, contents={name: "x" * size})
 
         engine = WorktreeOccEngine(worker)
         cases = {"outside": "outside allowed", "protected": "Protected path",
-                 "large": f"exceeds {BLOB_LIMIT}", "escape": "Symlink escapes",
-                 "indirect": "outside allowed scope: private/data"}
+                 "large": f"exceeds {BLOB_LIMIT}", "link": "src/current"}
         self.init(engine, *cases)
         with self.verifier(side_effect=self.verify_output) as execute:
             for sid, message in cases.items():
@@ -216,15 +204,14 @@ class WorktreeOccExam(OccTestBase):
             self.assertEqual(payload["agy_session_dir"], str(session))
             self.assertIsInstance(request, TurnRequest)
             self.assertNotIn("agy_session_dir_instructions", payload)
-            self.assertEqual(request.instructions.count("strictly read-only references"), 1)
-            self.assertIn("explicitly referenced by plan or prior_review", request.instructions)
-            self.assertIn("never modify them or scan unreferenced session logs", request.instructions)
+            self.assertEqual((request.role, request.sandbox), ("worker", "readonly"))
+            self.assertFalse(any(Path(request.cwd).iterdir()))
+            self.assertEqual(payload["documents"], {})
             self.assertNotIn("agy_session_dir", request.instructions)
             self.assertNotIn("goal", payload)
             self.assertEqual(request.output_schema, WORKER_RECEIPT_SCHEMA)
             self.assertTrue(all(field["description"] for field in request.output_schema["properties"].values()))
             self.assertEqual((request.model, request.effort), ("exam-model", "high"))
-            self.edit(request, destination="README.md")
             return complete(request, "README.md", assumptions=("README is new",))
 
         engine = WorktreeOccEngine(worker)
@@ -258,8 +245,8 @@ class WorktreeOccExam(OccTestBase):
 
         def worker(request):
             calls.append(request)
-            self.write_content(request, "src/check.txt", b"draft" if len(calls) == 1 else b"fixed")
-            return complete(request, session_id="verify-session")
+            contents = {"src/check.txt": "draft" if len(calls) == 1 else "fixed"}
+            return complete(request, session_id="verify-session", contents=contents)
 
         engine = WorktreeOccEngine(worker)
         self.init(engine, "check", command_line="grep -q fixed src/check.txt || { echo incorrect; exit 1; }")
@@ -280,13 +267,8 @@ class WorktreeOccExam(OccTestBase):
         tail = "日志" * 512 + "last line\n"
 
         def worker(request):
-            wt = Path(request.cwd)
             if parsed_prompt(request)["round_id"] == "r1":
-                self.edit(request)
-                (wt / "scratch").touch()
                 return TurnResult(True, 0, session_id="session", worker_state="completed")
-            else:
-                (wt / "scratch").unlink()
             return complete(request)
 
         engine = WorktreeOccEngine(worker)
@@ -336,7 +318,6 @@ class WorktreeOccExam(OccTestBase):
             self.assertEqual((payload["verify_cmd"], payload["agy_session_dir"]), expected)
             self.assertEqual(payload["intent"], common["intent"])
             barrier.wait()
-            self.edit(request)
             return complete(request, assumptions=(sid,))
 
         engine = WorktreeOccEngine(worker)
@@ -379,12 +360,6 @@ class WorktreeOccExam(OccTestBase):
 
         def worker(request):
             calls.append(request)
-            wt = Path(request.cwd)
-            if len(calls) == 1:
-                self.edit(request)
-                (wt / "scratch").touch()
-            elif len(calls) == 2:
-                (wt / "scratch").unlink()
             if len(calls) == 1:
                 return TurnResult(True, 0, session_id="session-1", worker_state="completed", metrics={"effort": "medium"})
             return complete(request, session_id=request.session_id, metrics={"effort": "medium"})
@@ -426,12 +401,8 @@ class WorktreeOccExam(OccTestBase):
 
         def worker(request):
             calls.append(request)
-            wt = Path(request.cwd)
             if len(calls) == 1:
-                self.edit(request)
-                (wt / "scratch").touch()
                 return TurnResult(True, 0, session_id="s-cap", worker_state="completed", metrics={"effort": cap})
-            (wt / "scratch").unlink()
             return complete(request, session_id=request.session_id, metrics={"effort": request.effort})
 
         engine = WorktreeOccEngine(worker)
@@ -470,8 +441,6 @@ class WorktreeOccExam(OccTestBase):
 
     def test_legacy_persisted_xhigh_spec_fails_cleanly_before_start_and_allows_reverify(self):
         def worker(request):
-            if parsed_prompt(request)["round_id"] == "r1":
-                self.edit(request)
             return complete(request)
 
         engine = WorktreeOccEngine(worker)
@@ -507,8 +476,7 @@ class WorktreeOccExam(OccTestBase):
             nonlocal head
             payload = parsed_prompt(request)
             if payload["round_id"] == "r1":
-                self.edit(request)
-                head = _git.head(request.cwd)
+                head = payload["base_sha"]
                 raise KeyboardInterrupt
             self.assertEqual(payload["expected_head_sha"], head)
             return complete(request)

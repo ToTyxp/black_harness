@@ -1,12 +1,11 @@
-"""Worktree OCC contracts for rebuilding slice clones."""
+"""Worktree OCC contracts for recasting virtual slices."""
 
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
-from tests.contracts._occ_test_base import OccTestBase, command, complete
+from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -15,8 +14,7 @@ class OccRecastExam(OccTestBase):
         turns = []
 
         def worker(request):
-            self.edit(request)
-            turns.append(_git.head(request.cwd))
+            turns.append(parsed_prompt(request)["base_sha"])
             return complete(request)
 
         engine = WorktreeOccEngine(worker)
@@ -30,8 +28,8 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(cast["previous_head_source"], "imported_ref")
         self.assertEqual(cast["previous_head_sha"], bad["pinned_oid"])
         self.assertNotIn("damaged_reason", cast)
-        self.assertEqual((Path(cast["archive"]) / "src/retry.txt").read_text(), "retry\n")
-        self.assertEqual(command(Path(run["slices"]["retry"]["wt_real"]), "rev-parse", "HEAD").stdout.strip(), self.base)
+        self.assertIsNone(cast["archive"])
+        self.assertFalse(Path(run["slices"]["retry"]["wt_real"]).exists())
         with self.verifier(return_value=3):
             retried = engine.run_slice(self.repo, "batch", "retry", expect_round=1)
         with self.verifier(side_effect=self.verify_output):
@@ -40,7 +38,7 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(verified["staged_oid"], retried["pinned_oid"])
         self.assertEqual(len(turns), 2)
 
-    def test_damaged_recast_uses_ledger_head_after_rebuild(self):
+    def test_recast_uses_ledger_head_after_reset(self):
         engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "damaged")
         wt = Path(run["slices"]["damaged"]["wt_real"])
@@ -51,20 +49,10 @@ class OccRecastExam(OccTestBase):
 
         rebuilt = engine.recast_slice(self.repo, "batch", "damaged")
         self.assertEqual(rebuilt["head_sha"], self.base)
-        (wt / ".git").unlink()
-        with patch.object(Path, "rename", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            engine.recast_slice(self.repo, "batch", "damaged")
-        state = self.repo_state
-        ledger = state.run("batch")
-        pending = ledger["slices"]["damaged"]["pending_recast"]
-        self.assertEqual(pending["previous_head_sha"], self.base)
-        self.assertEqual(pending["previous_head_source"], "ledger")
-
         recovered = engine.recast_slice(self.repo, "batch", "damaged")
-        self.assertEqual(recovered["damaged_reason"], "WORKER_GIT_DENY")
         self.assertEqual(recovered["previous_head_sha"], self.base)
         self.assertEqual(recovered["previous_head_source"], "ledger")
-        self.assertEqual(_git.head(wt), self.base)
+        self.assertFalse(wt.exists())
 
     def test_recast_rejects_a_worktree_path_mismatched_in_the_ledger(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -77,7 +65,7 @@ class OccRecastExam(OccTestBase):
         with self.assertRaises(BbxError) as caught:
             engine.recast_slice(self.repo, "batch", "alpha")
         self.assertEqual(caught.exception.code, "WORKER_PATH_DENY")
-        self.assertTrue(Path(other).is_dir())
+        self.assertFalse(Path(other).exists())
         self.assertIsNone(state.run("batch")["slices"]["alpha"]["pending_recast"])
 
 

@@ -1,8 +1,8 @@
-"""Resume an interrupted stage and preserve the clone for rebase."""
+"""Resume an interrupted stage and preserve the candidate for rebase."""
 
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git
@@ -59,7 +59,7 @@ class OccStageRecoveryExam(OccTestBase):
                 self.assertEqual((err.exception.phase, err.exception.code), ("round", "ROUND_CONFLICT"))
                 self.assertEqual(state.run("batch")["slices"]["resume"], pending)
                 self.assertEqual(_git.ref_oid(self.repo, staged_ref), oid)
-                self.assertEqual(_git.head(worker_wt), self.base)
+                self.assertFalse(worker_wt.exists())
         with self.verifier() as verify:
             result = engine.reverify_slice(self.repo, "batch", "resume", auto_stage=True, expect_round=2)
             verify.assert_not_called()
@@ -71,11 +71,10 @@ class OccStageRecoveryExam(OccTestBase):
         self.assertIsNone(recovered["pending_stage"])
         self.assertEqual(recovered["staged_oid"], oid)
         self.assertEqual(len(recovered["rounds"]), 2)
-        self.assertEqual(_git.head(worker_wt), self.base)
+        self.assertFalse(worker_wt.exists())
 
-    def test_reverify_auto_stage_preserves_clone_for_conflict_rebase(self):
+    def test_reverify_auto_stage_preserves_candidate_for_conflict_rebase(self):
         def worker(request):
-            self.edit(request, destination="src/shared.txt")
             return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)
@@ -86,7 +85,7 @@ class OccStageRecoveryExam(OccTestBase):
         interrupt_reverify_stage(self, engine, "second")
         resumed = engine.reverify_slice(self.repo, "batch", "second", auto_stage=True)
         self.assertTrue(resumed["resumed_pending_stage"])
-        self.assertEqual(_git.head(worker_wt), self.base)
+        self.assertFalse(worker_wt.exists())
 
         handoff = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertTrue(handoff["advanced"], handoff)

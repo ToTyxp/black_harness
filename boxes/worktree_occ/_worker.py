@@ -1,42 +1,32 @@
 """Worker prompt, authorization and runner callbacks."""
 
-from contracts.primitives.json_strict import dumps_strict
+from dataclasses import replace
+import stat
+
+from contracts.policies.model_policy import get_worker_context_policy
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, TurnRequest, TurnResult
 from vocab import BbxError, TEMP_FAILURE_EXIT_CODE
 
-from . import _budget, _git as g, _jj_backend as jj
+from . import _budget, _context_pack, _git as g
 from ._spec import spec_fields
-
-
-_PRIMARY_SOURCE_INSTRUCTIONS = (
-    "First consult any primary-source files explicitly referenced by plan or prior_review "
-    "as strictly read-only references; never modify them or scan unreferenced session logs. "
-    "When prior_review is present, resolve all P0/P1 blocking issues in it within scope.allowed. "
-    "Use repository-relative context_refs to study the source, design the minimal in-scope implementation "
-    "without speculative refactoring, and run focused verification."
-)
+from ._state import directory
 
 
 WORKER_HARNESS_INSTRUCTIONS = (
-    "Work inside this isolated slice checkout and follow the repository's own AGENTS.md or CLAUDE.md for domain style.\n"
-    f"- {_PRIMARY_SOURCE_INSTRUCTIONS}\n"
-    "- If plan_role is background_only, branch_goal is primary and plan provides context only. "
-    "If plan_role is primary, follow plan. Without a plan, follow branch_goal when present. "
-    "Use intent to narrow the work to this slice.\n"
-    "- Edit only scope.allowed. Never modify scope.protected, .git, .jj or .task-tmp. Keep scratch in $TMPDIR.\n"
-    "- If the allowed scope prevents a sound fix, return blocked with an empty deliverables list "
-    "and start summary with SCOPE_BLOCKED: explaining the required scope change.\n"
-    "- Do not commit, stage or run jj. The host builds a single candidate against base_sha.\n"
-    "- Return JSON with state (completed, blocked or failed), summary, assumptions and deliverables. "
-    "List every intended change relative to base_sha, including prior rounds, as {path, op, from_path} with op add, "
-    "modify, delete or rename. Set from_path to the original path for rename and null otherwise. "
-    "Completed requires a nonempty list. Blocked with [] creates no candidate.\n"
-    "- Run focused smoke checks only. Report external blockers with command and error. "
-    "The host runs verify_cmd on the frozen candidate."
+    "Work only from the frozen JSON context. Follow root AGENTS.md or CLAUDE.md. No tools or shell. "
+    "Read documents.plan and documents.prior_review as read-only sources and resolve all P0/P1 blocking issues. "
+    "For plan_role background_only follow branch_goal. Otherwise follow the primary plan or branch_goal. "
+    "Use intent to narrow the task. Edit only scope.allowed and respect scope.protected at both rename endpoints. "
+    "Return need_context with reads for more one-based inclusive base lines. Line number prefixes are annotations. "
+    "Return completed with all edits relative to base_sha, including prior rounds. For rebase_conflicts, "
+    "return edit operations only for every conflicted path against target. The host keeps clean changes. "
+    "Use unique nonempty old anchors for edit and create only for missing paths. "
+    "Use null for unused fields. Blocked or failed requires empty edits and reads. "
+    "Start summary with SCOPE_BLOCKED: if scope prevents a sound fix. The host runs verification."
 )
 
 
-def _prompt(run, item, attempt, note, findings):
+def _prompt(repo, state, run, item, attempt, policy):
     frozen_spec = attempt["spec"]
     prompt_spec = spec_fields(frozen_spec)
     if not prompt_spec.get("intent"):
@@ -52,7 +42,8 @@ def _prompt(run, item, attempt, note, findings):
         "instance_id": run["instance_id"],
         "run_id": run["run_id"], "slice_id": item["slice_id"], "round_id": attempt["round_id"],
         "base_sha": attempt["base_sha"], "expected_head_sha": attempt["expected_head_sha"],
-        "spec_version": attempt["spec_version"], **prompt_spec, "findings": findings or "", "note": note,
+        "spec_version": attempt["spec_version"], **prompt_spec,
+        "findings": attempt["findings"] or "", "note": attempt["note"],
     }
     if (
         run["goal"]
@@ -61,35 +52,51 @@ def _prompt(run, item, attempt, note, findings):
         and run["goal"] != frozen_spec.get("intent")
     ):
         payload["goal"] = run["goal"]
-    return dumps_strict(payload, ensure_ascii=False, indent=2)
+    payload.update(_context_pack.initial(repo, state, run, attempt, policy))
+    if "rebase_conflicts" in attempt:
+        payload.pop("edits", None)
+        payload["rebase_conflicts"] = attempt["rebase_conflicts"]
+    return _context_pack.encode(payload, policy.max_initial_bytes)
 
 
-def dispatch(rounds, repo, state, run, item, attempt):
+def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, previous):
+    reservation = attempt
+    if number:
+        budget = attempt["budget"]
+        key = _budget.context_id(budget["attempt_id"], number)
+        reservation = {"budget": dict(budget, attempt_id=key, max_attempts=1), "attempt_states": {}}
+
     def save():
         with state.slice_transaction(run["run_id"], item["slice_id"]):
-            rounds._save(state, run["run_id"], item["slice_id"], attempt, finished=False)
+            if number:
+                attempt["attempt_states"].update(reservation["attempt_states"])
+                attempt["context_rounds"] = number
+            rounds._save(state, run["run_id"], item["slice_id"], attempt, finished=False, prior_turn=previous)
+
+    bound = None
 
     def bind(binding):
-        if (binding.lease_id != attempt["lease_id"] or binding.generation != attempt["generation"]
+        nonlocal bound
+        if (quota.closed or binding.lease_id != attempt["lease_id"] or binding.generation != attempt["generation"]
                 or not binding.thread_id or not binding.turn_id):
             raise BbxError("lease", "LEASE_MISMATCH", item["slice_id"])
         rounds.bind_lease(repo, binding, attempt_id=next(reversed(quota.states)))
+        bound = binding
 
-    quota = _budget.WorkerBudget(repo, attempt, save, rounds.worker_events)
+    quota = _budget.WorkerBudget(repo, reservation, save, rounds.worker_events)
     budget = quota.budget
+    cwd = directory(state.workspace_root / ".worker-cwd", create=True)
+    if cwd.resolve() != cwd or stat.S_IMODE(cwd.stat().st_mode) != 0o700 or any(cwd.iterdir()):
+        raise BbxError("worktree", "WORKER_PATH_DENY", str(cwd))
+    request = TurnRequest(
+        cwd=str(cwd), repo=str(repo), prompt=prompt, sandbox="readonly", role="worker",
+        model=budget.frozen_model, effort=attempt["effort"],
+        instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
+        session_id=session, budget=budget, timeout_sec=None,
+        lease_id=attempt["lease_id"], generation=attempt["generation"],
+        reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
+    )
     try:
-        if attempt.get("reason") == "BUDGET_PARALLEL_EXCEEDED":
-            raise BbxError("budget", "BUDGET_PARALLEL_EXCEEDED")
-        wt, graph = jj.inspect_worker_binding(state, run, item, rounds.fence)
-        request = TurnRequest(
-            cwd=str(wt), repo=str(repo), graph_dir=str(graph),
-            prompt=_prompt(run, item, attempt, attempt["note"], attempt["findings"]),
-            sandbox="worktree", role="worker", model=budget.frozen_model, effort=attempt["effort"],
-            instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
-            session_id=attempt["session_id"], budget=budget, timeout_sec=None,
-            lease_id=attempt["lease_id"], generation=attempt["generation"],
-            reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
-        )
         quota.reserve_attempt()
         try:
             turn = rounds.worker_turn(request)
@@ -99,7 +106,46 @@ def dispatch(rounds, repo, state, run, item, attempt):
                               start_unknown=exc.phase not in ("preflight", "budget", "ledger"))
         except Exception as exc:
             turn = TurnResult(False, TEMP_FAILURE_EXIT_CODE, session_id=request.session_id,
-                              reason="TURN_INTERRUPTED", detail=str(exc), can_retry_salvage=True, start_unknown=True)
+                              reason="TURN_INTERRUPTED", detail=str(exc), start_unknown=True)
     except BbxError as exc:
         turn = TurnResult(False, exc.exit_code, phase=exc.phase, reason=exc.code, detail=str(exc))
-    return quota.settle(turn)
+    if turn.ok and (number or turn.worker_state == "need_context") and (
+            not bound or turn.session_id != bound.thread_id
+            or turn.pool_instance_id and turn.pool_instance_id != bound.pool_instance_id
+            or turn.turn_id and turn.turn_id != bound.turn_id):
+        turn = TurnResult(False, TEMP_FAILURE_EXIT_CODE, phase="lease", reason="POOL_BINDING_MISMATCH",
+                          start_unknown=True)
+    result = quota.settle(turn)
+    if number:
+        attempt["attempt_states"].update(quota.states)
+    return result
+
+
+def dispatch(rounds, repo, state, run, item, attempt):
+    policy = get_worker_context_policy()
+    number = total = 0
+    session = attempt["session_id"]
+    turn = None
+    try:
+        if attempt.get("reason"):
+            raise BbxError("budget", attempt["reason"])
+        prompt = _prompt(repo, state, run, item, attempt, policy)
+        while True:
+            turn = _turn(rounds, repo, state, run, item, attempt, prompt, session, number, turn)
+            if not turn.ok or not turn.can_release_checkout:
+                return turn
+            if turn.worker_state != "need_context":
+                if turn.reads or turn.edits and turn.worker_state != "completed":
+                    raise BbxError("worker", "INVALID_WORKER_RECEIPT")
+                return turn
+            if turn.edits or not turn.reads or not turn.session_id:
+                raise BbxError("worker", "INVALID_WORKER_RECEIPT")
+            session = turn.session_id
+            number += 1
+            prompt = _context_pack.supplement(repo, attempt, turn.reads, policy, number, total)
+            total += len(prompt.encode())
+    except (OSError, ValueError) as exc:
+        return TurnResult(False, 1, phase="context", reason="INVALID_CONTEXT", detail=str(exc))
+    except BbxError as exc:
+        return replace(turn or TurnResult(False, exc.exit_code), ok=False, exit_code=exc.exit_code,
+                       phase=exc.phase, reason=exc.code, detail=str(exc))

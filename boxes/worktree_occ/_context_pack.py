@@ -1,0 +1,148 @@
+"""Bounded, one-based context from a frozen base and explicit objective documents."""
+
+import ast
+from pathlib import Path
+import re
+
+from contracts.primitives.batch_edits import ContextRef, parse_context_ref
+from contracts.primitives.json_strict import dumps_strict
+from contracts.primitives.path_rules import matches
+from vocab import BbxError
+
+from . import _edits, _git as g
+
+
+def encode(payload, limit):
+    prompt = dumps_strict(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(prompt.encode()) > limit:
+        raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", "Context byte budget exceeded")
+    return prompt
+
+
+def text_blob(repo, entry):
+    if entry.mode in _edits.REGULAR:
+        data = g.output(repo, "cat-file", "blob", entry.oid)
+        if b"\0" not in data:
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def _symbols(path, text):
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, RecursionError, ValueError):
+            tree = None
+        if tree:
+            return [dict(name=node.name, start_line=node.lineno, end_line=node.end_lineno)
+                    for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    symbol = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:class|def|function|fn|func|interface|struct)\s+(\w+)")
+    return [dict(name=match[1], start_line=i, end_line=i)
+            for i, line in enumerate(text.splitlines(), 1) if (match := symbol.match(line))]
+
+
+def _block(ref, text, inline=True):
+    lines = text.splitlines(keepends=True)
+    block = dict(path=ref.path, size=len(text.encode()), line_count=len(lines))
+    if not inline:
+        return dict(block, symbols=_symbols(ref.path, text))
+    if not lines and ref.start_line is None:
+        return dict(block, text="")
+    start, end = ref.start_line or 1, ref.end_line or len(lines)
+    if end > len(lines):
+        raise BbxError("context", "INVALID_CONTEXT_RANGE", ref.path)
+    return dict(block, start_line=start, end_line=end,
+                text="".join(f"{i}: {lines[i-1]}" for i in range(start, end + 1)))
+
+
+def _pin(attempt, path, entry):
+    pin = {"path": path, "blob_oid": entry.oid}
+    pins = attempt["dynamic_read_pins"]
+    if pin not in pins:
+        pins.append(pin)
+
+
+def _references(spec, files):
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        if name in files:
+            yield ContextRef(name), False
+    for raw in spec["context_refs"]:
+        ref = parse_context_ref(raw)
+        if ref.path in files:
+            yield ref, False
+        elif any(c in ref.path for c in "*?[") and ref.start_line is None:
+            for path in files:
+                if matches(path, ref.path):
+                    yield ContextRef(path), True
+        elif ref.start_line:
+            raise BbxError("context", "CONTEXT_NOT_FOUND", ref.path)
+
+
+def initial(repo, state, run, attempt, policy):
+    files = _edits.entries(repo, attempt["base_sha"])
+    blocks, omitted = [], []
+    spec = attempt["spec"]
+    for conflict in attempt.get("rebase_conflicts", ()):
+        path = conflict["path"]
+        _pin(attempt, path, files[path])
+    remaining = policy.max_initial_bytes
+    for ref, broad in dict.fromkeys(_references(spec, files)):
+        entry = files[ref.path]
+        text = text_blob(repo, entry)
+        if entry.mode != "160000":
+            _pin(attempt, ref.path, entry)
+        if text is None:
+            kind = {"120000": "symlink", "160000": "gitlink"}.get(entry.mode, "binary")
+            record = dict(path=ref.path, kind=kind, size=entry.size)
+            remaining -= len(encode(record, remaining).encode())
+            omitted.append(record)
+            continue
+        inline = ref.start_line is not None or not broad and entry.size <= policy.max_inline_bytes
+        block = _block(ref, text, inline)
+        if ref.start_line and len(block["text"].encode()) > policy.max_inline_bytes:
+            raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", ref.path)
+        remaining -= len(encode(block, remaining).encode())
+        blocks.append(block)
+    documents = {}
+    for key in ("plan", "prior_review"):
+        if key not in spec:
+            continue
+        path = Path(spec[key])
+        child = Path(run["child_wt"])
+        if path.is_relative_to(child):
+            path = path.relative_to(child)
+        if path.is_absolute() and not path.is_relative_to(repo):
+            if (path.is_symlink() or not path.is_file() or path.resolve().is_relative_to(repo)
+                    or path.resolve().is_relative_to(state.workspace_root)):
+                raise BbxError("context", "INVALID_CONTEXT_SOURCE", str(path))
+            with path.open("rb") as stream:
+                data = stream.read(policy.max_initial_bytes + 1)
+            if len(data) > policy.max_initial_bytes:
+                raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", key)
+            documents[key] = data.decode()
+        else:
+            name = str(path.relative_to(repo) if path.is_absolute() else path)
+            if name not in files or (text := text_blob(repo, files[name])) is None:
+                raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
+            _pin(attempt, name, files[name])
+            documents[key] = text
+    return dict(context=blocks, omitted_non_text=omitted, documents=documents)
+
+
+def supplement(repo, attempt, reads, policy, number, total):
+    if number > policy.max_context_rounds or len(reads) > policy.max_reads_per_round:
+        raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED")
+    base = attempt["base_sha"]
+    files = _edits.entries(repo, base)
+    blocks = []
+    for read in reads:
+        entry = files.get(read.path)
+        if not entry or (text := text_blob(repo, entry)) is None:
+            raise BbxError("context", "CONTEXT_NOT_TEXT", read.path)
+        blocks.append(_block(read, text))
+        _pin(attempt, read.path, entry)
+    limit = min(policy.max_read_bytes_per_round, policy.max_total_read_bytes - total)
+    return encode(dict(base_sha=base, context=blocks), limit)

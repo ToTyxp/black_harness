@@ -1,7 +1,6 @@
 """The WorktreeOccPort implementation and scope of each OCC lock."""
 
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional, Tuple
@@ -16,7 +15,7 @@ from contracts.ports.worktree_contract import (
 from vocab import BbxError, parse_run_id, parse_slice_id
 
 from . import _clones as clones, _journals, _landing, _snapshots, _git as g, _merge, _review, _verify
-from . import _budget, _gc, _delegations, _jj_backend as jj
+from . import _budget, _gc, _delegations
 from . import _lease_state as leases, _records
 from ._leases import LeaseKernel
 from ._rounds import RoundRequest, SliceRounds
@@ -50,7 +49,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         validate_verify_command=None, active_cow_paths=None, config_dir: Path | None = None,
     ):
         self._config_dir = (config_dir or resolve_config_dir()).resolve()
-        self._rounds = SliceRounds(worker_turn, git_fence, worker_events, self.bind_lease, self._config_dir)
+        self._rounds = SliceRounds(worker_turn, worker_events, self.bind_lease, self._config_dir)
         self._active_cow_paths = active_cow_paths
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
@@ -97,7 +96,6 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="batch-init")
         target = _records.child_ref(branch)
         manifest = _manifest(repo, slices, run_id)
-        jj.require_version()
         with _journals.branch_policy(repo, state, target, run_id=run_id):
             _records.require_active_branch(state, target)
             run = state.run(run_id, required=False)
@@ -112,24 +110,11 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                 raise BbxError("batch-init", "RUN_MANIFEST_CONFLICT", run_id)
             elif run["landed"] is None and _records.instance(state, target) != run["instance_id"]:
                 raise BbxError("batch-init", "BRANCH_INSTANCE_MISMATCH", target)
-            if all(item["ready"] for item in run["slices"].values()):
-                return _batch_receipt(state, run)
-
-        def create_worker(sid):
-            item = run["slices"][sid]
-            if item["ready"]:
-                return
-            jj.create_worker(repo, state, run, item, self._fence)
-
-        if len(manifest) == 1:
-            create_worker(next(iter(manifest)))
-        else:
-            with ThreadPoolExecutor(max_workers=len(manifest)) as pool:
-                for future in as_completed(pool.submit(create_worker, sid) for sid in manifest):
-                    future.result()
-        return _batch_receipt(state, state.run(run_id))
+            return _batch_receipt(state, state.run(run_id))
 
     def _init_run(self, repo, state, run_id, target, goal, manifest, *, persist=True):
+        if self._fence:
+            self._fence(repo / ".git")
         if state.run_name_taken(run_id):
             raise BbxError("batch-init", "RUN_ID_CASE_CONFLICT", run_id)
         child_wt, _, base, snapshot = _snapshots.child(repo, state, target)
@@ -158,8 +143,8 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         for sid, value in manifest.items():
             run["slices"][sid] = {
                 "slice_id": sid, "spec": _bind_spec(value, run), "spec_version": 1,
-                "base_sha": base, "head_sha": base, "ready": False,
-                "wt_real": str(jj.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
+                "base_sha": base, "head_sha": base, "ready": True,
+                "wt_real": str(g.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
                 "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
                 "pending_rebase": None, "generation": 1, "attempts_used": 0,
             }
@@ -234,28 +219,17 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             item = item_for(run, slice_id)
             _budget.require_idle(item)
             leases.prepare_manual(run, item)
-            pending = item["pending_recast"]
-            wt = jj.validate_worker_directory(state, run, item)
-            if item["slice_id"] != slice_id:
-                raise BbxError("recast", "WORKER_PATH_DENY", str(wt))
+            require_open(run, item)
+            if item["slice_id"] != slice_id or item["wt_real"] != str(g.worker_path(state, run_id, slice_id)):
+                raise BbxError("recast", "WORKER_PATH_DENY", slice_id)
             base = slice_base(run, item)
-            if not pending:
-                require_open(run, item)
-                archive = str(wt.parent / f".recast-{uuid4().hex}") if wt.exists() else None
-                imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
-                pending = {"archive": archive, "reason": reason, "previous_head_sha": item["head_sha"],
-                           "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
-                try:
-                    jj.inspect_worker(state, run, item, self._fence)
-                except BbxError as exc:
-                    pending["damaged_reason"] = exc.code
-                item["pending_recast"] = pending
-                leases.save_run(state, run)
-            replacement = jj.rebuild(repo, state, run, item, pending, self._fence)
+            imported = g.ref_oid(repo, g.imported_ref(run_id, slice_id))
+            pending = {"archive": None, "reason": reason, "previous_head_sha": item["head_sha"],
+                       "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
             previous = latest(item)
             if previous and previous["state"] == "started":
                 previous.update(state="finished", ok=False, reason="SLICE_RECAST")
-            item.update(pending_recast=None, head_sha=base, session_id=None, **replacement,
+            item.update(pending_recast=None, head_sha=base, session_id=None, generation=item["generation"] + 1,
                         recast_after_round_id=previous["round_id"] if previous else None)
             item.setdefault("recasts", []).append(pending)
             leases.save_run(state, run)

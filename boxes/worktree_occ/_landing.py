@@ -4,10 +4,11 @@ from dataclasses import asdict
 import os
 from pathlib import Path
 
+from contracts.policies.model_policy import get_worker_context_policy
 from contracts.primitives.path_rules import fold
 from vocab import BbxError
 
-from . import _git as g, _lease_state as leases, _records, _verify
+from . import _context_pack, _edits, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import audit, changes, check_tree
 from ._spec import staged_round
 from .hooks.rules import check_changes
@@ -38,24 +39,64 @@ def _path_group(used, paths):
     used.update((key, ("file", path)) for key, path in files.items())
 
 
-def _replay(repo, tip, parent, commit, scope):
+def _text_conflicts(repo, raw, parent, tip, commit, manifest):
+    """Accept only content conflicts at unchanged regular-file paths."""
+    stages = {}
+    for row in raw.split(b"\0")[1:]:
+        if not row:
+            break
+        header, name = row.split(b"\t", 1)
+        mode, oid, stage = header.decode().split()
+        stages.setdefault(os.fsdecode(name), {})[int(stage)] = (mode, oid)
+    trees = [_edits.entries(repo, rev) for rev in (parent, tip, commit)]
+    edits = {item["path"] for item in manifest if item["op"] in ("add", "modify")}
+    conflicts = []
+    for path, rows in stages.items():
+        entries = [tree.get(path) for tree in trees]
+        actual = {i: (e.mode, e.oid) for i, e in enumerate(entries, 1) if e}
+        if (path not in edits or rows != actual or not {2, 3} <= rows.keys()
+                or len({mode for mode, _ in rows.values()}) != 1):
+            raise BbxError("rebase", "REBASE_NON_TEXT_CONFLICT", path)
+        conflict = {"path": path}
+        for side, entry in zip(("base", "target", "candidate"), entries):
+            text = _context_pack.text_blob(repo, entry) if entry else ""
+            if text is None:
+                raise BbxError("rebase", "REBASE_NON_TEXT_CONFLICT", path)
+            conflict[side] = text
+        conflicts.append(conflict)
+    if not conflicts:
+        raise BbxError("rebase", "REBASE_NON_TEXT_CONFLICT", commit)
+    _context_pack.encode(conflicts, get_worker_context_policy().max_initial_bytes)
+    return conflicts
+
+
+def _replay(repo, tip, parent, commit, scope, *, rebase_manifest=None):
     """Replay an audited linear candidate. Only a merge creates a new tree to audit."""
     if tip == parent:
         return commit
-    merged = g.merge_tree(repo, f"--merge-base={parent}", tip, commit, replay=True)
+    options = ("-z",) if rebase_manifest is not None else ()
+    merged = g.merge_tree(repo, *options, f"--merge-base={parent}", tip, commit, replay=True)
     if merged.returncode == 1:
+        if rebase_manifest is not None:
+            conflicts = _text_conflicts(repo, merged.stdout, parent, tip, commit, rebase_manifest)
+            return merged.stdout.partition(b"\0")[0].decode(), conflicts
         raise BbxError("land", "BATCH_CONFLICT", os.fsdecode(merged.stderr).strip() or
                        f"Replay of {commit} conflicts with {tip}")
     if merged.returncode:
         raise BbxError("git", "GIT_FAILED", os.fsdecode(merged.stderr).strip() or "merge-tree",
                        exit_code=merged.returncode)
-    tree = os.fsdecode(merged.stdout).splitlines()[0]
+    tree = os.fsdecode(merged.stdout.partition(b"\0")[0]).splitlines()[0]
+    delta = changes(repo, tip, tree)
+    if not delta:
+        raise BbxError("land", "EMPTY_DELTA", commit)
     try:
-        check_changes(changes(repo, tip, tree), scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs),
+        check_changes(delta, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs),
                       tree_oid=tree)
         check_tree(repo, tree)
     except ValueError as exc:
         raise BbxError("land", "GIT_FENCE_DENY", str(exc)) from exc
+    if rebase_manifest is not None:
+        return tree, []
     raw = g.output(repo, "cat-file", "commit", commit)
     headers, _, message = raw.partition(b"\n\n")
     fields = dict(row.split(b" ", 1) for row in headers.splitlines() if not row.startswith(b" "))
@@ -113,6 +154,7 @@ def _candidate(repo, run, sid, tip):
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
     if recovery := item.get("recovery"):
         read_pins(repo, tip, recovery["read_pins"])
+    read_pins(repo, tip, attempt["dynamic_read_pins"])
     paths = set(audit(repo, run, item, attempt)["touched_paths"])
     scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
     return ref, pinned, item, paths, scope, cmd

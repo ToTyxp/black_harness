@@ -6,10 +6,12 @@ from math import isfinite
 
 from contracts.policies.model_policy import WORKER_REASONING_EFFORTS, resolve_role_turn_policy, validate_role_effort
 from contracts.ports.worktree_contract import SLICE_SPEC_FIELDS, SliceScope, SliceSpec
-from contracts.primitives.path_rules import compile_scope, fold, repo_path, scope_patterns
+from contracts.primitives.batch_edits import parse_batch_edits, parse_context_ref
+from contracts.primitives.path_rules import compile_scope, fold, scope_patterns
 from vocab import HEADS_PREFIX, BbxError, parse_slice_id
 
 from . import _git as g
+from .hooks.rules import check_path
 
 
 def validate_contract(contract):
@@ -30,9 +32,18 @@ def spec_fields(value):
     return {key: item for key, item in value.items() if key in SLICE_SPEC_FIELDS}
 
 
+def _spec_dict(value: SliceSpec):
+    raw = asdict(value)
+    if value.edits:
+        raw["edits"] = list(raw["edits"])
+    else:
+        del raw["edits"]
+    return raw
+
+
 def spec(raw):
     if isinstance(raw, SliceSpec):
-        raw = asdict(raw)
+        raw = _spec_dict(raw)
     if not isinstance(raw, Mapping):
         raise BbxError("spec", "BAD_SLICE_SPEC", "Expected a slice specification object")
     scope = raw.get("scope", {})
@@ -63,7 +74,11 @@ def spec(raw):
         refs = raw.get("context_refs", ())
         if not isinstance(refs, (list, tuple)) or any(not isinstance(path, str) or not path.strip() for path in refs):
             raise ValueError("context_refs must be an array of nonempty strings")
-        normalized["context_refs"] = [repo_path(path) for path in refs]
+        for ref in refs:
+            parse_context_ref(ref)
+        normalized["context_refs"] = list(refs)
+        if "edits" in raw:
+            normalized["edits"] = [asdict(edit) for edit in parse_batch_edits(raw["edits"])]
         return normalized
     except ValueError as exc:
         raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
@@ -146,7 +161,7 @@ def _work_slices(slices, default_verify_cmd, agy_session_dir):
     for raw in slices:
         sid, value = _slice_input(raw)
         if isinstance(value, SliceSpec):
-            value = asdict(value)
+            value = _spec_dict(value)
         if isinstance(value, Mapping):
             value = dict(value)
             for key, default in (("verify_cmd", default_verify_cmd), ("agy_session_dir", agy_session_dir)):
@@ -179,6 +194,10 @@ def _bind_spec(value, run):
     protected = list(dict.fromkeys([*scope["protected"], *contract["protect"]]))
     try:
         value["scope"] = {**scope, "protected": scope_patterns(protected)}
+        for edit in value.get("edits", ()):
+            check_path(edit["path"], value["scope"])
+            if edit["from_path"]:
+                check_path(edit["from_path"], value["scope"])
     except ValueError as exc:
         raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
     return value

@@ -1,0 +1,187 @@
+"""Frozen context, read-set isolation and per-turn lease authority."""
+
+from dataclasses import replace
+from pathlib import Path
+import stat
+from unittest.mock import patch
+
+from boxes.worktree_occ import WorktreeOccEngine, _context_pack, _worker
+from contracts.policies.model_policy import get_worker_context_policy
+from contracts.ports.worktree_contract import BranchContract
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
+from contracts.primitives.batch_edits import BatchEdit, ContextRead
+from tests._support.lease import LeaseKernelBase, spec
+from tests.contracts._occ_test_base import commit_paths, parsed_prompt
+
+
+class ContextExam(LeaseKernelBase):
+    def bind(self, request, turn):
+        key = request.budget.attempt_id
+        self.assertEqual(self.engine.worker_request_id(request), "context")
+        row, = self.engine.open_leases(self.repo, "delivery")
+        self.assertIsNone(row.turn_id)
+        self.assertEqual(row.lease_id, request.lease_id)
+        request.on_pool_binding(PoolBinding("pool", "thread", turn, request.lease_id, request.generation))
+        request.confirm_start(key)
+        return dict(pool_instance_id="pool", session_id="thread", turn_id=turn, started_attempt_ids=(key,))
+
+    def test_initial_context_uses_only_frozen_tree_and_explicit_documents(self):
+        (self.child / "AGENTS.md").write_text("style\n")
+        (self.child / "src/code.py").write_text("def add(a, b):\n    return a + b\n")
+        (self.child / "src/binary").write_bytes(b"\xff")
+        (self.child / "src/link").symlink_to("code.py")
+        commit_paths(self.child, "Sources", "AGENTS.md", "src")
+        plan = self.root / "plan.md"
+        plan.write_text("objective")
+        calls = []
+
+        def worker(request):
+            calls.append(request)
+            return self.edit_worker(request)
+
+        self.engine = WorktreeOccEngine(worker)
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(plan=str(plan)))
+        ticket, = self.submit("context", dict(spec("one"),
+                                              context_refs=["src/*", "src/code.py:2-2"])).tickets
+        (self.child / "src/code.py").write_text("drift")
+        self.assertTrue(self.job(ticket.lease_id)["ok"])
+        request, = calls
+        self.assertEqual(request.sandbox, "readonly")
+        cwd = Path(request.cwd)
+        self.assertEqual(cwd, self.repo_state.workspace_root / ".worker-cwd")
+        self.assertEqual(stat.S_IMODE(cwd.stat().st_mode), 0o700)
+        self.assertFalse(any(cwd.iterdir()))
+        payload = parsed_prompt(request)
+        self.assertEqual(payload["documents"]["plan"], "objective")
+        agents, outline, protected, lines = payload["context"]
+        self.assertEqual(protected["path"], "src/protected.txt")
+        self.assertEqual(agents["text"], "1: style\n")
+        self.assertEqual(outline["symbols"], [dict(name="add", start_line=1, end_line=2)])
+        self.assertEqual(lines["text"], "2:     return a + b\n")
+        self.assertEqual({item["kind"] for item in payload["omitted_non_text"]}, {"binary", "symlink"})
+        commit_paths(self.child, "Drift", "src/code.py")
+        self.assertEqual(self.wait(ticket.lease_id)["reason"], "API_PIN_DRIFT")
+
+    def test_same_session_read_pins_are_rechecked_after_join_verification(self):
+        calls = []
+
+        def worker(request):
+            calls.append(request)
+            binding = self.bind(request, str(len(calls)))
+            if len(calls) == 1:
+                return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead("base.txt", 1, 1),),
+                                  **binding)
+            return TurnResult(True, 0, worker_state="completed", edits=(BatchEdit("create", "src/one.txt", new="x"),),
+                              **binding)
+
+        self.engine = WorktreeOccEngine(worker)
+        original = spec("one", pins=["src/protected.txt"])
+        ticket, = self.submit("context", original).tickets
+        result = self.job(ticket.lease_id)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([r.budget.attempt_id for r in calls], [ticket.attempt_id, ticket.attempt_id + ":ctx1"])
+        self.assertEqual(calls[1].session_id, "thread")
+        self.assertEqual(parsed_prompt(calls[1])["context"][0]["text"], "1: base\n")
+        item = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        self.assertEqual(item["attempts_used"], 1)
+        self.assertEqual(item["lease"]["turn_id"], "2")
+        self.assertEqual([p["path"] for p in item["lease"]["read_pins"]], ["src/protected.txt"])
+        self.assertEqual([p["path"] for p in result["dynamic_read_pins"]], ["base.txt"])
+        self.assertEqual(self.submit("context", original).tickets, (ticket,))
+
+        def drift(*args):
+            (self.child / "base.txt").write_text("drift\n")
+            commit_paths(self.child, "Change pinned dependency", "base.txt")
+            return 0
+
+        with self.verifier(side_effect=drift):
+            receipt = self.wait(ticket.lease_id)
+        self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
+        self.assertFalse((self.child / "src/one.txt").exists())
+
+    def test_abort_requires_stopped_evidence_for_each_context_turn(self):
+        def worker(request):
+            binding = self.bind(request, "second" if request.session_id else "first")
+            if request.session_id:
+                raise KeyboardInterrupt
+            return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead("base.txt", 1, 1),), **binding)
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.submit("context", spec("one")).tickets
+        with self.assertRaises(KeyboardInterrupt):
+            self.job(ticket.lease_id)
+        keys = []
+
+        def confirm(binding):
+            keys.append(binding["attempt_id"])
+            return StopConfirmation(True, "stopped", "pool", "thread", binding["turn_id"])
+
+        self.assertFalse(self.abort(ticket.lease_id, lambda row: confirm(dict(row, turn_id="second")))["ok"])
+        keys.clear()
+        self.assertTrue(self.abort(ticket.lease_id, confirm)["ok"])
+        self.assertEqual(keys, [ticket.attempt_id + ":ctx1", ticket.attempt_id])
+
+    def test_budgets_escalate_without_an_extra_authorization(self):
+        def worker(request):
+            binding = self.bind(request, request.budget.attempt_id)
+            return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead("base.txt", 1, 1),), **binding)
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.submit("context", spec("one")).tickets
+        with patch.object(_worker, "get_worker_context_policy",
+                          return_value=replace(get_worker_context_policy(), max_context_rounds=1)):
+            row = self.job(ticket.lease_id)
+        self.assertEqual(row["reason"], "CONTEXT_ROUNDS_EXCEEDED")
+        self.assertEqual(len(row["attempt_states"]), 2)
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
+
+    def test_missing_live_binding_cannot_authorize_a_context_round(self):
+        def worker(request):
+            return TurnResult(True, 0, worker_state="need_context", session_id="unbound",
+                              reads=(ContextRead("base.txt", 1, 1),))
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.submit("context", spec("one")).tickets
+        result = self.job(ticket.lease_id)
+        self.assertTrue(result["turn"]["start_unknown"])
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "UNKNOWN")
+        self.assertEqual(list(result["attempt_states"]), [ticket.attempt_id])
+
+    def test_read_count_and_byte_limits_precede_dispatch(self):
+        policy = get_worker_context_policy()
+        attempt = {"base_sha": self.base, "dynamic_read_pins": []}
+        reads = (ContextRead("base.txt", 1, 1),)
+        for batch, limits, total in (
+            (reads * (policy.max_reads_per_round + 1), policy, 0),
+            (reads, replace(policy, max_read_bytes_per_round=1), 0),
+            (reads, policy, policy.max_total_read_bytes - 1),
+        ):
+            self.check_error("CONTEXT_ROUNDS_EXCEEDED", _context_pack.supplement,
+                             self.repo, attempt, batch, limits, 1, total)
+
+    def test_unstarted_child_does_not_refund_the_parent_turn(self):
+        def worker(request):
+            if request.session_id:
+                raise KeyboardInterrupt
+            return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead("base.txt", 1, 1),),
+                              **self.bind(request, "parent"))
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.submit("context", spec("one")).tickets
+        with self.assertRaises(KeyboardInterrupt):
+            self.job(ticket.lease_id)
+        child = AttemptIdentity(ticket.request_id, ticket.attempt_id + ":ctx1", ticket.lease_id, ticket.generation)
+        unstarted = StopConfirmation(True, "not_started", "pool", unstarted=child)
+        self.assertFalse(self.abort(ticket.lease_id, lambda _: unstarted)["ok"])
+
+        def confirm(binding):
+            if binding["attempt_id"] == child.attempt_id:
+                self.assertIsNone(binding["turn_id"])
+                return unstarted
+            return StopConfirmation(True, "stopped", "pool", "thread", "parent")
+
+        self.assertTrue(self.abort(ticket.lease_id, confirm)["ok"])
+        item = self.repo_state.run(ticket.run_id)["slices"]["one"]
+        self.assertEqual(item["attempts_used"], 1)
+        self.assertEqual(item["rounds"][0]["attempt_states"],
+                         {ticket.attempt_id: "started", child.attempt_id: "unused"})

@@ -3,13 +3,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import (
-    WorktreeOccEngine, _budget, _candidate_tree, _landing, _git, _jj_backend, _lease_state, _state,
+    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _landing, _git, _lease_state, _state,
 )
 from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import (
@@ -22,8 +23,7 @@ from vocab import BbxError
 
 
 class LeaseAdmissionExam(LeaseKernelBase):
-    @patch.object(_jj_backend, "require_version")
-    def test_large_delegations_keep_independent_scope_limits(self, _version):
+    def test_large_delegations_keep_independent_scope_limits(self):
         paths = []
         for deputy in ("a", "b"):
             allowed = [f"{deputy}/{i}" for i in range(600)]
@@ -35,8 +35,7 @@ class LeaseAdmissionExam(LeaseKernelBase):
         self.submit("free", spec("free"))
         self.check_error("SCOPE_CONFLICT", self.submit, "busy", spec("busy", "b/599"))
 
-    @patch.object(_jj_backend, "require_version")
-    def test_scope_limits_apply_per_lease_in_either_batch_order(self, _version):
+    def test_scope_limits_apply_per_lease_in_either_batch_order(self):
         for order in (("a", "b", "c"), ("c", "b", "a")):
             with self.subTest(order=order):
                 slices = []
@@ -56,29 +55,27 @@ class LeaseAdmissionExam(LeaseKernelBase):
 
     def test_disjoint_leaf_globs_and_wal_replay_validate_the_entire_batch(self):
         slices = (spec("one", "tests/*_a.py"), spec("two", "tests/*_b.py"))
-        with patch.object(_jj_backend, "require_version"):
-            result = self.submit("same", *slices)
-            self.assertEqual(self.submit("same", *slices), replace(result, replayed=True))
-            binding = self.engine.resolve_child_worktree(self.repo, "delivery")
-            self.assertEqual(binding.active_worker_scopes, (("tests/*_a.py",), ("tests/*_b.py",)))
-            self.check_error("SCOPE_CONFLICT", self.submit, "conflict", spec("file", "tests/??_b.py"))
-            state = self.repo_state
-            run = state.run(result.run_id)
-            tickets = run["request"]["receipt"]["tickets"]
-            second = tickets.pop()
-            state.save_run(run)
-            self.check_error("INVALID_JOB_RECEIPT", self.submit, "same", *slices)
-            tickets.append(second)
-            tickets[1]["binding"]["generation"] = 0
-            state.save_run(run)
-            self.check_error("INVALID_JOB_RECEIPT", self.submit, "same", *slices)
-            tickets[1] = tickets[0]
-            state.save_run(run)
-            self.check_error("INVALID_JOB_RECEIPT", self.submit, "same", *slices)
+        result = self.submit("same", *slices)
+        self.assertEqual(self.submit("same", *slices), replace(result, replayed=True))
+        binding = self.engine.resolve_child_worktree(self.repo, "delivery")
+        self.assertEqual(binding.active_worker_scopes, (("tests/*_a.py",), ("tests/*_b.py",)))
+        self.check_error("SCOPE_CONFLICT", self.submit, "conflict", spec("file", "tests/??_b.py"))
+        state = self.repo_state
+        run = state.run(result.run_id)
+        tickets = run["request"]["receipt"]["tickets"]
+        second = tickets.pop()
+        state.save_run(run)
+        self.check_error("INVALID_JOB_RECEIPT", self.submit, "same", *slices)
+        tickets.append(second)
+        tickets[1]["binding"]["generation"] = 0
+        state.save_run(run)
+        self.check_error("INVALID_JOB_RECEIPT", self.submit, "same", *slices)
+        tickets[1] = tickets[0]
+        state.save_run(run)
+        self.check_error("INVALID_JOB_RECEIPT", self.submit, "same", *slices)
 
     def test_worker_scope_projection_tracks_unknown_and_publication_leases_until_release(self):
-        with patch.object(_jj_backend, "require_version"):
-            result = self.submit("publication", spec("one"))
+        result = self.submit("publication", spec("one"))
         state = self.repo_state
         run = state.run(result.run_id)
 
@@ -116,14 +113,15 @@ class LeaseAdmissionExam(LeaseKernelBase):
         batch = self.submit("batch", spec("one"), spec("two"))
         first, second = [t.lease_id for t in batch.tickets]
         with patch.object(_candidate_tree, "export", wraps=_candidate_tree.export) as export:
-            with self.verifier(side_effect=AssertionError("host verifies")):
+            with self.verifier(side_effect=self.verify_output) as local:
                 for key in (first, second):
                     self.job(key)
                     self.check_error("LEASE_MISMATCH", self.job, key)
+            self.assertEqual(local.call_count, 2)
             self.engine = WorktreeOccEngine(self.unexpected_worker)
             state = self.repo_state
             run = state.run(batch.run_id)
-            (Path(run["slices"]["one"]["wt_real"]) / "src/one.txt").write_text("draft changed")
+            self.assertFalse(Path(run["slices"]["one"]["wt_real"]).exists())
             self.assertEqual(self.wait(first)["state"], "ABSORBED")
             self.assertEqual((self.child / "src/one.txt").read_text(), "one\n")
 
@@ -158,9 +156,10 @@ class LeaseAdmissionExam(LeaseKernelBase):
         (self.child / "base.txt").write_text("drift")
         self.check_error("DIRTY_WORKTREE", self.wait, key)
         commit_paths(self.child, "Pin changed", "base.txt")
-        self.check_error("API_PIN_DRIFT", self.wait, key)
+        drift = self.wait(key)
+        self.assertEqual((drift["state"], drift["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
         self.assertFalse((self.child / "src/one.txt").exists())
-        self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
     def test_tip_race_and_pending_publication_recover_without_export(self):
         ticket, = self.submit("race", spec("one")).tickets
@@ -374,16 +373,14 @@ class LeaseAdmissionExam(LeaseKernelBase):
         self.check_error("LEASE_MISMATCH", self.abort, ticket.lease_id, lambda _: StopConfirmation(True))
 
     def test_wait_reports_lost_submitter_without_claim_grace_period(self):
-        with patch.object(_jj_backend, "require_version"):
-            ticket, = self.submit("handoff", spec("one")).tickets
+        ticket, = self.submit("handoff", spec("one")).tickets
         with (patch.object(os, "kill", side_effect=ProcessLookupError),
               patch("boxes.worktree_occ._leases.sleep", side_effect=AssertionError("unexpected grace period"))):
             result = self.engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=5)
         self.assertEqual((result["state"], result["detail"]), ("UNKNOWN", "JOB_HOST_LOST"))
 
     def test_wait_distinguishes_expired_handoff_from_lost_claimed_host(self):
-        with patch.object(_jj_backend, "require_version"):
-            ticket, = self.submit("lost", spec("one")).tickets
+        ticket, = self.submit("lost", spec("one")).tickets
         key = ticket.lease_id
 
         def wait(timeout):
@@ -396,7 +393,7 @@ class LeaseAdmissionExam(LeaseKernelBase):
 
         with patch.object(os, "kill", side_effect=ProcessLookupError):
             self.assertEqual(wait(0.01)["detail"], "JOB_HOST_LOST")
-            with patch.object(_jj_backend, "create_worker", side_effect=lost_host):
+            with patch.object(self.engine._rounds, "run", side_effect=lost_host):
                 self.check_error("INTERRUPTED", self.job, key)
         self.assertEqual(self.wait(key)["state"], "UNKNOWN")
 
@@ -475,18 +472,16 @@ class DelegatedLeaseExam(LeaseKernelBase):
         self.check_error("RUN_NOT_FOUND", self.engine.land_batch, self.repo, run_id)
         self.assertEqual(self.wait()["pending"], [])
         request = dict(branch="delivery", request_id="side", run_id=run_id, slices=[spec("side", "side")])
-        with patch.object(_jj_backend, "require_version"):
-            ticket, = self.engine.submit(self.repo, **request).tickets
-            self.engine.abort_delegation(self.repo, branch=self.branch)
+        ticket, = self.engine.submit(self.repo, **request).tickets
+        self.engine.abort_delegation(self.repo, branch=self.branch)
         self.engine.gc(self.repo, apply=True)
         held, = self.engine.open_leases(self.repo, "delivery")
         self.assertEqual(held.lease_id, ticket.lease_id)
         self.assertEqual(self.engine.status(self.repo)["total_runs"], 1)
 
     def failed_workspace(self):
-        with patch.object(_jj_backend, "require_version"):
-            ticket, = self.dispatch("workspace", spec("one")).tickets
-        with patch.object(_jj_backend, "create_worker", side_effect=BbxError("worktree", "CREATE_FAILED")):
+        ticket, = self.dispatch("workspace", spec("one")).tickets
+        with patch.object(self.engine._rounds, "run", side_effect=BbxError("worktree", "CREATE_FAILED")):
             self.check_error("CREATE_FAILED", self.job, ticket.lease_id)
         return ticket
 
@@ -517,33 +512,31 @@ class DelegatedLeaseExam(LeaseKernelBase):
         self.assertNotIn("reported", self.repo_state.run(old.run_id)["slices"]["one"])
 
     def test_admission_shrink_and_late_job_fences(self):
-        with patch.object(_jj_backend, "require_version"):
-            self.check_error("SCOPE_CONFLICT", self.submit, "parent", spec("one"))
-            self.check_error("OUTSIDE_DELEGATION_SCOPE", self.dispatch, "escape", spec("one", "**"))
-            ticket, = self.dispatch("child", spec("one")).tickets
-            self.check_error("OUTSIDE_DELEGATION_SCOPE", self.engine.update_spec, self.repo, ticket.run_id,
-                             "one", patch={"scope": {"allowed": ["docs/**"]}})
-            self.check_error("SCOPE_SHRINK_DENIED", self.engine.shrink_delegation, self.repo,
-                             branch=self.branch, allow=["src/two.txt"])
-            self.engine.shrink_delegation(self.repo, branch=self.branch, allow=["src/one.txt"])
-            self.submit("released", spec("two"))
-            self.check_error("SCOPE_CONFLICT", self.engine.open_delegation, self.repo, branch="delivery",
-                             deputy_id="two", allow=["src/two.txt"], goal="Two", gate=DEFAULT_VERIFY_CMD)
-            self.assertEqual(self.engine.open_leases(self.repo, self.branch)[0].lease_id, ticket.lease_id)
-            result = self.engine.escalate_delegation(self.repo, branch=self.branch)
-            self.assertEqual(result["state"], "ESCALATED")
-            self.assertIsNone(result["frozen_draft_sha"])
-            self.check_error("DELEGATION_REVOKED", self.job, ticket.lease_id)
-            self.check_error("DELEGATION_REVOKED", self.dispatch, "child", spec("one"))
-            self.check_error("DELEGATION_REVOKED", self.engine.bind_lease, self.repo,
-                             PoolBinding("pool", "thread", "turn", ticket.lease_id, 1))
-            self.check_error("DELEGATION_REVOKED", self.engine.land_batch, self.repo, ticket.run_id)
-            self.submit("returned", spec("one"))
+        self.check_error("SCOPE_CONFLICT", self.submit, "parent", spec("one"))
+        self.check_error("OUTSIDE_DELEGATION_SCOPE", self.dispatch, "escape", spec("one", "**"))
+        ticket, = self.dispatch("child", spec("one")).tickets
+        self.check_error("OUTSIDE_DELEGATION_SCOPE", self.engine.update_spec, self.repo, ticket.run_id,
+                         "one", patch={"scope": {"allowed": ["docs/**"]}})
+        self.check_error("SCOPE_SHRINK_DENIED", self.engine.shrink_delegation, self.repo,
+                         branch=self.branch, allow=["src/two.txt"])
+        self.engine.shrink_delegation(self.repo, branch=self.branch, allow=["src/one.txt"])
+        self.submit("released", spec("two"))
+        self.check_error("SCOPE_CONFLICT", self.engine.open_delegation, self.repo, branch="delivery",
+                         deputy_id="two", allow=["src/two.txt"], goal="Two", gate=DEFAULT_VERIFY_CMD)
+        self.assertEqual(self.engine.open_leases(self.repo, self.branch)[0].lease_id, ticket.lease_id)
+        result = self.engine.escalate_delegation(self.repo, branch=self.branch)
+        self.assertEqual(result["state"], "ESCALATED")
+        self.assertIsNone(result["frozen_draft_sha"])
+        self.check_error("DELEGATION_REVOKED", self.job, ticket.lease_id)
+        self.check_error("DELEGATION_REVOKED", self.dispatch, "child", spec("one"))
+        self.check_error("DELEGATION_REVOKED", self.engine.bind_lease, self.repo,
+                         PoolBinding("pool", "thread", "turn", ticket.lease_id, 1))
+        self.check_error("DELEGATION_REVOKED", self.engine.land_batch, self.repo, ticket.run_id)
+        self.submit("returned", spec("one"))
 
     def test_shared_exit_keeps_parent_scope_until_stop_confirmed_outside_locks(self):
-        with patch.object(_jj_backend, "require_version"):
-            parent, = self.submit("parent", spec("side", "side")).tickets
-            ticket, = self.dispatch("child", spec("one")).tickets
+        parent, = self.submit("parent", spec("side", "side")).tickets
+        ticket, = self.dispatch("child", spec("one")).tickets
         for row in (parent, ticket):
             self.engine.bind_lease(self.repo, PoolBinding("pool", row.slice_id, "turn", row.lease_id, 1))
         state = self.repo_state
@@ -585,8 +578,7 @@ class DelegatedLeaseExam(LeaseKernelBase):
         self.assertEqual(_git.head(self.engine.resolve_child_worktree(self.repo, self.branch).child_wt), self.base)
 
     def test_wrong_delegation_generation_cannot_use_a_valid_slice_ticket(self):
-        with patch.object(_jj_backend, "require_version"):
-            ticket, = self.dispatch("worker", spec("one")).tickets
+        ticket, = self.dispatch("worker", spec("one")).tickets
         state = self.repo_state
         run = state.run(ticket.run_id)
         run["delegation_generation"] += 1
@@ -632,9 +624,6 @@ class DelegatedLeaseExam(LeaseKernelBase):
 class LeaseAuthorityExam(LeaseKernelBase):
     def setUp(self):
         super().setUp()
-        self.enterContext(patch.object(_jj_backend, "require_version"))
-        self.enterContext(patch.object(_jj_backend, "_create_workspace", return_value={}))
-        self.enterContext(patch.object(_jj_backend, "inspect_worker_binding", return_value=(self.repo, self.root)))
         self.worker = Mock()
         self.config = self.root / "config"
         self.engine = WorktreeOccEngine(self.worker, config_dir=self.config / "nested" / "..")
@@ -728,7 +717,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.check_error("LEASE_MISMATCH", self.job, key)
 
         ticket, = self.submit("workspace", spec("one")).tickets
-        with patch.object(_jj_backend, "create_worker", side_effect=BbxError("worktree", "CREATE_FAILED")):
+        with patch.object(self.engine._rounds, "run", side_effect=BbxError("worktree", "CREATE_FAILED")):
             fail(ticket, "CREATE_FAILED")
         contract = BranchContract(deadline_ts=_budget.time() + 60)
         self.engine.branch_configure(self.repo, "delivery", contract)
@@ -749,7 +738,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
                 self.assertEqual(self.abort(key)["state"], "UNKNOWN")
             raise KeyboardInterrupt
 
-        with (patch.object(_jj_backend, "create_worker", side_effect=before_workspace),
+        with (patch.object(self.engine._rounds, "run", side_effect=before_workspace),
               self.assertRaises(KeyboardInterrupt)):
             self.job(key)
         with patch.object(os, "kill", side_effect=ProcessLookupError):
@@ -787,7 +776,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.assertEqual(self.abort(key)["state"], "UNKNOWN")
             raise KeyboardInterrupt
 
-        with patch.object(_jj_backend, "inspect_worker", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(_context_pack, "initial", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             self.engine.run_slice(self.repo, run_id, "one", continue_turn=True)
         item = self.snapshot["slices"]["one"]
         key = item["lease"]["lease_id"]
@@ -818,7 +807,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.assertEqual(self.abort(key)["state"], "UNKNOWN")
             raise KeyboardInterrupt
 
-        with patch.object(_jj_backend, "inspect_worker", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch.object(_context_pack, "initial", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             self.engine.run_slice(self.repo, "batch", "one")
         # Restore the durable round as left by a host killed before cleanup.
         state.save_run(self.snapshot)
@@ -916,7 +905,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual((lease.state, lease.turn_id), ("UNKNOWN", "second"))
         stale = StopConfirmation(True, "stopped", "pool", "thread", "first")
         self.assertFalse(self.abort(key, lambda _: stale)["ok"])
-        self.assertTrue(self.abort(key, lambda _: replace(stale, turn_id="second"))["ok"])
+        self.assertTrue(self.abort(key, lambda binding: replace(stale, turn_id=binding["turn_id"]))["ok"])
 
     def test_early_abort_accepts_only_the_authorized_retry_binding(self):
         def worker(request):
@@ -941,7 +930,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.check_error("LEASE_MISMATCH", self.job, key)
         stale = StopConfirmation(True, "stopped", "pool", "thread", "first")
         self.assertFalse(self.abort(key, lambda _: stale)["ok"])
-        self.assertTrue(self.abort(key, lambda _: replace(stale, turn_id="second"))["ok"])
+        self.assertTrue(self.abort(key, lambda binding: replace(stale, turn_id=binding["turn_id"]))["ok"])
 
     def test_disconnect_after_confirmed_start_keeps_both_kinds_of_lease(self):
         def disconnected(request):
@@ -1044,8 +1033,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
 
     def test_escalated_candidate_reverifies_under_new_lease_with_absorbed_sibling(self):
         def worker(request):
-            self.edit(request)
-            return complete(request, worker_state="blocked")
+            return complete(request)
 
         one, two = self.submit("recover", spec("one"), {**spec("two"), "verify_cmd": "exit 1"}).tickets
         run_id = one.run_id
@@ -1056,7 +1044,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
         original = self.job(two.lease_id)
         self.assertEqual(self.wait(two.lease_id)["state"], "ESCALATED")
         self.engine = WorktreeOccEngine(self.unexpected_worker)
-        self.check_error("NO_COMPLETED_CANDIDATE", self.engine.reverify_slice, self.repo, run_id, "two")
+        self.assertFalse(self.engine.reverify_slice(self.repo, run_id, "two")["ok"])
         self.engine.update_spec(self.repo, run_id, "two", patch={"verify_cmd": DEFAULT_VERIFY_CMD})
         other, = self.submit("other", spec("two")).tickets
         self.check_error("SCOPE_CONFLICT", self.engine.reverify_slice, self.repo, run_id, "two")
@@ -1077,13 +1065,12 @@ class LeaseRecoveryExam(LeaseKernelBase):
         def worker(request):
             if request.session_id:
                 self.assertEqual(request.session_id, "original")
-                self.assertEqual((Path(request.cwd) / "base.txt").read_text(), "target\n")
-                self.assertIn("+candidate", (Path(request.cwd) / ".task-tmp/prior-slice.patch").read_text())
+                conflict, = json.loads(request.prompt)["rebase_conflicts"]
+                self.assertEqual((conflict["target"], conflict["candidate"]), ("target\n", "candidate\n"))
                 content = b"resolved\n"
             else:
                 content = b"candidate\n"
-            self.write_content(request, "base.txt", content)
-            return complete(request, "base.txt", session_id="original")
+            return complete(request, "base.txt", session_id="original", contents={"base.txt": content.decode()})
 
         self.engine = WorktreeOccEngine(worker)
         ticket, = self.submit("conflict", spec("one", "base.txt")).tickets

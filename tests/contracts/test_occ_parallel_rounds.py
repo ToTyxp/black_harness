@@ -24,7 +24,7 @@ class OccParallelRoundsExam(OccTestBase):
         def worker(request):
             payload = parsed_prompt(request)
             sid = payload["slice_id"]
-            self.assertEqual(request.sandbox, "worktree")
+            self.assertEqual(request.sandbox, "readonly")
             self.assertEqual(request.instructions, WORKER_HARNESS_INSTRUCTIONS)
             if sid == "one":
                 self.assertEqual((request.model, request.effort), ("custom-worker-model", "high"))
@@ -33,7 +33,6 @@ class OccParallelRoundsExam(OccTestBase):
                 self.assertEqual((request.model, request.effort), (defaults.model, defaults.effort))
             self.assertEqual(payload["context_refs"], ["base.txt"])
             barrier.wait()
-            self.edit(request)
             return complete(request)
 
         engine = WorktreeOccEngine(worker, git_fence=fenced.append)
@@ -55,7 +54,7 @@ class OccParallelRoundsExam(OccTestBase):
             self.assertTrue(result["staged"], result)
             self.assertEqual(command(self.repo, "rev-parse", result["staged_ref"]).stdout.strip(),
                              result["staged_oid"])
-            self.assertTrue(any(path.name == ".git" and path.parent.name == "branch_jj" for path in fenced))
+            self.assertEqual(fenced, [self.repo / ".git"])
         state_root = self.repo / ".git" / "bbx"
         state = self.repo_state
         for lock in (".policy.lock", state.lock_path("batch"), state.lock_path("batch", "one"),
@@ -78,7 +77,7 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(command(self.repo, "status", "--porcelain").stdout, "")
         self.assertFalse(child.exists())
         self.assertEqual(merged, engine.merge_main(self.repo, "feat/delivery", landed["landed_oid"]))
-        self.assertEqual(len(engine.gc(self.repo, apply=True)["removed_clones"]), 2)
+        self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [])
 
     def test_parallel_jobs_isolate_worker_failure_and_reject_incomplete_batch(self):
         siblings = Barrier(2, timeout=12)
@@ -111,8 +110,7 @@ class OccParallelRoundsExam(OccTestBase):
         calls = []
 
         def worker(request):
-            self.edit(request)
-            calls.append(_git.head(request.cwd))
+            calls.append(json.loads(request.prompt)["base_sha"])
             return complete(request)
 
         engine = WorktreeOccEngine(worker)

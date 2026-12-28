@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _snapshots, _git, _jj_backend, _lease_state, _merge, _records
+from boxes.worktree_occ import WorktreeOccEngine, _snapshots, _git, _lease_state, _merge, _records
 from boxes.worktree_occ._state import file_lock, write_json
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -153,7 +153,8 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_clones"], [])
         self.engine.merge_main(self.repo, "plan", verified, cleanup=True)
         self.assertEqual(self.engine.merge_branch(self.repo, "plan--one", verified), receipt)
-        self.assertIn(str(worker), self.engine.gc(self.repo, apply=True)["removed_clones"])
+        self.assertFalse(worker.exists())
+        self.assertEqual(self.engine.gc(self.repo, apply=True)["removed_clones"], [])
 
     def test_trunk_skip_and_derived_incremental_require_semantic_review(self):
         child = self.add_child("plan--one")
@@ -775,8 +776,7 @@ class DelegationExam(OccTestBase):
     def submit_worker(self, branch, scope):
         spec = {"slice_id": "work", "intent": "Write one file", "scope": {"allowed": [scope]},
                 "verify_cmd": self.contract.gate}
-        with patch.object(_jj_backend, "require_version"):
-            ticket, = self.engine.submit(self.repo, branch=branch, request_id="worker", slices=[spec]).tickets
+        ticket, = self.engine.submit(self.repo, branch=branch, request_id="worker", slices=[spec]).tickets
         return ticket
 
     def test_open_binds_protection_budget_and_scope_and_forbids_reconfiguration(self):
@@ -832,14 +832,13 @@ class DelegationExam(OccTestBase):
         self.engine.branch_configure(self.repo, "plan", replace(self.contract, protect=patterns))
         spec = {"slice_id": "work", "intent": "Write", "verify_cmd": self.contract.gate,
                 "scope": {"allowed": ["src/**"], "protected": [f"extra/{i}" for i in range(600)]}}
-        with patch.object(_jj_backend, "require_version"):
-            with self.assertRaises(BbxError) as denied:
-                self.engine.submit(self.repo, branch="plan", request_id="worker", slices=[spec])
-            self.assertEqual(denied.exception.code, "BAD_SLICE_SPEC")
-            self.assertFalse(self.engine.open_leases(self.repo, "plan"))
-            spec["scope"]["protected"] = list(patterns)
-            result = self.engine.submit(self.repo, branch="plan", request_id="worker", slices=[spec])
-            self.assertEqual(len(result.tickets), 1)
+        with self.assertRaises(BbxError) as denied:
+            self.engine.submit(self.repo, branch="plan", request_id="worker", slices=[spec])
+        self.assertEqual(denied.exception.code, "BAD_SLICE_SPEC")
+        self.assertFalse(self.engine.open_leases(self.repo, "plan"))
+        spec["scope"]["protected"] = list(patterns)
+        result = self.engine.submit(self.repo, branch="plan", request_id="worker", slices=[spec])
+        self.assertEqual(len(result.tickets), 1)
 
     def test_oversized_protection_union_never_publishes_a_pending_delegation(self):
         patterns = tuple(f"protected/{index}" for index in range(1024))

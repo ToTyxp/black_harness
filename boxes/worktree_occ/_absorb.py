@@ -43,14 +43,23 @@ def _validate(repo, state, run, item, row):
     checkout = _snapshots.registered_child(repo, state, target)
     if not checkout or str(checkout) != run["child_wt"]:
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
-    _snapshots.read_pins(repo, tip, row["read_pins"])
+    try:
+        _snapshots.read_pins(repo, tip, [*row["read_pins"], *attempt["dynamic_read_pins"]])
+    except BbxError as exc:
+        if exc.code != "API_PIN_DRIFT":
+            raise
+        leases.transition(row, "ESCALATED", exc.code)
+        item["reported"] = True
+        leases.save_run(state, run)
+        return None
     return tip, snapshot.contract.protect
 
 
 def _finish(repo, state, run, row, prepared):
     leases.transition(row, "ABSORBED")
     _landing._finish_landing(repo, state, run, prepared)
-    return {"ok": True, **row, "landed_oid": prepared["landed_oid"], "verify": prepared["verify"]}
+    return {"ok": True, **row, "landed_oid": prepared["landed_oid"],
+            "verify": prepared["verify"], "join_verify": prepared["verify"]}
 
 
 def _recover_landing(repo, state, run, row):
@@ -74,7 +83,10 @@ def _absorb(repo, state, lease):
             raise BbxError("lease", "LEASE_MISMATCH", sid)
         if run["pending_landing"] and (completed := _recover_landing(repo, state, run, row)):
             return completed
-        tip, protect = _validate(repo, state, run, item, row)
+        validation = _validate(repo, state, run, item, row)
+        if validation is None:
+            return {"ok": False, **row, "reason": row["detail"]}
+        tip, protect = validation
         g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
 
     attempt = latest(item)
@@ -91,7 +103,10 @@ def _absorb(repo, state, lease):
         if (draft != expected or current["pending_landing"] or current["partial_landed"] != run["partial_landed"]
                 or current["target_ref"] != run["target_ref"] or current["landed"]):
             raise BbxError("lease", "LEASE_MISMATCH", sid)
-        if _validate(repo, state, current, draft, owned) != (tip, protect):
+        checked = _validate(repo, state, current, draft, owned)
+        if checked is None:
+            return current, draft, owned
+        if checked != (tip, protect):
             raise BbxError("lease", "BRANCH_CAS_FAILED", run["target_ref"])
         if g.ref_oid(repo, ref) != source:
             raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
@@ -100,10 +115,12 @@ def _absorb(repo, state, lease):
     try:
         merged = _landing._replay(repo, tip, run["base_sha"], source, attempt["spec"]["scope"])
     except BbxError as exc:
-        if exc.code != "BATCH_CONFLICT":
+        if exc.code not in ("BATCH_CONFLICT", "EMPTY_DELTA"):
             raise
         with state.slice_transaction(run_id, sid):
             current, draft, owned = recheck()
+            if owned["state"] == "ESCALATED":
+                return {"ok": False, **owned, "reason": owned["detail"]}
             leases.transition(owned, "ESCALATED", exc.code)
             draft["reported"] = True
             leases.save_run(state, current)
@@ -123,11 +140,15 @@ def _absorb(repo, state, lease):
     with state.slice_transaction(run_id, sid):
         current, draft, owned = recheck()
 
+        if owned["state"] == "ESCALATED":
+            return {"ok": False, **owned, "reason": owned["detail"]}
+        latest(draft)["join_verify"] = prepared["verify"]
         if not verified.ok:
             leases.transition(owned, "ESCALATED", verified.reason)
             draft["reported"] = True
             leases.save_run(state, current)
-            return {"ok": False, **owned, "verify": prepared["verify"], "reason": verified.reason}
+            return {"ok": False, **owned, "verify": prepared["verify"],
+                    "join_verify": prepared["verify"], "reason": verified.reason}
 
         def record():
             _landing._clear_prepared(repo, current)

@@ -5,11 +5,11 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _journals, _landing, _snapshots, _git, _jj_backend
+from boxes.worktree_occ import _journals, _landing, _snapshots, _git
 from boxes.worktree_occ._state import write_json
+from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract, DelegationLease, MergeReceipt
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
@@ -30,12 +30,9 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertEqual(times, sorted(times))
 
     def test_failed_worker_persists_round_interval(self):
-        engine = WorktreeOccEngine(self.unexpected_worker)
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={}),
-              patch.object(_jj_backend, "inspect_worker_binding", side_effect=BbxError("preflight", "NO_WORKER"))):
-            self.init(engine, "one")
-            result = engine.run_slice(self.repo, "batch", "one")
+        engine = WorktreeOccEngine(lambda req: TurnResult(False, 1, reason="NO_WORKER"))
+        self.init(engine, "one")
+        result = engine.run_slice(self.repo, "batch", "one")
         self.assertFalse(result["ok"])
         run = self.repo_state.run("batch")
         attempt, = run["slices"]["one"]["rounds"]
@@ -242,7 +239,7 @@ class OccMergeCleanupExam(OccTestBase):
             engine.merge_main(self.repo, "unregistered", verified)
         self.assertEqual(conflict.exception.code, "MERGE_RECORD_CONFLICT")
 
-    def test_gc_rechecks_all_runs_before_removing_the_shared_graph(self):
+    def test_gc_removes_virtual_run_refs_without_graphs(self):
         engine = WorktreeOccEngine(self.edit_worker)
         state = self.repo_state
         for sid in ("first", "second"):
@@ -253,42 +250,13 @@ class OccMergeCleanupExam(OccTestBase):
         engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
         graph = state.workspace_root / ".branches" / run["instance_id"] / "branch_jj"
         journal = state.subdir("jj") / f"{run['instance_id']}.json"
-        dirty = Path(state.run("first")["slices"]["first"]["wt_real"]) / "untracked"
-        dirty.touch()
         collected = engine.gc(self.repo, apply=True)
-        self.assertEqual(collected["removed_clones"], [run["slices"]["second"]["wt_real"]])
-        self.assertFalse(collected["graphs"][0]["reclaimable"])
-        self.assertEqual(_git.head(dirty.parent), self.base)
-        self.assertTrue(journal.is_file())
+        self.assertEqual(collected["graphs"], [])
+        self.assertFalse(graph.exists() or journal.exists())
+        for sid in ("first", "second"):
+            self.assertIn(_git.imported_ref(sid, sid), collected["removed_refs"])
 
-        dirty.unlink()
-        preview = engine.gc(self.repo)
-        self.assertTrue(preview["graphs"][0]["reclaimable"])
-        self.assertEqual(preview["removed_graphs"], [])
-        self.assertTrue(dirty.parent.exists())
-        remove_worker = _jj_backend.remove_worker
-
-        def interrupt_before_graph_cleanup(*args):
-            remove_worker(*args)
-            other = state.run("second")
-            other["slices"]["second"]["pending_recast"] = {"archive": None}
-            state.save_run(other)
-
-        with patch.object(_jj_backend, "remove_worker", side_effect=interrupt_before_graph_cleanup):
-            self.assertEqual(engine.gc(self.repo, apply=True)["removed_graphs"], [])
-        self.assertFalse(dirty.parent.exists())
-        self.assertEqual(engine.gc(self.repo, apply=True)["removed_graphs"], [])
-        self.assertTrue((graph / ".git/objects").is_dir())
-        self.assertTrue(journal.is_file())
-        other = state.run("second")
-        other["slices"]["second"]["pending_recast"] = None
-        state.save_run(other)
-        self.assertEqual(engine.gc(self.repo, apply=True)["removed_graphs"], [str(graph)])
-        self.assertFalse(graph.exists())
-        self.assertFalse(journal.exists())
-        self.assertEqual(engine.gc(self.repo, apply=True)["graphs"], [])
-
-    def test_merge_dispositions_and_gc_preserve_dirty_moved_and_open_workspaces(self):
+    def test_merge_dispositions_and_gc_for_virtual_slices(self):
         engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "landed", "resolved", "dirty", "moved")
         discarded = self.init(engine, "unused", run_id="discarded")
@@ -308,9 +276,6 @@ class OccMergeCleanupExam(OccTestBase):
             unresolved = workers.map(lambda sid: engine.run_slice(self.repo, "batch", sid), remaining)
             for result in unresolved:
                 self.assertTrue(result["ok"])
-        (paths["dirty"] / "untracked").touch()
-        command(paths["moved"], "-c", "user.name=Exam", "-c", "user.email=exam@localhost",
-                "commit", "--allow-empty", "-m", "Move detached HEAD")
         landed = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(engine.gc(self.repo, apply=True)["removed_clones"], [])
         keep = _landing.prepared_ref(run)
@@ -331,18 +296,15 @@ class OccMergeCleanupExam(OccTestBase):
         self.assertEqual(err.exception.code, "RUN_CLOSED")
         preview = engine.gc(self.repo)
         self.assertEqual(preview["removed_refs"], [])
-        self.assertTrue(paths["resolved"].is_dir())
         collected = engine.gc(self.repo, apply=True)
         self.assertEqual(collected["removed_graphs"], [])
-        self.assertTrue((self.repo_state.subdir("jj") / f"{run['instance_id']}.json").is_file())
-        self.assertEqual(set(collected["removed_clones"]), {
-            str(paths["landed"]), str(paths["resolved"]), discarded["slices"]["unused"]["wt_real"],
-        })
+        self.assertEqual(collected["removed_clones"], [])
+        self.assertFalse(Path(discarded["slices"]["unused"]["wt_real"]).exists())
         self.assertIn(keep, collected["removed_refs"])
         self.assertIn(staged["staged_ref"], collected["removed_refs"])
         self.assertIn(_git.imported_ref("batch", "resolved"), collected["removed_refs"])
         for path in (paths["dirty"], paths["moved"], Path(open_run["slices"]["open"]["wt_real"])):
-            self.assertTrue(path.is_dir())
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

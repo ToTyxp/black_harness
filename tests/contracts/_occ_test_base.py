@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import _git, _verify
-from contracts.ports.runner_contract import DeliverableItem, TurnResult
+from contracts.ports.runner_contract import TurnResult
+from contracts.primitives.batch_edits import BatchEdit
 from contracts.ports.worktree_contract import BranchContract
 
 
@@ -50,13 +51,17 @@ def parsed_prompt(request):
     return json.loads(request.prompt)
 
 
-def complete(request, *paths, worker_state="completed", **kwargs):
+def complete(request, *paths, contents=None, **kwargs):
     prompt = parsed_prompt(request)
-    paths = paths or (f"src/{prompt['slice_id']}.txt",)
-    items = tuple(DeliverableItem(path, "add" if _git.git(
-        request.repo, "cat-file", "-e", f"{prompt['base_sha']}:{path}", check=False,
-    ).returncode else "modify") for path in paths)
-    return TurnResult(True, 0, worker_state=worker_state, deliverables=items, **kwargs)
+    sid = prompt["slice_id"]
+    paths = paths or (f"src/{sid}.txt",)
+    edits = []
+    for path in paths:
+        data = contents[path] if contents else f"{sid}\n"
+        blob = _git.git(request.repo, "cat-file", "blob", f"{prompt['base_sha']}:{path}", check=False)
+        edits.append(BatchEdit("create", path, new=data) if blob.returncode
+                     else BatchEdit("edit", path, old=blob.stdout.decode(), new=data))
+    return TurnResult(True, 0, worker_state="completed", edits=tuple(edits), **kwargs)
 
 
 class OccTestBase(unittest.TestCase):
@@ -140,15 +145,7 @@ class OccTestBase(unittest.TestCase):
         self.fail("Unexpected worker dispatch")
 
     def edit_worker(self, request):
-        self.edit(request)
         return complete(request)
-
-    def edit(self, request, *, destination=None):
-        sid = parsed_prompt(request)["slice_id"]
-        self.write_content(request, destination or f"src/{sid}.txt", f"{sid}\n".encode())
-
-    def write_content(self, request, path, content):
-        (Path(request.cwd) / path).write_bytes(content)
 
     def _execute_fixture(self, checkout, writable, frozen, log):
         if frozen == DEFAULT_VERIFY_CMD:

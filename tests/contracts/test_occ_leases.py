@@ -4,7 +4,7 @@ import os
 from threading import Barrier
 from unittest.mock import Mock, patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import WorkerEvents
 from tests._support.lease import LeaseKernelBase, spec
@@ -62,7 +62,7 @@ class CampExam(LeaseKernelBase):
         self.assertEqual(items["one"]["lease"]["state"], "ABORTED")
         item = items["two"]
         self.assertEqual((item["lease"]["state"], item["lease"]["detail"], item["ready"], item["attempts_used"]),
-                         ("ESCALATED", "JOB_HOST_START_FAILED", False, 0))
+                         ("ESCALATED", "JOB_HOST_START_FAILED", True, 0))
         result = self.engine.run_slice(self.repo, receipt.run_id, "two")
         self.assertTrue(result["ok"], result)
 
@@ -72,7 +72,7 @@ class CampExam(LeaseKernelBase):
         self.assertEqual(self.abort(receipt.tickets[0].lease_id)["state"], "ABORTED")
         self.engine.run_camp(self.repo, receipt)
         items = self.repo_state.run(receipt.run_id)["slices"]
-        self.assertFalse(items["one"]["ready"])
+        self.assertTrue(items["one"]["ready"])
         self.assertEqual(items["one"]["lease"]["state"], "ABORTED")
         self.assertEqual(items["two"]["lease"]["state"], "SUBMITTED")
 
@@ -103,15 +103,15 @@ class CampExam(LeaseKernelBase):
         receipt = self.submit("shared", spec("one"), spec("two"))
         key = receipt.tickets[0].lease_id
         self.engine.handoff_camp(self.repo, receipt, job_pid=os.getpid())
-        create = _jj_backend.create_worker
+        create = self.engine._rounds.run
 
-        def prepare(repo, state, run, item, fence):
-            if item["slice_id"] == "one":
+        def prepare(request):
+            if request.sid == "one":
                 self.assertEqual(self.abort(key)["state"], "UNKNOWN")
                 raise BbxError("job", "SETUP_FAILED")
-            return create(repo, state, run, item, fence)
+            return create(request)
 
-        with patch.object(_jj_backend, "create_worker", side_effect=prepare):
+        with patch.object(self.engine._rounds, "run", side_effect=prepare):
             self.check_error("SETUP_FAILED", self.engine.run_camp, self.repo, receipt)
         items = self.repo_state.run(receipt.run_id)["slices"]
         self.assertTrue(all(item["host_released"] for item in items.values()))

@@ -14,6 +14,8 @@ from . import _snapshots, _git as g, _lease_state, _records, _review
 
 def wait_summary(run, item, lease):
     summary = {}
+    if lease.state == "ESCALATED":
+        summary["reason"] = lease.detail
     if lease.state == "ABSORBED":
         landing = run["landed"] or run["partial_landed"]
         summary["landed_oid"] = landing["slice_heads"][lease.slice_id]
@@ -21,6 +23,9 @@ def wait_summary(run, item, lease):
         attempt = item["rounds"][-1]
         if attempt.get("lease_id") == lease.lease_id and "turn" in attempt:
             turn = attempt["turn"]
+            for key in ("local_verify", "join_verify"):
+                if key in attempt:
+                    summary[key] = attempt[key]
             summary.update(worker_state=turn["worker_state"], summary=turn["summary"],
                            fence_ok=attempt.get("fence_ok"))
     return summary

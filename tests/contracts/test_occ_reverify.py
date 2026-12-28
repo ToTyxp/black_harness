@@ -9,64 +9,20 @@ from vocab import BbxError
 
 
 class OccReverifyExam(OccTestBase):
-    def test_blocked_reverify_uses_latest_worker_contract_across_rounds(self):
-        calls = []
-
-        def worker(request):
-            payload = parsed_prompt(request)
-            self.assertTrue(payload.keys().isdisjoint({"gate", "acceptance", "disambiguation"}))
-            calls.append(payload["round_id"])
-            self.edit(request, destination=f"src/{calls[-1]}.txt")
-            return complete(request, f"src/{calls[-1]}.txt", worker_state="blocked", summary="Unavailable")
-
-        engine = WorktreeOccEngine(worker)
-        run = self.init(engine, "blocked", command_line="exit 1")
-        # Model a stored slice with inherited gate metadata and retired fields.
-        state = self.repo_state
-        run["slices"]["blocked"]["spec"].update(gate="test -f base.txt", acceptance=["Create a file"])
-        state.save_run(run)
-
-        def update(**patch):
-            engine.update_spec(self.repo, "batch", "blocked", patch=patch)
-
-        def denied(last, reason, *, round_number):
-            with self.assertRaises(BbxError) as caught:
-                engine.reverify_slice(self.repo, "batch", "blocked", expect_round=round_number)
-            failure = caught.exception
-            self.assertEqual(failure.code, "NO_COMPLETED_CANDIDATE")
-            for detail in ("blocked", last["head_sha"], last["round_id"], "worker_state=blocked", reason, "bbx run"):
-                self.assertIn(detail, failure.message)
-
-        r1 = engine.run_slice(self.repo, "batch", "blocked")
-        self.assertTrue(r1["fence_ok"], r1)
-        self.assertEqual(r1["spec"]["gate"], "test -f base.txt")
-        denied(r1, "verify_cmd is unchanged", round_number=1)
-        update(verify_cmd="exit 2", intent="Different intent")
-        denied(r1, "intent or scope differs", round_number=1)
-        update(intent="Write a file")
-        r2 = engine.run_slice(self.repo, "batch", "blocked", expect_round=1)
-        denied(r2, "verify_cmd is unchanged", round_number=2)
-        update(verify_cmd="exit 3")
-        r3 = engine.run_slice(self.repo, "batch", "blocked", expect_round=2)
-        update(verify_cmd="exit 8", scope={"allowed": ["**"], "protected": ["src/protected.txt"]})
-        denied(r3, "intent or scope differs", round_number=3)
-        update(scope=r3["spec"]["scope"])
-        synthetic = engine.reverify_slice(self.repo, "batch", "blocked", expect_round=3)
-        self.assertEqual(synthetic["reason"], "VERIFY_NONZERO_EXIT")
-        self.assertEqual(synthetic["turn"]["worker_state"], "completed")
-        update(verify_cmd="exit 3")
-        denied(r3, "verify_cmd is unchanged", round_number=4)
-        update(verify_cmd="test -f src/r3.txt")
-        verified = engine.reverify_slice(self.repo, "batch", "blocked", expect_round=4, auto_stage=True)
-        self.assertEqual(verified["staged_oid"], r3["head_sha"])
-        self.assertEqual(calls, ["r1", "r2", "r3"])
-        self.assertTrue(engine.land_batch(self.repo, "batch")["advanced"])
+    def test_blocked_without_a_previous_candidate_cannot_reverify(self):
+        engine = WorktreeOccEngine(lambda req: TurnResult(True, 0, worker_state="blocked"))
+        self.init(engine, "blocked")
+        row = engine.run_slice(self.repo, "batch", "blocked")
+        self.assertNotIn("pinned_oid", row)
+        engine.update_spec(self.repo, "batch", "blocked", patch={"verify_cmd": "exit 2"})
+        with self.assertRaises(BbxError) as caught:
+            engine.reverify_slice(self.repo, "batch", "blocked")
+        self.assertEqual(caught.exception.code, "NO_COMPLETED_CANDIDATE")
 
     def test_blocked_reverify_rejects_latest_unsuccessful_turn_at_same_head(self):
         def worker(request):
             if parsed_prompt(request)["round_id"] == "r1":
-                self.edit(request)
-                return complete(request, worker_state="blocked")
+                return complete(request)
             return TurnResult(False, 75, worker_state="blocked", can_retry_salvage=True)
 
         engine = WorktreeOccEngine(worker)
@@ -85,7 +41,6 @@ class OccReverifyExam(OccTestBase):
     def test_latest_blocked_round_overrides_completed_receipt_at_same_head(self):
         def worker(request):
             if parsed_prompt(request)["round_id"] == "r1":
-                self.edit(request)
                 return complete(request)
             return TurnResult(True, 0, worker_state="blocked")
 

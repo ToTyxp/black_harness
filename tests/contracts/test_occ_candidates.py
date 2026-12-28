@@ -1,176 +1,156 @@
-"""Colocated workspace isolation and manifest-only publication."""
+"""Frozen Git batches, candidate provenance and conflict classification."""
 
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _landing, _git, _jj_backend
-from contracts.ports.runner_contract import DeliverableItem, TurnResult
+from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _git
+from contracts.ports.runner_contract import TurnResult
+from contracts.ports.worktree_contract import WorkerEvents
+from contracts.primitives.batch_edits import BatchEdit
+from tests._support.lease import spec
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 
 
 class OccCandidateExam(OccTestBase):
-    def test_audit_and_replay_resolve_links_in_frozen_tree(self):
-        src = self.repo / "src"
-        (src / "data.txt").write_text("data\n")
-        (src / "current").symlink_to("data.txt")
-        commit_paths(self.repo, "Seed targets", "src")
-        base = _git.head(self.repo)
-        (src / "direct").symlink_to("data.txt")
-        (src / "indirect").symlink_to("current")
-        scope = {"allowed": ["src/**"], "protected": ["src/protected.txt"]}
-        paths = ["src/direct", "src/indirect"]
-        run = {"run_id": "batch", "goal": "Add links"}
-        attempt = {"base_sha": base, "expected_head_sha": base, "spec": {"scope": scope},
-                   "round_id": "r1", "candidate_round_id": "r1", "dispatch_kind": "worker",
-                   "turn": {"deliverables": [{"path": path, "op": "add"} for path in paths]}}
-        item = {"slice_id": "links", "rounds": [attempt]}
-        tip = attempt["pinned_oid"] = _candidate_tree.export(self.repo, self.repo, run, item, attempt)
-        (src / "other").touch()
-        commit_paths(self.repo, "Independent change", "src/other")
-        parent = _git.head(self.repo)
-        replayed = _landing._replay(self.repo, parent, base, tip, scope)
-        self.assertEqual(sorted(_git.diff_paths(self.repo, parent, replayed)), paths)
+    def test_inline_submit_never_dispatches_and_preserves_binary_and_modes(self):
+        for path in ("move", "remove"):
+            (self.repo / "src" / path).write_bytes(b"\xff\x00")
+        (self.repo / "src/move").chmod(0o755)
+        commit_paths(self.repo, "Binary inputs", "src")
+        events = WorkerEvents(Mock(), Mock())
+        worker = Mock(side_effect=self.unexpected_worker)
+        engine = WorktreeOccEngine(worker, worker_events=events)
+        edits = [{"op": "create", "path": "src/new", "new": "created\n"},
+                 {"op": "edit", "path": "src/protected.txt", "old": "contract", "new": "changed"},
+                 {"op": "rename", "path": "src/moved", "from_path": "src/move"},
+                 {"op": "delete", "path": "src/remove"}]
+        args = dict(branch="delivery", request_id="inline", slices=[dict(spec("one", "src/**"), edits=edits)])
+        ticket, = engine.submit(self.repo, **args).tickets
+        result = engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["local_verify"]["ok"])
+        self.assertEqual([e["op"] for e in result["turn"]["deliverables"]], ["add", "modify", "rename", "delete"])
+        self.assertTrue(all(set(e) == {"path", "op", "from_path"} for e in result["turn"]["deliverables"]))
+        row = engine.wait_any(self.repo, branch="delivery", timeout_sec=0)
+        self.assertEqual(row["state"], "ABSORBED")
+        self.assertTrue(row["join_verify"]["ok"])
+        self.assertEqual(engine.submit(self.repo, **args).tickets, (ticket,))
+        run = self.repo_state.run(ticket.run_id)
+        item = run["slices"]["one"]
+        self.assertEqual(item["attempts_used"], 0)
+        self.assertFalse(Path(item["wt_real"]).exists())
+        child = Path(run["child_wt"])
+        self.assertEqual((child / "src/moved").read_bytes(), b"\xff\x00")
+        self.assertTrue((child / "src/moved").stat().st_mode & 0o100)
+        self.assertFalse((child / "src/remove").exists())
+        self.assertEqual((child / "src/protected.txt").read_text(), "changed\n")
+        self.assertFalse((self.repo_state.workspace_root / ".worker-cwd").exists())
+        for callback in (worker, events.preflight, events.finish):
+            callback.assert_not_called()
 
-        (src / "current").unlink()
-        (src / "current").symlink_to("protected.txt")
-        commit_paths(self.repo, "Redirect existing link", "src/current")
-        self.assertEqual(_candidate_tree.audit(self.repo, run, item, attempt)["touched_paths"], paths)
-        with self.assertRaises(BbxError) as denied:
-            _landing._replay(self.repo, _git.head(self.repo), base, tip, scope)
-        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
-        self.assertIn("Protected path: src/protected.txt", denied.exception.message)
+    def test_batch_and_update_reject_invalid_or_protected_endpoints(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        rename = dict(op="rename", path="src/b", from_path="src/a")
+        for batch in (None, [], [dict(op="edit", path="src/a", old="", new="x")],
+                      [rename, dict(rename, path="src/a", from_path="src/b")],
+                      [rename, dict(rename, path="src/c", from_path="src/b")],
+                      [dict(rename, from_path="src/protected.txt")], [dict(rename, path="other")]):
+            with self.subTest(batch=batch), self.assertRaises(BbxError):
+                engine.update_spec(self.repo, "batch", "one", patch={"edits": batch})
 
-    def test_workspace_separators_cannot_alias_another_run_and_slice(self):
-        engine = WorktreeOccEngine(self.edit_worker)
-        first = self.init(engine, "c", run_id="a__b")
-        second = self.init(engine, "b__c", run_id="a")
-        one, two = first["slices"]["c"], second["slices"]["b__c"]
-        self.assertNotEqual(_jj_backend.workspace_name(first, one), _jj_backend.workspace_name(second, two))
-        engine.recast_slice(self.repo, "a__b", "c")
-        self.run_and_stage(engine, "b__c", run_id="a")
-        self.run_and_stage(engine, "c", run_id="a__b")
+    def test_oversize_rejected_before_any_blob_write(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        with patch.object(_candidate_tree, "MAX_BLOB_BYTES", 3), patch.object(_git, "git", wraps=_git.git) as git:
+            engine.update_spec(self.repo, "batch", "one", patch={"edits": [
+                dict(op="create", path="src/ok", new="ok"), dict(op="create", path="src/big", new="中文")]})
+            result = engine.run_slice(self.repo, "batch", "one")
+        self.assertEqual(result["reason"], "GIT_FENCE_DENY")
+        self.assertFalse(any("hash-object" in call.args for call in git.call_args_list))
 
-    def test_version_preflight_rejects_unavailable_and_old_jj(self):
-        for version in ("jj 0.47.9", "unrecognized"):
-            with patch.object(_jj_backend, "_jj", return_value=version), self.assertRaises(BbxError) as caught:
-                self.init(WorktreeOccEngine(self.unexpected_worker), "one")
-            self.assertEqual((caught.exception.phase, caught.exception.code), ("worktree", "JJ_VERSION_UNSUPPORTED"))
-        with patch.dict("os.environ", PATH=str(self.home)), self.assertRaises(BbxError) as missing:
-            _jj_backend.require_version()
-        self.assertEqual(missing.exception.code, "JJ_VERSION_UNSUPPORTED")
-        self.assertFalse((self.repo / ".jj").exists())
-
-    def test_two_waves_share_graph_and_only_declared_changes_land(self):
-        for name in ("modify", "delete", "old"):
-            (self.repo / "src" / name).write_text("base\n")
-        commit_paths(self.repo, "Seed paths", "src")
-        entries = (DeliverableItem("src/new", "add"), DeliverableItem("src/modify", "modify"),
-                   DeliverableItem("src/delete", "delete"), DeliverableItem("src/moved", "rename", "src/old"))
-
-        def worker(request):
-            wt = Path(request.cwd)
-            for name in ("new", "modify", "debug_junk.py", "protected.txt"):
-                (wt / "src" / name).write_text("changed\n")
-            (wt / "src/delete").unlink()
-            (wt / "src/old").rename(wt / "src/moved")
-            return TurnResult(True, 0, worker_state="completed", deliverables=entries)
-
-        engine = WorktreeOccEngine(worker)
-        first = self.init(engine, "s1", run_id="wave1")
-        one = first["slices"]["s1"]
-        draft = Path(one["wt_real"])
-        result = self.run_and_stage(engine, "s1", run_id="wave1")
-        oid = result["staged_oid"]
-        self.assertEqual(result["full_commits"], [oid])
-        self.assertEqual(_git.line(self.repo, "rev-parse", oid + "^"), first["base_sha"])
-        self.assertEqual(result["touched_paths"], ["src/delete", "src/modify", "src/moved", "src/new", "src/old"])
-        self.assertEqual(result["turn"]["deliverables"][-1]["from_path"], "src/old")
-        self.assertIn("BBX-Run: wave1\nBBX-Slice: s1\nBBX-Round: r1", _git.line(self.repo, "show", "-s", "--format=%B", oid))
-        self.assertEqual(engine.land_batch(self.repo, "wave1")["landed_oid"], oid)
-        child = Path(first["child_wt"])
-        self.assertFalse((child / "src/debug_junk.py").exists())
-        self.assertEqual((child / "src/protected.txt").read_text(), "contract\n")
-        self.assertEqual((draft / "src/protected.txt").read_text(), "changed\n")
-        self.assertTrue((draft / "src/debug_junk.py").is_file())
-
-        second = self.init(engine, "s1", run_id="wave2")
-        two = second["slices"]["s1"]
-        fresh = Path(two["wt_real"])
-        self.assertEqual(_git.head(fresh), oid)
-        self.assertTrue((fresh / "src/moved").is_file())
-        self.assertFalse((fresh / "src/debug_junk.py").exists())
-        self.assertNotEqual(draft, fresh)
-        self.assertEqual((draft / ".jj/repo").read_text(), (fresh / ".jj/repo").read_text())
-        self.assertTrue((draft / ".git").is_file())
-        self.assertFalse((self.repo / ".jj").exists())
-        self.assertFalse((child / ".jj").exists())
-        for item in (one, two):
-            timing = item["workspace_timing"]
-            self.assertGreaterEqual(timing["lock_wait_ms"], 0)
-            self.assertGreater(timing["workspace_add_ms"], 0)
-            self.assertGreaterEqual(timing["worker_ready_ms"], timing["workspace_add_ms"])
-        self.assertGreater(one["workspace_timing"]["cold_init_ms"], 0)
-        self.assertEqual(two["workspace_timing"]["cold_init_ms"], 0)
-        graph = _jj_backend._graph(self.repo_state, second)
-        _jj_backend._jj(graph, "new", "-m", "External graph drift")
-        with self.assertRaises(BbxError) as drift:
-            self.init(engine, "s1", run_id="wave3")
-        self.assertEqual(drift.exception.code, "JJ_OP_CONFLICT")
-
-    def test_no_manifest_never_imports_a_draft_commit_or_mints_a_blocked_candidate(self):
-        def worker(request):
-            self.edit(request)
-            command(request.cwd, "add", "src")
-            command(request.cwd, "-c", "user.name=Draft", "-c", "user.email=draft@example.org",
-                    "commit", "-m", "Not a candidate")
-            return TurnResult(True, 0, worker_state="blocked" if request.cwd.endswith("blocked") else "completed")
-
-        engine = WorktreeOccEngine(worker)
-        self.init(engine, "missing", "blocked")
-        for sid, reason in (("missing", "DELIVERABLES_MISSING"), ("blocked", "WORKER_NOT_COMPLETED")):
-            result = engine.run_slice(self.repo, "batch", sid, auto_stage=True)
-            self.assertEqual(result["reason"], reason)
+    def test_reject_links_gitlinks_wrong_anchors_and_collisions(self):
+        (self.repo / "src/link").symlink_to("protected.txt")
+        (self.repo / "src/a").write_text("aa")
+        command(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.base},src/sub")
+        command(self.repo, "add", "src/link", "src/a")
+        command(self.repo, "commit", "-m", "Inputs")
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        for edit in (dict(op="delete", path="src/link"), dict(op="delete", path="src/sub"),
+                     dict(op="create", path="src/a", new="x"), dict(op="edit", path="src/b", old="a", new="b"),
+                     dict(op="edit", path="src/a", old="a", new="b"),
+                     dict(op="create", path="src/b.py", new="def broken")):
+            engine.update_spec(self.repo, "batch", "one", patch={"edits": [edit]})
+            result = engine.run_slice(self.repo, "batch", "one")
+            self.assertFalse(result["ok"], edit)
             self.assertNotIn("pinned_oid", result)
-            self.assertIsNone(_git.ref_oid(self.repo, _git.imported_ref("batch", sid)))
-            engine.update_spec(self.repo, "batch", sid, patch={"verify_cmd": "exit 0"})
-            with self.assertRaises(BbxError) as denied:
-                engine.reverify_slice(self.repo, "batch", sid, auto_stage=True)
-            self.assertEqual(denied.exception.code, "NO_COMPLETED_CANDIDATE")
 
-    def test_rename_source_and_actual_operations_are_checked(self):
-        cases = [
-            (DeliverableItem("src/new", "rename", "src/protected.txt"), "PROTECTED_PATH"),
-            (DeliverableItem("src/new", "modify"), "DELIVERABLE_MISMATCH"),
-            (DeliverableItem("src/missing", "add"), "DELIVERABLE_MISMATCH"),
-            (DeliverableItem("src/new", "rename", "src/old"), "DELIVERABLE_MISMATCH"),
-            (DeliverableItem("src/new", "rename"), "DELIVERABLES_INVALID"),
-            (DeliverableItem("src/link/base.txt", "add"), "GIT_FENCE_DENY"),
-        ]
+    def test_audit_recomputes_modes_operations_and_object_ids(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "one")
+        self.run_and_stage(engine, "one")
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        attempt, = item["rounds"]
+        delta = attempt["candidate_delta"]["src/one.txt"]
+        for field in ("old_mode", "new_mode", "op", "source_oid", "oid"):
+            with self.subTest(field=field), patch.dict(delta, {field: "bad"}), self.assertRaises(BbxError):
+                _candidate_tree.audit(self.repo, run, item, attempt)
+        with patch.dict(attempt["turn"]["deliverables"][0], op="modify"), self.assertRaises(BbxError):
+            _candidate_tree.audit(self.repo, run, item, attempt)
+
+    def test_rebase_refuses_structural_binary_mode_and_empty_changes_before_dispatch(self):
+        path = "src/shared"
+        (self.repo / path).write_text("base\n")
+        commit_paths(self.repo, "Input", path)
+        for case in ("delete", "binary", "mode", "empty"):
+            with self.subTest(case=case):
+                worker = Mock(return_value=TurnResult(True, 0, worker_state="completed",
+                                                      edits=(BatchEdit("edit", path, "base", "candidate"),)))
+                engine = WorktreeOccEngine(worker)
+                run = engine.batch_init(self.repo, branch=case, run_id=case,
+                                        slices=[{k: v for k, v in spec("one", path).items() if k != "read_pins"}])["run"]
+                self.run_and_stage(engine, "one", run_id=case)
+                child = Path(run["child_wt"])
+                file = child / path
+                if case == "delete":
+                    file.unlink()
+                elif case == "binary":
+                    file.write_bytes(b"\xff\n")
+                elif case == "mode":
+                    file.write_text("target\n")
+                    file.chmod(0o755)
+                else:
+                    file.write_text("candidate\n")
+                commit_paths(child, "Change target", path)
+                with self.assertRaises(BbxError) as error:
+                    engine.run_slice(self.repo, case, "one", rebase_target=True)
+                self.assertEqual(error.exception.code, "EMPTY_DELTA" if case == "empty" else "REBASE_NON_TEXT_CONFLICT")
+                worker.assert_called_once()
+
+    def test_text_resolution_keeps_clean_changes_from_the_merged_tree(self):
+        calls = []
 
         def worker(request):
-            wt = Path(request.cwd)
-            self.edit(request, destination="src/new")
-            (wt / "src/link").symlink_to(self.repo)
-            return TurnResult(True, 0, worker_state="completed", deliverables=(entry,))
+            calls.append(request)
+            if len(calls) == 1:
+                edits = (BatchEdit("create", "src/clean", new="keep"), BatchEdit("edit", "base.txt", "base", "mine"))
+            else:
+                edits = (BatchEdit("edit", "base.txt", "theirs", "resolved"),)
+            return TurnResult(True, 0, worker_state="completed", session_id="same", edits=edits)
 
         engine = WorktreeOccEngine(worker)
-        self.init(engine, "invalid")
-        for entry, reason in cases:
-            with self.subTest(entry=entry):
-                result = engine.run_slice(self.repo, "batch", "invalid")
-                self.assertEqual(result["reason"], reason)
-                (Path(self.repo_state.run("batch")["slices"]["invalid"]["wt_real"]) / "src/link").unlink()
-
-    def test_reverify_after_interrupted_export_never_reads_changed_draft(self):
-        engine = WorktreeOccEngine(self.edit_worker)
-        item = self.init(engine, "pinned")["slices"]["pinned"]
-        with patch.object(engine._rounds, "_audit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            engine.run_slice(self.repo, "batch", "pinned")
-        oid = self.repo_state.run("batch")["slices"]["pinned"]["rounds"][0]["pinned_oid"]
-        draft = Path(item["wt_real"])
-        (draft / "src/pinned.txt").write_text("unreviewed\n")
-        (draft / ".git").unlink()
-        receipt = engine.reverify_slice(self.repo, "batch", "pinned", auto_stage=True)
-        self.assertEqual(receipt["staged_oid"], oid)
-        self.assertEqual(_git.line(self.repo, "show", oid + ":src/pinned.txt"), "pinned")
+        run = self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={"scope": {"allowed": ["base.txt", "src/clean"]}})
+        self.run_and_stage(engine, "one")
+        child = Path(run["child_wt"])
+        (child / "base.txt").write_text("theirs\n")
+        commit_paths(child, "Concurrent change", "base.txt")
+        row = engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        self.assertTrue(row["staged"], row)
+        self.assertEqual(calls[1].session_id, "same")
+        engine.land_batch(self.repo, "batch")
+        self.assertEqual((child / "src/clean").read_text(), "keep")
+        self.assertEqual((child / "base.txt").read_text(), "resolved\n")

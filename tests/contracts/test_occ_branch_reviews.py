@@ -167,7 +167,6 @@ class OccBranchReviewArchiveExam(OccTestBase):
             }), payload)
             prompts.append(payload)
             self.assertIn("resolve all P0/P1 blocking issues", request.instructions)
-            self.edit(request)
             return complete(request)
 
         engine = WorktreeOccEngine(worker)

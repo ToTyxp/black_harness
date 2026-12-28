@@ -1,16 +1,16 @@
 """Build and audit a single runtime-owned commit from a worker manifest."""
 
-from contextlib import ExitStack
+from dataclasses import asdict
 import os
 from pathlib import Path
-import stat
 import tempfile
 
 from contracts.ports.runner_contract import parse_deliverables
+from contracts.primitives.batch_edits import check_python_syntax_batch
 from contracts.primitives.path_rules import fold, is_metadata_path, repo_path
 from vocab import BbxError
 
-from . import _git as g
+from . import _edits, _git as g
 from .hooks.rules import BLOB_LIMIT, MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
@@ -37,39 +37,11 @@ def check_tree(repo, tip):
         spellings[key] = path
 
 
-def _read_entry(worker, path):
-    """Never traverse a draft symlink, even when testing a deletion."""
-    with ExitStack() as stack:
-        def opened(name, flags, parent=None):
-            fd = os.open(name, flags | os.O_NOFOLLOW, dir_fd=parent)
-            stack.callback(os.close, fd)
-            return fd
-
-        parent = opened(worker, os.O_RDONLY | os.O_DIRECTORY)
-        *folders, name = path.split("/")
-        try:
-            for folder in folders:
-                parent = opened(folder, os.O_RDONLY | os.O_DIRECTORY, parent)
-            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-        if stat.S_ISLNK(info.st_mode):
-            return "120000", os.fsencode(os.readlink(name, dir_fd=parent))
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"Expected a regular file or symlink: {path}")
-        fd = opened(name, os.O_RDONLY | os.O_NONBLOCK, parent)
-        if not os.path.samestat(info, os.fstat(fd)):
-            raise ValueError(f"File changed during export: {path}")
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            data = stream.read(MAX_BLOB_BYTES + 1)
-        if len(data) > MAX_BLOB_BYTES:
-            raise ValueError(f"Git blob exceeds {BLOB_LIMIT}: {path}")
-        return ("100755" if info.st_mode & stat.S_IXUSR else "100644"), data
-
-
 def _operations(manifest, scope):
     try:
         items = parse_deliverables(manifest)
+        if manifest != [asdict(entry) for entry in items]:
+            raise ValueError("Noncanonical deliverables")
     except ValueError as exc:
         raise BbxError("audit", "DELIVERABLES_INVALID", str(exc)) from exc
     operations = {}
@@ -87,37 +59,64 @@ def _operations(manifest, scope):
     return operations
 
 
-def _tree(repo, worker, base, operations):
+def _tree(repo, base, edits, scope, seed):
+    removed, updated = _edits.apply(repo, base, edits, scope)
+    for path, (_, data) in updated.items():
+        if len(data) > MAX_BLOB_BYTES:
+            raise ValueError(f"Git blob exceeds {BLOB_LIMIT}: {path}")
+    try:
+        check_python_syntax_batch({e.path: updated[e.path][1] for e in edits if e.op in ("create", "edit")})
+    except (SyntaxError, ValueError, OverflowError) as exc:
+        raise BbxError("audit", "INVALID_EDITS", str(exc)) from exc
     with tempfile.TemporaryDirectory(prefix="bbx-index-") as temp:
         env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
-        g.git(repo, "read-tree", base, env=env)
-        tracked = set(map(os.fsdecode, g.output(repo, "ls-files", "-z", env=env).split(b"\0")))
-        entries = []
-        for path, op in operations.items():
-            file = _read_entry(worker, path)
-            if (path in tracked) != (op != "add") or (file is None) != (op == "delete"):
-                raise BbxError("audit", "DELIVERABLE_MISMATCH", f"{op}: {path}")
-            if file is None:
-                mode, oid = "0", "0" * len(base)
-            else:
-                mode, data = file
-                oid = g.line(repo, "hash-object", "-w", "--stdin", input=data)
+        g.git(repo, "read-tree", seed, env=env)
+        entries = [os.fsencode(f"0 {'0' * len(base)}\t{path}\0") for path in sorted(removed)]
+        for path, (mode, data) in updated.items():
+            oid = g.line(repo, "hash-object", "-w", "--stdin", input=data)
             entries.append(os.fsencode(f"{mode} {oid}\t{path}\0"))
         g.git(repo, "update-index", "-z", "--index-info", input=b"".join(entries), env=env)
-        tree = g.line(repo, "write-tree", env=env)
-        if {path for path, _, _ in changes(repo, base, tree)} != operations.keys():
-            raise BbxError("audit", "DELIVERABLE_MISMATCH", "Manifest differs from the frozen tree delta")
-        return tree
+        return g.line(repo, "write-tree", env=env)
 
 
-def export(repo, worker, run, item, attempt):
+def _delta(repo, base, tree, manifest, scope):
+    declared = _operations(manifest, scope)
+    raw = g.output(repo, "diff-tree", "-r", "--raw", "--no-commit-id", "--no-abbrev", "-z", *_DIFF, base, tree)
+    fields = iter(raw.removesuffix(b"\0").split(b"\0") if raw else ())
+    delta = {}
+    for header in fields:
+        path = os.fsdecode(next(fields))
+        old, new, source, oid, status = header[1:].decode().split()
+        op = {"A": "add", "M": "modify", "D": "delete"}.get(status)
+        if (not op or declared.get(path) != op or any(
+                mode != "000000" and mode not in _edits.REGULAR for mode in (old, new))
+                or op == "modify" and old != new):
+            raise ValueError(f"Unexpected operation or mode: {path}")
+        delta[path] = dict(old_mode=old, new_mode=new, op=op, source_oid=source, oid=oid)
+    if not delta or delta.keys() != declared.keys():
+        raise ValueError("Empty delta or candidate paths differ from manifest")
+    for item in manifest:
+        dest = delta[item["path"]]
+        if item["op"] == "rename":
+            src = delta[item["from_path"]]
+            if src["source_oid"] != dest["oid"] or src["old_mode"] != dest["new_mode"]:
+                raise ValueError("Rename must preserve the source blob and mode")
+            dest.update(op="rename", source_oid=src["source_oid"], from_path=item["from_path"])
+        elif item["op"] == "add" and dest["new_mode"] != "100644":
+            raise ValueError("Unexpected create mode")
+    return delta
+
+
+def export(repo, run, item, attempt, edits, *, tree=None):
     manifest = attempt["turn"]["deliverables"]
     if not manifest:
         raise BbxError("audit", "DELIVERABLES_MISSING", "Completed work requires a nonempty manifest")
-    operations = _operations(manifest, attempt["spec"]["scope"])
     base, sid = attempt["base_sha"], item["slice_id"]
+    scope = attempt["spec"]["scope"]
     try:
-        tree = _tree(repo, worker, base, operations)
+        if tree is None:
+            tree = _tree(repo, base, edits, scope, attempt.get("conflict_tree", base))
+        attempt["candidate_delta"] = _delta(repo, base, tree, manifest, scope)
         identity = run["run_id"], sid, attempt["round_id"]
         intent = " ".join((attempt["spec"].get("intent") or run["goal"] or sid).split())
         title = intent[:90]
@@ -141,14 +140,14 @@ def audit(repo, run, item, attempt):
     identity = run["run_id"], item["slice_id"], attempt["candidate_round_id"]
     try:
         check_tree(repo, tip)
-        entries = changes(repo, base, tip)
         original = next((row for row in item["rounds"] if row["round_id"] == identity[2]), None)
         if (not original or original.get("pinned_oid") != tip or original["base_sha"] != base
                 or original["dispatch_kind"] != "worker"):
             raise ValueError("Candidate round binding mismatch")
-        declared = _operations(original["turn"]["deliverables"], scope)
-        if not entries or {path for path, _, _ in entries} != declared.keys():
-            raise ValueError("Candidate paths differ from the worker manifest")
+        delta = _delta(repo, base, tip, original["turn"]["deliverables"], scope)
+        if delta != original.get("candidate_delta"):
+            raise ValueError("Candidate differs from the frozen delta")
+        entries = [(path, row["new_mode"].encode(), row["oid"].encode()) for path, row in delta.items()]
         check_changes(entries, scope, lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tip)
         raw = g.output(repo, "cat-file", "commit", tip)
         body_lines(raw.partition(b"\n\n")[2].decode(), identity)
@@ -161,19 +160,3 @@ def audit(repo, run, item, attempt):
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
     return {"head_sha": tip, "full_commits": [tip], "delta_commits": [] if tip == attempt["expected_head_sha"] else [tip],
             "touched_paths": sorted(path for path, _, _ in entries), "fence_ok": True, "clean": True}
-
-
-def reclaimable(repo, worker, item):
-    """Only collect drafts whose files still match the frozen candidate."""
-    if g.head(worker) != item["base_sha"] or g.git(worker, "diff", "--quiet", "--cached", check=False).returncode:
-        return False
-    with tempfile.TemporaryDirectory(prefix="bbx-gc-") as temp:
-        env = {"GIT_INDEX_FILE": str(Path(temp) / "index"), "GIT_WORK_TREE": str(worker)}
-        tip = item["head_sha"]
-        g.git(repo, "read-tree", tip, env=env)
-        if g.git(repo, "diff", "--quiet", "--no-ext-diff", tip, "--", env=env, check=False).returncode:
-            return False
-        if next(g._untrusted_ignored(repo, tip, env=env), None) is not None:
-            return False
-        return not g.output(repo, "ls-files", "-z", "--others", "--exclude-per-directory=.gitignore",
-                            "--", *g._WORKER_PATHS, env=env)

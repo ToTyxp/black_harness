@@ -8,13 +8,13 @@ import os
 from time import monotonic, sleep
 from uuid import uuid4
 
-from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, next_attempt_id
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation
 from contracts.ports.worktree_contract import (
     DEFAULT_WAIT_TIMEOUT_SEC, OPEN_LEASE_STATES, LeaseTicket, SubmitResult, TicketBinding,
 )
-from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id, short_branch_name
+from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id
 
-from . import _budget, _journals, _landing, _snapshots, _git as g, _jj_backend as jj, _lease_state as leases
+from . import _budget, _journals, _landing, _snapshots, _git as g, _lease_state as leases
 from ._status import wait_summary
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
@@ -76,8 +76,8 @@ def _unstarted_identity(attempt, row):
             or not attempt["attempt_states"]):
         return None
     states = attempt["attempt_states"]
-    key = next_attempt_id(row["attempt_id"], len(states) - 1)
-    if (any(states.get(next_attempt_id(row["attempt_id"], i)) != "started" for i in range(len(states) - 1))
+    *previous, key = _budget.authorizations(attempt)
+    if (any(states.get(identity) != "started" for identity in previous)
             or states.get(key) not in ("authorized", "unknown")):
         return None
     return AttemptIdentity(row["request_id"], key, row["lease_id"], row["generation"])
@@ -95,38 +95,41 @@ def _refund_unstarted(item, row, proof):
 
 def _stop_binding(row, attempt):
     binding = _binding(row)
-    count = len(attempt["attempt_states"]) if attempt and attempt.get("lease_id") == row["lease_id"] else 0
-    if count > 1:
-        binding["attempt_id"] = next_attempt_id(row["attempt_id"], count - 1)
-        if row["turn_id"] is None:
-            # The preceding tier owns the thread. An unstarted retry has none.
+    prior = []
+    if attempt and attempt.get("lease_id") == row["lease_id"] and attempt.get("attempt_states"):
+        *keys, binding["attempt_id"] = _budget.authorizations(attempt)
+        prior = [(key, attempt.get("prior_turn_ids", {}).get(key)) for key in keys]
+        if prior and row["turn_id"] is None:
             binding["thread_id"] = None
     if _unstarted_identity(attempt, row):
         binding["runner_authority"] = attempt.get("runner_authority")
         binding["host_exited"] = _host_exited(row["job_pid"]) and (
             "owner_pid" not in attempt or _host_exited(attempt["owner_pid"])
         )
-    return binding, count
+    return binding, prior
 
 
-def _stop_proof(confirm, row, binding, count):
+def _stop_proof(confirm, row, binding, prior):
     proof = confirm(binding)
     if not isinstance(proof, StopConfirmation) or proof.confirmed is not True:
         return None
     if row["pool_instance_id"] and row["pool_instance_id"] != proof.pool_instance_id:
         return None
-    if count > 1 and proof.reason == "not_started":
-        for index in range(count - 1):
-            previous = _binding(row)
-            previous["attempt_id"] = next_attempt_id(row["attempt_id"], index)
-            stopped = confirm(previous)
-            if (not isinstance(stopped, StopConfirmation) or stopped.confirmed is not True
-                    or stopped.reason not in ("stopped", "pool_exited") or stopped.unstarted is not None
-                    or stopped.pool_instance_id != proof.pool_instance_id or not stopped.turn_id
-                    or not stopped.thread_id or stopped.thread_id != row["thread_id"]):
-                return None
-    elif any(row[k] and getattr(proof, k) != row[k] for k in ("thread_id", "turn_id")):
+    if proof.reason != "not_started" and any(
+            row[k] and getattr(proof, k) != row[k] for k in ("thread_id", "turn_id")):
         return None
+    if prior and proof.reason != "not_started" and (
+            not proof.turn_id or any(proof.turn_id == previous for _, previous in prior)):
+        return None
+    for key, turn_id in prior:
+        previous = dict(_binding(row), attempt_id=key, turn_id=turn_id)
+        stopped = confirm(previous)
+        if (not isinstance(stopped, StopConfirmation) or stopped.confirmed is not True
+                or stopped.reason not in ("stopped", "pool_exited") or stopped.unstarted is not None
+                or stopped.pool_instance_id != proof.pool_instance_id or not stopped.turn_id
+                or turn_id and stopped.turn_id != turn_id
+                or not stopped.thread_id or stopped.thread_id != row["thread_id"]):
+            return None
     return proof
 
 
@@ -218,6 +221,8 @@ def _register(engine, repo, state, run, inputs, request_id, model, effort, maxim
         tickets.append(_ticket(row))
     for ticket in tickets:
         events = engine._rounds.worker_events
+        if "edits" in run["slices"][ticket.slice_id]["spec"]:
+            events = None
         _budget.preflight(events, repo, ticket.attempt_id)
         run["slices"][ticket.slice_id]["preflight_reserved"] = events is not None
     return tickets
@@ -287,7 +292,6 @@ class LeaseKernel(WorkerCamp):
             specs = [dict(s) for s in slices]
             pins = [s.pop("read_pins", ()) for s in specs]
             manifest = _manifest(repo, _work_slices(specs, default_verify_cmd, agy_session_dir), run_id)
-            jj.require_version()
             run = self._init_run(repo, state, run_id, target, "", manifest, persist=False)
             tickets = _register(self, repo, state, run, dict(zip(manifest, pins)), request_id, model, effort, maximum)
             result = SubmitResult(request_id, run_id, tuple(tickets), replayed=False)
@@ -301,7 +305,7 @@ class LeaseKernel(WorkerCamp):
         return leases.open_for(state, _records.child_ref(branch))
 
     def run_job(self, repo, *, lease_id, generation):
-        """Claim once, before creating the workspace or authorizing a turn."""
+        """Claim once, before authorizing a turn."""
         if not isinstance(lease_id, str) or not lease_id.strip() or type(generation) is not int or generation < 1:
             raise BbxError("lease", "LEASE_MISMATCH")
         repo, state = g.repository(repo)
@@ -325,9 +329,12 @@ class LeaseKernel(WorkerCamp):
             _, item, row = _load(state, run_id, sid, request.lease_id)
             attempt = latest(item)
             if (row["state"] != "ACTIVE" or row["generation"] != request.generation
-                    or row["attempt_id"] != request.budget.attempt_id or not attempt
+                    or not attempt or not attempt["attempt_states"]
+                    or row["attempt_id"] != attempt["budget"]["attempt_id"]
+                    or request.budget.attempt_id != _budget.authorizations(attempt)[-1]
+                    or attempt.get("context_rounds") and request.session_id != row["thread_id"]
                     or attempt.get("owner_pid") != os.getpid()
-                    or attempt["attempt_states"].get(row["attempt_id"]) != "authorized"):
+                    or attempt["attempt_states"].get(request.budget.attempt_id) != "authorized"):
                 raise BbxError("lease", "LEASE_MISMATCH", sid)
             return row["request_id"]
 
@@ -339,6 +346,13 @@ class LeaseKernel(WorkerCamp):
             run, item, row = _load(state, run_id, sid, binding.lease_id)
             # Abort may fence the host between authorization and the pool acknowledgement.
             attempt = latest(item)
+            if attempt and attempt.get("context_rounds") and attempt_id is None:
+                raise BbxError("lease", "LEASE_MISMATCH", sid)
+            if attempt_id is not None and (
+                    not attempt or not attempt["attempt_states"] or _budget.authorizations(attempt)[-1] != attempt_id
+                    or attempt["attempt_states"].get(attempt_id) != "authorized"
+                    or binding.turn_id in attempt.get("prior_turn_ids", {}).values()):
+                raise BbxError("lease", "LEASE_MISMATCH", sid)
             late = (row["state"] == "UNKNOWN" and binding.thread_id and binding.turn_id
                     and attempt and attempt["state"] == "started" and attempt.get("owner_pid") == os.getpid()
                     and attempt.get("lease_id") == binding.lease_id and attempt["generation"] == binding.generation
@@ -373,9 +387,9 @@ class LeaseKernel(WorkerCamp):
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
             leases.save_run(state, run)
-            binding, count = _stop_binding(row, attempt)
+            binding, prior = _stop_binding(row, attempt)
         try:
-            proof = _stop_proof(confirm_stopped, row, binding, count) if confirm_stopped else None
+            proof = _stop_proof(confirm_stopped, row, binding, prior) if confirm_stopped else None
         except Exception:
             proof = None
         if proof is None:

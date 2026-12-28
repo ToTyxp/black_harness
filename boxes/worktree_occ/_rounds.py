@@ -5,14 +5,15 @@ import os
 from pathlib import Path
 
 from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.primitives.batch_edits import parse_batch_edits
 from contracts.primitives.json_strict import dumps_strict
 from contracts.ports.runner_contract import TurnResult, runner_authority_for
-from vocab import TEMP_FAILURE_EXIT_CODE, TURN_TIMEOUT_EXIT_CODE, BbxError
+from vocab import TEMP_FAILURE_EXIT_CODE, BbxError
 
-from . import _budget, _candidate_tree as candidate, _landing, _jj_backend as jj, _git as g, _verify
+from . import _budget, _candidate_tree as candidate, _landing, _edits, _git as g, _verify
 from . import _stage, _worker, _records, _lease_state as leases
 from ._spec import item_for, latest, missing_spec, require_open, slice_base
-from ._state import State, directory, write_bytes_atomic
+from ._state import State
 
 
 @dataclass(frozen=True)
@@ -75,14 +76,9 @@ def resumable_turn_session_id(attempt):
     return attempt.get("turn", {}).get("session_id") or attempt.get("session_id")
 
 
-def _turn_timed_out(exit_code, reason):
-    return exit_code == TURN_TIMEOUT_EXIT_CODE or reason == "turn_timeout"
-
-
 def _retry_findings(attempt):
     return dumps_strict({key: attempt[key] for key in (
         "round_id", "worker_state", "summary", "reason", "failure", "verify", "head_sha",
-        "dirty_paths", "dirty_paths_total",
     ) if key in attempt}, ensure_ascii=False)
 
 
@@ -103,8 +99,7 @@ def _turn_data(turn):
     return {"ok": turn.ok, "exit_code": turn.exit_code, "session_id": turn.session_id,
             "worker_state": turn.worker_state, "summary": turn.summary,
             "assumptions": list(turn.assumptions), "phase": turn.phase,
-            "deliverables": [{k: v for k, v in asdict(entry).items() if v is not None}
-                             for entry in turn.deliverables],
+            "deliverables": _edits.manifest(turn.edits),
             "pool_instance_id": turn.pool_instance_id, "turn_id": turn.turn_id,
             "started_attempt_ids": list(turn.started_attempt_ids),
             "stop_unconfirmed": turn.stop_unconfirmed,
@@ -113,22 +108,12 @@ def _turn_data(turn):
             "preflight_event_id": turn.preflight_event_id, "metrics": dict(turn.metrics)}
 
 
-def _export_patch(repo, wt, pending):
-    path = directory(wt / ".task-tmp", create=True) / "prior-slice.patch"
-    patch = g.output(repo, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
-                     pending["old_base_sha"], pending["old_head_sha"])
-    if path.is_file() and not path.is_symlink() and path.read_bytes() == patch:
-        return
-    write_bytes_atomic(path, patch)
-
-
 class SliceRounds:
-    def __init__(self, worker_turn, fence, worker_events, bind_lease, config_dir: Path):
+    def __init__(self, worker_turn, worker_events, bind_lease, config_dir: Path):
         self.config_dir = config_dir
         self.bind_lease = bind_lease
         self.worker_events = worker_events
         self.worker_turn = worker_turn
-        self.fence = fence
 
     @staticmethod
     def _resume(item, previous, work_retry, resume):
@@ -148,7 +133,7 @@ class SliceRounds:
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
         reverify, work_retry = request.reverify, request.work_retry
         item = item_for(run, sid)
-        require_open(run, item)
+        require_open(run, item, rebase=request.rebase_target)
         number = _validate_round_preflight(item, request.expect_round, request.continuation)
         previous = latest(item)
         interrupted = previous and previous["state"] == "started"
@@ -162,26 +147,31 @@ class SliceRounds:
             run = state.run(run_id)
             item = item_for(run, sid)
             previous = latest(item)
+        rebase = self._rebase(repo, run, item) if request.rebase_target else {}
         resume, work_findings = self._resume(item, previous, work_retry, resume)
         base = slice_base(run, item)
         if reverify and not self._candidate(item, base):
             raise BbxError("reverify", "NO_COMPLETED_CANDIDATE", self._reverify_denial(item, base))
         attempt = {
+            "dynamic_read_pins": [], **rebase,
             "round_id": f"r{number + 1}", "state": "started", "spec_version": item["spec_version"],
             "spec": item["spec"], "expected_head_sha": item["head_sha"], "base_sha": base,
             "dispatch_kind": "reverify" if reverify else "worker",
             "session_id": item["session_id"] if (resume or reverify) and not request.fresh_session else None,
         }
+        if attempt["session_id"] and previous and previous["base_sha"] == base:
+            attempt["dynamic_read_pins"] = list(previous["dynamic_read_pins"])
         if work_findings is not None:
             attempt["findings"] = work_findings
-        if "recovery" in item:
-            # A stopped worker's draft stays bound to its original workspace name.
+        if "recovery" in item and not request.rebase_target:
             item["generation"] += 1
         if not reverify:
             attempt["runner_authority"] = runner_authority_for(self.config_dir)
             policy = _worker_policy(request, run, item)
             snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
-            budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts, snapshot.contract)
+            deterministic = "replay_tree" in attempt or "edits" in attempt["spec"] and not rebase
+            budget = _budget.envelope(run, item, policy.model, policy.effort, request.max_attempts,
+                                      snapshot.contract, deterministic=deterministic)
             if request.lease_id:
                 row = leases.require_owner(run, item, request.lease_id)
                 if snapshot.contract_version != run["contract_version"]:
@@ -189,7 +179,7 @@ class SliceRounds:
                 attempt["preflight_reserved"] = item["preflight_reserved"]
                 if asdict(budget) != item["reservation"] or row["attempt_id"] != budget.attempt_id:
                     raise BbxError("lease", "LEASE_MISMATCH", sid)
-            elif _budget.parallel_limit_reached(state, run):
+            elif not deterministic and _budget.parallel_limit_reached(state, run):
                 attempt["reason"] = "BUDGET_PARALLEL_EXCEEDED"
             _budget.prepare(item, attempt, budget)
             attempt["effort"] = policy.effort
@@ -206,6 +196,10 @@ class SliceRounds:
         item["rounds"].append(attempt)
         try:
             leases.save_run(state, run)
+            if request.rebase_target and (staged := item["rebases"][-1]["old_staged_oid"]):
+                ref = g.staged_ref(run_id, sid)
+                if g.ref_oid(repo, ref) == staged:
+                    g.git(repo, "update-ref", "--no-deref", "-d", ref, staged)
         except BaseException:
             # The rename may have succeeded before the directory sync failed.
             self._release_interrupted(state, run_id, sid, attempt)
@@ -273,7 +267,7 @@ class SliceRounds:
                 "Use bbx update-spec to fix verify_cmd for an audited blocked commit, "
                 "or use bbx run to dispatch a worker for the current specification.")
 
-    def _save(self, state, run_id, sid, attempt, *, finished):
+    def _save(self, state, run_id, sid, attempt, *, finished, prior_turn=None):
         """Reload and compare the active round inside the caller's slice transaction."""
         run = state.run(run_id)
         _records.require_active_branch(state, run["target_ref"], run=run)
@@ -287,8 +281,15 @@ class SliceRounds:
             # The reporting turn is already parked with its peers. Only its loss evidence may settle.
             lost = finished and _pool_lost(attempt["turn"])
             row = leases.require_owner(run, item, attempt["lease_id"], "UNKNOWN" if lost else "ACTIVE")
-            # A new tier reservation supersedes the preceding turn's stop proof.
             if len(attempt.get("attempt_states", {})) > len(previous.get("attempt_states", {})) > 0:
+                if prior_turn is not None and (
+                        not row["pool_instance_id"] or not row["turn_id"]
+                        or row["thread_id"] != prior_turn.session_id
+                        or prior_turn.pool_instance_id and row["pool_instance_id"] != prior_turn.pool_instance_id
+                        or prior_turn.turn_id and row["turn_id"] != prior_turn.turn_id):
+                    raise BbxError("lease", "POOL_BINDING_MISMATCH", sid)
+                key = _budget.authorizations(previous)[-1]
+                attempt.setdefault("prior_turn_ids", {})[key] = row["turn_id"]
                 row["turn_id"] = None
             if finished:
                 leases.finish(item, attempt)
@@ -321,46 +322,39 @@ class SliceRounds:
             recovered["recovery_error"] = exc.to_payload()
         self._save(state, run["run_id"], item["slice_id"], recovered, finished=True)
 
-    def _rebase(self, repo, state, run, item, expect_round, continuation):
-        run_id, sid = run["run_id"], item["slice_id"]
-        require_open(run, item, rebase=True)
-        _validate_round_preflight(item, expect_round, continuation)
-        wt = jj.validate_worker_directory(state, run, item)
-        pending = item.get("pending_rebase")
-        if not pending:
-            jj.inspect_worker(state, run, item, self.fence)
-            target = g.ref_oid(repo, run["target_ref"])
-            base = slice_base(run, item)
-            if not target or not g.ancestor(repo, run["base_sha"], target):
-                raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
-            if target == base:
-                raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
-            _budget.check_attempts(run, item)
-            pending = {"old_base_sha": base, "old_head_sha": item["head_sha"], "target_tip": target,
-                       "archive": str(wt.parent / f".recast-{sid}-g{item['generation']}"),
-                       "session_id": item["session_id"], "patch_exported": False}
-            item["pending_rebase"] = pending
-            leases.save_run(state, run)
-        ref = g.staged_ref(run_id, sid)
-        if oid := g.ref_oid(repo, ref):
-            g.git(repo, "update-ref", "--no-deref", "-d", ref, oid)
-        item.update(staged_oid=None, staged_round_id=None, pending_stage=None)
-        target = pending["target_tip"]
-        replacement = jj.rebuild(repo, state, run, item, pending, self.fence)
-        if pending["old_head_sha"] != pending["old_base_sha"]:
-            _export_patch(repo, wt, pending)
-            pending["patch_exported"] = True
-        previous = latest(item)
-        if previous and previous["state"] == "started":
-            previous.update(state="finished", ok=False, reason="SLICE_REBASED")
-        item.update(base_sha=target, head_sha=target, pending_rebase=None, session_id=pending["session_id"],
-                    **replacement)
-        item.setdefault("rebases", []).append(pending)
-        leases.save_run(state, run)
-        note = f"Target rebased from {pending['old_base_sha']} to {target}. Review the new base."
-        if pending["patch_exported"]:
-            note += " Review .task-tmp/prior-slice.patch and reapply the portions still needed."
-        return note
+    @staticmethod
+    def _rebase(repo, run, item):
+        sid = item["slice_id"]
+        target = g.ref_oid(repo, run["target_ref"])
+        base, source = slice_base(run, item), item["head_sha"]
+        if not target or not g.ancestor(repo, base, target):
+            raise BbxError("rebase", "INVALID_REBASE_TARGET", run["target_ref"])
+        if target == base:
+            raise BbxError("rebase", "REBASE_TARGET_UNCHANGED", target)
+        result = {}
+        if source != base:
+            original = next((a for a in reversed(item["rounds"]) if a.get("pinned_oid") == source
+                             and a.get("fence_ok") and a["base_sha"] == base), None)
+            if not original:
+                raise BbxError("rebase", "CANDIDATE_MISMATCH", sid)
+            candidate.audit(repo, run, item, original)
+            owner = next(a for a in item["rounds"] if a["round_id"] == original["candidate_round_id"])
+            manifest = owner["turn"]["deliverables"]
+            tree, conflicts = _landing._replay(repo, target, base, source, item["spec"]["scope"],
+                                                rebase_manifest=manifest)
+            changed = set(g.diff_paths(repo, target, tree))
+            if conflicts:
+                paths = {row["path"] for row in conflicts}
+                changed -= paths
+                result.update(rebase_conflicts=conflicts, conflict_tree=tree)
+            else:
+                result.update(replay_tree=tree, dynamic_read_pins=original["dynamic_read_pins"])
+            result["prior_deliverables"] = [entry for entry in manifest if entry["path"] in changed]
+        item.setdefault("rebases", []).append(dict(old_base_sha=base, old_head_sha=source, target_tip=target,
+                                                  old_staged_oid=item["staged_oid"] or item["pending_stage"]))
+        item.update(base_sha=target, head_sha=target, staged_oid=None, staged_round_id=None, pending_stage=None,
+                    generation=item["generation"] + 1)
+        return result
 
     def run(self, request: RoundRequest):
         repo, state, run_id, sid = request.repo, request.state, request.run_id, request.sid
@@ -384,10 +378,6 @@ class SliceRounds:
                 if request.lease_id:
                     leases.require_owner(run, item, request.lease_id)
                 else:
-                    if not reverify and not item["ready"] and item.get("lease", {}).get("state") == "ESCALATED":
-                        leases.require_owner(run, item, item["lease"]["lease_id"], "ESCALATED")
-                        _landing._check_instance(state, run["target_ref"], run["instance_id"])
-                        jj.prepare_worker(repo, state, run, item, self.fence)
                     leases.prepare_manual(run, item)
             item = item_for(run, sid)
             if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
@@ -400,9 +390,6 @@ class SliceRounds:
                 return {**attempt, **staged, "resumed_pending_stage": True}
             if not reverify:
                 _worker_policy(request, run, item)
-            if rebase_target:
-                rebase_note = self._rebase(repo, state, run, item, expect_round, continuation)
-                note = "\n".join(filter(None, (note, rebase_note)))
             resume = bool(continuation or findings or rebase_target)
             run, item, attempt = self._start(request, run, resume=resume)
             attempt["note"] = note
@@ -422,8 +409,10 @@ class SliceRounds:
 
     def _run_attempt(self, repo, state, run, item, attempt):
         reverify = attempt["dispatch_kind"] == "reverify"
-        if reverify:
+        if reverify or "replay_tree" in attempt:
             turn = TurnResult(True, 0, session_id=attempt["session_id"], worker_state="completed")
+        elif "edits" in attempt["spec"] and "rebase_conflicts" not in attempt:
+            turn = TurnResult(True, 0, worker_state="completed", edits=parse_batch_edits(attempt["spec"]["edits"]))
         else:
             turn = _worker.dispatch(self, repo, state, run, item, attempt)
         attempt.update(turn=_turn_data(turn), worker_state=turn.worker_state, summary=turn.summary,
@@ -432,21 +421,20 @@ class SliceRounds:
         try:
             if leases.result_unknown(attempt["turn"]):
                 raise BbxError("lease", "RESULT_UNKNOWN")
-            if not reverify and (turn.ok or turn.can_retry_salvage):
-                wt = jj.inspect_worker(state, run, item, self.fence)
-                if turn.ok and (turn.worker_state == "completed" or turn.worker_state == "blocked" and turn.deliverables):
-                    with state.slice_transaction(run["run_id"], item["slice_id"]):
-                        current = state.run(run["run_id"])
-                        _records.require_active_branch(state, current["target_ref"], run=current)
-                        leases.require_owner(current, current["slices"][item["slice_id"]], attempt["lease_id"])
-                    oid = candidate.export(repo, wt, run, item, attempt)
-                    attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])
-                elif _turn_timed_out(turn.exit_code, turn.reason):
-                    paths, total = g.dirty_paths(wt, expected=attempt["base_sha"], worker=True)
-                    attempt.update(dirty_paths=paths, clean=not paths, fence_ok=True)
-                    if total > len(paths):
-                        attempt["dirty_paths_total"] = total
-            if reverify or turn.worker_state == "blocked" and not turn.deliverables:
+            if not reverify and turn.ok and turn.worker_state == "completed":
+                with state.slice_transaction(run["run_id"], item["slice_id"]):
+                    current = state.run(run["run_id"])
+                    _records.require_active_branch(state, current["target_ref"], run=current)
+                    leases.require_owner(current, current["slices"][item["slice_id"]], attempt["lease_id"])
+                if "conflict_tree" in attempt:
+                    paths = {row["path"] for row in attempt["rebase_conflicts"]}
+                    if {e.path for e in turn.edits} != paths or any(e.op != "edit" for e in turn.edits):
+                        raise BbxError("rebase", "INVALID_CONFLICT_RESOLUTION", item["slice_id"])
+                if "prior_deliverables" in attempt:
+                    attempt["turn"]["deliverables"].extend(attempt["prior_deliverables"])
+                oid = candidate.export(repo, run, item, attempt, turn.edits, tree=attempt.get("replay_tree"))
+                attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])
+            if reverify or turn.worker_state == "blocked":
                 self._reuse_candidate(item, attempt)
             # Persist the exact candidate before audit or verification. Recovery never rereads a draft.
             with state.slice_transaction(run["run_id"], item["slice_id"]):
@@ -454,12 +442,9 @@ class SliceRounds:
                 if attempt.get("pinned_oid"):
                     attempt.update(self._audit(repo, run, item, attempt))
             if attempt.get("pinned_oid") and turn.ok and turn.worker_state == "completed":
-                if "reservation" in item:
-                    # Only wait verifies the merged tree. The host has pinned and audited the source.
-                    attempt.update(ok=True, reason="")
-                else:
-                    verified = _verify.verify(repo, attempt["pinned_oid"], attempt["spec"]["verify_cmd"])
-                    attempt.update(ok=verified.ok, verify=asdict(verified), reason=verified.reason)
+                verified = _verify.verify(repo, attempt["pinned_oid"], attempt["spec"]["verify_cmd"])
+                attempt.update(ok=verified.ok, verify=asdict(verified), local_verify=asdict(verified),
+                               reason=verified.reason)
         except BbxError as exc:
             if exc.phase in ("audit", "git_fence", "worktree"):
                 attempt["fence_ok"] = False
@@ -472,7 +457,8 @@ class SliceRounds:
         for row in reversed(item["rounds"][:-1]):
             if (row.get("fence_ok") and row.get("pinned_oid") == item["head_sha"]
                     and row["base_sha"] == attempt["base_sha"] and row.get("candidate_round_id")):
-                attempt.update(pinned_oid=row["pinned_oid"], candidate_round_id=row["candidate_round_id"])
+                attempt.update(pinned_oid=row["pinned_oid"], candidate_round_id=row["candidate_round_id"],
+                               dynamic_read_pins=row["dynamic_read_pins"])
                 return
         if attempt["dispatch_kind"] == "reverify":
             raise BbxError("reverify", "NO_COMPLETED_CANDIDATE")

@@ -18,8 +18,8 @@ from vocab import (
 )
 from vocab.protocol import JJ_LOCKS_SUBDIR, LOCKS_SUBDIR, RUN_NAMES_SUBDIR, WORKSPACE_BINDING_FILE
 
-from . import _candidate_tree, _delegations, _journals, _landing, _snapshots, _git as g
-from . import _jj_backend as jj, _lease_state as leases, _records
+from . import _delegations, _journals, _landing, _snapshots, _git as g
+from . import _legacy_jj_gc as jj, _lease_state as leases, _records
 from ._spec import latest
 from ._state import State, directory, read_json, scan, sync_directory, write_json
 
@@ -191,7 +191,7 @@ def _worker(repo, state, run, item, fence, out, eligible, locks, primary_graph):
     if eligible:
         worker = jj.inspect_worker(state, run, item, fence)
         jj.verify_operation(state, run, fence, primary_graph)
-        clean = _candidate_tree.reclaimable(repo, worker, item)
+        clean = jj.reclaimable(repo, worker, item)
     out["clones"].append({"wt_real": str(wt), "reclaimable": clean})
     return clean, wt
 
@@ -226,7 +226,7 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, primary_g
             if remove:
                 for sid, wt in clean.items():
                     if wt is not None:
-                        jj.remove_worker(state, run, run["slices"][sid], fence, primary_graph)
+                        jj.remove_worker(repo, state, run, run["slices"][sid], fence, primary_graph)
                         out["removed_clones"].append(str(wt))
         except (OSError, ValueError, BbxError) as exc:
             detail = f"{exc.code}: {exc}" if isinstance(exc, BbxError) else str(exc)
@@ -349,7 +349,8 @@ def _graphs(repo, state, groups, cleared, before, fence, out, apply, batches):
                 cleared.discard(key)
         except (OSError, ValueError, BbxError) as exc:
             cleared.discard(key)
-            out["warnings"].append({"instance_id": key, "detail": str(exc)})
+            detail = f"{exc.code}: {exc}" if isinstance(exc, BbxError) else str(exc)
+            out["warnings"].append({"instance_id": key, "detail": detail})
     return changed
 
 
@@ -453,7 +454,8 @@ def _orphan_graphs(state, known, active, fence, out, apply):
         try:
             jj.collect_graph(state, [owner], fence, out, eligible=True, apply=apply)
         except (OSError, ValueError, BbxError) as exc:
-            out["warnings"].append({"instance_id": path.name, "detail": str(exc)})
+            detail = f"{exc.code}: {exc}" if isinstance(exc, BbxError) else str(exc)
+            out["warnings"].append({"instance_id": path.name, "detail": detail})
 
 
 def _retain_changed(groups, changed, settled, owners):

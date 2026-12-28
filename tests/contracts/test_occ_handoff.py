@@ -72,10 +72,7 @@ class OccHandoffExam(OccTestBase):
     def test_multi_file_slice_is_atomic_when_one_file_conflicts(self):
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
-            if sid == "conflict":
-                self.edit(request, destination="src/temporary.txt")
             dest = "src/temporary.txt" if sid == "independent" else "src/shared.txt"
-            self.edit(request, destination=dest)
             return complete(request, dest, "src/temporary.txt") if sid == "conflict" else complete(request, dest)
 
         engine = WorktreeOccEngine(worker)
@@ -106,8 +103,7 @@ class OccHandoffExam(OccTestBase):
                     first = parsed_prompt(request)["slice_id"] == "left"
                     lines = base_lines.copy()
                     lines[2 if first else 30] = b"A" * size + b"\n" if first else b"B" * size + b"\n"
-                    self.write_content(request, "src/shared.txt", b"".join(lines))
-                    return complete(request, "src/shared.txt")
+                    return complete(request, "src/shared.txt", contents={"src/shared.txt": b"".join(lines).decode()})
 
                 engine = WorktreeOccEngine(worker)
                 run = engine.batch_init(
@@ -132,7 +128,6 @@ class OccHandoffExam(OccTestBase):
 
     def test_handoff_returns_partial_landing_for_conflicted_slice(self):
         def worker(request):
-            self.edit(request, destination="src/shared.txt")
             return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)

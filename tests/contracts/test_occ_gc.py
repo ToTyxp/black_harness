@@ -7,7 +7,7 @@ import shutil
 from time import time
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _jj_backend
+from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc
 from boxes.worktree_occ._state import write_json
 from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR, STATUS_RUNS_LIMIT
 from contracts.primitives.atomic_io import file_lock, try_lock_existing
@@ -65,9 +65,9 @@ class OccGcExam(OccTestBase):
 
         with patch.object(_git, "git", check):
             preview = self.engine.gc(self.repo)
-        self.assertFalse(preview["clones"][0]["reclaimable"])
+        self.assertEqual(preview["clones"], [])
         self.assertEqual(before, set(state.root.rglob("*")))
-        self.assertTrue(Path(run["slices"]["one"]["wt_real"]).exists())
+        self.assertFalse(Path(run["slices"]["one"]["wt_real"]).exists())
 
     def test_lock_probes_release_previous_descriptor(self):
         self.init(self.engine, "one")
@@ -114,7 +114,7 @@ class OccGcExam(OccTestBase):
         self.assertTrue(all(preview["orphan_ref_buckets"].values()))
         state = self.repo_state
         archive = state.workspace_root / "batch/.recast-old"
-        archive.mkdir()
+        archive.mkdir(parents=True)
         # GC probes a slice held by another thread, with its own policy-first lock order.
         with ThreadPoolExecutor(max_workers=1) as pool, state.slice_lock("batch", "one"):
             busy = pool.submit(self.engine.gc, self.repo, apply=True, instance_ids=[run["instance_id"]]).result()
@@ -128,7 +128,7 @@ class OccGcExam(OccTestBase):
         self.assertFalse(archive.parent.exists())
         self.assertTrue((state.root / "runs/batch.json").is_file())
         self.assertIn(staged["staged_ref"], result["removed_refs"])
-        self.assertTrue(result["removed_graphs"])
+        self.assertEqual(result["removed_graphs"], [])
         self.assertTrue(Path(receipt.merge_record).exists())
         self.assertEqual(set(self.engine.gc(self.repo, apply=True)["removed_refs"]),
                          {"refs/bbx/lost", "refs/bbx/reachable"})
@@ -152,7 +152,7 @@ class OccGcExam(OccTestBase):
         self.assertIn(old, result["removed_refs"])
         self.engine.gc(self.repo, apply=True)
         self.assertEqual(_git.ref_oid(self.repo, unknown), landed["landed_oid"])
-        self.assertTrue(Path(row["archive"]).exists())
+        self.assertIsNone(row["archive"])
 
     def _escalated_draft(self):
         gate = "test -f base.txt"
@@ -297,14 +297,26 @@ class OccGcExam(OccTestBase):
         self.assertEqual(result["removed_probes"], [str(cold)])
         self.assertTrue(fresh.exists())
 
+    def test_legacy_draft_reclamation_preserves_untrusted_ignores_and_dirty_files(self):
+        item = {"base_sha": self.base, "head_sha": self.base}
+        worker = self.root / "draft"
+        command(self.repo, "clone", "--quiet", "--no-local", str(self.repo), str(worker))
+        self.assertTrue(_legacy_jj_gc.reclaimable(self.repo, worker, item))
+        hidden = worker / "src/build"
+        hidden.mkdir()
+        (hidden / ".gitignore").write_text("*\n")
+        (hidden / "payload").touch()
+        self.assertFalse(_legacy_jj_gc.reclaimable(self.repo, worker, item))
+        shutil.rmtree(hidden)
+        (worker / "base.txt").write_text("draft\n")
+        self.assertFalse(_legacy_jj_gc.reclaimable(self.repo, worker, item))
+
     def test_legacy_gc_checks_binding_operation_and_entire_batch_before_removal(self):
         legacy = self.repo_state.workspace_root
         state_root = self.repo_state.root
         state_root.mkdir()
         (state_root / "workspace_id").write_text("Moved_repo-123456")
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            run = self.init(self.engine, "first", "second")
+        run = self.init(self.engine, "first", "second")
         state = self.repo_state
         graph = legacy / ".branches" / run["instance_id"] / "branch_jj"
         graph.mkdir(parents=True)
@@ -324,16 +336,16 @@ class OccGcExam(OccTestBase):
         self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
         binding.unlink()
 
-        def remove(local, batch, item, fence, primary_graph):
+        def remove(repo, local, batch, item, fence, primary_graph):
             self.assertEqual(local.workspace_root, legacy)
             workers[item["slice_id"]].rmdir()
 
-        with (patch.object(_jj_backend, "inspect_worker", side_effect=lambda *args: Path(args[2]["wt_real"])),
-              patch.object(_jj_backend, "_operation", return_value="unexpected") as operation,
-              patch.object(_gc._candidate_tree, "reclaimable", side_effect=[True, False, True, True]),
-              patch.object(_jj_backend, "remove_worker", side_effect=remove),
-              patch.object(_jj_backend, "_check_store"),
-              patch.object(_jj_backend, "_workspace_names", return_value={"default"})):
+        with (patch.object(_legacy_jj_gc, "inspect_worker", side_effect=lambda *args: Path(args[2]["wt_real"])),
+              patch.object(_legacy_jj_gc, "_operation", return_value="unexpected") as operation,
+              patch.object(_legacy_jj_gc, "reclaimable", side_effect=[True, False, True, True]),
+              patch.object(_legacy_jj_gc, "remove_worker", side_effect=remove),
+              patch.object(_legacy_jj_gc, "_check_store"),
+              patch.object(_legacy_jj_gc, "_workspace_names", return_value={"default"})):
             self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
             operation.return_value = "owned"
             self.assertFalse(self.engine.gc(self.repo, apply=True)["removed_clones"])
@@ -350,11 +362,9 @@ class OccGcExam(OccTestBase):
         raw = self.root.with_name(self.root.name.swapcase()) if alias else self.root
         if alias and (not raw.exists() or resolve_canonical_path(raw) != self.root):
             self.skipTest("requires case-insensitive storage with canonical spelling")
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            runs = [self.init(self.engine, "one")]
-            if dirty:
-                runs.append(self.init(self.engine, "two", run_id="draft"))
+        runs = [self.init(self.engine, "one")]
+        if dirty:
+            runs.append(self.init(self.engine, "two", run_id="draft"))
         self.approve_delivery(self.engine)
         self.engine.merge_main(self.repo, "delivery", self.base, cleanup=True)
         state = self.repo_state
@@ -371,33 +381,28 @@ class OccGcExam(OccTestBase):
             path.mkdir(parents=True)
             item["wt_real"] = str(raw / path.relative_to(self.root))
             state.save_run(run)
-            names.add(_jj_backend.workspace_name(run, item))
+            names.add(_legacy_jj_gc.workspace_name(run, item))
         if not alias:
             (state.root / "workspace_id").write_text("Moved_repo-123456")
         current = self.repo_state
         _git.ensure_workspace_identity(self.repo, current)
-        primary = _jj_backend._graph(current, run)
+        primary = _legacy_jj_gc._graph(current, run)
         old = legacy / primary.relative_to(current.workspace_root)
         for graph in (old,) if alias else (old, primary):
             graph.mkdir(parents=True)
             command(graph, "init", "--quiet", "--template=")
-        journal = _jj_backend._journal(state, run, create=True)
+        journal = _legacy_jj_gc._journal(state, run, create=True)
         write_json(journal, {"expected_op_id": "old" if alias else "primary"})
-
-        def forget(graph, *args):
-            self.assertEqual(graph, old)
-            self.assertEqual(args[:-1], ("--ignore-working-copy", "workspace", "forget"))
-            names.remove(args[-1])
 
         for name, effect in (
             ("inspect_worker", lambda local, batch, item, fence: resolve_canonical_path(item["wt_real"])),
             ("_operation", lambda graph: "old" if graph == old else "primary"),
             ("_workspace_names", lambda graph: names if graph == old else {"default"}),
-            ("_jj", forget),
+            ("_jj", AssertionError("No workspace mutation during GC")),
         ):
-            self.enterContext(patch.object(_jj_backend, name, side_effect=effect))
-        self.enterContext(patch.object(_jj_backend, "_check_store"))
-        self.enterContext(patch.object(_gc._candidate_tree, "reclaimable",
+            self.enterContext(patch.object(_legacy_jj_gc, name, side_effect=effect))
+        self.enterContext(patch.object(_legacy_jj_gc, "_check_store"))
+        self.enterContext(patch.object(_legacy_jj_gc, "reclaimable",
                                        side_effect=lambda repo, worker, item: worker.parent.name != "draft"))
         return legacy, old, primary, journal
 
@@ -448,7 +453,8 @@ class OccGcExam(OccTestBase):
         self.approve_delivery(self.engine)
         receipt = self.engine.merge_main(self.repo, "delivery", landed["landed_oid"], cleanup=True)
         cleaned = self.engine.gc(self.repo, apply=True, instance_ids=[receipt.instance_id])
-        self.assertTrue(cleaned["removed_clones"] and cleaned["removed_graphs"])
+        self.assertEqual(cleaned["removed_clones"], [])
+        self.assertEqual(cleaned["removed_graphs"], [])
         state = self.repo_state
         self.assertFalse(Path(run["child_wt"]).exists())
         (state.root / "workspace_id").unlink()
@@ -477,9 +483,7 @@ class OccGcExam(OccTestBase):
         self.assertEqual(cold.read_bytes(), original)
 
     def test_unbound_legacy_gc_distinguishes_copy_from_rename(self):
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            run = self.init(self.engine, "one")
+        run = self.init(self.engine, "one")
         state = self.repo_state
         worker = Path(run["slices"]["one"]["wt_real"])
         worker.mkdir(parents=True)
@@ -493,12 +497,12 @@ class OccGcExam(OccTestBase):
         (state.root / "workspace_id").unlink()
         (state.workspace_root / ".bbx-workspace.json").unlink()
         copy = shutil.copytree(self.repo, self.root / "copy")
-        with (patch.object(_jj_backend, "inspect_worker", return_value=worker),
-              patch.object(_jj_backend, "_operation", return_value="owned"),
-              patch.object(_gc._candidate_tree, "reclaimable", return_value=True),
-              patch.object(_jj_backend, "remove_worker", side_effect=lambda *_: worker.rmdir()),
-              patch.object(_jj_backend, "_check_store"),
-              patch.object(_jj_backend, "_workspace_names", return_value={"default"})):
+        with (patch.object(_legacy_jj_gc, "inspect_worker", return_value=worker),
+              patch.object(_legacy_jj_gc, "_operation", return_value="owned"),
+              patch.object(_legacy_jj_gc, "reclaimable", return_value=True),
+              patch.object(_legacy_jj_gc, "remove_worker", side_effect=lambda *_: worker.rmdir()),
+              patch.object(_legacy_jj_gc, "_check_store"),
+              patch.object(_legacy_jj_gc, "_workspace_names", return_value={"default"})):
             for apply in (False, True):
                 denied = self.engine.gc(copy, apply=apply)
                 self.assertTrue(denied["warnings"])
@@ -517,9 +521,7 @@ class OccGcExam(OccTestBase):
         self.assertFalse((self.repo / ".git/bbx/jj" / journal.name).exists())
 
     def test_worker_path_error_vetoes_whole_batch(self):
-        with (patch.object(_jj_backend, "require_version"),
-              patch.object(_jj_backend, "_create_workspace", return_value={})):
-            run = self.init(self.engine, "first", "second")
+        run = self.init(self.engine, "first", "second")
         state = self.repo_state
         archive = state.workspace_root / "batch/.recast-first"
         archive.mkdir(parents=True)
@@ -532,9 +534,9 @@ class OccGcExam(OccTestBase):
         out = dict(clones=[], warnings=[], archives=[], removed_archives=[], removed_clones=[])
         merge = {"run_ids": ["batch"], "slice_dispositions": {"batch": {
             "first": "engine_landed", "second": "engine_landed"}}}
-        with (patch.object(_jj_backend, "inspect_worker"), patch.object(_gc._candidate_tree, "reclaimable",
+        with (patch.object(_legacy_jj_gc, "inspect_worker"), patch.object(_legacy_jj_gc, "reclaimable",
                                                                       return_value=True),
-              patch.object(_jj_backend, "remove_worker") as remove):
+              patch.object(_legacy_jj_gc, "remove_worker") as remove):
             self.assertFalse(_gc._batch(self.repo, state, run, None, out, True, merge, True, owners))
             remove.assert_not_called()
         self.assertIn("WORKER_PATH_DENY", out["warnings"][0]["detail"])

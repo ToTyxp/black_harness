@@ -5,12 +5,11 @@ from contextlib import ExitStack
 import os
 from time import monotonic
 
-from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import TurnResult
-from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
+from contracts.ports.worktree_contract import F3_MAX_PARALLEL_SLOTS, LeaseTicket, SubmitResult, TicketBinding
 from vocab import BbxError, parse_run_id, short_branch_name
 
-from . import _budget, _landing, _git as g, _jj_backend as jj, _lease_state as leases, _records
+from . import _budget, _landing, _git as g, _lease_state as leases, _records
 from ._rounds import RoundRequest
 from ._spec import latest
 
@@ -125,7 +124,7 @@ class WorkerCamp:
         run, items = _camp_transaction(state, receipt, start=True)
         if not items:
             return
-        limit = min(len(items), get_pool_policy().max_active_write_turns)
+        limit = min(len(items), F3_MAX_PARALLEL_SLOTS)
         errors = []
         with ThreadPoolExecutor(max_workers=limit) as pool:
             jobs = [pool.submit(self._execute_job, repo, state, run, item) for item in items]
@@ -144,8 +143,6 @@ class WorkerCamp:
         error = "JOB_INTERRUPTED"
         started = monotonic()
         try:
-            if jj.create_worker(repo, state, run, item, self._fence) is None:
-                return state.run(run_id)["slices"][sid]["lease"]
             result = self._rounds.run(RoundRequest(
                 repo, state, run_id, sid, lease_id=lease_id, model=budget["frozen_model"],
                 effort=item["reserved_effort"], max_attempts=budget["max_attempts"],
@@ -153,8 +150,12 @@ class WorkerCamp:
         except BaseException as exc:
             if isinstance(exc, BbxError):
                 error = exc.code
-            if events := self._rounds.worker_events:
-                events.finish(str(repo), TurnResult(False, 1, reason=error), started, budget["attempt_id"])
+            if "edits" not in item["spec"] and (events := self._rounds.worker_events):
+                attempt = latest(state.run(run_id)["slices"][sid])
+                key = budget["attempt_id"]
+                if attempt and attempt.get("lease_id") == lease_id and attempt.get("attempt_states"):
+                    key = _budget.authorizations(attempt)[-1]
+                events.finish(str(repo), TurnResult(False, 1, reason=error), started, key)
             raise
         else:
             events = self._rounds.worker_events

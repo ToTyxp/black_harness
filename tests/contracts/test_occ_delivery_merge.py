@@ -82,7 +82,6 @@ class OccDeliveryMergeExam(OccTestBase):
 
     def test_overlapping_slices_do_not_advance_target(self):
         def worker(request):
-            self.edit(request, destination="src/shared.txt")
             return complete(request, "src/shared.txt")
 
         engine = WorktreeOccEngine(worker)
@@ -137,8 +136,7 @@ class OccDeliveryMergeExam(OccTestBase):
             sid = parsed_prompt(request)["slice_id"]
             modified = lines.copy()
             modified[slices.index(sid) * 10 + 3] = f"{sid}\n".encode()
-            self.write_content(request, path, b"".join(modified))
-            return complete(request, path)
+            return complete(request, path, contents={path: b"".join(modified).decode()})
 
         checked = []
 
@@ -213,12 +211,11 @@ class OccDeliveryMergeExam(OccTestBase):
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
             if sid == "s2":
-                self.write_content(request, dependency, b"disabled\n")
+                return complete(request, dependency, contents={dependency: "disabled\n"})
             else:
                 modified = lines.copy()
                 modified[0 if sid == "s1" else -1] = f"{sid}\n".encode()
-                self.write_content(request, shared, b"".join(modified))
-            return complete(request, dependency if sid == "s2" else shared)
+                return complete(request, shared, contents={shared: b"".join(modified).decode()})
 
         dependency_check = f'test "$(cat {dependency})" = ready'
         commands = {"s1": dependency_check, "s2": f"test -f {dependency}", "s3": f"test -f {shared}"}
@@ -248,11 +245,12 @@ class OccDeliveryMergeExam(OccTestBase):
 
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]
+            contents = {}
             for path, index in edits[sid]:
                 modified = lines.copy()
                 modified[index] = f"{sid}\n"
-                self.write_content(request, path, "".join(modified).encode())
-            return complete(request, *(name for name, _ in edits[sid]))
+                contents[path] = "".join(modified)
+            return complete(request, *contents, contents=contents)
 
         dependency_check = f"! grep -qx s1 {shared}"
         commands = {"s1": f"! grep -qx s3 {shared}", "s2": dependency_check,

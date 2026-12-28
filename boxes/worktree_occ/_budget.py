@@ -6,7 +6,9 @@ from time import monotonic, time
 
 from contracts.policies.model_policy import AUTO_ESCALATE_MAX_EFFORT, WORKER_REASONING_EFFORTS, resolve_role_turn_policy
 from contracts.ports.runner_contract import BudgetEnvelope, TurnResult, next_attempt_id
-from contracts.ports.worktree_contract import AUTO_HEALABLE_REASONS, BranchContract, WorkerBudgetPort, WorkerEvents
+from contracts.ports.worktree_contract import (
+    AUTO_HEALABLE_REASONS, F3_MAX_PARALLEL_SLOTS, BranchContract, WorkerBudgetPort, WorkerEvents,
+)
 from vocab import BbxError
 
 from . import _lease_state as leases
@@ -33,7 +35,7 @@ def check_attempts(run, item):
         raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
 
 
-def envelope(run, item, model, effort, requested, contract):
+def envelope(run, item, model, effort, requested, contract, *, deterministic=False):
     limits = run["branch_contract"]
     for key in ("frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts"):
         if limits[key] != getattr(contract, key):
@@ -49,10 +51,12 @@ def envelope(run, item, model, effort, requested, contract):
         raise BbxError("budget", "BUDGET_EFFORT_EXCEEDED", effort)
     if deadline is not None and time() >= deadline:
         raise BbxError("budget", "BUDGET_DEADLINE_EXCEEDED")
-    check_attempts(run, item)
+    if not deterministic:
+        check_attempts(run, item)
     scope = f"{run['instance_id']}:{run['run_id']}:{item['slice_id']}:{item['generation']}"
-    remaining = min(requested, maximum - used) if maximum is not None else requested
-    return BudgetEnvelope(frozen or model, cap, remaining, limits["max_parallel"] or len(run["slices"]),
+    remaining = min(requested, maximum - used) if maximum is not None and not deterministic else requested
+    parallel = min(limits["max_parallel"] or F3_MAX_PARALLEL_SLOTS, F3_MAX_PARALLEL_SLOTS)
+    return BudgetEnvelope(frozen or model, cap, remaining, parallel,
                           deadline, f"{scope}:{len(item['rounds']) + 1}")
 
 
@@ -95,8 +99,23 @@ def prepare(item, attempt, budget):
                    budget=asdict(budget), attempt_state="pending", attempt_states={})
 
 
+def context_id(base, number):
+    return f"{base}:ctx{number}"
+
+
+def authorizations(attempt):
+    """Recover dispatch order independently of snapshot key sorting."""
+    base = attempt["budget"]["attempt_id"]
+    count = attempt.get("context_rounds", 0)
+    tiers = len(attempt["attempt_states"]) - count
+    return ([next_attempt_id(base, i) for i in range(tiers)]
+            + [context_id(base, i + 1) for i in range(count)])
+
+
 def charged(attempt):
-    return sum(value != "unused" for value in attempt["attempt_states"].values())
+    states = attempt["attempt_states"]
+    return sum(value != "unused" for key, value in states.items()
+               if not key.startswith(attempt["budget"]["attempt_id"] + ":ctx"))
 
 
 def update_usage(item, attempt):
