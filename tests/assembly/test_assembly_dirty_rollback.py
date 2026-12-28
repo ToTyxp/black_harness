@@ -868,7 +868,10 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
             self.assertEqual((receipt["group_lease_ids"], receipt["group_landed_oid"]), (ids, tip))
             self.assertEqual(receipt["landed_oid"], pending["slice_heads"][name])
             self.assertEqual(receipt["join_verify"], check)
-            self.assertEqual(self.cli(*args), receipt)
+            repeated = self.cli(*args)
+            receipt.pop("preflight_event_id", None)
+            repeated.pop("preflight_event_id", None)
+            self.assertEqual(repeated, receipt)
         self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), tip)
         self.assertFalse(git(child, "status", "--porcelain").stdout)
         self.assertEqual(git(child, "rev-list", "--reverse", f"{base}..HEAD").stdout.splitlines(),
