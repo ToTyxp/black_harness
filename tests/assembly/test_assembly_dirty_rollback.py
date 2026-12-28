@@ -34,7 +34,7 @@ from vocab import BbxError, WORKTREE_ROOT_PREFIX
 SYNTHETIC_PREFIXES = ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "post_error_")
 
 
-class DirtyRollbackTests(RuntimeTestBase):
+class _DirtyRollbackBase(RuntimeTestBase):
     def paths(self, home):
         self.releases = home / ".gemini-codex-runs/releases"
         self.plugins = home / ".gemini/config/plugins"
@@ -62,18 +62,6 @@ class DirtyRollbackTests(RuntimeTestBase):
                  "print(MCP_HOST_TIMEOUT_SEC)"], cwd=self.runtime_dir, timeout=15,
             )
             self.assertEqual(config["mcpServers"]["bbx"]["timeoutSeconds"], int(expected))
-
-    def test_refuse_unlisted_before_git_export(self):
-        self.paths(self.home)
-        old = self.releases / "existing"
-        old.mkdir()
-        current = self.releases / "current"
-        current.symlink_to(old.name)
-        unlisted = "a" * 40
-        self.assertNotIn(unlisted, STABLE_RELEASES)
-        self.publish("--rollback", unlisted, reject=True)
-        self.assertEqual(current.readlink(), Path(old.name))
-        self.assertFalse((self.releases / unlisted).exists())
 
     def cli(self, command, *args, error=False):
         proc = subprocess.run(
@@ -156,6 +144,20 @@ class DirtyRollbackTests(RuntimeTestBase):
         observer = dict(socket_path=str(resolve_pool_socket_path(self.cfg)), token="test")
         write_private(self.cfg / "pool-observer.json", json.dumps(observer).encode())
         self.assertEqual((self.cfg / "pool-observer.json").stat().st_mode & 0o777, 0o600)
+
+
+class DirtyRollbackWorkspaceTests(_DirtyRollbackBase):
+    def test_refuse_unlisted_before_git_export(self):
+        self.paths(self.home)
+        old = self.releases / "existing"
+        old.mkdir()
+        current = self.releases / "current"
+        current.symlink_to(old.name)
+        unlisted = "a" * 40
+        self.assertNotIn(unlisted, STABLE_RELEASES)
+        self.publish("--rollback", unlisted, reject=True)
+        self.assertEqual(current.readlink(), Path(old.name))
+        self.assertFalse((self.releases / unlisted).exists())
 
     def test_linked_lead_round_trip(self):
         self._linked_lead_round_trip(case_alias=False)
@@ -633,6 +635,8 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertFalse(git(child, "status", "--porcelain").stdout)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
+
+class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
     def test_failed_candidate_allows_rollback_before_and_after_cleanup(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
@@ -919,6 +923,8 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertNotEqual(rebuilt["staged_oid"], exported["pinned_oid"])
         self.assertEqual(git(self.repo, "show", rebuilt["staged_oid"] + ":one").stdout, "replacement")
 
+
+class DirtyRollbackRoundTripTests(_DirtyRollbackBase):
     def test_stable_verify_patch_requires_restoring_inline_edits_before_dispatch(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
