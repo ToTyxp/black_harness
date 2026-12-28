@@ -768,6 +768,15 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         branch = "feat/inline"
         self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")
         occ = self.runtime.occ
+        escalated = self.submit_and_wait(branch, "worker", "false")
+        self.assertEqual(escalated["state"], "ESCALATED")
+        rid = escalated["run_id"]
+        original = occ.status(self.repo, rid)["run"]
+        source = original["slices"]["s1"]
+        self.assertEqual(source["head_sha"], source["rounds"][-1]["pinned_oid"])
+        self.assertTrue(source["rounds"][-1]["fence_ok"])
+        replacement = dict(scope=source["spec"]["scope"], edits=[dict(op="create", path="worker", new="replacement")])
+        self.cli("update-spec", rid, "s1", "--patch", json.dumps(replacement))
         edits = [dict(op="create", path="one", new="inline")]
         ticket, = occ.submit(self.repo, branch=branch, request_id="inline", slices=[dict(
             slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="false", edits=edits)]).tickets
@@ -776,10 +785,29 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
             self.assertFalse(occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)["ok"])
             failed = occ.status(self.repo, ticket.run_id)["run"]["slices"]["one"]
             self.assertEqual(failed["lease"]["state"], "ESCALATED")
+            self.assertIs(failed["inline_edits"], True)
             self.publish("--rollback", stable)
-            updated = self.cli("update-spec", *args, "--patch", json.dumps({"verify_cmd": "true"}))
-            self.assertNotIn("edits", updated["spec"])
+            for target in (args, (rid, "s1")):
+                updated = self.cli("update-spec", *target, "--patch", json.dumps({"verify_cmd": "true"}))
+                self.assertNotIn("edits", updated["spec"])
             self.publish("--target-sha", current)
+            recovered = occ.status(self.repo, rid)["run"]
+            self.assertEqual(recovered["manifest"], original["manifest"])
+            self.assertEqual(recovered["request"], original["request"])
+            item = recovered["slices"]["s1"]
+            self.assertEqual(item["rounds"], source["rounds"])
+            self.assertIs(item["inline_edits"], True)
+            self.assertIsNone(item["staged_oid"])
+            for method in (occ.reverify_slice, occ.run_slice):
+                with self.assertRaises(BbxError) as denied:
+                    method(self.repo, rid, "s1", auto_stage=True)
+                self.assertEqual(denied.exception.code, "SPEC_INCOMPLETE")
+                self.assertIn("edits", str(denied.exception))
+                self.assertEqual(occ.status(self.repo, rid)["run"], recovered)
+            occ.update_spec(self.repo, rid, "s1", patch=replacement)
+            rebuilt = occ.run_slice(self.repo, rid, "s1", auto_stage=True)
+            self.assertNotEqual(rebuilt["staged_oid"], item["head_sha"])
+            self.assertEqual(git(self.repo, "show", rebuilt["staged_oid"] + ":worker").stdout, "replacement")
             before = occ.status(self.repo, ticket.run_id)["run"]["slices"]["one"]
             with self.assertRaises(BbxError) as denied:
                 occ.run_slice(self.repo, *args)

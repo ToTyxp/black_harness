@@ -381,9 +381,9 @@ class SliceRounds:
                         _recast.ready(repo, state, run, sid, item, self.fence)
             item = item_for(run, sid)
             if reverify and auto_stage and (pending := item.get("pending_stage")) and not item.get("staged_oid"):
+                number = _validate_round_preflight(run, item, expect_round, continuation)
                 attempt = latest(item)
                 if expect_round is not None:
-                    number = _check_expected_round(item, expect_round)
                     if attempt.get("round_id") != f"r{number}" or attempt.get("pinned_oid") != pending:
                         raise BbxError("round", "ROUND_CONFLICT", f"Pending stage does not match r{number}")
                 staged = _stage.stage(repo, state, run_id, sid)

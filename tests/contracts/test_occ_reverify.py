@@ -1,14 +1,73 @@
 """Reverify against the latest worker receipt and frozen contract."""
 
 import unittest
+from unittest.mock import Mock
 
-from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _git
+from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _git, _stage
 from contracts.ports.runner_contract import TurnResult
 from tests.contracts._occ_test_base import OccTestBase, complete, parsed_prompt
 from vocab import BbxError
 
 
 class OccReverifyExam(OccTestBase):
+    def test_first_inline_patch_survives_stripping_before_its_first_run(self):
+        worker = Mock(side_effect=self.edit_worker)
+        engine = WorktreeOccEngine(worker)
+        args = self.repo, "batch", "one"
+        initial = self.init(engine, "one", command_line="false")
+        first = engine.run_slice(*args)
+        self.assertFalse(first["ok"])
+        self.assertTrue(first["fence_ok"])
+        patch = {"edits": [dict(op="create", path="src/one.txt", new="replacement")]}
+        engine.update_spec(*args, patch=patch)
+        state = self.repo_state
+        run = state.run("batch")
+        item = run["slices"]["one"]
+        self.assertEqual(run["manifest"], initial["manifest"])
+        self.assertNotIn("edits", item["rounds"][0]["spec"])
+        # The stable writer projects only the spec onto its known fields.
+        del item["spec"]["edits"]
+        state.save_run(run)
+        changed = engine.update_spec(*args, patch={"verify_cmd": "true"})
+        self.assertEqual(changed["missing"], ["edits"])
+        before = state.run("batch")
+        item = before["slices"]["one"]
+        self.assertIs(item["inline_edits"], True)
+        with self.assertRaises(BbxError) as denied:
+            _candidate_tree.owner(item, item["rounds"][0])
+        self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        for method in (engine.reverify_slice, engine.run_slice):
+            with self.subTest(method=method), self.assertRaises(BbxError) as denied:
+                method(*args, auto_stage=True)
+            self.assertEqual(denied.exception.code, "SPEC_INCOMPLETE")
+            self.assertEqual(state.run("batch"), before)
+        self.assertIsNone(_git.ref_oid(self.repo, _git.staged_ref("batch", "one")))
+        self.assertFalse(engine.update_spec(*args, patch=patch)["missing"])
+        with self.assertRaises(BbxError) as denied:
+            engine.reverify_slice(*args, auto_stage=True)
+        self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        rebuilt = self.run_and_stage(engine, "one")
+        self.assertNotEqual(rebuilt["staged_oid"], first["pinned_oid"])
+        worker.assert_called_once()
+
+    def test_pending_stage_cannot_publish_a_worker_export_after_edits_are_stripped(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "one")
+        first = engine.run_slice(self.repo, "batch", "one")
+        self.assertTrue(first["ok"], first)
+        state = self.repo_state
+        run = state.run("batch")
+        run["slices"]["one"].update(inline_edits=True, pending_stage=first["pinned_oid"])
+        state.save_run(run)
+        with self.assertRaises(BbxError) as denied:
+            engine.reverify_slice(self.repo, "batch", "one", auto_stage=True)
+        self.assertEqual(denied.exception.code, "SPEC_INCOMPLETE")
+        with state.slice_transaction("batch", "one"), self.assertRaises(BbxError) as denied:
+            _stage.stage(self.repo, state, "batch", "one")
+        self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        self.assertEqual(state.run("batch"), run)
+        self.assertIsNone(_git.ref_oid(self.repo, _git.staged_ref("batch", "one")))
+
     def test_session_and_candidate_skip_failed_reverify_but_require_worker_pins(self):
         calls = []
 

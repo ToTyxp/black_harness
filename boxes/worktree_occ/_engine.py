@@ -42,6 +42,14 @@ def _batch_receipt(state, run):
     return {"run_id": run["run_id"], "run": _project_run(state, run)}
 
 
+def _spec_snapshot(value, version):
+    snapshot = {"spec": value, "spec_version": version}
+    # A stable writer projects the spec but preserves sibling fields on the slice.
+    if "edits" in value:
+        snapshot["inline_edits"] = True
+    return snapshot
+
+
 class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
@@ -145,7 +153,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                 run["prior_review"] = last.out_path
         for sid, value in manifest.items():
             run["slices"][sid] = {
-                "slice_id": sid, "spec": _bind_spec(value, run), "spec_version": 1,
+                "slice_id": sid, **_spec_snapshot(_bind_spec(value, run), 1),
                 "base_sha": base, "head_sha": base, "ready": True,
                 "wt_real": str(g.worker_path(state, run_id, sid)), "rounds": [], "session_id": None,
                 "pending_stage": None, "staged_oid": None, "staged_round_id": None, "pending_recast": None,
@@ -209,7 +217,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                                    "The updated scope must include the current branch protection.")
             if value != item["spec"]:
                 _recast.supersede_legacy(state.primary, run, item, value)
-                item.update(spec=value, spec_version=item["spec_version"] + 1)
+                item.update(_spec_snapshot(value, item["spec_version"] + 1))
                 leases.save_run(state, run)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
                     "missing": missing_spec(run, item)}

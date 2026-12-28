@@ -12,6 +12,7 @@ from contracts.primitives.path_rules import fold, is_metadata_path, repo_path
 from vocab import BbxError
 
 from . import _edits, _git as g
+from ._spec import edits_stripped
 from .hooks.rules import BLOB_LIMIT, F3_FORMAT, MAX_BLOB_BYTES, body_lines, check_changes, check_path, raw_changes
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
@@ -192,12 +193,13 @@ def edits_changed(frozen, current):
     return frozen.get("edits") != current.get("edits")
 
 
-def owner(item, attempt):
+def owner(item, attempt, *, run=None):
     """Bind every reuse to the worker that exported the commit, including after reverify."""
     require_pins(attempt)
     original = exporter(item, attempt)
     require_pins(original)
-    if "candidate_delta" not in original or edits_changed(original["spec"], item["spec"]):
+    if ("candidate_delta" not in original or edits_stripped(run, item)
+            or edits_changed(original["spec"], item["spec"])):
         raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", "Run the current specification again")
     return original
 
@@ -271,6 +273,6 @@ def audit(repo, run, item, attempt):
     """Validate the persisted OID and original round identity independently of the draft."""
     check_origin(repo, run, item, attempt)
     tip = attempt["pinned_oid"]
-    entries = _audit_delta(repo, attempt, owner(item, attempt))
+    entries = _audit_delta(repo, attempt, owner(item, attempt, run=run))
     return {"head_sha": tip, "full_commits": [tip], "delta_commits": [] if tip == attempt["expected_head_sha"] else [tip],
             "touched_paths": sorted(path for path, _, _ in entries), "fence_ok": True, "clean": True}

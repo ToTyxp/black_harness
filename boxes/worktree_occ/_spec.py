@@ -88,7 +88,9 @@ def spec(raw):
 def edits_stripped(run, item):
     """A stable update can drop edits. Only an explicit patch can restore them."""
     return "edits" not in item["spec"] and (
-        "edits" in run["manifest"][item["slice_id"]] or any("edits" in row["spec"] for row in item["rounds"])
+        item.get("inline_edits") is True
+        or run is not None and "edits" in run["manifest"][item["slice_id"]]
+        or any("edits" in row["spec"] for row in item["rounds"])
     )
 
 
