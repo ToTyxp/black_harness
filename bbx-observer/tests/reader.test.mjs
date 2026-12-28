@@ -655,6 +655,29 @@ test('partial and final receipts carry one verification despite cumulative slice
   assert.deepEqual(await snapshot({ landed: final }), [[true, null], [true, true]]);
 });
 
+test('pending group publication projects only its matching UNKNOWN sentinel as the submitted anchor', async t => {
+  const { repo, root, save } = fixture(t);
+  const anchor = { run_id: 'r', instance_id: 'current', slice_id: 'a', lease_id: 'lease-a',
+    generation: 1, state: 'SUBMITTED', thread_id: 'anchor-thread' };
+  const peer = { ...anchor, slice_id: 'b', lease_id: 'lease-b', thread_id: 'peer-thread' };
+  const sentinel = { ...anchor, state: 'UNKNOWN', thread_id: null };
+  const group = { mode: 'absorb_group', lease_ids: ['lease-a', 'lease-b'], anchor_lease: anchor };
+  async function snapshot(pending) {
+    save(join(root, 'runs/r.json'), { instance_id: 'current', run_id: 'r', planned_slices: ['a', 'b'],
+      slices: { a: { lease: sentinel, rounds: [] }, b: { rounds: [] } },
+      pending_f3_landing: pending, publication_leases: [peer] });
+    const { leases, runs } = await readStatus(repo);
+    return [leases.map(lease => [lease.slice_id, lease.state]), runs[0].slices[0].session_id];
+  }
+  assert.deepEqual(await snapshot(group), [[['a', 'SUBMITTED'], ['b', 'SUBMITTED']], 'anchor-thread']);
+  const unknown = [[['a', 'UNKNOWN'], ['b', 'SUBMITTED']], null];
+  assert.deepEqual(await snapshot({ ...group, anchor_lease: { ...anchor, lease_id: 'other' } }), unknown);
+  assert.deepEqual(await snapshot({ ...group, anchor_lease: { ...anchor, slice_id: 'b' } }), unknown);
+  assert.deepEqual(await snapshot({ ...group, anchor_lease: undefined }), unknown);
+  assert.deepEqual(await snapshot({ ...group, mode: 'other' }), unknown);
+  assert.deepEqual(await snapshot(null), unknown);
+});
+
 test('atomic publication binds each merged-tree check to its absorbed group member', async t => {
   const { repo, root, save } = fixture(t);
   const slices = {};

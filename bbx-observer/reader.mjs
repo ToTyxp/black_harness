@@ -75,7 +75,9 @@ function indexTurns(events) {
   return { byId, byAttempt, audits };
 }
 
-function projectedLease(lease) {
+function projectedLease(lease, anchor, sliceId) {
+  if (lease.state === 'UNKNOWN' && anchor?.state === 'SUBMITTED' && anchor.slice_id === sliceId &&
+      anchor.lease_id && anchor.lease_id === lease.lease_id) return anchor;
   if (lease.state !== 'ACTIVE') return lease;
   if (Number.isInteger(lease.job_pid) && lease.job_pid > 0 && lease.job_pid <= 0x7fffffff) {
     try {
@@ -119,11 +121,13 @@ function summarizeRun(run, updated, turns) {
   if (run.pending_landing != null && run.pending_f3_landing != null) throw new QueryError('INVALID_RUN');
   const slices = [], worker_rounds = [], leases = [];
   const landing = run.landed ?? run.partial_landed;
+  const pending = run.pending_f3_landing;
+  const anchor = pending?.mode === 'absorb_group' ? pending.anchor_lease : null;
   const committed = new Set(Object.keys(landing?.slice_heads ?? {}));
   const ready = run.planned_slices.filter(id => run.slices[id]?.staged_oid || committed.has(id)).length;
   let staged = 0;
   for (const [slice_id, item] of Object.entries(run.slices)) {
-    const lease = item.lease && projectedLease(item.lease);
+    const lease = item.lease && projectedLease(item.lease, anchor, slice_id);
     if (openLease(lease)) leases.push(lease);
     if (item.staged_oid) staged++;
     const rounds = item.rounds.map((row, index) => {
