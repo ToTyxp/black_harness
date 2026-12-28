@@ -82,7 +82,11 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
 
         args = REPO_ROOT, self.tmp / "releases", sha
         snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
-        self.assertEqual(build_release_snapshot(*args, from_git=True), snapshot)
+        self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
+        with self.assertRaisesRegex(
+            ValueError, r"Missing release file: bbx-runtime/contracts/primitives/batch_edits\.py",
+        ):
+            build_release_snapshot(*args, from_git=True)
         runtime = snapshot / "bbx-runtime"
         policy = json.loads((runtime / "model-policy.json").read_bytes())
         turn_sec = max(row["max_sec"] for row in policy["effort_turn_timeouts"].values())
