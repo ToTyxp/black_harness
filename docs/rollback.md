@@ -29,7 +29,7 @@
 
 **提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
 
-**回滚阻断**。排空后核验 `<config_dir>/context-leases/` 的配置和代次，逐票确认续读停止。变基预登记核对工作区和回合，仅核销未派发票据。`bbx abort` 后仍可复验的动态读集候选、过期内联编辑及未完成变基均报 `CONTEXT_LEASE_PENDING`。用 `bbx wait` 吸纳、`bbx land-batch` 合流或按[规程](../boxes/conductor/rules/WORKFLOWS.md)用 `bbx recast` 撤销。
+**回滚阻断**。排空后核验 `<config_dir>/context-leases/` 配置和代次，逐票确认续读停止。变基预登记核对工作区和回合，仅核销未派发票据。缺快照时凭同分支同实例的永久合入回执核销非活跃记录。`abort` 后仍可复验的动态读集候选、过期内联编辑及未完成变基报 `CONTEXT_LEASE_PENDING`。用 `wait`、`land-batch` 或 `recast` [结清](../boxes/conductor/rules/WORKFLOWS.md)。
 
 **前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。旧暂存、中断变基或重铸用 `bbx recast` 核验归属、保留草稿并解除暂存。未就绪且已停的切片可直接 `bbx run`。新回合重建并复验。纯 Git 变基可用 `--rebase-target` 或 `--continue` 重入。
 

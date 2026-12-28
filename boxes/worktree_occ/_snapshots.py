@@ -3,16 +3,18 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict
+from hashlib import sha256
 import os
 from uuid import uuid4
 
 from contracts.ports.worktree_contract import (
-    DEFAULT_COORDINATOR, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, MergedChildRecord, ReadPin,
+    DEFAULT_COORDINATOR, BranchContract, BranchInstanceSnapshot, BranchReviewRecord, MergeReceipt, MergeTiming,
+    MergedChildRecord, ReadPin,
 )
 from contracts.primitives.path_rules import repo_path
 from vocab import (
     BbxError, CHILD_WORKTREES_DIR, DELEGATION_BRANCHES_SUBDIR, INSTANCES_SUBDIR,
-    is_ordinary_branch, short_branch_name,
+    is_ordinary_branch, parse_commit_oid, short_branch_name,
 )
 
 from . import _git as g, _records
@@ -114,6 +116,36 @@ def receipt_child(record):
         return _merged_child(record["merged_child"])
     except (TypeError, ValueError) as exc:
         raise BbxError("state", "BAD_BRANCH_SNAPSHOT", str(record.get("target_ref"))) from exc
+
+
+def qualified_merge_key(target, identity, verified):
+    instance_key = sha256(os.fsencode(f"{target}\0{identity or ''}")).hexdigest()[:24]
+    return f"{verified}.{instance_key}"
+
+
+def merge_receipt(path, record):
+    try:
+        return MergeReceipt(**{
+            **record, "merge_record": str(path), "run_ids": tuple(record["run_ids"]),
+            "merged_child": receipt_child(record) if "merged_child" in record else None,
+            "timing": MergeTiming(**record["timing"]) if "timing" in record else None,
+        })
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise BbxError("merge", "MERGE_RECORD_CONFLICT", str(path)) from exc
+
+
+def merge_receipts(records, target, *, verified=None):
+    """Only permanent receipts under the owner's Git or instance key prove retirement."""
+    for path in scan(records, f"{verified or ''}*.json"):
+        record = read_json(path)
+        if not record or record.get("target_ref") != target:
+            continue
+        receipt = merge_receipt(path, record)
+        if verified is not None and receipt.verified_sha != verified:
+            continue
+        oid = parse_commit_oid(receipt.verified_sha, phase="merge")
+        if path.stem in (oid, qualified_merge_key(target, receipt.instance_id, oid)):
+            yield path, receipt
 
 
 def _read_merge(path):

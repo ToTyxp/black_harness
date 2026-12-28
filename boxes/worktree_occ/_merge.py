@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
-from hashlib import sha256
 import os
 from pathlib import Path
 from time import monotonic
@@ -16,8 +15,8 @@ from vocab import MERGES_SUBDIR, HEADS_PREFIX, BbxError, parse_commit_oid, parse
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
 from ._snapshots import (
-    _clean_child_checkout, _instance_times, _read_merge, child_path, load_branch_snapshot, read_pins,
-    registered_child, save_branch_snapshot,
+    _clean_child_checkout, _instance_times, _read_merge, child_path, load_branch_snapshot,
+    merge_receipts, qualified_merge_key, read_pins, registered_child, save_branch_snapshot,
 )
 from ._journals import (
     _branch_runs, _check_composite, _finish_merge, _included_pending_merges, _merge_owner,
@@ -26,7 +25,7 @@ from ._journals import (
 from ._landing import _finish_landing
 from ._records import child_ref
 from ._review import _aligned_review, _unique_merge_base, _plan_sha256, review_status
-from ._state import scan, write_json
+from ._state import write_json
 from .hooks.rules import check_path
 
 
@@ -161,13 +160,11 @@ def _merge_records(records, target, identity, verified, tip):
         # A cleanup retry has only the target and SHA to locate its most recent receipt.
         history = [
             (candidate.stat().st_mtime_ns, candidate, record)
-            for candidate in scan(records, f"{verified}*.json")
-            if (record := _read_merge(candidate)) and record["target_ref"] == target
-            and record["verified_sha"] == verified
+            for candidate, record in merge_receipts(records, target, verified=verified)
         ]
         if history:
             _, path, previous = max(history)
-            expected = _merge_owner(previous)
+            expected = (target, previous.instance_id, verified)
             legacy = read_pair(path.stem)
         elif legacy[3] is not None and legacy[3]["target_ref"] == target:
             expected = _merge_owner(legacy[3])
@@ -176,8 +173,7 @@ def _merge_records(records, target, identity, verified, tip):
     if identity is not None or (tip is not None and owners - {expected}):
         if identity is None and any(owner[0] != target for owner in owners):
             raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
-        instance_key = sha256(os.fsencode(f"{target}\0{identity or ''}")).hexdigest()[:24]
-        qualified = read_pair(f"{verified}.{instance_key}")
+        qualified = read_pair(qualified_merge_key(*expected))
         if any(row is not None for row in qualified[2:]) or owners - {expected}:
             selected = qualified
     for row in selected[2:]:

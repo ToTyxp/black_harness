@@ -5,7 +5,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 from contracts.ports.worktree_contract import (
-    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, BranchInstanceSnapshot, MergeReceipt, MergeTiming,
+    BRANCH_COORDINATORS, DEFAULT_COORDINATOR, BranchInstanceSnapshot,
 )
 from contracts.primitives.path_rules import scope_patterns
 from vocab import (
@@ -19,7 +19,7 @@ from ._spec import validate_contract
 from ._state import read_json, scan, sync_directory, write_json
 from ._snapshots import (
     _cleanup_child, _delete_branch_snapshot, _read_merge, branch_snapshots, child, load_branch_snapshot,
-    receipt_child, registered_child, save_branch_snapshot,
+    merge_receipt, registered_child, save_branch_snapshot,
 )
 
 
@@ -180,18 +180,15 @@ def discard_pending(repo, pending_path, record):
     _close_journal(repo, path, pending_path, record)
 
 
-def _reconcile_parent(state, record):
-    verified = record["verified_sha"]
-    child_merge = receipt_child(record) if "merged_child" in record else None
-    if child_merge is not None:
-        parent = load_branch_snapshot(state, record["dest_ref"])
-        if parent is not None and parent.instance_id == record["parent_instance_id"]:
-            if child_merge.parent_after != record["main_after"] or child_merge.verified_sha != verified:
-                raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
+def _reconcile_parent(state, receipt):
+    if child_merge := receipt.merged_child:
+        parent = load_branch_snapshot(state, receipt.dest_ref)
+        if parent is not None and parent.instance_id == receipt.parent_instance_id:
+            if child_merge.parent_after != receipt.main_after or child_merge.verified_sha != receipt.verified_sha:
+                raise BbxError("merge", "MERGE_RECORD_CONFLICT", receipt.verified_sha)
             if not any(row.instance_id == child_merge.instance_id and row.parent_after == child_merge.parent_after
                        for row in parent.merged_children):
                 save_branch_snapshot(state, replace(parent, merged_children=(*parent.merged_children, child_merge)))
-    return child_merge
 
 
 def _seal_runs(state, record):
@@ -237,18 +234,15 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
         raise BbxError("merge", "MERGE_RECORD_CONFLICT", verified)
     if previous is None and record["main_after"] != verified:
         _check_composite(repo, record["main_before"], verified, record["main_after"])
-    child_merge = _reconcile_parent(state, record)
+    result = merge_receipt(path, receipt)
+    _reconcile_parent(state, result)
     _seal_runs(state, record)
     if previous is None:
         write_json(path, receipt)
     _settle_delegation(state, record)
     _seal_child(repo, state, path, pending_path, record, receipt, cleanup)
     _close_journal(repo, path, pending_path, record)
-    return MergeReceipt(**{
-        **receipt, "merge_record": str(path), "run_ids": tuple(receipt["run_ids"]),
-        "merged_child": child_merge,
-        "timing": MergeTiming(**receipt["timing"]) if "timing" in receipt else None,
-    })
+    return result
 
 
 def discard_stale(repo, pending_path, record, tip):

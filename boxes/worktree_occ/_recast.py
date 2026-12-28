@@ -75,9 +75,8 @@ def recast(repo, state, run, sid, reason, fence):
         pending = {"archive": None, "reason": reason, "previous_head_sha": item["head_sha"],
                    "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
         if staged:
-            if target := _stage.retirement_target(repo, run, item, source):
-                pending["replay_failure"] = _rebase.require_unreplayable(
-                    repo, run, item, source, target, snapshot.contract.protect)
+            if not rebase and "dynamic_read_pins" in source:
+                pending["replay_failure"] = _rebase.require_unreplayable(repo, run, item, source, snapshot)
             pending.update(old_staged_oid=staged, old_staged_round_id=item["staged_round_id"])
             item["pending_recast"] = pending
             leases.save_run(state, run)

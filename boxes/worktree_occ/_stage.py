@@ -76,21 +76,6 @@ def recast_source(repo, run, item):
     return attempt
 
 
-def retirement_target(repo, run, item, attempt):
-    if item["pending_rebase"] or "dynamic_read_pins" not in attempt:
-        return None
-    tip = g.ref_oid(repo, run["target_ref"])
-    if not tip:
-        raise BbxError("recast", "TARGET_BRANCH_MISSING", run["target_ref"])
-    try:
-        check_pins(repo, tip, item, attempt)
-    except BbxError as exc:
-        if exc.code != "API_PIN_DRIFT":
-            raise
-        return None
-    return tip
-
-
 def retire(repo, run, item, expected):
     """Only the journaled ref can disappear between the journal write and final snapshot."""
     ref = g.staged_ref(run["run_id"], item["slice_id"])

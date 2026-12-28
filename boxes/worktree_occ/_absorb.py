@@ -7,6 +7,7 @@ from vocab import BbxError
 
 from . import _candidate_tree, _landing, _snapshots, _git as g, _lease_state as leases, _records, _verify
 from ._spec import latest
+from ._status import wait_receipt
 
 
 def _load(state, run_id, sid, lease_id):
@@ -27,8 +28,7 @@ def _validate(repo, state, run, item, row):
     _records.require_active_branch(state, run["target_ref"], run=run, scope=row["write_scope"])
     leases.require_owner(run, item, row["lease_id"], "SUBMITTED")
     snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
-    if snapshot.contract_version != run["contract_version"]:
-        raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", sid)
+    protect = _landing.publication_protection(run, snapshot)
     attempt = latest(item)
     if (not attempt or not attempt["ok"] or attempt["lease_id"] != row["lease_id"]
             or attempt["generation"] != row["generation"] or attempt["spec"] != item["spec"]
@@ -53,14 +53,14 @@ def _validate(repo, state, run, item, row):
         item["reported"] = True
         leases.save_run(state, run)
         return None
-    return tip, snapshot.contract.protect
+    return tip, protect
 
 
 def _finish(repo, state, run, row, prepared):
     leases.transition(row, "ABSORBED")
+    latest(run["slices"][row["slice_id"]])["join_verify"] = prepared["verify"]
     _landing._finish_landing(repo, state, run, prepared)
-    return {"ok": True, **row, "landed_oid": prepared["landed_oid"],
-            "verify": prepared["verify"], "join_verify": prepared["verify"]}
+    return wait_receipt(run, leases.projected(row))
 
 
 def _recover_landing(repo, state, run, row):
@@ -68,9 +68,13 @@ def _recover_landing(repo, state, run, row):
     pending = run["pending_landing"]
     if pending.get("lease_id") != row["lease_id"]:
         raise BbxError("lease", "LANDING_PENDING", run["run_id"])
-    if (row["state"] != "SUBMITTED"
+    attempt = latest(run["slices"][row["slice_id"]])
+    if (row["state"] != "SUBMITTED" or not attempt or attempt.get("lease_id") != row["lease_id"]
             or pending["slice_heads"].get(row["slice_id"]) != pending["landed_oid"]):
         raise BbxError("lease", "LEASE_MISMATCH", row["slice_id"])
+    _landing._check_instance(state, run["target_ref"], run["instance_id"])
+    # Only _finish can promote a journal's verification to a settled success.
+    attempt.pop("join_verify", None)
     if _landing.reconcile_landing(repo, state, run):
         return _finish(repo, state, run, row, pending)
     return None
@@ -86,7 +90,7 @@ def _absorb(repo, state, lease):
             return completed
         validation = _validate(repo, state, run, item, row)
         if validation is None:
-            return {"ok": False, **row, "reason": row["detail"]}
+            return wait_receipt(run, leases.projected(row))
         tip, protect = validation
         g.needs_checkout_update(run["child_wt"], run["target_ref"], tip, tip, recovering=False)
 
@@ -120,12 +124,11 @@ def _absorb(repo, state, lease):
             raise
         with state.slice_transaction(run_id, sid):
             current, draft, owned = recheck()
-            if owned["state"] == "ESCALATED":
-                return {"ok": False, **owned, "reason": owned["detail"]}
-            leases.transition(owned, "ESCALATED", exc.code)
-            draft["reported"] = True
-            leases.save_run(state, current)
-            return {"ok": False, **owned, "reason": exc.code}
+            if owned["state"] != "ESCALATED":
+                leases.transition(owned, "ESCALATED", exc.code)
+                draft["reported"] = True
+                leases.save_run(state, current)
+            return wait_receipt(current, leases.projected(owned))
 
     prior = run.get("partial_landed") or {}
     heads = {**prior.get("slice_heads", {}), sid: merged}
@@ -136,20 +139,19 @@ def _absorb(repo, state, lease):
     }
     _landing._check_landing_protection(repo, run, prepared, protect)
     verified = _verify.verify(repo, merged, attempt["spec"]["verify_cmd"])
-    prepared["verify"] = asdict(verified)
+    prepared["verify"] = {**asdict(verified), "matched_repo_paths": list(verified.matched_repo_paths)}
 
     with state.slice_transaction(run_id, sid):
         current, draft, owned = recheck()
 
         if owned["state"] == "ESCALATED":
-            return {"ok": False, **owned, "reason": owned["detail"]}
-        latest(draft)["join_verify"] = prepared["verify"]
+            return wait_receipt(current, leases.projected(owned))
         if not verified.ok:
+            latest(draft)["join_verify"] = prepared["verify"]
             leases.transition(owned, "ESCALATED", verified.reason)
             draft["reported"] = True
             leases.save_run(state, current)
-            return {"ok": False, **owned, "verify": prepared["verify"],
-                    "join_verify": prepared["verify"], "reason": verified.reason}
+            return wait_receipt(current, leases.projected(owned))
 
         def record():
             _landing._clear_prepared(repo, current)

@@ -15,7 +15,7 @@ from contracts.ports.worktree_contract import (
 from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id
 
 from . import _budget, _journals, _landing, _snapshots, _lease_state as leases
-from ._status import wait_summary
+from ._status import wait_receipt
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
 from ._state import read_json
@@ -249,7 +249,6 @@ def _abort_reverify(state, run, row, attempt, reason):
 
 def _pending_leases(state, target, instance_id, wanted):
     found = []
-    summaries = {}
     for run in state.hot_runs():
         if run["target_ref"] != target or "request" not in run:
             continue
@@ -261,12 +260,11 @@ def _pending_leases(state, target, instance_id, wanted):
             unreported = row["state"] == "ESCALATED" and not item.get("reported")
             if row["lease_id"] in wanted or not wanted and (row["state"] in OPEN_LEASE_STATES or unreported):
                 lease = leases.projected(row)
-                summaries[lease.lease_id] = wait_summary(run, item, lease)
                 if (run["pending_landing"] or {}).get("lease_id") == row["lease_id"]:
                     found.insert(0, lease)
                 else:
                     found.append(lease)
-    return found, summaries
+    return found
 
 
 class LeaseKernel(WorkerCamp):
@@ -449,7 +447,7 @@ class LeaseKernel(WorkerCamp):
             delegation = _records.require_active_branch(state, target)
             instance_id = delegation.child_instance_id if delegation else _records.instance(state, target)
             expired = monotonic() >= deadline
-            found, summaries = _pending_leases(state, target, instance_id, wanted)
+            found = _pending_leases(state, target, instance_id, wanted)
             if wanted - {row.lease_id for row in found}:
                 raise BbxError("lease", "LEASE_NOT_FOUND")
             # Recheck all losses before an earlier result can mask a dead camp.
@@ -461,17 +459,17 @@ class LeaseKernel(WorkerCamp):
                     result = _absorb(repo, state, row)
                     if result["state"] == "ABSORBED":
                         _locators.forget(self._config_dir, row.lease_id)
-                    return {**result, **summaries[row.lease_id]}
+                    return result
             for row in found:
                 if row.state != "ACTIVE":
-                    if row.state == "ESCALATED":
-                        with state.slice_transaction(row.run_id, row.slice_id):
-                            run, item, _ = _load(state, row.run_id, row.slice_id, row.lease_id)
-                            if not delegation and _records.instance(state, target) != row.instance_id:
-                                raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
+                    with state.slice_transaction(row.run_id, row.slice_id):
+                        run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
+                        if not delegation and _records.instance(state, target) != row.instance_id:
+                            raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
+                        if current["state"] == "ESCALATED" and not item.get("reported"):
                             item["reported"] = True
                             leases.save_run(state, run)
-                    return {"ok": row.state == "ABSORBED", **asdict(row), **summaries[row.lease_id]}
+                        return wait_receipt(run, leases.projected(current))
             if expired or not found:
                 return {"ok": True, "timed_out": bool(found), "pending": [row.lease_id for row in found]}
             remaining = deadline - monotonic()

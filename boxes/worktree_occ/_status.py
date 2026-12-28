@@ -12,8 +12,10 @@ from vocab import MERGES_SUBDIR, short_branch_name
 from . import _snapshots, _git as g, _lease_state, _records, _review
 
 
-def wait_summary(run, item, lease):
-    summary = {}
+def wait_receipt(run, lease):
+    """Project both verification stages from the same settlement as the lease."""
+    item = run["slices"][lease.slice_id]
+    summary = {"ok": lease.state == "ABSORBED", **asdict(lease)}
     if lease.state == "ESCALATED":
         summary["reason"] = lease.detail
     if lease.state == "ABSORBED":
@@ -23,9 +25,10 @@ def wait_summary(run, item, lease):
         attempt = item["rounds"][-1]
         if attempt.get("lease_id") == lease.lease_id and "turn" in attempt:
             turn = attempt["turn"]
-            for key in ("local_verify", "join_verify"):
-                if key in attempt:
-                    summary[key] = attempt[key]
+            if "local_verify" in attempt:
+                summary["local_verify"] = attempt["local_verify"]
+            if "join_verify" in attempt and lease.state in ("ABSORBED", "ESCALATED"):
+                summary.update(verify=attempt["join_verify"], join_verify=attempt["join_verify"])
             summary.update(worker_state=turn["worker_state"], summary=turn["summary"],
                            fence_ok=attempt.get("fence_ok"))
     return summary

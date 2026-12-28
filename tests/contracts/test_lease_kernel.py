@@ -176,7 +176,10 @@ class LeaseAdmissionExam(LeaseKernelBase):
         with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
             self.wait(key)
         with patch.object(_git, "advance", side_effect=AssertionError("second publication")):
-            self.assertEqual(self.wait(key)["state"], "ABSORBED")
+            result = self.wait(key)
+            self.assertEqual(result["state"], "ABSORBED")
+            self.assertTrue(result["join_verify"]["ok"])
+            self.assertEqual(self.wait(key), result)
         self.assertEqual(_git.line(self.child, "rev-parse", "HEAD^"), tip)
 
     def test_stop_requires_matching_bound_evidence_and_keeps_unknown_exclusive(self):
@@ -1027,6 +1030,29 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertIsNone(self.repo_state.run(ticket.run_id)["pending_landing"])
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def test_wait_replaces_unpublished_success_with_failed_join_on_retry(self):
+        ticket, = self.submit("retry", spec("one")).tickets
+        self.job(ticket.lease_id)
+        with self.interrupt_after_checkout(self.child), self.assertRaises(KeyboardInterrupt):
+            self.wait(ticket.lease_id)
+        run = self.repo_state.run(ticket.run_id)
+        prior = run["pending_landing"]["verify"]
+        self.assertTrue(prior["ok"])
+        # An interrupted writer can leave the provisional result on the attempt.
+        run["slices"]["one"]["rounds"][-1]["join_verify"] = prior
+        self.repo_state.save_run(run)
+        with self.verifier(return_value=1) as verify:
+            result = self.wait(ticket.lease_id)
+            self.assertEqual(result["state"], "ESCALATED")
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["local_verify"]["ok"])
+            self.assertFalse(result["join_verify"]["ok"])
+            self.assertEqual(result["verify"], result["join_verify"])
+            self.assertEqual(self.wait(ticket.lease_id), result)
+            verify.assert_called_once()
+        self.assertEqual(_git.head(self.child), self.base)
+        self.assertFalse((self.child / "src/one.txt").exists())
+
     def test_wait_clears_unpublished_wal_before_contract_rejection(self):
         ticket, = self.submit("wal", spec("one")).tickets
         key = ticket.lease_id
@@ -1038,6 +1064,7 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.check_error("BRANCH_CONTRACT_CHANGED", self.wait, key)
         self.assertIsNone(self.repo_state.run(ticket.run_id)["pending_landing"])
         self.assertEqual(self.abort(key)["state"], "ABORTED")
+        self.assertNotIn("join_verify", self.wait(key))
         self.assertEqual(_git.head(self.child), self.base)
 
     def test_abort_accounts_for_committed_publication_after_contract_change(self):
@@ -1052,6 +1079,32 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual(self.repo_state.run(ticket.run_id)["landed"]["landed_oid"], tip)
         self.assertEqual(_git.head(self.child), tip)
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
+
+    def test_contract_change_before_publication_allows_withdrawing_reverified_stage(self):
+        ticket, = self.submit("recover", dict(spec("one"), context_refs=["base.txt"], verify_cmd="false")).tickets
+        rid = ticket.run_id
+        self.job(ticket.lease_id)
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
+        self.engine.update_spec(self.repo, rid, "one", patch={"verify_cmd": DEFAULT_VERIFY_CMD})
+        staged = self.engine.reverify_slice(self.repo, rid, "one", auto_stage=True)
+        before = self.repo_state.run(rid)
+        item = before["slices"]["one"]
+        self.assertTrue(item["rounds"][-1]["dynamic_read_pins"])
+        self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, self.repo, rid, "one")
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Changed"))
+        with self.assertRaises(BbxError) as denied:
+            self.engine.land_batch(self.repo, rid)
+        self.assertEqual(denied.exception.code, "BRANCH_CONTRACT_CHANGED")
+        self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases, self.unexpected_worker)
+        reset = self.engine.recast_slice(self.repo, rid, "one")
+        self.assertEqual(reset["replay_failure"], dict(denied.exception.to_payload(), target_tip=self.base))
+        self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
+        self.assertIsNone(_git.ref_oid(self.repo, staged["staged_ref"]))
+        after = self.repo_state.run(rid)
+        self.assertEqual(before["request"], after["request"])
+        for field in ("recovery", "rounds", "attempts_used"):
+            self.assertEqual(item[field], after["slices"]["one"][field])
+        self.engine.settle_context_leases(self.unexpected_worker)
 
     def test_escalated_candidate_reverifies_under_new_lease_with_absorbed_sibling(self):
         def worker(request):

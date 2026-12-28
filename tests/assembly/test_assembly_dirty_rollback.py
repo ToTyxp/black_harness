@@ -607,6 +607,27 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
+    def test_rollback_after_cleanup_retires_failed_candidate_outside_merged_batch(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo, {"AGENTS.md": "Rules\n"})
+        branch = "feat/cleanup"
+        self.local("branch", str(self.repo), "--branch", branch, "--goal", "Deliver", "--gate", "true")
+        failed = self.submit_and_wait(branch, "old", "false")
+        self.assertEqual(failed["state"], "ESCALATED")
+        self.publish("--rollback", stable, pending=True)
+        tip = self.submit_and_wait(branch, "new", "true")["landed_oid"]
+        review_for_merge(self, self.repo, branch, tip)
+        self.local("merge-main", str(self.repo), branch, tip, "--cleanup")
+        self.publish("--rollback", stable)
+        self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
+
     def test_rollback_requires_explicit_withdrawal_of_unpublishable_stages(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")

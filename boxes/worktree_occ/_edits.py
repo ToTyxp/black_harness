@@ -45,7 +45,8 @@ def manifest(edits):
 
 
 def apply(repo, base, edits, scope):
-    files = entries(repo, base)
+    paths = {path for edit in edits for path in (edit.path, edit.from_path) if path}
+    files = entries(repo, base, sorted(paths))
     sources, modes = {}, {}
     for edit in edits:
         source = edit.from_path or edit.path

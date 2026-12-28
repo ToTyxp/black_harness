@@ -26,6 +26,13 @@ def _check_instance(state, target, expected):
     return snapshot
 
 
+def publication_protection(run, snapshot):
+    """A submitted batch stays bound to its original contract through manual recovery."""
+    if "request" in run and snapshot.contract_version != run["contract_version"]:
+        raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", run["run_id"])
+    return snapshot.contract.protect
+
+
 def _path_group(used, paths):
     files = {fold(path): path for path in paths}
     dirs = {fold(str(parent)): str(parent) for path in paths
@@ -49,7 +56,8 @@ def _text_conflicts(repo, raw, parent, tip, commit, manifest):
         header, name = row.split(b"\t", 1)
         mode, oid, stage = header.decode().split()
         stages.setdefault(os.fsdecode(name), {})[int(stage)] = (mode, oid)
-    trees = [_edits.entries(repo, rev) for rev in (parent, tip, commit)]
+    paths = sorted(stages)
+    trees = [_edits.entries(repo, rev, paths) for rev in (parent, tip, commit)]
     edits = {item["path"] for item in manifest if item["op"] in ("add", "modify")}
     conflicts = []
     for path, rows in stages.items():
@@ -275,14 +283,18 @@ def reconcile_landing(repo, state, run):
     if not checkout or str(checkout) != run["child_wt"]:
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
     tip = g.ref_oid(repo, target)
-    if not tip or not g.ancestor(repo, pending["current_tip"], tip):
+    if (not tip or not g.ancestor(repo, pending["current_tip"], tip)
+            or not g.ancestor(repo, pending["current_tip"], landed)):
         raise BbxError("lease", "BRANCH_CAS_FAILED", target)
+    published = g.ancestor(repo, landed, tip)
+    if published:
+        g.needs_checkout_update(checkout, target, tip, tip, recovering=False)
+    else:
+        g.restore_checkout(repo, checkout, target, tip, landed if tip == pending["current_tip"] else tip)
     if anchor and anchor == prior and prior != landed:
         g.git(repo, "update-ref", "--no-deref", "-d", prepared_ref(run), prior)
-    if g.ancestor(repo, landed, tip):
-        g.needs_checkout_update(checkout, target, tip, tip, recovering=False)
+    if published:
         return True
-    g.restore_checkout(repo, checkout, target, tip, landed if tip == pending["current_tip"] else tip)
     _clear_prepared(repo, run)
     run["pending_landing"] = None
     run.pop("prepared_oid")
@@ -310,12 +322,6 @@ def _check_landing_protection(repo, run, prepared, protect):
             check_protection(repo, row["slice_id"], oid + "^", oid, protect)
 
 
-def _legacy_publication(run, prepared):
-    prior = (run.get("partial_landed") or {}).get("slice_heads", {})
-    return any("dynamic_read_pins" not in _staged_attempt(run, sid)
-               for sid in prepared["slice_heads"] if sid not in prior)
-
-
 def land(repo, state, run_id, *, handoff=False):
     for _ in range(3):
         with state.policy_lock(), state.run_lock(run_id):
@@ -329,30 +335,19 @@ def land(repo, state, run_id, *, handoff=False):
                 raise BbxError("land", "RUN_CLOSED", run_id)
             leases.check_publication(state, run)
             target = run["target_ref"]
-            prepared = run["pending_landing"]
-            if prepared:
-                handoff = prepared.get("mode") == "handoff"
-                # An unpublished legacy journal must return to candidate validation before CAS.
-                if "request" in run or _legacy_publication(run, prepared):
-                    if reconcile_landing(repo, state, run):
-                        _finish_landing(repo, state, run, prepared)
-                        return prepared
-                    prepared = None
             snapshot = _check_instance(state, target, run["instance_id"])
-            if "request" in run and snapshot.contract_version != run["contract_version"]:
-                raise BbxError("lease", "BRANCH_CONTRACT_CHANGED", run_id)
-            protect = snapshot.contract.protect
+            if pending := run["pending_landing"]:
+                handoff = pending.get("mode") == "handoff"
+                if reconcile_landing(repo, state, run):
+                    _finish_landing(repo, state, run, pending)
+                    return pending
+            protect = publication_protection(run, snapshot)
             current = g.ref_oid(repo, target)
             if current is None:
                 raise BbxError("land", "TARGET_BRANCH_MISSING", target)
-            if prepared and g.ancestor(repo, prepared["landed_oid"], current):
-                _finish_landing(repo, state, run, prepared)
-                return prepared
 
         # Replay and shared verify commands consume a snapshot without holding any locks.
-        recovering = prepared is not None and prepared["current_tip"] == current
-        if not recovering:
-            prepared = _prepare(repo, run, current, handoff=handoff)
+        prepared = _prepare(repo, run, current, handoff=handoff)
         _check_landing_protection(repo, run, prepared, protect)
 
         def record():
@@ -375,20 +370,10 @@ def land(repo, state, run_id, *, handoff=False):
                 if g.ref_oid(repo, target) != current:
                     raise BbxError("land", "BRANCH_CAS_FAILED", target)
                 if prepared["landed_oid"] is None:
-                    if run["pending_landing"] is not None:
-                        _clear_prepared(repo, run)
-                        run.pop("prepared_oid", None)
-                        run["pending_landing"] = None
-                        run.pop("publication_leases", None)
-                        leases.save_run(state, run)
                     _clear_prepared(repo, run)
                     return prepared
-                checks = prepared.get("staged_checks")
-                if checks is None:
-                    checks = [(g.staged_ref(run_id, sid), item["staged_oid"])
-                              for sid, item in run["slices"].items()]
-                g.advance(repo, target, current, prepared["landed_oid"], verify=checks, recovering=recovering,
-                          record=None if recovering else record)
+                g.advance(repo, target, current, prepared["landed_oid"],
+                          verify=prepared["staged_checks"], record=record)
                 _finish_landing(repo, state, run, prepared)
                 return prepared
         except BbxError as exc:

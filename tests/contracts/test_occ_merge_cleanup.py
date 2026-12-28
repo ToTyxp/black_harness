@@ -11,11 +11,45 @@ from boxes.worktree_occ import _journals, _landing, _snapshots, _git
 from boxes.worktree_occ._state import write_json
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract, DelegationLease, MergeReceipt
+from tests._support.lease import spec
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
 
 
 class OccMergeCleanupExam(OccTestBase):
+    def test_only_matching_permanent_receipt_retires_unlanded_candidate_after_cleanup(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        ticket, = engine.submit(self.repo, branch="delivery", request_id="failed", slices=[
+            dict(spec("old"), context_refs=["base.txt"], verify_cmd="false"),
+        ]).tickets
+        engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        self.assertEqual(engine.wait_any(self.repo, branch="delivery", timeout_sec=0)["state"], "ESCALATED")
+        self.init(engine, "new")
+        self.run_and_stage(engine, "new")
+        verified = engine.land_batch(self.repo, "batch")["landed_oid"]
+        self.approve_delivery(engine)
+        receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        self.assertEqual(receipt.run_ids, ("batch",))
+        self.assertIsNone(_snapshots.load_branch_snapshot(self.repo_state, receipt.target_ref))
+        path = Path(receipt.merge_record)
+        pending = path.rename(path.with_name(f".{path.stem}.pending"))
+        record = json.loads(pending.read_bytes())
+        write_json(path, {key: record[key] for key in ("target_ref", "instance_id", "verified_sha")})
+        with self.assertRaises(BbxError) as incomplete:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(incomplete.exception.code, "MERGE_RECORD_CONFLICT")
+        path.unlink()
+        for change in (None, dict(instance_id="inst_other"), dict(target_ref="refs/heads/feat/other")):
+            if change:
+                write_json(path, {**record, **change})
+            with self.assertRaises(BbxError) as blocked:
+                engine.settle_context_leases(self.unexpected_worker)
+            self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+        pending.replace(path)
+        engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse(list((self.home / "config/context-leases").glob("*.json")))
+        self.assertFalse(self.repo_state.run(ticket.run_id).get("merged_verified_sha"))
+
     def merge_history(self, receipt):
         path = Path(receipt.merge_record)
         record = json.loads(path.read_bytes())

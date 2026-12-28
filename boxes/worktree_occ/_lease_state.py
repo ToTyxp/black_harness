@@ -13,9 +13,10 @@ from uuid import uuid4
 from contracts.primitives.json_strict import dumps_bytes_strict
 from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
-from vocab import LEASES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
+from vocab import LEASES_SUBDIR, MERGES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
 from . import _candidate_tree as candidate, _locators, _records, _state
+from ._snapshots import merge_receipts
 
 
 def _digest_value(value):
@@ -100,9 +101,12 @@ def update_spec(config, state, run, item, value):
 
 def _retired_instance(state, run):
     snapshot = _records.read_instance(state, _records.instance_path(state, run["target_ref"]))
-    return snapshot is not None and (
-        snapshot.record["instance_id"] != run["instance_id"] or snapshot.record.get("merged_verified_sha")
-        or snapshot.lease and snapshot.lease.state != "ACTIVE")
+    if snapshot is not None:
+        return (snapshot.record["instance_id"] != run["instance_id"] or snapshot.record.get("merged_verified_sha")
+                or snapshot.lease and snapshot.lease.state != "ACTIVE")
+    # Cleanup removes the snapshot. The receipt seals the instance, even for runs outside run_ids.
+    return any(receipt.instance_id == run["instance_id"]
+               for _, receipt in merge_receipts(state.subdir(MERGES_SUBDIR), run["target_ref"]))
 
 
 def rollback_attempt(config, state, locator):
@@ -116,7 +120,8 @@ def rollback_attempt(config, state, locator):
     item = run["slices"][locator.slice_id]
     row = item.get("lease")
     live = row and row["lease_id"] == key and row["state"] in OPEN_LEASE_STATES
-    if publication_pending(run, item, attempt) and (live or not _retired_instance(state, run)):
+    reserved = any(lease["lease_id"] == key for lease in run.get("publication_leases", ()))
+    if reserved or (publication_pending(run, item, attempt) and (live or not _retired_instance(state, run))):
         detail = f"CONTEXT_LEASE_PENDING {locator.run_id}/{locator.slice_id} {key}"
         raise BbxError("rollback", "CONTEXT_LEASE_PENDING", detail)
     if not live:

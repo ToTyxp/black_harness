@@ -5,12 +5,59 @@ import unittest
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git, _stage
+from boxes.worktree_occ import _git, _landing, _stage
+from contracts.ports.worktree_contract import BranchContract
 from tests.contracts._occ_test_base import OccTestBase, complete, interrupt_at_staged_ref, interrupt_reverify_stage
 from vocab import BbxError
 
 
 class OccStageRecoveryExam(OccTestBase):
+    def test_published_batch_survives_new_protection_without_replay(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "one")
+        staged = self.run_and_stage(engine, "one")
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch")
+        engine.branch_configure(self.repo, "delivery", BranchContract(protect=("src/one.txt",)))
+        with patch.object(_git, "advance", side_effect=AssertionError("second publication")):
+            receipt = engine.land_batch(self.repo, "batch")
+        self.assertEqual(receipt["landed_oid"], staged["staged_oid"])
+        self.assertEqual(_git.head(run["child_wt"]), staged["staged_oid"])
+        self.assertFalse(engine.open_leases(self.repo, "delivery"))
+        engine.settle_context_leases(self.unexpected_worker)
+
+    def test_new_protection_after_interrupted_checkout_releases_only_unpublished_landing(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "one")
+        child = Path(run["child_wt"])
+        staged = self.run_and_stage(engine, "one")
+        with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch")
+        engine.branch_configure(self.repo, "delivery", BranchContract(protect=("src/one.txt",)))
+        path = child / "src/one.txt"
+        path.write_text("local edit")
+        with self.assertRaises(BbxError) as dirty:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(dirty.exception.code, "DIRTY_WORKTREE")
+        self.assertEqual(path.read_text(), "local edit")
+        self.assertTrue(self.repo_state.run("batch")["publication_leases"])
+        path.write_text("one\n")
+        with self.assertRaises(BbxError) as rejected:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
+        self.assertFalse(path.exists())
+        self.assertEqual(_git.head(child), self.base)
+        self.assertIsNone(self.repo_state.run("batch")["pending_landing"])
+        self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+        self.assertFalse(engine.open_leases(self.repo, "delivery"))
+        self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
+        with self.assertRaises(BbxError) as blocked:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+        reset = engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(reset["replay_failure"]["code"], rejected.exception.code)
+        engine.settle_context_leases(self.unexpected_worker)
+
     def test_recast_rejects_foreign_stage_and_resumes_after_ref_removal(self):
         engine = WorktreeOccEngine(self.edit_worker)
         self.init(engine, "old")

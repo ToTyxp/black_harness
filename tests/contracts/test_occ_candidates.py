@@ -28,7 +28,12 @@ class OccCandidateExam(OccTestBase):
                  {"op": "delete", "path": "src/remove"}]
         args = dict(branch="delivery", request_id="inline", slices=[dict(spec("one", "src/**"), edits=edits)])
         ticket, = engine.submit(self.repo, **args).tickets
-        result = engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        with patch.object(_git, "output", wraps=_git.output) as output:
+            result = engine.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        lookup, = [call.args for call in output.call_args_list if "ls-tree" in call.args and "-lz" in call.args]
+        self.assertIn("--literal-pathspecs", lookup)
+        self.assertEqual(set(lookup[lookup.index("--") + 1:]),
+                         {"src/new", "src/protected.txt", "src/move", "src/moved", "src/remove"})
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["local_verify"]["ok"])
         self.assertEqual([e["op"] for e in result["turn"]["deliverables"]], ["add", "modify", "rename", "delete"])
@@ -243,11 +248,17 @@ class OccCandidateExam(OccTestBase):
         engine = WorktreeOccEngine(worker)
         run = self.init(engine, "one")
         engine.update_spec(self.repo, "batch", "one", patch={"scope": {"allowed": ["base.txt", "src/clean"]}})
-        self.run_and_stage(engine, "one")
+        staged = self.run_and_stage(engine, "one")
         child = Path(run["child_wt"])
         (child / "base.txt").write_text("theirs\n")
         commit_paths(child, "Concurrent change", "base.txt")
-        row = engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        with patch.object(_git, "output", wraps=_git.output) as output:
+            row = engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        queries = [call.args for call in output.call_args_list if "ls-tree" in call.args]
+        self.assertFalse(any("-rlz" in query for query in queries))
+        revisions = {query[4] for query in queries if query[1:4] == ("--literal-pathspecs", "ls-tree", "-lz")
+                     and query[5:] == ("--", "base.txt")}
+        self.assertEqual(revisions, {run["base_sha"], _git.head(child), staged["staged_oid"]})
         self.assertTrue(row["staged"], row)
         self.assertEqual(calls[1].session_id, "same")
         engine.land_batch(self.repo, "batch")
