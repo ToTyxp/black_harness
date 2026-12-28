@@ -153,8 +153,8 @@ def _candidate(repo, run, sid, tip):
     if (attempt.get("pinned_oid") != pinned or attempt.get("full_commits") != [pinned]
             or attempt.get("base_sha") != item["base_sha"] or not attempt.get("ok")):
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
-    check_pins(repo, tip, item, attempt)
     paths = set(audit(repo, run, item, attempt)["touched_paths"])
+    check_pins(repo, tip, item, attempt)
     scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
     return ref, pinned, item, paths, scope, cmd
 
@@ -202,13 +202,14 @@ def _prepare_pass(repo, run, current, *, handoff, replay_shared):
     for sid in run["planned_slices"]:
         if sid in heads or sid in pending:
             continue
-        ref, pinned, item, paths, scope, cmd = _candidate(repo, run, sid, tip)
         try:
+            ref, pinned, item, paths, scope, cmd = _candidate(repo, run, sid, tip)
             candidate, candidate_paths = _replay_candidate(repo, tip, used, item, paths, pinned, scope)
         except BbxError as exc:
-            if not handoff or exc.code != "BATCH_CONFLICT":
+            if not handoff or exc.code not in ("BATCH_CONFLICT", "API_PIN_DRIFT", "EMPTY_DELTA"):
                 raise
             conflicts.append(sid)
+            diagnostics[sid] = exc.to_payload()
             continue
         overlapping, discovered, failure = _check_shared(repo, candidate, paths, path_commands, cmd, replay_shared)
         if discovered:

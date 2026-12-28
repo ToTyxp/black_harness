@@ -69,6 +69,37 @@ class OccHandoffExam(OccTestBase):
         self.assertEqual(set(landed["slice_heads"]), {"ready", "later"})
         self.assertIsNone(state.run("batch")["partial_landed"])
 
+    def test_handoff_isolates_reader_of_prior_slice_and_allows_recast(self):
+        dependency = "src/writer.txt"
+        (self.repo / dependency).write_text("old")
+        commit_paths(self.repo, "Dependency", dependency)
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "writer", "reader", "other")
+        engine.update_spec(self.repo, "batch", "reader", patch={"context_refs": [dependency]})
+        for sid in run["planned_slices"]:
+            self.run_and_stage(engine, sid)
+        child = Path(run["child_wt"])
+        with self.assertRaises(BbxError) as drift:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(drift.exception.code, "API_PIN_DRIFT")
+        self.assertEqual(_git.head(child), run["base_sha"])
+        result = engine.land_batch(self.repo, "batch", handoff=True)
+        self.assertEqual(set(result["slice_heads"]), {"writer", "other"})
+        self.assertEqual(result["conflicted_slices"], ["reader"])
+        diagnostic = result["conflict_diagnostics"]["reader"]
+        self.assertEqual((diagnostic["code"], diagnostic["error"]), ("API_PIN_DRIFT", dependency))
+        self.assertFalse((child / "src/reader.txt").exists())
+        self.assertEqual((child / dependency).read_text(), "writer\n")
+        with self.assertRaises(BbxError) as blocked:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+        engine.recast_slice(self.repo, "batch", "reader")
+        engine.settle_context_leases(self.unexpected_worker)
+        retry = engine.run_slice(self.repo, "batch", "reader", rebase_target=True, auto_stage=True)
+        self.assertTrue(retry["staged"], retry)
+        self.assertEqual(retry["base_sha"], result["landed_oid"])
+        self.assertFalse(engine.land_batch(self.repo, "batch")["partial"])
+
     def test_multi_file_slice_is_atomic_when_one_file_conflicts(self):
         def worker(request):
             sid = parsed_prompt(request)["slice_id"]

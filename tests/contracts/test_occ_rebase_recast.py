@@ -1,11 +1,14 @@
 """Worktree OCC contracts for recasting virtual slices."""
 
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _candidate_tree, _git
+from boxes.worktree_occ._state import read_json, write_json
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
@@ -14,6 +17,39 @@ from vocab import BbxError
 
 
 class OccRecastExam(OccTestBase):
+    def test_process_exit_before_rebase_publication_is_reconciled_after_retry(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        run = self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={
+            "edits": [dict(op="create", path="src/one", new="first")]})
+        self.run_and_stage(engine, "one")
+        command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+        before = self.repo_state.run("batch")
+        script = """
+import os
+import sys
+from unittest.mock import patch
+from boxes.worktree_occ import WorktreeOccEngine, _lease_state
+
+with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(17)):
+    WorktreeOccEngine(None).run_slice(sys.argv[1], "batch", "one", rebase_target=True)
+"""
+        crash = subprocess.run([sys.executable, "-B", "-c", script, self.repo], timeout=30)
+        self.assertEqual(crash.returncode, 17)
+        self.assertEqual(self.repo_state.run("batch"), before)
+        locator, = (engine._config_dir / "context-leases").glob("*.json")
+        original = read_json(locator)
+        write_json(locator, dict(original, binding="invalid"))
+        with self.assertRaises(BbxError) as mismatch:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(mismatch.exception.code, "LEASE_MISMATCH")
+        self.assertTrue(locator.exists())
+        write_json(locator, original)
+        self.assertTrue(engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)["staged"])
+        engine.land_batch(self.repo, "batch")
+        engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse(locator.exists())
+
     def test_interrupted_inline_rebase_blocks_rollback_until_recast(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         run = self.init(engine, "one")

@@ -4,19 +4,18 @@ The run snapshot is the WAL. A single rename publishes the entire request,
 its tickets, reservations and scopes. No secondary index can release a scope.
 """
 
-from dataclasses import asdict, dataclass, is_dataclass, replace
+from dataclasses import asdict, is_dataclass, replace
 from hashlib import sha256
 import os
 from time import time
 from uuid import uuid4
 
 from contracts.primitives.json_strict import dumps_bytes_strict
-from contracts.ports.runner_contract import runner_authority_for
 from contracts.ports.worktree_contract import OPEN_LEASE_STATES, ReadPin, ScopeLease
 from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_overlap
 from vocab import LEASES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
-from . import _records, _state
+from . import _candidate_tree as candidate, _locators, _records, _state
 
 
 def _digest_value(value):
@@ -59,43 +58,8 @@ def check_scope(patterns, occupied: list[Scope]) -> Scope:
     return scope
 
 
-@dataclass(frozen=True)
-class ContextLocator:
-    repo: str
-    run_id: str
-    slice_id: str
-    lease_id: str
-    generation: int
-
-
-def _context_root(config, *, create=False):
-    return _state.directory(config / "context-leases", create=create)
-
-
-def _context_name(key):
-    if not key or "/" in key:
-        raise BbxError("lease", "LEASE_MISMATCH", key)
-    return key + ".json"
-
-
 def context_locators(config):
-    for path in sorted(_state.scan(_context_root(config), "*.json")):
-        locator = ContextLocator(**_state.read_json(path))
-        if (path.name != _context_name(locator.lease_id) or type(locator.generation) is not int
-                or not os.path.isabs(locator.repo)):
-            raise BbxError("rollback", "LEASE_MISMATCH", str(path))
-        parse_run_id(locator.run_id)
-        parse_slice_id(locator.slice_id)
-        yield locator
-
-
-def track_context(config, repo, row):
-    """Register rollback-sensitive journals, context turns and candidates before publication."""
-    config.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root = _context_root(config, create=True)
-    _state.sync_directory(config)
-    locator = ContextLocator(str(repo), row["run_id"], row["slice_id"], row["lease_id"], row["generation"])
-    _state.write_json(root / _context_name(locator.lease_id), asdict(locator))
+    return _locators.scan(config)
 
 
 def publication_pending(run, item, attempt):
@@ -103,13 +67,35 @@ def publication_pending(run, item, attempt):
     if (run["landed"] or run.get("merged_verified_sha")
             or item["slice_id"] in (run.get("partial_landed") or {}).get("slice_heads", {})):
         return False
+    if "reservation" in item and item["lease"]["state"] == "ABORTED":
+        # An aborted submission cannot enter manual recovery. A manual round can.
+        return False
     if item["pending_rebase"] and attempt["generation"] == item["generation"]:
         # The stable runtime interprets this journal as a physical workspace rebuild.
         return True
     oid = attempt.get("pinned_oid")
-    return bool(oid and attempt.get("dynamic_read_pins") and (
+    sensitive = attempt.get("dynamic_read_pins") or candidate.edits_changed(attempt["spec"], item["spec"])
+    return bool(oid and sensitive and (
         oid in (item["pending_stage"], item["staged_oid"], item["head_sha"])
         or attempt["state"] == "started"))
+
+
+def retire_settled(config, run, item, attempt):
+    if (attempt and attempt.get("lease_id") and not publication_pending(run, item, attempt)
+            and item.get("lease", {}).get("state") not in OPEN_LEASE_STATES):
+        _locators.forget(config, attempt["lease_id"])
+
+
+def update_spec(config, state, run, item, value):
+    changed = candidate.edits_changed(item["spec"], value)
+    item.update(spec=value, spec_version=item["spec_version"] + 1)
+    if changed:
+        # The stable verifier can reuse a HEAD or recover an interrupted export
+        # without checking the frozen edits. Fence those OIDs before the rename.
+        for attempt in item["rounds"]:
+            if attempt.get("pinned_oid") and publication_pending(run, item, attempt):
+                _locators.track(config, state, run, item, attempt)
+    save_run(state, run)
 
 
 def _retired_instance(state, run):
@@ -121,20 +107,20 @@ def _retired_instance(state, run):
 
 def rollback_attempt(config, state, locator):
     run = state.run(locator.run_id)
-    item = run["slices"][locator.slice_id]
     key = locator.lease_id
-    attempt = next((a for a in item["rounds"] if a.get("lease_id") == key), None)
-    if (str(state.primary) != locator.repo or item["slice_id"] != locator.slice_id
-            or not attempt or attempt["generation"] != locator.generation
-            or attempt.get("runner_authority") != runner_authority_for(config)):
-        raise BbxError("rollback", "LEASE_MISMATCH", key)
+    attempt = _locators.validate(config, state, run, locator, state.primary)
+    if attempt is None:
+        # Writers are drained. Only a proven unpublished preregistration can be absent.
+        _locators.forget(config, key)
+        return None
+    item = run["slices"][locator.slice_id]
     row = item.get("lease")
     live = row and row["lease_id"] == key and row["state"] in OPEN_LEASE_STATES
     if publication_pending(run, item, attempt) and (live or not _retired_instance(state, run)):
         detail = f"CONTEXT_LEASE_PENDING {locator.run_id}/{locator.slice_id} {key}"
         raise BbxError("rollback", "CONTEXT_LEASE_PENDING", detail)
     if not live:
-        forget_context(config, key)
+        _locators.forget(config, key)
         return None
     require_owner(run, item, key, row["state"])
     if attempt != item["rounds"][-1] or row["state"] == "SUBMITTED" or not attempt.get("context_rounds"):
@@ -146,16 +132,7 @@ def retire_candidates(config, item):
     """Only after a durable landing or recast can all candidate locators be retired."""
     for attempt in item["rounds"]:
         if attempt.get("lease_id") and "dynamic_read_pins" in attempt:
-            forget_context(config, attempt["lease_id"])
-
-
-def forget_context(config, key):
-    root = _context_root(config)
-    try:
-        (root / _context_name(key)).unlink()
-    except FileNotFoundError:
-        return
-    _state.sync_directory(root)
+            _locators.forget(config, attempt["lease_id"])
 
 
 def save_run(state, run):

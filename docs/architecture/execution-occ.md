@@ -28,14 +28,14 @@
 
 ### 等待与吸纳
 
-1. `bbx_wait` 用 `wait_any` 限时等任一未处置租约，可用 `lease_ids` 限定范围。默认 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
+1. `bbx_wait` 用 `wait_any` 等待任一未处置租约，可限 `lease_ids`。默认 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消，断连可续等。
 2. 先验尖端、读集、OID、摘要和范围。`local_verify` 验切片候选，`join_verify` 验合流结果。变基按唯一合并基点和 `histogram` 执行 `git merge-tree`，按目标差异重建清单复审，干净非空则重铸复验。重放和续接继承读集，仅重绑消解路径。同权限普通 UTF-8 文本冲突给工兵 `rebase_conflicts`，删改、重命名、模式和非文本冲突直接升级 `REBASE_NON_TEXT_CONFLICT`。
 3. 锁外在独立临时检出执行 `verify_cmd`。私有 `.git` 仅含候选提交及树和文件，分离 `HEAD` 与索引锚定候选。复核跟踪文件、索引与引用，允许未跟踪产物。成功日志明确零测试且无执行正证据才判空测。复锁重核实例、代次、租约、规约、保护、读集与尖端，CAS 吸纳到 `child_wt` 后释租。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验原候选，内联编辑变化须重新合成。
 
 ## 3. 状态与不变式
 
 - [path_rules](../../contracts/primitives/path_rules.py) 用 `ScopeAtom` 表达 `ScopeLease` 的排他写集 `X`，按 NFD + casefold 比较，覆盖未建路径。允许 `**`、精确文件、字面目录子树（`dir/**` 仅授权后代文件）和末段通配。代表词判包含与严格缩圈，目录对齐后用 0-1 BFS 求最短冲突路径。
-- `protect` 不从 `X` 扣除。`ScopeLease.read_pins` 固定静态 `R-pin`。打包与补读的 `(path, blob_oid)` 另记在尝试的 `dynamic_read_pins`，不改请求指纹。吸纳初检、复检与恢复合流同验两集，漂移以 `API_PIN_DRIFT` 转 `ESCALATED`。
+- `protect` 不从 `X` 扣除。`ScopeLease.read_pins` 固定静态 `R-pin`。打包与补读的 `(path, blob_oid)` 另记在尝试的 `dynamic_read_pins`，不改请求指纹。吸纳两检与合流逐片重放同验两集。漂移报 `API_PIN_DRIFT`，吸纳转 `ESCALATED`，交接隔离漂移片。
 - 租约正常流转为 `ACTIVE → SUBMITTED → ABSORBED`。合并冲突或验测失败转 `ESCALATED`，交队长处置。恢复须核对实例。`bbx_run`、`bbx_land_batch` 禁止无租约启动或发布，`bbx_update_spec` 改范围重查互斥。
 - 续读登记 `{attempt_id}:ctx{n}`，清空 `turn_id` 再绑定新回合。入队、启动均验原池。子票未启动须单独举证。`bbx_abort` 按池、线程、回合、租约与代次核实全部子票据停止才转 `ABORTED`。无停止实证时 `UNKNOWN` 占位，禁止重派。
 - `bbx_merge_branch` 免人工确认，主队长仅合直属委派支。合流验父子保护并集和绑定 `verified_sha`、契约版本的子支 `gate` 绿灯。优先快进，分叉且文件零交集时用 `git merge-tree` 二父合并，重叠须同步。`parent_after` 记录父支落点，合流只记录 Git 事实。

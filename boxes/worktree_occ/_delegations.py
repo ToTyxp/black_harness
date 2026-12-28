@@ -100,12 +100,12 @@ def _contract(parent, key, scope, protect, goal, gate, **limits):
 
 class Delegations:
     def list_delegations(self, repo, branch):
-        _, state = g.repository(repo)
+        _, state = self._repository(repo)
         return for_parent(state, _records.child_ref(branch))
 
     def open_delegation(self, repo, *, branch, deputy_id, allow, goal, gate, read_pins=(), protect=(),
                         max_attempts=None, max_parallel=None, deadline_ts=None, max_effort=None):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         if not is_ordinary_branch(target):
             raise BbxError("delegate", "DELEGATION_DEPTH_EXCEEDED", target)
@@ -165,7 +165,7 @@ class Delegations:
             return {"ok": True, **asdict(lease), "child_wt": wt, "lock_header": header + "]"}
 
     def shrink_delegation(self, repo, *, branch, allow):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         scope = _patterns(allow, "SCOPE_SHRINK_DENIED")
         with _journals.branch_policy(repo, state, target):
@@ -202,7 +202,7 @@ class Delegations:
         return self._revoke(repo, branch, "ABORTED", reason, confirm_stopped)
 
     def _revoke(self, repo, branch, outcome, reason, confirm_stopped):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         with state.policy_lock():
             lease = lookup(state, target)

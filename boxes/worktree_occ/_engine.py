@@ -54,26 +54,29 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         self._fence = git_fence
         self._validate_verify_command = validate_verify_command
 
+    def _repository(self, repo):
+        return g.repository(repo, config_dir=self._config_dir)
+
     check_budget = staticmethod(_budget.check_budget)
 
     def branch_configure(self, repo: Path, branch: str, contract: BranchContract, *, reset: bool = False,
                          base_specified: bool | None = None, coordinator: str | None = None):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _journals.branch_configure(repo, state, _records.child_ref(branch), contract,
                                          reset=reset, base_specified=base_specified, coordinator=coordinator)
 
     primary_worktree = staticmethod(resolve_primary_worktree)
 
     def active_branch(self, repo: Path, branch: str):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _journals.active_branch(repo, state, _records.child_ref(branch))
 
     def verified_delivery(self, repo: Path, snapshot: BranchInstanceSnapshot, verified_sha: str) -> BranchReviewRecord | None:
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _merge.verified_delivery(repo, state, snapshot, verified_sha)
 
     def open_branch_review(self, repo: Path, branch: str):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         manager = _review.open_branch_review(repo, state, _records.child_ref(branch))
         return clones.configured_sandbox(manager, self._config_dir)
 
@@ -84,7 +87,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                              validate_output=None, gate_only_refresh: bool = False,
                              frozen_objective_reviewed: bool = False, plan_sha256: str | None = None,
                              prior_reviewed_sha: str | None = None, review_mode: str | None = None):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _review.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
                                              validate_output=validate_output, gate_only_refresh=gate_only_refresh,
                                              frozen_objective_reviewed=frozen_objective_reviewed,
@@ -92,7 +95,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                                              review_mode=review_mode)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         run_id = parse_run_id(uuid4().hex if run_id is None else run_id, phase="batch-init")
         target = _records.child_ref(branch)
         manifest = _manifest(repo, slices, run_id)
@@ -156,7 +159,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                   continue_turn=False, note="", findings=None, expect_round=None, max_attempts=1,
                   fresh_session=False, rebase_target=False):
         run_id, slice_id = _ids(run_id, slice_id)
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return self._rounds.run(RoundRequest(
             repo, state, run_id, slice_id, model=model, effort=effort, auto_stage=auto_stage,
             work_retry=continue_turn and findings is None and not fresh_session,
@@ -166,7 +169,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
 
     def reverify_slice(self, repo: Path, run_id: str, slice_id: str, *, auto_stage=False, expect_round=None, note=""):
         run_id, slice_id = _ids(run_id, slice_id)
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return self._rounds.run(RoundRequest(
             repo, state, run_id, slice_id, auto_stage=auto_stage, reverify=True, expect_round=expect_round, note=note,
         ))
@@ -175,7 +178,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         run_id, slice_id = _ids(run_id, slice_id)
         if not isinstance(patch, Mapping):
             raise BbxError("spec", "INVALID_SPEC_PATCH", "Expected a specification patch object")
-        _, state = g.repository(repo)
+        _, state = self._repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
             _records.require_active_branch(state, run["target_ref"], run=run)
@@ -205,14 +208,13 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
                     raise BbxError("spec", "BRANCH_PROTECTION_REQUIRED",
                                    "The updated scope must include the current branch protection.")
             if value != item["spec"]:
-                item.update(spec=value, spec_version=item["spec_version"] + 1)
-                leases.save_run(state, run)
+                leases.update_spec(self._config_dir, state, run, item, value)
             return {"run_id": run_id, "slice_id": slice_id, "spec_version": item["spec_version"], "spec": value,
                     "missing": missing_spec(value)}
 
     def recast_slice(self, repo: Path, run_id: str, slice_id: str, *, reason=""):
         run_id, slice_id = _ids(run_id, slice_id)
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         with state.slice_transaction(run_id, slice_id):
             run = state.run(run_id)
             _records.require_active_branch(state, run["target_ref"], run=run)
@@ -222,7 +224,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
 
     def land_batch(self, repo: Path, run_id: str, *, handoff=False):
         run_id = parse_run_id(run_id, phase="land")
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         landed = _landing.land(repo, state, run_id, handoff=handoff)
         run = state.run(run_id)
         for sid in landed["slice_heads"]:
@@ -230,19 +232,19 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         return {"run_id": run_id, **landed}
 
     def takeover_delegation(self, repo, *, branch, draft_sha):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _merge.takeover(repo, state, branch, draft_sha)
 
     def merge_main(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False, confirm=None) -> MergeReceipt:
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _merge.merge(repo, state, branch, verified_sha, cleanup=cleanup, confirm=confirm)
 
     def merge_branch(self, repo: Path, branch: str, verified_sha: str, *, cleanup=False) -> MergeReceipt:
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         return _merge.merge_branch(repo, state, branch, verified_sha, cleanup=cleanup)
 
     def status(self, repo: Path, run_id=None, slice_id=None):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         if run_id is None:
             if slice_id is not None:
                 raise BbxError("status", "RUN_REQUIRED", "A slice ID requires a run ID")
@@ -255,7 +257,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
 
     def resolve_child_worktree(self, repo: Path, branch: str) -> Optional[BranchWorktreeStatus]:
         try:
-            repo, state = g.repository(repo)
+            repo, state = self._repository(repo)
             target = _records.child_ref(branch)
             expected = _snapshots.child_path(state, target)
             snapshot = _snapshots.load_branch_snapshot(state, target)
@@ -280,7 +282,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     ) -> bool:
         try:
             run_id = parse_run_id(run_id, phase="worktree")
-            _, state = g.repository(repo)
+            _, state = self._repository(repo)
             target = _records.child_ref(branch)
             identity = _records.instance(state, target)
             run = state.run(run_id)

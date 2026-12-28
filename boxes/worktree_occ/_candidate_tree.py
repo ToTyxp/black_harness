@@ -188,12 +188,16 @@ def exporter(item, attempt):
     return original
 
 
+def edits_changed(frozen, current):
+    return frozen.get("edits") != current.get("edits")
+
+
 def owner(item, attempt):
     """Bind every reuse to the worker that exported the commit, including after reverify."""
     require_pins(attempt)
     original = exporter(item, attempt)
     require_pins(original)
-    if "candidate_delta" not in original or original["spec"].get("edits") != item["spec"].get("edits"):
+    if "candidate_delta" not in original or edits_changed(original["spec"], item["spec"]):
         raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", "Run the current specification again")
     return original
 

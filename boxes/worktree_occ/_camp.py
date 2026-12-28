@@ -9,7 +9,7 @@ from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import F3_MAX_PARALLEL_SLOTS, LeaseTicket, SubmitResult, TicketBinding
 from vocab import BbxError, parse_run_id, short_branch_name
 
-from . import _budget, _landing, _git as g, _lease_state as leases, _records
+from . import _budget, _landing, _lease_state as leases, _records
 from ._rounds import RoundRequest
 from ._spec import latest
 
@@ -116,11 +116,11 @@ class WorkerCamp:
         if not ((failure is None and type(job_pid) is int and job_pid > 0)
                 or (failure == "JOB_HOST_START_FAILED" and job_pid is None)):
             raise BbxError("submit", "INVALID_JOB_RECEIPT")
-        _, state = g.repository(repo)
+        _, state = self._repository(repo)
         _camp_transaction(state, receipt, job_pid=job_pid, failure=failure)
 
     def run_camp(self, repo, receipt):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         run, items = _camp_transaction(state, receipt, start=True)
         if not items:
             return

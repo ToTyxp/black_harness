@@ -69,7 +69,7 @@ def _clone_objects(repo, base, destination):
 def cow_sandbox(repo):
     """Pin committed HEAD and main for diagnostics; require a clean delivery worktree."""
     repo = Path(repo).resolve()
-    _, state = g.repository(repo)
+    _, state = g.repository(repo, config_dir=_config.get())
     children = state.workspace_root / CHILD_WORKTREES_DIR
     delivery_child = repo.parent in (children, children / DELEGATION_WORKTREES_DIR)
     lock = state.policy_lock() if delivery_child else nullcontext()

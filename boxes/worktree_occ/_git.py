@@ -13,13 +13,14 @@ from uuid import uuid4
 
 from contracts.ports.worktree_contract import DIRTY_PATHS_LIMIT
 from contracts.primitives.source_metrics import hotspot_paths
-from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path
+from contracts.primitives.runtime_env import clean_git_env, resolve_canonical_path, resolve_config_dir
 from vocab import (
     CHILD_WORKTREES_DIR, DELEGATION_WORKTREES_DIR, MAIN_REF, RUN_LOCKS_SUBDIR, BbxError, WORKTREE_ROOT_PREFIX,
     is_ordinary_branch, parse_commit_oid, parse_run_id, parse_slice_id,
 )
 from vocab.protocol import WORKSPACE_BINDING_FILE, WORKSPACE_ID_FILE
 
+from . import _locators
 from ._state import State, directory, read_json, scan, sync_directory, write_bytes_atomic, write_json
 
 REF_ROOT = "refs/bbx/v10"
@@ -287,15 +288,17 @@ def ensure_workspace_identity(repo, state):
     elif record != expected:
         _repair_worktrees(repo, state)
         _relocate_runs(state, record["common_git"])
+        _locators.relocate(state.config_dir, state, record["common_git"])
         write_json(path, expected)
 
 
 class _RepositoryState(State):
-    def __init__(self, common, primary):
+    def __init__(self, common, primary, config_dir):
         key = _workspace_id(common)
         super().__init__(common, primary.parent / f"{WORKTREE_ROOT_PREFIX}{key}")
         check_workspace_binding(self, key)
         self.primary = primary
+        self.config_dir = config_dir
 
     @contextmanager
     def policy_lock(self):
@@ -304,11 +307,11 @@ class _RepositoryState(State):
             yield
 
 
-def repository(repo):
+def repository(repo, *, config_dir=None):
     repo = resolve_canonical_path(repo)
     common = resolve_canonical_path(line(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     primary = next(worktrees(repo)).path
-    return primary, _RepositoryState(common, primary)
+    return primary, _RepositoryState(common, primary, config_dir or resolve_config_dir())
 
 
 def staged_ref(run_id, slice_id):

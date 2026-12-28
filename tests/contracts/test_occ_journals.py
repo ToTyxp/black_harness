@@ -122,6 +122,33 @@ class StateExam(OccTestBase):
 
 
 class ArchivedLeaseExam(LeaseKernelBase):
+    def test_move_rebinds_retired_instance_only_after_locator_validation(self):
+        parent = self.root / "project"
+        parent.mkdir()
+        repo = self.repo = shutil.copytree(self.template, parent / "repo")
+        self.init(self.engine, "one", "two")
+        for sid in ("one", "two"):
+            self.run_and_stage(self.engine, sid)
+        self.engine.branch_configure(repo, "delivery", BranchContract(goal="New"), reset=True)
+        path, other = sorted((self.engine._config_dir / "context-leases").glob("*.json"))
+        legacy = read_json(path)
+        del legacy["binding"], legacy["rebase_round"]
+        write_json(path, legacy)
+        locator = read_json(other)
+        moved = parent.rename(self.root / "moved") / "repo"
+        invalid = dict(locator, generation=locator["generation"] + 1)
+        write_json(other, invalid)
+        self.check_error("LEASE_MISMATCH", self.engine.branch_configure, moved, "delivery", BranchContract(goal="New"))
+        self.assertEqual(read_json(other), invalid)
+        write_json(other, locator)
+        self.engine.branch_configure(moved, "delivery", BranchContract(goal="New"))
+        for key, value in legacy.items():
+            self.assertEqual(read_json(path)[key], str(moved) if key == "repo" else value)
+        self.assertEqual(read_json(other), dict(locator, repo=str(moved)))
+        self.engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse(path.exists())
+        self.assertFalse(other.exists())
+
     def test_reset_retires_only_the_previous_instances_context(self):
         self.init(self.engine, "one")
         self.run_and_stage(self.engine, "one")

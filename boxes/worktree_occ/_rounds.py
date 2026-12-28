@@ -11,7 +11,7 @@ from contracts.ports.runner_contract import TurnResult, runner_authority_for
 from vocab import TEMP_FAILURE_EXIT_CODE, BbxError
 
 from . import _budget, _candidate_tree as candidate, _landing, _edits, _git as g, _verify
-from . import _rebase, _recast, _stage, _worker, _records, _lease_state as leases
+from . import _locators, _rebase, _recast, _stage, _worker, _records, _lease_state as leases
 from ._spec import item_for, latest, missing_spec, require_open, slice_base
 from ._state import State
 
@@ -183,13 +183,15 @@ class SliceRounds:
         rebasing = bool(item["pending_rebase"])
         try:
             if rebasing:
-                leases.track_context(self.config_dir, state.primary, item["lease"])
+                _locators.track(self.config_dir, state, run, item, attempt, preregister=True)
             leases.save_run(state, run)
+            if rebasing:
+                _locators.track(self.config_dir, state, run, item, attempt)
         except BaseException:
             # The rename may have succeeded before the directory sync failed.
             saved = self._release_interrupted(state, run_id, sid, attempt)
             if rebasing and not saved:
-                leases.forget_context(self.config_dir, attempt["lease_id"])
+                _locators.forget(self.config_dir, attempt["lease_id"])
             raise
 
     @staticmethod
@@ -301,12 +303,12 @@ class SliceRounds:
                         or prior_turn.turn_id and row["turn_id"] != prior_turn.turn_id):
                     raise BbxError("lease", "POOL_BINDING_MISMATCH", sid)
                 if prior_turn is not None and attempt["context_rounds"] == 1:
-                    leases.track_context(self.config_dir, state.primary, row)
+                    _locators.track(self.config_dir, state, run, item, attempt)
                 key = _budget.authorizations(previous)[-1]
                 attempt.setdefault("prior_turn_ids", {})[key] = row["turn_id"]
                 row["turn_id"] = None
             if not finished and attempt.get("pinned_oid") and attempt["dynamic_read_pins"]:
-                leases.track_context(self.config_dir, state.primary, row)
+                _locators.track(self.config_dir, state, run, item, attempt)
             if finished:
                 leases.finish(item, attempt)
         return row
@@ -334,10 +336,8 @@ class SliceRounds:
                 _rebase.finish(state.primary, run, item, attempt)
             item["session_id"] = resumable_turn_session_id(attempt)
         leases.save_run(state, run)
-        if (finished and attempt.get("lease_id")
-                and not leases.publication_pending(run, item, attempt)
-                and ("lease" not in item or item["lease"]["state"] == "ESCALATED")):
-            leases.forget_context(self.config_dir, attempt["lease_id"])
+        if finished:
+            leases.retire_settled(self.config_dir, run, item, attempt)
 
     def _audit(self, repo, run, item, attempt):
         result = candidate.audit(repo, run, item, attempt)

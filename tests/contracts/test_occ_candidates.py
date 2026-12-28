@@ -104,7 +104,8 @@ class OccCandidateExam(OccTestBase):
     def test_rebase_refuses_structural_binary_mode_and_empty_changes_before_dispatch(self):
         path = "src/shared"
         (self.repo / path).write_text("base\n")
-        commit_paths(self.repo, "Input", path)
+        (self.repo / "AGENTS.md").write_text("Rules")
+        commit_paths(self.repo, "Input", path, "AGENTS.md")
         for case in ("delete", "binary", "mode", "empty"):
             with self.subTest(case=case):
                 worker = Mock(return_value=TurnResult(True, 0, worker_state="completed",
@@ -112,7 +113,9 @@ class OccCandidateExam(OccTestBase):
                 engine = WorktreeOccEngine(worker)
                 run = engine.batch_init(self.repo, branch=case, run_id=case,
                                         slices=[{k: v for k, v in spec("one", path).items() if k != "read_pins"}])["run"]
-                self.run_and_stage(engine, "one", run_id=case)
+                first = self.run_and_stage(engine, "one", run_id=case)
+                self.assertEqual(first["dynamic_read_pins"][0]["path"], "AGENTS.md")
+                before = self.repo_state.run(case)["slices"]["one"]
                 child = Path(run["child_wt"])
                 file = child / path
                 if case == "delete":
@@ -128,6 +131,17 @@ class OccCandidateExam(OccTestBase):
                 with self.assertRaises(BbxError) as error:
                     engine.run_slice(self.repo, case, "one", rebase_target=True)
                 self.assertEqual(error.exception.code, "EMPTY_DELTA" if case == "empty" else "REBASE_NON_TEXT_CONFLICT")
+                with self.assertRaises(BbxError) as blocked:
+                    engine.settle_context_leases(self.unexpected_worker)
+                self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+                reset = engine.recast_slice(self.repo, case, "one", reason="Withdraw")
+                self.assertEqual(reset["replay_failure"]["code"], error.exception.code)
+                self.assertEqual(reset["old_staged_oid"], first["pinned_oid"])
+                after = self.repo_state.run(case)["slices"]["one"]
+                self.assertEqual(after["rounds"], before["rounds"])
+                self.assertEqual(after["attempts_used"], before["attempts_used"])
+                self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+                engine.settle_context_leases(self.unexpected_worker)
                 worker.assert_called_once()
 
     def test_rebase_tracks_upstream_rename_and_rechecks_scope(self):
@@ -147,14 +161,21 @@ class OccCandidateExam(OccTestBase):
                 (child / "src/a").rename(child / dest)
                 commit_paths(child, "Rename input", ".")
                 if dest == "src/b":
+                    with self.assertRaises(BbxError) as denied:
+                        engine.recast_slice(self.repo, name, "one")
+                    self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
                     row = engine.run_slice(self.repo, name, "one", rebase_target=True, auto_stage=True)
                     self.assertTrue(row["staged"], row)
                     self.assertEqual(row["turn"]["deliverables"], [dict(path=dest, op="modify", from_path=None)])
                     engine.land_batch(self.repo, name)
                     self.assertEqual((child / dest).read_text(), "after")
                 else:
-                    with self.assertRaises(BbxError):
+                    with self.assertRaises(BbxError) as rejected:
                         engine.run_slice(self.repo, name, "one", rebase_target=True)
+                    self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
+                    reset = engine.recast_slice(self.repo, name, "one")
+                    self.assertEqual(reset["replay_failure"]["code"], rejected.exception.code)
+                    self.assertEqual((child / dest).read_text(), "before")
                 worker.assert_called_once()
 
     def test_updated_inline_edits_require_a_new_candidate(self):
@@ -170,7 +191,11 @@ class OccCandidateExam(OccTestBase):
         engine.update_spec(self.repo, "batch", "one", patch={"verify_cmd": "true"})
         verified = engine.reverify_slice(self.repo, "batch", "one")
         self.assertEqual(first["pinned_oid"], verified["pinned_oid"])
+        engine.settle_context_leases(self.unexpected_worker)
         update("B")
+        with self.assertRaises(BbxError) as blocked:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
         child = Path(run["child_wt"])
         (child / "extra").write_text("target")
         commit_paths(child, "Advance", "extra")

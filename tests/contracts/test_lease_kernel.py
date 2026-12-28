@@ -303,6 +303,28 @@ class LeaseAdmissionExam(LeaseKernelBase):
             self.check_error("LEASE_MISMATCH", self.wait, key)
         self.assertEqual(_git.head(self.child), self.base)
 
+    def test_abort_during_manual_verification_keeps_recoverable_read_set(self):
+        self.init(self.engine, "one")
+
+        def abort(*args):
+            lease, = self.engine.open_leases(self.repo, "delivery")
+            result = self.abort(lease.lease_id, lambda _: StopConfirmation(True, "stopped"))
+            self.assertEqual(result["state"], "ABORTED")
+            return 0
+
+        with self.verifier(side_effect=abort):
+            self.check_error("ROUND_CONFLICT", self.engine.run_slice, self.repo, "batch", "one")
+        attempt, = self.repo_state.run("batch")["slices"]["one"]["rounds"]
+        self.assertEqual(attempt["state"], "started")
+        (self.child / "base.txt").write_text("changed")
+        commit_paths(self.child, "Change API", "base.txt")
+        self.check_error("CONTEXT_LEASE_PENDING", self.engine.settle_context_leases, self.unexpected_worker)
+        recovered = self.engine.reverify_slice(self.repo, "batch", "one", auto_stage=True)
+        self.assertEqual(recovered["staged_oid"], attempt["pinned_oid"])
+        self.check_error("API_PIN_DRIFT", self.engine.land_batch, self.repo, "batch")
+        self.engine.recast_slice(self.repo, "batch", "one")
+        self.engine.settle_context_leases(self.unexpected_worker)
+
     def test_abort_fences_live_reverify_until_local_round_unwinds(self):
         self.init(self.engine, "one")
         self.engine.run_slice(self.repo, "batch", "one")

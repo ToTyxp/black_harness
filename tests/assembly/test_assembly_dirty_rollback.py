@@ -18,7 +18,7 @@ from boxes.codex_runner.home import write_private
 from boxes.worktree_occ import _candidate_tree, _legacy_jj_gc
 from contracts.primitives.batch_edits import ContextRead
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
-from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
+from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
 from contracts.primitives.atomic_io import file_lock
 from contracts.primitives.runtime_env import lead_binding_key, resolve_pool_socket_path
 from tests._support.lease import crash_before_connect
@@ -483,6 +483,73 @@ print(json.dumps(dict(event="result", result=result)))
             self.assertEqual(status["total_runs"], 2001)
             self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
             self.assertLess(decode.call_count, 2 * STATUS_RUNS_LIMIT)
+
+    def test_rollback_fences_aborted_verification_and_superseded_inline_edits_across_move(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        parent = self.tmp / "project"
+        parent.mkdir()
+        self.repo = parent / "repo"
+        self.init_repo(self.repo)
+        branch = "feat/recovery"
+        args = ("--branch", branch, "--goal", "Recover", "--gate", "true")
+        child = Path(self.cli("branch", *args)["child_wt"])
+        occ = self.runtime.occ
+        spec = dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true",
+                    context_refs=["README.md"])
+        occ.batch_init(self.repo, branch=branch, run_id="verify", slices=[spec])
+        script = """
+import os
+import sys
+from unittest.mock import patch
+from boxes.worktree_occ import WorktreeOccEngine, _verify
+from tests.contracts._occ_test_base import complete
+
+with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
+    WorktreeOccEngine(lambda request: complete(request, "one")).run_slice(sys.argv[1], "verify", "one")
+"""
+        process = subprocess.run([sys.executable, "-B", "-c", script, self.repo], cwd=REPO_ROOT, timeout=30)
+        self.assertEqual(process.returncode, 17)
+        lease, = occ.open_leases(self.repo, branch)
+        aborted = occ.abort_lease(self.repo, branch=branch, lease_id=lease.lease_id,
+                                  confirm_stopped=lambda _: StopConfirmation(True, "stopped"))
+        self.assertEqual(aborted["state"], "ABORTED")
+        change(child, "README.md", "drift")
+        self.publish("--rollback", stable, pending=True)
+        self.cli("reverify", "verify", "one", "--auto-stage")
+        self.assertEqual(self.cli("land-batch", "verify", error=True)["code"], "API_PIN_DRIFT")
+        self.cli("recast", "verify", "one")
+        self.assertFalse((child / "one").exists())
+
+        def edits(text):
+            return [dict(op="create", path="one", new=text)]
+
+        occ.batch_init(self.repo, branch=branch, run_id="inline", slices=[dict(spec, edits=edits("A"))])
+        first = occ.run_slice(self.repo, "inline", "one")
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["dynamic_read_pins"], [])
+        occ.update_spec(self.repo, "inline", "one", patch={"edits": edits("B")})
+        self.publish("--rollback", stable, pending=True)
+        self.assertEqual(self.cli("reverify", "inline", "one", "--auto-stage", error=True)["code"],
+                         "CANDIDATE_REBUILD_REQUIRED")
+        self.cli("run", "inline", "one", "--auto-stage")
+        self.cli("land-batch", "inline")
+        self.assertEqual((child / "one").read_text(), "B")
+
+        occ.batch_init(self.repo, branch=branch, run_id="move", slices=[
+            dict(spec, scope=dict(allowed=["other"]))])
+        with patch.object(self.runtime.runner, "run_turn", side_effect=lambda request, **kw: complete(request, "other")):
+            self.assertTrue(occ.run_slice(self.repo, "move", "one", auto_stage=True)["staged"])
+        self.cli("branch", *args, "--reset")
+        self.repo = parent.rename(self.tmp / "moved") / "repo"
+        self.cli("branch", *args)
+        self.publish("--rollback", stable)
+        self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
     def test_rollback_blocks_initial_context_submission_and_manual_stage(self):
         if not (REPO_ROOT / ".git").exists():

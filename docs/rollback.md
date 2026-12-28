@@ -25,19 +25,19 @@
 
 **快照布局随名单换代**。仅支持 `bbx-runtime` 与 `bbx-conductor`。布局退出名单即删专用导出、验证与挂载分支，同步测试。
 
-**墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 读取时按白名单验型并剥离退役字段。拒收未知键或错型。合入记录跨代可读，历史审查不作当前授信。
+**墓碑读取随证据存续**。[boxes/worktree_occ/_snapshots.py](../boxes/worktree_occ/_snapshots.py) 的 `_strip_retired` 读取时按白名单验型并剥离退役字段，拒收未知键。合入记录跨代可读，历史审查不作当前授信。
 
 **提交与重放**。批次落盘即授予首次派发权。请求索引写失败通过 `lease_index_warning` 告警，原参重放补索引并返回原票，异参仍报 `REQUEST_CONFLICT`。归档前须核验或补齐索引。活动范围查询检查热租约和未封存父支的副手绑定，保留历史委派定点读取。
 
-**回滚阻断**。按 `<config_dir>/context-leases/` 核验配置和代次，续读逐票确认停止。未完成的变基与候选动态依赖阻断回滚。遇 `CONTEXT_LEASE_PENDING`，用 `bbx abort` 核实停止、`bbx wait` 吸纳、`bbx land-batch` 合流或 `bbx recast` 撤销未暂存、读集漂移或变基中断的候选。
+**回滚阻断**。排空后核验 `<config_dir>/context-leases/` 的配置和代次，逐票确认续读停止。变基预登记核对工作区和回合，仅核销未派发票据。`bbx abort` 后仍可复验的动态读集候选、过期内联编辑及未完成变基均报 `CONTEXT_LEASE_PENDING`。用 `bbx wait` 吸纳、`bbx land-batch` 合流或按[规程](../boxes/conductor/rules/WORKFLOWS.md)用 `bbx recast` 撤销。
 
 **前滚**。旧候选缺动态读集，`bbx wait` 转 `ESCALATED`（`CANDIDATE_REBUILD_REQUIRED`）。旧暂存、中断变基或重铸用 `bbx recast` 核验归属、保留草稿并解除暂存。未就绪且已停的切片可直接 `bbx run`。新回合重建并复验。纯 Git 变基可用 `--rebase-target` 或 `--continue` 重入。
 
-**虚拟切片**。初始化先执行 `git_fence`，置 `ready=true`，`wt_real` 不建目录。落盘 `turn.deliverables` 每项仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，遇 `ESCALATED` 或仅初始化的虚拟切片跳过建区，绑定检查报 `WORKER_GIT_DENY`。核对 `attempts_used` 不增、无可写工兵启动、无 `wt-*` 落盘。需续跑时前滚。
+**虚拟切片**。初始化先执行 `git_fence`，置 `ready=true`，`wt_real` 不建目录。落盘 `turn.deliverables` 每项仅含 `path`、`op`、`from_path`。稳定版 `bbx run` 遇开放租约报 `LEASE_REQUIRED`，遇 `ESCALATED` 或仅初始化的虚拟切片跳过建区，绑定检查报 `WORKER_GIT_DENY`。核对 `attempts_used` 不增、无可写工兵和 `wt-*`，前滚后续跑。
 
 **副手快照**。稳定版依靠 `.git/bbx/delegation_branches/` 识别保留的工作树。父子均封存且委派结清后，全量 GC 在 `.git/bbx/archive/delegation_branches/` 为封存快照建立同名硬链接，保留原路径。活动范围查询在解码前核对设备和 inode，仅跳过同一份快照。同名重开时原子替换使旧链接失效，全量 GC 清除失效链接并补齐缺项。
 
-**整仓搬家**。同盘移动共同父目录后，写事务持策略锁修复 Git 登记，按批次锁和切片锁顺序更新受管路径 `child_wt`、`wt_real` 和挂起重建目录，最后发布新绑定。中断后按原绑定重入，其他哈希根仍须单独证明归属。
+**整仓搬家**。同盘搬迁后持策略锁修复 Git，依次持批次锁、切片锁更新 `child_wt`、`wt_real`、挂起目录与定位记录，再发布绑定。旧定位须验回合才迁移。中断按原绑定重入，其他哈希根另验归属。
 
 **账本按版本隔离索引**。[索引器](../boxes/fact_ledger/_index.py)独占 `.keys-v2`，不读写或删除 `.keys-v1`。显式幂等键归 `keys`，事件 ID 和 `preflight_event_id` 归 `refs`。普通键与同名引用独立，引用按文件顺序取首条、跨日取最早回执。无锁查询遇并发替换或校验失败时从权威 JSONL 在内存补扫，不建锁不写盘。
 

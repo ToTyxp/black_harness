@@ -624,7 +624,7 @@ def _branches(repo, state, out, apply):
 
 
 def collect(repo, fence, callback, apply, instance_ids, config_dir):
-    repo, state = g.repository(repo)
+    repo, state = g.repository(repo, config_dir=config_dir)
     kinds = ("clones", "graphs", "refs", "branches", "children", "directories", "locks",
              "leases", "archives", "cows", "reviews", "consults", "probes")
     out = {prefix + kind: [] for kind in kinds for prefix in ("", "removed_")}

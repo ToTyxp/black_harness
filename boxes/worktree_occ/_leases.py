@@ -14,12 +14,12 @@ from contracts.ports.worktree_contract import (
 )
 from vocab import RUN_LOCKS_SUBDIR, BbxError, parse_run_id
 
-from . import _budget, _journals, _landing, _snapshots, _git as g, _lease_state as leases
+from . import _budget, _journals, _landing, _snapshots, _lease_state as leases
 from ._status import wait_summary
 from ._absorb import _absorb, _load, _recover_landing
 from ._camp import WorkerCamp, _replay_receipt, _static_receipt
 from ._state import read_json
-from . import _records
+from . import _locators, _records
 from ._rounds import RoundRequest, _stop_attempt, _worker_policy
 from ._spec import _manifest, _work_slices, latest, missing_spec
 
@@ -274,7 +274,7 @@ class LeaseKernel(WorkerCamp):
 
     def submit(self, repo, *, branch, request_id, slices, run_id=None, model=None, effort=None,
                max_attempts=None, default_verify_cmd=None, agy_session_dir=None) -> SubmitResult:
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         if not isinstance(request_id, str) or not request_id.strip():
             raise BbxError("lease", "BAD_REQUEST_ID")
@@ -307,7 +307,7 @@ class LeaseKernel(WorkerCamp):
     def settle_context_leases(self, confirm_stopped):
         """The publisher has drained all writers. Locators discover runs, never authorize a release."""
         for locator in leases.context_locators(self._config_dir):
-            repo, state = g.repository(locator.repo)
+            repo, state = self._repository(locator.repo)
             rid, sid, key = locator.run_id, locator.slice_id, locator.lease_id
             with state.slice_transaction(rid, sid):
                 live = leases.rollback_attempt(self._config_dir, state, locator)
@@ -322,14 +322,14 @@ class LeaseKernel(WorkerCamp):
                 raise BbxError("rollback", "CONTEXT_LEASE_PENDING", f"CONTEXT_LEASE_PENDING {key}")
 
     def open_leases(self, repo, branch):
-        _, state = g.repository(repo)
+        _, state = self._repository(repo)
         return leases.open_for(state, _records.child_ref(branch))
 
     def run_job(self, repo, *, lease_id, generation):
         """Claim once, before authorizing a turn."""
         if not isinstance(lease_id, str) or not lease_id.strip() or type(generation) is not int or generation < 1:
             raise BbxError("lease", "LEASE_MISMATCH")
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         run_id, sid = _locate(state, lease_id)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, lease_id)
@@ -344,7 +344,7 @@ class LeaseKernel(WorkerCamp):
 
     def worker_request_id(self, request):
         """Join a worker authorization to its immutable request before pool dispatch."""
-        _, state = g.repository(request.repo)
+        _, state = self._repository(request.repo)
         run_id, sid = _locate(state, request.lease_id)
         with state.slice_transaction(run_id, sid):
             _, item, row = _load(state, run_id, sid, request.lease_id)
@@ -363,7 +363,7 @@ class LeaseKernel(WorkerCamp):
 
     def bind_lease(self, repo, binding: PoolBinding, *, attempt_id=None):
         """Persist pool evidence as soon as the host knows the live turn."""
-        _, state = g.repository(repo)
+        _, state = self._repository(repo)
         run_id, sid = _locate(state, binding.lease_id)
         with state.slice_transaction(run_id, sid):
             run, item, row = _load(state, run_id, sid, binding.lease_id)
@@ -388,7 +388,7 @@ class LeaseKernel(WorkerCamp):
             leases.save_run(state, run)
 
     def abort_lease(self, repo, *, branch, lease_id, reason="", confirm_stopped=None):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         run_id, sid = _locate(state, lease_id, target)
         with state.slice_transaction(run_id, sid):
@@ -406,8 +406,8 @@ class LeaseKernel(WorkerCamp):
                     _stop_attempt(attempt)
                 leases.transition(row, "ABORTED", reason)
                 leases.save_run(state, run)
-                if attempt and attempt.get("lease_id") == lease_id and not item["pending_rebase"]:
-                    leases.forget_context(self._config_dir, lease_id)
+                if attempt and attempt.get("lease_id") == lease_id:
+                    leases.retire_settled(self._config_dir, run, item, attempt)
                 return {"ok": True, **row}
             # Fence all further starts, results and exports before asking the pool.
             leases.transition(row, "UNKNOWN", reason)
@@ -432,12 +432,12 @@ class LeaseKernel(WorkerCamp):
             if (attempt := latest(item)) and attempt.get("lease_id") == lease_id:
                 _stop_attempt(attempt)
             leases.save_run(state, run)
-            if attempt and attempt.get("lease_id") == lease_id and not item["pending_rebase"]:
-                leases.forget_context(self._config_dir, lease_id)
+            if attempt and attempt.get("lease_id") == lease_id:
+                leases.retire_settled(self._config_dir, run, item, attempt)
             return {"ok": True, **current}
 
     def wait_any(self, repo, *, branch, lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC):
-        repo, state = g.repository(repo)
+        repo, state = self._repository(repo)
         target = _records.child_ref(branch)
         if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or timeout_sec < 0:
             raise BbxError("lease", "BAD_WAIT_TIMEOUT")
@@ -460,7 +460,7 @@ class LeaseKernel(WorkerCamp):
                 if row.state == "SUBMITTED":
                     result = _absorb(repo, state, row)
                     if result["state"] == "ABSORBED":
-                        leases.forget_context(self._config_dir, row.lease_id)
+                        _locators.forget(self._config_dir, row.lease_id)
                     return {**result, **summaries[row.lease_id]}
             for row in found:
                 if row.state != "ACTIVE":
