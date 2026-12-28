@@ -427,6 +427,7 @@ class ArchivedLeaseExam(LeaseKernelBase):
 
     def test_recovered_publication_reserves_each_staged_scope(self):
         staged = {"staged_oid": "a", "staged_round_id": "r1", "generation": 1, "recovery": {},
+                  "pending_rebase": None, "pending_recast": None,
                   "rounds": [{"round_id": "r1", "lease_id": "lease", "generation": 1,
                               "spec": {"scope": {"allowed": ["src/**"]}}}]}
         run = {"request": {}, "target_ref": "refs/heads/feat/delivery", "instance_id": "inst_x",

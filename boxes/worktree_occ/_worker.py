@@ -148,8 +148,10 @@ def dispatch(rounds, repo, state, run, item, attempt):
                 raise BbxError("worker", "INVALID_WORKER_RECEIPT")
             session = turn.session_id
             number += 1
-            prompt = _context_pack.supplement(repo, attempt, turn.reads, policy, number, total,
-                                              _identity(run, item, attempt))
+            identity = _identity(run, item, attempt)
+            if intent := attempt["spec"]["intent"]:
+                identity["intent"] = intent
+            prompt = _context_pack.supplement(repo, attempt, turn.reads, policy, number, total, identity)
             total += len(prompt.encode())
     except (OSError, ValueError) as exc:
         return TurnResult(False, 1, phase="context", reason="INVALID_CONTEXT", detail=str(exc))

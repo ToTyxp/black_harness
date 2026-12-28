@@ -95,7 +95,7 @@ class ContextExam(LeaseKernelBase):
         self.assertTrue(result["ok"], result)
         self.assertEqual([r.budget.attempt_id for r in calls], [ticket.attempt_id, ticket.attempt_id + ":ctx1"])
         self.assertEqual(calls[1].session_id, "thread")
-        for key in ("instance_id", "run_id", "slice_id", "round_id", "base_sha"):
+        for key in ("instance_id", "run_id", "slice_id", "round_id", "base_sha", "intent"):
             self.assertEqual(parsed_prompt(calls[1])[key], parsed_prompt(calls[0])[key])
         self.assertEqual(parsed_prompt(calls[1])["context"][0]["text"], "1: base\n")
         item = self.repo_state.run(ticket.run_id)["slices"]["one"]
