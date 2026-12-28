@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _git, _landing, _verify
 from contracts.ports.worktree_contract import VerifyResult
+from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import OccTestBase, commit_paths, complete, parsed_prompt
 
 
@@ -73,3 +74,130 @@ class MergedVerificationExam(OccTestBase):
         child = Path(run["child_wt"])
         self.assertEqual(_git.head(child), receipt["slice_heads"]["left"])
         self.assertEqual((child / path).read_text().splitlines()[30], "line 30")
+
+
+class GroupFunnelAndBisectionExam(LeaseKernelBase):
+    def test_fresh_four_slice_group_verifies_terminal_once_within_linear_budget(self):
+        slices = [dict(spec(sid), verify_cmd=f"test -f src/{sid}.txt")
+                  for sid in ("one", "two", "three", "four")]
+        tickets = self.submit("quad", *slices).tickets
+        calls = []
+        orig_verify_many = _verify.verify_many
+
+        def spy_verify_many(repo, oid, commands, **kwargs):
+            calls.append((oid, list(commands)))
+            return orig_verify_many(repo, oid, commands, **kwargs)
+
+        with self.verifier(return_value=0) as exec_spy:
+            for ticket in tickets:
+                self.job(ticket.lease_id)
+            self.assertEqual(exec_spy.call_count, 4)
+            with patch.object(_verify, "verify_many", side_effect=spy_verify_many):
+                first = self.wait(tickets[0].lease_id)
+                self.assertEqual(first["state"], "ABSORBED")
+                self.assertEqual(first["group_lease_ids"], [t.lease_id for t in tickets])
+                self.assertEqual(first["group_landed_oid"], _git.head(self.child))
+                for ticket in tickets[1:]:
+                    follow = self.wait(ticket.lease_id)
+                    self.assertEqual(follow["state"], "ABSORBED")
+                    self.assertEqual(follow["group_lease_ids"], first["group_lease_ids"])
+                    self.assertEqual(follow["group_landed_oid"], first["group_landed_oid"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], first["group_landed_oid"])
+            self.assertEqual(calls[0][1], sorted(s["verify_cmd"] for s in slices))
+            self.assertLessEqual(exec_spy.call_count, 8)
+
+    def test_later_slice_breaking_prior_absorbed_obligation_is_caught_at_terminal(self):
+        tickets = self.submit(
+            "regression-batch",
+            {**spec("p0"), "verify_cmd": "test ! -f src/forbidden.txt"},
+            {**spec("s1"), "verify_cmd": "test -f src/s1.txt"},
+            {
+                **spec("s2", "src/forbidden.txt"),
+                "verify_cmd": "test -f src/forbidden.txt",
+                "edits": [{"op": "create", "path": "src/forbidden.txt", "new": "forbidden\n"}],
+            },
+        ).tickets
+        p0, s1, s2 = tickets
+        self.job(p0.lease_id)
+        self.assertEqual(self.wait(p0.lease_id)["state"], "ABSORBED")
+        self.job(s1.lease_id)
+        self.job(s2.lease_id)
+        first = self.wait(s1.lease_id)
+        self.assertEqual(first["state"], "ABSORBED")
+        second = self.wait(s2.lease_id)
+        self.assertEqual(second["state"], "ESCALATED")
+        self.assertEqual(second["failure_attribution"]["failure_class"], "regression_obligation")
+        self.assertEqual(second["failure_attribution"]["failed_cmd"], "test ! -f src/forbidden.txt")
+        self.assertEqual(second["failure_attribution"]["contributing_slices"], ["p0", "s2"])
+        self.assertTrue((self.child / "src/s1.txt").exists())
+        self.assertFalse((self.child / "src/forbidden.txt").exists())
+
+    def test_local_candidate_and_nondeterministic_failure_attributions(self):
+        bad, = self.submit("local-fail", {**spec("one"), "verify_cmd": "false"}).tickets
+        bad_job = self.job(bad.lease_id)
+        local_receipt = self.wait(bad.lease_id)
+        self.assertEqual(local_receipt["state"], "ESCALATED")
+        self.assertEqual(local_receipt["failure_attribution"], {
+            "failure_class": "local_candidate_failure",
+            "tree_oid": bad_job["pinned_oid"],
+            "failed_cmd": "false",
+            "contributing_slices": ["one"],
+        })
+
+        flaky, = self.submit("flaky", spec("two")).tickets
+        job = self.job(flaky.lease_id)
+        with self.verifier(return_value=1):
+            flaky_receipt = self.wait(flaky.lease_id)
+        self.assertEqual(flaky_receipt["state"], "ESCALATED")
+        self.assertEqual(flaky_receipt["failure_attribution"], {
+            "failure_class": "nondeterministic_command",
+            "tree_oid": job["pinned_oid"],
+            "failed_cmd": flaky_receipt["local_verify"]["command"],
+            "contributing_slices": ["two"],
+        })
+
+    def test_multi_candidate_interaction_bisects_and_publishes_healthy_prefix(self):
+        cmd_one = "test -f src/one.txt && test ! -f src/two.txt"
+        cmd_two = "test -f src/two.txt"
+        cmd_three = "test -f src/three.txt"
+        t1, t2, t3 = self.submit(
+            "interact",
+            {**spec("one"), "verify_cmd": cmd_one},
+            {**spec("two"), "verify_cmd": cmd_two},
+            {**spec("three"), "verify_cmd": cmd_three},
+        ).tickets
+        for ticket in (t1, t2, t3):
+            self.job(ticket.lease_id)
+        first = self.wait(t1.lease_id)
+        self.assertEqual(first["state"], "ABSORBED")
+        self.assertTrue((self.child / "src/one.txt").exists())
+        self.assertFalse((self.child / "src/two.txt").exists())
+        self.assertFalse((self.child / "src/three.txt").exists())
+        second = self.wait(t2.lease_id)
+        self.assertEqual(second["state"], "ESCALATED")
+        self.assertEqual(second["failure_attribution"]["failure_class"], "multi_candidate_interaction")
+        self.assertEqual(second["failure_attribution"]["failed_cmd"], cmd_one)
+        self.assertEqual(second["failure_attribution"]["contributing_slices"], ["one", "two"])
+        third = self.wait(t3.lease_id)
+        self.assertEqual(third["state"], "ABSORBED")
+        self.assertTrue((self.child / "src/three.txt").exists())
+
+    def test_interaction_failure_against_advanced_tip_preserves_healthy_prefix(self):
+        cmd_two = "grep -q base base.txt && test -f src/two.txt"
+        t1, t2 = self.submit(
+            "tip-interact",
+            {**spec("one"), "verify_cmd": "test -f src/one.txt"},
+            {**spec("two"), "verify_cmd": cmd_two},
+        ).tickets
+        self.job(t1.lease_id)
+        self.job(t2.lease_id)
+        (self.child / "base.txt").write_text("changed\n")
+        commit_paths(self.child, "Advance target tip", "base.txt")
+        first = self.wait(t1.lease_id)
+        self.assertEqual(first["state"], "ABSORBED")
+        second = self.wait(t2.lease_id)
+        self.assertEqual(second["state"], "ESCALATED")
+        self.assertEqual(second["failure_attribution"]["failure_class"], "interaction_failure")
+        self.assertEqual(second["failure_attribution"]["failed_cmd"], cmd_two)
+        self.assertEqual(second["failure_attribution"]["contributing_slices"], ["two"])
