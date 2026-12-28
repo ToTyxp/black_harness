@@ -26,6 +26,7 @@ class BisectOutcome:
     failed_result: dict | None
     attribution: dict | None
     group_results: dict[str, dict]
+    verified_prior_commands: tuple[str, ...] = ()
 
 
 def verify_dict(result):
@@ -55,12 +56,7 @@ def _regression(oid, result, obligations, candidate):
 
 
 def _verify_prefix(repo, tree_oid, commands, memo):
-    pending = []
-    for cmd in commands:
-        if (tree_oid, cmd) not in memo:
-            pending.append(cmd)
-        elif not memo[tree_oid, cmd].ok:
-            break
+    pending = [cmd for cmd in commands if (tree_oid, cmd) not in memo]
     if pending:
         results = _verify.verify_many(repo, tree_oid, pending)
         for cmd in pending:
@@ -88,6 +84,14 @@ def _bisect_failure(repo, trees, group, prior_cmds, memo):
     return hi, failed_cmd, failed_res
 
 
+def _failed_obligation(oid, obligations, memo):
+    for cmd in sorted({cmd for _, cmd in obligations}):
+        result = memo[oid, cmd]
+        if not result.ok:
+            return result
+    return None
+
+
 def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, failed_cmd, failed_res, memo):
     candidate = group[rank - 1]
     tree_r = candidate.landed_oid
@@ -96,9 +100,11 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     if (tree_r, failed_cmd) in prior_passed:
         return _attr("nondeterministic_command", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
+    obligations = [*prior_slices, *((item.slice_id, item.verify_cmd) for item in group[:rank - 1])]
+    regression = _failed_obligation(tree_r, obligations, memo)
     if rank == 1:
-        if failed_cmd != candidate.verify_cmd and failed_cmd in prior_cmds:
-            return _regression(tree_r, failed_res, prior_slices, candidate)
+        if regression is not None:
+            return _regression(tree_r, regression, obligations, candidate)
         return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
     try:
@@ -109,27 +115,31 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
         return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
     u_probe = sorted(prior_cmds | {candidate.verify_cmd})
-    probe_cmd, probe_res = _verify_prefix(repo, probe_oid, u_probe, memo)
+    probe_cmd, _ = _verify_prefix(repo, probe_oid, u_probe, memo)
     if probe_cmd is None:
         return _attr("multi_candidate_interaction", tree_r, failed_cmd,
                      [item.slice_id for item in group[:rank]]), failed_res
-    if (probe_oid, probe_cmd) in prior_passed:
-        return _attr("nondeterministic_command", probe_oid, probe_cmd, [candidate.slice_id]), probe_res
-    if probe_cmd != candidate.verify_cmd and probe_cmd in prior_cmds:
-        if failed_cmd in prior_cmds and failed_cmd != candidate.verify_cmd:
-            obligations = [*prior_slices, *((item.slice_id, item.verify_cmd) for item in group[:rank - 1])]
-            return _regression(tree_r, failed_res, obligations, candidate)
-        return _regression(probe_oid, probe_res, prior_slices, candidate)
-    return _attr("interaction_failure", probe_oid, probe_cmd, [candidate.slice_id]), probe_res
+    for cmd in u_probe:
+        if (probe_oid, cmd) in prior_passed and not memo[probe_oid, cmd].ok:
+            return _attr("nondeterministic_command", probe_oid, cmd, [candidate.slice_id]), memo[probe_oid, cmd]
+    if regression is not None and _failed_obligation(probe_oid, prior_slices, memo) is not None:
+        return _regression(tree_r, regression, obligations, candidate)
+    own = memo[probe_oid, candidate.verify_cmd]
+    if not own.ok:
+        return _attr("interaction_failure", probe_oid, candidate.verify_cmd, [candidate.slice_id]), own
+    return _attr("interaction_failure", tree_r, failed_cmd, [candidate.slice_id]), failed_res
 
 
-def evaluate_group(repo, base_sha, tip, prior_slices, prior_landed_oid, group):
+def _verified_prior(memo, oid, commands):
+    return tuple(cmd for cmd in sorted(commands) if memo[oid, cmd].ok)
+
+
+def evaluate_group(repo, base_sha, tip, prior_slices, passed, group):
     """Verify terminal tree T_m; on failure bisect in O(log m) with single isolation probe."""
     memo = {}
     prior_cmds = {cmd for _, cmd in prior_slices}
-    prior_passed = {(item.source_oid, item.verify_cmd) for item in group if item.local_ok}
-    if prior_landed_oid:
-        prior_passed.update((prior_landed_oid, cmd) for _, cmd in prior_slices)
+    prior_passed = set(passed)
+    prior_passed.update((item.source_oid, item.verify_cmd) for item in group if item.local_ok)
 
     trees = [tip, *(item.landed_oid for item in group)]
     u_full = sorted(prior_cmds | {item.verify_cmd for item in group})
@@ -138,15 +148,17 @@ def evaluate_group(repo, base_sha, tip, prior_slices, prior_landed_oid, group):
         return BisectOutcome(
             tuple(group), None, None, None,
             {item.slice_id: verify_dict(memo[trees[-1], item.verify_cmd]) for item in group},
+            _verified_prior(memo, trees[-1], prior_cmds),
         )
 
     rank, failed_cmd, failed_res = _bisect_failure(repo, trees, group, prior_cmds, memo)
     if rank == 1 and prior_cmds:
         t0_cmd, t0_res = _verify_prefix(repo, tip, sorted(prior_cmds), memo)
         if t0_cmd is not None:
-            if (tip, t0_cmd) not in prior_passed:
-                # No passing predecessor exists from which to attribute this failure.
-                raise BbxError("lease", "BASELINE_VERIFY_FAILED", f"{tip} {t0_cmd}\n{t0_res.output_tail}")
+            for cmd in sorted(prior_cmds):
+                result = memo[tip, cmd]
+                if not result.ok and (tip, cmd) not in prior_passed:
+                    raise BbxError("lease", "BASELINE_VERIFY_FAILED", f"{tip} {cmd}\n{result.output_tail}")
             return BisectOutcome(
                 (), group[0], verify_dict(t0_res),
                 _attr("nondeterministic_command", tip, t0_cmd, [group[0].slice_id]), {},
@@ -160,4 +172,5 @@ def evaluate_group(repo, base_sha, tip, prior_slices, prior_landed_oid, group):
         {item.slice_id: verify_dict(memo[trees[rank - 1], item.verify_cmd]) for item in healthy}
         if healthy else {}
     )
-    return BisectOutcome(healthy, group[rank - 1], verify_dict(report_res), attribution, group_results)
+    verified = _verified_prior(memo, trees[rank - 1], prior_cmds) if healthy else ()
+    return BisectOutcome(healthy, group[rank - 1], verify_dict(report_res), attribution, group_results, verified)

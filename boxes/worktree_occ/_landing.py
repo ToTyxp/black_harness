@@ -334,10 +334,18 @@ def reconcile_landing(repo, state, run):
     return False
 
 
+def restore_group(run):
+    """Restore all reserved participants in memory before committing either outcome."""
+    if (run.get("pending_f3_landing") or {}).get("mode") != "absorb_group":
+        return
+    for row in run.pop("publication_leases"):
+        item = run["slices"].get(row["slice_id"])
+        if item is None or "lease" in item or row["state"] != "SUBMITTED":
+            raise BbxError("lease", "LEASE_MISMATCH", row["slice_id"])
+        item["lease"] = row
+
+
 def _settle_journal(state, run):
-    if (run.get("pending_f3_landing") or {}).get("mode") == "absorb_group":
-        for row in run.get("publication_leases", ()):
-            run["slices"][row["slice_id"]]["lease"] = row
     run.update(pending_landing=None, pending_f3_landing=None)
     run.pop("prepared_oid", None)
     run.pop("publication_leases", None)

@@ -778,14 +778,14 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
     def test_absorb_group_rollback_after_ref_update_settles_all_on_abort(self):
         self.check_group_rollback(published=True)
 
-    def check_group_rollback(self, *, published):
+    def interrupt_group_publication(self, names, *, published):
         current, branch, child = self.recovery_branch()
-        stable, = STABLE_RELEASES
         occ = self.runtime.occ
         base = git(child, "rev-parse", "HEAD").stdout.strip()
-        names = ("one", "two")
         specs = [dict(slice_id=name, intent=f"Add {name}", scope=dict(allowed=[name]),
                       verify_cmd=f"test -s {name}") for name in names]
+        if names[-1] == "bad":
+            specs[0]["verify_cmd"] += " && test ! -f bad"
         batch = occ.submit(self.repo, branch=branch, request_id="group", slices=specs)
         ids = [ticket.lease_id for ticket in batch.tickets]
         self.assertEqual([ticket.slice_id for ticket in batch.tickets], list(names))
@@ -805,6 +805,14 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         with interrupt, self.assertRaises(KeyboardInterrupt):
             occ.wait_any(self.repo, branch=branch, lease_ids=[ids[0]], timeout_sec=0)
         before = occ.status(self.repo, batch.run_id)["run"]
+        return current, branch, child, base, batch, ids, before
+
+    def check_group_rollback(self, *, published):
+        stable, = STABLE_RELEASES
+        occ = self.runtime.occ
+        names = ("one", "two")
+        current, branch, child, base, batch, ids, before = self.interrupt_group_publication(
+            names, published=published)
         pending = before["pending_f3_landing"]
         tip = pending["landed_oid"]
         prepared = _landing.prepared_ref(before)
@@ -877,6 +885,103 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         self.assertEqual(git(child, "rev-list", "--reverse", f"{base}..HEAD").stdout.splitlines(),
                          [pending["slice_heads"][name] for name in names])
         self.assertEqual(git(child, "reflog", "show", "--format=%H", ref).stdout.splitlines().count(tip), 1)
+
+    def test_failed_member_is_reserved_across_rollback_before_ref_update(self):
+        self.check_failed_group_rollback(("one", "bad"), published=False)
+
+    def test_failed_member_is_reserved_across_rollback_after_ref_update(self):
+        self.check_failed_group_rollback(("one", "two", "bad"), published=True)
+
+    def test_single_prefix_and_failure_cannot_be_partially_settled_after_ref_update(self):
+        self.check_failed_group_rollback(("one", "bad"), published=True)
+
+    def check_failed_group_rollback(self, names, *, published):
+        stable, = STABLE_RELEASES
+        current, branch, child, base, batch, ids, before = self.interrupt_group_publication(
+            names, published=published)
+        pending = before["pending_f3_landing"]
+        tip = pending["landed_oid"]
+        self.assertIsNone(before["pending_landing"])
+        self.assertEqual(pending["lease_ids"], ids[:-1])
+        self.assertEqual(set(pending["group_verifies"]), set(names[:-1]))
+        self.assertEqual([row["lease_id"] for row in before["publication_leases"]], ids)
+        self.assertNotIn("lease", before["slices"]["bad"])
+        evidence = pending["first_failure"]
+        self.assertEqual(evidence["lease_id"], ids[-1])
+        self.assertEqual(evidence["failure_attribution"]["failure_class"], "multi_candidate_interaction")
+        self.publish("--rollback", stable)
+        self.check_group_locked(branch, ids, before)
+        for args in (("abort", "--branch", branch, "--lease-id", ids[-1]),
+                     ("wait", "--branch", branch, "--lease-ids", ids[0], "--timeout-sec", "0"),
+                     ("land-batch", batch.run_id)):
+            denied = self.cli(*args, error=True)
+            self.assertTrue(denied["code"], denied)
+            self.assertNotEqual(denied["code"], "INVALID_ARGUMENTS", denied)
+            self.check_group_locked(branch, ids, before)
+            self.assertEqual(_git.ref_oid(self.repo, before["target_ref"]), tip if published else base)
+        self.publish("--target-sha", current)
+        occ = self.runtime.occ
+        if published:
+            with (patch("boxes.worktree_occ._verify.verify_many", side_effect=AssertionError("duplicate verify")),
+                  patch.object(_git, "advance", side_effect=AssertionError("duplicate CAS"))):
+                receipt = occ.abort_lease(self.repo, branch=branch, lease_id=ids[-1])
+            self.assertEqual(receipt["failure_attribution"], evidence["failure_attribution"])
+            self.assertEqual(receipt["join_verify"], evidence["join_verify"])
+        else:
+            receipt = occ.wait_any(self.repo, branch=branch, lease_ids=[ids[-1]], timeout_sec=0)
+        self.assertEqual(receipt["state"], "ESCALATED")
+        self.assertEqual(receipt["failure_attribution"]["failure_class"], "multi_candidate_interaction")
+        settled = occ.status(self.repo, batch.run_id)["run"]
+        self.assertIsNone(settled["pending_f3_landing"])
+        self.assertNotIn("publication_leases", settled)
+        self.assertNotIn("first_failure", settled["partial_landed"])
+        self.assertFalse(occ.open_leases(self.repo, branch))
+        self.assertFalse((child / "bad").exists())
+        self.assertEqual([settled["slices"][name]["lease"]["state"] for name in names],
+                         [*(["ABSORBED"] * (len(names) - 1)), "ESCALATED"])
+        self.assertEqual(git(child, "rev-list", "--count", f"{base}..HEAD").stdout.strip(), str(len(names) - 1))
+        if published:
+            self.assertEqual(_git.ref_oid(self.repo, before["target_ref"]), tip)
+
+    def test_stable_single_ticket_reconciliation_preserves_outstanding_failure_on_upgrade(self):
+        stable, = STABLE_RELEASES
+        record = _landing.record_landing
+
+        def single_journal(repo, state, run, prepared):
+            # The single-ticket format keeps both leases on their slices.
+            for row in run.pop("publication_leases"):
+                run["slices"][row["slice_id"]]["lease"] = row
+            prepared["lease_id"], = prepared.pop("lease_ids")
+            del prepared["mode"], prepared["group_verifies"]
+            record(repo, state, run, prepared)
+
+        with patch.object(_landing, "record_landing", side_effect=single_journal):
+            current, branch, child, base, batch, ids, before = self.interrupt_group_publication(
+                ("one", "bad"), published=True)
+        pending = before["pending_landing"]
+        evidence = pending["first_failure"]
+        self.publish("--rollback", stable)
+        delivered = self.cli("wait", "--branch", branch, "--lease-ids", ids[0], "--timeout-sec", "0")
+        self.assertEqual(delivered["state"], "ABSORBED")
+        partial = self.cli("status", batch.run_id)["run"]
+        self.assertIsNone(partial["pending_landing"])
+        self.assertEqual(partial["partial_landed"]["first_failure"], evidence)
+        self.publish("--target-sha", current)
+        occ = self.runtime.occ
+        with (patch("boxes.worktree_occ._verify.verify_many", side_effect=AssertionError("duplicate verify")),
+              patch.object(_git, "advance", side_effect=AssertionError("duplicate CAS"))):
+            receipt = occ.wait_any(self.repo, branch=branch, timeout_sec=0)
+            self.assertEqual((receipt["lease_id"], receipt["state"]), (ids[-1], "ESCALATED"))
+            self.assertEqual(receipt["failure_attribution"], evidence["failure_attribution"])
+            self.assertEqual(receipt["join_verify"], evidence["join_verify"])
+            self.assertEqual(occ.wait_any(self.repo, branch=branch, lease_ids=[ids[-1]], timeout_sec=0), receipt)
+            self.assertEqual(occ.wait_any(self.repo, branch=branch, lease_ids=[ids[0]], timeout_sec=0)["state"],
+                             "ABSORBED")
+        settled = occ.status(self.repo, batch.run_id)["run"]
+        self.assertNotIn("first_failure", settled["partial_landed"])
+        self.assertFalse(occ.open_leases(self.repo, branch))
+        self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), pending["landed_oid"])
+        self.assertEqual(git(child, "rev-list", "--count", f"{base}..HEAD").stdout.strip(), "1")
 
     def check_group_locked(self, branch, ids, before):
         status = self.cli("status")

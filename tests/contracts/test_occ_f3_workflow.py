@@ -169,6 +169,78 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         self.assertNotEqual(failures[cmd_b,], failures[cmd_a, cmd_b])
         self.assertEqual(self.wait(add.lease_id)["state"], "ABSORBED")
 
+    def test_probe_only_regression_does_not_mask_candidate_interaction(self):
+        obligation = "test ! -f src/b.txt || test -f src/a.txt"
+        own = "test ! -f src/p.txt"
+        prior, a, b = self.submit(
+            "probe-only", dict(spec("p"), verify_cmd=obligation),
+            dict(spec("a"), verify_cmd="test -f src/a.txt"), dict(spec("b"), verify_cmd=own),
+        ).tickets
+        self.job(prior.lease_id)
+        self.assertEqual(self.wait(prior.lease_id)["state"], "ABSORBED")
+        self.job(a.lease_id)
+        self.job(b.lease_id)
+        receipt = self.wait(b.lease_id)
+        self.assertEqual(receipt["state"], "ESCALATED")
+        self.assertEqual(receipt["join_verify"]["command"], own)
+        attribution = receipt["failure_attribution"]
+        self.assertEqual(attribution["failure_class"], "interaction_failure")
+        self.assertEqual(attribution["failed_cmd"], own)
+        self.assertEqual(attribution["contributing_slices"], ["b"])
+        self.assertEqual(self.wait(a.lease_id)["state"], "ABSORBED")
+
+    def test_single_ticket_partial_landing_does_not_prove_earlier_commands_at_tip(self):
+        obligation = "test ! -f src/b.txt"
+        a, b, c = self.submit(
+            "single-history", dict(spec("a"), verify_cmd=obligation),
+            dict(spec("b"), verify_cmd="test -f src/b.txt"),
+            dict(spec("c"), verify_cmd="test -f src/c.txt"),
+        ).tickets
+        self.job(a.lease_id)
+        self.assertEqual(self.wait(a.lease_id)["state"], "ABSORBED")
+        self.job(b.lease_id)
+        # Reproduce a single-ticket publisher which runs only B's command at B's tip.
+        state = self.repo_state
+        with state.policy_lock(), state.run_lock(a.run_id):
+            run = state.run(a.run_id)
+            earlier = run["partial_landed"]
+            run["partial_landed"] = None
+            state.save_run(run)
+        self.assertEqual(self.wait(b.lease_id)["state"], "ABSORBED")
+        with state.policy_lock(), state.run_lock(a.run_id):
+            run = state.run(a.run_id)
+            partial = run["partial_landed"]
+            partial["slice_heads"].update(earlier["slice_heads"])
+            partial["commit_map"][:0] = earlier["commit_map"]
+            state.save_run(run)
+        self.job(c.lease_id)
+        tip = _git.head(self.child)
+        self.check_error("BASELINE_VERIFY_FAILED", self.wait, c.lease_id)
+        self.assertEqual(_git.head(self.child), tip)
+        item = state.run(c.run_id)["slices"]["c"]
+        self.assertEqual(item["lease"]["state"], "SUBMITTED")
+        self.assertNotIn("failure_attribution", item["rounds"][-1])
+        self.assertNotIn("join_verify", item["rounds"][-1])
+
+    def test_cumulative_pass_at_exact_tip_proves_nondeterministic_prior_command(self):
+        cmd = "test -f src/a.txt"
+        a, b, c = self.submit(
+            "confirmed-history", dict(spec("a"), verify_cmd=cmd),
+            dict(spec("b"), verify_cmd="test -f src/b.txt"),
+            dict(spec("c"), verify_cmd="test -f src/c.txt"),
+        ).tickets
+        for ticket in (a, b):
+            self.job(ticket.lease_id)
+            self.assertEqual(self.wait(ticket.lease_id)["state"], "ABSORBED")
+        self.job(c.lease_id)
+        tip = _git.head(self.child)
+        with self.verifier(return_value=1):
+            receipt = self.wait(c.lease_id)
+        self.assertEqual(receipt["failure_attribution"], {
+            "failure_class": "nondeterministic_command", "tree_oid": tip,
+            "failed_cmd": cmd, "contributing_slices": ["c"],
+        })
+
     def test_other_run_breaking_baseline_obligation_leaves_innocent_candidate_submitted(self):
         prior, innocent = self.submit(
             "original", dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),

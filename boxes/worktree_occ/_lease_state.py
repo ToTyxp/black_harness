@@ -211,9 +211,37 @@ def locate_lease(state, lease_id, target=None):
 
 def absorption_journal(run):
     pending = _state.pending_landing(run)
-    if pending and ("lease_id" in pending or pending.get("mode") == "absorb_group"):
-        return pending
+    if pending:
+        return pending if "lease_id" in pending or pending.get("mode") == "absorb_group" else None
+    partial = run.get("partial_landed") or {}
+    if "lease_id" in partial and "first_failure" in partial:
+        return partial
     return None
+
+
+def publication_prefix(run, pending):
+    """Published IDs exclude the failure, which may still reside in its slice."""
+    rows = run.get("publication_leases", ())
+    ids = pending["lease_ids"]
+    prefix = rows[:len(ids)]
+    expected = list(ids)
+    failure = pending.get("first_failure")
+    if failure and not run["slices"][failure["slice_id"]].get("lease"):
+        expected.append(failure["lease_id"])
+    if (not ids or len(rows) < 2 or len(set(expected)) != len(expected)
+            or [row["lease_id"] for row in rows] != expected
+            or {row["slice_id"] for row in prefix} != set(pending["group_verifies"])):
+        raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
+    return prefix
+
+
+def unreported(item, row):
+    if row["state"] == "ABSORBED":
+        if "reported" in item:
+            return item["reported"] is False
+        # A single-ticket wait delivers its receipt at absorption. Groups can leave siblings.
+        return bool((latest(item) or {}).get("group_lease_ids"))
+    return row["state"] == "ESCALATED" and not item.get("reported")
 
 
 def pending_leases(state, target, instance_id, wanted):
@@ -230,13 +258,13 @@ def pending_leases(state, target, instance_id, wanted):
             row = publishing.get(sid) or item.get("lease")
             if not row:
                 continue
-            unreported = row["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported")
+            outstanding = unreported(item, row)
             if wanted and row["lease_id"] not in wanted:
                 continue
-            if not wanted and row["state"] not in OPEN_LEASE_STATES and not unreported:
+            if not wanted and row["state"] not in OPEN_LEASE_STATES and not outstanding:
                 continue
             matched = True
-            if unreported and row["state"] == "ABSORBED":
+            if outstanding and row["state"] == "ABSORBED":
                 ready.append(projected(row))
             elif row["state"] == "SUBMITTED":
                 submitted.append(projected(row))
@@ -253,7 +281,7 @@ def retire_reported_absorbed(state, target, instance_id, *, exclude_run_id=None)
                 or prev["instance_id"] != instance_id or "request" not in prev):
             continue
         sids = sorted(sid for sid, item in prev["slices"].items()
-                      if (row := item.get("lease")) and row["state"] == "ABSORBED" and not item.get("reported"))
+                      if (row := item.get("lease")) and row["state"] == "ABSORBED" and unreported(item, row))
         if not sids:
             continue
         with state.run_lock(prev["run_id"]):
@@ -261,7 +289,7 @@ def retire_reported_absorbed(state, target, instance_id, *, exclude_run_id=None)
             changed = False
             for sid in sids:
                 item = locked["slices"][sid]
-                if (row := item.get("lease")) and row["state"] == "ABSORBED" and not item.get("reported"):
+                if (row := item.get("lease")) and row["state"] == "ABSORBED" and unreported(item, row):
                     with state.slice_lock(prev["run_id"], sid):
                         item["reported"] = True
                         changed = True

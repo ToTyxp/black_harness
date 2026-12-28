@@ -441,7 +441,7 @@ class LeaseKernel(WorkerCamp):
                 run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
                 if not delegation and _records.instance(state, target) != row.instance_id:
                     raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
-                if current["state"] in ("ESCALATED", "ABSORBED") and not item.get("reported"):
+                if leases.unreported(item, current):
                     item["reported"] = True
                     leases.save_run(state, run)
                 return wait_receipt(run, leases.projected(current))

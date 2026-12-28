@@ -59,8 +59,7 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
         if exc.code not in ("API_PIN_DRIFT", "CANDIDATE_REBUILD_REQUIRED"):
             raise
         leases.transition(row, "ESCALATED", exc.code)
-        if mark_reported:
-            item["reported"] = True
+        item["reported"] = mark_reported
         leases.save_run(state, run)
         return None
     return tip, protect
@@ -71,7 +70,6 @@ def _settle(repo, state, run, prepared, rows, failure, report_id=None):
     for row in rows:
         sid = row["slice_id"]
         item = run["slices"][sid]
-        item["lease"] = row
         leases.transition(row, "ABSORBED")
         attempt = latest(item)
         if prepared.get("mode") == "absorb_group":
@@ -88,9 +86,12 @@ def _settle(repo, state, run, prepared, rows, failure, report_id=None):
             if failure[key] is not None:
                 latest(item)[key] = failure[key]
         rows = [*rows, row]
-    reported = next((row for row in rows if row["lease_id"] == report_id), None)
-    if reported:
-        run["slices"][reported["slice_id"]]["reported"] = True
+    reported = None
+    for row in rows:
+        selected = row["lease_id"] == report_id
+        run["slices"][row["slice_id"]]["reported"] = selected
+        if selected:
+            reported = row
     if prepared is not None:
         prepared.pop("first_failure", None)
         _landing._finish_landing(repo, state, run, prepared)
@@ -101,12 +102,7 @@ def _settle(repo, state, run, prepared, rows, failure, report_id=None):
 
 def _journal_rows(run, pending):
     if pending.get("mode") == "absorb_group":
-        rows = run.get("publication_leases", ())
-        ids = [row["lease_id"] for row in rows]
-        if (len(ids) < 2 or len(set(ids)) != len(ids) or ids != pending["lease_ids"]
-                or {row["slice_id"] for row in rows} != set(pending["group_verifies"])):
-            raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
-        return rows
+        return leases.publication_prefix(run, pending)
     rows = [row for item in run["slices"].values()
             if (row := item.get("lease")) and row["lease_id"] == pending["lease_id"]]
     if len(rows) != 1 or pending["slice_heads"].get(rows[0]["slice_id"]) != pending["landed_oid"]:
@@ -124,6 +120,19 @@ def _journal_attempt(run, sid, lease_id):
     return attempt
 
 
+def _journal_failure(run, pending, failure):
+    sid = failure["slice_id"]
+    item = run["slices"][sid]
+    if sid in pending["slice_heads"]:
+        raise BbxError("lease", "LEASE_MISMATCH", sid)
+    # A journal with a slice-held failure permits an independent abort.
+    if item.get("lease", {}).get("state") == "ABORTED":
+        leases.require_owner(run, item, failure["lease_id"], "ABORTED")
+        return None
+    _journal_attempt(run, sid, failure["lease_id"])
+    return failure
+
+
 def _recover_landing(repo, state, run, stack, *, abort_sid=None):
     """Lock the complete run journal before selecting any caller's receipt."""
     pending = leases.absorption_journal(run)
@@ -136,22 +145,29 @@ def _recover_landing(repo, state, run, stack, *, abort_sid=None):
         stack.enter_context(state.slice_lock(run["run_id"], sid))
     if not pending:
         return False
+    partial = pending is run.get("partial_landed")
+    if partial:
+        member, = rows
+        leases.require_owner(run, run["slices"][member["slice_id"]], member["lease_id"], "ABSORBED")
+        rows = ()
+    _landing.restore_group(run)
     for row in rows:
         sid = row["slice_id"]
-        item = run["slices"][sid]
-        if sid not in pending["slice_heads"] or (pending.get("mode") == "absorb_group" and item.get("lease")):
+        if sid not in pending["slice_heads"]:
             raise BbxError("lease", "LEASE_MISMATCH", sid)
-        item["lease"] = row
         attempt = _journal_attempt(run, sid, row["lease_id"])
         for key in ("join_verify", "group_lease_ids", "group_landed_oid"):
             attempt.pop(key, None)
     if failure:
-        sid = failure["slice_id"]
-        if sid in pending["slice_heads"]:
-            raise BbxError("lease", "LEASE_MISMATCH", sid)
-        _journal_attempt(run, sid, failure["lease_id"])
+        failure = _journal_failure(run, pending, failure)
+        if failure is None:
+            affected.discard(pending["first_failure"]["slice_id"])
     _landing._check_instance(state, run["target_ref"], run["instance_id"])
-    if not _landing.reconcile_landing(repo, state, run):
+    if partial:
+        # The single published member is already settled. Consume only the outstanding verdict.
+        del pending["first_failure"]
+        pending = None
+    elif not _landing.reconcile_landing(repo, state, run):
         return False
     _settle(repo, state, run, pending, rows, failure)
     return abort_sid in affected
@@ -161,16 +177,21 @@ def _prior_obligations(run):
     prior = run.get("partial_landed") or {}
     prior_heads = prior.get("slice_heads", {})
     obligations = []
+    passed = {(prior["landed_oid"], cmd) for cmd in prior.get("verified_prior_commands", ())}
+    if (check := prior.get("verify")) and check["ok"]:
+        passed.add((prior["landed_oid"], check["command"]))
     for sid in run["planned_slices"]:
         if sid not in prior_heads:
             continue
         item = run["slices"][sid]
         attempt = item["rounds"][-1] if item.get("lease", {}).get("state") == "ABSORBED" else staged_round(item)
         obligations.append((sid, attempt["spec"]["verify_cmd"]))
-    return obligations, prior.get("landed_oid")
+        if (check := attempt.get("join_verify")) and check["ok"]:
+            passed.add((attempt.get("group_landed_oid", prior_heads[sid]), check["command"]))
+    return obligations, passed
 
 
-def _prepared_record(run, tip, group, group_results):
+def _prepared_record(run, tip, group, group_results, failure=None):
     prior = run.get("partial_landed") or {}
     heads = dict(prior.get("slice_heads", {}))
     commit_map = list(prior.get("commit_map", ()))
@@ -189,7 +210,9 @@ def _prepared_record(run, tip, group, group_results):
         "advanced": True,
         "commit_map": commit_map,
     }
-    if len(group) == 1:
+    if failure is not None:
+        base["first_failure"] = failure
+    elif len(group) == 1:
         return {**base, "lease_id": last.lease_id, "verify": group_results[last.slice_id]}
     return {
         **base,
@@ -261,11 +284,11 @@ def _prepare_snapshot(repo, state, lease):
     run_id, target_sid, target_id = lease.run_id, lease.slice_id, lease.lease_id
     with state.policy_lock(), state.run_lock(run_id), ExitStack() as stack:
         run = state.run(run_id)
-        if pending_landing(run):
-            if not leases.absorption_journal(run):
-                raise BbxError("lease", "LANDING_PENDING", run_id)
+        if leases.absorption_journal(run):
             _recover_landing(repo, state, run, stack)
             return "done", None
+        if pending_landing(run):
+            raise BbxError("lease", "LANDING_PENDING", run_id)
         target_row = run["slices"][target_sid].get("lease")
         if not target_row or target_row["lease_id"] != target_id:
             raise BbxError("lease", "LEASE_MISMATCH", target_sid)
@@ -311,8 +334,8 @@ def _absorb(repo, state, lease, *, wanted=()):
     else:
         probe = _prepared_record(run_snap, tip, replayed, {c.slice_id: {} for c in replayed})
         _landing._check_landing_protection(repo, run_snap, probe, protect)
-        prior_slices, prior_oid = _prior_obligations(run_snap)
-        outcome = bisect.evaluate_group(repo, run_snap["base_sha"], tip, prior_slices, prior_oid, replayed)
+        prior_slices, passed = _prior_obligations(run_snap)
+        outcome = bisect.evaluate_group(repo, run_snap["base_sha"], tip, prior_slices, passed, replayed)
         healthy, group_results = list(outcome.healthy), outcome.group_results
         if outcome.failed is not None:
             reason = outcome.failed_result["reason"] or "VERIFY_NONZERO_EXIT"
@@ -336,18 +359,18 @@ def _absorb(repo, state, lease, *, wanted=()):
             sid, reason, verify, attribution = failed_info
             failure = {"slice_id": sid, "lease_id": slices[sid]["lease"]["lease_id"], "reason": reason,
                        "join_verify": verify, "failure_attribution": attribution}
-        prepared = _prepared_record(current, tip, healthy, group_results) if healthy else None
+        prepared = _prepared_record(current, tip, healthy, group_results, failure) if healthy else None
         if prepared is not None:
             _landing._check_landing_protection(repo, current, prepared, protect)
-            if failure is not None:
-                # The failed lease stays reserved until the prefix is known to be published.
-                prepared["first_failure"] = failure
+            if prepared["partial"] and outcome.verified_prior_commands:
+                prepared["verified_prior_commands"] = list(outcome.verified_prior_commands)
 
             def record():
-                if len(healthy) >= 2:
-                    current["publication_leases"] = [slices[c.slice_id].pop("lease") for c in healthy]
+                if prepared.get("mode") == "absorb_group":
+                    current["publication_leases"] = [slices[sid].pop("lease") for sid in involved]
                 _landing.record_landing(repo, state, current, prepared)
 
             g.advance(repo, current["target_ref"], tip, prepared["landed_oid"],
                       verify=tuple((c.ref, c.source_oid) for c in healthy), require_checkout=True, record=record)
+            _landing.restore_group(current)
         return _settle(repo, state, current, prepared, rows, failure, report_id)

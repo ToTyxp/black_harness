@@ -1325,18 +1325,18 @@ class LeaseRecoveryExam(LeaseKernelBase):
                     self.wait(failed.lease_id)
                 tip = _git.head(self.child)
                 pending = self.repo_state.run(failed.run_id)
-                if size == 1:
-                    journal = pending["pending_landing"]
-                    self.assertEqual(journal["lease_id"], prefix[0].lease_id)
-                else:
-                    journal = pending["pending_f3_landing"]
-                    self.assertEqual(journal["mode"], "absorb_group")
-                    self.assertEqual(journal["lease_ids"], [t.lease_id for t in prefix])
-                    self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], journal["lease_ids"])
+                self.assertIsNone(pending["pending_landing"])
+                journal = pending["pending_f3_landing"]
+                self.assertEqual(journal["mode"], "absorb_group")
+                self.assertEqual(journal["lease_ids"], [t.lease_id for t in prefix])
+                self.assertEqual(set(journal["group_verifies"]), {t.slice_id for t in prefix})
+                self.assertEqual([r["lease_id"] for r in pending["publication_leases"]],
+                                 [*journal["lease_ids"], failed.lease_id])
                 evidence = journal["first_failure"]
                 self.assertEqual(evidence["lease_id"], failed.lease_id)
                 self.assertEqual(evidence["failure_attribution"]["failure_class"], "multi_candidate_interaction")
-                self.assertEqual(pending["slices"][failed.slice_id]["lease"]["state"], "SUBMITTED")
+                self.assertNotIn("lease", pending["slices"][failed.slice_id])
+                self.assertEqual(pending["publication_leases"][-1]["state"], "SUBMITTED")
                 with (patch.object(_git, "advance", side_effect=AssertionError("duplicate CAS")),
                       patch.object(_verify, "verify_many", side_effect=AssertionError("duplicate verification"))):
                     receipt = self.wait(failed.lease_id)
@@ -1353,6 +1353,26 @@ class LeaseRecoveryExam(LeaseKernelBase):
                 self.assertIsNone(settled["pending_landing"])
                 self.assertIsNone(settled["pending_f3_landing"])
                 self.assertNotIn("publication_leases", settled)
+
+    def test_legacy_group_with_independently_aborted_failure_releases_published_prefix(self):
+        prefix, failed = self._failing_prefix(2)
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.wait(failed.lease_id)
+        state = self.repo_state
+        with state.policy_lock(), state.run_lock(failed.run_id):
+            run = state.run(failed.run_id)
+            row = run["publication_leases"].pop()
+            _lease_state.transition(row, "ABORTED", "withdrawn")
+            run["slices"][failed.slice_id]["lease"] = row
+            _lease_state.save_run(state, run)
+        with (patch.object(_git, "advance", side_effect=AssertionError("duplicate publication")),
+              patch.object(_verify, "verify_many", side_effect=AssertionError("duplicate verification"))):
+            for member in prefix:
+                self.assertEqual(self.wait(member.lease_id)["state"], "ABSORBED")
+        settled = state.run(failed.run_id)
+        self.assertEqual(settled["slices"][failed.slice_id]["lease"]["state"], "ABORTED")
+        self.assertNotIn("first_failure", settled["partial_landed"])
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
     def test_abort_failed_ticket_cancels_unpublished_group_without_promoting_evidence(self):
         prefix, failed = self._failing_prefix(2)
@@ -1420,13 +1440,29 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.check_error("DIRTY_WORKTREE", self.wait, four.lease_id)
         self.abort(four.lease_id)
 
+    def test_unfiltered_wait_skips_delivered_single_ticket_without_reported_field(self):
+        one, two = self.submit("single-upgrade", spec("one"), spec("two")).tickets
+        self.job(one.lease_id)
+        first = self.wait(one.lease_id)
+        state = self.repo_state
+        with state.policy_lock(), state.run_lock(one.run_id):
+            run = state.run(one.run_id)
+            del run["slices"]["one"]["reported"]
+            _lease_state.save_run(state, run)
+        self.job(two.lease_id)
+        self.assertEqual(self.wait()["lease_id"], two.lease_id)
+        self.assertEqual(self.wait(one.lease_id), first)
+        self.assertEqual(self.wait()["pending"], [])
+
     def test_new_submit_retires_unreported_absorbed_group_members(self):
         one, two = self.submit("group-one", spec("one"), spec("two")).tickets
         self.job(one.lease_id)
         self.job(two.lease_id)
         receipt = self.wait(one.lease_id)
         self.assertEqual(receipt["group_lease_ids"], [one.lease_id, two.lease_id])
-        self.assertNotIn("reported", self.repo_state.run(one.run_id)["slices"]["two"])
+        items = self.repo_state.run(one.run_id)["slices"]
+        self.assertIs(items["one"]["reported"], True)
+        self.assertIs(items["two"]["reported"], False)
         three, = self.submit("group-two", spec("three")).tickets
         self.assertTrue(self.repo_state.run(one.run_id)["slices"]["two"]["reported"])
         self.assertEqual(self.wait(), {"ok": True, "timed_out": True, "pending": [three.lease_id]})
