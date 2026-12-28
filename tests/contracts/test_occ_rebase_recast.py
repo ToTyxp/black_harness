@@ -611,16 +611,72 @@ class JoinRecoveryExam(LeaseKernelBase):
         self.assertEqual(reset["old_staged_oid"], staged["staged_oid"])
         self.engine.settle_context_leases(self.unexpected_worker)
 
-    def test_manual_join_failure_binds_failed_command_and_peer_candidates(self):
-        tickets = self.submit("group", spec("one"), dict(spec("two"), verify_cmd="true")).tickets
-        rid = tickets[0].run_id
+    def escalate_group(self, *slices):
+        tickets = self.submit("group", *slices).tickets
         with self.verifier(return_value=1):
             for ticket in tickets:
                 self.job(ticket.lease_id)
                 self.assertEqual(self.wait(ticket.lease_id)["state"], "ESCALATED")
-        with self.verifier(return_value=0):
-            for sid in ("one", "two"):
-                self.assertTrue(self.engine.reverify_slice(self.repo, rid, sid, auto_stage=True)["staged"])
+        return tickets[0].run_id
+
+    def recover_group(self, rid, *sids):
+        for sid in sids:
+            staged = self.engine.reverify_slice(self.repo, rid, sid, auto_stage=True)
+            self.assertTrue(staged["staged"], staged)
+
+    def test_submit_handoff_isolates_combination_and_binds_only_on_published_tip(self):
+        deadline = time() + 3600
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(deadline_ts=deadline))
+        check = "test ! -f src/two.txt"
+        rid = self.escalate_group(dict(spec("one"), verify_cmd=check), spec("two"))
+        self.recover_group(rid, "one", "two")
+        self.check_error("VERIFY_NONZERO_EXIT", self.engine.land_batch, self.repo, rid)
+        for sid, item in self.repo_state.run(rid)["slices"].items():
+            self.assertNotIn("join_failure", item)
+            self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, self.repo, rid, sid)
+
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            self.engine.land_batch(self.repo, rid, handoff=True)
+        self.assertNotIn("join_failure", self.repo_state.run(rid)["slices"]["two"])
+        partial = self.engine.land_batch(self.repo, rid, handoff=True)
+        target = _git.head(self.child)
+        self.assertEqual(partial["slice_heads"], {"one": target})
+        self.assertEqual(partial["conflicted_slices"], ["two"])
+        self.assertEqual(partial["conflict_diagnostics"]["two"]["verify"]["command"], check)
+        self.assertFalse((self.child / "src/two.txt").exists())
+        run = self.repo_state.run(rid)
+        self.assertNotIn("join_failure", run["slices"]["one"])
+        binding = run["slices"]["two"]["join_failure"]
+        self.assertEqual(binding["target_tip"], target)
+        self.assertEqual(binding["landed_owner"], partial["commit_map"][0])
+        self.assertEqual(binding["peers"], {})
+        with patch.object(_budget, "time", return_value=deadline):
+            reset = self.engine.recast_slice(self.repo, rid, "two")
+        self.assertEqual(reset["replay_failure"]["target_tip"], target)
+
+    def test_submit_prior_command_isolates_only_incompatible_recovery(self):
+        check = "test ! -f src/two.txt"
+        rid = self.escalate_group(dict(spec("one"), verify_cmd=check), spec("two"), spec("three"))
+        self.recover_group(rid, "one")
+        prior = self.engine.land_batch(self.repo, rid, handoff=True)
+        self.recover_group(rid, "two", "three")
+        self.check_error("VERIFY_NONZERO_EXIT", self.engine.land_batch, self.repo, rid)
+        slices = self.repo_state.run(rid)["slices"]
+        self.assertEqual(slices["two"]["join_failure"]["landed_owner"], prior["commit_map"][0])
+        self.assertNotIn("join_failure", slices["three"])
+        partial = self.engine.land_batch(self.repo, rid, handoff=True)
+        self.assertEqual(set(partial["slice_heads"]), {"one", "three"})
+        self.assertEqual(partial["conflicted_slices"], ["two"])
+        self.assertNotIn("join_failure", self.repo_state.run(rid)["slices"]["two"])
+        retry = self.engine.land_batch(self.repo, rid, handoff=True)
+        self.assertFalse(retry["advanced"])
+        binding = self.repo_state.run(rid)["slices"]["two"]["join_failure"]
+        self.assertEqual(binding["target_tip"], partial["landed_oid"])
+        self.assertEqual(binding["landed_owner"], prior["commit_map"][0])
+
+    def test_manual_join_failure_binds_failed_command_and_peer_candidates(self):
+        rid = self.escalate_group(spec("one"), dict(spec("two"), verify_cmd="true"))
+        self.recover_group(rid, "one", "two")
         with self.verifier(return_value=1):
             self.check_error("VERIFY_NONZERO_EXIT", self.engine.land_batch, self.repo, rid)
         self.check_error("SLICE_ALREADY_STAGED", self.engine.recast_slice, self.repo, rid, "two")
