@@ -13,7 +13,7 @@ from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
 from tests._support.lease import LeaseKernelBase, spec
-from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -440,7 +440,7 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
                     with self.assertRaises(BbxError) as failed:
                         engine.land_batch(self.repo, "batch")
                     self.assertEqual(failed.exception.code, "SHARED_MERGE_VERIFY_FAILED")
-                verify.assert_called_once()
+                self.assertCountEqual([call.args[2] for call in verify.call_args_list], [check, DEFAULT_VERIFY_CMD])
             self.assertEqual(_git.head(run["child_wt"]), target)
             self.assertEqual(_git.ref_oid(self.repo, staged["staged_ref"]), staged["staged_oid"])
 
@@ -455,7 +455,7 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         with self.verifier(return_value=1) as verify, self.assertRaises(BbxError) as failed:
             engine.land_batch(self.repo, "batch")
         self.assertEqual(failed.exception.code, "SHARED_MERGE_VERIFY_FAILED")
-        verify.assert_called_once()
+        self.assertCountEqual([call.args[2] for call in verify.call_args_list], [check, DEFAULT_VERIFY_CMD])
         landed = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertEqual(landed["conflicted_slices"], ["second"])
         self.assertEqual(landed["slice_heads"]["third"], third["staged_oid"])
