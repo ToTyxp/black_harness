@@ -3511,3 +3511,43 @@ class GitFenceTests(_SecurityGuardTestCase):
         with self.assertRaisesRegex(BbxError, "Git common directory must be the selected directory") as caught:
             self.guard.check_git_fence(git_dir)
         self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
+
+    def test_git_fence_allows_standard_info_and_pack_subdirs_only_when_local_and_regular(self):
+        git_dir = self.wt / ".git"
+        commit_graphs = git_dir / "objects/info/commit-graphs"
+        midx_dir = git_dir / "objects/pack/multi-pack-index.d"
+        commit_graphs.mkdir(parents=True)
+        midx_dir.mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/test\n", encoding="utf-8")
+        (git_dir / "config").touch()
+        self.guard.check_git_fence(git_dir)
+        (commit_graphs / "commit-graph-chain").write_text("deadbeef\n", encoding="utf-8")
+        (midx_dir / "multi-pack-index-chain").write_text("cafebabe\n", encoding="utf-8")
+        self.guard.check_git_fence(git_dir)
+
+        linked_file = commit_graphs / "linked"
+        linked_file.symlink_to(self.outside / "target")
+        with self.assertRaisesRegex(BbxError, "Git object entries must be local regular files") as caught:
+            self.guard.check_git_fence(git_dir)
+        self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
+        linked_file.unlink()
+
+        linked_dir = git_dir / "objects/info/linked-dir"
+        linked_dir.symlink_to(self.outside, target_is_directory=True)
+        with self.assertRaisesRegex(BbxError, "Git object entries must be local regular files") as caught:
+            self.guard.check_git_fence(git_dir)
+        self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
+        linked_dir.unlink()
+
+        nested_alt = commit_graphs / "alternates"
+        nested_alt.write_text(str(self.outside), encoding="utf-8")
+        with self.assertRaisesRegex(BbxError, "Git object alternates are forbidden") as caught:
+            self.guard.check_git_fence(git_dir)
+        self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")
+        nested_alt.unlink()
+
+        fanout_subdir = git_dir / "objects/ab/nested"
+        fanout_subdir.mkdir(parents=True)
+        with self.assertRaisesRegex(BbxError, "Git object entries must be local regular files") as caught:
+            self.guard.check_git_fence(git_dir)
+        self.assertEqual(caught.exception.code, "GIT_DIRECTORY_DENY")

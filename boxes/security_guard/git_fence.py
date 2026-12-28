@@ -38,20 +38,36 @@ def _check_admin(fd: int) -> None:
             raise ValueError("Git common directory must be the selected directory")
 
 
+def _check_object_members(fd: int, *, allow_subdirs: bool, remaining_depth: int) -> None:
+    for member in os.listdir(fd):
+        if member.casefold() in _ALTERNATES:
+            raise ValueError("Git object alternates are forbidden")
+        mode = os.stat(member, dir_fd=fd, follow_symlinks=False).st_mode
+        if stat.S_ISREG(mode):
+            continue
+        if allow_subdirs and remaining_depth > 0 and stat.S_ISDIR(mode):
+            nested = os.open(member, _DIRECTORY, dir_fd=fd)
+            try:
+                _check_object_members(nested, allow_subdirs=True, remaining_depth=remaining_depth - 1)
+            finally:
+                os.close(nested)
+            continue
+        raise ValueError("Git object entries must be local regular files")
+
+
 def _check_objects(fd: int) -> None:
     for name in os.listdir(fd):
         entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISREG(entry.st_mode) and name.casefold() not in {"info", "pack"}:
+        kind = name.casefold()
+        if stat.S_ISREG(entry.st_mode) and kind not in {"info", "pack"}:
             continue
         if not stat.S_ISDIR(entry.st_mode):
             raise ValueError("Git object directories must be local directories")
         child = os.open(name, _DIRECTORY, dir_fd=fd)
         try:
-            if name.casefold() == "info" and any(_entry(child, alternate) is not None for alternate in _ALTERNATES):
+            if kind == "info" and any(_entry(child, alternate) is not None for alternate in _ALTERNATES):
                 raise ValueError("Git object alternates are forbidden")
-            for member in os.listdir(child):
-                if not stat.S_ISREG(os.stat(member, dir_fd=child, follow_symlinks=False).st_mode):
-                    raise ValueError("Git object entries must be local regular files")
+            _check_object_members(child, allow_subdirs=kind in {"info", "pack"}, remaining_depth=2)
         finally:
             os.close(child)
 
