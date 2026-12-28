@@ -364,6 +364,10 @@ class DeputyScenarios(RuntimeTestBase):
         with self.assertRaises(BbxError) as late:
             job.result()
         self.assertEqual(late.exception.code, "DELEGATION_REVOKED")
+        child_runs = [row for row in self.cli("status")["runs"] if row["branch"] == child]
+        interrupted, = [row for row in child_runs if row["run_id"] == third["run_id"]]
+        self.assertEqual(interrupted["state"], "stale")
+        self.assertFalse([row for row in child_runs if row["state"] == "active"])
         self.assertEqual(git(wt, "rev-parse", "HEAD").stdout.strip(), tip)
         self.assertEqual(git(self.repo, "rev-parse", "refs/bbx/drafts/" + opened["delegation_id"]).stdout.strip(), tip)
         self.cli("abort", "--branch", TRUNK, "--lease-id", reclaimed["lease_id"])

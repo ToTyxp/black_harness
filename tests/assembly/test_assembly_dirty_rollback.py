@@ -16,7 +16,7 @@ from assembly.container import build_runtime
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
-from boxes.worktree_occ import _candidate_tree, _git, _legacy_jj_gc, _verify
+from boxes.worktree_occ import _candidate_tree, _git, _landing, _legacy_jj_gc, _verify
 from contracts.policies.model_policy import get_worker_context_policy
 from contracts.primitives.batch_edits import ContextRead
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT, SliceScope, SliceSpec
@@ -771,6 +771,116 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         branch = "feat/interrupted"
         result = self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true", "--max-attempts", "2")
         return current, branch, Path(result["child_wt"])
+
+    def test_absorb_group_rollback_after_checkout_publishes_once_on_wait(self):
+        self.check_group_rollback(published=False)
+
+    def test_absorb_group_rollback_after_ref_update_settles_all_on_abort(self):
+        self.check_group_rollback(published=True)
+
+    def check_group_rollback(self, *, published):
+        current, branch, child = self.recovery_branch()
+        stable, = STABLE_RELEASES
+        occ = self.runtime.occ
+        base = git(child, "rev-parse", "HEAD").stdout.strip()
+        names = ("one", "two")
+        specs = [dict(slice_id=name, intent=f"Add {name}", scope=dict(allowed=[name]),
+                      verify_cmd=f"test -s {name}") for name in names]
+        batch = occ.submit(self.repo, branch=branch, request_id="group", slices=specs)
+        ids = [ticket.lease_id for ticket in batch.tickets]
+        self.assertEqual([ticket.slice_id for ticket in batch.tickets], list(names))
+
+        def worker(request, *, request_id):
+            name, = json.loads(request.prompt)["scope"]["allowed"]
+            return complete(request, name, contents={name: name + "\n"})
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
+            for ticket in reversed(batch.tickets):
+                result = occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+                self.assertTrue(result["ok"], result)
+
+        # The checkout precedes the ref commit. Group settlement follows it.
+        interrupt = (patch("boxes.worktree_occ._absorb._finish_group", side_effect=KeyboardInterrupt)
+                     if published else OccTestBase().interrupt_after_checkout(child))
+        with interrupt, self.assertRaises(KeyboardInterrupt):
+            occ.wait_any(self.repo, branch=branch, lease_ids=[ids[0]], timeout_sec=0)
+        before = occ.status(self.repo, batch.run_id)["run"]
+        pending = before["pending_f3_landing"]
+        tip = pending["landed_oid"]
+        prepared = _landing.prepared_ref(before)
+        ref = before["target_ref"]
+        self.assertNotEqual(tip, base)
+        self.assertEqual((pending["current_tip"], before["prepared_oid"]), (base, tip))
+        self.assertIsNone(before["pending_landing"])
+        self.assertEqual((pending["mode"], pending["lease_ids"]), ("absorb_group", ids))
+        self.assertEqual([row["lease_id"] for row in before["publication_leases"]], ids)
+        self.assertEqual(set(pending["group_verifies"]), set(names))
+        for name in names:
+            self.assertNotIn("lease", before["slices"][name])
+            check = pending["group_verifies"][name]
+            self.assertEqual((check["command"], check["ok"]), (f"test -s {name}", True))
+            self.assertEqual((child / name).read_text(), name + "\n")
+
+        def check_interruption():
+            self.assertEqual(_git.ref_oid(self.repo, prepared), tip)
+            self.assertEqual(_git.ref_oid(self.repo, ref), tip if published else base)
+            self.assertTrue(_git.clean(child, expected=tip))
+
+        check_interruption()
+        self.publish("--rollback", stable)
+        self.check_group_locked(branch, ids, before)
+        wait = ("wait", "--branch", branch, "--lease-ids", ids[0], "--timeout-sec", "0")
+        abort = ("abort", "--branch", branch, "--lease-id", ids[1])
+        land = ("land-batch", batch.run_id)
+        for args in (wait, abort, land):
+            denied = self.cli(*args, error=True)
+            self.assertTrue(denied["code"], denied)
+            self.assertNotEqual(denied["code"], "INVALID_ARGUMENTS", denied)
+            self.check_group_locked(branch, ids, before)
+            check_interruption()
+
+        self.publish("--target-sha", current)
+        self.assertEqual(self.cli(*land, error=True)["code"], "LEASE_REQUIRED")
+        check_interruption()
+        first = self.cli(*(abort if published else wait))
+        self.assertEqual((first["state"], first["lease_id"]), ("ABSORBED", ids[1 if published else 0]))
+        self.assertEqual((first["group_lease_ids"], first["group_landed_oid"]), (ids, tip))
+        settled = self.cli("status", batch.run_id)["run"]
+        self.assertIsNone(settled["pending_f3_landing"])
+        self.assertIsNone(settled["pending_landing"])
+        self.assertNotIn("publication_leases", settled)
+        self.assertNotIn("prepared_oid", settled)
+        self.assertIsNone(_git.ref_oid(self.repo, prepared))
+        self.assertFalse(occ.open_leases(self.repo, branch))
+        self.assertEqual(settled["landed"]["slice_heads"], pending["slice_heads"])
+        if published:
+            self.assertEqual(settled["landed"], pending)
+        for name, lid in zip(names, ids):
+            item = settled["slices"][name]
+            self.assertEqual((item["lease"]["lease_id"], item["lease"]["state"]), (lid, "ABSORBED"))
+            self.assertEqual(item["attempts_used"], before["slices"][name]["attempts_used"])
+            check = settled["landed"]["group_verifies"][name]
+            self.assertEqual((check["command"], check["ok"]), (f"test -s {name}", True))
+            self.assertEqual(item["rounds"][-1]["join_verify"], check)
+            args = ("wait", "--branch", branch, "--lease-ids", lid, "--timeout-sec", "0")
+            receipt = self.cli(*args)
+            self.assertEqual((receipt["state"], receipt["lease_id"]), ("ABSORBED", lid))
+            self.assertEqual((receipt["group_lease_ids"], receipt["group_landed_oid"]), (ids, tip))
+            self.assertEqual(receipt["landed_oid"], pending["slice_heads"][name])
+            self.assertEqual(receipt["join_verify"], check)
+            self.assertEqual(self.cli(*args), receipt)
+        self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), tip)
+        self.assertFalse(git(child, "status", "--porcelain").stdout)
+        self.assertEqual(git(child, "rev-list", "--reverse", f"{base}..HEAD").stdout.splitlines(),
+                         [pending["slice_heads"][name] for name in names])
+        self.assertEqual(git(child, "reflog", "show", "--format=%H", ref).stdout.splitlines().count(tip), 1)
+
+    def check_group_locked(self, branch, ids, before):
+        status = self.cli("status")
+        row = next(entry for entry in status["branches"] if entry["branch"] == branch)
+        self.assertCountEqual([(lease["lease_id"], lease["state"]) for lease in row["open_leases"]],
+                              [(lid, "SUBMITTED") for lid in ids])
+        self.assertEqual(self.cli("status", before["run_id"])["run"], before)
 
     def interrupted_batch(self, **fields):
         current, branch, child = self.recovery_branch()
