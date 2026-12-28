@@ -319,10 +319,38 @@ class RepositoryArchitectureTests(unittest.TestCase):
         self.assertTrue(heading, EXECUTION)
         section = rest.partition("\n##")[0]
         for phrase in ("同提交多命令", "单次 `verify_many` 内共用单提交模板", "私有 CoW 副本",
-                       "`max_parallel_verifies` 限并发", "同次合流按 `(tip, cmd)` 缓存成败",
-                       "按命令字典序报首败"):
+                       "`max_parallel_verifies` 限并发", "`(tree_oid, cmd)` 缓存成败",
+                       "按命令字典序报首败", "`planned_slices`", "同一 `run_id`", "组终态",
+                       "本组及同批已吸纳片", "去重排序", "保序二分", "原子发布健康前缀",
+                       "后续片保持 `SUBMITTED`", "单次 CAS", "全组转 `ABSORBED`，逐片记 `join_verify`"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, section)
+
+    def test_group_receipts_and_recovery_document_the_same_contract(self):
+        root = Path(__file__).resolve().parents[2]
+        execution = (root / EXECUTION).read_text(encoding="utf-8")
+        rollback = (root / "docs/rollback.md").read_text(encoding="utf-8")
+        workflows = (root / "boxes/conductor/rules/WORKFLOWS.md").read_text(encoding="utf-8")
+        wait = workflows.partition("## `bbx_wait` 吸纳与 `bbx_abort` 中止")[2].partition("\n## ")[0]
+        for token in ("group_lease_ids", "group_landed_oid", "failure_attribution", "failure_class",
+                      "tree_oid", "failed_cmd", "contributing_slices", "SUBMITTED", "ESCALATED"):
+            with self.subTest(receipt=token):
+                self.assertIn(f"`{token}`", execution)
+                self.assertIn(f"`{token}`", wait)
+        for failure in ("local_candidate_failure", "nondeterministic_command", "regression_obligation",
+                        "multi_candidate_interaction", "interaction_failure"):
+            with self.subTest(failure=failure):
+                self.assertIn(f"`{failure}`", execution)
+        for token in ("pending_landing", "pending_f3_landing", 'mode="absorb_group"', "lease_ids",
+                      "group_verifies", "publication_leases"):
+            with self.subTest(landing=token):
+                self.assertIn(f"`{token}`", execution)
+                self.assertIn(f"`{token}`", rollback)
+        recovery = rollback.partition("**组对账**")[2].partition("\n\n")[0]
+        for phrase in ("`open_leases`", "`wait`、`abort`、`land-batch` 均拒绝放行",
+                       "可达则全组补结为 `ABSORBED`", "恢复检出，全组回到 `SUBMITTED`", "不重复发布"):
+            with self.subTest(recovery=phrase):
+                self.assertIn(phrase, recovery)
 
     def test_repository(self):
         self.assertEqual(index.main(["--check"]), 0)
