@@ -3,11 +3,12 @@
 from pathlib import Path
 import subprocess
 import sys
+from time import time
 import unittest
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _candidate_tree, _git
+from boxes.worktree_occ import _budget, _candidate_tree, _git
 from boxes.worktree_occ._state import read_json, write_json
 from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
@@ -89,6 +90,9 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
                 run = self.init(engine, name, run_id=name)
                 first = self.run_and_stage(engine, name, run_id=name)
                 command(run["child_wt"], "commit", "--allow-empty", "-m", "Advance")
+                with self.assertRaises(BbxError) as denied:
+                    engine.recast_slice(self.repo, name, name)
+                self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
                 recovered = WorktreeOccEngine(self.unexpected_worker)
                 target, method = ((_candidate_tree, "export") if interrupt == "export"
                                   else (recovered._rounds, "_audit"))
@@ -107,6 +111,28 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
                 self.assertEqual((item["attempts_used"], item["generation"]), (1, 2))
                 self.assertEqual(item["base_sha"], _git.head(run["child_wt"]))
                 recovered.land_batch(self.repo, name)
+
+    def test_recast_keeps_resolvable_text_conflict_until_frozen_deadline(self):
+        deadline = time() + 3600
+        engine = WorktreeOccEngine(self.edit_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2, deadline_ts=deadline))
+        run = self.init(engine, "one")
+        first = self.run_and_stage(engine, "one")
+        child = Path(run["child_wt"])
+        (child / "src/one.txt").write_text("other\n")
+        command(child, "add", "src/one.txt")
+        command(child, "commit", "-m", "Conflict")
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
+        self.assertEqual(_git.ref_oid(self.repo, first["staged_ref"]), first["staged_oid"])
+        with patch.object(_budget, "time", return_value=deadline):
+            with self.assertRaises(BbxError) as expired:
+                engine.run_slice(self.repo, "batch", "one", rebase_target=True)
+            self.assertEqual(expired.exception.code, "BUDGET_DEADLINE_EXCEEDED")
+            reset = engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(reset["replay_failure"]["code"], expired.exception.code)
+        engine.settle_context_leases(self.unexpected_worker)
 
     def test_rebase_recovers_persisted_mixed_resolution_without_redispatch(self):
         worker = Mock(side_effect=[

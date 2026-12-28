@@ -12,7 +12,7 @@ def _validate(repo, state, run, sid, item, fence):
     path = g.worker_path(state, run["run_id"], sid)
     if item["slice_id"] != sid or item["wt_real"] != str(path) or path.resolve() != path:
         raise BbxError("recast", "WORKER_PATH_DENY", sid)
-    _landing._check_instance(state, run["target_ref"], run["instance_id"])
+    snapshot = _landing._check_instance(state, run["target_ref"], run["instance_id"])
     if (item["spec"]["instance_id"] != run["instance_id"] or run.get("publication_leases")
             or run.get("prepared_oid") or item.get("lease") and item["lease"]["state"] != "ABORTED"):
         raise BbxError("recast", "LEASE_MISMATCH", sid)
@@ -22,6 +22,7 @@ def _validate(repo, state, run, sid, item, fence):
             raise BbxError("recast", "LEASE_REQUIRED", sid)
     if fence:
         fence(repo / ".git")
+    return snapshot
 
 
 def ready(repo, state, run, sid, item, fence):
@@ -29,7 +30,7 @@ def ready(repo, state, run, sid, item, fence):
     if item["ready"]:
         return
     require_open(run, item)
-    _validate(repo, state, run, sid, item, fence)
+    snapshot = _validate(repo, state, run, sid, item, fence)
     recovery = item.get("recovery")
     if (item["ready"] is not False or item["rounds"] or item["attempts_used"] or item["session_id"]
             or item["head_sha"] != run["base_sha"] or item["base_sha"] != run["base_sha"]
@@ -38,6 +39,7 @@ def ready(repo, state, run, sid, item, fence):
                 or any(recovery[key] for key in ("pool_instance_id", "thread_id", "turn_id", "candidate_oid")))):
         raise BbxError("recast", "SLICE_NOT_READY", sid)
     item["ready"] = True
+    return snapshot
 
 
 def recast(repo, state, run, sid, reason, fence):
@@ -50,9 +52,9 @@ def recast(repo, state, run, sid, reason, fence):
     rebase = item["pending_rebase"]
     require_open(run, item, recast=True, rebase=bool(rebase))
     if item["ready"]:
-        _validate(repo, state, run, sid, item, fence)
+        snapshot = _validate(repo, state, run, sid, item, fence)
     else:
-        ready(repo, state, run, sid, item, fence)
+        snapshot = ready(repo, state, run, sid, item, fence)
     rid = run["run_id"]
     if rebase:
         _rebase.validate_pending(repo, run, item, discard=True)
@@ -74,7 +76,8 @@ def recast(repo, state, run, sid, reason, fence):
                    "previous_head_source": "imported_ref" if imported == item["head_sha"] else "ledger"}
         if staged:
             if target := _stage.retirement_target(repo, run, item, source):
-                pending["replay_failure"] = _rebase.require_unreplayable(repo, item, source, target)
+                pending["replay_failure"] = _rebase.require_unreplayable(
+                    repo, run, item, source, target, snapshot.contract.protect)
             pending.update(old_staged_oid=staged, old_staged_round_id=item["staged_round_id"])
             item["pending_recast"] = pending
             leases.save_run(state, run)

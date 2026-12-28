@@ -5,6 +5,7 @@ from vocab import BbxError
 from . import _candidate_tree as candidate, _git as g, _lease_state as leases
 from ._snapshots import read_pins
 from ._spec import _require_run_open, item_for, latest, require_open, slice_base
+from .hooks.rules import check_changes
 
 
 def checked_stage(repo, run, item, *, retiring=False):
@@ -22,6 +23,18 @@ def check_pins(repo, tip, item, attempt):
     if recovery := item.get("recovery"):
         read_pins(repo, tip, recovery["read_pins"])
     read_pins(repo, tip, candidate.require_pins(attempt))
+
+
+def check_protection(repo, sid, parent, tree, protect):
+    """Check the actual source or replay delta against the live branch rules."""
+    if not protect:
+        return
+    try:
+        check_changes(candidate.changes(repo, parent, tree), {"allowed": ("**",), "protected": protect},
+                      lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=tree)
+    except ValueError as exc:
+        raise BbxError("land", "GIT_FENCE_DENY",
+                       f"{exc}. Redispatch slice {sid} with current protection.") from exc
 
 
 def _check_source(run, item, oid):

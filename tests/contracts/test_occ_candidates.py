@@ -4,8 +4,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _candidate_tree, _git
+from contracts.policies.model_policy import get_worker_context_policy
 from contracts.ports.runner_contract import TurnResult
-from contracts.ports.worktree_contract import WorkerEvents
+from contracts.ports.worktree_contract import BranchContract, WorkerEvents
 from contracts.primitives.batch_edits import BatchEdit
 from tests._support.lease import spec
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -101,16 +102,19 @@ class OccCandidateExam(OccTestBase):
         with patch.dict(attempt["turn"]["deliverables"][0], op="modify"), self.assertRaises(BbxError):
             _candidate_tree.audit(self.repo, run, item, attempt)
 
-    def test_rebase_refuses_structural_binary_mode_and_empty_changes_before_dispatch(self):
+    def test_recast_preserves_evidence_for_terminal_replay_failures_before_dispatch(self):
         path = "src/shared"
         (self.repo / path).write_text("base\n")
         (self.repo / "AGENTS.md").write_text("Rules")
         commit_paths(self.repo, "Input", path, "AGENTS.md")
-        for case in ("delete", "binary", "mode", "empty"):
+        for case, code in (("delete", "REBASE_NON_TEXT_CONFLICT"), ("binary", "REBASE_NON_TEXT_CONFLICT"),
+                           ("mode", "REBASE_NON_TEXT_CONFLICT"), ("empty", "EMPTY_DELTA"),
+                           ("oversize", "CONTEXT_ROUNDS_EXCEEDED"), ("attempts", "BUDGET_ATTEMPTS_EXHAUSTED")):
             with self.subTest(case=case):
                 worker = Mock(return_value=TurnResult(True, 0, worker_state="completed",
                                                       edits=(BatchEdit("edit", path, "base", "candidate"),)))
                 engine = WorktreeOccEngine(worker)
+                engine.branch_configure(self.repo, case, BranchContract(max_attempts=1 if case == "attempts" else 2))
                 run = engine.batch_init(self.repo, branch=case, run_id=case,
                                         slices=[{k: v for k, v in spec("one", path).items() if k != "read_pins"}])["run"]
                 first = self.run_and_stage(engine, "one", run_id=case)
@@ -125,29 +129,37 @@ class OccCandidateExam(OccTestBase):
                 elif case == "mode":
                     file.write_text("target\n")
                     file.chmod(0o755)
-                else:
+                elif case == "empty":
                     file.write_text("candidate\n")
+                elif case == "oversize":
+                    file.write_text("x" * get_worker_context_policy().max_initial_bytes)
+                else:
+                    file.write_text("target\n")
                 commit_paths(child, "Change target", path)
+                target = _git.head(child)
                 with self.assertRaises(BbxError) as error:
                     engine.run_slice(self.repo, case, "one", rebase_target=True)
-                self.assertEqual(error.exception.code, "EMPTY_DELTA" if case == "empty" else "REBASE_NON_TEXT_CONFLICT")
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(self.repo_state.run(case)["slices"]["one"], before)
                 with self.assertRaises(BbxError) as blocked:
                     engine.settle_context_leases(self.unexpected_worker)
                 self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
                 reset = engine.recast_slice(self.repo, case, "one", reason="Withdraw")
-                self.assertEqual(reset["replay_failure"]["code"], error.exception.code)
+                self.assertEqual(reset["replay_failure"], dict(error.exception.to_payload(), target_tip=target))
                 self.assertEqual(reset["old_staged_oid"], first["pinned_oid"])
                 after = self.repo_state.run(case)["slices"]["one"]
+                self.assertEqual(after["recasts"][-1]["replay_failure"], reset["replay_failure"])
                 self.assertEqual(after["rounds"], before["rounds"])
                 self.assertEqual(after["attempts_used"], before["attempts_used"])
                 self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+                self.assertEqual(_git.head(child), target)
                 engine.settle_context_leases(self.unexpected_worker)
                 worker.assert_called_once()
 
     def test_rebase_tracks_upstream_rename_and_rechecks_scope(self):
         (self.repo / "src/a").write_text("before")
         commit_paths(self.repo, "Input", "src/a")
-        for dest in ("src/b", "src/guarded", "outside"):
+        for dest in ("src/b", "src/guarded", "outside", "src/new"):
             with self.subTest(dest=dest):
                 worker = Mock(return_value=TurnResult(True, 0, worker_state="completed",
                                                      edits=(BatchEdit("edit", "src/a", "before", "after"),)))
@@ -160,6 +172,7 @@ class OccCandidateExam(OccTestBase):
                 child = Path(run["child_wt"])
                 (child / "src/a").rename(child / dest)
                 commit_paths(child, "Rename input", ".")
+                engine.branch_configure(self.repo, name, BranchContract(protect=("SRC/NEW",)))
                 if dest == "src/b":
                     with self.assertRaises(BbxError) as denied:
                         engine.recast_slice(self.repo, name, "one")
@@ -169,6 +182,13 @@ class OccCandidateExam(OccTestBase):
                     self.assertEqual(row["turn"]["deliverables"], [dict(path=dest, op="modify", from_path=None)])
                     engine.land_batch(self.repo, name)
                     self.assertEqual((child / dest).read_text(), "after")
+                elif dest == "src/new":
+                    with self.assertRaises(BbxError) as rejected:
+                        engine.land_batch(self.repo, name)
+                    self.assertEqual(rejected.exception.code, "GIT_FENCE_DENY")
+                    reset = engine.recast_slice(self.repo, name, "one")
+                    self.assertEqual(reset["replay_failure"]["error"], str(rejected.exception))
+                    self.assertEqual((child / dest).read_text(), "before")
                 else:
                     with self.assertRaises(BbxError) as rejected:
                         engine.run_slice(self.repo, name, "one", rebase_target=True)

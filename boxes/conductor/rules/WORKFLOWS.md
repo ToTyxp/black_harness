@@ -138,14 +138,14 @@ AGY 主控按 [GEMINI.md](GEMINI.md#动码与交付) 选模，首行仅传分支
 ## `bbx_status`、高频恢复与清理
 
 - `bbx_status` 严格只读，不建锁、不改权限、不吸纳或释锁。`bbx_status` 不传 `run_id` 时返回活跃分支快照审查状态、近期批次与合入摘要。传 `pool=true` 查热池，`probe=true` 跑健康探测，`stats=true` 查近期统计。
-- 本机用户在 BBX 源码仓库根目录运行 `./bbx-observer/bin/bbx-observer` 或 `make observe` 启动顶层只读面板。队长与副队长禁止借面板读取会话日志。非活动记录默认展示 6 小时，`UNKNOWN` 与坏记录计数非零时常驻告警。长任务收尾须凭 `bbx_status` 与未决清单核销，禁凭面板空白推定无遗留失败。`bbx status --pool` 返回 `reachable=false` 表示失联，不能据此判定空闲。
+- 本机用户在 BBX 仓根运行 `./bbx-observer/bin/bbx-observer` 或 `make observe` 启动只读面板。队长与副队长禁借面板读取会话日志。非活动记录默认展示 6 小时，`UNKNOWN` 与坏记录计数非零时常驻告警。长任务收尾须凭 `bbx_status` 与未决清单核销，禁凭空白面板推定无失败。`bbx status --pool` 返回 `reachable=false` 表示失联，不能判定空闲。
 - 恢复时禁止无租约启动或发布。
 
 - **`bbx_run`**：`continue=true` 恢复绑定会话，可传 `findings` 并设 `auto_stage=true`；`rebase_target=true` 先确定性变基，干净非空直接重铸复验。仅同权限普通 UTF-8 文本冲突交工兵，其余报 `REBASE_NON_TEXT_CONFLICT`。
 - **`bbx_land_batch`**。`handoff=true` 先合入兼容片，返回 `pending_slices` 和 `conflicted_slices`，按 `conflict_diagnostics` 核对漂移路径。读集漂移或共享验测失败阻断完整合流。
 - **`bbx_update_spec`**。补丁含 `edits` 时须同时提交完整 `scope`（`allowed`、`protected`），保留锁内全部保护项。改范围须重核 `X` 互斥。编辑变化后用 `bbx_run` 重新合成。
 - **`bbx_reverify`**：候选提交未变且仅修正 `verify_cmd` 或清理脏树时直接复验落票，也可完成 `pending_stage`。
-- **`recast` / `gc`（CLI 专用）**。历史越界、元数据损坏、读集漂移、变基中断或重放报 `EMPTY_DELTA`、`REBASE_NON_TEXT_CONFLICT`、`GIT_FENCE_DENY` 可用 `recast` 撤销，保留证据和已用额度。`gc` 查看可回收工作树、引用与已封存分支快照，仅主控可用 `gc --apply` 执行清理。
+- **`recast` / `gc`（仅 CLI）**。历史越界、元数据损坏、读集漂移、变基中断、现行保护拒写、重放报 `EMPTY_DELTA` 或 `REBASE_NON_TEXT_CONFLICT`、文本冲突超出上下文或返工预算时，`recast` 核验后撤销，保留证据和已用额度。`gc` 列出可回收工作树、引用和封存快照，仅主控可用 `gc --apply` 清理。
 
 ```text
 ~/.gemini/config/plugins/bbx-runtime/bin/bbx status <repo> <run_id> <slice_id>

@@ -68,19 +68,22 @@ def _pin(attempt, path, entry):
 _RULES = ("AGENTS.md", "CLAUDE.md")
 
 
-def _references(refs, files):
+def _references(repo, base, refs, files):
+    tree = None
     for name in _RULES:
         if name in files:
-            yield ContextRef(name), False
+            yield ContextRef(name), files[name], False
     for ref in refs:
         if ref.path in files:
-            yield ref, False
-        elif any(c in ref.path for c in "*?[") and ref.start_line is None:
-            for path in files:
-                if matches(path, ref.path):
-                    yield ContextRef(path), True
-        elif ref.start_line:
+            yield ref, files[ref.path], False
+        elif ref.start_line is not None:
             raise BbxError("context", "CONTEXT_NOT_FOUND", ref.path)
+        elif any(c in ref.path for c in "*?["):
+            if tree is None:
+                tree = _edits.entries(repo, base)
+            for path, entry in tree.items():
+                if matches(path, ref.path):
+                    yield ContextRef(path), entry, True
 
 
 def initial(repo, state, run, attempt, policy):
@@ -99,14 +102,13 @@ def initial(repo, state, run, attempt, policy):
             sources[key] = path
     paths = {*_RULES, *(ref.path for ref in refs), *(row["path"] for row in conflicts),
              *(str(path) for path in sources.values() if not path.is_absolute())}
-    broad = any(any(c in ref.path for c in "*?[") for ref in refs)
-    files = _edits.entries(repo, attempt["base_sha"], None if broad else sorted(paths))
+    base = attempt["base_sha"]
+    files = _edits.entries(repo, base, sorted(paths))
     for conflict in conflicts:
         path = conflict["path"]
         _pin(attempt, path, files[path])
     remaining = policy.max_initial_bytes
-    for ref, broad in dict.fromkeys(_references(refs, files)):
-        entry = files[ref.path]
+    for ref, entry, broad in dict.fromkeys(_references(repo, base, refs, files)):
         text = text_blob(repo, entry)
         if entry.mode != "160000":
             _pin(attempt, ref.path, entry)

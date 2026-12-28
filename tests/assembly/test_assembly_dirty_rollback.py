@@ -16,6 +16,7 @@ from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
 from boxes.worktree_occ import _candidate_tree, _legacy_jj_gc
+from contracts.policies.model_policy import get_worker_context_policy
 from contracts.primitives.batch_edits import ContextRead
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
@@ -603,6 +604,52 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.cli("run", "inline", "one", "--continue", "--auto-stage")
         self.cli("land-batch", "inline")
         self.assertEqual((child / "one-more").read_text(), "inline")
+        self.publish("--rollback", stable)
+        self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
+
+    def test_rollback_requires_explicit_withdrawal_of_unpublishable_stages(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        base = self.init_repo(self.repo, {"AGENTS.md": "Rules\n", "one": "base\n"})
+        occ = self.runtime.occ
+        spec = dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true")
+
+        def worker(request, *, request_id):
+            return complete(request, "one")
+
+        for case, code in (("protected", "GIT_FENCE_DENY"), ("oversize", "CONTEXT_ROUNDS_EXCEEDED"),
+                           ("exhausted", "BUDGET_ATTEMPTS_EXHAUSTED")):
+            with self.subTest(case=case):
+                branch = f"feat/{case}"
+                args = ("--branch", branch, "--goal", "Recover", "--gate", "true",
+                        "--max-attempts", "1" if case == "exhausted" else "2")
+                child = Path(self.cli("branch", *args)["child_wt"])
+                occ.batch_init(self.repo, branch=branch, run_id=case, slices=[spec])
+                with patch.object(self.runtime.runner, "run_turn", worker):
+                    first = occ.run_slice(self.repo, case, "one", auto_stage=True)
+                self.assertTrue(first["staged"])
+                self.assertEqual(first["dynamic_read_pins"][0]["path"], "AGENTS.md")
+                if case == "protected":
+                    self.cli("branch", *args, "--protect", "one")
+                    target = base
+                else:
+                    content = "x" * get_worker_context_policy().max_initial_bytes if case == "oversize" else "other\n"
+                    target = change(child, "one", content)
+                failure = self.cli("land-batch", case, error=True)
+                self.assertEqual(failure["code"], code if case == "protected" else "BATCH_CONFLICT")
+                self.publish("--rollback", stable, pending=True)
+                self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+                reset = self.cli("recast", case, "one", "--reason", "Withdraw")
+                self.assertEqual(reset["replay_failure"]["code"], code)
+                self.assertEqual(reset["replay_failure"]["target_tip"], target)
+                self.assertEqual(reset["old_staged_oid"], first["staged_oid"])
+                self.assertEqual(git(child, "rev-parse", "HEAD").stdout.strip(), target)
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 

@@ -29,9 +29,12 @@ def check_budget(contract: BranchContract, model: str | None, effort: str | None
         raise BbxError("budget", "BUDGET_REJECTED", exit_code=2)
 
 
-def check_attempts(run, item):
-    maximum = run["branch_contract"]["max_attempts"]
-    if maximum is not None and item["attempts_used"] >= maximum:
+def check_remaining(run, item, *, deterministic=False):
+    limits = run["branch_contract"]
+    deadline, maximum = limits["deadline_ts"], limits["max_attempts"]
+    if deadline is not None and time() >= deadline:
+        raise BbxError("budget", "BUDGET_DEADLINE_EXCEEDED")
+    if not deterministic and maximum is not None and item["attempts_used"] >= maximum:
         raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
 
 
@@ -49,10 +52,7 @@ def envelope(run, item, model, effort, requested, contract, *, deterministic=Fal
         raise BbxError("budget", "BUDGET_MODEL_MISMATCH", model)
     if WORKER_REASONING_EFFORTS.index(effort) > WORKER_REASONING_EFFORTS.index(cap):
         raise BbxError("budget", "BUDGET_EFFORT_EXCEEDED", effort)
-    if deadline is not None and time() >= deadline:
-        raise BbxError("budget", "BUDGET_DEADLINE_EXCEEDED")
-    if not deterministic:
-        check_attempts(run, item)
+    check_remaining(run, item, deterministic=deterministic)
     scope = f"{run['instance_id']}:{run['run_id']}:{item['slice_id']}:{item['generation']}"
     remaining = min(requested, maximum - used) if maximum is not None and not deterministic else requested
     parallel = min(limits["max_parallel"] or F3_MAX_PARALLEL_SLOTS, F3_MAX_PARALLEL_SLOTS)

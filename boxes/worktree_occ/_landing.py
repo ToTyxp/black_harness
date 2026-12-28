@@ -10,7 +10,7 @@ from vocab import BbxError
 
 from . import _context_pack, _edits, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import audit, changes, check_tree
-from ._stage import check_pins
+from ._stage import check_pins, check_protection
 from ._spec import staged_round
 from .hooks.rules import check_changes
 from ._snapshots import load_branch_snapshot, registered_child
@@ -304,17 +304,10 @@ def _finish_landing(repo, state, run, prepared):
 
 
 def _check_landing_protection(repo, run, prepared, protect):
-    if not protect:
-        return
     prior_count = len((run.get("partial_landed") or {}).get("commit_map", ()))
     for row in prepared["commit_map"][prior_count:]:
         for oid in dict.fromkeys((row["source_oid"], row["landed_oid"])):
-            try:
-                check_changes(changes(repo, oid + "^", oid), {"allowed": ("**",), "protected": protect},
-                              lambda *args, **kwargs: g.output(repo, *args, **kwargs), tree_oid=oid)
-            except ValueError as exc:
-                raise BbxError("land", "GIT_FENCE_DENY",
-                               f"{exc}. Redispatch slice {row['slice_id']} with current protection.") from exc
+            check_protection(repo, row["slice_id"], oid + "^", oid, protect)
 
 
 def _legacy_publication(run, prepared):

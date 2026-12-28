@@ -5,7 +5,7 @@ from pathlib import Path
 import stat
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _context_pack, _worker
+from boxes.worktree_occ import WorktreeOccEngine, _context_pack, _git, _worker
 from contracts.policies.model_policy import get_worker_context_policy
 from contracts.ports.worktree_contract import BranchContract, WorkerEvents
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, StopConfirmation, TurnResult
@@ -86,17 +86,34 @@ class ContextExam(LeaseKernelBase):
 
     def test_exact_context_reads_use_batched_literal_paths(self):
         policy = get_worker_context_policy()
-        attempt = dict(base_sha=self.base, dynamic_read_pins=[], spec=dict(
-            context_refs=["base.txt:1-1"], plan=str(self.child / "src/protected.txt")))
-        with patch.object(_context_pack.g, "output", wraps=_context_pack.g.output) as output:
+        page = "app/[id]/page.tsx"
+        (self.child / page).parent.mkdir(parents=True)
+        (self.child / page).write_text("first\nsecond\n")
+        commit_paths(self.child, "Page", page)
+        base = _git.head(self.child)
+        attempt = dict(base_sha=base, dynamic_read_pins=[], spec=dict(
+            context_refs=["base.txt:1-1", f"{page}:2-2"], plan=str(self.child / "src/protected.txt")))
+        with patch.object(_git, "output", wraps=_git.output) as output:
             initial = _context_pack.initial(self.repo, self.repo_state, dict(child_wt=str(self.child)), attempt, policy)
             _context_pack.supplement(self.repo, attempt, (ContextRead("base.txt", 1, 1),), policy, 1, 0, {})
         self.assertEqual(initial["documents"]["plan"], "contract\n")
+        self.assertEqual(initial["context"][1]["text"], "2: second\n")
+        self.assertIn(page, {pin["path"] for pin in attempt["dynamic_read_pins"]})
         first, second = [call.args for call in output.call_args_list if "ls-tree" in call.args]
         self.assertIn("--literal-pathspecs", first)
         self.assertIn("--literal-pathspecs", second)
-        self.assertEqual(set(first[first.index("--") + 1:]), {"base.txt", "src/protected.txt", "AGENTS.md", "CLAUDE.md"})
+        self.assertEqual(set(first[first.index("--") + 1:]),
+                         {"base.txt", page, "src/protected.txt", "AGENTS.md", "CLAUDE.md"})
         self.assertEqual(second[second.index("--") + 1:], ("base.txt",))
+
+        attempt["spec"]["context_refs"].insert(0, "src/*")
+        with patch.object(_git, "output", wraps=_git.output) as output:
+            mixed = _context_pack.initial(self.repo, self.repo_state, dict(child_wt=str(self.child)), attempt, policy)
+        literal, recursive = [call.args for call in output.call_args_list if "ls-tree" in call.args]
+        self.assertIn("--literal-pathspecs", literal)
+        self.assertIn(page, literal[literal.index("--") + 1:])
+        self.assertIn("-rlz", recursive)
+        self.assertEqual(mixed["context"][-1], initial["context"][-1])
 
     def test_same_session_read_pins_are_rechecked_after_join_verification(self):
         calls = []

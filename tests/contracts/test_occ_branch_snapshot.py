@@ -422,7 +422,8 @@ class OccBranchSnapshotExam(OccTestBase):
                                         review_mode="trunk_final")
         run = self.init(engine, "late")
         self.assertEqual(run["slices"]["late"]["spec"]["contract_version"], original.contract_version)
-        self.run_and_stage(engine, "late")
+        first = self.run_and_stage(engine, "late")
+        before = self.repo_state.run("batch")["slices"]["late"]
         updated = replace(contract, protect=("src/late.txt",))
         prepare = _landing._prepare
 
@@ -446,6 +447,19 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(status["protect"], list(updated.protect))
         self.assertEqual(engine.resolve_child_worktree(self.repo, "delivery").protect, updated.protect)
         self.assertEqual(self.init(engine, "late")["slices"]["late"]["spec"], run["slices"]["late"]["spec"])
+        with self.assertRaises(BbxError) as blocked:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(blocked.exception.code, "CONTEXT_LEASE_PENDING")
+        reset = engine.recast_slice(self.repo, "batch", "late", reason="Withdraw protected change")
+        self.assertEqual(reset["replay_failure"], dict(rejected.exception.to_payload(), target_tip=self.base))
+        self.assertEqual(reset["old_staged_oid"], first["staged_oid"])
+        after = self.repo_state.run("batch")["slices"]["late"]
+        self.assertEqual(after["rounds"], before["rounds"])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "late")), first["staged_oid"])
+        self.assertEqual(_git.head(run["child_wt"]), self.base)
+        engine.settle_context_leases(self.unexpected_worker)
 
 
 if __name__ == "__main__":

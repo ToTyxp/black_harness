@@ -4,7 +4,7 @@ from pathlib import Path
 
 from vocab import BbxError, parse_commit_oid
 
-from . import _candidate_tree as candidate, _git as g, _landing, _stage
+from . import _budget, _candidate_tree as candidate, _git as g, _landing, _stage
 from ._spec import latest, slice_base
 
 
@@ -33,23 +33,28 @@ def _replay(repo, run, item, target, base, source):
     return result
 
 
-def require_unreplayable(repo, item, attempt, target):
-    """A valid stage stays reserved unless target replay proves a terminal conflict."""
-    base = attempt["base_sha"]
-    if target != base and g.ancestor(repo, base, target):
-        manifest = candidate.owner(item, attempt)["turn"]["deliverables"]
-        try:
-            _landing._replay(repo, target, base, attempt["pinned_oid"], attempt["spec"]["scope"],
-                             rebase_manifest=manifest)
-        except BbxError as exc:
-            # The source already passed audit. Only a rejected target tree can
-            # justify retirement, including a rename beyond the frozen scope.
-            if (exc.phase, exc.code) not in {
-                ("land", "EMPTY_DELTA"), ("land", "GIT_FENCE_DENY"), ("rebase", "REBASE_NON_TEXT_CONFLICT"),
-            }:
-                raise
-            return {"target_tip": target, **exc.to_payload()}
-    raise BbxError("run", "SLICE_ALREADY_STAGED", item["slice_id"])
+def require_unreplayable(repo, run, item, attempt, target, protect):
+    """Only a proven publication or resolution failure releases an audited stage."""
+    sid = item["slice_id"]
+    base, source = attempt["base_sha"], attempt["pinned_oid"]
+    try:
+        _stage.check_protection(repo, sid, base, source, protect)
+        if target != base and g.ancestor(repo, base, target):
+            manifest = candidate.owner(item, attempt)["turn"]["deliverables"]
+            tree, conflicts = _landing._replay(repo, target, base, source, attempt["spec"]["scope"],
+                                              rebase_manifest=manifest)
+            _stage.check_protection(repo, sid, target, tree, protect)
+            if conflicts:
+                _budget.check_remaining(run, item)
+    except BbxError as exc:
+        if (exc.phase, exc.code) not in {
+            ("land", "EMPTY_DELTA"), ("land", "GIT_FENCE_DENY"), ("rebase", "REBASE_NON_TEXT_CONFLICT"),
+            ("context", "CONTEXT_ROUNDS_EXCEEDED"), ("budget", "BUDGET_ATTEMPTS_EXHAUSTED"),
+            ("budget", "BUDGET_DEADLINE_EXCEEDED"),
+        }:
+            raise
+        return {"target_tip": target, **exc.to_payload()}
+    raise BbxError("run", "SLICE_ALREADY_STAGED", sid)
 
 
 def validate_pending(repo, run, item, *, discard=False):
