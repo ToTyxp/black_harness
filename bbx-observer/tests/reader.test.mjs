@@ -655,6 +655,35 @@ test('partial and final receipts carry one verification despite cumulative slice
   assert.deepEqual(await snapshot({ landed: final }), [[true, null], [true, true]]);
 });
 
+test('atomic publication binds each merged-tree check to its absorbed group member', async t => {
+  const { repo, root, save } = fixture(t);
+  const slices = {};
+  for (const slice_id of ['prior', 'a', 'b']) {
+    const row = { lease_id: 'lease-' + slice_id, generation: 2 };
+    slices[slice_id] = { generation: 2, rounds: [row],
+      lease: { ...row, run_id: 'r', slice_id, state: 'ABSORBED' } };
+  }
+  const group = { mode: 'absorb_group', lease_ids: ['lease-a', 'lease-b'], landed_oid: 'merged',
+    slice_heads: { prior: 'first', a: 'merged', b: 'merged' },
+    group_verifies: { a: { ok: true, output_tail: 'private-output' }, b: { ok: true } } };
+  async function snapshot(receipts) {
+    save(join(root, 'runs/r.json'), { instance_id: 'current', run_id: 'r',
+      planned_slices: Object.keys(slices), slices, ...receipts });
+    const [run] = (await readStatus(repo)).runs;
+    assert.doesNotMatch(JSON.stringify(run), /private-output/);
+    return run.slices.map(slice => slice.verify_ok);
+  }
+  assert.deepEqual(await snapshot({ pending_f3_landing: group }), [null, null, null]);
+  assert.deepEqual(await snapshot({ partial_landed: group }), [null, true, true]);
+  assert.deepEqual(await snapshot({ landed: group }), [null, true, true]);
+  assert.deepEqual(await snapshot({ landed: { ...group, lease_ids: ['lease-a', 'other'] } }), [null, true, null]);
+  assert.deepEqual(await snapshot({ landed: { ...group, group_verifies: { b: { ok: true } } } }), [null, null, true]);
+  assert.deepEqual(await snapshot({ landed: { ...group, slice_heads: { a: 'first', b: 'merged' } } }), [null, null, true]);
+  slices.a.lease.state = 'SUBMITTED';
+  slices.b.generation++;
+  assert.deepEqual(await snapshot({ landed: group }), [null, null, null]);
+});
+
 test('only matching lease generations provide merged-tree verification evidence', async t => {
   const { repo, root, save } = fixture(t);
   const path = join(root, 'runs/r.json');

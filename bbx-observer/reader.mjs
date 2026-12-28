@@ -89,6 +89,17 @@ function projectedLease(lease) {
   return { ...lease, state: 'UNKNOWN' };
 }
 
+function committedVerification(lease, landing) {
+  if (lease.state !== 'ABSORBED' || !landing?.landed_oid ||
+      landing.slice_heads?.[lease.slice_id] !== landing.landed_oid) return null;
+  // Cumulative slice heads do not establish membership in the current publication.
+  if (landing.lease_ids !== undefined) {
+    if (!Array.isArray(landing.lease_ids) || !landing.lease_ids.includes(lease.lease_id)) return null;
+    return landing.group_verifies?.[lease.slice_id] ?? null;
+  }
+  return landing.lease_id === lease.lease_id ? landing.verify : null;
+}
+
 function verification(row, item, bound, landing) {
   const lease = item.lease;
   const generation = item.generation ?? lease?.generation;
@@ -97,12 +108,8 @@ function verification(row, item, bound, landing) {
   if (lease.state === 'ESCALATED' && /^VERIFY_[A-Z0-9_]+$/.test(lease.detail)) {
     return { ok: false, reason: lease.detail };
   }
-  // Slice heads accumulate, but the merged-tree check belongs only to the publishing lease.
-  if (lease.state === 'ABSORBED' && landing?.lease_id === lease.lease_id && landing.landed_oid &&
-      landing.slice_heads?.[lease.slice_id] === landing.landed_oid && landing.verify?.ok === true) {
-    return landing.verify;
-  }
-  return row.verify;
+  const verified = committedVerification(lease, landing);
+  return verified?.ok === true ? verified : row.verify;
 }
 
 function summarizeRun(run, updated, turns) {
