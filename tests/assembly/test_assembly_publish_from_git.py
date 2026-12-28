@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import fcntl
 import json
 import os
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from contracts.cli.cli_contract import derive_mcp_timeouts
+from contracts.policies.model_policy import get_worker_context_policy
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import commit, git, init_repo
@@ -36,6 +38,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         policy_path = cls.release_repo / "model-policy.json"
         original = policy_path.read_bytes()
         policy = json.loads(original)
+        policy["worker_context"]["max_context_rounds"] = 2
         policy["effort_turn_timeouts"]["max"]["max_sec"] = 2721.25
         policy_path.write_text(json.dumps(policy))
         cls.first_release = init_repo(cls.release_repo)
@@ -91,7 +94,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         policy = json.loads((runtime / "model-policy.json").read_bytes())
         turn_sec = max(row["max_sec"] for row in policy["effort_turn_timeouts"].values())
         server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(turn_sec)[1])
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(turn_sec, worker_context=None)[1])
 
     def test_retired_git_export_is_rejected(self):
         sha = "4fdc987206443e9cb04b24d033eef8faa93dcdc3"
@@ -154,7 +157,7 @@ def load_model_policy():
         runtime = snapshot / "bbx-runtime"
         self.assertEqual(json.loads((runtime / policy.name).read_bytes())["timeouts"], data["timeouts"])
         server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(data["timeouts"]["turn_sec"])[1])
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(data["timeouts"]["turn_sec"], worker_context=None)[1])
 
     def test_git_export_and_cache_use_only_target_policy_loaders(self):
         for name in ("load_model_policy", "load_review_policy", "load_guard_policy"):
@@ -179,7 +182,8 @@ def load_model_policy():
             configs.append((snapshot / "bbx-runtime/mcp_config.json").read_bytes())
         self.assertEqual(configs[0], configs[1])
         server = json.loads(configs[0])["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(2721.25)[1])
+        context = replace(get_worker_context_policy(), max_context_rounds=2)
+        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(2721.25, worker_context=context)[1])
 
     def test_review_policy_and_engine_are_required_on_historical_rollback(self) -> None:
         snapshot = build_release_snapshot(self.release_repo, self.tmp / "releases", self.first_release, from_git=True)

@@ -24,6 +24,7 @@ from contracts.ports.runner_contract import (
     JOB_HOST_GO_TIMEOUT_SEC, AttemptIdentity, BudgetEnvelope, TurnResult, runner_authority_for,
 )
 from contracts.primitives.atomic_io import file_lock
+from contracts.primitives.batch_edits import ContextRead
 from tests._support.lease import LeaseKernelBase, crash_before_connect, spec
 from tests.contracts._codex_runner_test_base import InProcessAppServer, LiveRunnerTestBase
 from vocab import BbxError
@@ -65,6 +66,22 @@ class LeaseHostExam(LeaseKernelBase):
         self.assertTrue(runtime.confirm_stopped(item()["lease"]).proves_unstarted(identity))
         self.assertEqual(item()["attempts_used"], 0)
         self.assertEqual(item()["rounds"][-1]["attempt_states"], {identity.attempt_id: "unused"})
+
+    def test_offline_context_fence_after_host_exit_keeps_parent_charge(self):
+        runtime = build_runtime(config_dir=self.root / "cfg", log_dir=self.root / "logs")
+        ticket = crash_before_connect(Path(__file__).resolve().parents[2], self.repo, "delivery",
+                                      runtime.config_dir, runtime.log_dir, context_path="base.txt")
+        key, parent = ticket["lease_id"], ticket["attempt_id"]
+        self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+        with file_lock(runtime.config_dir / LAUNCH_LOCK):
+            self.assertEqual(runtime.occ.abort_lease(self.repo, branch="delivery", lease_id=key,
+                             confirm_stopped=runtime.confirm_stopped)["state"], "UNKNOWN")
+        result = runtime.occ.abort_lease(self.repo, branch="delivery", lease_id=key,
+                                         confirm_stopped=runtime.confirm_stopped)
+        self.assertEqual((result["state"], result["pool_instance_id"]), ("ABORTED", "parent-pool"))
+        item = self.repo_state.run(ticket["run_id"])["slices"]["worker"]
+        self.assertEqual(item["attempts_used"], 1)
+        self.assertEqual(item["rounds"][-1]["attempt_states"], {parent: "started", parent + ":ctx1": "unused"})
 
     def test_killed_camp_parks_all_twelve_tickets_in_one_scan(self):
         receipt = self.submit("batch", *(spec(f"s{i}") for i in range(12)))
@@ -254,6 +271,42 @@ class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
             self.assertEqual(self.abort(key, self.runtime.confirm_stopped)["state"], "ABORTED")
         self.assertEqual(self.item()["attempts_used"], 1)
         self.assertEqual(self.item()["rounds"][-1]["attempt_states"], {self.ticket.attempt_id: "started"})
+
+    def test_abort_between_context_authorization_and_dispatch(self):
+        self._interrupt_context(rotate=False)
+
+    def test_rotated_pool_rejects_resume_before_start_and_can_fence_child(self):
+        self._interrupt_context(rotate=True)
+
+    def _interrupt_context(self, *, rotate):
+        dispatch = self.runner.run_turn
+        responses = []
+
+        def interrupt(request, *, request_id):
+            if not request.session_id:
+                result = dispatch(replace(request, prompt="Request context"), request_id=request_id)
+                responses.append(result)
+                return replace(result, reads=(ContextRead("base.txt", 1, 1),))
+            self.assertEqual(request.expected_pool_instance_id, responses[0].pool_instance_id)
+            if rotate:
+                self.assertTrue(self.runner.drain_pool(5))
+                responses.append(dispatch(request, request_id=request_id))
+            raise KeyboardInterrupt
+
+        key = self.ticket.lease_id
+        with patch.object(self.runner, "run_turn", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.job(key)
+        if rotate:
+            self.assertEqual(responses[-1].reason, "POOL_BINDING_MISMATCH")
+            self.assertFalse(responses[-1].start_unknown)
+        self.assertFalse(self.log("thread/resume"))
+        self.assertEqual(len(self.log("turn/start")), 1)
+        row = self.abort(key, self.runtime.confirm_stopped)
+        self.assertEqual(row["state"], "ABORTED", row)
+        self.assertEqual(row["pool_instance_id"], responses[0].pool_instance_id)
+        self.assertEqual(self.item()["attempts_used"], 1)
+        self.assertEqual(self.item()["rounds"][-1]["attempt_states"],
+                         {self.ticket.attempt_id: "started", self.ticket.attempt_id + ":ctx1": "unused"})
 
     def test_late_camp_cannot_dispatch_after_online_absence_fence(self):
         pool = self.runner.run_turn(self.request)

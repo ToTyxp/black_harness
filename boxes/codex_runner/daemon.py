@@ -179,7 +179,18 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             with suppress(OSError):
                 await writer.wait_closed()
 
+    def _pool_mismatch(self, turn_request):
+        expected = turn_request.get("expected_pool_instance_id")
+        if expected is not None and expected != self.pool_instance_id:
+            # The rejecting pool has no binding to publish.
+            return dict(status=TEMP_FAILURE_EXIT_CODE, reason="POOL_BINDING_MISMATCH",
+                        start_unknown=False, can_retry_salvage=False)
+        return None
+
     async def run_turn(self, request: dict, connection: TurnConnection) -> None:
+        if mismatch := self._pool_mismatch(request["turn"]):
+            await connection.send({"frame_type": "result", **mismatch})
+            return
         if self.stopping or request.get("identity") != self.identity:
             await connection.send({
                 "frame_type": "result", "status": TEMP_FAILURE_EXIT_CODE, "reason": "pool_draining",
@@ -262,6 +273,9 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 await asyncio.wait((ready, reader, pending.revoked), return_when=asyncio.FIRST_COMPLETED)
             if result := self._pending_result(pending, reader):
                 return result
+            # Queued requests can outlive app-server replacement in the same daemon.
+            if mismatch := self._pool_mismatch(turn_request):
+                return mismatch
             turn = self._make_turn(turn_request, connection)
             return await self._execute_turn(turn, reader, key, pending)
         finally:

@@ -9,7 +9,7 @@ from contracts.primitives.path_rules import fold
 from vocab import BbxError
 
 from . import _context_pack, _edits, _git as g, _lease_state as leases, _records, _verify
-from ._candidate_tree import audit, changes, check_tree
+from ._candidate_tree import audit, changes, check_tree, require_pins
 from ._spec import staged_round
 from .hooks.rules import check_changes
 from ._snapshots import load_branch_snapshot, read_pins, registered_child
@@ -154,7 +154,7 @@ def _candidate(repo, run, sid, tip):
         raise BbxError("land", "STAGED_CHAIN_MISMATCH", sid)
     if recovery := item.get("recovery"):
         read_pins(repo, tip, recovery["read_pins"])
-    read_pins(repo, tip, attempt["dynamic_read_pins"])
+    read_pins(repo, tip, require_pins(attempt))
     paths = set(audit(repo, run, item, attempt)["touched_paths"])
     scope, cmd = attempt["spec"]["scope"], attempt["spec"]["verify_cmd"]
     return ref, pinned, item, paths, scope, cmd

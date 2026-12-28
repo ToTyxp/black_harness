@@ -62,6 +62,20 @@ class ContextExam(LeaseKernelBase):
         commit_paths(self.child, "Drift", "src/code.py")
         self.assertEqual(self.wait(ticket.lease_id)["reason"], "API_PIN_DRIFT")
 
+    def test_exact_context_reads_use_batched_literal_paths(self):
+        policy = get_worker_context_policy()
+        attempt = dict(base_sha=self.base, dynamic_read_pins=[], spec=dict(
+            context_refs=["base.txt:1-1"], plan=str(self.child / "src/protected.txt")))
+        with patch.object(_context_pack.g, "output", wraps=_context_pack.g.output) as output:
+            initial = _context_pack.initial(self.repo, self.repo_state, dict(child_wt=str(self.child)), attempt, policy)
+            _context_pack.supplement(self.repo, attempt, (ContextRead("base.txt", 1, 1),), policy, 1, 0)
+        self.assertEqual(initial["documents"]["plan"], "contract\n")
+        first, second = [call.args for call in output.call_args_list if "ls-tree" in call.args]
+        self.assertIn("--literal-pathspecs", first)
+        self.assertIn("--literal-pathspecs", second)
+        self.assertEqual(set(first[first.index("--") + 1:]), {"base.txt", "src/protected.txt", "AGENTS.md", "CLAUDE.md"})
+        self.assertEqual(second[second.index("--") + 1:], ("base.txt",))
+
     def test_same_session_read_pins_are_rechecked_after_join_verification(self):
         calls = []
 
@@ -98,6 +112,33 @@ class ContextExam(LeaseKernelBase):
             receipt = self.wait(ticket.lease_id)
         self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
         self.assertFalse((self.child / "src/one.txt").exists())
+
+    def test_mixed_rebase_inherits_supplement_pins_except_resolved_path(self):
+        def worker(request):
+            if not request.session_id:
+                return TurnResult(True, 0, worker_state="need_context", **self.bind(request, "parent"),
+                                  reads=(ContextRead("src/protected.txt", 1, 1), ContextRead("base.txt", 1, 1)))
+            if "rebase_conflicts" in parsed_prompt(request):
+                return TurnResult(True, 0, worker_state="completed",
+                                  edits=(BatchEdit("edit", "base.txt", "target", "resolved"),))
+            return TurnResult(True, 0, worker_state="completed", **self.bind(request, "child"),
+                              edits=(BatchEdit("create", "src/keep", new="keep"),
+                                     BatchEdit("edit", "base.txt", "base", "candidate")))
+
+        self.engine = WorktreeOccEngine(worker)
+        ticket, = self.submit("context", dict(spec("one"), scope=dict(allowed=["src/keep", "base.txt"]))).tickets
+        self.assertTrue(self.job(ticket.lease_id)["ok"])
+        (self.child / "base.txt").write_text("target")
+        commit_paths(self.child, "Conflict", "base.txt")
+        self.assertEqual(self.wait(ticket.lease_id)["reason"], "API_PIN_DRIFT")
+        result = self.engine.run_slice(self.repo, ticket.run_id, "one", rebase_target=True, auto_stage=True)
+        self.assertTrue(result["staged"], result)
+        self.assertEqual(set(result["touched_paths"]), {"base.txt", "src/keep"})
+        self.assertEqual([pin["path"] for pin in result["dynamic_read_pins"]], ["src/protected.txt", "base.txt"])
+        (self.child / "src/protected.txt").write_text("changed")
+        commit_paths(self.child, "API drift", "src/protected.txt")
+        self.check_error("API_PIN_DRIFT", self.engine.land_batch, self.repo, ticket.run_id)
+        self.assertFalse((self.child / "src/keep").exists())
 
     def test_abort_requires_stopped_evidence_for_each_context_turn(self):
         def worker(request):

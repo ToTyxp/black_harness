@@ -88,8 +88,7 @@ def _tree(repo, base, edits, scope, seed):
         return g.line(repo, "write-tree", env=env)
 
 
-def _delta(repo, base, tree, manifest, scope):
-    declared = _operations(manifest, scope)
+def _raw_delta(repo, base, tree):
     raw = g.output(repo, "diff-tree", "-r", "--raw", "--no-commit-id", "--no-abbrev", "-z", *_DIFF, base, tree)
     fields = iter(raw.removesuffix(b"\0").split(b"\0") if raw else ())
     delta = {}
@@ -97,12 +96,40 @@ def _delta(repo, base, tree, manifest, scope):
         path = os.fsdecode(next(fields))
         old, new, source, oid, status = header[1:].decode().split()
         op = {"A": "add", "M": "modify", "D": "delete"}.get(status)
-        if (not op or declared.get(path) != op or any(
+        if (not op or any(
                 mode != "000000" and mode not in _edits.REGULAR for mode in (old, new))
                 or op == "modify" and old != new):
             raise ValueError(f"Unexpected operation or mode: {path}")
         delta[path] = dict(old_mode=old, new_mode=new, op=op, source_oid=source, oid=oid)
-    if not delta or delta.keys() != declared.keys():
+    return delta
+
+
+def replay_manifest(repo, target, tree, manifest, conflicts, scope):
+    """Use actual target-relative paths, preserving explicit rename pairs that survive replay."""
+    try:
+        delta = _raw_delta(repo, target, tree)
+        for path in conflicts:
+            delta.pop(path, None)
+        result = []
+        for entry in manifest:
+            if entry["op"] != "rename":
+                continue
+            source, dest = entry["from_path"], entry["path"]
+            if source in delta and dest in delta and delta[source]["op"] == "delete" and delta[dest]["op"] == "add":
+                result.append(entry)
+                del delta[source], delta[dest]
+        result.extend(dict(path=path, op=row["op"], from_path=None) for path, row in delta.items())
+        if result:
+            _operations(result, scope)
+        return result
+    except ValueError as exc:
+        raise BbxError("rebase", "GIT_FENCE_DENY", str(exc)) from exc
+
+
+def _delta(repo, base, tree, manifest, scope):
+    declared = _operations(manifest, scope)
+    delta = _raw_delta(repo, base, tree)
+    if not delta or {path: row["op"] for path, row in delta.items()} != declared:
         raise ValueError("Empty delta or candidate paths differ from manifest")
     for item in manifest:
         dest = delta[item["path"]]
@@ -140,6 +167,25 @@ def export(repo, run, item, attempt, edits, *, tree=None):
         raise BbxError("audit", "GIT_FENCE_DENY", str(exc)) from exc
 
 
+def require_pins(attempt):
+    if "dynamic_read_pins" not in attempt:
+        raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", "Run a fresh worker on the frozen base")
+    return attempt["dynamic_read_pins"]
+
+
+def owner(item, attempt):
+    """Bind every reuse to the worker that exported the commit, including after reverify."""
+    require_pins(attempt)
+    original = next((row for row in item["rounds"] if row["round_id"] == attempt["candidate_round_id"]), None)
+    if (not original or original.get("pinned_oid") != attempt["pinned_oid"]
+            or original["base_sha"] != attempt["base_sha"] or original["dispatch_kind"] != "worker"):
+        raise BbxError("audit", "GIT_FENCE_DENY", "Candidate round binding mismatch")
+    require_pins(original)
+    if "candidate_delta" not in original or original["spec"].get("edits") != item["spec"].get("edits"):
+        raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", "Run the current specification again")
+    return original
+
+
 def audit(repo, run, item, attempt):
     """Validate the persisted OID and original round identity independently of the draft."""
     base, tip = attempt["base_sha"], attempt["pinned_oid"]
@@ -149,10 +195,7 @@ def audit(repo, run, item, attempt):
     identity = run["run_id"], item["slice_id"], attempt["candidate_round_id"]
     try:
         check_tree(repo, tip)
-        original = next((row for row in item["rounds"] if row["round_id"] == identity[2]), None)
-        if (not original or original.get("pinned_oid") != tip or original["base_sha"] != base
-                or original["dispatch_kind"] != "worker"):
-            raise ValueError("Candidate round binding mismatch")
+        original = owner(item, attempt)
         delta = _delta(repo, base, tip, original["turn"]["deliverables"], scope)
         if delta != original.get("candidate_delta"):
             raise ValueError("Candidate differs from the frozen delta")

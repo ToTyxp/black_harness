@@ -15,7 +15,7 @@ def spec(sid, pattern=None, pins=()):
             "intent": "Write one file", "read_pins": pins, "verify_cmd": DEFAULT_VERIFY_CMD}
 
 
-def crash_before_connect(runtime_dir, repo, branch, config, logs, *, legacy=False):
+def crash_before_connect(runtime_dir, repo, branch, config, logs, *, legacy=False, context_path=""):
     """Leave a charged worker behind using only the selected runtime's own code."""
     script = """
 from dataclasses import asdict
@@ -27,7 +27,7 @@ from unittest.mock import patch
 
 from assembly.container import build_runtime
 
-repo, branch, config, logs, legacy = sys.argv[1:]
+repo, branch, config, logs, legacy, context_path = sys.argv[1:]
 runtime = build_runtime(config_dir=Path(config), log_dir=Path(logs))
 if legacy == "True":
     from boxes.worktree_occ import _jj_backend
@@ -39,11 +39,27 @@ ticket, = runtime.occ.submit(
     slices=[dict(slice_id="worker", scope={"allowed": ["preconnect"]}, intent="Edit", verify_cmd="true")],
 ).tickets
 print(json.dumps(asdict(ticket)), flush=True)
-runtime.runner.run_turn = lambda *args, **kwargs: os._exit(17)
+
+if context_path:
+    from boxes.codex_runner._stops import record_stop
+    from contracts.ports.runner_contract import PoolBinding, TurnResult
+    from contracts.primitives.batch_edits import ContextRead
+
+def dispatch(request, *, request_id):
+    if not context_path or request.session_id:
+        os._exit(17)
+    binding = PoolBinding("parent-pool", "thread", "parent", request.lease_id, request.generation)
+    request.on_pool_binding(binding)
+    request.confirm_start(request.budget.attempt_id)
+    record_stop(Path(config), request_id, request.budget.attempt_id, binding)
+    return TurnResult(True, 0, worker_state="need_context", reads=(ContextRead(context_path, 1, 1),),
+                      session_id=binding.thread_id)
+
+runtime.runner.run_turn = dispatch
 runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 """
     child = subprocess.run(
-        [sys.executable, "-B", "-c", script, repo, branch, config, logs, str(legacy)],
+        [sys.executable, "-B", "-c", script, repo, branch, config, logs, str(legacy), context_path],
         cwd=runtime_dir, capture_output=True, text=True, timeout=20,
     )
     if child.returncode != 17:

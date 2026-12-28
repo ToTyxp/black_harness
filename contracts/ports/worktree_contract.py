@@ -625,6 +625,10 @@ class WorktreeOccPort(Protocol):
         confirm_stopped: Optional[StopConfirmCallable] = None,
     ) -> Mapping[str, Any]: ...
 
+    def settle_context_leases(self, confirm_stopped: StopConfirmCallable) -> None:
+        """Resolve interrupted continuations under the publisher's exclusive writer lock."""
+        ...
+
     def open_leases(self, repo: Path, branch: str) -> Tuple[ScopeLease, ...]: ...
 
     def handoff_camp(

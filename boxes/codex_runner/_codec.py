@@ -21,6 +21,10 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Invalid Codex session ID")
     if (req.lease_id is not None or req.generation is not None) and not valid_lease(req.lease_id, req.generation):
         raise ValueError("Invalid lease ID or generation")
+    expected = req.expected_pool_instance_id
+    if expected is not None and (not isinstance(expected, str) or not expected.strip()
+                                 or not req.session_id or not req.lease_id or req.role != "worker"):
+        raise ValueError("Expected a leased worker session for pool-bound continuation")
     model = req.model
     if req.budget and model is None:
         model = req.budget.frozen_model
@@ -39,7 +43,7 @@ def _request(req: TurnRequest) -> dict:
         raise ValueError("Codex requires working and repository directories")
     return {
         "cwd": str(cwd), "repo": str(repo), "prompt": req.prompt, "sandbox": req.sandbox,
-        "role": req.role,
+        "role": req.role, "expected_pool_instance_id": expected,
         "model": policy.model,
         "lease_id": req.lease_id, "generation": req.generation,
         "effort": policy.effort,

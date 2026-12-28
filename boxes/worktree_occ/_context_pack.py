@@ -65,12 +65,14 @@ def _pin(attempt, path, entry):
         pins.append(pin)
 
 
-def _references(spec, files):
-    for name in ("AGENTS.md", "CLAUDE.md"):
+_RULES = ("AGENTS.md", "CLAUDE.md")
+
+
+def _references(refs, files):
+    for name in _RULES:
         if name in files:
             yield ContextRef(name), False
-    for raw in spec["context_refs"]:
-        ref = parse_context_ref(raw)
+    for ref in refs:
         if ref.path in files:
             yield ref, False
         elif any(c in ref.path for c in "*?[") and ref.start_line is None:
@@ -82,14 +84,28 @@ def _references(spec, files):
 
 
 def initial(repo, state, run, attempt, policy):
-    files = _edits.entries(repo, attempt["base_sha"])
     blocks, omitted = [], []
     spec = attempt["spec"]
-    for conflict in attempt.get("rebase_conflicts", ()):
+    refs = [parse_context_ref(raw) for raw in spec["context_refs"]]
+    conflicts = attempt.get("rebase_conflicts", ())
+    sources = {}
+    for key in ("plan", "prior_review"):
+        if key in spec:
+            path = Path(spec[key])
+            for root in (Path(run["child_wt"]), repo):
+                if path.is_relative_to(root):
+                    path = path.relative_to(root)
+                    break
+            sources[key] = path
+    paths = {*_RULES, *(ref.path for ref in refs), *(row["path"] for row in conflicts),
+             *(str(path) for path in sources.values() if not path.is_absolute())}
+    broad = any(any(c in ref.path for c in "*?[") for ref in refs)
+    files = _edits.entries(repo, attempt["base_sha"], None if broad else sorted(paths))
+    for conflict in conflicts:
         path = conflict["path"]
         _pin(attempt, path, files[path])
     remaining = policy.max_initial_bytes
-    for ref, broad in dict.fromkeys(_references(spec, files)):
+    for ref, broad in dict.fromkeys(_references(refs, files)):
         entry = files[ref.path]
         text = text_blob(repo, entry)
         if entry.mode != "160000":
@@ -107,14 +123,8 @@ def initial(repo, state, run, attempt, policy):
         remaining -= len(encode(block, remaining).encode())
         blocks.append(block)
     documents = {}
-    for key in ("plan", "prior_review"):
-        if key not in spec:
-            continue
-        path = Path(spec[key])
-        child = Path(run["child_wt"])
-        if path.is_relative_to(child):
-            path = path.relative_to(child)
-        if path.is_absolute() and not path.is_relative_to(repo):
+    for key, path in sources.items():
+        if path.is_absolute():
             if (path.is_symlink() or not path.is_file() or path.resolve().is_relative_to(repo)
                     or path.resolve().is_relative_to(state.workspace_root)):
                 raise BbxError("context", "INVALID_CONTEXT_SOURCE", str(path))
@@ -124,7 +134,7 @@ def initial(repo, state, run, attempt, policy):
                 raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", key)
             documents[key] = data.decode()
         else:
-            name = str(path.relative_to(repo) if path.is_absolute() else path)
+            name = str(path)
             if name not in files or (text := text_blob(repo, files[name])) is None:
                 raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
             _pin(attempt, name, files[name])
@@ -136,7 +146,7 @@ def supplement(repo, attempt, reads, policy, number, total):
     if number > policy.max_context_rounds or len(reads) > policy.max_reads_per_round:
         raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED")
     base = attempt["base_sha"]
-    files = _edits.entries(repo, base)
+    files = _edits.entries(repo, base, sorted({read.path for read in reads}))
     blocks = []
     for read in reads:
         entry = files.get(read.path)

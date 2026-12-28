@@ -130,6 +130,60 @@ class OccCandidateExam(OccTestBase):
                 self.assertEqual(error.exception.code, "EMPTY_DELTA" if case == "empty" else "REBASE_NON_TEXT_CONFLICT")
                 worker.assert_called_once()
 
+    def test_rebase_tracks_upstream_rename_and_rechecks_scope(self):
+        (self.repo / "src/a").write_text("before")
+        commit_paths(self.repo, "Input", "src/a")
+        for dest in ("src/b", "src/guarded", "outside"):
+            with self.subTest(dest=dest):
+                worker = Mock(return_value=TurnResult(True, 0, worker_state="completed",
+                                                     edits=(BatchEdit("edit", "src/a", "before", "after"),)))
+                engine = WorktreeOccEngine(worker)
+                name = Path(dest).stem
+                run = engine.batch_init(self.repo, branch=name, run_id=name, slices=[dict(
+                    slice_id="one", intent="Modify", verify_cmd="true",
+                    scope=dict(allowed=["src/**"], protected=["src/guarded"]))])["run"]
+                self.run_and_stage(engine, "one", run_id=name)
+                child = Path(run["child_wt"])
+                (child / "src/a").rename(child / dest)
+                commit_paths(child, "Rename input", ".")
+                if dest == "src/b":
+                    row = engine.run_slice(self.repo, name, "one", rebase_target=True, auto_stage=True)
+                    self.assertTrue(row["staged"], row)
+                    self.assertEqual(row["turn"]["deliverables"], [dict(path=dest, op="modify", from_path=None)])
+                    engine.land_batch(self.repo, name)
+                    self.assertEqual((child / dest).read_text(), "after")
+                else:
+                    with self.assertRaises(BbxError):
+                        engine.run_slice(self.repo, name, "one", rebase_target=True)
+                worker.assert_called_once()
+
+    def test_updated_inline_edits_require_a_new_candidate(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        run = self.init(engine, "one")
+
+        def update(name):
+            engine.update_spec(self.repo, "batch", "one", patch={
+                "edits": [dict(op="create", path=f"src/{name}", new=name)]})
+
+        update("A")
+        first = engine.run_slice(self.repo, "batch", "one")
+        engine.update_spec(self.repo, "batch", "one", patch={"verify_cmd": "true"})
+        verified = engine.reverify_slice(self.repo, "batch", "one")
+        self.assertEqual(first["pinned_oid"], verified["pinned_oid"])
+        update("B")
+        child = Path(run["child_wt"])
+        (child / "extra").write_text("target")
+        commit_paths(child, "Advance", "extra")
+        for method, options in ((engine.reverify_slice, {}), (engine.run_slice, dict(rebase_target=True))):
+            with self.assertRaises(BbxError) as error:
+                method(self.repo, "batch", "one", auto_stage=True, **options)
+            self.assertEqual(error.exception.code, "CANDIDATE_REBUILD_REQUIRED")
+        self.assertIsNone(self.repo_state.run("batch")["slices"]["one"]["staged_oid"])
+        self.run_and_stage(engine, "one")
+        engine.land_batch(self.repo, "batch")
+        self.assertFalse((child / "src/A").exists())
+        self.assertEqual((child / "src/B").read_text(), "B")
+
     def test_text_resolution_keeps_clean_changes_from_the_merged_tree(self):
         calls = []
 

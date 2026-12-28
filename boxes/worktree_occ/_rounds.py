@@ -159,8 +159,10 @@ class SliceRounds:
             "dispatch_kind": "reverify" if reverify else "worker",
             "session_id": item["session_id"] if (resume or reverify) and not request.fresh_session else None,
         }
-        if attempt["session_id"] and previous and previous["base_sha"] == base:
-            attempt["dynamic_read_pins"] = list(previous["dynamic_read_pins"])
+        if reverify:
+            self._reuse_candidate(item, attempt)
+        elif attempt["session_id"] and previous and previous["base_sha"] == base:
+            attempt["dynamic_read_pins"] = list(candidate.require_pins(previous))
         if work_findings is not None:
             attempt["findings"] = work_findings
         if "recovery" in item and not request.rebase_target:
@@ -288,6 +290,8 @@ class SliceRounds:
                         or prior_turn.pool_instance_id and row["pool_instance_id"] != prior_turn.pool_instance_id
                         or prior_turn.turn_id and row["turn_id"] != prior_turn.turn_id):
                     raise BbxError("lease", "POOL_BINDING_MISMATCH", sid)
+                if prior_turn is not None and attempt["context_rounds"] == 1:
+                    leases.track_context(self.config_dir, state.primary, row)
                 key = _budget.authorizations(previous)[-1]
                 attempt.setdefault("prior_turn_ids", {})[key] = row["turn_id"]
                 row["turn_id"] = None
@@ -303,6 +307,9 @@ class SliceRounds:
             item["head_sha"] = attempt["head_sha"]
             item["session_id"] = resumable_turn_session_id(attempt)
         leases.save_run(state, run)
+        if finished and attempt.get("context_rounds") and (
+                "lease" not in item or item["lease"]["state"] == "ESCALATED"):
+            leases.forget_context(self.config_dir, attempt["lease_id"])
 
     def _audit(self, repo, run, item, attempt):
         result = candidate.audit(repo, run, item, attempt)
@@ -338,18 +345,18 @@ class SliceRounds:
             if not original:
                 raise BbxError("rebase", "CANDIDATE_MISMATCH", sid)
             candidate.audit(repo, run, item, original)
-            owner = next(a for a in item["rounds"] if a["round_id"] == original["candidate_round_id"])
-            manifest = owner["turn"]["deliverables"]
+            manifest = candidate.owner(item, original)["turn"]["deliverables"]
             tree, conflicts = _landing._replay(repo, target, base, source, item["spec"]["scope"],
                                                 rebase_manifest=manifest)
-            changed = set(g.diff_paths(repo, target, tree))
+            paths = {row["path"] for row in conflicts}
+            # Context packing pins only the resolved paths anew against the target.
+            result["dynamic_read_pins"] = [pin for pin in original["dynamic_read_pins"] if pin["path"] not in paths]
+            result["prior_deliverables"] = candidate.replay_manifest(
+                repo, target, tree, manifest, paths, item["spec"]["scope"])
             if conflicts:
-                paths = {row["path"] for row in conflicts}
-                changed -= paths
                 result.update(rebase_conflicts=conflicts, conflict_tree=tree)
             else:
-                result.update(replay_tree=tree, dynamic_read_pins=original["dynamic_read_pins"])
-            result["prior_deliverables"] = [entry for entry in manifest if entry["path"] in changed]
+                result.update(replay_tree=tree)
         item.setdefault("rebases", []).append(dict(old_base_sha=base, old_head_sha=source, target_tip=target,
                                                   old_staged_oid=item["staged_oid"] or item["pending_stage"]))
         item.update(base_sha=target, head_sha=target, staged_oid=None, staged_round_id=None, pending_stage=None,
@@ -434,7 +441,7 @@ class SliceRounds:
                     attempt["turn"]["deliverables"].extend(attempt["prior_deliverables"])
                 oid = candidate.export(repo, run, item, attempt, turn.edits, tree=attempt.get("replay_tree"))
                 attempt.update(pinned_oid=oid, candidate_round_id=attempt["round_id"])
-            if reverify or turn.worker_state == "blocked":
+            if turn.worker_state == "blocked":
                 self._reuse_candidate(item, attempt)
             # Persist the exact candidate before audit or verification. Recovery never rereads a draft.
             with state.slice_transaction(run["run_id"], item["slice_id"]):
@@ -454,9 +461,10 @@ class SliceRounds:
 
     @staticmethod
     def _reuse_candidate(item, attempt):
-        for row in reversed(item["rounds"][:-1]):
+        for row in reversed(item["rounds"]):
             if (row.get("fence_ok") and row.get("pinned_oid") == item["head_sha"]
                     and row["base_sha"] == attempt["base_sha"] and row.get("candidate_round_id")):
+                candidate.owner(item, row)
                 attempt.update(pinned_oid=row["pinned_oid"], candidate_round_id=row["candidate_round_id"],
                                dynamic_read_pins=row["dynamic_read_pins"])
                 return

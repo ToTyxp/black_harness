@@ -44,9 +44,10 @@ def _validate(repo, state, run, item, row):
     if not checkout or str(checkout) != run["child_wt"]:
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
     try:
+        _candidate_tree.owner(item, attempt)
         _snapshots.read_pins(repo, tip, [*row["read_pins"], *attempt["dynamic_read_pins"]])
     except BbxError as exc:
-        if exc.code != "API_PIN_DRIFT":
+        if exc.code not in ("API_PIN_DRIFT", "CANDIDATE_REBUILD_REQUIRED"):
             raise
         leases.transition(row, "ESCALATED", exc.code)
         item["reported"] = True

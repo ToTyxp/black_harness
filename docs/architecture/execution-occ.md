@@ -20,7 +20,7 @@
 
 ### 派工与纯 Git 候选合成
 
-1. `bbx_submit` 按 `request_id` 幂等登记并预扣额度。原参返回原票，异参报 `REQUEST_CONFLICT`。`LeaseTicket` 与 `TicketBinding` 绑定请求、实例、批次、切片、租约、代次与尝试。每批一个宿主，`handoff_camp` 登记共享 PID 后发 `GO`，逐片记 `host_released`。`SubmitResult.replayed` 为布尔值，批内租约 ID 非空唯一，代次为正整数。启动失败转 `ESCALATED`。
+1. `bbx_submit` 按 `request_id` 幂等登记并预扣额度。原参返回原票，异参报 `REQUEST_CONFLICT`。`LeaseTicket` 与 `TicketBinding` 绑定请求、实例、批次、切片、租约、代次与尝试。每批一宿主，`handoff_camp` 登记共享 PID 后发 `GO`，逐片记 `host_released`。`SubmitResult.replayed` 为布尔值，批内租约 ID 非空唯一，代次为正整数。启动失败转 `ESCALATED`。
 2. 非空内联 `SliceSpec.edits` 跳过模型和热池。省略时宿主有界打包一手计划、`prior_review` 和根规则，从冻结 `base_sha` 读取 `context_refs`。精确小文件与 `path:start-end` 内联，大文件或宽匹配给符号骨架，行号从 1 起、两端含。非文本列入 `omitted_non_text`。
 3. `worker:readonly` 禁用 Shell。`need_context` 返回 `edits=[]` 与非空 `reads`（`path`、`start_line`、`end_line`），同租约、代次和会话补读基线，不扣 `max_attempts`。`model-policy.json` 的 `worker_context` 限初始包、单文件、每轮条数与字节、累计字节和轮次，超限升级 `CONTEXT_ROUNDS_EXCEEDED`。
 4. `completed` 返回 `reads=[]` 与非空 `edits`，`blocked` 与 `failed` 两数组均空。两种编辑来源共用 [batch_edits](../../contracts/primitives/batch_edits.py)。`create` 显式新建，`edit` 用唯一非空且互不重叠的基线锚点。`delete` 与 `rename` 可原样处理非 UTF-8 普通文件。拒绝软链、gitlink、链式或互换重命名及空差异。
@@ -28,16 +28,16 @@
 
 ### 等待与吸纳
 
-1. `bbx_wait` 用 `wait_any` 限时等任一未处置租约，可用 `lease_ids` 限定范围。默认时限见 `worktree_contract.py` 的 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
-2. OCC 核验冻结尖端、读集、候选 OID、摘要与范围。`local_verify` 验切片候选，`join_verify` 验合流结果。变基用唯一合并基点和 `histogram` 执行 `git merge-tree`，干净非空直接重铸复验。仅同权限普通 UTF-8 文本冲突给工兵 `rebase_conflicts`，删改、重命名、模式和非文本冲突直接升级 `REBASE_NON_TEXT_CONFLICT`。
-3. 锁外在独立临时检出执行 `verify_cmd`。私有 `.git` 仅含候选提交及树和文件，分离 `HEAD` 与索引锚定候选。复核跟踪文件、索引与引用，允许未跟踪产物。成功日志明确零测试且无执行正证据才判空测。复锁重核实例、代次、租约、规约、保护、读集与尖端，CAS 吸纳到 `child_wt` 后释租。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验已有候选。
+1. `bbx_wait` 用 `wait_any` 限时等任一未处置租约，可用 `lease_ids` 限定范围。默认 `DEFAULT_WAIT_TIMEOUT_SEC`。超时不取消作业，断连可凭租约续等。
+2. 先验尖端、读集、OID、摘要和范围。`local_verify` 验切片候选，`join_verify` 验合流结果。变基用唯一合并基点和 `histogram` 执行 `git merge-tree`，按目标差异重建清单并复审，干净非空直接重铸复验。继承读集，仅重绑消解路径。仅同权限普通 UTF-8 文本冲突给工兵 `rebase_conflicts`，删改、重命名、模式和非文本冲突直接升级 `REBASE_NON_TEXT_CONFLICT`。
+3. 锁外在独立临时检出执行 `verify_cmd`。私有 `.git` 仅含候选提交及树和文件，分离 `HEAD` 与索引锚定候选。复核跟踪文件、索引与引用，允许未跟踪产物。成功日志明确零测试且无执行正证据才判空测。复锁重核实例、代次、租约、规约、保护、读集与尖端，CAS 吸纳到 `child_wt` 后释租。脏树报 `DIRTY_WORKTREE`。`bbx_reverify` 复验原候选，内联编辑变化须重新合成。
 
 ## 3. 状态与不变式
 
 - [path_rules](../../contracts/primitives/path_rules.py) 用 `ScopeAtom` 表达 `ScopeLease` 的排他写集 `X`，按 NFD + casefold 比较，覆盖未建路径。允许 `**`、精确文件、字面目录子树（`dir/**` 仅授权后代文件）和末段通配。代表词判包含与严格缩圈，目录对齐后用 0-1 BFS 求最短冲突路径。
 - `protect` 不从 `X` 扣除。`ScopeLease.read_pins` 固定静态 `R-pin`。打包与补读的 `(path, blob_oid)` 另记在尝试的 `dynamic_read_pins`，不改请求指纹。吸纳初检、复检与恢复合流同验两集，漂移以 `API_PIN_DRIFT` 转 `ESCALATED`。
 - 租约正常流转为 `ACTIVE → SUBMITTED → ABSORBED`。合并冲突或验测失败转 `ESCALATED`，交队长处置。恢复须核对实例。`bbx_run`、`bbx_land_batch` 禁止无租约启动或发布，`bbx_update_spec` 改范围重查互斥。
-- 续读登记 `{attempt_id}:ctx{n}`，清空 `turn_id` 再绑定新回合。`bbx_abort` 按池、线程、回合、租约与代次核实全部子票据停止才转 `ABORTED`。失联未证停止时 `UNKNOWN` 占位，禁止重派，凭池端或外部绑定实证解封。
+- 续读登记 `{attempt_id}:ctx{n}`，清空 `turn_id` 再绑定新回合。入队、启动均验原池。子票未启动须单独举证。`bbx_abort` 按池、线程、回合、租约与代次核实全部子票据停止才转 `ABORTED`。无停止实证时 `UNKNOWN` 占位，禁止重派。
 - `bbx_merge_branch` 免人工确认，主队长仅合直属委派支。合流验父子保护并集和绑定 `verified_sha`、契约版本的子支 `gate` 绿灯。优先快进，分叉且文件零交集时用 `git merge-tree` 二父合并，重叠须同步。`parent_after` 记录父支落点，合流只记录 Git 事实。
 - `merge-main --cleanup` 自清树干与已合子支的干净底稿。`bbx gc` 巡检见[生命周期](../lifecycle.md)。
 

@@ -416,9 +416,9 @@ class McpContractTests(unittest.TestCase):
     def test_timeout_derivation(self):
         self.assertEqual(derive_mcp_timeouts(), derive_mcp_timeouts(MAX_TURN_TIMEOUT_SEC))
         self.assertEqual((MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC), derive_mcp_timeouts())
-        self.assertEqual(derive_mcp_timeouts(600, 300), (970, 1000))
-        self.assertEqual(derive_mcp_timeouts(600.01), (971, 1001))
-        self.assertEqual(derive_mcp_timeouts(1, 2), (73, 103))
+        self.assertEqual(derive_mcp_timeouts(600, 300, worker_context=None), (970, 1000))
+        self.assertEqual(derive_mcp_timeouts(600.01, worker_context=None), (971, 1001))
+        self.assertEqual(derive_mcp_timeouts(1, 2, worker_context=None), (73, 103))
         for turn, verify in ((True, 300), (0, 300), (float("inf"), 300), (600, False)):
             with self.assertRaises(ValueError):
                 derive_mcp_timeouts(turn, verify)

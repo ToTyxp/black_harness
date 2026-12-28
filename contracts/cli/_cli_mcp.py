@@ -14,6 +14,7 @@ from ._cli_options import (
 from contracts.primitives.batch_edits import batch_edit_item_schema
 from contracts.primitives.json_strict import dumps_strict, load_json_strict
 from contracts.policies.model_policy import (
+    MAX_WORKER_TURN_SEC, WorkerContextPolicy, get_worker_context_policy,
     DETACH_TIMEOUT_SEC, MAX_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, WORKER_REASONING_EFFORTS,
 )
 from contracts.ports.runner_contract import POOL_STARTUP_TIMEOUT_SEC
@@ -36,16 +37,24 @@ def derive_mcp_timeouts(
     turn_sec: float = MAX_TURN_TIMEOUT_SEC,
     verify_sec: int = VERIFY_TIMEOUT_SEC,
     *,
+    worker_turn_sec: float = MAX_WORKER_TURN_SEC,
+    worker_context: WorkerContextPolicy | None = get_worker_context_policy(),
     startup_sec: float = POOL_STARTUP_TIMEOUT_SEC,
     catalog_sec: float = MODEL_CATALOG_TIMEOUT_SEC,
     detach_sec: float = DETACH_TIMEOUT_SEC,
 ) -> tuple[int, int]:
-    """Budget serial pool startup, catalog fetch, turn, detach and verification."""
-    durations = (startup_sec, catalog_sec, turn_sec, detach_sec)
+    """Reserve the longer of a single turn and a full worker conversation, then verify once."""
+    max_context_rounds = worker_context.max_context_rounds if worker_context is not None else 0
+    overhead = (startup_sec, catalog_sec, detach_sec)
+    durations = (*overhead, turn_sec, worker_turn_sec)
     if (type(verify_sec) is not int or verify_sec <= 0
+            or type(max_context_rounds) is not int or max_context_rounds < 0
             or any(type(sec) not in (float, int) or not isfinite(sec) or sec <= 0 for sec in durations)):
         raise ValueError("Expected positive finite timeouts and whole verification seconds")
-    call = ceil(sum(durations)) + verify_sec + MCP_BRIDGE_HEADROOM_SEC
+    serial = turn_sec + sum(overhead)
+    if max_context_rounds:
+        serial = max(serial, (1 + max_context_rounds) * (worker_turn_sec + sum(overhead)))
+    call = ceil(serial) + verify_sec + MCP_BRIDGE_HEADROOM_SEC
     return call, call + MCP_HOST_HEADROOM_SEC
 
 
@@ -253,7 +262,9 @@ def _slice_spec_properties(*, for_patch: bool = False) -> dict[str, Any]:
         },
         "edits": {
             "type": "array", "minItems": 1, "items": batch_edit_item_schema(require_all=False),
-            "description": "Apply directly without a worker turn. Omit to request worker edits.",
+            "description": ("Include the full scope (allowed and protected) in the same patch. "
+                            "Changed edits require a new run." if for_patch else
+                            "Apply directly without a worker turn. Omit to request worker edits."),
         },
         "verify_cmd": {"type": "string", "description": verify},
         "effort": {"type": "string", "enum": list(WORKER_REASONING_EFFORTS)},

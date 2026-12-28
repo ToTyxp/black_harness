@@ -23,7 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
-from assembly.container import OCC_WRITERS_LOCK, drain_under_launch_lock, resolve_config_dir
+from assembly.container import OCC_WRITERS_LOCK, build_runtime, drain_under_launch_lock, resolve_config_dir
 from contracts.primitives.atomic_io import file_lock
 from contracts.primitives.runtime_env import (
     clean_git_env, expand_host_path, resolve_plugins_dir, resolve_releases_dir, resolve_smoke_tmpdir,
@@ -433,6 +433,10 @@ def _publish(args: argparse.Namespace, releases_dir: Path, plugins_dir: Path, cf
 
     try:
         with _drain_occ(cfg_dir):
+            if mode == "rollback_v10":
+                # Offline fencing takes the launch lock itself. Keep writers drained throughout.
+                runtime = build_runtime(config_dir=cfg_dir)
+                runtime.occ.settle_context_leases(runtime.confirm_stopped)
             prev_state = _capture_host_state(releases_dir, plugins_dir)
             drain_under_launch_lock(cfg_dir, switch)
             try:

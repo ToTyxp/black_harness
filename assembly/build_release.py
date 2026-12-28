@@ -102,9 +102,15 @@ except Exception:
 
 
 def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:
-    turn_sec = (_target_policy(src_root).turn_sec if from_git
-                else load_model_policy(src_root / MODEL_POLICY_PATH.name).max_turn_sec)
-    _, host_timeout = derive_mcp_timeouts(turn_sec)
+    if from_git:
+        host_timeout = _target_policy(src_root).host_timeout
+    else:
+        policy = load_model_policy(src_root / MODEL_POLICY_PATH.name)
+        _, host_timeout = derive_mcp_timeouts(
+            policy.max_turn_sec, worker_turn_sec=policy.max_worker_turn_sec,
+            worker_context=policy.worker_context,
+            catalog_sec=policy.timeouts["model_catalog_sec"], detach_sec=policy.timeouts["detach_sec"],
+        )
     return {
         "mcpServers": {
             "bbx": {
@@ -295,7 +301,7 @@ def build_release_snapshot(
 
 @dataclass(frozen=True)
 class _TargetPolicy:
-    turn_sec: float
+    host_timeout: int
     release_rule_files: tuple[str, ...]
 
 
@@ -324,14 +330,23 @@ from contracts.primitives.json_strict import dumps_strict
 guard = load_guard_policy()
 model = load_model_policy()
 load_review_policy()
-print(dumps_strict({"turn_sec": model.max_turn_sec if hasattr(model, "max_turn_sec") else model.timeouts["turn_sec"],
+if hasattr(model, "max_turn_sec"):
+    from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC
+    timeout = {"host_timeout": MCP_HOST_TIMEOUT_SEC}
+else:
+    timeout = {"turn_sec": model.timeouts["turn_sec"]}
+print(dumps_strict({**timeout,
                     "release_rule_files": guard.host_confirmation.release_rule_files}))
 """
-    data = check_keys(loads_strict(_probe_runtime(runtime, script)), {"turn_sec", "release_rule_files"}, "target policy")
-    turn_sec = data["turn_sec"]
-    if type(turn_sec) not in (int, float) or not 0 < turn_sec <= sys.float_info.max:
-        raise ValueError("Invalid target policy turn_sec")
-    return _TargetPolicy(float(turn_sec), str_tuple(data["release_rule_files"], "release_rule_files"))
+    data = loads_strict(_probe_runtime(runtime, script))
+    key = "host_timeout" if "host_timeout" in data else "turn_sec"
+    check_keys(data, {key, "release_rule_files"}, "target policy")
+    timeout = data[key]
+    if key == "turn_sec":
+        _, timeout = derive_mcp_timeouts(timeout, worker_context=None)
+    if type(timeout) is not int or timeout <= 0:
+        raise ValueError("Invalid target host timeout")
+    return _TargetPolicy(timeout, str_tuple(data["release_rule_files"], "release_rule_files"))
 
 
 def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from_git: bool = False) -> None:

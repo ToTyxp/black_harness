@@ -10,12 +10,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from assembly._defaults import STABLE_RELEASES
+from assembly.build_release import build_release_snapshot
 from assembly.container import build_runtime
 from assembly.runtime_hook import handle_pre_tool_use
 from boxes.codex_runner._stops import record_stop, record_unstarted
 from boxes.codex_runner.home import write_private
 from boxes.worktree_occ import _legacy_jj_gc
-from contracts.cli.cli_contract import derive_mcp_timeouts
+from contracts.primitives.batch_edits import ContextRead
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, TurnResult
 from contracts.primitives.atomic_io import file_lock
@@ -39,22 +40,26 @@ class DirtyRollbackTests(RuntimeTestBase):
         for directory in (self.releases, self.plugins):
             directory.mkdir(parents=True)
 
-    def publish(self, option, sha, *, reject=False):
+    def publish(self, option, sha, *, reject=False, pending=False):
         proc = subprocess.run(
             ["bash", str(REPO_ROOT / "scripts/publish-release.sh"), "--releases-dir", str(self.releases),
              "--plugins-dir", str(self.plugins), option, sha],
             cwd=self.tmp, capture_output=True, text=True, timeout=90,
         )
-        self.assertEqual(proc.returncode, int(reject), proc.stderr)
-        if reject:
+        self.assertEqual(proc.returncode, int(reject or pending), proc.stderr)
+        if pending:
+            self.assertIn("CONTEXT_LEASE_PENDING", proc.stderr)
+        elif reject:
             self.assertIn(f"{sha} is not in STABLE_RELEASES", proc.stderr)
         else:
             self.assertEqual((self.releases / "current").resolve(), self.releases / sha)
             self.assertEqual(self.runtime_dir.resolve(), self.releases / sha / "bbx-runtime")
-            policy = json.loads((self.runtime_dir / "model-policy.json").read_bytes())
-            turn = max(tier["max_sec"] for tier in policy["effort_turn_timeouts"].values())
             config = json.loads((self.runtime_dir / "mcp_config.json").read_bytes())
-            self.assertEqual(config["mcpServers"]["bbx"]["timeoutSeconds"], derive_mcp_timeouts(turn)[1])
+            expected = subprocess.check_output(
+                [sys.executable, "-B", "-c", "from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC; "
+                 "print(MCP_HOST_TIMEOUT_SEC)"], cwd=self.runtime_dir, timeout=15,
+            )
+            self.assertEqual(config["mcpServers"]["bbx"]["timeoutSeconds"], int(expected))
 
     def test_refuse_unlisted_before_git_export(self):
         self.paths(self.home)
@@ -478,6 +483,96 @@ print(json.dumps(dict(event="result", result=result)))
             self.assertEqual(status["total_runs"], 2001)
             self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
             self.assertLess(decode.call_count, 2 * STATUS_RUNS_LIMIT)
+
+    def test_interrupted_context_and_legacy_submission_across_cutover(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        branch = "feat/context"
+        self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")
+        ticket, = self.runtime.occ.submit(
+            self.repo, branch=branch, request_id="context",
+            slices=[dict(slice_id="one", intent="Edit", scope=dict(allowed=["one"]), verify_cmd="true")],
+        ).tickets
+        bindings = {}
+
+        def interrupt(request, *, request_id):
+            key = request.budget.attempt_id
+            binding = PoolBinding("pool", "thread", key, request.lease_id, request.generation)
+            bindings[key] = binding
+            request.on_pool_binding(binding)
+            request.confirm_start(key)
+            if request.session_id:
+                raise KeyboardInterrupt
+            record_stop(self.cfg_dir, request_id, key, binding)
+            return TurnResult(True, 0, worker_state="need_context", session_id="thread",
+                              reads=(ContextRead("README.md", 1, 1),))
+
+        with patch.object(self.runtime.runner, "run_turn", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.runtime.occ.run_job(self.repo, lease_id=ticket.lease_id, generation=ticket.generation)
+        self.publish("--rollback", stable, pending=True)
+        self.assertEqual(self.runtime_dir.resolve(), self.releases / current / "bbx-runtime")
+        self.assertEqual(self.runtime.occ.open_leases(self.repo, branch)[0].state, "UNKNOWN")
+        child = ticket.attempt_id + ":ctx1"
+        record_stop(self.cfg_dir, ticket.request_id, child, bindings[child])
+        self.publish("--rollback", stable)
+        self.assertEqual(self.cli("abort", "--branch", branch, "--lease-id", ticket.lease_id)["state"], "ABORTED")
+        self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
+
+        # Use the stable submit, export, audit and settlement code with an isolated draft fixture.
+        script = """
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from assembly.container import build_runtime
+from boxes.worktree_occ import _jj_backend
+from contracts.ports.runner_contract import DeliverableItem, TurnResult
+
+repo, branch, draft = sys.argv[1:]
+draft = Path(draft)
+draft.mkdir()
+runtime = build_runtime()
+patch.object(_jj_backend, "require_version").start()
+patch.object(_jj_backend, "_create_workspace", return_value={}).start()
+patch.object(_jj_backend, "inspect_worker_binding", return_value=(draft, draft.parent)).start()
+patch.object(_jj_backend, "inspect_worker", return_value=draft).start()
+
+def deliver(request, *, request_id):
+    (draft / "legacy").write_text("legacy")
+    return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem("legacy", "add"),))
+
+runtime.runner.run_turn = deliver
+ticket, = runtime.occ.submit(
+    repo, branch=branch, request_id="legacy",
+    slices=[dict(slice_id="old", scope={"allowed": ["legacy"]}, intent="Edit", verify_cmd="true")],
+).tickets
+result = runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
+assert result["ok"], result
+print(ticket.lease_id)
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch, self.tmp / "draft"],
+                              cwd=self.runtime_dir, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.publish("--target-sha", current)
+        legacy = self.cli("wait", "--branch", branch, "--lease-ids", proc.stdout.strip(), "--timeout-sec", "0",
+                          error=True)
+        self.assertEqual((legacy["state"], legacy["reason"]), ("ESCALATED", "CANDIDATE_REBUILD_REQUIRED"))
+        run = self.cli("status", legacy["run_id"])["run"]
+        self.assertNotIn("dynamic_read_pins", run["slices"]["old"]["rounds"][0])
+        target = Path(run["child_wt"]) / "legacy"
+        self.assertFalse(target.exists())
+        update = dict(scope=dict(allowed=["legacy"], protected=[]),
+                      edits=[dict(op="create", path="legacy", new="rebuilt")])
+        self.cli("update-spec", legacy["run_id"], "old", "--patch", json.dumps(update))
+        self.cli("run", legacy["run_id"], "old", "--auto-stage")
+        self.cli("land-batch", legacy["run_id"], "--handoff")
+        self.assertEqual(target.read_text(), "rebuilt")
 
     def test_stable_round_trip(self):
         self.assertEqual(STABLE_RELEASES, ("3a2f9d53a8a7c4eef1735763785249425c3a2826",))

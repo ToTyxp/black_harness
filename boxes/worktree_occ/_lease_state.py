@@ -4,7 +4,7 @@ The run snapshot is the WAL. A single rename publishes the entire request,
 its tickets, reservations and scopes. No secondary index can release a scope.
 """
 
-from dataclasses import asdict, is_dataclass, replace
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from hashlib import sha256
 import os
 from time import time
@@ -56,6 +56,54 @@ def check_scope(patterns, occupied: list[Scope]) -> Scope:
         if witness := _overlap(scope, other):
             raise BbxError("lease", "SCOPE_CONFLICT", witness)
     return scope
+
+
+@dataclass(frozen=True)
+class ContextLocator:
+    repo: str
+    run_id: str
+    slice_id: str
+    lease_id: str
+    generation: int
+
+
+def _context_root(config, *, create=False):
+    return _state.directory(config / "context-leases", create=create)
+
+
+def _context_name(key):
+    if not key or "/" in key:
+        raise BbxError("lease", "LEASE_MISMATCH", key)
+    return key + ".json"
+
+
+def context_locators(config):
+    for path in sorted(_state.scan(_context_root(config), "*.json")):
+        locator = ContextLocator(**_state.read_json(path))
+        if (path.name != _context_name(locator.lease_id) or type(locator.generation) is not int
+                or not os.path.isabs(locator.repo)):
+            raise BbxError("rollback", "LEASE_MISMATCH", str(path))
+        parse_run_id(locator.run_id)
+        parse_slice_id(locator.slice_id)
+        yield locator
+
+
+def track_context(config, repo, row):
+    """Publish a rollback locator before the first context authorization becomes durable."""
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = _context_root(config, create=True)
+    _state.sync_directory(config)
+    locator = ContextLocator(str(repo), row["run_id"], row["slice_id"], row["lease_id"], row["generation"])
+    _state.write_json(root / _context_name(locator.lease_id), asdict(locator))
+
+
+def forget_context(config, key):
+    root = _context_root(config)
+    try:
+        (root / _context_name(key)).unlink()
+    except FileNotFoundError:
+        return
+    _state.sync_directory(root)
 
 
 def save_run(state, run):

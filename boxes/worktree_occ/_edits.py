@@ -20,12 +20,20 @@ class Entry:
     size: int
 
 
-def entries(repo, base):
+def entries(repo, base, paths=None):
     files = {}
-    for record in g.output(repo, "ls-tree", "-rlz", base).split(b"\0"):
+    if paths is None:
+        args = ("ls-tree", "-rlz", base)
+    elif not paths:
+        return files
+    else:
+        args = ("--literal-pathspecs", "ls-tree", "-lz", base, "--", *paths)
+    for record in g.output(repo, *args).split(b"\0"):
         if record:
             metadata, name = record.split(b"\t", 1)
-            mode, _, oid, size = metadata.decode().split()
+            mode, kind, oid, size = metadata.decode().split()
+            if kind == "tree":
+                continue
             files[os.fsdecode(name)] = Entry(mode, oid, int(size) if size != "-" else 0)
     return files
 

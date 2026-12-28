@@ -61,6 +61,10 @@ class ModelPolicy:
     def max_turn_sec(self) -> float:
         return max(timeout.max_sec for timeout in self.effort_turn_timeouts.values())
 
+    @property
+    def max_worker_turn_sec(self) -> float:
+        return max(self.effort_turn_timeouts[key].max_sec for key in self.roles["worker"].allowed_efforts)
+
 
 def _positive_limits(raw: object, kind: type[PoolConcurrencyPolicy] | type[WorkerContextPolicy],
                      name: str) -> dict[str, int]:
@@ -164,6 +168,7 @@ IDLE_TIMEOUT_SEC = _POLICY.timeouts["idle_sec"]
 OVERTIME_IDLE_TIMEOUT_SEC = _POLICY.timeouts["overtime_idle_sec"]
 LEAD_WALL_TIMEOUT_SEC = _POLICY.timeouts["lead_wall_timeout_sec"]
 MAX_TURN_TIMEOUT_SEC = _POLICY.max_turn_sec
+MAX_WORKER_TURN_SEC = _POLICY.max_worker_turn_sec
 DETACH_TIMEOUT_SEC = _POLICY.timeouts["detach_sec"]
 STALLED_DETACH_TIMEOUT_SEC = _POLICY.timeouts["stalled_detach_sec"]
 MODEL_CATALOG_TIMEOUT_SEC = _POLICY.timeouts["model_catalog_sec"]

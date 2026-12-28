@@ -92,6 +92,7 @@ def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, prev
         cwd=str(cwd), repo=str(repo), prompt=prompt, sandbox="readonly", role="worker",
         model=budget.frozen_model, effort=attempt["effort"],
         instructions=WORKER_HARNESS_INSTRUCTIONS, output_schema=WORKER_RECEIPT_SCHEMA,
+        expected_pool_instance_id=previous.pool_instance_id if number else None,
         session_id=session, budget=budget, timeout_sec=None,
         lease_id=attempt["lease_id"], generation=attempt["generation"],
         reserve_attempt=quota.reserve_attempt, confirm_start=quota.confirm_start, on_pool_binding=bind,
@@ -115,6 +116,8 @@ def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, prev
             or turn.turn_id and turn.turn_id != bound.turn_id):
         turn = TurnResult(False, TEMP_FAILURE_EXIT_CODE, phase="lease", reason="POOL_BINDING_MISMATCH",
                           start_unknown=True)
+    if turn.ok and turn.worker_state == "need_context":
+        turn = replace(turn, pool_instance_id=bound.pool_instance_id, turn_id=bound.turn_id)
     result = quota.settle(turn)
     if number:
         attempt["attempt_states"].update(quota.states)

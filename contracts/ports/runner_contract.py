@@ -191,6 +191,7 @@ class TurnRequest:
     budget: Optional[BudgetEnvelope] = None
     lease_id: Optional[str] = field(default=None, kw_only=True)
     generation: Optional[int] = field(default=None, kw_only=True)
+    expected_pool_instance_id: Optional[str] = field(default=None, kw_only=True)
     # Each request (including resume) carries its first reservation. A started retry
     # requires the durable owner to exchange the previous ID for a fresh reservation.
     reserve_attempt: Optional[Callable[[str], str]] = None
