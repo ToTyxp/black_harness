@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git, _snapshots
+from boxes.worktree_occ import _git, _snapshots, _status
 from boxes.worktree_occ.hooks.rules import BLOB_LIMIT, check_path
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import resolve_role_turn_policy
@@ -497,6 +497,74 @@ class WorktreeOccExam(OccTestBase):
             result = engine.run_slice(self.repo, "batch", "resume", continue_turn=True, expect_round=1, auto_stage=True)
         self.assertTrue(result["staged"], result)
         self.assertNotEqual(result["staged_oid"], head)
+
+    def test_status_marks_sealed_missing_and_non_active_delegation_runs_stale(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        stale_branch = self.init(engine, "one", run_id="sealed-run")
+        self.approve_delivery(engine)
+        engine.merge_main(self.repo, "delivery", self.base, cleanup=False)
+        status = {row["run_id"]: row["state"] for row in engine.status(self.repo)["runs"]}
+        self.assertEqual(status["sealed-run"], "stale")
+
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Active"), reset=True)
+        for idx, action in enumerate(("merge", "abort", "escalate")):
+            deputy = engine.open_delegation(
+                self.repo, branch="delivery", deputy_id=f"dep-{idx}", allow=[f"src/d{idx}.txt"],
+                goal="Deputy", gate="test -f base.txt",
+            )["child_branch"]
+            rid = f"dep-run-{action}"
+            engine.batch_init(self.repo, branch=deputy, run_id=rid, slices=[{
+                "slice_id": "s1", "intent": "Work", "verify_cmd": "test -f base.txt",
+                "scope": {"allowed": [f"src/d{idx}.txt"]},
+            }])
+            live_map = {row["run_id"]: row["state"] for row in engine.status(self.repo)["runs"]}
+            self.assertEqual(live_map[rid], "active")
+            if action == "merge":
+                engine.merge_branch(self.repo, deputy, self.base, cleanup=False)
+            elif action == "abort":
+                engine.abort_delegation(self.repo, branch=deputy, reason="stop")
+            else:
+                engine.escalate_delegation(self.repo, branch=deputy, reason="blocked")
+            stale_map = {row["run_id"]: row["state"] for row in engine.status(self.repo)["runs"]}
+            self.assertEqual(stale_map[rid], "stale")
+
+        live = self.init(engine, "two", run_id="live-ref")
+        self.assertEqual({r["run_id"]: r["state"] for r in engine.status(self.repo)["runs"]}["live-ref"], "active")
+        _git.git(self.repo, "update-ref", "-d", live["target_ref"])
+        self.assertEqual({r["run_id"]: r["state"] for r in engine.status(self.repo)["runs"]}["live-ref"], "stale")
+
+    def test_wait_receipt_projects_group_fields_and_local_failure_attribution(self):
+        from contracts.ports.worktree_contract import ScopeLease
+        run = {
+            "landed": {
+                "mode": "absorb_group",
+                "lease_ids": ["l1", "l2"],
+                "landed_oid": "oid-2",
+                "slice_heads": {"s1": "oid-1", "s2": "oid-2"},
+            },
+            "partial_landed": None,
+            "slices": {
+                "s1": {"rounds": [{"lease_id": "l1", "turn": {"worker_state": "completed", "summary": "ok"},
+                                   "join_verify": {"ok": True}}]},
+                "s2": {"rounds": [{"lease_id": "l2", "pinned_oid": "src-2",
+                                   "local_verify": {"ok": False, "command": "pytest"},
+                                   "turn": {"worker_state": "completed", "summary": "bad"}}]},
+            },
+        }
+        absorbed = _status.wait_receipt(
+            run, ScopeLease("l1", "req", "feat/x", "inst", "run", "s1", 1, "ABSORBED", ("a",)),
+        )
+        self.assertEqual(absorbed["group_lease_ids"], ["l1", "l2"])
+        self.assertEqual(absorbed["group_landed_oid"], "oid-2")
+        escalated = _status.wait_receipt(
+            run, ScopeLease("l2", "req", "feat/x", "inst", "run", "s2", 1, "ESCALATED", ("b",), detail="VERIFY_NONZERO_EXIT"),
+        )
+        self.assertEqual(escalated["failure_attribution"], {
+            "failure_class": "local_candidate_failure",
+            "tree_oid": "src-2",
+            "failed_cmd": "pytest",
+            "contributing_slices": ["s2"],
+        })
 
 
 if __name__ == "__main__":
