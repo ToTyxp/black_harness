@@ -119,17 +119,40 @@ def resume_export(repo, run, item):
     return imported
 
 
+def _unchanged_head(row, base, head):
+    """A failed dispatch or interrupted reuse can leave the preceding import in place."""
+    if (row["base_sha"] != base or row["expected_head_sha"] != head or row.get("fence_ok")
+            or row.get("pinned_oid") not in (None, head) or row.get("candidate_round_id") == row["round_id"]):
+        return False
+    if row["state"] == "started":
+        return not row.get("ok") and ("head_sha" not in row or row["head_sha"] == head)
+    return (row["state"] == "finished" and row["ok"] is False and row["head_sha"] == head
+            and row.get("ended_at") and "owner_pid" not in row)
+
+
 def interrupted_import(repo, run, item):
-    """Only the last frozen export can explain an import ahead of the ledger."""
+    """Walk back to the most recent new export without crossing a reset or another import."""
     imported = g.ref_oid(repo, g.imported_ref(run["run_id"], item["slice_id"]))
-    if _matches_import(item, slice_base(run, item), item["head_sha"], imported):
+    base, head = slice_base(run, item), item["head_sha"]
+    if _matches_import(item, base, head, imported):
         return None
-    attempt = latest(item)
-    if (not imported or not attempt or imported != attempt.get("pinned_oid")
-            or not spec_follows(attempt, item)
-            or len(item["rounds"]) > 1 and not spec_follows(item["rounds"][-2], attempt)):
-        raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
-    return candidate.audit_interrupted_export(repo, run, item, attempt, phase="recast")
+    rounds, following, generation = item["rounds"], item, item["generation"]
+    for index in reversed(range(len(rounds))):
+        row = rounds[index]
+        if (not imported or row["round_id"] != f"r{index + 1}" or row["round_id"] == item.get("recast_after_round_id")
+                or type(row["generation"]) is not int or row["generation"] != generation
+                or row["state"] == "started" and following is not item or not spec_follows(row, following)):
+            break
+        if row.get("pinned_oid") == imported:
+            if index and not spec_follows(rounds[index - 1], row):
+                break
+            return candidate.audit_interrupted_export(repo, run, item, row, phase="recast")
+        if not _unchanged_head(row, base, head):
+            break
+        following = row
+        # Manual recovery of a ticket advances once per new dispatch.
+        generation -= int("recovery" in item)
+    raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"])
 
 
 def rebase_source(repo, run, item):

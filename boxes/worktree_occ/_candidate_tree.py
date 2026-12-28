@@ -289,9 +289,9 @@ def audit_interrupted_export(repo, run, item, attempt, *, phase):
     """The pre-verification snapshot pins the export while HEAD still names its predecessor."""
     failed_recovery = (attempt["state"] == "finished" and attempt["reason"] == "ROUND_INTERRUPTED"
                        and attempt.get("recovery_error") and attempt.get("ended_at") and "owner_pid" not in attempt)
-    if (not (attempt["state"] == "started" or failed_recovery) or attempt["round_id"] != f"r{len(item['rounds'])}"
+    if (not (attempt["state"] == "started" or failed_recovery)
             or attempt["fence_ok"] is not None or attempt["ok"] is not False or attempt["staged"] is not False
-            or type(attempt["generation"]) is not int or attempt["generation"] != item["generation"]
+            or type(attempt["generation"]) is not int or not 0 < attempt["generation"] <= item["generation"]
             or attempt["base_sha"] != slice_base(run, item) or attempt["expected_head_sha"] != item["head_sha"]
             or attempt["head_sha"] != item["head_sha"]):
         raise BbxError(phase, "CANDIDATE_MISMATCH", item["slice_id"])
@@ -300,6 +300,7 @@ def audit_interrupted_export(repo, run, item, attempt, *, phase):
 
 
 def retired_imports(item):
+    yield from item.get("retired_imports", ())
     for row in item.get("recasts", ()):
         if row.get("abandoned_imported_oid"):
             yield row["abandoned_imported_oid"]

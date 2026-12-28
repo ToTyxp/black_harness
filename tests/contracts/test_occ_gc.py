@@ -187,6 +187,23 @@ class OccGcExam(OccTestBase):
         _git.publish_ref(self.repo, ref, imported)
         self.check_import_archived(hot, ref)
 
+    def test_failed_recovery_at_base_retains_audited_import_for_collection(self):
+        self.init(self.engine, "old", run_id="unused")
+        args = self.repo, "unused", "old"
+        self.engine.update_spec(*args, patch={"edits": [dict(op="create", path="src/old", new="old")]})
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(*args)
+        ref = _git.imported_ref("unused", "old")
+        imported = _git.ref_oid(self.repo, ref)
+        self.engine.update_spec(*args, patch={"edits": [dict(op="edit", path="src/old", old="old", new="new")]})
+        result = self.engine.run_slice(*args, continue_turn=True, fresh_session=True)
+        self.assertEqual(result["reason"], "INVALID_EDITS")
+        item = self.repo_state.run("unused")["slices"]["old"]
+        self.assertEqual(item["head_sha"], self.base)
+        self.assertEqual(item["retired_imports"], [imported])
+        self.assertEqual(_git.ref_oid(self.repo, ref), imported)
+        self.check_import_archived(self.seal_delivery("unused"), ref)
+
     def test_aborted_job_import_requires_its_own_export_before_collection(self):
         self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery"))
         ticket, = self.engine.submit(self.repo, branch="delivery", request_id="abort", slices=[spec("old")]).tickets

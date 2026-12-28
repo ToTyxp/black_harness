@@ -39,14 +39,87 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(_git.ref_oid(self.repo, ref), item["rounds"][-1]["pinned_oid"])
         return engine, args, ref, item
 
+    def check_retired_replacement(self, ref, before):
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        first, replacement, _ = item["rounds"]
+        self.assertEqual(first, before["rounds"][0])
+        self.assertEqual(replacement["pinned_oid"], before["rounds"][1]["pinned_oid"])
+        self.assertEqual(replacement["recovery_error"]["code"], "CANDIDATE_REBUILD_REQUIRED")
+        self.assertEqual(item["attempts_used"], before["attempts_used"])
+        self.assertEqual(item["retired_imports"], [replacement["pinned_oid"]])
+        self.assertEqual(_git.ref_oid(self.repo, ref), first["pinned_oid"])
+        # Reproduce a snapshot written before dispatch settled the outstanding import.
+        del item["retired_imports"]
+        self.repo_state.save_run(run)
+        _git.publish_ref(self.repo, ref, replacement["pinned_oid"])
+        return run
+
+    def test_failed_inline_export_after_interrupted_replacement_allows_recast_and_rebase(self):
+        engine, args, ref, before = self.interrupted_inline_replacement()
+        child = Path(self.repo_state.run("batch")["child_wt"])
+        (child / "src/input").write_text("target")
+        commit_paths(child, "Add target anchor", "src/input")
+        engine.update_spec(*args, patch={"edits": [dict(op="edit", path="src/input", old="target", new="C")]})
+        failed = engine.run_slice(*args, continue_turn=True, fresh_session=True)
+        self.assertEqual(failed["reason"], "INVALID_EDITS")
+        self.assertNotIn("pinned_oid", failed)
+        run = self.check_retired_replacement(ref, before)
+        item = run["slices"]["one"]
+        first, replacement, last = item["rounds"]
+        for row, change in ((last, dict(pinned_oid=self.base)), (last, dict(spec_version=1)),
+                            (replacement, dict(candidate_delta={})), (first, dict(candidate_delta={}))):
+            with self.subTest(change=change), patch.dict(row, change):
+                self.repo_state.save_run(run)
+                with self.assertRaises(BbxError):
+                    engine.recast_slice(*args)
+                self.assertEqual(self.repo_state.run("batch"), run)
+                self.assertEqual(_git.ref_oid(self.repo, ref), replacement["pinned_oid"])
+        self.repo_state.save_run(run)
+        reset = engine.recast_slice(*args)
+        self.assertEqual(reset["abandoned_imported_oid"], replacement["pinned_oid"])
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rounds"], item["rounds"])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        result = engine.run_slice(*args, rebase_target=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(_git.output(self.repo, "show", result["head_sha"] + ":src/input"), b"C")
+
+    def test_second_interruption_before_reverify_import_can_resume(self):
+        engine, args, ref, before = self.interrupted_inline_replacement()
+        with patch.object(_git, "publish_ref", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            engine.reverify_slice(*args)
+        run = self.check_retired_replacement(ref, before)
+        item = run["slices"]["one"]
+        self.assertEqual(item["rounds"][-1]["pinned_oid"], before["head_sha"])
+        self.assertEqual(item["rounds"][-1]["state"], "started")
+        verified = engine.reverify_slice(*args, expect_round=3)
+        self.assertTrue(verified["ok"], verified)
+        self.assertEqual(_git.ref_oid(self.repo, ref), before["head_sha"])
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["retired_imports"], [before["rounds"][1]["pinned_oid"]])
+        self.assertEqual(after["rounds"][:2], item["rounds"][:2])
+        self.assertEqual(after["rounds"][2]["reason"], "ROUND_INTERRUPTED")
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+
     def test_failed_recovery_leaves_both_inline_exports_withdrawable_before_rebase(self):
         engine, args, ref, before = self.interrupted_inline_replacement()
         state = self.repo_state
+        git = _git.git
+        imported = before["rounds"][1]["pinned_oid"]
+
+        def interrupt_restore(repo, *command, **kwargs):
+            if command[:3] == ("update-ref", "--no-deref", ref):
+                self.assertEqual(command[3:], (before["head_sha"], imported))
+                raise KeyboardInterrupt
+            return git(repo, *command, **kwargs)
+
         for _ in range(2):
-            with self.assertRaises(BbxError) as denied:
+            with patch.object(_git, "git", interrupt_restore), self.assertRaises(KeyboardInterrupt):
                 engine.run_slice(*args, rebase_target=True)
-            self.assertEqual(denied.exception.code, "CANDIDATE_REBUILD_REQUIRED")
             item = state.run("batch")["slices"]["one"]
+            self.assertEqual(item["retired_imports"], [imported])
+            self.assertEqual(_git.ref_oid(self.repo, ref), imported)
             self.assertIsNone(item["pending_f3_rebase"])
             self.assertEqual(item["generation"], before["generation"])
             self.assertEqual(item["attempts_used"], before["attempts_used"])
@@ -55,10 +128,9 @@ class OccRecastExam(OccTestBase):
         run = state.run("batch")
         item = run["slices"]["one"]
         first, interrupted = item["rounds"]
-        imported = interrupted["pinned_oid"]
         self.assertEqual(interrupted["recovery_error"]["code"], "CANDIDATE_REBUILD_REQUIRED")
         self.assertEqual(first, before["rounds"][0])
-        self.assertEqual(imported, before["rounds"][1]["pinned_oid"])
+        self.assertEqual(imported, interrupted["pinned_oid"])
         for row, changes in ((first, dict(candidate_delta={})), (first, dict(generation=2)),
                              (first, dict(spec=interrupted["spec"])), (interrupted, dict(spec=first["spec"])),
                              (interrupted, dict(candidate_delta={})), (interrupted, dict(generation=2)),
@@ -80,6 +152,17 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(after["attempts_used"], before["attempts_used"])
         self.assertEqual(_git.ref_oid(self.repo, ref), imported)
         self.assertTrue(engine.run_slice(*args, rebase_target=True)["ok"])
+
+    def test_rebase_restores_audited_head_after_replacement_recovery_fails(self):
+        engine, args, ref, before = self.interrupted_inline_replacement()
+        result = engine.run_slice(*args, rebase_target=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(_git.ref_oid(self.repo, ref), result["pinned_oid"])
+        self.assertEqual(_git.output(self.repo, "show", result["pinned_oid"] + ":src/one"), b"A")
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rebases"][-1]["old_head_sha"], before["head_sha"])
+        self.assertEqual(after["retired_imports"], [before["rounds"][1]["pinned_oid"]])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
 
     def test_foreign_import_blocks_recovery_and_withdrawal_without_a_journal(self):
         engine, args, ref, before = self.interrupted_inline_replacement()
@@ -755,6 +838,39 @@ class JoinRecoveryExam(LeaseKernelBase):
         self.assertEqual(after["rounds"], before["rounds"])
         self.assertEqual(after["attempts_used"], 1)
         self.engine.settle_context_leases(self.unexpected_worker)
+
+    def test_failed_manual_dispatch_can_withdraw_import_from_previous_generation(self):
+        key = self.submit_candidate()
+        with self.verifier(return_value=1):
+            self.assertEqual(self.wait(key)["state"], "ESCALATED")
+        args = self.repo, self.rid, "one"
+        path = "src/one.txt"
+        self.engine.update_spec(*args, patch={"edits": [dict(op="create", path=path, new="B")]})
+        with self.verifier(side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.engine.run_slice(*args)
+        self.engine.update_spec(*args, patch={"edits": [dict(op="edit", path=path, old="missing", new="C")]})
+        failed = self.engine.run_slice(*args, continue_turn=True, fresh_session=True)
+        self.assertEqual(failed["reason"], "INVALID_EDITS")
+        state = self.repo_state
+        run = state.run(self.rid)
+        item = run["slices"]["one"]
+        first, replacement, last = item["rounds"]
+        self.assertEqual(last["generation"], replacement["generation"] + 1)
+        self.assertEqual(item["attempts_used"], 1)
+        ref = _git.imported_ref(self.rid, "one")
+        self.assertEqual(_git.ref_oid(self.repo, ref), first["pinned_oid"])
+        imported, = item.pop("retired_imports")
+        self.assertEqual(imported, replacement["pinned_oid"])
+        _git.publish_ref(self.repo, ref, imported)
+        with patch.dict(replacement, generation=last["generation"]):
+            state.save_run(run)
+            self.check_error("STAGED_CHAIN_MISMATCH", self.engine.recast_slice, *args)
+            self.assertEqual(state.run(self.rid), run)
+        state.save_run(run)
+        self.assertEqual(self.engine.recast_slice(*args)["abandoned_imported_oid"], imported)
+        after = state.run(self.rid)["slices"]["one"]
+        for field in ("rounds", "attempts_used", "recovery"):
+            self.assertEqual(after[field], item[field])
 
     def escalate_group(self, *slices):
         tickets = self.submit("group", *slices).tickets

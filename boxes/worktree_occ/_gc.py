@@ -243,7 +243,8 @@ def _inspect_batch(repo, state, run, fence, out, stable, merge, apply, primary_g
 
 def _aborted_import(repo, run, item, attempt):
     lease = leases.require_owner(run, item, attempt["lease_id"], "ABORTED")
-    if (attempt["budget"]["attempt_id"] != lease["attempt_id"] or attempt["spec_version"] != item["spec_version"]
+    if (attempt["round_id"] != f"r{len(item['rounds'])}" or attempt["generation"] != lease["generation"]
+            or attempt["budget"]["attempt_id"] != lease["attempt_id"] or attempt["spec_version"] != item["spec_version"]
             or attempt["spec"] != item["spec"]):
         raise BbxError("gc", "CANDIDATE_MISMATCH", item["slice_id"])
     return candidate.audit_interrupted_export(repo, run, item, attempt, phase="gc")

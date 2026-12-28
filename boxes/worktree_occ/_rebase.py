@@ -230,16 +230,41 @@ def _validate_pending(repo, run, item, pending, *, discard=False):
     return target
 
 
+def _audit_displaced_head(repo, run, item):
+    base, head = slice_base(run, item), item["head_sha"]
+    if head != base:
+        _, original = _source(item, base, head, item["generation"])
+        candidate.audit_export_retirement(repo, run, item, original)
+
+
+def settle_import(repo, state, run, item, *, recovering=None):
+    """Record ownership before restoring HEAD, so either side of the ref CAS is recoverable."""
+    if pending_rebase(item):
+        return
+    # Physical drafts have their own retirement record and cannot prove a pure Git export.
+    if "retired_workspace" in item and not any("dynamic_read_pins" in row for row in item["rounds"]):
+        return
+    imported = _stage.interrupted_import(repo, run, item)
+    if not imported or recovering and imported == recovering.get("pinned_oid"):
+        return
+    _audit_displaced_head(repo, run, item)
+    retired = item.setdefault("retired_imports", [])
+    if imported not in retired:
+        retired.append(imported)
+        leases.save_run(state, run)
+    if item["head_sha"] != slice_base(run, item):
+        ref = g.imported_ref(run["run_id"], item["slice_id"])
+        g.git(repo, "update-ref", "--no-deref", ref, item["head_sha"], imported)
+
+
 def recast_source(repo, run, item, pending):
     """Prove journal evolution and both refs before persisting any withdrawal."""
     try:
         if pending:
             _validate_pending(repo, run, item, pending, discard=True)
         staged, imported = _stage.recast_source(repo, run, item, pending)
-        base, head = slice_base(run, item), item["head_sha"]
-        if not pending and imported and head != base:
-            _, original = _source(item, base, head, item["generation"])
-            candidate.audit_export_retirement(repo, run, item, original)
+        if not pending and imported:
+            _audit_displaced_head(repo, run, item)
         return staged, imported
     except (KeyError, TypeError) as exc:
         raise BbxError("recast", "STAGED_CHAIN_MISMATCH", item["slice_id"]) from exc

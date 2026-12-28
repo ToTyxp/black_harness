@@ -143,6 +143,7 @@ class SliceRounds:
         if interrupted:
             self._recover(repo, state, run, item, previous)
             previous = latest(item)
+        _rebase.settle_import(repo, state, run, item)
         snapshot = None if reverify else _landing._check_instance(state, run["target_ref"], run["instance_id"])
         rebase = _rebase.prepare(repo, run, item, snapshot) if rebasing else {}
         resume, work_findings = self._resume(item, previous, work_retry, resume)
@@ -338,8 +339,7 @@ class SliceRounds:
 
     def _recover(self, repo, state, run, item, previous):
         # Check ownership before recovery can overwrite a foreign ref or close the interrupted round.
-        if not pending_rebase(item) and previous.get("pinned_oid") and "dynamic_read_pins" in previous:
-            _stage.interrupted_import(repo, run, item)
+        _rebase.settle_import(repo, state, run, item, recovering=previous)
         turn = previous.get("turn") or _turn_data(
             TurnResult(False, TEMP_FAILURE_EXIT_CODE, session_id=previous["session_id"])
         )
