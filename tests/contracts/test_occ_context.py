@@ -240,6 +240,10 @@ class ContextExam(LeaseKernelBase):
         with self.verifier(side_effect=drift):
             receipt = self.wait(ticket.lease_id)
         self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "API_PIN_DRIFT"))
+        settled = self.repo_state.run(ticket.run_id)["slices"]["one"]["lease"]
+        self.assertEqual(settled["lease_id"], ticket.lease_id)
+        self.assertEqual((settled["state"], settled["detail"]), ("ESCALATED", "API_PIN_DRIFT"))
+        self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
         self.assertFalse((self.child / "src/one.txt").exists())
 
     def test_blocked_reuse_preserves_supplement_through_continuation(self):
