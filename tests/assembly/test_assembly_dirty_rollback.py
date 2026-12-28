@@ -800,7 +800,7 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
                 self.assertTrue(result["ok"], result)
 
         # The checkout precedes the ref commit. Group settlement follows it.
-        interrupt = (patch("boxes.worktree_occ._absorb._finish_group", side_effect=KeyboardInterrupt)
+        interrupt = (patch("boxes.worktree_occ._absorb._settle", side_effect=KeyboardInterrupt)
                      if published else OccTestBase().interrupt_after_checkout(child))
         with interrupt, self.assertRaises(KeyboardInterrupt):
             occ.wait_any(self.repo, branch=branch, lease_ids=[ids[0]], timeout_sec=0)
