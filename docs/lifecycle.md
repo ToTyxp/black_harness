@@ -25,7 +25,7 @@
 | 宿主 · [OCC](../boxes/worktree_occ/_locators.py) | `<config_dir>/context-leases/*.json` | 续读、变基、动态读集或编辑变更前登记 | 合流或撤销 | 存疑保留 | [回滚](rollback.md)复核预登记 |
 | 发布 · [构建器](../assembly/build_release.py) 与[发布器](../scripts/publish-release.sh) | 只读快照、插件链接与 `current` | 发布互斥、OCC 写入排空与池启动锁 | 切流冒烟通过后退役 | 失败时尝试恢复原链接 | 发布器保留 `current + prev + STABLE_RELEASES`，仓库 GC 不裁剪快照 |
 
-**工作树归属**。仓外复用 `<workspace_root>/.worker-cwd`（`0700` 空目录）。`wt_real` 仅占位。读取核验 `.git/bbx/workspace_id` 与 `<workspace_root>/.bbx-workspace.json`，拒绝拷贝冲突。写时持策略锁复核绑定。同盘搬家核对设备和 inode，执行 `git worktree repair` 并[更新路径](rollback.md)。
+**工作树归属**。仓外复用 `<workspace_root>/.worker-cwd`（`0700` 空目录）。虚拟片 `wt_real` 仅占位。读时核验 `.git/bbx/workspace_id` 与 `<workspace_root>/.bbx-workspace.json`，拒绝拷贝冲突。写时持策略锁复核。同盘搬家核对设备和 inode，执行 `git worktree repair` 并[更新路径](rollback.md)。
 
 **永久保留边界**。仓库保留 `.git/bbx/.policy.lock`、`.git/bbx/merges/*.json`、`.git/bbx/merges/*.history` 及待恢复的 `.git/bbx/merges/.*.pending`。`.git/bbx/jobs/` 预留作业。全量 GC 先补 `.git/bbx/requests/<sha256>.json` 票据与 `.git/bbx/archive/run-names/` 名称索引，再将最近 20 批外封存结清的 `.git/bbx/runs/` 记录移入 `.git/bbx/archive/runs/`。父子封存后[标记快照](rollback.md)，已结委派从 `.git/bbx/delegations/` 移入 `.git/bbx/archive/delegations/`。配置根 `turn-stops/*.json` 永存各回合停止与未启动证明，逐票核验才可中止释租。
 
@@ -36,7 +36,7 @@
 3. [回收器](../boxes/worktree_occ/_gc.py)枚举 `refs/bbx/**`。活跃归属、符号引用、未接管且父支活跃的升级草稿归 `active`，已处置且对象匹配归 `disposed`。无主提交按分支或标签是否可达分入 `orphan_reachable` 或 `orphan_unreachable`。后两桶仅全量巡检可收，删除不可达引用前核实无需救回提交。
 4. 人工确认（`force_ask`）后执行 `bbx gc <repo> --apply`。重新盘点，导入引用核对当前头或重铸记录中来源为 `imported_ref` 的旧头，按实际对象 ID 条件删引用，清理失效登记、干净无锁孤立子树、已结清的重建残留和空目录。核对实际删除清单并再次干跑。
 
-**遗留清收**。`.git/bbx/jj/` 图登记与 `.git/bbx/jj-locks/` 仅供清收。跨哈希批次 `wt_real` 规范路径须指向同级非软链旧根。大小写别名以规范路径哈希匹配旧根，用 `samefile` 证明 Git 公共目录同节点。无绑定搬迁须核对子树指针、原路径摘要、原仓消失及本仓反向登记。核验根归属、批次、切片、实例、代次、`wt-*` 与 `branch_jj` 的 Git 和 jj 双向指针、`expected_op_id`、终态与处置证明。归属不明、`JJ_OP_CONFLICT`、脏草稿或越界保留整批。各根克隆清空才撤图和空目录，跨两根的同实例共享 `jj/<inst>.json` 至全部批次结清。资源全无只归档，禁删旧根。
+**遗留清收**。`.git/bbx/jj/` 与 `.git/bbx/jj-locks/` 仅供清收。退役草稿按 `retired_workspace` 的原代次、基线与候选核验。跨哈希 `wt_real` 须指向同级非软链旧根。大小写别名按规范路径哈希匹配，`samefile` 证明 Git 公共目录同节点。无绑定搬迁须核对子树指针、原路径摘要、原仓消失及本仓反向登记。核验根、批次、切片、实例、代次、`wt-*` 与 `branch_jj` 的 Git 和 jj 双向指针、`expected_op_id`、终态与处置证明。归属不明、`JJ_OP_CONFLICT`、脏稿或越界保留整批。各根克隆清空才撤图和空目录，同实例共享 `jj/<inst>.json` 至全部结清。资源全无只归档，禁删旧根。
 
 **队长绑定**。按规范主工作树路径和实例 ID 锁定单键，确认联系后原子写入会话与 `primary_key`。历史镜像须证明主键属于本仓封存实例，且 `binding_keys` 同含主键与文件名。持锁复核归属与冷期后删除。
 

@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from unittest.mock import patch
@@ -674,6 +675,68 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.publish("--rollback", stable)
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
+    def test_second_rollback_cannot_dispatch_on_recast_physical_workspace(self):
+        if not (REPO_ROOT / ".git").exists() or not shutil.which("jj"):
+            self.skipTest("Creating a stable physical workspace requires Git history and jj")
+        self.paths(self.home)
+        current = "a" * 40
+        stable, = STABLE_RELEASES
+        build_release_snapshot(REPO_ROOT, self.releases, current)
+        self.publish("--target-sha", current)
+        self.repo = self.tmp / "project"
+        self.init_repo(self.repo)
+        branch = "feat/physical"
+        self.cli("branch", "--branch", branch, "--goal", "Recover", "--gate", "true")
+        self.publish("--rollback", stable)
+        script = """
+from pathlib import Path
+import sys
+from boxes.worktree_occ import WorktreeOccEngine
+from contracts.ports.runner_contract import DeliverableItem, TurnResult
+
+def deliver(request):
+    (Path(request.cwd) / "one").write_text("original")
+    return TurnResult(True, 0, worker_state="completed", deliverables=(DeliverableItem("one", "add"),))
+
+repo, branch = sys.argv[1:]
+engine = WorktreeOccEngine(deliver)
+engine.batch_init(repo, branch=branch, run_id="physical", slices=[
+    dict(slice_id="one", scope={"allowed": ["one"]}, intent="Edit", verify_cmd="true")])
+result = engine.run_slice(repo, "physical", "one")
+assert result["ok"], result
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", script, self.repo, branch],
+                              cwd=self.runtime_dir, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        args = ("physical", "one")
+        before = self.cli("status", "physical")["run"]["slices"]["one"]
+        draft = Path(before["wt_real"]) / "one"
+        self.assertEqual(draft.read_text(), "original")
+        self.publish("--target-sha", current)
+        self.cli("recast", *args)
+        update = dict(scope=dict(allowed=["one"], protected=[]), verify_cmd="false",
+                      edits=[dict(op="create", path="one", new="replacement")])
+        self.cli("update-spec", *args, "--patch", json.dumps(update))
+        failed = self.cli("run", *args, error=True)
+        self.assertTrue(failed["fence_ok"])
+        self.assertFalse(failed["verify"]["ok"])
+        self.assertEqual(failed["dynamic_read_pins"], [])
+        self.publish("--rollback", stable)
+        denied = self.cli("run", *args, error=True)
+        self.assertIn(denied["reason"], ("JJ_FAILED", "WORKER_GIT_DENY"))
+        self.assertFalse(denied["turn"]["started_attempt_ids"])
+        self.assertFalse(denied["attempt_states"])
+        after = self.cli("status", "physical")["run"]["slices"]["one"]
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        self.assertEqual(draft.read_text(), "original")
+        self.publish("--target-sha", current)
+        tip = self.submit_and_wait(branch, "done", "true")["landed_oid"]
+        review_for_merge(self, self.repo, branch, tip)
+        self.local("merge-main", str(self.repo), branch, tip)
+        collected = self.local("gc", str(self.repo), "--apply")
+        self.assertIn(before["wt_real"], collected["removed_clones"], collected)
+        self.assertFalse(draft.parent.exists())
+
     def test_interrupted_context_and_legacy_submission_across_cutover(self):
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("Source export has no Git history")
@@ -746,7 +809,7 @@ ticket, = runtime.occ.submit(
 result = runtime.occ.run_job(repo, lease_id=ticket.lease_id, generation=ticket.generation)
 assert result["ok"], result
 from boxes.worktree_occ import _git
-for name in ("staged", "pending", "recasting", "rebasing"):
+for name in ("staged", "pending", "recasting", "rebasing", "reverified"):
     run = runtime.occ.batch_init(repo, branch=branch, run_id=name, slices=[
         dict(slice_id="old", scope={"allowed": [name]}, intent="Edit", verify_cmd="true")])["run"]
     if name == "recasting":
@@ -766,8 +829,12 @@ for name in ("staged", "pending", "recasting", "rebasing"):
                 raise KeyboardInterrupt
         with patch.object(_git, "publish_ref", interrupt):
             try:
-                result = runtime.occ.run_slice(repo, name, "old", auto_stage=True)
-                assert result["staged"], result
+                result = runtime.occ.run_slice(repo, name, "old", auto_stage=name != "reverified")
+                if name == "reverified":
+                    checked = runtime.occ.reverify_slice(repo, name, "old")
+                    assert checked["ok"] and "runner_authority" not in checked, checked
+                else:
+                    assert result["staged"], result
             except KeyboardInterrupt:
                 assert runtime.occ.status(repo, name)["run"]["slices"]["old"]["pending_stage"]
         if name == "rebasing":
@@ -803,6 +870,13 @@ print(ticket.lease_id)
         self.cli("run", legacy["run_id"], "old", "--auto-stage")
         self.cli("land-batch", legacy["run_id"], "--handoff")
         self.assertEqual(target.read_text(), "rebuilt")
+        patch_spec = dict(scope=dict(allowed=["reverified"], protected=[]),
+                          edits=[dict(op="create", path="reverified", new="fresh")])
+        self.cli("update-spec", "reverified", "old", "--patch", json.dumps(patch_spec))
+        self.publish("--rollback", stable, pending=True)
+        self.cli("run", "reverified", "old", "--auto-stage")
+        self.cli("land-batch", "reverified")
+        self.assertEqual((target.parent / "reverified").read_text(), "fresh")
         for name in ("staged", "pending", "recasting", "rebasing", "unready"):
             with self.subTest(name=name):
                 before = self.cli("status", name)["run"]["slices"]["old"]

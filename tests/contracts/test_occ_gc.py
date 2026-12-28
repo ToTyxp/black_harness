@@ -311,6 +311,32 @@ class OccGcExam(OccTestBase):
         (worker / "base.txt").write_text("draft\n")
         self.assertFalse(_legacy_jj_gc.reclaimable(self.repo, worker, item))
 
+    def test_recast_keeps_the_original_draft_identity_and_content_for_gc(self):
+        self.init(self.engine, "one")
+        result = self.engine.run_slice(self.repo, "batch", "one")
+        state = self.repo_state
+        run = state.run("batch")
+        item = run["slices"]["one"]
+        item.update(workspace_generation=1, generation=2, workspace_timing={})
+        state.save_run(run)
+        name = _legacy_jj_gc.workspace_name(run, item)
+        worker = Path(item["wt_real"])
+        command(self.repo, "clone", "--quiet", "--no-local", str(self.repo), str(worker))
+        draft = worker / "src/one.txt"
+        draft.write_bytes(_git.output(self.repo, "show", result["head_sha"] + ":src/one.txt"))
+        for _ in range(2):
+            self.engine.recast_slice(self.repo, "batch", "one")
+            item = state.run("batch")["slices"]["one"]
+            self.assertIsNone(item["workspace_generation"])
+            self.assertEqual(_legacy_jj_gc.workspace_name(run, item), name)
+            self.assertTrue(_legacy_jj_gc.reclaimable(self.repo, worker, item))
+        draft.unlink()
+        self.assertFalse(_legacy_jj_gc.reclaimable(self.repo, worker, item))
+        item["retired_workspace"]["generation"] = item["generation"] + 1
+        with self.assertRaises(BbxError) as invalid:
+            _legacy_jj_gc.workspace_name(run, item)
+        self.assertEqual(invalid.exception.code, "WORKER_GIT_DENY")
+
     def test_legacy_gc_checks_binding_operation_and_entire_batch_before_removal(self):
         legacy = self.repo_state.workspace_root
         state_root = self.repo_state.root

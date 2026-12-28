@@ -16,7 +16,7 @@ from contracts.primitives.path_rules import Scope, compile_scope, write_scopes_o
 from vocab import LEASES_SUBDIR, MERGES_SUBDIR, BbxError, parse_run_id, parse_slice_id, short_branch_name
 
 from . import _candidate_tree as candidate, _locators, _records, _state
-from ._snapshots import merge_receipts
+from ._snapshots import merge_receipts, reset_instances
 
 
 def _digest_value(value):
@@ -94,8 +94,16 @@ def update_spec(config, state, run, item, value):
         # The stable verifier can reuse a HEAD or recover an interrupted export
         # without checking the frozen edits. Fence those OIDs before the rename.
         for attempt in item["rounds"]:
-            if attempt.get("pinned_oid") and publication_pending(run, item, attempt):
-                _locators.track(config, state, run, item, attempt)
+            if not attempt.get("pinned_oid") or not publication_pending(run, item, attempt):
+                continue
+            if (attempt["dispatch_kind"] == "reverify" and "runner_authority" not in attempt
+                    and "dynamic_read_pins" not in attempt):
+                # Stable reverify has no dispatch. Its exporter owns this same HEAD.
+                owner = candidate.legacy_exporter(item, attempt)
+                if not owner or attempt["state"] != "finished" or not publication_pending(run, item, owner):
+                    raise BbxError("spec", "CANDIDATE_REBUILD_REQUIRED", "Run bbx recast before changing edits")
+                continue
+            _locators.track(config, state, run, item, attempt)
     save_run(state, run)
 
 
@@ -104,9 +112,18 @@ def _retired_instance(state, run):
     if snapshot is not None:
         return (snapshot.record["instance_id"] != run["instance_id"] or snapshot.record.get("merged_verified_sha")
                 or snapshot.lease and snapshot.lease.state != "ACTIVE")
-    # Cleanup removes the snapshot. The receipt seals the instance, even for runs outside run_ids.
-    return any(receipt.instance_id == run["instance_id"]
-               for _, receipt in merge_receipts(state.subdir(MERGES_SUBDIR), run["target_ref"]))
+    # Cleanup removes the snapshot. Reset history is authoritative only alongside
+    # the permanent receipt of the exact successor that published it.
+    for path, receipt in merge_receipts(state.subdir(MERGES_SUBDIR), run["target_ref"]):
+        if receipt.instance_id == run["instance_id"]:
+            return True
+        history = _state.read_json(path.with_suffix(".history"))
+        if (history and history.get("target_ref") == receipt.target_ref
+                and history.get("instance_id") == receipt.instance_id
+                and history.get("verified_sha") == receipt.verified_sha
+                and run["instance_id"] in reset_instances(history)):
+            return True
+    return False
 
 
 def rollback_attempt(config, state, locator):
@@ -276,11 +293,17 @@ def prepare_manual(run, item):
         if not row or row["state"] != "ESCALATED":
             raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])
         require_owner(run, item, row["lease_id"], "ESCALATED")
-        item["workspace_generation"] = item["generation"]
         item["recovery"] = item.pop("lease")
         del item["reservation"], item["preflight_reserved"], item["reserved_effort"]
     elif (row and row["state"] in OPEN_LEASE_STATES) or ("request" in run and "recovery" not in item):
         raise BbxError("lease", "LEASE_REQUIRED", run["run_id"])
+    # The stable dispatcher uses workspace_generation even after the lease advances.
+    # Freeze the original checkout for GC only, before any pure Git HEAD change.
+    generation = item.get("workspace_generation", item["generation"])
+    physical = "workspace_timing" in item or not item["ready"] or "workspace_generation" in item
+    if physical and generation is not None:
+        item["retired_workspace"] = dict(generation=generation, base_sha=item["base_sha"], head_sha=item["head_sha"])
+        item["workspace_generation"] = None
 
 
 def require_manual_publication(run):

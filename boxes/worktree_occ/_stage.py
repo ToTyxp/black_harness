@@ -68,8 +68,7 @@ def recast_source(repo, run, item):
         candidate.audit(repo, run, item, replacement)
     if "dynamic_read_pins" not in attempt:
         candidate.check_origin(repo, run, item, attempt)
-        owner = candidate.exporter(item, attempt)
-        if "dynamic_read_pins" in owner or "candidate_delta" in owner or "candidate_delta" in attempt:
+        if candidate.legacy_exporter(item, attempt) is None:
             raise BbxError("recast", "STAGED_CHAIN_MISMATCH", sid)
     else:
         candidate.audit(repo, run, item, attempt)

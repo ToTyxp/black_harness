@@ -234,17 +234,32 @@ def stored_contract(contract):
     return record
 
 
-def _instance_times(state, snapshot):
+def reset_instances(record):
+    if "reset_instances" not in record:
+        return ()
+    identities = record["reset_instances"]
+    if (not isinstance(identities, list) or not all(isinstance(key, str) and key for key in identities)
+            or record["instance_id"] in identities or len(set(identities)) != len(identities)):
+        raise BbxError("state", "BAD_BRANCH_SNAPSHOT", record["instance_id"])
+    return tuple(identities)
+
+
+def _instance_history(state, snapshot, *, replaces=None):
     previous = read_json(_instance_path(state, snapshot.target_ref))
-    if previous and previous["instance_id"] == snapshot.instance_id:
+    if replaces is not None and (not previous or previous["instance_id"] != replaces
+                                 or previous["target_ref"] != snapshot.target_ref):
+        raise BbxError("child", "BRANCH_INSTANCE_MISMATCH", snapshot.target_ref)
+    if previous and previous["instance_id"] == (replaces or snapshot.instance_id):
         gate = previous.get("gate_evidence")
-        if isinstance(gate, dict) and gate.get("instance_id") == snapshot.instance_id:
-            return {key: gate[key] for key in ("created_at", "ended_at", "review_times") if key in gate}
-        return {}
+        if not isinstance(gate, dict) or gate.get("instance_id") != previous["instance_id"]:
+            gate = {}
+        if replaces is not None:
+            return {"created_at": _records.utc_now(), "reset_instances": [*reset_instances(gate), replaces]}
+        return {key: gate[key] for key in ("created_at", "ended_at", "review_times", "reset_instances") if key in gate}
     return {"created_at": _records.utc_now()}
 
 
-def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None):
+def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None, replaces=None):
     record = asdict(snapshot)
     record["contract"] = stored_contract(snapshot.contract)
     gate_sha = record.pop("gate_verified_sha")
@@ -254,7 +269,7 @@ def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=No
         "verified_sha": gate_sha, "contract_version": gate_version,
     } if gate_sha else {}
     # Keep the fixed snapshot and review row shapes readable across rollback.
-    times = _instance_times(state, snapshot)
+    times = _instance_history(state, snapshot, replaces=replaces)
     if review_started_at is not None:
         times.setdefault("review_times", {})[snapshot.reviews[-1].out_path] = {
             "started_at": review_started_at, "ended_at": _records.utc_now(),

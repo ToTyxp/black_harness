@@ -1,6 +1,7 @@
 """Bounded, one-based context from a frozen base and explicit objective documents."""
 
 import ast
+from io import StringIO
 from pathlib import Path
 import re
 
@@ -30,7 +31,7 @@ def text_blob(repo, entry):
     return None
 
 
-def _symbols(path, text):
+def _symbols(path, text, lines):
     if path.endswith(".py"):
         try:
             tree = ast.parse(text)
@@ -41,14 +42,15 @@ def _symbols(path, text):
                     for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
     symbol = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:class|def|function|fn|func|interface|struct)\s+(\w+)")
     return [dict(name=match[1], start_line=i, end_line=i)
-            for i, line in enumerate(text.splitlines(), 1) if (match := symbol.match(line))]
+            for i, line in enumerate(lines, 1) if (match := symbol.match(line))]
 
 
 def _block(ref, text, inline=True):
-    lines = text.splitlines(keepends=True)
+    # Python source lines end at LF, CRLF or CR. Preserve the original terminators.
+    lines = StringIO(text, newline="").readlines()
     block = dict(path=ref.path, size=len(text.encode()), line_count=len(lines))
     if not inline:
-        return dict(block, symbols=_symbols(ref.path, text))
+        return dict(block, symbols=_symbols(ref.path, text, lines))
     if not lines and ref.start_line is None:
         return dict(block, text="")
     start, end = ref.start_line or 1, ref.end_line or len(lines)

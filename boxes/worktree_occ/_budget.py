@@ -38,11 +38,16 @@ def check_remaining(run, item, *, deterministic=False):
         raise BbxError("budget", "BUDGET_ATTEMPTS_EXHAUSTED")
 
 
-def envelope(run, item, model, effort, requested, contract, *, deterministic=False):
+def check_frozen(run, contract):
     limits = run["branch_contract"]
     for key in ("frozen_model", "max_effort", "max_attempts", "max_parallel", "deadline_ts"):
         if limits[key] != getattr(contract, key):
             raise BbxError("budget", "BRANCH_BUDGET_CHANGED", run["target_ref"])
+    return limits
+
+
+def envelope(run, item, model, effort, requested, contract, *, deterministic=False):
+    limits = check_frozen(run, contract)
     frozen = limits["frozen_model"]
     cap = limits["max_effort"] or AUTO_ESCALATE_MAX_EFFORT
     deadline = limits["deadline_ts"]

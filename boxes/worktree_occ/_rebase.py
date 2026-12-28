@@ -50,6 +50,7 @@ def require_unreplayable(repo, run, item, attempt, snapshot):
                                               rebase_manifest=manifest)
             _stage.check_protection(repo, sid, target, tree, protect)
             if conflicts:
+                _budget.check_frozen(run, snapshot.contract)
                 _budget.check_remaining(run, item)
     except BbxError as exc:
         if (exc.phase, exc.code) not in {
@@ -57,7 +58,7 @@ def require_unreplayable(repo, run, item, attempt, snapshot):
             ("audit", "UNSAFE_TREE"),
             ("land", "EMPTY_DELTA"), ("land", "GIT_FENCE_DENY"), ("rebase", "REBASE_NON_TEXT_CONFLICT"),
             ("context", "CONTEXT_ROUNDS_EXCEEDED"), ("budget", "BUDGET_ATTEMPTS_EXHAUSTED"),
-            ("budget", "BUDGET_DEADLINE_EXCEEDED"),
+            ("budget", "BUDGET_DEADLINE_EXCEEDED"), ("budget", "BRANCH_BUDGET_CHANGED"),
         }:
             raise
         return {"target_tip": target, **exc.to_payload()}
@@ -106,7 +107,6 @@ def prepare(repo, run, item):
         staged = _stage.checked_stage(repo, run, item)
         item["pending_rebase"] = dict(old_base_sha=base, old_head_sha=source, target_tip=target,
                                       old_staged_oid=staged, archive=None)
-        item.setdefault("workspace_generation", item["generation"])
         item["generation"] += 1
     return _replay(repo, run, item, target, base, source)
 

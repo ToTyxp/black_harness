@@ -87,7 +87,6 @@ def recast(repo, state, run, sid, reason, fence):
     previous = latest(item)
     if previous and previous["state"] == "started":
         previous.update(state="finished", ok=False, reason="SLICE_RECAST")
-    item.setdefault("workspace_generation", item["generation"])
     item.update(pending_recast=None, pending_rebase=None, head_sha=slice_base(run, item), session_id=None,
                 generation=item["generation"] + 1,
                 recast_after_round_id=previous["round_id"] if previous else None)

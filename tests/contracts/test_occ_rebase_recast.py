@@ -134,6 +134,39 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(reset["replay_failure"]["code"], expired.exception.code)
         engine.settle_context_leases(self.unexpected_worker)
 
+    def test_changed_frozen_budget_permits_withdrawal_only_on_text_conflict(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=2))
+        run = self.init(engine, "one")
+        first = self.run_and_stage(engine, "one")
+        self.assertTrue(first["dynamic_read_pins"])
+        engine.branch_configure(self.repo, "delivery", BranchContract(max_attempts=3))
+        with self.assertRaises(BbxError) as denied:
+            engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(denied.exception.code, "SLICE_ALREADY_STAGED")
+        child = Path(run["child_wt"])
+        (child / "src/one.txt").write_text("other\n")
+        command(child, "add", "src/one.txt")
+        command(child, "commit", "-m", "Conflict")
+        before = self.repo_state.run("batch")["slices"]["one"]
+        with self.assertRaises(BbxError) as conflict:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(conflict.exception.code, "BATCH_CONFLICT")
+        with self.assertRaises(BbxError) as changed:
+            engine.run_slice(self.repo, "batch", "one", rebase_target=True)
+        self.assertEqual(changed.exception.code, "BRANCH_BUDGET_CHANGED")
+        with self.assertRaises(BbxError) as pending:
+            engine.settle_context_leases(self.unexpected_worker)
+        self.assertEqual(pending.exception.code, "CONTEXT_LEASE_PENDING")
+        result = engine.recast_slice(self.repo, "batch", "one")
+        self.assertEqual(result["replay_failure"]["code"], changed.exception.code)
+        self.assertEqual(result["replay_failure"]["target_tip"], _git.head(child))
+        self.assertIsNone(_git.ref_oid(self.repo, first["staged_ref"]))
+        after = self.repo_state.run("batch")["slices"]["one"]
+        self.assertEqual(after["rounds"], before["rounds"])
+        self.assertEqual(after["attempts_used"], before["attempts_used"])
+        engine.settle_context_leases(self.unexpected_worker)
+
     def test_rebase_recovers_persisted_mixed_resolution_without_redispatch(self):
         worker = Mock(side_effect=[
             TurnResult(True, 0, worker_state="completed", edits=(

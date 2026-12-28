@@ -92,7 +92,10 @@ def branch_configure(repo, state, target, contract, *, reset, base_specified, co
             raise BbxError("child", "OPEN_LEASES", target)
         _, _, _, snapshot = child(repo, state, target, initial_contract=contract, coordinator=coordinator)
         if reset:
-            snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=contract, coordinator=coordinator)
+            replacement = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=contract,
+                                                 coordinator=coordinator)
+            save_branch_snapshot(state, replacement, replaces=snapshot.instance_id)
+            return replacement
         elif contract == snapshot.contract:
             return snapshot
         else:

@@ -17,6 +17,41 @@ from vocab import BbxError
 
 
 class OccMergeCleanupExam(OccTestBase):
+    def test_repeated_resets_retain_proof_through_move_and_cleanup_before_first_rollback(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        parent = self.root / "project"
+        parent.mkdir()
+        self.repo = self.repo.rename(parent / "repo")
+        retired = []
+        for rid in ("first", "second"):
+            run = self.init(engine, rid, run_id=rid)
+            retired.append(run["instance_id"])
+            self.assertTrue(self.run_and_stage(engine, rid, run_id=rid)["dynamic_read_pins"])
+            engine.branch_configure(self.repo, "delivery", BranchContract(goal="New"), reset=True)
+        self.repo = parent.rename(self.root / "moved") / "repo"
+        self.init(engine, "new")
+        self.run_and_stage(engine, "new")
+        verified = engine.land_batch(self.repo, "batch")["landed_oid"]
+        self.approve_delivery(engine)
+        receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        self.assertIsNone(_snapshots.load_branch_snapshot(self.repo_state, receipt.target_ref))
+        history = self.merge_history(receipt)
+        self.assertEqual(history["reset_instances"], retired)
+        locators = list((engine._config_dir / "context-leases").glob("*.json"))
+        self.assertEqual(len(locators), 2)
+        self.assertTrue(all(json.loads(path.read_bytes())["repo"] == str(self.repo) for path in locators))
+        path = Path(receipt.merge_record).with_suffix(".history")
+        for invalid in (dict(instance_id=retired[0]), dict(verified_sha=self.base), dict(target_ref="refs/heads/other"),
+                        dict(reset_instances=[])):
+            write_json(path, {**history, **invalid})
+            with self.assertRaises(BbxError) as pending:
+                engine.settle_context_leases(self.unexpected_worker)
+            self.assertEqual(pending.exception.code, "CONTEXT_LEASE_PENDING")
+            self.assertTrue(all(locator.exists() for locator in locators))
+        write_json(path, history)
+        engine.settle_context_leases(self.unexpected_worker)
+        self.assertFalse(any(locator.exists() for locator in locators))
+
     def test_only_matching_permanent_receipt_retires_unlanded_candidate_after_cleanup(self):
         engine = WorktreeOccEngine(self.edit_worker)
         ticket, = engine.submit(self.repo, branch="delivery", request_id="failed", slices=[

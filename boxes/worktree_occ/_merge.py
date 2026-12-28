@@ -15,7 +15,7 @@ from vocab import MERGES_SUBDIR, HEADS_PREFIX, BbxError, parse_commit_oid, parse
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
 from ._snapshots import (
-    _clean_child_checkout, _instance_times, _read_merge, child_path, load_branch_snapshot,
+    _clean_child_checkout, _instance_history, _read_merge, child_path, load_branch_snapshot,
     merge_receipts, qualified_merge_key, read_pins, registered_child, save_branch_snapshot,
 )
 from ._journals import (
@@ -424,13 +424,15 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
     record = {"target_ref": target, "instance_id": identity, "main_before": current,
               "main_after": after, "verified_sha": verified, "run_ids": sorted(dispositions),
               "slice_dispositions": dispositions, "dest_ref": dest_ref}
-    times = _instance_times(state, snapshot)
+    times = _instance_history(state, snapshot)
     history = {
         "target_ref": target, "instance_id": identity, "verified_sha": verified,
         "child_wt": str(child_path(state, target)), "created_at": times.get("created_at"),
         "base_ref": snapshot.contract.base_ref, "delegation_id": snapshot.contract.delegation_id,
         "merged_at": _records.utc_now(),
     }
+    if "reset_instances" in times:
+        history["reset_instances"] = times["reset_instances"]
     if subbranch:
         evidence = asdict(row)
         for field in ("changed_files", "merge_parents"):

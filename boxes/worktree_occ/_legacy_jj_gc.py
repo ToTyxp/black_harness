@@ -8,7 +8,7 @@ import subprocess
 
 from contracts.primitives.atomic_io import rmtree_owned
 from contracts.primitives.runtime_env import resolve_canonical_path
-from vocab import JJ_SUBDIR, BbxError
+from vocab import JJ_SUBDIR, BbxError, parse_commit_oid
 
 from . import _git as g
 from ._candidate_tree import temporary_index
@@ -26,9 +26,24 @@ def _jj(cwd, *args):
     return os.fsdecode(result.stdout).strip()
 
 
+def _draft(item):
+    """Only the original checkout can authorize collection after a virtual rebuild."""
+    if "retired_workspace" not in item:
+        return item
+    draft = item["retired_workspace"]
+    if (not isinstance(draft, dict) or draft.keys() != {"generation", "base_sha", "head_sha"}
+            or type(draft["generation"]) is not int
+            or not 1 <= draft["generation"] <= item["generation"]
+            or "workspace_generation" not in item or item["workspace_generation"] is not None):
+        raise BbxError("gc", "WORKER_GIT_DENY", item["slice_id"])
+    for field in ("base_sha", "head_sha"):
+        parse_commit_oid(draft[field], phase="gc")
+    return draft
+
+
 def physical_workspace_generation(item):
-    """Manual recovery retains the workspace even when the lease generation advances."""
-    return item.get("workspace_generation", item["generation"])
+    draft = _draft(item)
+    return draft.get("workspace_generation", draft["generation"])
 
 
 def workspace_name(run, item):
@@ -158,6 +173,7 @@ def verify_operation(state, run, fence, primary_graph):
 
 def reclaimable(repo, worker, item):
     """Only collect drafts whose files still match the frozen candidate."""
+    item = _draft(item)
     if g.head(worker) != item["base_sha"] or g.git(worker, "diff", "--quiet", "--cached", check=False).returncode:
         return False
     tip = item["head_sha"]

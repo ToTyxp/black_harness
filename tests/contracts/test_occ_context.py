@@ -1,6 +1,7 @@
 """Frozen context, read-set isolation and per-turn lease authority."""
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import stat
 from unittest.mock import patch
@@ -83,6 +84,22 @@ class ContextExam(LeaseKernelBase):
         self.assertEqual({item["kind"] for item in payload["omitted_non_text"]}, {"binary", "symlink"})
         commit_paths(self.child, "Drift", "src/code.py")
         self.assertEqual(self.wait(ticket.lease_id)["reason"], "API_PIN_DRIFT")
+
+    def test_outline_and_reads_share_python_source_lines(self):
+        policy = get_worker_context_policy()
+        source = "# header\fwith\u2028separators\r\ndef example():\r    return 1\n"
+        (self.child / "src/code.py").write_bytes(source.encode())
+        commit_paths(self.child, "Sources", "src/code.py")
+        attempt = dict(base_sha=_git.head(self.child), dynamic_read_pins=[],
+                       spec=dict(context_refs=["src/*.py", "src/code.py:2-3"]))
+        initial = _context_pack.initial(self.repo, self.repo_state, dict(child_wt=str(self.child)), attempt, policy)
+        outline, inline = initial["context"]
+        self.assertEqual(outline["line_count"], 3)
+        self.assertEqual(outline["symbols"], [dict(name="example", start_line=2, end_line=3)])
+        self.assertEqual(inline["text"], "2: def example():\r3:     return 1\n")
+        read = ContextRead("src/code.py", 2, 3)
+        reply = _context_pack.supplement(self.repo, attempt, (read,), policy, 1, 0, {})
+        self.assertEqual(json.loads(reply)["context"], [inline])
 
     def test_exact_context_reads_use_batched_literal_paths(self):
         policy = get_worker_context_policy()

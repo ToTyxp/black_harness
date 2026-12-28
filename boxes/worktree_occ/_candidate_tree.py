@@ -188,6 +188,14 @@ def exporter(item, attempt):
     return original
 
 
+def legacy_exporter(item, attempt):
+    """A stable export and its reuse must both predate pins and audited deltas."""
+    original = exporter(item, attempt)
+    if any("dynamic_read_pins" in row or "candidate_delta" in row for row in (original, attempt)):
+        return None
+    return original
+
+
 def edits_changed(frozen, current):
     return frozen.get("edits") != current.get("edits")
 
