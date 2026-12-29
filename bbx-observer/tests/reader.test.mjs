@@ -42,9 +42,10 @@ function mockEndpoint(t, dir) {
 }
 
 test('private socket receives only status, rejects malformed and oversized responses', async () => {
-  const live = { role: 'worker', is_write: true, branch: 'feat/ui', slice_id: 's', repo_name: 'repo' };
-  const pool = { running: true, max_active_turns: 16, max_active_write_turns: 12, active_write_turns: 1,
-    active_read_turns: 0, queued_write_turns: 2, queued_read_turns: 3 };
+  const live = { role: 'worker', branch: 'feat/ui', slice_id: 's', repo_name: 'repo' };
+  const common = { running: true, max_active_turns: 16, active_read_turns: 0, queued_read_turns: 3 };
+  const pool = { ...common, max_active_worker_turns: 12, active_worker_turns: 1, queued_worker_turns: 2 };
+  const legacy = { ...common, max_active_write_turns: 12, active_write_turns: 1, queued_write_turns: 2 };
   function query(reply) {
     const socket = new Duplex({
       read() {},
@@ -59,9 +60,20 @@ test('private socket receives only status, rejects malformed and oversized respo
     return requestStatus(socket, 'private');
   }
   for (const sandbox of ['readonly', 'worktree']) {
-    const status = { ...pool, live_turns: [{ ...live, sandbox }] };
-    assert.deepEqual(await query(JSON.stringify({ ...status, token: 'private' })), status);
+    const status = { ...pool, live_turns: [{ ...live, sandbox, is_worker: true }] };
+    const rollback = { ...legacy, live_turns: [{ ...live, sandbox, is_write: true }] };
+    for (const input of [status, rollback]) {
+      assert.deepEqual(await query(JSON.stringify({ ...input, token: 'private' })), status);
+    }
   }
+  const current = { ...common, max_active_worker_turns: 8, active_worker_turns: 0, queued_worker_turns: 0,
+    live_turns: [{ role: 'exec', is_worker: false }] };
+  const mixed = { ...legacy, ...current, live_turns: [{ ...current.live_turns[0], is_write: true }] };
+  assert.deepEqual(await query(JSON.stringify(mixed)), current);
+  for (const invalid of [{ max_active_worker_turns: 0 }, { active_worker_turns: null }, { queued_worker_turns: -1 }]) {
+    await assert.rejects(query(JSON.stringify({ ...mixed, ...invalid })));
+  }
+  await assert.rejects(query(JSON.stringify({ ...legacy, active_write_turns: '1', live_turns: [] })));
   for (const reply of ['{"running":true,"running":false}', '{"running":true,"n":1e400}', '{}', 'x'.repeat(1024 * 1024)]) {
     await assert.rejects(query(reply));
   }
@@ -76,8 +88,8 @@ test('live detail checks the current pool session and exact repo or derived chil
   const endpoint = mockEndpoint(t, dir);
   save(join(dir, 'pool.sock'), '');
   save(join(dir, 'pool-observer.json'), { socket_path: endpoint, token: 'private' });
-  const pool = { running: true, max_active_turns: 16, max_active_write_turns: 12, active_write_turns: 0,
-    active_read_turns: 3, queued_write_turns: 0, queued_read_turns: 0, live_turns: [
+  const pool = { running: true, max_active_turns: 16, max_active_worker_turns: 12, active_worker_turns: 0,
+    active_read_turns: 3, queued_worker_turns: 0, queued_read_turns: 0, live_turns: [
       { role: 'exec', repo, repo_name: 'repo', session_id: 'first' },
       { role: 'review', repo: child, session_id: 'reviewing' },
       { role: 'exec', repo: other, repo_name: 'repo', session_id: 'foreign' },

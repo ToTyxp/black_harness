@@ -327,7 +327,7 @@ test('only the UNKNOWN run and slice stay open after a lost reply until a proven
   assert.equal(stopped.workers[0].end, now - 3 * MIN);
 });
 
-test('a completed write never borrows the batch update as its end time', () => {
+test('a completed worker never borrows the batch update as its end time', () => {
   const data = snapshot({ runs: [{ ...run, slices: [{ slice_id: 's', started_at: iso(40), exit_code: 0 }] }] });
   const [lead] = sessions([data], null, now, now).repos[0].leads;
   assert.equal(lead.live, false);
@@ -364,13 +364,13 @@ test('live reads require a unique exact checkout path across repositories', () =
   assert.equal(turnRepository([a, b], { ...turn, repo: '/external/topic', workspace: '/other' }), null);
 });
 
-test('live writes join by exact lease generation or run and slice, keeping ambiguous turns separate', () => {
+test('live workers join by exact lease generation or run and slice, keeping ambiguous turns separate', () => {
   const lease = { branch: 'feat/ui', lease_id: 'L', generation: 2, run_id: 'batch', slice_id: 's', state: 'ACTIVE' };
   const active = { ...run, slices: [{ slice_id: 's', round: 1 }] };
   const other = { ...active, run_id: 'second', target_ref: 'feat/other', instance_ref: 'other' };
   const data = snapshot({ runs: [other, active], leases: [lease], branches: [branch,
     { ...branch, branch: other.target_ref, instance_ref: other.instance_ref, child_wt: '/wt/other' }] });
-  const live = { role: 'worker', lease_id: 'L', generation: 2, elapsed_sec: 30 };
+  const live = { is_worker: true, sandbox: 'readonly', lease_id: 'L', generation: 2, elapsed_sec: 30 };
   const second = { role: 'worker', repo: '/src', slice_id: 's', run_id: 'second' };
   const list = (...live_turns) => sessions([data], { live_turns }, now, now).repos[0].leads;
   const leads = list(live, second);
@@ -384,9 +384,9 @@ test('live writes join by exact lease generation or run and slice, keeping ambig
   }
 });
 
-test('a completed write supersedes only fully covered pool samples with matching identity', () => {
+test('a completed worker supersedes only fully covered pool samples with matching identity', () => {
   const slice = { ...run.slices[0], session_id: 'session', exit_code: 0 };
-  const turn = { role: 'worker', is_write: true, repo: '/src', branch: branch.branch,
+  const turn = { role: 'worker', is_worker: true, repo: '/src', branch: branch.branch,
     lease_id: 'L', generation: 1, session_id: slice.session_id, slice_id: slice.slice_id, elapsed_sec: 600 };
   const lease = { lease_id: 'L', generation: 1, run_id: run.run_id, slice_id: slice.slice_id,
     branch: branch.branch, state: 'ACTIVE' };

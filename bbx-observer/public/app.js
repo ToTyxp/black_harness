@@ -7,7 +7,7 @@ const escape = value => String(value ?? '—').replaceAll('&', '&amp;').replaceA
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 const fmt = t => t == null ? '—' : new Date(t).toTimeString().slice(0, 5);
 const span = item => fmt(item.start) + '–' + (item.end == null && item.start != null ? '现在' : fmt(item.end));
-const kinds = { write: '写工兵', read: '读工兵', review: '审查' };
+const kinds = { write: '工兵', read: '读工兵', review: '审查' };
 const dot = cls => `<i class="dot ${cls}"></i>`;
 const pill = html => `<span class="pill">${html}</span>`;
 const stat = (name, value) => `<div><small>${name}</small>${escape(value)}</div>`;
@@ -45,16 +45,16 @@ function header() {
     } else {
       const reviews = pool.live_turns.filter(t => t.role === 'review').length;
       const threads = pool.live_turns.filter(t => t.role === 'exec').reduce((n, t) => n + (t.subagent_spawns ?? 0), 0);
-      const readSlots = pool.active_read_turns ?? (pool.active_turns != null && pool.active_write_turns != null
-        ? pool.active_turns - pool.active_write_turns : null);
+      const workers = pool.active_worker_turns;
+      const readSlots = pool.active_read_turns ?? (pool.active_turns != null && workers != null ? pool.active_turns - workers : null);
       const reads = readSlots == null ? null : Math.max(0, readSlots - reviews);
-      const occupied = pool.active_read_turns != null && pool.active_write_turns != null
-        ? pool.active_read_turns + pool.active_write_turns : pool.active_turns;
+      const occupied = pool.active_read_turns != null && workers != null
+        ? pool.active_read_turns + workers : pool.active_turns;
       items.push(dot(running ? 'running' : 'sub') + '热池' + (pool.stopping ? '停止中' : '运行中'),
-        `写工兵 <strong>${pool.active_write_turns ?? '—'}</strong> / ${pool.max_active_write_turns ?? '—'}`,
+        `工兵槽 <strong>${workers ?? '—'}</strong> / ${pool.max_active_worker_turns ?? '—'}`,
         `读工兵 <strong>${reads ?? '—'}</strong> · ${threads} 子线程`, `审查 <strong>${reviews}</strong>`,
         `总占 <strong>${occupied ?? '—'}</strong> / ${pool.max_active_turns ?? '—'}`,
-        `排队 · 写 ${pool.queued_write_turns ?? '—'} / 读 ${pool.queued_read_turns ?? '—'}`);
+        `排队 · 工兵 ${pool.queued_worker_turns ?? '—'} / 读 ${pool.queued_read_turns ?? '—'}`);
     }
   } else items.push(poolFrame.error ? '热池不可用' : '正在读取热池…');
   byId('pool').innerHTML = items.map(pill).join('') +
@@ -98,7 +98,7 @@ function leadBrief(lead, { includeState = true, includeGoal = true } = {}) {
   if (lead.runs.length) parts.push(lead.runs.length + ' 波');
   const counts = Object.keys(kinds).map(k => {
     const n = lead.workers.filter(w => w.kind === k).length;
-    return n ? n + ' ' + kinds[k][0] : '';
+    return n ? n + ' ' + kinds[k] : '';
   }).filter(Boolean).join(' · ');
   if (counts) parts.push(counts);
   else if (!includeState && !lead.runs.length) parts.push('0 工兵');

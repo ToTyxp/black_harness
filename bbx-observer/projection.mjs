@@ -252,7 +252,23 @@ const ObserverLedgerSnapshot = record({
   read_turns: statusRows(ObserverReadTurn),
 });
 
-const LiveTurnPublic = record({
+// Rollback pools use write keys. Only an absent worker key permits reading its legacy value.
+function poolRecord(schema, legacyKeys) {
+  const project = record(schema);
+  const aliases = Object.entries(legacyKeys);
+  return input => {
+    if (input == null) return undefined;
+    let source = input;
+    for (const [key, legacy] of aliases) {
+      if (Object.hasOwn(input, key) || !Object.hasOwn(input, legacy)) continue;
+      if (source === input) source = { ...input };
+      source[key] = input[legacy];
+    }
+    return project(source);
+  };
+}
+
+const LiveTurnPublic = poolRecord({
   session_id: nullable(identifier),
   turn_id: nullable(identifier),
   step_count: nullable(count),
@@ -262,9 +278,9 @@ const LiveTurnPublic = record({
   subagent_spawns: nullable(count),
   tok_per_sec: nullable(rate),
   role: nullable(oneOf(["exec", "review", "worker"])),
-  // Older pools report worktree. A readonly worker still occupies a write slot.
+  // Sandbox access is independent of worker slot occupancy.
   sandbox: nullable(oneOf(["readonly", "cow", "worktree"])),
-  is_write: nullable(boolean),
+  is_worker: nullable(boolean),
   branch: nullable(branch),
   slice_id: nullable(identifier),
   repo_name: nullable(repoName),
@@ -273,9 +289,9 @@ const LiveTurnPublic = record({
   run_id: nullable(identifier),
   lease_id: nullable(identifier),
   generation: nullable(positiveCount),
-});
+}, { is_worker: 'is_write' });
 
-const PoolLivePublic = record({
+const PoolLivePublic = poolRecord({
   running: boolean,
   stopping: boolean,
   active_turns: count,
@@ -283,11 +299,15 @@ const PoolLivePublic = record({
   recent_tok_per_sec: nullable(rate),
   cache_hit_rate: nullable(ratio),
   max_active_turns: nullable(positiveCount),
-  max_active_write_turns: nullable(positiveCount),
-  active_write_turns: nullable(count),
+  max_active_worker_turns: nullable(positiveCount),
+  active_worker_turns: nullable(count),
   active_read_turns: nullable(count),
-  queued_write_turns: nullable(count),
+  queued_worker_turns: nullable(count),
   queued_read_turns: nullable(count),
+}, {
+  max_active_worker_turns: 'max_active_write_turns',
+  active_worker_turns: 'active_write_turns',
+  queued_worker_turns: 'queued_write_turns',
 });
 
 export { TURN_TIMEOUT_EXIT_CODE, ObserverRun, ObserverMerge, ObserverBranch, ObserverDelegation, ObserverReadTurn, ObserverEvent };
@@ -316,8 +336,8 @@ export function projectObserverStatus(input) {
 export function projectPoolLive(input) {
   const pool = PoolLivePublic(input);
   if (input?.reachable === false) throw new Error('POOL_UNREACHABLE');
-  const counts = ['max_active_turns', 'max_active_write_turns', 'active_write_turns',
-    'active_read_turns', 'queued_write_turns', 'queued_read_turns'];
+  const counts = ['max_active_turns', 'max_active_worker_turns', 'active_worker_turns',
+    'active_read_turns', 'queued_worker_turns', 'queued_read_turns'];
   if (pool?.running === undefined || (pool.running && (!pool.live_turns ||
       counts.some(field => pool[field] == null)))) throw new Error('INVALID_STATUS');
   pool.live_turns = (pool.live_turns ?? []).filter(turn => {

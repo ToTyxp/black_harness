@@ -256,7 +256,7 @@ function group({ ref, status }, turns, at, now) {
     return false;
   }
   for (const turn of turns) {
-    const kind = turn.role === 'review' ? 'review' : turn.is_write || turn.role === 'worker' ? 'write' : 'read';
+    const kind = turn.role === 'review' ? 'review' : turn.is_worker || turn.role === 'worker' ? 'write' : 'read';
     const lease = status.leases?.find(l => matchesLease(l, turn));
     const runId = lease?.run_id ?? turn.run_id;
     const sliceId = lease?.slice_id ?? turn.slice_id;

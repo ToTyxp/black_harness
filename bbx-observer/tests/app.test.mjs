@@ -61,32 +61,36 @@ test('granted read slots include reviews and precede live turn registration', as
     stream.pool({ data: JSON.stringify({ pool: { running: true, live_turns: [], ...pool }, at: Date.now() }) });
     return elements.get('pool').innerHTML;
   }
-  const html = header({ active_turns: 2, active_write_turns: 1, active_read_turns: 3,
-    live_turns: [{ role: 'worker' }, { role: 'review' }] });
+  const html = header({ active_turns: 2, active_worker_turns: 1, max_active_worker_turns: 12, active_read_turns: 3,
+    queued_worker_turns: 2, queued_read_turns: 3, live_turns: [{ role: 'worker' }, { role: 'review' }] });
+  assert.ok(html.includes('工兵槽 <strong>1</strong> / 12'));
+  assert.ok(html.includes('排队 · 工兵 2 / 读 3'));
+  assert.doesNotMatch(html, /写工兵/);
   assert.match(html, /读工兵 <strong>2</);
   assert.match(html, /审查 <strong>1</);
   assert.match(html, /总占 <strong>4</);
-  assert.match(header({ active_turns: 3, active_write_turns: 1, active_read_turns: 0 }), /读工兵 <strong>0</);
-  assert.match(header({ active_turns: 3, active_write_turns: 1 }), /读工兵 <strong>2</);
+  assert.match(header({ active_turns: 3, active_worker_turns: 1, active_read_turns: 0 }), /读工兵 <strong>0</);
+  assert.match(header({ active_turns: 3, active_worker_turns: 1 }), /读工兵 <strong>2</);
+  assert.match(header({ active_worker_turns: 0, max_active_worker_turns: 12 }), /工兵槽 <strong>0</);
   stream.pool({ data: JSON.stringify({ pool: { running: false, stopping: false, live_turns: [] }, at: Date.now() }) });
   assert.match(elements.get('pool').innerHTML, /热池未连接/);
 });
 
-test('worker details report the sandbox independently of the write slot', async t => {
+test('worker details report the sandbox independently of the worker slot', async t => {
   const { elements, stream, listeners } = await mount(t);
   const at = Date.now();
   const ref = { repo: '/src', repo_name: 'src', updated_at: new Date(at).toISOString() };
   const status = { branches: [], merges: [], events: [], runs: [] };
   stream.repos({ data: JSON.stringify({ repos: [{ ref, status }] }) });
   for (const sandbox of ['readonly', 'worktree']) {
-    const turn = { role: 'worker', sandbox, is_write: true, repo: ref.repo, slice_id: 's1', elapsed_sec: 5 };
-    const pool = { running: true, active_write_turns: 1, active_read_turns: 0, live_turns: [turn] };
+    const turn = { role: 'worker', sandbox, is_worker: true, repo: ref.repo, slice_id: 's1', elapsed_sec: 5 };
+    const pool = { running: true, active_worker_turns: 1, active_read_turns: 0, live_turns: [turn] };
     stream.pool({ data: JSON.stringify({ pool, at }) });
     const [, id] = elements.get('timeline').innerHTML.match(/data-select="([^"]+)">\s*<title>s1 ·/);
     const dataset = { select: id.replaceAll('&quot;', '"') };
     listeners.click({ target: { closest: () => ({ dataset }) } });
     const summary = elements.get('summary').innerHTML;
-    assert.match(summary, /类型<\/small>写工兵/);
+    assert.match(summary, /类型<\/small>工兵/);
     assert.ok(summary.includes('沙箱</small>' + sandbox));
   }
 });
