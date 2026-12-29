@@ -624,7 +624,7 @@ print("continued", file=sys.stderr, flush=True)
 class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
-        limits = replace(get_pool_policy(), max_active_turns=2, max_active_write_turns=1)
+        limits = replace(get_pool_policy(), max_active_turns=2, max_active_worker_turns=1)
         with patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits):
             self.pool = Pool(self.root, {}, {}, pid=os.getpid())
         self.pool.app.reader = asyncio.get_running_loop().create_future()
@@ -641,9 +641,9 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(Turn, "_run_with_tiers", execute))
 
-    async def submit(self, name, *, write=True, timeout=5, identity=None):
+    async def submit(self, name, *, worker=True, timeout=5, identity=None):
         cwd = str(self.root)
-        role = "worker" if write else "exec"
+        role = "worker" if worker else "exec"
         request = TurnRequest(cwd, cwd, name, role=role, timeout_sec=timeout)
         if identity:
             request = replace(request, lease_id=identity.lease_id, generation=identity.generation,
@@ -691,7 +691,7 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 policy = sandbox_policy(TurnSandboxRequest(role, sandbox, cwd, cwd, profile_name="bbx_turn_test"))
                 turn = Turn(self.pool.app, {**_request(request), "sandbox_policy": policy.to_dict()}, Mock(), Mock())
                 snapshot = turn.snapshot()
-                self.assertEqual((snapshot["role"], snapshot["sandbox"], snapshot["is_write"]),
+                self.assertEqual((snapshot["role"], snapshot["sandbox"], snapshot["is_worker"]),
                                  (role, sandbox, role == "worker"))
                 self.assertEqual((snapshot["branch"], snapshot["slice_id"], snapshot["repo_name"]),
                                  (branch, slice_id, self.root.name))
@@ -741,11 +741,12 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         rotate = asyncio.create_task(self.pool.supervise())
         await asyncio.wait_for(opening.wait(), 1)
         self.assertEqual(self.pool.phase, "REAPING")
-        later, _ = await self.submit("later", write=False)
+        later, _ = await self.submit("later", worker=False)
         self.assertFalse(queued.done() or later.done())
         release.set()
         await rotate
-        for name, task in (("queued", queued), ("later", later)):
+        # The replacement fills its reserved non-worker slot first.
+        for name, task in (("later", later), ("queued", queued)):
             await self.assert_started(name)
             self.release[name].set()
             result = await asyncio.wait_for(task, 1)
@@ -815,18 +816,73 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 await self.pool.run_turn(dict(identity={}, turn=turn), connection)
                 self.assertEqual(connection.send.await_args.args[0]["reason"], "lease_busy")
 
-    async def test_write_limit_allows_reads_and_total_limit_preserves_fifo(self):
+    async def test_rss_pressure_preserves_progress_and_resumes_on_poll(self):
+        self.pool._limits = replace(self.pool._limits, max_active_turns=3, max_active_worker_turns=2,
+                                    soft_max_rss_mb=1)
+        high = 1024**2 + 1
+        with patch.object(self.pool, "_app_rss_bytes", return_value=high) as rss:
+            self.assertFalse(self.pool.status()["rss_backpressure"])
+            first, _ = await self.submit("first")
+            await self.assert_started("first")
+            second, _ = await self.submit("second")
+            other, _ = await self.submit("other", worker=False)
+            await self.assert_started("other")
+            status = self.pool.status(public=True)
+            self.assertEqual(status["app_rss_bytes"], high)
+            self.assertTrue(status["rss_backpressure"])
+            self.assertEqual((status["active_worker_turns"], status["queued_worker_turns"]), (1, 1))
+            self.assertFalse(second.done())
+            rss.return_value = 1024**2 - 1
+            await self.pool.supervise()
+            await self.assert_started("second")
+            self.assertFalse(self.pool.status()["rss_backpressure"])
+            for name in ("first", "second", "other"):
+                self.release[name].set()
+            await asyncio.gather(first, second, other)
+
+    async def test_sustained_rss_pressure_grants_one_worker_after_last_release(self):
+        self.pool._limits = replace(self.pool._limits, max_active_worker_turns=2)
+        high = self.pool._limits.soft_max_rss_mb * 1024**2 + 1
+        with patch.object(self.pool, "_app_rss_bytes", return_value=high):
+            first, _ = await self.submit("first")
+            await self.assert_started("first")
+            second, _ = await self.submit("second")
+            third, _ = await self.submit("third")
+            self.assertEqual(self.pool.status()["queued_worker_turns"], 2)
+            self.release["first"].set()
+            await self.assert_started("second")
+            self.assertEqual(self.pool.status()["queued_worker_turns"], 1)
+            self.release["second"].set()
+            await self.assert_started("third")
+            self.release["third"].set()
+            await asyncio.gather(first, second, third)
+
+    def test_pool_rss_counts_distinct_processes_and_reports_missing_samples(self):
+        with patch("boxes.codex_runner._admission._rss_bytes", return_value=123) as sample:
+            self.pool.app.process = Mock(pid=os.getpid())
+            self.assertEqual(self.pool.status()["app_rss_bytes"], 123)
+            sample.assert_called_once_with(os.getpid())
+            self.pool.app.process.pid += 1
+            self.assertEqual(self.pool.status()["app_rss_bytes"], 246)
+            sample.return_value = None
+            status = self.pool.status()
+            self.assertIsNone(status["app_rss_bytes"])
+            self.assertFalse(status["rss_backpressure"])
+
+    async def test_worker_limit_allows_non_workers_and_total_limit_preserves_fifo(self):
         first, _ = await self.submit("first")
         await self.assert_started("first")
         second, _ = await self.submit("second")
         third, _ = await self.submit("third")
-        read, _ = await self.submit("read", write=False)
+        read, _ = await self.submit("read", worker=False)
         await self.assert_started("read")
-        extra, _ = await self.submit("extra", write=False)
+        extra, _ = await self.submit("extra", worker=False)
         status = self.pool.status()
-        self.assertEqual((status["max_active_turns"], status["max_active_write_turns"]), (2, 1))
-        self.assertEqual((status["active_write_turns"], status["active_read_turns"]), (1, 1))
-        self.assertEqual((status["queued_write_turns"], status["queued_read_turns"]), (2, 1))
+        self.assertEqual((status["max_active_turns"], status["max_active_worker_turns"]), (2, 1))
+        self.assertEqual((status["active_worker_turns"], status["active_read_turns"]), (1, 1))
+        self.assertEqual((status["queued_worker_turns"], status["queued_read_turns"]), (2, 1))
+        self.assertGreaterEqual(status["oldest_worker_queue_ms"], status["oldest_non_worker_queue_ms"])
+        self.assertGreater(status["oldest_non_worker_queue_ms"], 0)
         self.release["first"].set()
         await self.assert_started("second")
         self.release["read"].set()
@@ -837,10 +893,11 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.release["extra"].set()
         await asyncio.gather(first, second, third, read, extra)
         status = self.pool.status()
-        self.assertEqual((status["active_write_turns"], status["active_read_turns"],
-                          status["queued_write_turns"], status["queued_read_turns"]), (0, 0, 0, 0))
+        self.assertEqual((status["active_worker_turns"], status["active_read_turns"],
+                          status["queued_worker_turns"], status["queued_read_turns"]), (0, 0, 0, 0))
+        self.assertEqual((status["oldest_worker_queue_ms"], status["oldest_non_worker_queue_ms"]), (0, 0))
 
-    async def test_write_slot_held_until_detach_finishes(self):
+    async def test_worker_slot_held_until_detach_finishes(self):
         detaching = asyncio.Event()
         finish = asyncio.Event()
         detach = self.pool._detach_turn
@@ -856,7 +913,7 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.release["active"].set()
             await asyncio.wait_for(detaching.wait(), 1)
             queued, _ = await self.submit("queued")
-            read, _ = await self.submit("read", write=False)
+            read, _ = await self.submit("read", worker=False)
             await self.assert_started("read")
             finish.set()
             await self.assert_started("queued")
@@ -894,7 +951,7 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
                            ("attempt_id", "wrong"), ("thread_id", "thread"), ("turn_id", "turn")):
             self.assertFalse((await self.pool._turn_control({**control, key: wrong})).confirmed, key)
         # Make the grant ready and interrupt in the same event-loop tick.
-        self.pool._limits = replace(self.pool._limits, max_active_write_turns=2)
+        self.pool._limits = replace(self.pool._limits, max_active_worker_turns=2)
         self.pool._admit_waiters()
         self.assertEqual(len(self.pool._slots), 2)
         proof = await self.pool._turn_control(control)
@@ -939,7 +996,12 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.release["queued"].set()
         self.release["active"].set()
         await self.assert_started("queued")
-        self.assertEqual((await queued)["status"], 0)
+        result = await queued
+        self.assertEqual(result["status"], 0)
+        self.assertGreaterEqual(result["metrics"]["queue_wait_ms"], 90)
+        self.assertIsNone(result["metrics"]["ttft_ms"])
+        self.assertIsNone(result["metrics"]["decode_ms"])
+        self.assertIsNone(result["metrics"]["decode_tok_per_sec"])
         await active
 
 
@@ -1162,6 +1224,10 @@ class RunnerPoolTests(LiveRunnerTestBase):
         self.assertEqual((written.worker_state, written.summary, written.assumptions),
                          ("completed", "Custom turn", ("from Codex",)))
         self.assertEqual(written.metrics["output_tokens"], 20)
+        self.assertGreaterEqual(written.metrics["queue_wait_ms"], 0)
+        self.assertGreaterEqual(written.metrics["ttft_ms"], 0)
+        self.assertGreater(written.metrics["decode_ms"], 0)
+        self.assertGreater(written.metrics["decode_tok_per_sec"], 0)
         self.assertEqual(written.metrics["effort"], custom.effort)
         self.assertEqual(written.metrics["sandbox"], "cow")
         self.assertEqual(written.metrics["model"], "example-model")

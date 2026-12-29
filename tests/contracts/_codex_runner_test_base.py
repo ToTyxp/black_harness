@@ -284,7 +284,9 @@ class ContractFakeCodex(FakeCodex):
                     if prompt == "Request context":
                         receipt.update(state="need_context", edits=[], reads=[dict(path="old", start_line=1, end_line=3)])
                     else:
-                        receipt.update(edits=[dict(path="new", op="rename", from_path="old", old=None, new=None)], reads=[])
+                        edit = dict(path="new", op="rename", from_path="old", old=None, new=None,
+                                    start_line=None, end_line=None)
+                        receipt.update(edits=[edit], reads=[])
                 text = json.dumps(receipt)
             else:
                 text = prompt

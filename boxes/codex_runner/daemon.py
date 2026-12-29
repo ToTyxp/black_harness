@@ -17,7 +17,7 @@ from contracts.policies.model_policy import get_pool_policy
 from contracts.ports.runner_contract import AttemptIdentity, PoolBinding, next_attempt_id
 from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 
-from ._admission import PendingTurn, PoolAdmission, StoppedTurn, UnstartedTurn, budget_deadline_expired
+from ._admission import PendingTurn, PoolAdmission, QueuedTurn, StoppedTurn, UnstartedTurn, budget_deadline_expired
 from ._defaults import POOL_IDLE_POLL_SEC, POOL_IDLE_TIMEOUT_SEC, POOL_REQUEST_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from ._diagnostics import DAEMON_LOG, RollingLog
 from ._stops import has_record, record_start
@@ -111,7 +111,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         self.turns: dict[Turn, asyncio.Task] = {}
         self.pending: set[PendingTurn] = set()
         self._limits = get_pool_policy()
-        self._waiting: dict[asyncio.Future, bool] = {}
+        self._waiting: dict[asyncio.Future, QueuedTurn] = {}
         self._catalog_waiters: set[asyncio.Future] = set()
         self._slots: dict[asyncio.Future, bool] = {}
         self.bindings: dict[tuple[str, int], PendingTurn | Turn | StoppedTurn | UnstartedTurn] = {}
@@ -124,31 +124,6 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         self._app_shutdown: asyncio.Task[bool] | None = None
         self.changed = asyncio.Event()
         self.last_turn_finished = time.monotonic()
-
-    def status(self, *, public: bool = False) -> dict:
-        live = [turn.snapshot(public=public) for turn in self.turns]
-        active_writes = sum(self._slots.values())
-        queued_writes = sum(self._waiting.values())
-        latest = max(self.turns, key=lambda turn: turn.usage.last_updated, default=None)
-        metrics = latest.usage.snapshot() if latest and latest.usage.last_updated else self.recent
-        status = {
-            "running": True, "phase": self.phase, "stopping": self.stopping,
-            "active_turns": len(live), "live_turns": live,
-            "max_active_turns": self._limits.max_active_turns,
-            "max_active_write_turns": self._limits.max_active_write_turns,
-            "active_write_turns": active_writes, "active_read_turns": len(self._slots) - active_writes,
-            "queued_write_turns": queued_writes, "queued_read_turns": len(self._waiting) - queued_writes,
-            "recent_tok_per_sec": metrics.get("tok_per_sec"), "cache_hit_rate": metrics.get("cache_hit_rate"),
-        }
-
-        if not public:
-            pid = self.pid or (self.app.process.pid if self.app.process else os.getpid())
-            status.update(self.identity, pool_instance_id=self.pool_instance_id, pid=pid)
-            status["active_sandboxes"] = [
-                {"cwd": item.cwd, "turn_tmp": item.turn_tmp}
-                for item in (*self.pending, *(turn.policy for turn in self.turns))
-            ]
-        return status
 
     async def session(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -265,7 +240,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             reader = listen()
             if result := self._pending_result(pending, reader):
                 return result
-            self._waiting[ready] = turn_request["sandbox_policy"]["role"] == "worker"
+            self._waiting[ready] = QueuedTurn(turn_request["sandbox_policy"]["role"] == "worker")
             self._admit_waiters()
             if ready.done():
                 await asyncio.sleep(0)  # Let the reader observe EOF even on immediate admission.
@@ -277,6 +252,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
             if mismatch := self._pool_mismatch(turn_request):
                 return mismatch
             turn = self._make_turn(turn_request, connection)
+            turn.usage.queue_wait_ms = ready.result()
             return await self._execute_turn(turn, reader, key, pending)
         finally:
             if not any(item.ready is ready for item in self.detaching.values()):

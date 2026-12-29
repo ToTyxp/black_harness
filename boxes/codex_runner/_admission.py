@@ -1,10 +1,14 @@
 """Warm pool slot admission, lease control and turn finalization."""
 
 import asyncio
+import ctypes
 from dataclasses import dataclass, field
+from functools import cache
 import logging
 import math
+import os
 from pathlib import Path
+import sys
 import time
 
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
@@ -14,6 +18,53 @@ from vocab.protocol import TEMP_FAILURE_EXIT_CODE
 from ._stops import has_record, read_stop, record_unstarted, remove_start
 from .turn import Turn
 from .wire import valid_lease
+
+
+# Darwin's PROC_PIDTASKINFO layout from sys/proc_info.h.
+_PROC_PIDTASKINFO = 4
+
+
+class _ProcTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ("virtual_size", ctypes.c_uint64), ("resident_size", ctypes.c_uint64),
+        ("times", ctypes.c_uint64 * 4), ("counters", ctypes.c_int32 * 12),
+    ]
+
+
+@cache
+def _proc_pidinfo():
+    query = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+    query.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    query.restype = ctypes.c_int
+    return query
+
+
+def _rss_bytes(pid: int) -> int | None:
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        if sys.platform == "darwin":
+            info = _ProcTaskInfo()
+            size = ctypes.sizeof(info)
+            read = _proc_pidinfo()(pid, _PROC_PIDTASKINFO, 0, ctypes.byref(info), size)
+            return info.resident_size if read == size else None
+        if sys.platform.startswith("linux"):
+            fields = Path(f"/proc/{pid}/statm").read_text(encoding="ascii").split()
+            pages = int(fields[1])
+            return pages * os.sysconf("SC_PAGE_SIZE") if pages >= 0 else None
+    except (AttributeError, IndexError, OSError, ValueError):
+        # A process may exit between selecting its PID and reading its resident set.
+        return None
+    return None
+
+
+@dataclass(frozen=True)
+class QueuedTurn:
+    is_worker: bool
+    since: float = field(default_factory=time.monotonic)
+
+    def wait_ms(self, now: float) -> float:
+        return round(max(now - self.since, 0.0) * 1000, 3)
 
 
 @dataclass(frozen=True)
@@ -90,19 +141,81 @@ class PoolAdmission:
         if self.phase == "OPEN" and reader is self.app.reader:
             self.stop("app_server_error")
 
+    def _app_rss_bytes(self) -> int | None:
+        # In-process transports share the daemon's resident set.
+        pids = {self.pid or os.getpid()}
+        if self.app.process is not None:
+            pids.add(self.app.process.pid)
+        total = 0
+        for pid in pids:
+            sample = _rss_bytes(pid)
+            if sample is None:
+                return None
+            total += sample
+        return total
+
+    def _rss_backpressure(self, rss: int | None) -> bool:
+        return bool(self._slots) and rss is not None and rss >= self._limits.soft_max_rss_mb * 1024**2
+
+    def status(self, *, public: bool = False) -> dict:
+        live = [turn.snapshot(public=public) for turn in self.turns]
+        workers = sum(self._slots.values())
+        queued = sum(item.is_worker for item in self._waiting.values())
+        now = time.monotonic()
+        oldest = {True: 0.0, False: 0.0}
+        for item in self._waiting.values():
+            oldest[item.is_worker] = max(oldest[item.is_worker], item.wait_ms(now))
+        rss = self._app_rss_bytes()
+        latest = max(self.turns, key=lambda turn: turn.usage.last_updated, default=None)
+        metrics = latest.usage.snapshot() if latest and latest.usage.last_updated else self.recent
+        status = {
+            "running": True, "phase": self.phase, "stopping": self.stopping,
+            "active_turns": len(live), "live_turns": live,
+            "max_active_turns": self._limits.max_active_turns,
+            "max_active_worker_turns": self._limits.max_active_worker_turns,
+            "active_worker_turns": workers, "active_read_turns": len(self._slots) - workers,
+            "queued_worker_turns": queued, "queued_read_turns": len(self._waiting) - queued,
+            "oldest_worker_queue_ms": oldest[True], "oldest_non_worker_queue_ms": oldest[False],
+            "app_rss_bytes": rss, "rss_backpressure": self._rss_backpressure(rss),
+            "recent_tok_per_sec": metrics.get("tok_per_sec"), "cache_hit_rate": metrics.get("cache_hit_rate"),
+        }
+        if not public:
+            pid = self.pid or (self.app.process.pid if self.app.process else os.getpid())
+            status.update(self.identity, pool_instance_id=self.pool_instance_id, pid=pid)
+            status["active_sandboxes"] = [
+                {"cwd": item.cwd, "turn_tmp": item.turn_tmp}
+                for item in (*self.pending, *(turn.policy for turn in self.turns))
+            ]
+        return status
+
+    def _admission_order(self, workers: int) -> list[asyncio.Future]:
+        reserved = self._limits.max_active_turns - self._limits.max_active_worker_turns
+        missing = reserved - (len(self._slots) - workers)
+        priority, remaining = [], []
+        for ready, item in self._waiting.items():
+            if not item.is_worker and len(priority) < missing:
+                priority.append(ready)
+            else:
+                remaining.append(ready)
+        return priority + remaining
+
     def _admit_waiters(self) -> None:
-        # Reserve before waking so concurrent releases cannot grant the same slot twice.
-        if self.stopping or self.phase != "OPEN" or self.app.reader.done():
+        if (not self._waiting or self.stopping or self.phase != "OPEN" or self.app.reader.done()
+                or len(self._slots) >= self._limits.max_active_turns):
             return
-        writes = sum(self._slots.values())
-        for ready, is_write in tuple(self._waiting.items()):
+        workers = sum(self._slots.values())
+        rss = self._app_rss_bytes()
+        for ready in self._admission_order(workers):
             if len(self._slots) >= self._limits.max_active_turns:
                 break
-            if is_write and writes >= self._limits.max_active_write_turns:
+            item = self._waiting[ready]
+            if item.is_worker and (workers >= self._limits.max_active_worker_turns or self._rss_backpressure(rss)):
                 continue
-            self._slots[ready] = self._waiting.pop(ready)
-            writes += is_write
-            ready.set_result(None)
+            # Reserve before waking. Even under sustained pressure an empty pool can make progress.
+            del self._waiting[ready]
+            self._slots[ready] = item.is_worker
+            workers += item.is_worker
+            ready.set_result(item.wait_ms(time.monotonic()))
 
     def _release_slot(self, ready: asyncio.Future) -> None:
         self._waiting.pop(ready, None)
@@ -138,7 +251,11 @@ class PoolAdmission:
 
     def _withdraw(self, pending: PendingTurn, reason="turn_cancelled") -> StopConfirmation:
         # A grant may already be ready while its owner is still waiting to resume.
-        pending.revoked.set_result((reason, self.pool_instance_id))
+        queued = self._waiting.get(pending.ready)
+        wait_ms = queued.wait_ms(time.monotonic()) if queued else None
+        if pending.ready.done() and not pending.ready.cancelled():
+            wait_ms = pending.ready.result()
+        pending.revoked.set_result((reason, self.pool_instance_id, wait_ms))
         try:
             if pending.identity is None:
                 return StopConfirmation(False, "binding_unknown")
@@ -156,10 +273,10 @@ class PoolAdmission:
                 self._withdraw(pending, "app_server_error")
             else:
                 return None
-        reason, pool = pending.revoked.result()
+        reason, pool, wait_ms = pending.revoked.result()
         return dict(status=130 if reason == "turn_cancelled" else TEMP_FAILURE_EXIT_CODE,
                     reason=reason, started_attempt_ids=[], pool_instance_id=pool,
-                    start_unknown=False)
+                    metrics={"queue_wait_ms": wait_ms}, start_unknown=False)
 
     async def _turn_control(self, request: dict) -> StopConfirmation:
         key = request.get("lease_id"), request.get("generation")

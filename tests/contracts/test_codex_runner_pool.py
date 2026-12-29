@@ -87,7 +87,7 @@ class SupervisorTests(LiveRunnerTestBase):
         self.assertEqual(self.runner.read_pool_live_status().pool_instance_id, replacement.pool_instance_id)
 
     def test_failed_withdrawal_fences_replay_across_replacement(self):
-        limits = replace(get_pool_policy(), max_active_turns=1, max_active_write_turns=1)
+        limits = replace(get_pool_policy(), max_active_turns=1, max_active_worker_turns=1)
         self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
         healthy = replace(self.request, prompt="Idle turn", lease_id="healthy", generation=1, timeout_sec=6)
         queued = replace(self.request, lease_id="queued", generation=1, budget=BudgetEnvelope(attempt_id="one"))
@@ -309,7 +309,7 @@ class SupervisorTests(LiveRunnerTestBase):
                                                   result.session_id, result.turn_id).confirmed)
 
     def test_queued_turn_resolves_tiers_only_after_slot_grant(self):
-        limits = replace(get_pool_policy(), max_active_write_turns=1)
+        limits = replace(get_pool_policy(), max_active_worker_turns=1)
         self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
         self.use_rejection_fixture()
         queued = Event()
@@ -331,19 +331,22 @@ class SupervisorTests(LiveRunnerTestBase):
 
         self.enterContext(patch.object(Pool, "_admit_waiters", observe))
         self.enterContext(patch.object(Pool, "_make_turn", capture))
-        write = replace(self.request, role="worker", model="fixed", timeout_sec=5)
-        first = replace(write, prompt="Idle turn", lease_id="first", generation=1)
+        worker = replace(self.request, role="worker", model="fixed", timeout_sec=5)
+        first = replace(worker, prompt="Idle turn", lease_id="first", generation=1)
         waiting_cwd = self.path / "waiting"
         waiting_cwd.mkdir()
         with ThreadPoolExecutor(max_workers=2) as executor:
             active = executor.submit(self.runner.run_turn, first)
             binding = self.wait_binding("first")
-            waiting = executor.submit(self.runner.run_turn, replace(write, cwd=str(waiting_cwd)))
+            waiting = executor.submit(self.runner.run_turn, replace(worker, cwd=str(waiting_cwd)))
             self.assertTrue(queued.wait(2))
             self.assertNotIn("active_sandboxes", public_status)
             self.assertEqual(set(self.runner.active_cow_paths()), {str(self.cwd.resolve()), str(waiting_cwd.resolve())})
             self.assertFalse(self.runner.turn_tmp_root.exists())
-            self.assertEqual((public_status["active_write_turns"], public_status["queued_write_turns"]), (1, 1))
+            self.assertEqual((public_status["active_worker_turns"], public_status["queued_worker_turns"]), (1, 1))
+            self.assertTrue(public_status["live_turns"][0]["is_worker"])
+            self.assertGreaterEqual(public_status["oldest_worker_queue_ms"], 0)
+            self.assertEqual(public_status["oldest_non_worker_queue_ms"], 0)
             self.assertEqual(len(created), 1)
             self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)
             self.assertFalse(active.result(2).pool_exited)

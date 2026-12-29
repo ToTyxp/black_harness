@@ -30,6 +30,12 @@ class TurnUsage:
     ) -> None:
         self.input_tokens = self.cached_input_tokens = self.output_tokens = 0
         self.started = time.monotonic()
+        self.queue_wait_ms = 0.0
+        self.dispatched: float | None = None
+        self.first_output: float | None = None
+        self.first_message: float | None = None
+        self.finished: float | None = None
+        self.attempt_output_base = 0
         self.last_updated = 0.0
         self.totals = {}
         self.effort = effort
@@ -46,6 +52,26 @@ class TurnUsage:
         self.compactions = {}
         self.compaction_notices = {}
         self.approval_green = self.approval_red = 0
+
+    def start_attempt(self) -> None:
+        # Tier retries have distinct dispatch times but share the turn's token ledger.
+        self.dispatched = time.monotonic()
+        self.first_output = self.first_message = self.finished = None
+        self.attempt_output_base = self.output_tokens
+
+    def record_stream(self, method: str, params: dict) -> None:
+        if self.dispatched is None or self.first_message is not None:
+            return
+        if method not in ("item/agentMessage/delta", "item/reasoning/textDelta",
+                          "item/reasoning/summaryTextDelta", "item/plan/delta"):
+            return
+        if not isinstance(params.get("itemId"), str) or not isinstance(delta := params.get("delta"), str) or not delta:
+            return
+        now = time.monotonic()
+        if self.first_output is None:
+            self.first_output = now
+        if method == "item/agentMessage/delta":
+            self.first_message = now
 
     def record_denial(self, rule: str) -> None:
         self.approval_red += 1
@@ -90,9 +116,21 @@ class TurnUsage:
         key = (sid, turn_id(params))
         self.compaction_notices[key] = self.compaction_notices.get(key, 0) + 1
 
-    def snapshot(self) -> dict:
-        elapsed = max(time.monotonic() - self.started, 0.0)
+    def snapshot(self, *, final: bool = False) -> dict:
+        now = time.monotonic()
+        if final and self.finished is None:
+            self.finished = now
+        end = self.finished if self.finished is not None else now
+        elapsed = max(end - self.started, 0.0)
+        ttft = (max(self.first_output - self.dispatched, 0.0)
+                if self.first_output is not None and self.dispatched is not None else None)
+        decode = max(end - self.first_message, 0.0) if self.first_message is not None else None
+        output = self.output_tokens - self.attempt_output_base
         data = {
+            "queue_wait_ms": self.queue_wait_ms,
+            "ttft_ms": round(ttft * 1000, 3) if ttft is not None else None,
+            "decode_ms": round(decode * 1000, 3) if decode is not None else None,
+            "decode_tok_per_sec": round(output / decode, 3) if decode and output > 0 else None,
             "input_tokens": self.input_tokens,
             "cached_input_tokens": self.cached_input_tokens,
             "output_tokens": self.output_tokens,

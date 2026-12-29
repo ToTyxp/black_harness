@@ -154,7 +154,7 @@ class PoolTurnSupervisor:
         oldest = min(item.since for item in self.detaching.values())
         if (self.stopping or self.app.reader.done()
                 or len(self._slots) >= self._limits.max_active_turns
-                or sum(self._slots.values()) >= self._limits.max_active_write_turns
+                or sum(self._slots.values()) >= self._limits.max_active_worker_turns
                 or time.monotonic() - oldest >= STALLED_DETACH_TIMEOUT_SEC):
             self._begin_draining()
 
@@ -170,6 +170,9 @@ class PoolTurnSupervisor:
             if item.task.done() and item.task.result():
                 self._release_detached(turn)
         self._check_pressure()
+        # RSS can fall without a slot release or a new arrival.
+        if self.phase == "OPEN" and self._waiting:
+            self._admit_waiters()
         if (self.phase != "DRAINING" or len(self.turns) != len(self.detaching)
                 or len(self._slots) != len(self.detaching)):
             return

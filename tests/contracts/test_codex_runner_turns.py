@@ -101,6 +101,44 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("s", "t"), self.turn.route.completed)
         self.assertFalse(self.app.reader.done())
 
+    async def test_stream_timing_tracks_root_attempt_and_freezes_at_completion(self):
+        usage = self.turn.usage
+        message = "item/agentMessage/delta"
+        params = dict(self.params, delta="answer")
+        with patch("boxes.codex_runner._turn_usage.time") as clock:
+            clock.monotonic.return_value = 10.0
+            usage.start_attempt()
+            self.turn._item_event("child", message, params, False, False)
+            self.turn._item_event("s", message, dict(params, delivery="async"), True, False)
+            self.turn._item_event("s", message, dict(params, delta=""), True, False)
+            self.assertIsNone(usage.snapshot()["ttft_ms"])
+            clock.monotonic.return_value = 10.25
+            self.turn._item_event("s", "item/reasoning/textDelta", params, True, False)
+            self.assertEqual(usage.snapshot()["ttft_ms"], 250)
+            self.assertIsNone(usage.snapshot()["decode_ms"])
+            clock.monotonic.return_value = 10.5
+            self.turn._item_event("s", message, params, True, False)
+            clock.monotonic.return_value = 10.75
+            self.turn._item_event("s", message, params, True, False)
+            usage.update("s", {"last": {"outputTokens": 20}})
+            clock.monotonic.return_value = 11.0
+            metrics = self.turn.result(0)["metrics"]
+            self.assertEqual((metrics["ttft_ms"], metrics["decode_ms"], metrics["decode_tok_per_sec"]),
+                             (250, 500, 40))
+            clock.monotonic.return_value = 12.0
+            self.assertEqual(usage.snapshot()["decode_ms"], 500)
+            usage.start_attempt()
+            self.assertIsNone(usage.snapshot()["ttft_ms"])
+            clock.monotonic.return_value = 12.125
+            self.turn._item_event("s", message, params, True, False)
+            self.assertIsNone(usage.snapshot()["decode_tok_per_sec"])
+            usage.update("s", {"last": {"outputTokens": 5}})
+            clock.monotonic.return_value = 12.375
+            metrics = self.turn.result(0)["metrics"]
+            self.assertEqual((metrics["ttft_ms"], metrics["decode_ms"], metrics["decode_tok_per_sec"]),
+                             (125, 250, 20))
+            self.assertEqual(metrics["output_tokens"], 25)
+
     async def test_unknown_request_bypasses_route_and_unknown_status_is_not_stop_evidence(self):
         self.app.dispatch(dict(id=1, method="unsupported", params=self.params))
         self.assertEqual(self.app.send.call_args.args[0]["error"]["code"], -32601)
@@ -438,9 +476,12 @@ class RunnerTurnTests(LiveRunnerTestBase):
             raw = json.dumps({"state": state, "summary": "", "assumptions": [], **fields})
             return _result(req, {"status": 0, "final": raw})
 
-        edits = [dict(op="create", path="new", old=None, new="text", from_path=None),
-                 dict(op="edit", path="file", old="before", new="after", from_path=None),
-                 dict(op="delete", path="old", old=None, new=None, from_path=None)]
+        unused = dict(from_path=None, start_line=None, end_line=None)
+        edits = [dict(op="create", path="new", old=None, new="text", **unused),
+                 dict(op="edit", path="file", old="before", new="after", **unused),
+                 dict(op="delete", path="old", old=None, new=None, **unused),
+                 dict(op="replace", path="empty", old=None, new="content", **unused),
+                 dict(op="edit", path="lines", old=None, new="line", from_path=None, start_line=1, end_line=2)]
         reads = [dict(path="file", start_line=1, end_line=1)]
         for state, needs_edits, needs_reads in (
             ("completed", True, False), ("need_context", False, True),

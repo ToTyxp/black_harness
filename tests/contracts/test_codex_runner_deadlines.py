@@ -61,8 +61,8 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
         for value in (1, False, "2", float("nan"), float("inf")):
             self.assertTrue(budget_deadline_expired(BudgetEnvelope(deadline_ts=value), now=1))
 
-    def test_queued_expiry_skips_stalled_open_and_releases_write_slot(self):
-        limits = replace(get_pool_policy(), max_active_write_turns=1)
+    def test_queued_expiry_skips_stalled_open_and_releases_worker_slot(self):
+        limits = replace(get_pool_policy(), max_active_worker_turns=1)
         self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
         queued = [Event(), Event()]
         admit = Pool._admit_waiters
@@ -73,8 +73,8 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
                 queued[len(pool._waiting) - 1].set()
 
         self.enterContext(patch.object(Pool, "_admit_waiters", notify))
-        write = replace(self.request, role="worker")
-        first = replace(write, prompt="Idle turn", lease_id="first", generation=1, timeout_sec=6)
+        worker = replace(self.request, role="worker")
+        first = replace(worker, prompt="Idle turn", lease_id="first", generation=1, timeout_sec=6)
         stalled = self.path / "stall-open"
         stalled.mkdir()
         identity = AttemptIdentity("queued", "one", "second", 1)
@@ -82,13 +82,13 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
             active = executor.submit(self.runner.run_turn, first)
             binding = self.wait_binding("first")
             deadline = time.time() + 60
-            second = replace(write, cwd=str(stalled), lease_id="second", generation=1, timeout_sec=3,
+            second = replace(worker, cwd=str(stalled), lease_id="second", generation=1, timeout_sec=3,
                              budget=BudgetEnvelope(attempt_id="one", deadline_ts=deadline))
             expired_root = self.path / "expired-turns"
             with patch.object(self.runner, "turn_tmp_root", expired_root):
                 expired = executor.submit(self.runner.run_turn, second, request_id="queued")
                 self.assertTrue(queued[0].wait(2))
-            successor = executor.submit(self.runner.run_turn, write)
+            successor = executor.submit(self.runner.run_turn, worker)
             self.assertTrue(queued[1].wait(2))
             with patch("time.time", return_value=deadline):
                 self.assertTrue(self.runner.interrupt_turn(**binding).confirmed)

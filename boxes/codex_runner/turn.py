@@ -101,7 +101,7 @@ class Turn:
         if (any(getattr(self.policy, key) != request.get(key) for key in ("role", "sandbox", "cwd", "repo"))
                 or self.policy.network_access or self.policy.env_set.get("TMPDIR") != self.policy.turn_tmp):
             raise ValueError("Inconsistent Codex sandbox policy")
-        self.is_write = self.policy.role == "worker"
+        self.is_worker = self.policy.role == "worker"
         self.identifiers = _envelope_ids(self.policy.role, request["prompt"])
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
@@ -127,11 +127,10 @@ class Turn:
         self.sid = request["session_id"]
         self.turn_id = None
         self.start_call = None
-        initial_tier = self.tier_candidates[0] if self.tier_candidates else None
         self.usage = TurnUsage(
             request.get("effort") or default_effort,
             self.route.children,
-            requested_tier=initial_tier,
+            requested_tier=self.tier_candidates[0] if self.tier_candidates else None,
             model=model_key or request.get("model") or None,
             sandbox=request.get("sandbox"),
             policy_id=self.policy.policy_id,
@@ -219,9 +218,8 @@ class Turn:
         if self.persist_start:
             self.persist_start(self)
         # A late start reply can still identify a turn that detach needs to interrupt.
-        self.start_call = asyncio.create_task(
-            self.rpc.call("turn/start", params, timeout=None)
-        )
+        self.usage.start_attempt()
+        self.start_call = asyncio.create_task(self.rpc.call("turn/start", params, timeout=None))
         self.start_unknown = self.budget is not None
         try:
             response = await asyncio.wait_for(asyncio.shield(self.start_call), APP_RPC_TIMEOUT_SEC)
@@ -262,7 +260,7 @@ class Turn:
 
     def snapshot(self, *, public: bool = False) -> dict:
         row = {
-            "role": self.policy.role, "is_write": self.is_write,
+            "role": self.policy.role, "is_worker": self.is_worker,
             "repo": self.policy.repo, "repo_name": Path(self.policy.repo).name,
             "branch": None, "slice_id": None, **self.identifiers,
             "lease_id": self.request.get("lease_id"), "generation": self.request.get("generation"),
@@ -275,7 +273,7 @@ class Turn:
 
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
         final = self.final
-        metrics = self.usage.snapshot()
+        metrics = self.usage.snapshot(final=True)
         if status and not final:
             final = "".join(text for key, text in self.deltas if self._eligible(key))
         # Detach and receipt validation can still turn completion into failure.
@@ -505,6 +503,8 @@ class Turn:
             self.command_repeats = 0
         if params.get("delivery") == "async":
             return False
+        if matches and not oversized:
+            self.usage.record_stream(method, params)
         if matches and method == "item/agentMessage/delta":
             return self._record_delta(params)
         if method in ("item/started", "item/completed"):
