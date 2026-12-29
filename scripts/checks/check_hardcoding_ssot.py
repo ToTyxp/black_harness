@@ -14,7 +14,7 @@ if not __package__:
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import PoolConcurrencyPolicy, WorkerContextPolicy
 from scripts.checks._common import Finding, run_repository_gate
-from scripts.checks.plugin_sources import scan_sources
+from scripts.checks.plugin_sources import javascript_tokens, scan_sources
 from vocab import protocol
 
 
@@ -110,7 +110,23 @@ def _layout(value, parent):
                    for t in _targets(parent)))
 
 
-def _policy_default(node, constants, parent):
+def _truth_test(node, parents):
+    parent = parents.get(node)
+    while isinstance(parent, ast.BoolOp):
+        node, parent = parent, parents.get(parent)
+    if isinstance(parent, (ast.If, ast.While, ast.IfExp, ast.Assert)):
+        return parent.test is node
+    if isinstance(parent, ast.comprehension):
+        return node in parent.ifs
+    if isinstance(parent, ast.match_case):
+        return parent.guard is node
+    if isinstance(parent, ast.UnaryOp):
+        return isinstance(parent.op, ast.Not)
+    return (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+            and parent.func.id == "bool" and parent.args == [node])
+
+
+def _policy_default(node, constants, parents):
     if isinstance(node, ast.Call):
         name = _name(node.func)
         args = node.args[1:] if name == "getattr" else node.args
@@ -121,9 +137,11 @@ def _policy_default(node, constants, parent):
             if key in _POLICY_FIELDS:
                 return key
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-        # A condition such as "if args.pool or args.repo is None" selects no default value.
-        if (isinstance(parent, (ast.If, ast.While, ast.IfExp)) and parent.test is node
-                and len(node.values) == 2 and isinstance(node.values[1], ast.Compare)):
+        # Truth tests combine predicates, but a literal fallback still supplies a policy value.
+        if _truth_test(node, parents) and not any(
+            isinstance(item, (ast.Constant, ast.Dict, ast.List, ast.Set, ast.Tuple))
+            or _fold(item, constants) is not None for item in node.values[1:]
+        ):
             return
         for item in node.values[:-1]:
             key = _name(item)
@@ -144,7 +162,7 @@ def _python_findings(file, source):
             if isinstance(target, ast.Name):
                 constants[target.id] = _fold(stmt.value, constants)
     for node, parent in parents.items():
-        if key := _policy_default(node, constants, parent):
+        if key := _policy_default(node, constants, parents):
             yield Finding(file, node.lineno, f"hardcoded policy default for {key}", "use the validated policy field")
         if not isinstance(node, (ast.Constant, ast.Tuple, ast.BinOp, ast.UnaryOp)):
             continue
@@ -170,21 +188,34 @@ def _python_findings(file, source):
             yield Finding(file, node.lineno, f"hardcoded protocol value {value!r}", f"use {PROTOCOL_OWNER}")
 
 
-_JS_TOKENS = re.compile(r"""
-    //[^\n]* | /\*.*?\*/ | \[\s*['"](?P<field>message|stderr)['"]\s*\]
-    | '(?:\\.|[^'\\])*' | "(?:\\.|[^"\\])*"
-""", re.S | re.X)
 _EMPTY_CATCH = re.compile(r"\bcatch\s*(?:\([^)]*\)\s*|\(\s*(?:\([^)]*\)|\w+)\s*=>\s*)?\{[\s;]*\}")
 _RAW_DIAGNOSTIC = re.compile(r"(?:\.\s*message|\bstderr)\b(?!\s*(?:===?|!==?))")
 
 
-def _js_token(match):
-    # Normalize bracket access, mask strings and comments, and preserve source line numbers.
-    if match["field"]:
-        token = "." + match["field"]
-    else:
-        token = " " if match[0].startswith("/") else "''"
-    return token + "\n" * match[0].count("\n")
+def _observer_code(source):
+    # Only a complete quoted key after a receiver denotes a diagnostic member.
+    parts = []
+    opening = field = None
+    for kind, token in javascript_tokens(source):
+        if kind == "space":
+            parts.append(token)
+            continue
+        if kind in {"string", "template", "regex"}:
+            if (kind == "string" and opening is not None and field is None
+                    and token[1:-1] in {"message", "stderr"}):
+                field = token[1:-1]
+            else:
+                opening = field = None
+            token = "''" + "\n" * token.count("\n")
+        else:
+            if token == "]" and field is not None:
+                newlines = sum(part.count("\n") for part in parts[opening:])
+                del parts[opening:]
+                token = "." + field + "\n" * newlines
+            opening = len(parts) if kind == "index" else None
+            field = None
+        parts.append(token)
+    return "".join(parts)
 
 
 def _observer_script(file):
@@ -195,7 +226,7 @@ def findings(file, source):
     if file.endswith(".py") or ("/hooks/" in file and source.startswith("#!") and "python" in source.splitlines()[0]):
         yield from _python_findings(file, source)
     elif _observer_script(file):
-        code = _JS_TOKENS.sub(_js_token, source)
+        code = _observer_code(source)
         for pattern, message in ((_EMPTY_CATCH, "empty observer catch"), (_RAW_DIAGNOSTIC, "raw observer diagnostic")):
             for match in pattern.finditer(code):
                 yield Finding(file, code.count("\n", 0, match.start()) + 1, message, "return a stable public error code")

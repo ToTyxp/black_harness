@@ -8,10 +8,10 @@ import tokenize
 
 if __package__:
     from ._common import Finding
-    from .plugin_sources import run_gate
+    from .plugin_sources import is_javascript, javascript_tokens, run_gate
 else:
     from _common import Finding
-    from plugin_sources import run_gate
+    from plugin_sources import is_javascript, javascript_tokens, run_gate
 
 
 _MARKERS = re.compile(r"\b(?:is_testing|PYTEST_CURRENT_TEST|BBX_SELFTEST|unittest\s*\.\s*mock)\b")
@@ -39,6 +39,9 @@ def findings(file, source):
                 yield Finding(file, node.lineno, "production code uses unittest.mock",
                               _PRESCRIPTION)
         source = _without_python_comments(source)
+    elif is_javascript(file, source):
+        # Quoted environment keys remain visible to the marker check.
+        source = "".join(token for _, token in javascript_tokens(source))
     else:
         source = re.sub(r"/\*.*?\*/|(?m:^[ \t]*(?://|#)[^\n]*)", lambda m: "\n" * m[0].count("\n"),
                         source, flags=re.S)
