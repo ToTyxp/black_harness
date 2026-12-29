@@ -105,7 +105,6 @@ class Turn:
         self.identifiers = _envelope_ids(self.policy.role, request["prompt"])
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
-        self.detached = asyncio.Event()
         self.final_settled = asyncio.Event()
         self.file_changes = {}
         self.budget = BudgetEnvelope(**request["budget"]) if request.get("budget") is not None else None

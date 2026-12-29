@@ -127,21 +127,18 @@ class PoolTurnSupervisor:
                 pending.cancel()
         await asyncio.gather(task, replies, return_exceptions=True)
         cleanup = asyncio.create_task(self._detach_turn(turn))
-        try:
-            await asyncio.wait((cleanup,), timeout=max(0, deadline - time.monotonic()))
-            stopped = cleanup.done() and cleanup.result()
-            if self.app.reader.done():
-                self._stop_app()
-                await asyncio.wait((self._app_shutdown,), timeout=max(0, deadline - time.monotonic()))
-                stopped = self._app_shutdown.done() and self._app_shutdown.result()
-            if result is not None:
-                _update_turn_result(turn, result, stopped, key)
-            if stopped:
-                self._settled(turn, temporary, True, result)
-            else:
-                self._retain_detached(turn, cleanup, ready, temporary, result)
-        finally:
-            turn.detached.set()
+        await asyncio.wait((cleanup,), timeout=max(0, deadline - time.monotonic()))
+        stopped = cleanup.done() and cleanup.result()
+        if self.app.reader.done():
+            self._stop_app()
+            await asyncio.wait((self._app_shutdown,), timeout=max(0, deadline - time.monotonic()))
+            stopped = self._app_shutdown.done() and self._app_shutdown.result()
+        if result is not None:
+            _update_turn_result(turn, result, stopped, key)
+        if stopped:
+            self._settled(turn, temporary, True, result)
+        else:
+            self._retain_detached(turn, cleanup, ready, temporary, result)
 
     def _begin_draining(self):
         if self.phase == "OPEN":

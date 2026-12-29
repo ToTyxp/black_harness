@@ -149,7 +149,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 await connection.send(asdict(await self._turn_control(request)))
             elif action == "run":
                 await self.run_turn(request, connection)
-        except (OSError, ValueError, KeyError, TypeError, TimeoutError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
         finally:
             writer.close()
@@ -467,7 +467,7 @@ def main(args: list[str]) -> int:
             "config_digest": native_config_digest(cfg_path, tuple(denied_paths)),
         }
         asyncio.run(_serve_unix(Pool(cfg_path, identity, proxy, pid=os.getpid(), denied_paths=tuple(denied_paths))))
-    except (OSError, ValueError, TimeoutError) as exc:
+    except (OSError, ValueError) as exc:
         print(str(exc) or type(exc).__name__, file=sys.stderr)
         return 1
     finally:

@@ -36,11 +36,10 @@ def _repo_hash(repo: str) -> str:
     return "repo_" + _digest(target)[:12]
 
 
-def _records(dir_fd: int) -> Iterator[tuple[str, dict]]:
+def _records(dir_fd: int) -> Iterator[dict]:
     for name in daily_files(dir_fd):
         with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-            for record in read_records(stream):
-                yield name, record
+            yield from read_records(stream)
 
 
 def _record(event: FactEventInput, action: str, key: str | None) -> tuple[str, dict]:
@@ -162,7 +161,7 @@ class FactLedger:
         with events_directory(self._log_dir) as dir_fd:
             if dir_fd is None:
                 return LedgerStatsSummary(0, 0)
-            for _, record in _records(dir_fd):
+            for record in _records(dir_fd):
                 local = record.get("local_only")
                 if workspace and (not isinstance(local, dict) or (
                     local.get("workspace") != workspace and local.get("workspace_hash") != workspace_hash

@@ -50,7 +50,6 @@ class TurnUsage:
         self.last_tool_kind = "none"
         self.steps = set()
         self.compactions = {}
-        self.compaction_notices = {}
         self.approval_green = self.approval_red = 0
 
     def start_attempt(self) -> None:
@@ -115,10 +114,6 @@ class TurnUsage:
         else:
             self.last_tool_kind = kind if kind in VALID_TOOL_KINDS else "other"
 
-    def record_compaction_notice(self, sid: str, params: dict) -> None:
-        key = (sid, turn_id(params))
-        self.compaction_notices[key] = self.compaction_notices.get(key, 0) + 1
-
     def snapshot(self, *, final: bool = False) -> dict:
         now = time.monotonic()
         if final and self.finished is None:
@@ -148,11 +143,7 @@ class TurnUsage:
             "elapsed_sec": elapsed,
             "last_tool_kind": self.last_tool_kind,
             "subagent_spawns": len(self.children),
-            # The legacy notice and the item can describe the same compaction.
-            "compaction_count": sum(
-                max(self.compactions.get(key, 0), self.compaction_notices.get(key, 0))
-                for key in self.compactions.keys() | self.compaction_notices.keys()
-            ),
+            "compaction_count": sum(self.compactions.values()),
             "approval_green": self.approval_green,
             "approval_red": self.approval_red,
             "policy_id": self.policy_id,
