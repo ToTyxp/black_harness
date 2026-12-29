@@ -56,11 +56,30 @@ def takeover(repo, state, branch, draft_sha):
     return _merge_branch_to_base(repo, state, branch, draft_sha, cleanup=False, subbranch=True, takeover=True)
 
 
+def _parent_scope_owner(state, delegation, previous):
+    if delegation and delegation.state == "ACTIVE":
+        return delegation
+    if not previous or previous.get("takeover") or not previous.get("delegation_id"):
+        return None
+    # Cleanup removes the child binding. Only a permanent receipt can identify
+    # the settled delegation whose scope was audited at publication.
+    owner = delegation or _records.read_delegation(state, previous["delegation_id"])
+    if (owner.generation != previous.get("delegation_generation")
+            or owner.child_instance_id != previous["instance_id"]
+            or owner.parent_instance_id != previous.get("parent_instance_id")
+            or HEADS_PREFIX + owner.child_branch != previous["target_ref"]
+            or HEADS_PREFIX + owner.parent_branch != previous.get("dest_ref")):
+        raise BbxError("merge", "DELEGATION_MISMATCH", previous["target_ref"])
+    if owner.state != "ABSORBED" or owner.merged_oid != previous["main_after"]:
+        raise BbxError("delegate", "DELEGATION_REVOKED", owner.delegation_id)
+    return owner
+
+
 def _require_parent_clear(state, dest, delegation):
-    if not delegation or delegation.state != "ACTIVE":
+    if not delegation:
         leases.require_clear(state, dest, "merge")
         return
-    # Only an active, scope-audited delivery can coexist with disjoint siblings.
+    # Publication and replay both require disjoint, known sibling scopes.
     if leases.open_for(state, dest):
         raise BbxError("merge", "OPEN_LEASES", dest)
     for sibling in _records.for_parent(state, dest):
@@ -124,7 +143,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
                     _finish_merge(repo, state, path, pending_path, row)
             leases.require_clear(state, target, "merge")
             if subbranch:
-                _require_parent_clear(state, dest, delegation)
+                _require_parent_clear(state, dest, _parent_scope_owner(state, delegation, paths[2]))
             snapshot = load_branch_snapshot(state, target)
             if approved is not None and approved != snapshot:
                 raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)

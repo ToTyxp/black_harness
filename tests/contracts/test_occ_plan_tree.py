@@ -1115,9 +1115,16 @@ class DelegationExam(OccTestBase):
         second = self.delegate(deputy="two", allow=["src/b"], gate="test -f src/a && test -f src/b")["child_branch"]
         one = self.change(first, "src/a")
         two = self.change(second, "src/b")
-        self.engine.merge_branch(self.repo, first, one)
+        receipt = self.engine.merge_branch(self.repo, first, one)
+        with patch.object(_merge._verify, "verify_at") as gate, patch.object(_git, "advance") as advance:
+            self.assertEqual(self.engine.merge_branch(self.repo, first, one), receipt)
+            gate.assert_not_called()
+            advance.assert_not_called()
         self.assertEqual(_git.head(self.parent), one)
+        self.assertEqual(self.binding(first).delegation_state, "ABSORBED")
+        self.assertEqual(self.binding(second).delegation_state, "ACTIVE")
         self.assertEqual(self.binding("plan").active_delegation_scopes, (("src/b",),))
+        self.assertEqual(len(self.engine.active_branch(self.repo, "plan").merged_children), 1)
         with self.assertRaises(BbxError) as blocked, self.engine.open_branch_review(self.repo, "plan"):
             self.fail("Review opened with an active delegation")
         self.assertEqual(blocked.exception.code, "OPEN_LEASES")
@@ -1130,6 +1137,45 @@ class DelegationExam(OccTestBase):
         with self.engine.open_branch_review(self.repo, "plan") as review:
             self.assertEqual([row.verified_sha for row in review.merged_children], [one, two])
             self.assertTrue(review.merged_children_chain_valid)
+
+    def test_cleaned_delegation_replay_checks_owner_and_reachability_with_active_sibling(self):
+        child = self.delegate(allow=["src/a"])["child_branch"]
+        sibling = self.delegate(deputy="two", allow=["src/b"])["child_branch"]
+        tip = self.change(child, "src/a")
+        self.change("plan", "side")
+        receipt = self.engine.merge_branch(self.repo, child, tip, cleanup=True)
+        self.assertNotEqual(receipt.main_after, tip)
+        self.assertIsNone(_git.ref_oid(self.repo, _records.child_ref(child)))
+        self.assertEqual(self.engine.merge_branch(self.repo, child, tip, cleanup=True), receipt)
+        self.assertEqual(_git.head(self.parent), receipt.main_after)
+        self.assertEqual(len(self.engine.active_branch(self.repo, "plan").merged_children), 1)
+
+        path = Path(receipt.merge_record)
+        original = json.loads(path.read_bytes())
+        write_json(path, {**original, "delegation_generation": original["delegation_generation"] + 1})
+        with self.assertRaises(BbxError) as mismatch:
+            self.engine.merge_branch(self.repo, child, tip)
+        self.assertEqual(mismatch.exception.code, "DELEGATION_MISMATCH")
+        write_json(path, original)
+
+        # The verified child is reachable, but the published composite is not.
+        command(self.parent, "reset", "--hard", tip)
+        with self.assertRaises(BbxError) as moved:
+            self.engine.merge_branch(self.repo, child, tip)
+        self.assertEqual(moved.exception.code, "BASE_MOVED")
+        self.assertEqual(_git.head(self.parent), tip)
+        self.assertEqual(self.binding(sibling).delegation_state, "ACTIVE")
+
+    def test_takeover_requires_clear_parent_even_with_disjoint_sibling(self):
+        child = self.delegate(allow=["src/a"])["child_branch"]
+        self.delegate(deputy="two", allow=["src/b"])
+        draft = self.change(child, "src/a")
+        self.engine.escalate_delegation(self.repo, branch=child)
+        with self.assertRaises(BbxError) as blocked:
+            self.engine.takeover_delegation(self.repo, branch=child, draft_sha=draft)
+        self.assertEqual(blocked.exception.code, "OPEN_LEASES")
+        self.assertEqual(_git.head(self.parent), self.base)
+        self.assertEqual(self.binding(child).delegation_state, "ESCALATED")
 
     def test_disjoint_siblings_do_not_exempt_open_parent_slices(self):
         child = self.delegate(allow=["src/a"])["child_branch"]
