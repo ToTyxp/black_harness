@@ -14,11 +14,19 @@ _SPECIAL = re.compile(rb'["\\\x00-\x1f]')
 _SPACE = re.compile(rb'[ \t\r]+')
 _ATOM = re.compile(rb'[^ \t\r,\]}]+')
 _ERROR = {"message": True, "code": True}
+PARENT_KEYS = ("parentThreadId", "parent_thread_id")
+SPAWN_KEYS = ("thread_spawn", "threadSpawn")
+_PARENT = dict.fromkeys(PARENT_KEYS, True)
 _PARAMS = {
     "threadId": True, "conversationId": True, "turnId": True, "itemId": True, "delivery": True,
-    "thread": dict.fromkeys(("id", "cwd", "parentThreadId", "parent_thread_id"), True),
+    "thread": {
+        "id": True, "cwd": True, **_PARENT,
+        "source": {"subAgent": dict.fromkeys(SPAWN_KEYS, _PARENT)},
+    },
     "turn": {"id": True, "status": True, "rootTurnId": True, "error": _ERROR},
-    "item": dict.fromkeys(("id", "type", "status", "exitCode", "tool", "agentThreadId", "receiverThreadIds"), True),
+    "item": dict.fromkeys((
+        "id", "type", "phase", "delivery", "status", "exitCode", "tool", "agentThreadId", "receiverThreadIds",
+    ), True),
 }
 _ROOT = {"id": True, "method": True, "error": _ERROR, "params": _PARAMS, "result": _PARAMS}
 

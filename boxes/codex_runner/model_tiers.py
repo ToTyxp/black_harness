@@ -1,6 +1,7 @@
 """Decode and select Codex service tiers."""
 
 from collections.abc import Iterable, Mapping
+import re
 
 from contracts.policies.model_policy import DEFAULT_SERVICE_TIER_PREFERENCE, VALID_SERVICE_TIERS
 
@@ -49,9 +50,9 @@ def should_fallback_service_tier(detail: str, current_tier: str | None, remainin
     if not current_tier or not remaining_tiers:
         return False
     lowered = detail.lower()
-    if any(token in lowered for token in ("service_tier", "servicetier", "service tier")):
-        return True
-    names_tier = "tier" in lowered or (current_tier != "default" and current_tier in lowered.split())
+    names_tier = re.search(r"\b(?:service_?tier|tier)\b", lowered) is not None
+    if not names_tier and current_tier != "default":
+        names_tier = current_tier in lowered.split()
     return names_tier and any(hint in lowered for hint in _TIER_FAILURE_HINTS)
 
 

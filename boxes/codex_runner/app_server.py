@@ -12,7 +12,7 @@ from contracts.primitives.text_budget import clip_utf8
 from ._app_hold import hold, publish, reap
 from ._defaults import APP_RPC_TIMEOUT_SEC, PROCESS_SHUTDOWN_TIMEOUT_SEC
 from ._diagnostics import drain_stderr
-from ._frames import frames
+from ._frames import PARENT_KEYS, SPAWN_KEYS, frames
 from .home import child_environment
 from .wire import APPROVAL_METHODS, MESSAGE_LIMIT, approval_payload, encode
 
@@ -43,13 +43,17 @@ def parent_id(params: dict) -> str | None:
     thread = params.get("thread")
     if not isinstance(thread, dict):
         return None
-    for key in ("parentThreadId", "parent_thread_id"):
+    for key in PARENT_KEYS:
         if isinstance(parent := thread.get(key), str) and parent:
             return parent
     source = thread.get("source")
     subagent = source.get("subAgent") if isinstance(source, dict) else None
-    spawn = subagent.get("thread_spawn") or subagent.get("threadSpawn") if isinstance(subagent, dict) else None
-    parent = spawn.get("parent_thread_id") or spawn.get("parentThreadId") if isinstance(spawn, dict) else None
+    if not isinstance(subagent, dict):
+        return None
+    spawn = subagent.get(SPAWN_KEYS[0]) or subagent.get(SPAWN_KEYS[1])
+    if not isinstance(spawn, dict):
+        return None
+    parent = spawn.get(PARENT_KEYS[1]) or spawn.get(PARENT_KEYS[0])
     return parent if isinstance(parent, str) else None
 
 

@@ -31,7 +31,9 @@ from .home import (
 from .model_tiers import resolve_service_tier_candidates
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn
-from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state, valid_lease
+from .wire import (
+    MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state, result_frame, valid_lease,
+)
 
 
 SessionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
@@ -209,7 +211,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         if result is not None:
             if isinstance(entry := self.bindings.get(key), UnstartedTurn):
                 entry.mark_unconfirmed(self.config, result)
-            await connection.send({"frame_type": "result", **result})
+            await connection.send(result_frame(result))
 
     async def _run_turn(
         self, turn_request: dict, connection: TurnConnection, key: tuple[str, int] | None, pending: PendingTurn,
