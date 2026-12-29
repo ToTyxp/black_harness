@@ -9,16 +9,18 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
-from contracts.cli.cli_contract import derive_mcp_timeouts
+from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC, derive_mcp_timeouts
 from contracts.policies.model_policy import get_worker_context_policy
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import commit, git, init_repo
+from vocab import BbxError
 
 
 class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
@@ -74,6 +76,114 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             check=check,
         )
 
+    def test_current_source_and_git_export_agree_on_assets_and_mcp(self):
+        snapshots = []
+        for from_git in (False, True):
+            args = self.release_repo, self.tmp / f"current-{from_git}", self.second_release
+            snapshot = build_release_snapshot(*args, from_git=from_git)
+            self.assertEqual(build_release_snapshot(*args, from_git=from_git), snapshot)
+            validate_release_snapshot(snapshot, from_git=from_git)
+            validate_release_snapshot(snapshot, rollback=True)
+            self.assertTrue((snapshot / "bbx-conductor/agents/bbx-scout.md").is_file())
+            config = (snapshot / "bbx-runtime/mcp_config.json").read_bytes()
+            self.assertEqual(json.loads(config)["mcpServers"]["bbx"]["timeoutSeconds"], MCP_HOST_TIMEOUT_SEC)
+            snapshots.append(({p.relative_to(snapshot) for p in snapshot.rglob("*") if p.is_file()}, config))
+        self.assertEqual(*snapshots)
+
+    def test_incomplete_conductor_cannot_be_published_from_source_or_git(self):
+        source = self.tmp / "partial-source"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        (source / "boxes/conductor/agents/bbx-scout.md").unlink()
+        sha = init_repo(source)
+        for from_git in (False, True):
+            with self.subTest(from_git=from_git):
+                releases = self.tmp / f"partial-{from_git}"
+                with self.assertRaisesRegex(ValueError, "bbx-conductor/agents/bbx-scout.md"):
+                    build_release_snapshot(source, releases, sha, from_git=from_git)
+                self.assertFalse(os.path.lexists(releases / sha))
+                self.assertEqual(list(releases.glob(".staging-*")), [])
+
+    def test_incomplete_publisher_cannot_mask_missing_conductor_assets(self):
+        source = self.tmp / "publisher"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        conductor = source / "boxes/conductor"
+        # An unrelated file keeps the overall inventory count unchanged after removal.
+        (conductor / "extra.md").write_text("extra", encoding="utf-8")
+        prompts = conductor / "prompts"
+        unnamed = next(p for p in prompts.iterdir() if p.is_file()
+                       and p.name not in {"CODEX.md", "PLAN_AUDIT_PROMPT.md"})
+        releases = self.tmp / "incomplete"
+        with patch("assembly.build_release.__file__", str(source / "assembly/build_release.py")):
+            for relative in ("agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md", "skills/bbx-plan-max/SKILL.md",
+                             "prompts/PLAN_AUDIT_PROMPT.md", unnamed.relative_to(conductor).as_posix()):
+                with self.subTest(relative=relative):
+                    entry = conductor / relative
+                    saved = self.tmp / "saved"
+                    entry.rename(saved)
+                    try:
+                        expected = "prompts" if entry == unnamed else relative
+                        with self.assertRaisesRegex(ValueError, f"bbx-conductor/{expected}"):
+                            build_release_snapshot(source, releases, self.second_release)
+                        self.assertFalse((releases / self.second_release).exists())
+                        self.assertEqual(list(releases.glob(".staging-*")), [])
+                    finally:
+                        saved.rename(entry)
+
+    def test_invalid_conductor_manifest_rejected_before_source_and_git_publication(self):
+        source = self.tmp / "invalid-manifest"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        (source / "boxes/conductor/plugin.json").write_bytes(b'{"name":1,"name":2}')
+        sha = init_repo(source)
+        for from_git in (False, True):
+            with self.subTest(from_git=from_git):
+                releases = self.tmp / f"invalid-{from_git}"
+                with self.assertRaisesRegex(ValueError, "bbx-conductor/plugin.json"):
+                    build_release_snapshot(source, releases, sha, from_git=from_git)
+                self.assertFalse((releases / sha).exists())
+                self.assertEqual(list(releases.glob(".staging-*")), [])
+
+    def _check_stable_config(self, args, snapshot):
+        conductor = snapshot / "bbx-conductor"
+        self.assertFalse((conductor / "agents/bbx-scout.md").exists())
+        self.assertEqual(sum(p.is_file() for p in conductor.rglob("*")), 12)
+        validate_release_snapshot(snapshot, rollback=True)
+        path = snapshot / "bbx-runtime/mcp_config.json"
+        config = json.loads(path.read_bytes())
+        server = config["mcpServers"]["bbx"]
+        self.assertEqual(server["timeoutSeconds"], 2800)
+        self.assertNotEqual(server["timeoutSeconds"], MCP_HOST_TIMEOUT_SEC)
+        server["timeoutSeconds"] = MCP_HOST_TIMEOUT_SEC
+        path.chmod(0o644)
+        path.write_text(json.dumps(config), encoding="utf-8")
+        path.chmod(0o444)
+        with self.assertRaisesRegex(ValueError, "mcp_config.json.*2800"):
+            validate_release_snapshot(snapshot, rollback=True)
+        with self.assertRaisesRegex(ValueError, "mcp_config.json.*2800"):
+            build_release_snapshot(*args, from_git=True, rollback=True)
+        self.assertEqual(json.loads(path.read_bytes()), config)
+
+    def test_rollback_uses_target_timeout_without_worker_context_or_scout(self):
+        # Exercise the stable target contract even in a checkout without historical Git objects.
+        source = self.tmp / "stable-source"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        (source / "boxes/conductor/agents/bbx-scout.md").unlink()
+        (source / "contracts/primitives/batch_edits.py").unlink()
+        (source / "contracts/policies/model_policy.py").write_text('''
+from pathlib import Path
+from types import SimpleNamespace
+from contracts.primitives.json_strict import loads_strict
+
+
+def load_model_policy():
+    policy = loads_strict((Path(__file__).resolve().parents[2] / "model-policy.json").read_bytes())
+    return SimpleNamespace(max_turn_sec=max(row["max_sec"] for row in policy["effort_turn_timeouts"].values()))
+''', encoding="utf-8")
+        (source / "contracts/cli/cli_contract.py").write_text("MCP_HOST_TIMEOUT_SEC = 2800\n", encoding="utf-8")
+        args = source, self.tmp / "stable", init_repo(source)
+        snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
+        self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
+        self._check_stable_config(args, snapshot)
+
     def test_git_export_from_stable_release(self) -> None:
         if not (REPO_ROOT / ".git").exists():
             self.skipTest("No Git metadata in source export")
@@ -95,6 +205,7 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         turn_sec = max(row["max_sec"] for row in policy["effort_turn_timeouts"].values())
         server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
         self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(turn_sec, worker_context=None)[1])
+        self._check_stable_config(args, snapshot)
 
     def test_retired_git_export_is_rejected(self):
         sha = "4fdc987206443e9cb04b24d033eef8faa93dcdc3"
@@ -103,15 +214,74 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         with self.assertRaisesRegex(ValueError, "ARCHIVE_SUBDIR"):
             build_release_snapshot(REPO_ROOT, self.tmp / "releases", sha, from_git=True)
 
+    def test_git_export_pipeline_diagnostics_and_reaping(self):
+        # Real pipes and children, with a watchdog so a blocked stderr write fails the test.
+        program = '''
+import os, signal, sys
+signal.alarm(10)
+side, status, size, passthrough, *argv = sys.argv[1:]
+sys.stderr.write(side + "-start" + "x" * int(size) + side + "-end")
+sys.stderr.flush()
+if passthrough == "yes":
+    os.execvp(argv[0], argv)
+if side == "archive":
+    sys.stdout.buffer.write(b"stream")
+else:
+    assert sys.stdin.buffer.read() == b"stream"
+sys.exit(int(status))
+'''
+        popen = subprocess.Popen
+        for git_rc, tar_rc, size in ((7, 0, 0), (0, 9, 0), (7, 9, 128 * 1024), (0, 0, 128 * 1024)):
+            with self.subTest(git_rc=git_rc, tar_rc=tar_rc, size=size):
+                children = []
+                success = not (git_rc or tar_rc)
+
+                def launch(argv, **kwargs):
+                    if argv[0] == "git" and "archive" in argv:
+                        side, status = "archive", git_rc
+                    elif argv[0] == "tar":
+                        side, status = "untar", tar_rc
+                    else:
+                        return popen(argv, **kwargs)
+                    child = popen([sys.executable, "-B", "-c", program, side, str(status), str(size),
+                                   "yes" if success else "no", *argv], **kwargs)
+                    children.append(child)
+                    return child
+
+                releases = self.tmp / f"pipeline-{git_rc}-{tar_rc}"
+                args = self.release_repo, releases, self.second_release
+                with patch("assembly.build_release.subprocess.Popen", side_effect=launch):
+                    if success:
+                        snapshot = build_release_snapshot(*args, from_git=True)
+                        self.assertTrue((snapshot / "bbx-runtime/plugin.json").is_file())
+                    else:
+                        with self.assertRaises(BbxError) as raised:
+                            build_release_snapshot(*args, from_git=True)
+                        error = raised.exception
+                        self.assertEqual((error.phase, error.code), ("release", "GIT_ARCHIVE_FAILED"))
+                        self.assertIn(f"git archive rc={git_rc}, tar rc={tar_rc}", error.message)
+                        for side in ("archive", "untar"):
+                            self.assertIn(side + "-start" + "x" * size + side + "-end", error.message)
+                        self.assertFalse((releases / self.second_release).exists())
+                self.assertEqual([child.returncode for child in children], [git_rc, tar_rc])
+                for child in children:
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(child.pid, os.WNOHANG)
+
     def test_cached_incompatible_snapshots_fail_before_drain(self):
-        for missing in ("ARCHIVE_SUBDIR", "WORKSPACE_ID_FILE", "text_budget.py"):
+        for missing in ("ARCHIVE_SUBDIR", "WORKSPACE_ID_FILE", "text_budget.py", "hooks.json", "mcp_config.json"):
             with self.subTest(missing=missing):
                 releases = self.publish_root / missing
                 runtime = build_release_snapshot(
                     self.release_repo, releases, self.first_release, from_git=True,
                 ) / "bbx-runtime"
-                if missing == "text_budget.py":
-                    path = runtime / "contracts/primitives/text_budget.py"
+                if missing == "mcp_config.json":
+                    path = runtime / missing
+                    path.chmod(0o644)
+                    path.write_bytes(b'{"mcpServers":')
+                    path.chmod(0o444)
+                elif missing in ("text_budget.py", "hooks.json"):
+                    path = runtime / ("contracts/primitives/text_budget.py" if missing == "text_budget.py" else missing)
                     path.parent.chmod(0o755)
                     path.unlink()
                     path.parent.chmod(0o555)
