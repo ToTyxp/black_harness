@@ -1,0 +1,360 @@
+import { FlowNode, FlowEdge, DualBill, HardAlert, assertTopologicalDag, identifier, count, rate,
+  timestamp, shortText, ruleId, signedInt, boolean, branch } from './projection.mjs';
+import { SECURITY_DENY_THRESHOLD } from './config.mjs';
+
+const tokens = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens'];
+const latency = ['queue_wait_ms', 'ttft_ms', 'decode_ms'];
+const counters = ['step_count', 'compaction_count', 'subagent_spawns', 'approval_green', 'approval_red', 'tier_retries'];
+const timings = ['setup_ms', 'exec_ms', 'postcheck_ms'];
+const clean = row => Object.fromEntries(Object.entries(row).filter(([, v]) => v !== undefined));
+const time = ts => Date.parse(ts);
+const blocked = r => r.verdict === 'ISSUES_FOUND' || r.intent_aligned === false;
+const turnKey = p => JSON.stringify([p.session_id, p.turn_id]);
+const at = v => timestamp(v) ?? null;
+const list = v => Array.isArray(v) ? v : [];
+
+function totals(rows, fields, zero = []) {
+  const result = {};
+  for (const field of [...fields, ...zero]) {
+    const valid = tokens.includes(field) || zero.includes(field) ? count : rate;
+    const values = rows.map(r => valid(r[field])).filter(v => v !== undefined);
+    result[field] = values.length || zero.includes(field) ? values.reduce((a, b) => a + b, 0) : null;
+  }
+  return result;
+}
+
+function inference(parts, children, provider = 'codex') {
+  const rows = parts.map(p => p.event ?? p.metrics ?? p);
+  const sums = totals(rows, [...tokens, ...latency], counters);
+  const last = rows.at(-1) ?? {};
+  const subturns = [], child_turns = [], seen = new Set();
+  for (const [i, part] of parts.entries()) {
+    if (!identifier(part.turn_id)) continue;
+    const row = rows[i];
+    const duration = rate(row.duration_ms);
+    const ended = at(row.ts ?? row.ended_at);
+    const start = ended && duration != null ? time(ended) - duration : NaN;
+    subturns.push(clean({ session_id: identifier(part.session_id), turn_id: part.turn_id,
+      context_index: count(part.context_index), duration_ms: duration ?? null,
+      started_at: at(row.started_at) ?? (Math.abs(start) < 8.64e15 ? new Date(start).toISOString() : null),
+      ended_at: ended, ...totals([row], [...tokens, ...latency], counters) }));
+    for (const child of children.get(turnKey(part)) ?? []) {
+      const id = turnKey(child);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      child_turns.push({ session_id: child.session_id, turn_id: child.turn_id,
+        ...totals([child], [...tokens, ...latency], counters) });
+    }
+  }
+  return { provider, ...sums, subturns, child_turns, model: shortText(last.model) ?? null,
+    effort: identifier(last.effort) ?? null, requested_tier: identifier(last.requested_tier) ?? null,
+    resolved_tier: identifier(last.resolved_tier) ?? null,
+    denial_rules: [...new Set(rows.flatMap(r => list(r.denial_rules)).filter(ruleId))],
+    cache_hit_rate: sums.input_tokens && sums.cached_input_tokens != null && sums.cached_input_tokens <= sums.input_tokens
+      ? sums.cached_input_tokens / sums.input_tokens : null,
+    tok_per_sec: rate(last.tok_per_sec) ?? null,
+    completeness: rows.length && rows.every(r => count(r.input_tokens) != null && count(r.output_tokens) != null) ? 'complete' : 'partial' };
+}
+
+function gate(kind, verify, extra = {}) {
+  const v = verify ?? {};
+  return { gate_kind: kind, verify_ok: boolean(v.ok) ?? null, verify_reason: identifier(v.reason) ?? null,
+    exit_code: signedInt(v.exit_code) ?? null, vacuous: boolean(v.vacuous) ?? null,
+    ...totals([v], timings), ...extra };
+}
+
+function graphBuilder(trace_id) {
+  const nodes = [], edges = [], alerts = { active: [], closed: [] }, denials = new Map();
+  const graph = { trace_id, nodes, edges, alerts, corrupt_runs: 0, reviews: [], attempts: [],
+    timing_coverage: { total: 0, preflight_gate_ms: 0, review_llm_ms: 0 } };
+  function alert(code, node, closed = false) {
+    const item = HardAlert({ code, trace_id, node_id: node.id, ts: node.ended_at ?? node.started_at ?? null, closed: !!closed });
+    alerts[closed ? 'closed' : 'active'].push(item);
+  }
+  function add(kind, id, fields, metrics) {
+    const exec_kind = metrics.gate_kind ? 'det' : 'llm';
+    const node = FlowNode(clean({ kind, id, trace_id, exec_kind, ...fields, [exec_kind + '_metrics']: metrics }));
+    nodes.push(node);
+    if (metrics.approval_red && !node.non_billing_ref) deny(node, node.session_id, metrics.approval_red);
+    return node;
+  }
+  function deny(node, session, n) {
+    const id = session ?? node.id;
+    denials.set(id, { node, n: (denials.get(id)?.n ?? 0) + n });
+  }
+  function edge(from, to, kind, extra = {}) {
+    edges.push(FlowEdge(clean({ from: from.id, to: to.id, kind, ...extra })));
+  }
+  function finish() {
+    for (const { node, n } of denials.values()) if (n >= SECURITY_DENY_THRESHOLD) alert('SECURITY_DENY', node);
+    const billed = nodes.filter(n => !n.non_billing_ref);
+    graph.bill = DualBill({ llm: totals(billed.flatMap(n => n.llm_metrics ? [n.llm_metrics] : []), [...tokens, ...latency], counters),
+      det: totals(billed.flatMap(n => n.det_metrics ? [n.det_metrics] : []), timings) });
+    assertTopologicalDag(graph);
+    return graph;
+  }
+  return { graph, add, edge, alert, deny, finish };
+}
+
+function reviewNodes(g, row, children) {
+  const result = [];
+  for (const r of row.reviews) {
+    const id = `${row.instance_id}:r${r.round}`;
+    const fields = { instance_id: row.instance_id, round: r.round, started_at: at(r.started_at), ended_at: at(r.ended_at),
+      detail_key: `review:${row.instance_id}/${r.round}` };
+    const pre = g.add('review_preflight', 'review_preflight:' + id, fields,
+      gate('review_preflight', { exec_ms: r.preflight_gate_ms }));
+    let end = pre;
+    if (r.mode !== 'gate_only_skip') {
+      const e = r.event;
+      end = g.add('review_infer', 'review_infer:' + id, { ...fields, status: blocked(r) ? 'blocked' : 'passed',
+        session_id: identifier(e?.session_id), turn_id: identifier(e?.turn_id), fact_ids: e ? [e.fact_id] : [] },
+      inference(e ? [e] : [], children));
+      g.edge(pre, end, 'review_input', { artifact_id: identifier(r.reviewed_sha) });
+    }
+    if (blocked(r)) g.alert('UNRESOLVED_BLOCK', end, row.merge || r !== row.reviews.at(-1));
+    const coverage = g.graph.timing_coverage;
+    coverage.total++;
+    for (const k of ['preflight_gate_ms', 'review_llm_ms']) if (count(r[k]) != null) coverage[k]++;
+    g.graph.reviews.push({ instance_id: row.instance_id, round: r.round, reviewed_sha: identifier(r.reviewed_sha) ?? null,
+      preflight_gate_ms: count(r.preflight_gate_ms) ?? null, review_llm_ms: count(r.review_llm_ms) ?? null,
+      verdict: identifier(r.verdict) ?? null, intent_aligned: boolean(r.intent_aligned) ?? null });
+    result.push({ r, pre, end });
+  }
+  return result;
+}
+
+function materializeRounds(g, run, wave, owner, children) {
+  const gates = new Map();
+  for (const part of run.rounds) {
+    const { row, slice_id, round, unknown } = part;
+    const suffix = `${run.run_id}:${slice_id}:r${round}`;
+    const fields = { instance_id: run.instance_id, run_id: run.run_id, slice_id, round,
+      started_at: at(row.started_at), ended_at: unknown ? null : at(row.ended_at),
+      detail_key: `slice:${run.run_id}/${slice_id}/${round}` };
+    const previous = gates.get(slice_id);
+    let origin = previous ?? wave, label = previous ? 'rework_r1' : 'map_slice';
+    if (part.infer) {
+      const last = part.subturns.at(-1);
+      const metrics = inference(part.subturns, children);
+      metrics.tier_retries = part.tier_retries;
+      const infer = g.add('worker_infer', 'worker_infer:' + suffix, { ...fields,
+        session_id: identifier(last?.session_id), turn_id: identifier(last?.turn_id),
+        status: unknown ? 'unknown' : row.turn ? 'finished' : 'in_flight', fact_ids: part.events.map(e => e.fact_id) }, metrics);
+      g.edge(origin, infer, label);
+      origin = infer;
+      label = 'edits';
+      for (const attempt_id of part.startedIds) g.graph.attempts.push({ node_id: infer.id, attempt_id });
+    }
+    const verify = row.local_verify ?? row.verify;
+    const fail = row.fence_ok === false || verify?.ok === false || row.turn?.ok === false || row.state === 'failed';
+    const local = g.add('local_gate', 'local_gate:' + suffix, { ...fields,
+      status: unknown ? 'unknown' : fail ? 'failed' : row.ended_at ? 'finished' : 'pending' }, gate('local_gate', verify, {
+      fence_ok: boolean(row.fence_ok) ?? null, failure_class: identifier(row.reason ?? row.turn?.reason) ?? null,
+      deliverables: list(row.deliverables).filter(v => shortText(v) !== undefined),
+      read_pins_count: Object.keys(row.read_pins ?? {}).length,
+      dynamic_read_pins_count: Object.keys(row.dynamic_read_pins ?? {}).length }));
+    g.edge(origin, local, label);
+    gates.set(slice_id, local);
+    if (unknown) g.alert('LEASE_UNKNOWN', local);
+    else if (fail) g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
+      local, owner.merge || round < run.slices[slice_id].rounds.length || run.slices[slice_id].lease?.state === 'ABSORBED');
+  }
+  return gates;
+}
+
+// A persisted slice_heads map is cumulative. Only commit_map members belong to the final group.
+function publications(run) {
+  if (Array.isArray(run.publications)) return run.publications;
+  const landing = run.landed ?? run.partial_landed;
+  if (!landing) return [];
+  const group = list(landing.commit_map).map(c => c.slice_id);
+  const result = [];
+  for (const [sid, oid] of Object.entries(landing.slice_heads ?? {})) {
+    if (!identifier(oid) || group.includes(sid) || oid === landing.landed_oid) continue;
+    result.push({ landed_oid: oid, slice_heads: { [sid]: oid }, landed_at: run.slices[sid]?.lease?.ended_at });
+  }
+  result.push(landing);
+  return result;
+}
+
+function publish(g, run, wave, gates, prior) {
+  const outputs = [], executions = new Set();
+  let seq = 0;
+  for (const pub of publications(run)) {
+    const commits = list(pub.commit_map);
+    const members = commits.length ? commits.filter(c => identifier(c.landed_oid) &&
+      (!pub.slice_heads || pub.slice_heads[c.slice_id] === c.landed_oid)).map(c => c.slice_id) :
+      Object.keys(pub.slice_heads ?? {}).filter(s => pub.slice_heads[s] === pub.landed_oid);
+    const failure = pub.first_failure;
+    const failed = identifier(failure?.slice_id ?? failure);
+    const good = members.filter(s => s !== failed && gates.has(s));
+    function join(slices, success, verifies) {
+      const id = `join_gate:${run.run_id}:pub${++seq}`;
+      const unique = [];
+      for (const [sid, v] of verifies) {
+        if (!v) continue;
+        const execution = v.execution_id ?? v.batch_id ?? run.slices[sid]?.rounds?.at(-1)?.spec?.verify_cmd ?? sid;
+        const k = JSON.stringify([pub.publication_id ?? pub.landed_oid ?? seq, success, execution]);
+        if (executions.has(k)) continue;
+        executions.add(k);
+        unique.push(v);
+      }
+      const node = g.add('join_gate', id, { run_id: run.run_id, instance_id: run.instance_id,
+        status: success ? 'absorbed' : 'failed', ended_at: at(pub.landed_at ?? pub.ended_at ?? run.ended_at) },
+      gate('join_gate', unique[0], { ...totals(unique, timings), contributing_slices: slices, verify_ok: success }));
+      if (!slices.length) g.edge(wave, node, 'candidate');
+      for (const sid of slices) {
+        const row = run.slices[sid].rounds.at(-1);
+        g.edge(gates.get(sid), node, 'candidate', { artifact_id: identifier(row.pinned_oid),
+          failure_attribution: success ? undefined : [sid] });
+      }
+      if (success) outputs.push({ node, oid: pub.landed_oid, ts: node.ended_at, prior });
+      else g.alert('HARD_EXEC_FAIL', node);
+    }
+    if (identifier(pub.landed_oid) && good.length) {
+      const verifies = pub.group_verifies ? good.map(s => [s, pub.group_verifies[s]]) : [[good[0], pub.join_verify ?? pub.verify]];
+      join(good, true, verifies);
+    }
+    if (failed && gates.has(failed)) join([failed], false, [[failed, failure.verify ?? pub.group_verifies?.[failed]]]);
+  }
+  return outputs;
+}
+
+function rework(reviews, run) {
+  const paths = new Set([run.prior_review, ...run.rounds.map(p => p.row.spec?.prior_review)].filter(Boolean));
+  const matches = reviews.filter(({ r }) => blocked(r) && (paths.has(r.out_path) || paths.has(r.round)) &&
+    (!run.created_at || !r.ended_at || time(run.created_at) >= time(r.ended_at)));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function covered(output, reviews, ancestors) {
+  for (const [i, { r, pre }] of reviews.entries()) {
+    if (output.prior && r.round <= output.prior.r.round) continue;
+    const previous = reviews[i - 1]?.r;
+    if (!(time(output.ts) < time(r.started_at)) || (previous && !(time(output.ts) > time(previous.ended_at)))) continue;
+    if (output.oid === r.reviewed_sha || list(r.ancestor_oids).includes(output.oid) ||
+        ancestors.get(r.reviewed_sha)?.has(output.oid)) return pre;
+  }
+}
+
+// ancestors maps reviewed SHAs to proven ancestors. Unknown ancestry never creates a reduce_join edge.
+export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs = 0, leases = [] } = {}) {
+  const { instances, runs, delegations, events, steps, children } = linked;
+  const graphs = new Map(), branches = new Map();
+  function graph(id) {
+    if (!graphs.has(id)) graphs.set(id, graphBuilder(id));
+    return graphs.get(id);
+  }
+  for (const row of instances.values()) {
+    const g = graph(row.trace_id), id = row.instance_id;
+    const open = g.add('branch_open', 'branch_open:' + id, { instance_id: id, branch: branch(row.target_ref),
+      fact_ids: row.facts, started_at: at(row.created_at) }, gate('branch_open'));
+    const reviews = reviewNodes(g, row, children);
+    const state = { row, g, open, reviews, outputs: [], leads: [] };
+    branches.set(id, state);
+    if (row.merge) {
+      state.merge = g.add('merge_commit', 'merge_commit:' + id, { instance_id: id, ended_at: at(row.merged_at) }, gate('merge_commit'));
+      const last = reviews.at(-1);
+      if (last && last.r.verdict === 'PASS' && last.r.intent_aligned === true && last.r.reviewed_sha === row.merge.verified_sha) {
+        g.edge(last.end, state.merge, 'review_verdict', { artifact_id: row.merge.verified_sha });
+      }
+    }
+  }
+  for (const step of steps) {
+    const g = graph(step.trace_id), state = branches.get(step.instance_id);
+    const kind = step.lead ? 'lead_orchestrate' : 'plan';
+    const id = `${kind}:${step.conv_id}:${step.step_index}`;
+    const fields = { session_id: step.conv_id, started_at: at(step.ts), fact_ids: [step.fact_id],
+      instance_id: step.instance_id, detail_key: linked.grants.agy.has(step.conv_id) ? 'agy:' + step.conv_id : null };
+    const node = g.add(kind, id, fields, inference([step], children, 'agy'));
+    if (state) {
+      g.edge(state.open, node, 'contract');
+      state.leads.push(node);
+    }
+    for (const ref of step.refs) {
+      const b = branches.get(ref.instance_id);
+      const pointer = b.g.add('plan', `ref:${ref.instance_id}:${id}`, { ...fields, non_billing_ref: true,
+        instance_id: ref.instance_id }, { provider: 'agy', completeness: 'reference' });
+      b.g.edge(pointer, b.open, 'contract', { non_billing_ref: true });
+    }
+  }
+  for (const run of runs.values()) {
+    const state = branches.get(run.instance_id), { g, reviews, open, row } = state;
+    const wave = g.add('wave_dispatch', 'wave_dispatch:' + run.run_id, { run_id: run.run_id, instance_id: run.instance_id,
+      started_at: at(run.created_at), fact_ids: [run.fact_id] }, gate('wave_dispatch'));
+    const prior = rework(reviews, run);
+    if (prior) g.edge(prior.end, wave, 'rework_r2');
+    else {
+      const lead = state.leads.filter(n => time(n.started_at) <= time(run.created_at)).sort((a, b) => time(b.started_at) - time(a.started_at))[0];
+      g.edge(lead ?? open, wave, 'dispatch');
+    }
+    const gates = materializeRounds(g, run, wave, row, children);
+    if (run.corrupt) {
+      g.graph.corrupt_runs++;
+      g.alert('CONTROL_STATE_INCOMPLETE', wave);
+    } else state.outputs.push(...publish(g, run, wave, gates, prior));
+    for (const lease of run.publication_leases ?? []) {
+      if (lease.state === 'UNKNOWN' && lease.detail !== 'DEPENDENCY_WAIT') g.alert('LEASE_UNKNOWN', wave);
+    }
+  }
+  for (const d of delegations) {
+    const parent = branches.get(d.parent.instance_id), child = branches.get(d.child.instance_id), g = parent.g;
+    g.edge(parent.open, child.open, 'delegate', { artifact_id: d.delegation_id });
+    const oid = identifier(d.takeover_oid ?? d.merged_oid);
+    const kind = d.takeover_oid ? 'takeover' : oid ? 'join_gate' : 'delegation';
+    const node = g.add(kind, `${kind}:delegation:${d.delegation_id}`.replace('takeover:delegation:', 'takeover:'),
+      { delegation_id: d.delegation_id, instance_id: d.parent.instance_id, fact_ids: [d.fact_id],
+        ended_at: at(d.ended_at ?? d.updated_at), status: identifier(d.state) }, gate(kind));
+    const inputs = child.outputs.length ? child.outputs.map(o => o.node) : [child.merge ?? child.open];
+    for (const input of inputs) g.edge(input, node, 'reduce_join', { artifact_id: identifier(d.frozen_draft_sha) });
+    if (oid) parent.outputs.push({ node, oid, ts: node.ended_at });
+    if (d.unknown_child_leases > 0) g.alert('LEASE_UNKNOWN', node);
+    if (['ESCALATED', 'ABORTED'].includes(d.state)) g.alert('UNRESOLVED_BLOCK', node, oid || parent.merge);
+  }
+  for (const state of branches.values()) {
+    const { g, row, reviews, outputs, merge } = state;
+    for (const output of outputs) {
+      const pre = covered(output, reviews, ancestors);
+      if (pre) g.edge(output.node, pre, 'reduce_join', { artifact_id: output.oid });
+      else if (merge && !reviews.length) g.edge(output.node, merge, 'reduce_join', { artifact_id: output.oid });
+    }
+    const parent = branches.get(row.parent_instance_id);
+    if (merge && parent && !delegations.some(d => d.child === row) && identifier(row.merge.main_after)) {
+      const pre = covered({ ts: row.merged_at, oid: row.merge.main_after }, parent.reviews, ancestors);
+      if (pre) g.edge(merge, pre, 'reduce_join', { artifact_id: row.merge.main_after });
+    }
+  }
+  for (const e of events) {
+    const g = graph(e.trace_id), state = branches.get(e.instance_id);
+    const kind = e.gate_failure ? 'review_preflight' : e.inference ? 'exec_infer' : 'control_event';
+    const id = e.gate_failure ? `rev_gate_fail:${e.instance_id}:${e.event_id}` : 'event:' + e.event_id;
+    const node = g.add(kind, id, { fact_ids: [e.fact_id], ended_at: at(e.ts),
+      instance_id: e.trace_id === 'unbound_stream' ? undefined : identifier(e.instance_id),
+      session_id: e.inference ? identifier(e.session_id) : undefined, turn_id: e.inference ? identifier(e.turn_id) : undefined },
+    e.inference ? inference([e], children) : gate(kind, { exit_code: e.exit_code }));
+    if (e.gate_failure) {
+      g.edge(state.open, node, 'contract');
+      g.alert('HARD_EXEC_FAIL', node, state.merge || state.reviews.some(r => time(r.r.ended_at) > time(e.ts)));
+    } else if (['GIT_FENCE_DENY', 'SUBAGENT_GUARD_DENY'].includes(e.anomaly_type)) g.alert('SECURITY_DENY', node);
+    else if (e.action === 'pre_tool_deny') g.deny(node, e.session_ref ?? e.conv_id, 1);
+    else if (e.action === 'turn_failed' && e.exit_code !== 130 && e.is_anomaly !== false) g.alert('HARD_EXEC_FAIL', node);
+  }
+  const rendered = new Set([...graphs.values()].flatMap(g => g.graph.nodes.flatMap(n =>
+    (n.llm_metrics?.subturns ?? []).map(turnKey))));
+  for (const live of linked.live) {
+    if (!identifier(live.session_id) || !identifier(live.turn_id) || rendered.has(turnKey(live))) continue;
+    rendered.add(turnKey(live));
+    const run = runs.get(live.run_id), g = graph(run?.trace_id ?? 'unbound_stream');
+    g.add('live_turn', `live:${live.session_id}:${live.turn_id}`, { session_id: live.session_id, turn_id: live.turn_id,
+      status: 'in_flight', non_billing_ref: true }, inference([live], children));
+  }
+  if (corrupt_runs || leases.length) {
+    const g = graph('unbound_stream');
+    g.graph.corrupt_runs += corrupt_runs;
+    const node = g.add('control_state', 'control_state', {}, gate('control_state'));
+    if (corrupt_runs) g.alert('CONTROL_STATE_INCOMPLETE', node);
+    for (const lease of leases) if (lease.state === 'UNKNOWN' && lease.detail !== 'DEPENDENCY_WAIT') g.alert('LEASE_UNKNOWN', node);
+  }
+  return [...graphs.values()].map(g => g.finish());
+}
