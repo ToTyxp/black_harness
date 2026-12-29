@@ -116,6 +116,14 @@ def _executed_failures(oid, commands, memo):
             yield cmd, result
 
 
+def _has_executed_prior_failure(trees, prior_cmds, memo):
+    return any(
+        (oid, cmd) in memo and _executed_failure(memo[oid, cmd])
+        for oid in trees
+        for cmd in prior_cmds
+    )
+
+
 def _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo):
     commands = sorted(prior_cmds)
     failed_cmd, failed_res = _verify_prefix(repo, tip, commands, memo)
@@ -137,8 +145,9 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     commands = prior_cmds | {item.verify_cmd for item in group[:rank]}
     incomplete = _incomplete_evidence(tree_r, commands, memo)
     baseline = None
-    # An executed prior failure can expose a broken tip even when full attribution is unsafe.
-    if rank == 1 and prior_cmds and (not incomplete or any(_executed_failures(tree_r, prior_cmds, memo))):
+    prefix_trees = tuple(item.landed_oid for item in group)
+    # Any executed prior failure observed across verified prefixes can expose a broken tip.
+    if rank == 1 and prior_cmds and (not incomplete or _has_executed_prior_failure(prefix_trees, prior_cmds, memo)):
         baseline = _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo)
     if incomplete:
         return None, failed_res

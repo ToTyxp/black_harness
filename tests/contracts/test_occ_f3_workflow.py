@@ -418,6 +418,54 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
     def test_persistent_prior_postcheck_failure_with_nonzero_exit_still_checks_baseline_and_resumes(self):
         self._assert_prior_postcheck_baseline_recovery(2)
 
+    def test_two_slice_group_first_prefix_setup_failure_still_checks_baseline_and_resumes(self):
+        prior, first, second = self.submit(
+            "two-slice-baseline",
+            dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),
+            dict(spec("first"), verify_cmd="test -f src/first.txt"),
+            dict(spec("second"), verify_cmd="test -f src/second.txt"),
+        ).tickets
+        self.job(prior.lease_id)
+        self.assertEqual(self.wait(prior.lease_id)["state"], "ABSORBED")
+        self.assertTrue(self.job(first.lease_id)["ok"])
+        self.assertTrue(self.job(second.lease_id)["ok"])
+        other, = self.submit("advance-two", dict(spec("other"), verify_cmd="test -f src/other.txt")).tickets
+        self.job(other.lease_id)
+        self.assertEqual(self.wait(other.lease_id)["state"], "ABSORBED")
+        tip = _git.head(self.child)
+        checkout = _verify._checkout
+        injected = []
+
+        def fail_first_prefix_checkout(repo, oid, target):
+            names = set(_git.output(repo, "ls-tree", "-r", "--name-only", oid, "src").decode().splitlines())
+            if "src/first.txt" in names and "src/other.txt" in names and "src/second.txt" not in names and not injected:
+                injected.append(oid)
+                raise OSError("transient first-prefix checkout failure")
+            return checkout(repo, oid, target)
+
+        with patch.object(_verify, "_checkout", side_effect=fail_first_prefix_checkout), \
+                patch.object(_git, "advance", side_effect=AssertionError("baseline is failing")):
+            self.check_error("BASELINE_VERIFY_FAILED", self.wait, first.lease_id)
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(_git.head(self.child), tip)
+        self.assertFalse((self.child / "src/first.txt").exists())
+        self.assertFalse((self.child / "src/second.txt").exists())
+        run = self.repo_state.run(first.run_id)
+        for sid in ("first", "second"):
+            item = run["slices"][sid]
+            self.assertEqual(item["lease"]["state"], "SUBMITTED")
+            self.assertFalse(item.get("reported"))
+            self.assertNotIn("failure_attribution", item["rounds"][-1])
+            self.assertNotIn("join_verify", item["rounds"][-1])
+        open_states = {(lease.lease_id, lease.state) for lease in self.engine.open_leases(self.repo, "delivery")}
+        self.assertEqual(open_states, {(first.lease_id, "SUBMITTED"), (second.lease_id, "SUBMITTED")})
+        (self.child / "src/other.txt").unlink()
+        commit_paths(self.child, "Restore prior obligation", "src/other.txt")
+        self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+        self.assertEqual(self.wait(second.lease_id)["state"], "ABSORBED")
+        self.assertTrue((self.child / "src/first.txt").exists())
+        self.assertTrue((self.child / "src/second.txt").exists())
+
     def assert_baseline_recovery(self):
         prior, innocent = self.submit(
             "original", dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),

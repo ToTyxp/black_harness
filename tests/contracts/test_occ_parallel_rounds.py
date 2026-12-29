@@ -217,6 +217,46 @@ class OccParallelRoundsExam(OccTestBase):
             outcome = _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [candidate])
         self.assertIsNone(outcome.attribution)
 
+    def test_multi_slice_group_uses_terminal_prior_failure_when_first_prefix_setup_fails(self):
+        first = _group_bisect.GroupCandidate("one", "l1", "s1", "r1", "own1", {}, "t1", True)
+        second = _group_bisect.GroupCandidate("two", "l2", "s2", "r2", "own2", {}, "t2", True)
+        prior = [("prior", "check")]
+        setup_t1 = {
+            cmd: VerifyResult(False, 1, cmd, "t1 checkout", "VERIFY_SETUP_FAILED", False)
+            for cmd in ("check", "own1")
+        }
+        for term_reason in ("VERIFY_NONZERO_EXIT", "VERIFY_POSTCHECK_FAILED"):
+            terminal = {
+                "check": VerifyResult(False, 1, "check", "terminal fail", term_reason, False),
+                "own1": VerifyResult(True, 0, "own1", "", "", False),
+                "own2": VerifyResult(True, 0, "own2", "", "", False),
+            }
+            broken_tip = {"check": VerifyResult(False, 1, "check", "broken tip", "VERIFY_NONZERO_EXIT", False)}
+            with (self.subTest(term_reason=term_reason),
+                  patch.object(_verify, "verify_many", side_effect=[terminal, setup_t1, broken_tip]) as verify,
+                  self.assertRaises(BbxError) as error):
+                _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [first, second])
+            verify.assert_called_with(self.repo, "tip", ["check"])
+            self.assertEqual(error.exception.code, "BASELINE_VERIFY_FAILED")
+            self.assertIn("tip check\nbroken tip", str(error.exception))
+            healthy_tip = {"check": VerifyResult(True, 0, "check", "", "", False)}
+            with patch.object(_verify, "verify_many", side_effect=[terminal, setup_t1, healthy_tip]) as verify:
+                outcome = _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [first, second])
+            verify.assert_called_with(self.repo, "tip", ["check"])
+            self.assertEqual(outcome.failed, first)
+            self.assertIsNone(outcome.attribution)
+            self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(setup_t1["check"]))
+        setup_t2 = {
+            cmd: VerifyResult(False, 1, cmd, "t2 checkout", "VERIFY_SETUP_FAILED", False)
+            for cmd in ("check", "own1", "own2")
+        }
+        with patch.object(_verify, "verify_many", side_effect=[setup_t2, setup_t1]) as verify:
+            outcome = _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [first, second])
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(outcome.failed, first)
+        self.assertIsNone(outcome.attribution)
+        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(setup_t1["check"]))
+
     def test_group_setup_only_skips_baseline_with_prior_obligations(self):
         candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "b", {}, "joined", True)
         joined = {cmd: VerifyResult(False, 1, cmd, "checkout", "VERIFY_SETUP_FAILED", False) for cmd in ("b", "a")}
