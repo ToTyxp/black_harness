@@ -443,29 +443,25 @@ class ConductorTests(unittest.TestCase):
         schema = loads_strict(self._read(f"prompts/{REVIEW_SCHEMA}"))
         review_fields = {"verdict": "string", "intent_aligned": "boolean", "problem_summary": "string",
                          "issues": "array", "assumptions": "array", "open_items": "array"}
-        self.assertEqual(schema["type"], "object")
-        self.assertIs(schema["additionalProperties"], False)
-        self.assertCountEqual(schema["required"], review_fields)
         fields = schema["properties"]
-        self.assertEqual({key: field["type"] for key, field in fields.items()}, review_fields)
-        self.assertTrue(all(field["description"] for field in fields.values()))
+        issue = fields["issues"]["items"]
+        issue_fields = dict.fromkeys(("severity", "title", "location", "fix"), "string")
+        for obj, expected in ((schema, review_fields), (issue, issue_fields)):
+            self.assertEqual(obj["type"], "object")
+            self.assertIs(obj["additionalProperties"], False)
+            self.assertCountEqual(obj["required"], expected)
+            properties = obj["properties"]
+            self.assertEqual({key: field["type"] for key, field in properties.items()}, expected)
+            self.assertTrue(all(field["description"] for field in properties.values()))
         self.assertEqual(fields["verdict"]["enum"], ["PASS", "ISSUES_FOUND"])
         for name in ("assumptions", "open_items"):
             self.assertEqual(fields[name]["items"], {"type": "string"})
-        issue = fields["issues"]["items"]
-        self.assertEqual(issue["type"], "object")
-        self.assertIs(issue["additionalProperties"], False)
-        self.assertCountEqual(issue["required"], ["severity", "title", "location", "fix"])
-        self.assertEqual(issue["properties"].keys(), set(issue["required"]))
-        self.assertTrue(all(field["type"] == "string" and field["description"]
-                            for field in issue["properties"].values()))
         self.assertEqual(issue["properties"]["severity"]["enum"], ["P0", "P1"])
 
     def test_branch_review_prompt_uses_pinned_evidence_and_blocking_issues(self):
         review = self._read("prompts/CODE_REVIEW_PROMPT.md")
         self.assertRegex(review, r"`<base_ref> == base_sha`[^\n]*`HEAD == head_sha`[^\n]*"
-                                 r"`refs/heads/main`[^\n]*`main_base_sha`[^\n]*"
-                                 r"`gate`")
+                                 r"`refs/heads/main`[^\n]*`main_base_sha`[^\n]*`gate`")
         self.assertIn("`git diff <scope.diff_range> --`", review)
         self.assertIn("`base_sha...head_sha`", review)
         self.assertCountEqual(re.findall(r"^- `(\w+)`：", review, re.M), get_review_policy().modes)
@@ -476,15 +472,12 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(clause, final)
         self.assertRegex(review, r"`incremental`[^\n]*`prior_reviewed_sha\.\.head_sha`")
         self.assertNotRegex(review, r"git diff [^`\n]*(?:HEAD|base_ref)|\.\.HEAD")
-        for anchor in ("`plan`", "`prior_review`"):
+        for anchor in ("`plan`", "`prior_review`", "严禁新编对抗性探针", "`P2` 和 `open_items` 不阻断 `PASS`",
+                       "`intent_aligned` 独立判定", f"自动绑定 [{REVIEW_SCHEMA}]({REVIEW_SCHEMA})"):
             self.assertIn(anchor, review)
         self.assertRegex(review, r"`plan`[^\n]*只读打开该一手计划原件[^\n]*锁定目标、功能边界和设计取舍")
         self.assertRegex(review, r"`prior_review`[^\n]*直接只读打开该一手报告[^\n]*上轮 `P0/P1` 阻断项已闭环")
         self.assertRegex(review, r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*根审查者")
-        self.assertIn("严禁新编对抗性探针", review)
-        self.assertIn("`P2` 和 `open_items` 不阻断 `PASS`", review)
-        self.assertIn("`intent_aligned` 独立判定", review)
-        self.assertIn(f"自动绑定 [{REVIEW_SCHEMA}]({REVIEW_SCHEMA})", review)
         self.assertEqual(re.findall(r"^### (.+)$", review, re.M), ["Verdict", "Issues", "Open Items"])
 
     def test_pr_summary_has_five_sections(self):

@@ -307,8 +307,14 @@ def _check_conductor(path):
 
 def check_plugin_manifests(root: Path) -> list[Finding]:
     conductor = root / "boxes/conductor"
-    checks = [(conductor / "plugin.json", _check_conductor), (root / "assembly/build_release.py", _check_runtime)]
-    checks.extend((path, _check_agent) for path in sorted((conductor / "agents").glob("*.md")))
+    plugin = conductor / "plugin.json"
+    builder = root / "assembly/build_release.py"
+    agents = conductor / "agents"
+    # Policy-only source trees have no plugin assets. A repository or either bundle requires both manifests.
+    if not any(path.exists() for path in (root / "repo-layout.json", plugin, builder, agents)):
+        return []
+    checks = [(plugin, _check_conductor), (builder, _check_runtime)]
+    checks.extend((path, _check_agent) for path in sorted(agents.glob("*.md")))
     issues = []
     for path, check in checks:
         try:
