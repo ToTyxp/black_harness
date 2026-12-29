@@ -119,11 +119,19 @@ def _diff_check(repo, revisions):
         raise BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or "diff --check",
                        exit_code=result.returncode)
     conflicts, warnings = [], []
-    for line in os.fsdecode(result.stdout).splitlines():
+    expect_body = False
+    for line in os.fsdecode(result.stdout).split("\n"):
+        # Only line-level whitespace errors echo the added source with a '+' prefix.
+        # A diagnostic path can itself start with '+'.
+        if expect_body and line.startswith("+"):
+            expect_body = False
+            continue
+        expect_body = False
         if re.search(r":\d+: leftover conflict marker$", line):
             conflicts.append(line)
-        elif re.search(r":\d+: ", line) and not line.startswith("+"):
+        elif re.search(r":\d+: ", line):
             warnings.append(line)
+            expect_body = not line.endswith(": new blank line at EOF.")
     return ReviewDiffCheck(tuple(conflicts), tuple(warnings))
 
 
@@ -301,6 +309,8 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                          gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None,
                          prior_reviewed_sha=None, review_mode=None,
                          preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
+    if not isinstance(review, _OpenReview):
+        raise BbxError("review", "INVALID_REVIEW_HANDLE", "Use the snapshot returned by open_branch_review")
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)

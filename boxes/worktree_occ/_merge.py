@@ -37,6 +37,7 @@ class _ChildGate:
     verified: str
     current: str
     landing: str | None = field(default=None, compare=False)
+    construct_ms: int = field(default=0, compare=False)
 
 
 def _elapsed_ms(start):
@@ -55,11 +56,30 @@ def takeover(repo, state, branch, draft_sha):
     return _merge_branch_to_base(repo, state, branch, draft_sha, cleanup=False, subbranch=True, takeover=True)
 
 
+def _parent_scope_owner(state, delegation, previous):
+    if delegation and delegation.state == "ACTIVE":
+        return delegation
+    if not previous or previous.get("takeover") or not previous.get("delegation_id"):
+        return None
+    # Cleanup removes the child binding. Only a permanent receipt can identify
+    # the settled delegation whose scope was audited at publication.
+    owner = delegation or _records.read_delegation(state, previous["delegation_id"])
+    if (owner.generation != previous.get("delegation_generation")
+            or owner.child_instance_id != previous["instance_id"]
+            or owner.parent_instance_id != previous.get("parent_instance_id")
+            or HEADS_PREFIX + owner.child_branch != previous["target_ref"]
+            or HEADS_PREFIX + owner.parent_branch != previous.get("dest_ref")):
+        raise BbxError("merge", "DELEGATION_MISMATCH", previous["target_ref"])
+    if owner.state != "ABSORBED" or owner.merged_oid != previous["main_after"]:
+        raise BbxError("delegate", "DELEGATION_REVOKED", owner.delegation_id)
+    return owner
+
+
 def _require_parent_clear(state, dest, delegation):
-    if not delegation or delegation.state != "ACTIVE":
+    if not delegation:
         leases.require_clear(state, dest, "merge")
         return
-    # Only an active, scope-audited delivery can coexist with disjoint siblings.
+    # Publication and replay both require disjoint, known sibling scopes.
     if leases.open_for(state, dest):
         raise BbxError("merge", "OPEN_LEASES", dest)
     for sibling in _records.for_parent(state, dest):
@@ -123,7 +143,7 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
                     _finish_merge(repo, state, path, pending_path, row)
             leases.require_clear(state, target, "merge")
             if subbranch:
-                _require_parent_clear(state, dest, delegation)
+                _require_parent_clear(state, dest, _parent_scope_owner(state, delegation, paths[2]))
             snapshot = load_branch_snapshot(state, target)
             if approved is not None and approved != snapshot:
                 raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)
@@ -294,8 +314,11 @@ def _audit_paths(paths, patterns, lease):
 def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, takeover):
     child, parent = request.child, request.parent
     current, verified = request.current, request.verified
-    if gated is not None and request != gated:
-        raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
+    pre_gate_ms = 0
+    if gated is not None:
+        if request != gated:
+            raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
+        pre_gate_ms = gated.construct_ms
     if pending and pending["parent_instance_id"] != parent.instance_id:
         raise BbxError("merge", "BRANCH_INSTANCE_MISMATCH", parent.target_ref)
     checkout = g.checkout_for_update(repo, parent.target_ref, required=True)
@@ -329,7 +352,7 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
     cached = (cacheable and child.gate_verified_sha == verified
               and child.gate_verified_contract_version == child.contract_version)
     if not takeover and not cached and gated is None:
-        return replace(request, landing=after)
+        return replace(request, landing=after, construct_ms=_elapsed_ms(started))
     if gated and cacheable:
         save_branch_snapshot(state, replace(child, gate_verified_sha=verified,
                                             gate_verified_contract_version=child.contract_version))
@@ -338,7 +361,7 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
         changed_files=files, merge_parents=() if fast_forward else (current, verified),
     )
     timing = pending["timing"] if pending and "timing" in pending else {
-        "child_gate_ms": gate_ms, "merge_construct_ms": _elapsed_ms(started), "cas_checkout_ms": 0,
+        "child_gate_ms": gate_ms, "merge_construct_ms": pre_gate_ms + _elapsed_ms(started), "cas_checkout_ms": 0,
     }
     return row, timing
 
