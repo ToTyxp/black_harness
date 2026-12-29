@@ -120,6 +120,8 @@ def _delegation_summary(lease, states):
 
 
 def _merged_at(path, receipt):
+    if merged_at := receipt.get("merged_at"):
+        return merged_at
     history = read_json(path.with_suffix(".history"))
     if not history or not all(receipt.get(key) and history.get(key)
                               for key in ("target_ref", "instance_id", "verified_sha")):
