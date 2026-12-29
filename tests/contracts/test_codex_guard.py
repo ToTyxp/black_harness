@@ -43,6 +43,22 @@ class CodexGuardTests(unittest.TestCase):
                              "deny" if child else "abstain")
             self.assertEqual(self.shell("cat ~/.agents/skills/item", child=child), "deny" if child else "abstain")
 
+    def test_subagent_signals_apply_to_paths_and_bbx_dispatch(self):
+        branch = {"repo": str(self.repo), "branch": self.branch, "goal": "Test", "gate": "true", "coordinator": "codex"}
+        for flag in (False, True):
+            for explicit in (False, True):
+                for tool, args in (
+                    ("Bash", {"command": "cat .system_generated/logs/events"}),
+                    ("mcp__bbx__bbx_branch", branch),
+                ):
+                    with self.subTest(flag=flag, explicit=explicit, tool=tool):
+                        request = HostToolRequest(tool, args, cwd=str(self.repo), workspace=str(self.repo), subagent=flag)
+                        verdict = self.guard.inspect_codex_tool(request, subagent=explicit, branch_binding=self.binding)
+                        self.assertEqual(verdict.action, "deny" if flag or explicit else "abstain")
+                        self.assertIsNone(verdict.identity)
+                        if flag and not explicit:
+                            self.assertEqual(self.guard.inspect_codex_tool(request, branch_binding=self.binding), verdict)
+
     def test_quoted_heredocs_keep_data_out_of_command_and_binding_streams(self):
         data = "cat <<'ONE' <<-\"TWO\"\nbbx consult\nONE\n\tbbx submit\n\tTWO\n"
         self.assertEqual(self.shell(data + "echo done", child=True), "abstain")

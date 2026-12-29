@@ -167,6 +167,7 @@ def inspect_codex_tool(
     """Check visible host inputs without authenticating them as AGY or granting approval."""
     try:
         home = resolve_host_home()
+        subagent = bool(subagent or req.subagent)
         role = "subagent" if subagent else "coordinator"
         paths = replace(ProtectedPaths.for_host(home, host_role=role), require_direct_bbx=True)
         cwd = req.cwd

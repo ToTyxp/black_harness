@@ -109,7 +109,7 @@ def _parse_lock_identity(text: str) -> SessionIdentity:
     return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
 
 
-def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | None:
+def _identity_from_input(text: str, *, user_input: bool, subagent: bool = False) -> SessionIdentity | None:
     text = text.lstrip()
     if text.startswith("[SUBAGENT_LOCK"):
         return _parse_lock_identity(text)
@@ -126,19 +126,19 @@ def _identity_from_input(text: str, *, user_input: bool) -> SessionIdentity | No
             return SessionIdentity("untrusted", reason="Subagent message lacks content.")
         return SessionIdentity("untrusted", reason="Subagent message lacks a valid lock.")
     if (
-        text.startswith("<SYSTEM_MESSAGE>") and "[Message]" in text
+        text.startswith("<SYSTEM_MESSAGE>") and (user_input or "[Message]" in text)
         or _ENVELOPE.search(text)
         or not user_input and "[SUBAGENT_LOCK" in text
     ):
         return SessionIdentity("untrusted", reason="Unrecognized system message.")
     if user_input and text:
-        return SessionIdentity("coordinator")
+        return SessionIdentity("subagent" if subagent else "coordinator")
     return None
 
 
-def _authenticate_transcript(path: str) -> SessionIdentity:
+def _authenticate_transcript(path: str, *, subagent: bool = False) -> SessionIdentity:
     coordinator = None
-    subagent = None
+    child_identity = None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -161,7 +161,7 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
                 content = record.get("content")
                 if not isinstance(content, str):
                     raise ValueError("Invalid transcript content")
-                identity = _identity_from_input(content, user_input=kind == "USER_INPUT")
+                identity = _identity_from_input(content, user_input=kind == "USER_INPUT", subagent=subagent)
                 if identity is not None:
                     if identity.kind in ("locked", "untrusted"):
                         return identity
@@ -169,16 +169,16 @@ def _authenticate_transcript(path: str) -> SessionIdentity:
                         # A host preamble can precede the initial subagent message.
                         coordinator = identity
                     elif identity.kind == "subagent":
-                        subagent = identity
+                        child_identity = identity
     except (OSError, ValueError, RecursionError):
         return SessionIdentity("untrusted", reason="Session transcript is unreadable or malformed.")
-    return subagent or coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
+    return child_identity or coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
 
 
 def authenticate(req: HostToolRequest) -> SessionIdentity:
     """Read the initial identity before the host verifies instance-dependent locks."""
-    transcript = _authenticate_transcript(req.transcript_path) if req.transcript_path else None
+    transcript = _authenticate_transcript(req.transcript_path, subagent=req.subagent) if req.transcript_path else None
     if transcript is not None and transcript.kind != "coordinator":
         return transcript
-    direct = _identity_from_input(req.last_user_input, user_input=True)
+    direct = _identity_from_input(req.last_user_input, user_input=True, subagent=req.subagent)
     return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
