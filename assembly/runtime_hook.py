@@ -128,6 +128,17 @@ def _has_plan_artifact(artifact_dir: str) -> bool:
     return False
 
 
+def _extract_agy_subagent(payload: Mapping[str, Any], conversation_id: str) -> bool:
+    root = payload.get("rootConversationId")
+    if root is None:
+        return False
+    if type(root) is not str or not root.strip():
+        raise ValueError("Field 'rootConversationId' must be a nonblank string")
+    if not conversation_id.strip():
+        raise ValueError("Field 'rootConversationId' requires a nonblank 'conversationId'")
+    return root != conversation_id
+
+
 def _build_host_request(payload: Mapping[str, Any]) -> HostToolRequest:
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, Mapping):
@@ -163,6 +174,7 @@ def _build_host_request(payload: Mapping[str, Any]) -> HostToolRequest:
         transcript_path=transcript_path,
         last_user_input=last_user_input,
         conversation_id=conversation_id,
+        subagent=_extract_agy_subagent(payload, conversation_id),
     )
 
 

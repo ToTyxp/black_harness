@@ -71,6 +71,29 @@ class CodexProjectHookTests(AssemblyTestBase):
                     self.assertIn("guard:host.branch_protect", reason)
                     self.assertIn(reason, ledger_rows(self.log_dir)[-1]["local_only"]["raw_diag"])
 
+    def test_pre_tool_use_carries_child_signal_on_guard_request(self):
+        current = self.releases_dir / "current"
+        self.enterContext(patch.multiple(codex_hook, _CURRENT=current, _ENTRY=(current / ENTRY).resolve()))
+        self.enterContext(patch("assembly.container.build_runtime", return_value=self.runtime))
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(self.home / ".codex")))
+        guard = self.runtime.guard
+        inspect = self.enterContext(patch.object(type(guard), "inspect_codex_tool", wraps=guard.inspect_codex_tool))
+        payload = {
+            "hook_event_name": "PreToolUse", "session_id": "codex-session", "cwd": str(self.project),
+            "tool_name": "Bash", "tool_input": {"command": "git status"},
+        }
+        for fields, child in (
+            ({}, False), ({"source": "subagent"}, True), ({"agent_id": "agent"}, True),
+            ({"parent_thread_id": "parent"}, True), ({"parent_session_id": "parent"}, True),
+        ):
+            with self.subTest(fields=fields):
+                inspect.reset_mock()
+                self.assertEqual(codex_hook._handle("PreToolUse", self.project, {**payload, **fields}), {})
+                inspect.assert_called_once()
+                request, = inspect.call_args.args
+                self.assertIs(request.subagent, child)
+                self.assertEqual(request.conversation_id, "codex-session")
+
     def test_confirmation_rule_in_dialog_refusal_and_ledger(self):
         current = self.releases_dir / "current"
         self.enterContext(patch.multiple(codex_hook, _CURRENT=current, _ENTRY=(current / ENTRY).resolve()))

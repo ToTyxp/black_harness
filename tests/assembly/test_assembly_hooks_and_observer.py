@@ -484,6 +484,44 @@ class AssemblyHookTests(_assembly_test_base.AssemblyTestBase):
         self._run_hook("PreToolUse", "")
         self.assertGreater(_events_bytes(), bytes_after_exec)
 
+    def test_pre_tool_use_translates_agy_root_conversation(self) -> None:
+        repo = self.tmp / "host-session"
+        repo.mkdir()
+        branch = {"name": "bbx_branch", "args": {
+            "repo": str(repo), "branch": "feat/topic", "goal": "Inspect", "gate": "true",
+        }}
+        consult = {"name": "bbx_consult", "args": {"prompt_text": "Inspect"}}
+        payload = {"cwd": str(repo), "lastUserInput": "Inspect", "conversationId": "current"}
+        for fields, call, expected in (
+            ({}, branch, "allow"),
+            ({"rootConversationId": None}, branch, "allow"),
+            ({"rootConversationId": "current"}, branch, "allow"),
+            ({"rootConversationId": "parent"}, branch, "deny"),
+            ({"rootConversationId": "parent"}, consult, "allow"),
+        ):
+            with self.subTest(fields=fields, tool=call["name"]):
+                reply = self._pre_tool_decision(self.runtime, {**payload, **fields, "toolCall": call})
+                self.assertEqual(reply["decision"], expected, reply)
+                if expected == "deny":
+                    self.assertIn("guard:host.bbx_role_denied", reply["reason"])
+
+    def test_pre_tool_use_rejects_malformed_agy_conversation_pair(self) -> None:
+        payload = {
+            "cwd": str(self.tmp), "lastUserInput": "Inspect",
+            "toolCall": {"name": "bbx_consult", "args": {"prompt_text": "Inspect"}},
+        }
+        cases = [{"rootConversationId": "parent"}]
+        for invalid in ("", " \t", False, 0, [], {}):
+            cases.append({"rootConversationId": invalid, "conversationId": "current"})
+            cases.append({"rootConversationId": "parent", "conversationId": invalid})
+        cases.append({"rootConversationId": "parent", "conversationId": None})
+        for fields in cases:
+            with self.subTest(fields=fields):
+                reply = self._pre_tool_decision(self.runtime, {**payload, **fields})
+                self.assertEqual(reply["decision"], "deny", reply)
+                self.assertIn("HOOK_FAIL_CLOSED", reply["reason"])
+                self.assertEqual(ledger_rows(self.log_dir)[-1]["anomaly_type"], "HOOK_FAIL_CLOSED")
+
     def test_pre_tool_use_allows_host_subagent_pipelines_and_blocks_bbx_mutations(self) -> None:
         rt = self.runtime
         repo = self.tmp / "boost-target"

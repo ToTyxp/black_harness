@@ -72,8 +72,10 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
         if name in {"Bash", "apply_patch"} or name.startswith(("mcp__", "bbx_")):
             return _deny("BBX requires a structured tool payload.")
         return {}
-    req = HostToolRequest(name, operands, cwd=str(cwd), workspace=str(repo), conversation_id=session)
-    verdict = runtime.guard.inspect_codex_tool(req, subagent=child, branch_binding=runtime.occ)
+    req = HostToolRequest(
+        name, operands, cwd=str(cwd), workspace=str(repo), conversation_id=session, subagent=child,
+    )
+    verdict = runtime.guard.inspect_codex_tool(req, branch_binding=runtime.occ)
     if verdict.action == "abstain":
         return {}
     reason = record_hook_verdict(
