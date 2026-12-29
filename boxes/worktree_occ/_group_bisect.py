@@ -59,6 +59,15 @@ def _incomplete(result):
     return result.reason in ("VERIFY_SETUP_FAILED", "VERIFY_EXECUTION_FAILED", "VERIFY_POSTCHECK_FAILED")
 
 
+def _executed_failure(result):
+    if result.ok:
+        return False
+    if not _incomplete(result):
+        return True
+    # _verify preserves the command's real exit status when postcheck fails after execution.
+    return result.reason == "VERIFY_POSTCHECK_FAILED" and result.exit_code != 0
+
+
 def _incomplete_evidence(oid, commands, memo):
     return any(_incomplete(memo[oid, cmd]) for cmd in commands)
 
@@ -100,10 +109,10 @@ def _failed_obligation(oid, obligations, memo):
     return None
 
 
-def _confirmed_failures(oid, commands, memo):
+def _executed_failures(oid, commands, memo):
     for cmd in commands:
         result = memo[oid, cmd]
-        if not result.ok and not _incomplete(result):
+        if _executed_failure(result):
             yield cmd, result
 
 
@@ -112,7 +121,7 @@ def _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo):
     failed_cmd, failed_res = _verify_prefix(repo, tip, commands, memo)
     if failed_cmd is None:
         return None
-    for cmd, result in _confirmed_failures(tip, commands, memo):
+    for cmd, result in _executed_failures(tip, commands, memo):
         if (tip, cmd) not in prior_passed:
             raise BbxError("lease", "BASELINE_VERIFY_FAILED", f"{tip} {cmd}\n{result.output_tail}")
     if _incomplete_evidence(tip, commands, memo):
@@ -128,8 +137,8 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     commands = prior_cmds | {item.verify_cmd for item in group[:rank]}
     incomplete = _incomplete_evidence(tree_r, commands, memo)
     baseline = None
-    # A confirmed prior failure can expose a broken tip even when attribution is unsafe.
-    if rank == 1 and prior_cmds and (not incomplete or any(_confirmed_failures(tree_r, prior_cmds, memo))):
+    # An executed prior failure can expose a broken tip even when full attribution is unsafe.
+    if rank == 1 and prior_cmds and (not incomplete or any(_executed_failures(tree_r, prior_cmds, memo))):
         baseline = _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo)
     if incomplete:
         return None, failed_res

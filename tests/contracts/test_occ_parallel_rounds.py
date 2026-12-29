@@ -184,6 +184,39 @@ class OccParallelRoundsExam(OccTestBase):
                     self.assertIsNone(outcome.attribution)
                     self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(joined["a"]))
 
+    def test_group_postcheck_nonzero_exit_triggers_baseline_without_blaming_candidate(self):
+        candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "own", {}, "joined", True)
+        prior = [("prior", "check")]
+        joined_postcheck_fail = {
+            "check": VerifyResult(False, 1, "check", "nonzero + log error", "VERIFY_POSTCHECK_FAILED", False),
+            "own": VerifyResult(True, 0, "own", "", "", False),
+        }
+        for reason in ("VERIFY_NONZERO_EXIT", "VERIFY_POSTCHECK_FAILED"):
+            with self.subTest(baseline_reason=reason):
+                broken = {"check": VerifyResult(False, 1, "check", "broken tip", reason, False)}
+                with (patch.object(_verify, "verify_many", side_effect=[joined_postcheck_fail, broken]) as verify,
+                      self.assertRaises(BbxError) as error):
+                    _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [candidate])
+                verify.assert_called_with(self.repo, "tip", ["check"])
+                self.assertEqual(error.exception.code, "BASELINE_VERIFY_FAILED")
+                self.assertIn("tip check\nbroken tip", str(error.exception))
+        healthy = {"check": VerifyResult(True, 0, "check", "", "", False)}
+        with patch.object(_verify, "verify_many", side_effect=[joined_postcheck_fail, healthy]) as verify:
+            outcome = _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [candidate])
+        verify.assert_called_with(self.repo, "tip", ["check"])
+        self.assertIsNone(outcome.attribution)
+        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(joined_postcheck_fail["check"]))
+        tip_postcheck_fail = {"check": VerifyResult(False, 1, "check", "log error", "VERIFY_POSTCHECK_FAILED", False)}
+        with patch.object(_verify, "verify_many", side_effect=[joined_postcheck_fail, tip_postcheck_fail]):
+            outcome = _group_bisect.evaluate_group(
+                self.repo, self.base, "tip", prior, {("tip", "check")}, [candidate],
+            )
+        self.assertIsNone(outcome.attribution)
+        tip_zero_postcheck = {"check": VerifyResult(False, 0, "check", "log error", "VERIFY_POSTCHECK_FAILED", False)}
+        with patch.object(_verify, "verify_many", side_effect=[joined_postcheck_fail, tip_zero_postcheck]):
+            outcome = _group_bisect.evaluate_group(self.repo, self.base, "tip", prior, set(), [candidate])
+        self.assertIsNone(outcome.attribution)
+
     def test_group_setup_only_skips_baseline_with_prior_obligations(self):
         candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "b", {}, "joined", True)
         joined = {cmd: VerifyResult(False, 1, cmd, "checkout", "VERIFY_SETUP_FAILED", False) for cmd in ("b", "a")}

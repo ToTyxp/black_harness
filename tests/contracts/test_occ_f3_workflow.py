@@ -1,6 +1,7 @@
 """Merged checks share verdicts only for an identical commit and command."""
 
 from pathlib import Path
+import threading
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _git, _landing, _verify
@@ -384,6 +385,38 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         with patch.object(_verify, "verify_many", side_effect=incomplete_join):
             self.assert_baseline_recovery()
         self.assertEqual(len(injected), 1)
+
+    def _assert_prior_postcheck_baseline_recovery(self, fail_limit):
+        run_check = _verify._run_check
+        log_facts = _verify._log_facts
+        active_cmd = threading.local()
+        injected = []
+
+        def track_command(checkout, command, *args, **kwargs):
+            active_cmd.value = command
+            try:
+                return run_check(checkout, command, *args, **kwargs)
+            finally:
+                active_cmd.value = None
+
+        def broken_evidence(log, checkout):
+            if (getattr(active_cmd, "value", None) == "test ! -f src/other.txt"
+                    and (checkout / "src/other.txt").exists()
+                    and len(injected) < fail_limit):
+                injected.append(checkout.name)
+                raise OSError("log evidence unavailable")
+            return log_facts(log, checkout)
+
+        with patch.object(_verify, "_run_check", side_effect=track_command), \
+                patch.object(_verify, "_log_facts", side_effect=broken_evidence):
+            self.assert_baseline_recovery()
+        self.assertEqual(len(injected), fail_limit)
+
+    def test_prior_postcheck_failure_with_nonzero_exit_still_checks_baseline_and_resumes(self):
+        self._assert_prior_postcheck_baseline_recovery(1)
+
+    def test_persistent_prior_postcheck_failure_with_nonzero_exit_still_checks_baseline_and_resumes(self):
+        self._assert_prior_postcheck_baseline_recovery(2)
 
     def assert_baseline_recovery(self):
         prior, innocent = self.submit(
