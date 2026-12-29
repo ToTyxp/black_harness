@@ -260,7 +260,11 @@ function poolRecord(schema, legacyKeys) {
     if (input == null) return undefined;
     let source = input;
     for (const [key, legacy] of aliases) {
-      if (Object.hasOwn(input, key) || !Object.hasOwn(input, legacy)) continue;
+      if (Object.hasOwn(input, key)) {
+        if (input[key] == null || schema[key](input[key]) === undefined) throw new Error('INVALID_STATUS');
+        continue;
+      }
+      if (!Object.hasOwn(input, legacy)) continue;
       if (source === input) source = { ...input };
       source[key] = input[legacy];
     }
@@ -348,4 +352,156 @@ export function projectPoolLive(input) {
     return Object.values(turn).some(v => v !== null);
   });
   return pool;
+}
+
+export { scalar, boolean, identifier, detailId, ruleId, checked, count, positiveCount, signedInt,
+  rate, ratio, timestamp, shortText, localPath, oneOf, nullable, sequence, record };
+
+export class QueryError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
+export function publicError(error) {
+  return error instanceof QueryError && /^[A-Z][A-Z0-9_]{0,79}$/.test(error.code)
+    ? error.code : 'INVALID_STATUS';
+}
+
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const ref = scalar(value => shortText(value) && /^\S+$/.test(value));
+const requireIR = valid => { if (!valid) throw new QueryError('INVALID_TRACE'); };
+
+// Copy JSON values so freezing a fact never freezes an ingestor's working state.
+function immutable(value, ancestors = new Set()) {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string' || Number.isFinite(value)) return value;
+  requireIR((object(value) || Array.isArray(value)) && !ancestors.has(value));
+  ancestors.add(value);
+  const result = Array.isArray(value)
+    ? Array.from(value, item => immutable(item, ancestors))
+    : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, immutable(item, ancestors)]));
+  ancestors.delete(value);
+  return Object.freeze(result);
+}
+
+function exact(schema, required = []) {
+  const project = record(schema, required);
+  return input => {
+    if (!object(input) || Object.keys(input).some(key => !Object.hasOwn(schema, key))) return undefined;
+    return project(input);
+  };
+}
+
+function factory(project) {
+  return input => {
+    const result = project(input);
+    requireIR(result !== undefined);
+    return immutable(result);
+  };
+}
+
+// The payload retains source-specific evidence. Identity fields are mandatory per kind.
+const factIdentity = {
+  occ_instance: { instance_id: identifier },
+  occ_delegation: { delegation_id: identifier },
+  occ_run: { run_id: identifier },
+  occ_merge: { instance_id: identifier, target_ref: branch, verified_sha: identifier },
+  ledger_turn: { event_id: identifier },
+  ledger_agy_step: { event_id: identifier, conv_id: identifier, step_index: count },
+  ledger_hook: { event_id: identifier },
+  ledger_occ_op: { event_id: identifier },
+  agy_header: { conv_id: identifier },
+  agy_step_meta: { conv_id: identifier, step_index: count },
+  codex_session_meta: { session_id: identifier },
+  codex_turn_span: { session_id: identifier, turn_id: identifier },
+};
+const factEnvelope = exact({
+  fact_id: ref, source: ref, kind: oneOf(Object.keys(factIdentity)), repo: nullable(localPath),
+  ts: nullable(timestamp), payload: scalar(object),
+}, ['fact_id', 'source', 'kind', 'payload']);
+
+export function CanonicalFact(input) {
+  const fact = factEnvelope(input);
+  requireIR(fact);
+  const identity = factIdentity[fact.kind];
+  requireIR(record(identity, Object.keys(identity))(fact.payload));
+  return immutable(fact);
+}
+
+const llmTotals = {
+  input_tokens: nullable(count), cached_input_tokens: nullable(count), output_tokens: nullable(count),
+  reasoning_tokens: nullable(count), queue_wait_ms: nullable(rate), ttft_ms: nullable(rate),
+  decode_ms: nullable(rate), step_count: count, compaction_count: count, subagent_spawns: count,
+  approval_green: count, approval_red: count, tier_retries: count,
+};
+const detTotals = { setup_ms: nullable(rate), exec_ms: nullable(rate), postcheck_ms: nullable(rate) };
+const turnSummary = exact({
+  session_id: identifier, turn_id: identifier, attempt_id: identifier, context_index: count,
+  state: identifier, started_at: nullable(timestamp), ended_at: nullable(timestamp),
+  duration_ms: nullable(rate), ...llmTotals,
+}, ['turn_id']);
+const llmMetrics = exact({
+  ...llmTotals, provider: oneOf(['agy', 'codex']), model: nullable(shortText), effort: nullable(identifier),
+  requested_tier: nullable(identifier), resolved_tier: nullable(identifier), subturns: sequence(turnSummary),
+  cache_hit_rate: nullable(ratio), tok_per_sec: nullable(rate), child_turns: sequence(turnSummary),
+  denial_rules: sequence(ruleId), completeness: identifier,
+});
+const detMetrics = exact({
+  ...detTotals, gate_kind: identifier, fence_ok: nullable(boolean), verify_ok: nullable(boolean),
+  verify_reason: nullable(identifier), vacuous: nullable(boolean), exit_code: nullable(signedInt),
+  deliverables: sequence(shortText), read_pins_count: count, dynamic_read_pins_count: count,
+  failure_class: nullable(identifier), contributing_slices: sequence(identifier),
+});
+const nodeFields = {
+  id: ref, kind: identifier, trace_id: ref, fact_ids: sequence(ref), started_at: nullable(timestamp),
+  ended_at: nullable(timestamp), status: identifier, detail_key: nullable(ref), non_billing_ref: boolean,
+  instance_id: identifier, run_id: identifier, slice_id: identifier, round: positiveCount,
+  delegation_id: identifier, session_id: identifier, turn_id: identifier, branch,
+};
+const nodeVariant = (kind, metrics) => exact({
+  ...nodeFields, exec_kind: oneOf([kind]), [kind + '_metrics']: metrics,
+}, ['id', 'kind', 'exec_kind', kind + '_metrics']);
+const llmNode = nodeVariant('llm', llmMetrics);
+const detNode = nodeVariant('det', detMetrics);
+export const FlowNode = factory(input => input?.exec_kind === 'llm' ? llmNode(input) : detNode(input));
+export const FlowEdge = factory(exact({
+  from: ref, to: ref, kind: identifier, artifact_id: ref, non_billing_ref: boolean,
+  failure_attribution: sequence(identifier),
+}, ['from', 'to', 'kind']));
+export const DualBill = factory(exact({
+  llm: exact(llmTotals), det: exact(detTotals),
+}, ['llm', 'det']));
+export const HardAlert = factory(exact({
+  code: oneOf(['LEASE_UNKNOWN', 'SECURITY_DENY', 'HARD_EXEC_FAIL', 'UNRESOLVED_BLOCK', 'CONTROL_STATE_INCOMPLETE']),
+  node_id: ref, trace_id: ref, fact_id: ref, closed: boolean, ts: nullable(timestamp),
+}, ['code']));
+export const OrphanFact = factory(exact({
+  fact_id: ref, source: ref, reason_code: identifier, candidate_count: count,
+}, ['fact_id', 'source', 'reason_code', 'candidate_count']));
+
+export function assertTopologicalDag(nodes, edges) {
+  if (!Array.isArray(nodes) && nodes) ({ nodes, edges } = nodes);
+  requireIR(Array.isArray(nodes) && Array.isArray(edges));
+  const outgoing = new Map(), degrees = new Map();
+  for (const node of nodes) {
+    if (!ref(node?.id) || outgoing.has(node.id)) throw new QueryError('INVALID_NODE_ID');
+    outgoing.set(node.id, []);
+    degrees.set(node.id, 0);
+  }
+  for (const edge of edges) {
+    if (!outgoing.has(edge?.from) || !degrees.has(edge?.to)) throw new QueryError('INVALID_EDGE');
+    outgoing.get(edge.from).push(edge.to);
+    degrees.set(edge.to, degrees.get(edge.to) + 1);
+  }
+  const ready = [...degrees.keys()].filter(id => degrees.get(id) === 0);
+  for (const id of ready) {
+    for (const next of outgoing.get(id)) {
+      degrees.set(next, degrees.get(next) - 1);
+      if (degrees.get(next) === 0) ready.push(next);
+    }
+  }
+  if (ready.length !== nodes.length) throw new QueryError('DAG_CYCLE');
+  return ready;
 }

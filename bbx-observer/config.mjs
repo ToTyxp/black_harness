@@ -1,5 +1,16 @@
 export const WINDOW_MIN = 30;
-export const INACTIVE_HIDE_HOURS = 6;
+export const RETENTION_DAYS = 14;
+export const ACTIVE_WINDOW_HOURS = 6;
+export { ACTIVE_WINDOW_HOURS as INACTIVE_HIDE_HOURS };
+
+const MiB = 1024 * 1024;
+export const LEDGER_CACHE_MAX_BYTES = 32 * MiB;
+export const OCC_JSON_CACHE_MAX_BYTES = 32 * MiB;
+export const ROLLOUT_INDEX_MAX_BYTES = 16 * MiB;
+export const AGY_HEADER_CACHE_MAX_BYTES = 4 * MiB;
+export const MAX_JSONL_LINE_BYTES = 4 * MiB;
+export const DETAIL_TEXT_BUDGET_BYTES = MiB;
+export const VERIFY_TAIL_MAX_BYTES = 8192;
 export const SECURITY_DENY_THRESHOLD = 3;
 export const POOL_INTERVAL_MS = 2000;
 export const REPO_INTERVAL_MS = 8000;
