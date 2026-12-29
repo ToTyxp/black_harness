@@ -4,7 +4,7 @@ import unittest
 
 from contracts.primitives.path_rules import (
     allows_path, compile_scope, conflicts_path, escape_protect_brackets, is_metadata_path, matches, matches_path_globs,
-    scope_contains, strict_shrink, write_scopes_overlap,
+    repo_path, scope_contains, strict_shrink, write_scopes_overlap,
 )
 from vocab import (
     BbxError, DELEGATION_BRANCH_SEP, HEADS_PREFIX, MAIN_REF, is_ordinary_branch,
@@ -107,6 +107,40 @@ class PathRulesTests(unittest.TestCase):
         for path in ("src", "src/long", "src/b/deeper"):
             self.assertTrue(conflicts_path(path, scope))
         self.assertFalse(conflicts_path("src/long/other", scope))
+
+    def test_overlap_witness_component_limits(self):
+        prefix = "a" * 128
+        suffix = "b" * 127
+        composed = "é" * 255
+        for first, second, expected in (
+            ("d/" + prefix + "*", "d/*" + suffix, "d/" + prefix + suffix),
+            ("d/" + composed, "d/*", "d/" + composed),
+            (composed + "/a*", composed + "/*b", composed + "/ab"),
+            (composed, "**", composed),
+        ):
+            with self.subTest(first=first, second=second):
+                left, right = compile_scope([first]), compile_scope([second])
+                witness = write_scopes_overlap(left, right)
+                self.assertEqual(witness, expected)
+                self.assertEqual(repo_path(witness), witness)
+                self.assertTrue(allows_path(witness, left))
+                self.assertTrue(allows_path(witness, right))
+                self.assertEqual(write_scopes_overlap(right, left), witness)
+
+    def test_unrepresentable_overlap_fails_closed(self):
+        left = compile_scope(["d/" + "a" * 128 + "*"])
+        right = compile_scope(["d/*" + "b" * 128])
+        for first, second in ((left, right), (right, left)):
+            with self.assertRaisesRegex(ValueError, "conflict"):
+                write_scopes_overlap(first, second)
+            extra = compile_scope(["other/file"])
+            self.assertEqual(write_scopes_overlap(first + extra, second + extra), "other/file")
+
+    def test_equal_length_overlap_is_symmetric(self):
+        left = compile_scope(["d/b", "d/a"])
+        right = compile_scope(["d/a", "d/b"])
+        self.assertEqual(write_scopes_overlap(left, right), "d/a")
+        self.assertEqual(write_scopes_overlap(right, left), "d/a")
 
     def test_folded_question_marks_and_class_members(self):
         scope = compile_scope(("tests/test_??.py",))

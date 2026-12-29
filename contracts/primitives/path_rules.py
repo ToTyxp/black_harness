@@ -171,20 +171,45 @@ def _conflict(a, b):
         if exact.leaf and "*" not in exact.leaf and "?" not in exact.leaf:
             parts = (*exact.dirs, exact.leaf)
             return "/".join(parts) if _hit(parts, other) else None
-    leaf = _common_leaf(a.leaf or "*", b.leaf or "*")
+    leaf = _common_leaf(*sorted((a.leaf or "*", b.leaf or "*")))
     return "/".join((*a.dirs, leaf)) if leaf else None
 
 
+def _validated_witness(path, a, b):
+    # Folded components can exceed the repository limit even when their
+    # composed spelling fits. Never truncate a witness or change its meaning.
+    try:
+        repo_path(path)
+    except ValueError:
+        path = repo_path(unicodedata.normalize("NFC", path))
+    parts = tuple(fold(path).split("/"))
+    for atom in (a, b):
+        # A file can also block a directory required by the other writer.
+        if not _hit(parts, atom) and atom.dirs[:len(parts)] != parts:
+            raise ValueError("Invalid write scope conflict witness")
+    return path
+
+
 def write_scopes_overlap(left: Scope, right: Scope) -> str | None:
-    """Shortest conflicting file or file/directory prefix."""
+    """Shortest conflicting file or file/directory prefix, failing closed if unrepresentable."""
     best = None
+    invalid = None
     _check_product(left, right)
     _check_product(right, left)
     for a in left:
         for b in right:
             witness = _conflict(a, b)
-            if witness and (best is None or len(witness) < len(best)):
+            if witness is None:
+                continue
+            try:
+                witness = _validated_witness(witness, a, b)
+            except ValueError as exc:
+                invalid = exc
+                continue
+            if best is None or (len(witness), witness) < (len(best), best):
                 best = witness
+    if best is None and invalid is not None:
+        raise ValueError("Write scope conflict has no valid repository path witness") from invalid
     return best
 
 
