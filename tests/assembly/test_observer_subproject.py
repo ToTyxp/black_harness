@@ -245,10 +245,12 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         config = path.parent
         pool = Pool(config, {}, {}, pid=os.getpid())
         self.assertNotEqual(pool.token, pool.observer_token)
-        live = {"role": "worker", "sandbox": "readonly", "is_write": True, "repo_name": "repo",
+        live = {"role": "worker", "sandbox": "readonly", "is_worker": True, "repo_name": "repo",
                 "branch": "feat/plan", "slice_id": "ready", "lease_id": "lease", "generation": 1}
         frame = pool.status(public=True)
-        frame.update(active_turns=1, active_write_turns=1, queued_write_turns=2, queued_read_turns=3,
+        self.assertEqual(frame["active_worker_turns"], 0)
+        self.assertEqual(frame["queued_worker_turns"], 0)
+        frame.update(active_turns=1, active_worker_turns=1, queued_worker_turns=2, queued_read_turns=3,
                      live_turns=[dict(live, token=pool.observer_token)])
         address = {"socket_path": str(path)}
         write_private(config / STATE, encode({**address, "token": pool.token}))
@@ -305,8 +307,8 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         self.assertEqual(result["live_turns"], [live])
         self.assertNotIn(pool.token, json.dumps(result))
         self.assertNotIn(pool.observer_token, json.dumps(result))
-        for key in ("max_active_turns", "max_active_write_turns", "active_write_turns",
-                    "active_read_turns", "queued_write_turns", "queued_read_turns"):
+        for key in ("max_active_turns", "max_active_worker_turns", "active_worker_turns",
+                    "active_read_turns", "queued_worker_turns", "queued_read_turns"):
             self.assertEqual(result[key], frame[key], key)
         pool._set_observer(None)
         self.assertTrue((config / STATE).is_file())

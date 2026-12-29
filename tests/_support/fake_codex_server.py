@@ -102,29 +102,36 @@ def worker_receipt(prompt, intent):
     if first and "BLOCK_FIRST" in intent:
         return dict(receipt, summary="Missing verifier")
     context = {block["path"]: block for block in prompt["context"]}
-    old = None
+    start_line = end_line = None
     if shared:
+        op = "edit"
         line, value = int(shared[2]), shared[3]
+        start_line = end_line = line
         if "rebase_conflicts" in prompt:
             conflict, = prompt["rebase_conflicts"]
             if conflict["path"] != path or conflict["candidate"].splitlines()[line - 1] != value:
                 raise ValueError("Unexpected conflict candidate")
             current = conflict["target"].splitlines()[line - 1]
             new = f"{current}+{value}\n"
-            old = current + "\n"
         elif path not in context:
             read = dict(path=path, start_line=line, end_line=line)
             return dict(receipt, state="need_context", reads=[read], summary="Read shared line")
         else:
-            old = context[path]["text"].removeprefix(f"{line}: ")
             new = value + "\n"
     else:
+        op = "create"
         if path in context:
-            old = "".join(row.split(": ", 1)[1] for row in context[path]["text"].splitlines(keepends=True))
+            block = context[path]
+            if not block["line_count"] or (block["start_line"] == 1 and block["end_line"] == block["line_count"]):
+                op = "replace"
+            else:
+                op = "edit"
+                start_line, end_line = block["start_line"], block["end_line"]
         new = "unverified\n" if first and "HEAL_VERIFY" in intent else f"delivered {path}\n"
         if path.endswith(".py"):
             new = "# " + new
-    edit = dict(op="create" if old is None else "edit", path=path, old=old, new=new, from_path=None)
+    edit = dict(op=op, path=path, old=None, new=new, from_path=None,
+                start_line=start_line, end_line=end_line)
     return dict(receipt, state="completed", summary=f"Delivered {path}", edits=[edit])
 
 

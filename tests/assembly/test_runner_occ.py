@@ -50,7 +50,8 @@ class SalvageFakeCodex(FakeCodex):
             assert prompt["expected_head_sha"] == prompt["base_sha"]
             receipt = {"state": "completed", "summary": "Recovered", "assumptions": [], "reads": [],
                        "edits": [{"path": "src/worker.txt", "op": "create", "from_path": None,
-                                  "old": None, "new": "saved on resume\n"}]}
+                                  "old": None, "new": "saved on resume\n",
+                                  "start_line": None, "end_line": None}]}
             turn.update(status="completed", items=[{"type": "agentMessage", "text": json.dumps(receipt)}])
             self.notice("turn/completed", threadId="worker-session", turn=turn)
 
@@ -76,7 +77,7 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
             self.repo, branch="delivery", request_id="queued",
             slices=[dict(slice_id="worker", scope={"allowed": ["src/**"]}, intent="Edit", verify_cmd="true")],
         ).tickets
-        limits = replace(get_pool_policy(), max_active_write_turns=1)
+        limits = replace(get_pool_policy(), max_active_worker_turns=1)
         self.enterContext(patch("boxes.codex_runner.daemon.get_pool_policy", return_value=limits))
         self.queued = Event()
         admit = Pool._admit_waiters
@@ -125,6 +126,12 @@ class QueuedLeaseTests(LiveRunnerTestBase, OccTestBase):
 
     def test_abort_queued_lease_prevents_start_when_slot_reopens(self):
         job = self.dispatch()
+        status = control(self.transport, self.config, "status")
+        self.assertEqual(status["max_active_worker_turns"], 1)
+        self.assertEqual(status["active_worker_turns"], 1)
+        self.assertEqual(status["queued_worker_turns"], 1)
+        self.assertEqual(status["active_read_turns"], 0)
+        self.assertEqual(status["queued_read_turns"], 0)
         self.assertEqual(self.abort()["state"], "ABORTED")
         self.release_slot()
         with self.assertRaises(BbxError) as caught:
