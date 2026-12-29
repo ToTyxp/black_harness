@@ -82,16 +82,23 @@ def _budgets(root):
     return data
 
 
-def _budget_findings(file, source, limits):
-    lines = source.splitlines()
+def _budget_findings(file, source, limits, document=None):
+    if Path(file).suffix.lower() == ".md":
+        if document is None:
+            document = markdown.rows(source)
+        lines = [(row.number, row.original if row.budget_text is None else row.budget_text)
+                 for row in document if row.budget_text != ""]
+    else:
+        lines = list(enumerate(source.splitlines(), 1))
     for key, limit in limits.items():
         metric = key.removeprefix("max_")
         if metric == "lines":
-            count, line = len(lines), limit + 1
+            count = len(lines)
+            line = lines[limit][0] if count > limit else 1
         else:
-            words = list(_WORDS.finditer(source))
+            words = [number for number, text in lines for _ in _WORDS.finditer(text)]
             count = len(words)
-            line = source.count("\n", 0, words[limit].start()) + 1 if count > limit else 1
+            line = words[limit] if count > limit else 1
         if count > limit:
             yield _issue("doc-budget", file, line, f"{count} {metric} exceeds the {limit}-{metric} budget",
                          f"trim this document to {limit} {metric}")
@@ -225,11 +232,11 @@ def _fast_findings(root):
         except (OSError, ValueError) as exc:
             yield _issue("managed-doc", file, 1, str(exc), "restore the document inside the repository")
             continue
+        document = list(markdown.rows(source)) if path.suffix.lower() == ".md" else None
         if file in budgets:
-            yield from _budget_findings(file, source, budgets[file])
-        if file not in paths and path.suffix.lower() != ".md":
+            yield from _budget_findings(file, source, budgets[file], document)
+        if document is None:
             continue
-        document = list(markdown.rows(source))
         sections = list(_sections(document))
         yield from _note_findings(file, document, sections)
         if file.startswith(ARCHIVED_NOTES_DIR + "/"):

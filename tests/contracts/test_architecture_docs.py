@@ -187,6 +187,32 @@ raise RuntimeError("must not import")
         self.write(EXECUTION, (self.root / EXECUTION).read_text(encoding="utf-8") + f"````md\n{DIAGRAM}\n````\n")
         self.command(gate, 0)
 
+    def test_commented_mermaid_is_hidden_but_body_diagrams_are_checked(self):
+        overview = (self.root / OVERVIEW).read_text(encoding="utf-8")
+        domain = (self.root / EXECUTION).read_text(encoding="utf-8")
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                diagram = DIAGRAM.replace("```", fence)
+                hidden = f"<!--\n{diagram}\n-->\n"
+                self.write(OVERVIEW, overview.replace(DIAGRAM, hidden + DIAGRAM))
+                self.write(EXECUTION, domain + hidden)
+                self.command(gate, 0)
+                self.reject(EXECUTION, hidden, hidden + diagram, "unexpected Mermaid")
+                self.reject(OVERVIEW, hidden, hidden + diagram + "\n", "unexpected Mermaid")
+
+    def test_budget_skips_comment_lines_and_reports_physical_overflow(self):
+        limits = {"max_words": 1, "max_lines": 1}
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                diagram = DIAGRAM.replace("```", fence)
+                source = f"<!--\n{diagram}\n-->\nvisible\n"
+                self.assertEqual(list(check_docs_and_notes._budget_findings(OVERVIEW, source, limits)), [])
+                findings = list(check_docs_and_notes._budget_findings(OVERVIEW, source + diagram, limits))
+                self.assertEqual(len(findings), 2)
+                for gate_name, finding in findings:
+                    self.assertEqual(gate_name, "doc-budget")
+                    self.assertIn(f"{OVERVIEW}:8", finding.format(gate_name))
+
     def test_metadata_header_and_exact_paths(self):
         for old, new, message in (
             ("# execution-occ", "Title", "header"),
@@ -224,6 +250,20 @@ raise RuntimeError("must not import")
             with self.subTest(column=column):
                 self.reject(OVERVIEW, row + other, other.replace(column, link),
                             "execution-occ.md occurs 0 times in the first column")
+
+    def test_route_requires_a_link_use(self):
+        target = "architecture/execution-occ.md"
+        link = f"[execution-occ]({target})"
+        declaration = f"[execution]: {target}"
+        self.reject(OVERVIEW, link, declaration, "invalid domain route")
+        self.reject(OVERVIEW, link, "[worker][execution]", "invalid domain route")
+        source = (self.root / OVERVIEW).read_text(encoding="utf-8") + f"\n{declaration}\n"
+        for use in (link, "[worker][Execution]", "[execution][]", "[execution]"):
+            with self.subTest(use=use):
+                self.write(OVERVIEW, source.replace(link, use, 1))
+                self.command(gate, 0)
+        self.reject(OVERVIEW, "| [execution] |", f"| {declaration} |", "invalid domain route")
+        self.reject(OVERVIEW, "| [execution] |", "| icon ![worker][execution] |", "invalid domain route")
 
     def test_routing_table_is_one_to_one(self):
         target = "architecture/execution-occ.md"
