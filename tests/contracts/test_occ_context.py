@@ -91,6 +91,46 @@ class ContextExam(LeaseKernelBase):
         commit_paths(self.child, "Drift", "src/code.py")
         self.assertEqual(self.wait(ticket.lease_id)["reason"], "API_PIN_DRIFT")
 
+    def test_initial_charges_overlapping_outlines_and_omissions_once(self):
+        (self.child / "src/a.py").write_text("def example():\n    return 1\n")
+        (self.child / "src/b.bin").write_bytes(b"\0")
+        (self.child / "src/z.py").write_text("def other():\n    return 2\n")
+        commit_paths(self.child, "Mixed context", "src")
+        base = _git.head(self.child)
+        policy = replace(get_worker_context_policy(), max_inline_bytes=8)
+        run = dict(child_wt=str(self.child))
+
+        def pack(refs, limits):
+            attempt = dict(base_sha=base, dynamic_read_pins=[], spec=dict(context_refs=refs))
+            payload = _context_pack.initial(self.repo, self.repo_state, run, attempt, limits)
+            return payload, attempt["dynamic_read_pins"]
+
+        paths = ["src/z.py", "src/b.bin", "src/a.py"]
+        expected, pins = pack(paths, policy)
+        self.assertEqual([row["path"] for row in expected["context"]], ["src/z.py", "src/a.py"])
+        self.assertTrue(all("symbols" in row for row in expected["context"]))
+        self.assertEqual(expected["omitted_non_text"], [dict(path="src/b.bin", kind="binary", size=1)])
+        self.assertEqual([pin["path"] for pin in pins], paths)
+        records = expected["context"] + expected["omitted_non_text"]
+        budget = sum(len(_context_pack.encode(row, policy.max_initial_bytes).encode()) for row in records)
+        refs = ["src/z.py", "src/b.bin", "src/*.py", "src/*.bin", "src/a.py"]
+        self.assertEqual(pack(refs, replace(policy, max_initial_bytes=budget)), (expected, pins))
+        self.check_error("CONTEXT_ROUNDS_EXCEEDED", pack, refs, replace(policy, max_initial_bytes=budget - 1))
+
+    def test_initial_distinguishes_outline_and_effective_line_ranges(self):
+        (self.child / "src/code.py").write_text("first\nsecond\n")
+        commit_paths(self.child, "Ranges", "src/code.py")
+        refs = ["src/*.py", "src/code.py:2-2", "src/code.py", "src/code.py:1-2", "src/code.py:1-1"]
+        attempt = dict(base_sha=_git.head(self.child), dynamic_read_pins=[], spec=dict(context_refs=refs))
+        payload = _context_pack.initial(self.repo, self.repo_state, dict(child_wt=str(self.child)),
+                                        attempt, get_worker_context_policy())
+        outline, second, full, first = payload["context"]
+        self.assertEqual(outline["symbols"], [])
+        self.assertEqual(second["text"], "2: second\n")
+        self.assertEqual(full["text"], "1: first\n2: second\n")
+        self.assertEqual(first["text"], "1: first\n")
+        self.assertEqual([pin["path"] for pin in attempt["dynamic_read_pins"]], ["src/code.py"])
+
     def test_outline_and_reads_share_python_source_lines(self):
         policy = get_worker_context_policy()
         source = "# header\fwith\u2028separators\r\ndef example():\r    return 1\n"
