@@ -247,7 +247,23 @@ _ZERO_SUMMARY = re.compile(rb"\b(?:collected 0 items|no tests ran|No test files 
 _POSITIVE_SUMMARY = re.compile(rb"\b(?:[1-9]\d* passed|Ran [1-9]\d* tests?)\b")
 
 
-def _matched_paths(line, checkout, roots, continued, more):
+def _quote_at_overlap(window, quote):
+    # Advance only through bytes that leave the window. The retained suffix
+    # is scanned again with the quote state at its first byte.
+    for mark in re.finditer(rb"""["']""", window[:-_LOG_OVERLAP]):
+        if quote is None:
+            quote = mark[0]
+        elif quote == mark[0]:
+            quote = None
+    return quote
+
+
+def _matched_paths(line, checkout, roots, continued, more, quote):
+    if quote is not None:
+        # The opening quote precedes the overlap. Its contents cannot start
+        # a standalone path, even if the closing quote is several reads away.
+        _, _, line = line.partition(quote)
+        continued = False
     text = os.fsdecode(line)
     for match in _LOG_PATH.finditer(text):
         if match[0] in ('"', "'"):
@@ -295,6 +311,7 @@ def _log_facts(log, checkout):
         roots = set(os.listdir(checkout)) - {".git", ".jj"}
     newlines = 0
     overlap = b""
+    overlap_quote = None
     go_ok = go_empty = False
     raw = log.readline(_LOG_CHUNK)
     while raw:
@@ -305,7 +322,7 @@ def _log_facts(log, checkout):
         more = more and bool(raw)
         line = re.sub(rb"\x1b\[[0-9;]*m", b"", window)
         continued = bool(overlap)
-        paths.update(_matched_paths(line, checkout, roots, continued, more))
+        paths.update(_matched_paths(line, checkout, roots, continued, more, overlap_quote))
         zero_test_evidence |= b"[no test files]" in line or _complete_summary(
             _ZERO_SUMMARY, line, continued, more)
         positive_test_evidence |= _complete_summary(_POSITIVE_SUMMARY, line, continued, more)
@@ -320,6 +337,7 @@ def _log_facts(log, checkout):
             zero_test_evidence |= go_ok and go_empty
             positive_test_evidence |= go_ok and not go_empty
             go_ok = go_empty = False
+        overlap_quote = _quote_at_overlap(window, overlap_quote) if more else None
         overlap = window[-_LOG_OVERLAP:] if more else b""
     return zero_test_evidence and not positive_test_evidence, tuple(sorted(paths)), newlines
 

@@ -99,6 +99,24 @@ class CowExam(OccTestBase):
                                      (False, ("src/report(1).py",), 0))
         self.assertEqual(_verify._log_facts(BytesIO(b'"src/report(2).py"'), self.repo), (False, (), 0))
 
+    def test_log_overlap_inside_quotes_does_not_expose_path_prefixes(self):
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src/report").touch()
+        for quote, other in ((b'"', b"'"), (b"'", b'"')):
+            with self.subTest(quote=quote):
+                # The overlap starts inside the quoted text, before src/report.
+                token = quote + b"other src/report(2).py" + quote
+                output = b" " * 49147 + token + b" " * 20000
+                self.assertEqual(_verify._log_facts(BytesIO(output), self.repo), (False, (), 0))
+
+                # An opposite quote cannot close a span across multiple reads.
+                body = quote + b"other " + other + b" " * (2 * 65536) + b"src/report(2).py"
+                output = body + quote + b"base.txt"
+                self.assertEqual(_verify._log_facts(BytesIO(output), self.repo),
+                                 (False, ("base.txt",), 0))
+                self.assertEqual(_verify._log_facts(BytesIO(body + b"\nbase.txt"), self.repo),
+                                 (False, ("base.txt",), 1))
+
     def test_candidate_only_git_view_and_route_attribution(self):
         paths = ("app/[[...slug]]/page.tsx", "src/app/[locale]/page.tsx")
         for name in paths:
