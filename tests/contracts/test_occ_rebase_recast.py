@@ -192,6 +192,42 @@ class OccRecastExam(OccTestBase):
         self.assertEqual(self.repo_state.run("batch"), run)
         self.assertEqual(_git.ref_oid(self.repo, ref), before["head_sha"])
 
+    def test_ancestor_distinguishes_reverse_history_from_git_failure(self):
+        command(self.repo, "commit", "--allow-empty", "-m", "Advance")
+        tip = _git.head(self.repo)
+        self.assertIs(_git.ancestor(self.repo, self.base, tip), True)
+        self.assertIs(_git.ancestor(self.repo, tip, self.base), False)
+        missing = "0" * len(tip)
+        with self.assertRaises(BbxError) as expected:
+            _git.git(self.repo, "merge-base", "--is-ancestor", missing, tip)
+        with self.assertRaises(BbxError) as failed:
+            _git.ancestor(self.repo, missing, tip)
+        self.assertEqual(failed.exception.code, "GIT_FAILED")
+        self.assertEqual(failed.exception.to_payload(), expected.exception.to_payload())
+
+    def test_rebase_ancestor_failure_preserves_candidate_and_diagnostics(self):
+        engine, child, first, worker = self.mixed_conflict()
+        before = self.repo_state.run("batch")
+        target = _git.head(child)
+        git = _git.git
+
+        def fail_query(repo, *args, **kwargs):
+            if args == ("merge-base", "--is-ancestor", before["base_sha"], target):
+                return subprocess.CompletedProcess(args, 128, b"", b"fatal: cannot read commit\n")
+            return git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", fail_query), self.assertRaises(BbxError) as failed:
+            engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        expected = BbxError("git", "GIT_FAILED", "fatal: cannot read commit", exit_code=128)
+        self.assertEqual(failed.exception.to_payload(), expected.to_payload())
+        self.assertEqual(self.repo_state.run("batch"), before)
+        self.assertEqual(_git.ref_oid(self.repo, first["staged_ref"]), first["staged_oid"])
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref("batch", "one")), first["staged_oid"])
+        self.assertEqual(_git.head(child), target)
+        worker.assert_called_once()
+        retry = engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
+        self.assertTrue(retry["staged"], retry)
+
     def test_divergent_renames_of_one_source_reject_rebase_without_dispatch(self):
         (self.repo / "src/input").write_text("shared content\n")
         commit_paths(self.repo, "Input", "src/input")

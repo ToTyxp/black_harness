@@ -54,14 +54,18 @@ def git_command(repo, *args):
             "-c", "core.fsmonitor=false", *args]
 
 
+def _git_failure(result, command):
+    return BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or command,
+                    exit_code=result.returncode)
+
+
 def git(repo, *args, input=None, check=True, env=None):
     try:
         result = subprocess.run(git_command(repo, *args), input=input, capture_output=True, env=git_env(env))
     except OSError as exc:
         raise BbxError("git", "GIT_FAILED", str(exc)) from exc
     if check and result.returncode:
-        raise BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or args[0],
-                       exit_code=result.returncode)
+        raise _git_failure(result, args[0])
     return result
 
 
@@ -93,7 +97,10 @@ def head(repo):
 
 
 def ancestor(repo, older, newer):
-    return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+    result = git(repo, "merge-base", "--is-ancestor", older, newer, check=False)
+    if result.returncode not in (0, 1):
+        raise _git_failure(result, "merge-base")
+    return result.returncode == 0
 
 
 def merge_tree(repo, *args, replay=False):
