@@ -241,8 +241,8 @@ def _collect_graph(state, runs, fence, inventory, graph, journal, eligible, appl
         if graph.exists():
             rmtree_owned(graph)
             sync_directory(graph.parent)
+            inventory["removed_graphs"].append(str(graph))
         if last:
             journal.unlink(missing_ok=True)
             sync_directory(journal.parent)
-        inventory["removed_graphs"].append(str(graph))
     return eligible

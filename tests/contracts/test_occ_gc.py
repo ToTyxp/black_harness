@@ -505,6 +505,47 @@ class OccGcExam(OccTestBase):
             _legacy_jj_gc.workspace_name(run, item)
         self.assertEqual(invalid.exception.code, "WORKER_GIT_DENY")
 
+    def test_legacy_graph_removal_counts_only_deleted_directories(self):
+        state = self.repo_state
+        for has_graph, has_journal in ((False, True), (True, True), (False, False)):
+            with self.subTest(graph=has_graph, journal=has_journal):
+                owner = {"instance_id": "inst_" + "a" * 32}
+                graph = _legacy_jj_gc._graph(state, owner)
+                journal = _legacy_jj_gc._journal(state, owner, create=True)
+                graph.parent.mkdir(parents=True)
+                if has_graph:
+                    command(graph.parent, "init", "--quiet", "--template=", str(graph))
+                if has_journal:
+                    write_json(journal, {"expected_op_id": "owned"})
+                with (patch.object(_legacy_jj_gc, "_check_store"),
+                      patch.object(_legacy_jj_gc, "_operation", return_value="owned"),
+                      patch.object(_legacy_jj_gc, "_workspace_names", return_value={"default"})):
+                    preview = self.engine.gc(self.repo)
+                    self.assertFalse(preview["warnings"])
+                    self.assertEqual(preview["removed_graphs"], [])
+                    self.assertEqual(graph.is_dir(), has_graph)
+                    self.assertEqual(journal.is_file(), has_journal)
+                    self.assertTrue(graph.parent.is_dir())
+                    if has_graph:
+                        with patch.object(_legacy_jj_gc, "rmtree_owned", side_effect=OSError("delete failed")):
+                            failed = self.engine.gc(self.repo, apply=True)
+                        self.assertTrue(failed["warnings"])
+                        self.assertEqual(failed["removed_graphs"], [])
+                        self.assertTrue(graph.is_dir())
+                        self.assertTrue(journal.is_file())
+                    result = self.engine.gc(self.repo, apply=True)
+                self.assertFalse(result["warnings"])
+                self.assertEqual(result["removed_graphs"], [str(graph)] if has_graph else [])
+                self.assertIn(str(graph.parent), result["removed_directories"])
+                self.assertFalse(graph.parent.exists())
+                self.assertFalse(journal.exists())
+                replay = self.engine.gc(self.repo, apply=True)
+                self.assertFalse(replay["warnings"])
+                self.assertEqual(replay["removed_graphs"], [])
+                self.assertNotIn(str(graph.parent), replay["removed_directories"])
+                self.assertFalse(graph.parent.exists())
+                self.assertFalse(journal.exists())
+
     def test_legacy_gc_checks_binding_operation_and_entire_batch_before_removal(self):
         legacy = self.repo_state.workspace_root
         state_root = self.repo_state.root
