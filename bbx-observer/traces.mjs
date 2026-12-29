@@ -109,7 +109,42 @@ function callEvidence(p) {
 }
 
 function newIndex() {
-  return { meta: null, spans: [], calls: [], open: null, oversized_line: 0, invalid_json: 0 };
+  return { meta: null, spans: [], calls: [], open: null, oversized_line: 0, invalid_json: 0,
+    usage: Object.create(null), pendingUsage: {}, startedMs: null };
+}
+
+function usageTokens(p) {
+  const data = p.usage ?? p.token_usage ?? p;
+  const result = tokens(data);
+  if (result.reasoning_tokens == null && count(data?.reasoning_output_tokens) != null) {
+    result.reasoning_tokens = data.reasoning_output_tokens;
+  }
+  return result;
+}
+
+function addUsage(target, usage) {
+  for (const [key, value] of Object.entries(usage)) {
+    if (key === 'total_tokens') continue;
+    const total = (target[key] ?? 0) + value;
+    if (count(total) != null) target[key] = total;
+  }
+}
+
+// Explicit records can arrive after completion. Untagged records stay provisional
+// until the enclosing turn closes without conflicting turn identities.
+function childUsage(index, p, id) {
+  if (id) addUsage(index.usage[id] ??= {}, usageTokens(p));
+  else if (p.turn_id == null && index.open) addUsage(index.pendingUsage, usageTokens(p));
+}
+
+function closeChild(index, span, p) {
+  const usage = index.usage[span.turn_id] ??= {};
+  if (!span.ambiguous) addUsage(usage, index.pendingUsage);
+  const end = count(p.completed_at_ms);
+  const elapsed = index.startedMs != null && end != null
+    ? end - index.startedMs : Date.parse(span.ended_at) - Date.parse(span.started_at);
+  const duration = count(p.duration_ms) ?? count(elapsed);
+  if (duration != null) usage.duration_ms = duration;
 }
 
 function indexLine(index, { value: row, ordinal, error }) {
@@ -126,6 +161,8 @@ function indexLine(index, { value: row, ordinal, error }) {
   if (p.type === 'task_started') {
     if (index.open) index.open.ambiguous = true;
     index.open = null;
+    index.pendingUsage = {};
+    index.startedMs = count(p.started_at_ms) ?? null;
     if (!id) return;
     const span = { session_id: index.meta.session_id, turn_id: id, start_ordinal: ordinal,
       end_ordinal: null, started_at: stamp(row.timestamp), ended_at: null,
@@ -137,10 +174,15 @@ function indexLine(index, { value: row, ordinal, error }) {
   }
   const active = index.open;
   if (active && id && active.turn_id !== id) active.ambiguous = true;
+  if (p.type === 'token_usage_record' && index.meta.parent_thread_id) {
+    childUsage(index, p, id);
+    return;
+  }
   if (p.type === 'task_complete' || p.type === 'turn_aborted') {
     if (active && id === active.turn_id) {
       active.end_ordinal = ordinal;
       active.ended_at = stamp(row.timestamp);
+      if (index.meta.parent_thread_id) closeChild(index, active, p);
     }
     index.open = null;
     return;
@@ -216,7 +258,8 @@ function childLinks(files) {
       if (matches.size !== 1) continue;
       const [span] = matches;
       if (!links.has(span)) links.set(span, []);
-      links.get(span).push({ session_id: child.session_id, turn_id: child.turn_id });
+      links.get(span).push({ session_id: child.session_id, turn_id: child.turn_id,
+        ...index.usage[child.turn_id] });
     }
   }
   return links;
@@ -265,7 +308,7 @@ function codexStep(p, row, turn_id, ordinal) {
     }
     case 'inter_agent_communication_metadata':
       return { ...step, root_turn_id: detailId(p.root_turn_id) ?? null, call_id: detailId(p.call_id) ?? null };
-    case 'token_usage_record': return { ...step, ...tokens(p.usage ?? p.token_usage ?? p) };
+    case 'token_usage_record': return { ...step, ...usageTokens(p) };
     case 'task_complete': {
       const { last_agent_message } = p;
       const reads = readRanges(last_agent_message);
@@ -394,24 +437,66 @@ function operand(input, keys, absent) {
 
 const bbxServer = name => typeof name === 'string' && (name === 'bbx' || name.endsWith('_bbx'));
 
-// Match the host's lazy MCP envelope and eager [server_]bbx_* spelling. A null
-// result invalidates the whole step, including any otherwise local sibling call.
+// Only a single literal argv can establish a CLI target. Never evaluate shell
+// syntax, expand paths, or infer the target from the command's working directory.
+function cliTool(args) {
+  const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
+  if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0a-\x1f\x7f\\$`;&|<>(){}*?!~#\[\]]/.test(line)) return null;
+  if (!/bbx/i.test(line)) return {};
+  if (Object.hasOwn(args, 'repo')) return null;
+  const source = line.trim(), argv = [];
+  const word = /[ \t]*(?:"([^"']*)"|'([^"']*)'|([^ \t"']+))(?=[ \t]|$)/y;
+  while (word.lastIndex < source.length) {
+    const match = word.exec(source);
+    if (!match) return null;
+    argv.push(match[1] ?? match[2] ?? match[3]);
+  }
+  const [program, verb] = argv;
+  if (!/(?:^|\/)bbx$/.test(program) || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return null;
+  let next = 2;
+  if (argv[next] === '--repo') next++;
+  const repo = argv[next++]?.replace(/^--repo=/, '');
+  if (!localPath(repo) || resolve(repo) !== repo) return null;
+  if (verb === 'status' && next !== argv.length) return null;
+  const params = { repo };
+  while (next < argv.length) {
+    const option = argv[next++];
+    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option) || /^--repo(?:=|$)/.test(option)) return null;
+    const equal = option.indexOf('=');
+    const value = equal >= 0 ? option.slice(equal + 1)
+      : next < argv.length && !argv[next].startsWith('-') ? argv[next++] : null;
+    if (option.split('=', 1)[0] === '--plan') {
+      if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) return null;
+      params.plan = value;
+    }
+  }
+  return { tool: 'bbx_' + verb.replaceAll('-', '_'), params };
+}
+
+// CLI and MCP calls share target validation. A null result invalidates the
+// whole step, including any otherwise local sibling call.
 function tools(row) {
   if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
   const items = [], bbx = [];
   for (const call of list(row.tool_calls)) {
     const raw = unquote(call?.name);
     if (typeof raw !== 'string' || !raw.trim()) return null;
-    const name = raw.trim(), lazy = name === 'call_mcp_tool';
+    const name = raw.trim(), lazy = name === 'call_mcp_tool', cli = name === 'run_command';
     let server = 'bbx', tool = name;
-    if (!lazy) {
+    if (!lazy && !cli) {
       const split = name.lastIndexOf('_bbx_');
       if (split >= 0 && bbxServer(name.slice(0, split))) tool = name.slice(split + 1);
       else if (!name.startsWith('bbx_')) continue;
     }
-    const args = argumentObject(operand(call, ['arguments', 'args'], {}));
+    let args = argumentObject(operand(call, ['arguments', 'args'], {}));
     if (!args) return null;
-    if (lazy) {
+    if (cli) {
+      const parsed = cliTool(args);
+      if (!parsed) return null;
+      if (!parsed.tool) continue;
+      tool = parsed.tool;
+      args = parsed.params;
+    } else if (lazy) {
       server = unquote(operand(args, ['ServerName', 'serverName']));
       tool = unquote(operand(args, ['ToolName', 'toolName']));
     }
@@ -437,23 +522,36 @@ function tools(row) {
 }
 
 function receipt(row) {
-  const data = embedded(row.content);
+  const data = argumentObject(row.content);
   const result = {};
   for (const key of ['preflight_event_id', 'instance_id', 'run_id', 'session_id']) {
-    if (identifier(data?.[key])) result[key] = data[key];
+    if (data?.[key] == null) continue;
+    if (!identifier(data[key])) return null;
+    result[key] = data[key];
   }
   return result;
+}
+
+// A conversation pointer permits inspection only. A deduplicated receipt needs
+// an explicit local target and independently established local identities.
+function receiptMatch(step, receipts, localIds) {
+  if (step.preflight_event_id != null) return receipts.get(step.preflight_event_id);
+  if (!step.repo || !localIds) return undefined;
+  const ids = [[step.instance_id, localIds.instances], [step.run_id, localIds.runs],
+    [step.session_id, localIds.sessions]].filter(([id]) => id != null);
+  if (!ids.length) return undefined;
+  return ids.every(([id, known]) => known instanceof Set && known.has(id));
 }
 
 // The caller supplies independently established ledger ownership by physical step. Never
 // promote an entire conversation to the repo of the first matching receipt.
 export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = false,
-  paths = new Set([repo]), receipts = new Map() }, caches = createTraceCaches()) {
+  paths = new Set([repo]), receipts = new Map(), anchoredHint = false, localIds = null }, caches = createTraceCaches()) {
   if (!localPath(repo) || !(stepRepos instanceof Map)) throw invalid();
   const header = await headerAt(conv_id, caches);
   const auth = header?.payload;
   const locked = auth?.kind === 'locked' && auth.lock.repo === repo;
-  const anchored = [...stepRepos.values()].includes(repo) || [...receipts.values()].includes(true);
+  const anchored = anchoredHint === true || [...stepRepos.values()].includes(repo) || [...receipts.values()].includes(true);
   if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
   const steps = new Map(), calls = new Map();
   let previous = null, complete = true;
@@ -484,14 +582,14 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       for (const item of bbx) {
         if (item.call_id) calls.set(item.call_id, calls.has(item.call_id) ? null : step);
       }
-      if (items.length === 1 && bbx.length === 1) previous = step;
+      if (list(row.tool_calls).length === 1 && bbx.length === 1) previous = step;
       return;
     }
     if (row?.type === 'GENERIC') {
       const step = row.tool_call_id != null ? calls.get(row.tool_call_id) : previous;
       if (step && step.tool_name) {
         const fields = receipt(row);
-        if (Object.keys(fields).some(k => step[k] != null && step[k] !== fields[k])) {
+        if (!fields || Object.keys(fields).some(k => step[k] != null && step[k] !== fields[k])) {
           complete = false;
           steps.set(step.step_index, null);
         } else Object.assign(step, fields);
@@ -502,7 +600,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   const facts = [];
   for (const step of steps.values()) {
     if (!step) continue;
-    const match = receipts.get(step.preflight_event_id);
+    const match = receiptMatch(step, receipts, localIds);
     // Stop meters the workspace even when the tool queried another repository.
     // A missing target needs an independently matched receipt for this exact call.
     const implicit = step.tools.some(item => item.server_name === 'bbx' && !item.repo);

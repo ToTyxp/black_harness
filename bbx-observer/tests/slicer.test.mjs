@@ -246,11 +246,31 @@ test('only explicit parent calls propagate child grants across a reused thread',
   const call = (turn, tool) => msg('item_completed', turn, { item: { type: 'collabAgentToolCall', tool, receiver_thread_ids: ['child'] } });
   save(rollout(dir, 'parent'), jsonl([meta('parent'), msg('task_started', 'a'), call('a', 'spawnAgent'),
     msg('task_complete', 'a'), msg('task_started', 'b'), call('b', 'sendInput'), msg('task_complete', 'b')]));
-  save(rollout(dir, 'child'), jsonl([meta('child', { parent_thread_id: 'parent', depth: 1, agent_role: 'worker' }),
-    msg('task_started', 'x', { root_turn_id: 'a' }), msg('task_complete', 'x'),
-    msg('task_started', 'y', { root_turn_id: 'b' }), msg('turn_aborted', 'y'),
-    msg('task_started', 'z'), msg('task_complete', 'z')]));
-  const facts = await indexCodexRollouts();
+  const caches = createTraceCaches(), childPath = rollout(dir, 'child');
+  save(childPath, jsonl([meta('child', { parent_thread_id: 'parent', depth: 1, agent_role: 'worker' }),
+    { ...msg('task_started', 'x', { root_turn_id: 'a' }), timestamp: '2026-01-01T00:00:00.000Z' },
+    msg('token_usage_record', 'x', { usage: { input_tokens: 11, cached_input_tokens: 3, output_tokens: 5 } }),
+    { type: 'token_usage_record', payload: { reasoning_output_tokens: 2 } }]));
+  const open = await indexCodexRollouts(caches);
+  const children = (facts, id) => facts.find(f => f.kind === 'codex_turn_span' &&
+    f.payload.session_id === 'parent' && f.payload.turn_id === id).payload.child_turns;
+  assert.deepEqual(children(open, 'a'), [{ session_id: 'child', turn_id: 'x',
+    input_tokens: 11, cached_input_tokens: 3, output_tokens: 5 }]);
+  appendFileSync(childPath, jsonl([
+    { ...msg('task_complete', 'x'), timestamp: '2026-01-01T00:00:00.125Z' },
+    msg('token_usage_record', undefined, { input_tokens: 999 }),
+    msg('task_started', 'y', { root_turn_id: 'b' }),
+    msg('token_usage_record', 'y', { token_usage: { input_tokens: 17, output_tokens: 0 } }),
+    msg('turn_aborted', 'y', { duration_ms: 42 }),
+    msg('task_started', 'z'), msg('token_usage_record', 'z', { input_tokens: 500 }),
+    msg('task_complete', 'z')]) + '\n');
+  const facts = await indexCodexRollouts(caches);
+  assert.deepEqual(facts, await indexCodexRollouts());
+  assert.deepEqual(facts, await indexCodexRollouts(caches));
+  assert.deepEqual(children(facts, 'a'), [{ session_id: 'child', turn_id: 'x',
+    input_tokens: 11, cached_input_tokens: 3, output_tokens: 5, reasoning_tokens: 2, duration_ms: 125 }]);
+  assert.deepEqual(children(facts, 'b'), [{ session_id: 'child', turn_id: 'y',
+    input_tokens: 17, output_tokens: 0, duration_ms: 42 }]);
   for (const [turn_id, child] of [['a', 'x'], ['b', 'y']]) {
     const { grants } = correlateFacts({ repo, facts, live_turns: [{ repo, session_id: 'parent', turn_id }] });
     assert.deepEqual([...grants.codex.get('child').allowedTurnIds], [child]);
@@ -297,6 +317,16 @@ test('AGY status without a receipt cannot expose a foreign target through worksp
     ToolName: '"bbx_status"', Arguments: JSON.stringify({ repo: JSON.stringify(foreign) }) }) };
   for (const calls of [
     [lazy],
+    [{ name: 'run_command', args: { CommandLine: `bbx status ${foreign}`, Cwd: repo } }],
+    [{ name: 'run_command', arguments: JSON.stringify({ CommandLine: JSON.stringify(`bbx status '${foreign}'`) }) }],
+    [local, { name: 'run_command', args: { CommandLine: `/opt/tools/bbx status "${foreign}"` } }],
+    [{ name: 'run_command', args: { CommandLine: `bbx status ${repo} && bbx status ${foreign}` } }],
+    [{ name: 'run_command', args: { CommandLine: `bbx status ${repo}\nbbx status ${foreign}` } }],
+    [{ name: 'run_command', args: { CommandLine: `bbx status ${repo} --repo=${foreign}` } }],
+    [{ name: 'run_command', args: { CommandLine: `bbx status ${repo}`, command: `bbx status ${foreign}` } }],
+    [{ name: 'run_command', args: { CommandLine: 'bbx status "$TARGET"', Cwd: repo } }],
+    [{ name: 'run_command', args: { CommandLine: 'bbx status', Cwd: repo } }],
+    [{ name: 'run_command', args: { CommandLine: `env bbx status ${foreign}` } }],
     [{ name: 'call_mcp_tool', args: { serverName: 'extension_bbx', toolName: 'bbx_status', arguments: { repo: foreign } } }],
     [{ name: 'bbx_status', arguments: { repo: foreign } }],
     [{ name: 'bbx_bbx_status', args: JSON.stringify({ repo: foreign }) }],
@@ -324,6 +354,7 @@ test('AGY local plugin calls normalize to one tool identity and retain verified 
     { name: 'call_mcp_tool', arguments: { ServerName: 'plugin_bbx', ToolName: 'bbx_branch', Arguments: { repo, plan } } },
     { name: 'bbx_branch', args: { repo, plan } },
     { name: 'plugin_bbx_bbx_branch', arguments: JSON.stringify({ repo, plan }) },
+    { name: 'run_command', args: { CommandLine: `bbx branch '${repo}' --plan "${plan}"` } },
   ];
   const rows = calls.map((call, step_index) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts, tool_calls: [call] }));
   save(join(dir, '.gemini/antigravity/brain/local/.system_generated/logs/transcript.jsonl'), jsonl([
@@ -335,6 +366,57 @@ test('AGY local plugin calls normalize to one tool identity and retain verified 
   for (const { payload } of steps) {
     assert.deepEqual([payload.server_name, payload.tool_name, payload.repo, payload.plan], ['bbx', 'bbx_branch', repo, plan]);
   }
+});
+
+test('AGY literal local CLI status establishes its target without a receipt', async t => {
+  const { dir, repo, save, ts } = fixture(t);
+  save(join(dir, '.gemini/antigravity/brain/status/.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'status' },
+    { type: 'PLANNER_RESPONSE', step_index: 1, created_at: ts, tool_calls: [
+      { name: 'run_command', arguments: { CommandLine: `bbx status "${repo}"` } }] },
+    { type: 'GENERIC', content: 'local result' }]));
+  const [header, step] = await ingestAgySteps('status', { repo, singleRepo: true, stepRepos: new Map([[1, repo]]) });
+  assert.equal(header.payload.single_repo, true);
+  assert.equal(step.payload.tool_name, 'bbx_status');
+  assert.equal(step.payload.repo, repo);
+  assert.doesNotMatch(JSON.stringify(step), /CommandLine|local result/);
+});
+
+test('AGY conversation pointers only recover explicitly targeted local GENERIC receipts', async t => {
+  const { dir, repo, save, ts } = fixture(t), workspace = join(dir, 'workspace');
+  const rows = [{ type: 'USER_INPUT', created_at: ts, content: 'AGY_SECRET_SENTINEL_9A2B prompt' }];
+  const add = (step_index, name, args, fields) => {
+    const id = `call-${step_index}`;
+    rows.push({ type: 'PLANNER_RESPONSE', step_index, created_at: ts, content: 'AGY_SECRET_SENTINEL_9A2B response',
+      tool_calls: [{ id, name, args }] },
+    { type: 'GENERIC', tool_call_id: id, content: JSON.stringify({ ...fields, text: 'AGY_SECRET_SENTINEL_9A2B result' }) });
+  };
+  add(1, 'bbx_branch', { repo }, { instance_id: 'instance' });
+  add(2, 'run_command', { CommandLine: `bbx exec ${repo} --prompt 'AGY_SECRET_SENTINEL_9A2B request'` }, { session_id: 'session' });
+  add(3, 'bbx_batch', { repo }, { run_id: 'run' });
+  add(4, 'bbx_branch', { repo: workspace }, { instance_id: 'instance' });
+  add(5, 'bbx_exec', { repo }, { session_id: 'other' });
+  add(6, 'bbx_exec', { repo }, { session_id: 'session', preflight_event_id: 'foreign' });
+  add(7, 'bbx_branch', {}, { instance_id: 'instance' });
+  add(8, 'bbx_branch', { repo }, { instance_id: 'instance', run_id: 'other' });
+  add(9, 'bbx_status', { repo }, {});
+  add(10, 'bbx_exec', { repo }, { session_id: 'session', preflight_event_id: 'unknown' });
+  save(join(dir, '.gemini/antigravity/brain/pointer/.system_generated/logs/transcript.jsonl'), jsonl(rows));
+  const options = { repo, singleRepo: true, stepRepos: new Map([[1, workspace], [2, workspace]]),
+    receipts: new Map([['foreign', false]]), localIds: { instances: new Set(['instance']),
+      runs: new Set(['run']), sessions: new Set(['session']) } };
+  await assert.rejects(ingestAgySteps('pointer', options), /INVALID_DETAIL/);
+  const [header, ...steps] = await ingestAgySteps('pointer', { ...options, anchoredHint: true });
+  assert.equal(header.payload.single_repo, false);
+  assert.deepEqual(steps.map(f => f.payload.step_index), [1, 2, 3]);
+  assert.doesNotMatch(JSON.stringify(steps), /AGY_SECRET_SENTINEL_9A2B|CommandLine/);
+  const detail = await sliceAgyTrajectory('pointer', { full: false,
+    allowedSteps: new Set(steps.map(f => f.payload.step_index)) });
+  assert.deepEqual(detail.steps.map(s => s.summary), ['bbx_branch', 'bbx_exec', 'bbx_batch']);
+  assert.doesNotMatch(JSON.stringify(detail), /AGY_SECRET_SENTINEL_9A2B/);
+  const hinted = await ingestAgySteps('pointer', { ...options, anchoredHint: true, localIds: null });
+  assert.equal(hinted.length, 1);
+  assert.equal(hinted[0].payload.single_repo, false);
 });
 
 test('AGY plan session pointers agree with quoted MCP plan arguments and reject mismatched identities', async t => {
