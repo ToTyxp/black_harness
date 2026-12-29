@@ -387,14 +387,19 @@ def publishable(item):
 
 
 def check_publication(state, run):
-    """Reacquire write scopes under policy_lock for the staged batch CAS."""
+    """Check the frozen journal participants or reacquire all staged scopes for a new CAS."""
     _records.require_active_branch(state, run["target_ref"], run=run)
     require_manual_publication(run)
     prior = (run.get("partial_landed") or {}).get("slice_heads", {})
+    pending = _state.pending_landing(run)
+    # Journal heads are cumulative. Only the increment owns publication leases.
+    participants = pending["slice_heads"].keys() - prior.keys() if pending else None
     owned = {row["lease_id"] for row in run.get("publication_leases", ())}
     occupied = occupied_scopes(state, run["target_ref"], owned)
     reservations = {}
     for sid, item in run["slices"].items():
+        if participants is not None and sid not in participants:
+            continue
         if sid in prior or not publishable(item):
             continue
         if "request" in run and "recovery" not in item:
@@ -413,9 +418,10 @@ def check_publication(state, run):
             run["instance_id"], run["run_id"], sid, item["generation"], "SUBMITTED", tuple(scope),
             attempt_id=attempt.get("budget", {}).get("attempt_id", ""), candidate_oid=item["staged_oid"],
         )
-    if pending := _state.pending_landing(run):
-        expected = {sid: row for sid, row in reservations.items() if sid in pending["slice_heads"]}
-        if not expected or expected != {row["slice_id"]: projected(row) for row in run.get("publication_leases", ())}:
+    if participants is not None:
+        frozen = run.get("publication_leases", ())
+        if (not participants or reservations.keys() != participants or len(frozen) != len(participants)
+                or reservations != {row["slice_id"]: projected(row) for row in frozen}):
             raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
     return reservations
 

@@ -76,7 +76,130 @@ class MergedVerificationExam(OccTestBase):
         self.assertEqual((child / path).read_text().splitlines()[30], "line 30")
 
 
+class PartialLandingAncestryExam(LeaseKernelBase):
+    def partial_batch(self, *remaining):
+        first, *tickets = self.submit("history", spec("first"), *(spec(sid) for sid in remaining)).tickets
+        self.job(first.lease_id)
+        self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+        for ticket in tickets:
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        return self.repo_state.run(first.run_id), tickets
+
+    def assert_unpublished(self, before, tip):
+        self.assertEqual(_git.head(self.child), tip)
+        after = self.repo_state.run(before["run_id"])
+        self.assertEqual(after["partial_landed"], before["partial_landed"])
+        self.assertFalse(after["landed"])
+        self.assertIsNone(after["pending_landing"])
+        self.assertIsNone(after["pending_f3_landing"])
+        for sid in before["planned_slices"][1:]:
+            item = after["slices"][sid]
+            self.assertEqual(item["lease"]["state"], "SUBMITTED")
+            self.assertNotIn("join_verify", item["rounds"][-1])
+            ref = _git.imported_ref(before["run_id"], sid)
+            self.assertEqual(_git.ref_oid(self.repo, ref), before["slices"][sid]["lease"]["candidate_oid"])
+
+    def test_rollback_and_side_branch_block_absorption_until_prior_landing_is_restored(self):
+        run, (ticket,) = self.partial_batch("next")
+        prior = run["partial_landed"]["landed_oid"]
+        _git.git(self.child, "reset", "--hard", run["base_sha"])
+        for rewrite in (False, True):
+            if rewrite:
+                _git.git(self.child, "commit", "--allow-empty", "-m", "Alternate history")
+            tip = _git.head(self.child)
+            self.assertTrue(_git.ancestor(self.repo, run["base_sha"], tip))
+            self.assertFalse(_git.ancestor(self.repo, prior, tip))
+            with patch.object(_landing, "_replay", side_effect=AssertionError("lost prior landing")):
+                self.check_error("BATCH_CONFLICT", self.wait, ticket.lease_id)
+            self.assert_unpublished(run, tip)
+        _git.git(self.child, "reset", "--hard", prior)
+        _git.git(self.child, "commit", "--allow-empty", "-m", "Fast forward")
+        advanced = _git.head(self.child)
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ABSORBED")
+        self.assertTrue(_git.ancestor(self.repo, advanced, _git.head(self.child)))
+        self.assertTrue((self.child / "src/first.txt").exists())
+        self.assertTrue((self.child / "src/next.txt").exists())
+
+    def test_group_rechecks_prior_landing_after_verification(self):
+        run, tickets = self.partial_batch("second", "third")
+        verify_many = _verify.verify_many
+
+        def rewind_after_verify(*args, **kwargs):
+            results = verify_many(*args, **kwargs)
+            _git.git(self.child, "reset", "--hard", run["base_sha"])
+            return results
+
+        with patch.object(_verify, "verify_many", side_effect=rewind_after_verify), \
+                patch.object(_git, "advance", side_effect=AssertionError("target was rewritten")):
+            self.check_error("BATCH_CONFLICT", self.wait, tickets[0].lease_id)
+        self.assert_unpublished(run, run["base_sha"])
+
+    def test_prior_ancestor_query_error_propagates_without_publication(self):
+        run, (ticket,) = self.partial_batch("next")
+        prior = run["partial_landed"]["landed_oid"]
+        git = _git.git
+
+        def missing_object(repo, *args, **kwargs):
+            if args == ("merge-base", "--is-ancestor", prior, prior):
+                return git(repo, "merge-base", "--is-ancestor", "0" * len(prior), prior, **kwargs)
+            return git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", side_effect=missing_object):
+            self.check_error("GIT_FAILED", self.wait, ticket.lease_id)
+        self.assert_unpublished(run, prior)
+
+
 class GroupFunnelAndBisectionExam(LeaseKernelBase):
+    def python_absorption(self, *, grouped, valid):
+        path = "src/function.py"
+        base = "def f(left,\n    # separate hunks\n    right):\n    pass\n"
+        (self.child / path).write_text(base)
+        (self.child / "src/untouched.py").write_text("def broken\n")
+        commit_paths(self.child, "Python inputs", "src")
+        change = dict(spec("rename", path), edits=[dict(op="edit", path=path, old="left", new="shared")])
+        slices = [spec("prefix"), change, spec("tail")] if grouped else [change]
+        tickets = self.submit("python", *slices).tickets
+        jobs = [self.job(ticket.lease_id) for ticket in tickets]
+        self.assertTrue(all(job["ok"] for job in jobs), jobs)
+        target = base.replace("right", "other" if valid else "shared")
+        (self.child / path).write_text(target)
+        commit_paths(self.child, "Concurrent argument rename", path)
+        tip = _git.head(self.child)
+        index = 1 if grouped else 0
+        ticket = tickets[index]
+        receipt = self.wait(ticket.lease_id)
+        if valid:
+            self.assertEqual(receipt["state"], "ABSORBED")
+            self.assertEqual((self.child / path).read_text(), target.replace("left", "shared"))
+            if grouped:
+                self.assertEqual(receipt["group_lease_ids"], [t.lease_id for t in tickets])
+            return
+        self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "BATCH_CONFLICT"))
+        self.assertEqual((self.child / path).read_text(), target)
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref(ticket.run_id, "rename")), jobs[index]["pinned_oid"])
+        run = self.repo_state.run(ticket.run_id)
+        self.assertNotIn("join_verify", run["slices"]["rename"]["rounds"][-1])
+        if grouped:
+            self.assertEqual(self.wait(tickets[0].lease_id)["state"], "ABSORBED")
+            self.assertEqual(run["partial_landed"]["slice_heads"], {"prefix": _git.head(self.child)})
+            self.assertEqual(run["slices"]["tail"]["lease"]["state"], "SUBMITTED")
+            self.assertFalse((self.child / "src/tail.txt").exists())
+        else:
+            self.assertEqual(_git.head(self.child), tip)
+            self.assertIsNone(run["pending_landing"])
+
+    def test_single_absorption_rejects_invalid_python_merge(self):
+        self.python_absorption(grouped=False, valid=False)
+
+    def test_single_absorption_accepts_valid_python_merge(self):
+        self.python_absorption(grouped=False, valid=True)
+
+    def test_group_absorption_stops_before_invalid_python_merge(self):
+        self.python_absorption(grouped=True, valid=False)
+
+    def test_group_absorption_accepts_valid_python_merge(self):
+        self.python_absorption(grouped=True, valid=True)
+
     def test_fresh_four_slice_group_verifies_terminal_once_within_linear_budget(self):
         slices = [dict(spec(sid), verify_cmd=f"test -f src/{sid}.txt")
                   for sid in ("one", "two", "three", "four")]

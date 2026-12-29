@@ -9,7 +9,7 @@ from contracts.primitives.path_rules import fold
 from vocab import BbxError
 
 from . import _context_pack, _edits, _git as g, _lease_state as leases, _records, _verify
-from ._candidate_tree import audit, changes, check_tree
+from ._candidate_tree import audit, changes, check_merged_python, check_tree
 from ._stage import check_pins, check_protection
 from ._spec import staged_round
 from ._state import pending_landing
@@ -89,7 +89,10 @@ def _replay(repo, tip, parent, commit, scope, *, rebase_manifest=None):
     if merged.returncode == 1:
         if rebase_manifest is not None:
             conflicts = _text_conflicts(repo, merged.stdout, parent, tip, commit, rebase_manifest)
-            return merged.stdout.partition(b"\0")[0].decode(), conflicts
+            tree = merged.stdout.partition(b"\0")[0].decode()
+            check_merged_python(repo, commit, changes(repo, tip, tree), rebase=True,
+                                unresolved={row["path"] for row in conflicts})
+            return tree, conflicts
         raise BbxError("land", "BATCH_CONFLICT", os.fsdecode(merged.stderr).strip() or
                        f"Replay of {commit} conflicts with {tip}")
     if merged.returncode:
@@ -105,6 +108,7 @@ def _replay(repo, tip, parent, commit, scope, *, rebase_manifest=None):
         check_tree(repo, tree)
     except ValueError as exc:
         raise BbxError("land", "GIT_FENCE_DENY", str(exc)) from exc
+    check_merged_python(repo, commit, delta, rebase=rebase_manifest is not None)
     if rebase_manifest is not None:
         return tree, []
     raw = g.output(repo, "cat-file", "commit", commit)
@@ -213,12 +217,16 @@ def _check_increment(repo, candidate, paths, path_owners, run, heads, sid, repla
     return overlapping, None, _shared_failure(repo, candidate, run, owners, failures)
 
 
+def require_landing_ancestor(repo, older, current):
+    if not g.ancestor(repo, older, current):
+        raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
+
+
 def _prepare_pass(repo, run, current, *, handoff, failures, replay_shared=None):
     planned = run["planned_slices"]
     base = run["base_sha"]
     prior = run.get("partial_landed") or {}
-    if not g.ancestor(repo, prior.get("landed_oid", base), current):
-        raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
+    require_landing_ancestor(repo, prior.get("landed_oid", base), current)
     heads = dict(prior.get("slice_heads", {}))
     commit_map = list(prior.get("commit_map", []))
     pending = [sid for sid in planned if sid not in heads and not leases.publishable(run["slices"][sid])]
@@ -385,14 +393,15 @@ def land(repo, state, run_id, *, handoff=False):
                 return run["landed"]
             if run.get("merged_verified_sha"):
                 raise BbxError("land", "RUN_CLOSED", run_id)
-            leases.check_publication(state, run)
             target = run["target_ref"]
             snapshot = _check_instance(state, target, run["instance_id"])
             if pending := pending_landing(run):
-                handoff = pending.get("mode") == "handoff"
+                leases.check_publication(state, run)
                 if reconcile_landing(repo, state, run):
                     _finish_landing(repo, state, run, pending)
                     return pending
+            # Cancellation releases the journal's reservations. Check the entire new request.
+            leases.check_publication(state, run)
             protect = publication_protection(run, snapshot)
             current = g.ref_oid(repo, target)
             if current is None:

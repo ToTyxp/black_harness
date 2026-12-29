@@ -83,6 +83,25 @@ class OccCandidateExam(OccTestBase):
         self.assertTrue((child / "src/tool").stat().st_mode & 0o100)
         self.assertEqual((child / "src/lines").read_bytes(), b"same\r\nchanged\r\ntail\r\n")
 
+    def test_python_edit_checks_the_result_before_writing_objects(self):
+        path = "src/module.py"
+        (self.repo / path).write_text("value = 1\n")
+        commit_paths(self.repo, "Python input", path)
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        args = self.repo, "batch", "one"
+        for value in ("(", "2"):
+            engine.update_spec(*args, patch={"edits": [dict(op="edit", path=path, old="1", new=value)]})
+            with patch.object(_git, "git", wraps=_git.git) as git:
+                result = engine.run_slice(*args)
+            if value == "(":
+                self.assertEqual(result["reason"], "INVALID_EDITS")
+                self.assertNotIn("pinned_oid", result)
+                self.assertFalse(any("hash-object" in call.args for call in git.call_args_list))
+            else:
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(_git.output(self.repo, "show", result["pinned_oid"] + ":" + path), b"value = 2\n")
+
     def test_invalid_python_replacement_is_rejected_before_export(self):
         path = "src/__init__.py"
         (self.repo / path).write_bytes(b"")
