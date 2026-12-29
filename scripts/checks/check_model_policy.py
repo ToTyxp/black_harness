@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import re
+import shlex
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,21 +20,57 @@ def _audit_examples(text: str) -> list[str]:
     return [line for line in lines if re.search(r"\bbbx\s+exec\b.*PLAN_AUDIT_PROMPT\.md", line)]
 
 
+def _read_example_doc(path: Path, errors: list[str]) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        errors.append(f"{path}: cannot read plan_audit examples as UTF-8: {exc}")
+        return None
+
+
+def _has_expected_model(command: str, expected: str) -> bool:
+    try:
+        args = shlex.split(command, comments=True)
+    except ValueError:
+        return False
+    models = []
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == "--model":
+            if index + 1 == len(args):
+                return False
+            models.append(args[index + 1])
+        elif arg.startswith("--model="):
+            models.append(arg.partition("=")[2])
+    return models == [expected]
+
+
+def _check_skill_examples(skill: Path, text: str, expected: str) -> list[str]:
+    errors = []
+    examples = _audit_examples(text)
+    if not examples or any(not _has_expected_model(line, expected) for line in examples):
+        errors.append(f"{skill}: plan_audit CLI examples require --model {expected}")
+    models = re.findall(r"""\bmodel\s*=\s*['"]([^'"]+)['"]""", text)
+    if not models or any(model != expected for model in models):
+        errors.append(f"{skill}: plan_audit default must be {expected}, found {models}")
+    defaults = re.findall(r"`(--model(?:\s+[^`]*|=[^`]*)?)`", text)
+    if not defaults or any(not _has_expected_model(value, expected) for value in defaults):
+        errors.append(f"{skill}: plan_audit default must be {expected}, found {defaults}")
+    return errors
+
+
 def check_plan_audit_models(conductor: Path) -> list[str]:
     expected = resolve_role_turn_policy("plan_audit").model
     errors = []
     skill = conductor / "skills/bbx-plan-max/SKILL.md"
-    text = skill.read_text(encoding="utf-8")
-    examples = _audit_examples(text)
-    if not examples or any(re.findall(r"--model\s+(\S+)", line) != [expected] for line in examples):
-        errors.append(f"{skill}: plan_audit CLI examples require --model {expected}")
-    for pattern in (r"""\bmodel\s*=\s*['"]([^'"]+)['"]""", r"`--model\s+([^`]+)`"):
-        models = re.findall(pattern, text)
-        if not models or any(model != expected for model in models):
-            errors.append(f"{skill}: plan_audit default must be {expected}, found {models}")
+    text = _read_example_doc(skill, errors)
+    if text is not None:
+        errors.extend(_check_skill_examples(skill, text, expected))
 
     workflows = conductor / "rules/WORKFLOWS.md"
-    if _audit_examples(workflows.read_text(encoding="utf-8")):
+    text = _read_example_doc(workflows, errors)
+    if text is not None and _audit_examples(text):
         errors.append(f"{workflows}: keep plan_audit CLI examples only in {skill}")
     return errors
 
