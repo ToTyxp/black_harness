@@ -165,6 +165,7 @@ def _run(target, suite_scratch, extra_env):
         # A detached child retaining stdout must never delay detection of the test's exit.
         with tempfile.TemporaryFile(dir=task_scratch) as output:
             diagnostic = ""
+            cleanup_error = ""
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-B", "-m", "unittest", target], cwd=ROOT,
@@ -183,11 +184,21 @@ def _run(target, suite_scratch, extra_env):
             finally:
                 # Pool daemons and fake AppServers each register a separate session
                 # outside the unittest process group. Reap both before removing scratch.
-                reap_sandbox(task_scratch)
+                try:
+                    reap_sandbox(task_scratch)
+                except Exception as exc:
+                    cleanup_error = f"Sandbox cleanup failed for {target}: {type(exc).__name__}: {exc}\n"
             output.seek(0)
             if code < 0 and not diagnostic:
                 diagnostic = f"Test task terminated by signal {-code}\n"
             detail = diagnostic + output.read().decode(errors="replace")
+            if cleanup_error:
+                # Keep the original test diagnostic first when both operations fail.
+                if code:
+                    detail = f"{detail}\n{cleanup_error}"
+                else:
+                    code = 1
+                    detail = cleanup_error + detail
     return code, detail, perf_counter() - start
 
 

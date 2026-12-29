@@ -262,6 +262,56 @@ class Crash(unittest.TestCase):
                 self.assertIn("OK", detail)
                 self.assertFalse(list(self.root.glob("task-*")))
 
+    def test_cleanup_failure_preserves_test_output_and_remaining_results(self):
+        self.write_module("failure", _case("Broken", 0, "print('captured output'); self.fail('original failure')"))
+        self.write_module("other", _case("Other", 0, "self.fail('independent failure')"))
+        broken = "tests.sample.test_failure.Broken"
+        other = "tests.sample.test_other.Other"
+        passing = "tests.sample.test_c.Tiny"
+        for error in (TimeoutError("reap timed out"), OSError("reap denied"), None):
+            with self.subTest(error=error):
+                def reap(task_scratch):
+                    sandbox.reap_sandbox(task_scratch)
+                    if error is not None and cleanup.call_count == 1:
+                        raise error
+
+                with (patch.object(runner, "ROOT", self.root),
+                      patch.object(runner, "reap_sandbox", side_effect=reap) as cleanup,
+                      redirect_stdout(StringIO()) as stream):
+                    status = runner._run_tasks([broken, passing, other], self.root, {}, "class", 1)
+                output = stream.getvalue()
+                self.assertEqual(status, 1, output)
+                self.assertEqual(cleanup.call_count, 3)
+                detail, summary = output.split("=== FAILED SUMMARY (2 failed) ===")
+                self.assertIn("captured output", detail)
+                self.assertIn("AssertionError: original failure", detail)
+                self.assertIn(f"PASS {passing} (", detail)
+                self.assertIn("AssertionError: independent failure", detail)
+                if error is None:
+                    self.assertNotIn("Sandbox cleanup failed", output)
+                else:
+                    self.assertIn(f"Sandbox cleanup failed for {broken}: {type(error).__name__}: {error}", detail)
+                for task in (broken, other):
+                    line, = [line for line in summary.splitlines() if line.startswith(f"FAIL {task} (")]
+                    self.assertIn("FAIL: test_example", line)
+                self.assertTrue(summary.endswith("1/3 test tasks passed\n"))
+                self.assertFalse(list(self.root.glob("task-*")))
+
+    def test_cleanup_failure_alone_fails_passing_task(self):
+        task = "tests.sample.test_c.Tiny"
+        with (patch.object(runner, "ROOT", self.root),
+              patch.object(runner, "reap_sandbox", side_effect=OSError("reap denied")),
+              redirect_stdout(StringIO()) as stream):
+            status = runner._run_tasks([task], self.root, {}, "class", 1)
+        output = stream.getvalue()
+        self.assertEqual(status, 1, output)
+        detail, summary = output.split("=== FAILED SUMMARY (1 failed) ===")
+        self.assertIn(f"FAIL {task} (", detail)
+        self.assertIn("OK", detail)
+        self.assertIn(f"Sandbox cleanup failed for {task}: OSError: reap denied", summary)
+        self.assertTrue(summary.endswith("0/1 test tasks passed\n"))
+        self.assertFalse(list(self.root.glob("task-*")))
+
     def test_hard_timeout_kills_the_task_group(self):
         self.write_module("hang", _case("Hang", 1, "import time; time.sleep(30)"))
         with (patch.object(runner, "ROOT", self.root), patch.object(runner, "_TASK_TIMEOUT_SEC", 0.5)):
