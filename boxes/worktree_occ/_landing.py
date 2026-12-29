@@ -217,12 +217,16 @@ def _check_increment(repo, candidate, paths, path_owners, run, heads, sid, repla
     return overlapping, None, _shared_failure(repo, candidate, run, owners, failures)
 
 
+def require_landing_ancestor(repo, older, current):
+    if not g.ancestor(repo, older, current):
+        raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
+
+
 def _prepare_pass(repo, run, current, *, handoff, failures, replay_shared=None):
     planned = run["planned_slices"]
     base = run["base_sha"]
     prior = run.get("partial_landed") or {}
-    if not g.ancestor(repo, prior.get("landed_oid", base), current):
-        raise BbxError("land", "BATCH_CONFLICT", "Target no longer contains the batch base or prior landing")
+    require_landing_ancestor(repo, prior.get("landed_oid", base), current)
     heads = dict(prior.get("slice_heads", {}))
     commit_map = list(prior.get("commit_map", []))
     pending = [sid for sid in planned if sid not in heads and not leases.publishable(run["slices"][sid])]

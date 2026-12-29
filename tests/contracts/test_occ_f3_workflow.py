@@ -76,6 +76,79 @@ class MergedVerificationExam(OccTestBase):
         self.assertEqual((child / path).read_text().splitlines()[30], "line 30")
 
 
+class PartialLandingAncestryExam(LeaseKernelBase):
+    def partial_batch(self, *remaining):
+        first, *tickets = self.submit("history", spec("first"), *(spec(sid) for sid in remaining)).tickets
+        self.job(first.lease_id)
+        self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+        for ticket in tickets:
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        return self.repo_state.run(first.run_id), tickets
+
+    def assert_unpublished(self, before, tip):
+        self.assertEqual(_git.head(self.child), tip)
+        after = self.repo_state.run(before["run_id"])
+        self.assertEqual(after["partial_landed"], before["partial_landed"])
+        self.assertFalse(after["landed"])
+        self.assertIsNone(after["pending_landing"])
+        self.assertIsNone(after["pending_f3_landing"])
+        for sid in before["planned_slices"][1:]:
+            item = after["slices"][sid]
+            self.assertEqual(item["lease"]["state"], "SUBMITTED")
+            self.assertNotIn("join_verify", item["rounds"][-1])
+            ref = _git.imported_ref(before["run_id"], sid)
+            self.assertEqual(_git.ref_oid(self.repo, ref), before["slices"][sid]["lease"]["candidate_oid"])
+
+    def test_rollback_and_side_branch_block_absorption_until_prior_landing_is_restored(self):
+        run, (ticket,) = self.partial_batch("next")
+        prior = run["partial_landed"]["landed_oid"]
+        _git.git(self.child, "reset", "--hard", run["base_sha"])
+        for rewrite in (False, True):
+            if rewrite:
+                _git.git(self.child, "commit", "--allow-empty", "-m", "Alternate history")
+            tip = _git.head(self.child)
+            self.assertTrue(_git.ancestor(self.repo, run["base_sha"], tip))
+            self.assertFalse(_git.ancestor(self.repo, prior, tip))
+            with patch.object(_landing, "_replay", side_effect=AssertionError("lost prior landing")):
+                self.check_error("BATCH_CONFLICT", self.wait, ticket.lease_id)
+            self.assert_unpublished(run, tip)
+        _git.git(self.child, "reset", "--hard", prior)
+        _git.git(self.child, "commit", "--allow-empty", "-m", "Fast forward")
+        advanced = _git.head(self.child)
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ABSORBED")
+        self.assertTrue(_git.ancestor(self.repo, advanced, _git.head(self.child)))
+        self.assertTrue((self.child / "src/first.txt").exists())
+        self.assertTrue((self.child / "src/next.txt").exists())
+
+    def test_group_rechecks_prior_landing_after_verification(self):
+        run, tickets = self.partial_batch("second", "third")
+        verify_many = _verify.verify_many
+
+        def rewind_after_verify(*args, **kwargs):
+            results = verify_many(*args, **kwargs)
+            _git.git(self.child, "reset", "--hard", run["base_sha"])
+            return results
+
+        with patch.object(_verify, "verify_many", side_effect=rewind_after_verify), \
+                patch.object(_git, "advance", side_effect=AssertionError("target was rewritten")):
+            self.check_error("BATCH_CONFLICT", self.wait, tickets[0].lease_id)
+        self.assert_unpublished(run, run["base_sha"])
+
+    def test_prior_ancestor_query_error_propagates_without_publication(self):
+        run, (ticket,) = self.partial_batch("next")
+        prior = run["partial_landed"]["landed_oid"]
+        git = _git.git
+
+        def missing_object(repo, *args, **kwargs):
+            if args == ("merge-base", "--is-ancestor", prior, prior):
+                return git(repo, "merge-base", "--is-ancestor", "0" * len(prior), prior, **kwargs)
+            return git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", side_effect=missing_object):
+            self.check_error("GIT_FAILED", self.wait, ticket.lease_id)
+        self.assert_unpublished(run, prior)
+
+
 class GroupFunnelAndBisectionExam(LeaseKernelBase):
     def python_absorption(self, *, grouped, valid):
         path = "src/function.py"

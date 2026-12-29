@@ -47,8 +47,11 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
         raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
     target = run["target_ref"]
     tip = g.ref_oid(repo, target)
-    if not tip or not g.ancestor(repo, run["base_sha"], tip):
+    prior = run["partial_landed"]
+    if not tip or (not prior and not g.ancestor(repo, run["base_sha"], tip)):
         raise BbxError("lease", "BRANCH_CAS_FAILED", target)
+    if prior:
+        _landing.require_landing_ancestor(repo, prior["landed_oid"], tip)
     checkout = _snapshots.registered_child(repo, state, target)
     if not checkout or str(checkout) != run["child_wt"]:
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
