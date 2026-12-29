@@ -2,6 +2,7 @@ import { CanonicalFact, OrphanFact, QueryError, detailId, identifier, localPath,
 
 const time = value => Date.parse(value);
 const short = value => value?.replace(/^refs\/heads\//, '');
+const reviewBranch = value => typeof value === 'string' && value && !value.includes('/') ? `feat/${value}` : short(value);
 const key = (session, turn) => JSON.stringify([session, turn]);
 const only = rows => rows?.length === 1 ? rows[0] : undefined;
 const active = (row, ts) => time(row.created_at) <= time(ts) &&
@@ -111,7 +112,7 @@ function bindReviews(instances, turns, used, orphan) {
     if (role(event) !== 'review' || !metered(event)) continue;
     for (const row of instances.values()) {
       if (!active(row, event.ts) || (event.instance_id && event.instance_id !== row.instance_id) ||
-          (event.branch && short(event.branch) !== short(row.target_ref)) || (!event.instance_id && !event.branch)) continue;
+          (event.branch && reviewBranch(event.branch) !== short(row.target_ref)) || (!event.instance_id && !event.branch)) continue;
       for (const review of row.reviews) {
         if (review.mode === 'gate_only_skip' || !(time(event.ts) >= time(review.started_at) - 2000 &&
             time(event.ts) <= time(review.ended_at) + 5000)) continue;
@@ -151,12 +152,38 @@ function unknownLease(run, lease) {
   return !(!run.corrupt && anchor?.state === 'SUBMITTED' && sliceTicket(run, lease.slice_id, anchor) && sameTicket(anchor, lease));
 }
 
+// The request receipt can contain several slice tickets. Match exactly one
+// original lease, respecting the identity on each enclosing receipt record.
+function openingTicket(receipt, ticket) {
+  const matches = [], pending = [receipt];
+  while (pending.length) {
+    const record = pending.pop();
+    if (!record || typeof record !== 'object') continue;
+    if (['run_id', 'instance_id', 'slice_id'].some(k => record[k] != null && record[k] !== ticket[k])) continue;
+    if (Object.hasOwn(record, 'lease_id')) {
+      if (sameTicket(record, ticket)) matches.push(record);
+      continue;
+    }
+    for (const value of Object.values(record)) if (value && typeof value === 'object') pending.push(value);
+  }
+  return only(matches);
+}
+
 // A manual continuation inherits the original fixed pins, never its pool binding.
 function recoveryTicket(run, sid, item) {
   const ticket = item.recovery;
   if (!sliceTicket(run, sid, ticket) || ticket.instance_id !== run.instance_id) return null;
-  const origin = only((item.rounds ?? []).filter(row => sameTicket(ticket, row)));
-  return origin ? { ticket, origin, index: item.rounds.indexOf(origin) } : null;
+  const rounds = item.rounds ?? [];
+  const matches = rounds.filter(row => sameTicket(ticket, row));
+  const origin = only(matches);
+  if (origin) return { ticket, origin, index: rounds.indexOf(origin) };
+  const unstarted = ticket.state === 'ESCALATED' && identifier(ticket.detail) &&
+    ['pool_instance_id', 'thread_id', 'turn_id', 'candidate_oid', 'manifest_sha256'].every(k => ticket[k] == null);
+  if (matches.length || !unstarted || !openingTicket(run.request?.receipt, ticket)) return null;
+  const first = rounds[0];
+  if (!first || !identifier(first.lease_id) || first.lease_id === ticket.lease_id ||
+      !positiveCount(first.generation) || first.generation <= ticket.generation) return null;
+  return { ticket, origin: null, index: -1 };
 }
 
 function fixedPins(item, row, index, lease, recovery) {
@@ -165,6 +192,7 @@ function fixedPins(item, row, index, lease, recovery) {
   if (!recovery || !Array.isArray(recovery.ticket.read_pins)) return [];
   const { ticket, origin } = recovery;
   if (row === origin) return ticket.read_pins;
+  if (!origin && row.generation <= ticket.generation) return [];
   if (index <= recovery.index || !identifier(row.lease_id) || !positiveCount(row.generation) ||
       row.generation < ticket.generation || row.lease_id === ticket.lease_id) return [];
   const receipt = row.request?.receipt ?? item.request?.receipt;
@@ -198,15 +226,26 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   const priorTurns = Array.isArray(prior) ? prior.map((tid, i) => [i, tid]) :
     priorAttempts.map(id => [context(id), prior[id]]).sort(([a], [b]) => a - b);
   const priorIds = new Set(priorTurns.map(([, tid]) => tid));
-  // The pool persists its binding before the authorization is marked started.
-  // A tier retry still belongs to ctx0, even when it has a prior physical turn.
   const nextContext = Math.max(0, ...startedIds.map(context));
-  const authorized = Object.entries(round.context_attempt_states ?? {}).filter(([id, state]) =>
-    state === 'authorized' && context(id) > nextContext &&
-    (round.context_rounds == null || context(id) === round.context_rounds) &&
-    (!round.budget?.attempt_id || id === `${round.budget.attempt_id}:ctx${context(id)}`));
-  const pendingContext = only(authorized)?.[0];
-  const canRecover = recover && !priorIds.has(lease.turn_id) && states[lease.attempt_id] !== 'unused';
+  const tiers = startedIds.filter(id => !context(id));
+  // A pool binding can precede confirmation of the next authorization. A tier
+  // retry replaces the physical turn in ctx0, while a context read opens a slot.
+  const authorized = Object.entries(states).filter(([id, state]) => {
+    if (state !== 'authorized' || ids.has(id)) return false;
+    const bound = lease?.attempt_id;
+    if (bound && bound !== id && !(bound === round.budget?.attempt_id && startedIds.includes(bound))) return false;
+    const n = context(id);
+    if (!n) return Object.hasOwn(round.attempt_states ?? {}, id) && tiers.length > 0 &&
+      nextContext === 0 && priorTurns.every(([index]) => index === 0) &&
+      (!round.budget?.attempt_id || tiers.includes(round.budget.attempt_id));
+    return Object.hasOwn(round.context_attempt_states ?? {}, id) && n > nextContext &&
+      (round.context_rounds == null || n === round.context_rounds) &&
+      (!round.budget?.attempt_id || id === `${round.budget.attempt_id}:ctx${n}`);
+  });
+  const pending = only(authorized)?.[0];
+  const canRecover = recover && !priorIds.has(lease.turn_id) && states[lease.attempt_id] !== 'unused' &&
+    (!lease.attempt_id || states[lease.attempt_id] !== 'authorized' || pending === lease.attempt_id || !startedIds.length);
+  const pendingTier = canRecover && pending != null && context(pending) === 0;
   const events = new Set();
   for (const id of new Set([...startedIds, ...priorAttempts, ...Object.keys(states), round.budget?.attempt_id])) {
     if (states[id] === 'unused') continue;
@@ -240,12 +279,13 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     }
     const last = Math.max(0, ...subturns.keys());
     if (canRecover) {
-      const recovered = pendingContext ? context(pendingContext) : startedIds.length ? nextContext :
+      const recovered = pending ? context(pending) : startedIds.length ? nextContext :
         priorTurns.length ? priorTurns.at(-1)[0] + 1 : last;
       const slot = Math.max(last, recovered);
       const occupied = subturns.get(slot);
       if (!occupied?.turn_id || occupied.turn_id === lease.turn_id ||
-          (slot === 0 && startedIds.filter(id => !context(id)).length > 1)) {
+          (slot === 0 && (tiers.length > 1 || pendingTier))) {
+        if (occupied?.turn_id && occupied.turn_id !== lease.turn_id) grant(occupied.session_id, occupied.turn_id);
         add(slot, lease.thread_id, lease.turn_id);
       }
     } else if (turn && (startedIds.length || actual.length) && metrics.turn_started !== false && !rejected(turn) &&
@@ -259,12 +299,11 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     for (const part of subturns.values()) grant(part.session_id, part.turn_id);
     for (const event of linked) used.add(event);
   }
-  const tiers = startedIds.filter(id => !context(id));
   return { row: round, slice_id, round: index + 1, infer, unknown: !!unknown, startedIds,
     lease, recovery: recovery?.origin === round ? recovery.ticket : null,
     read_pins: fixedPins(item, round, index, lease, recovery), audit_event_ids: [],
     events: infer ? linked : [], subturns: [...subturns.values()].sort((a, b) => a.context_index - b.context_index),
-    tier_retries: Math.max(0, tiers.length - 1, linked.filter(retry).length) };
+    tier_retries: Math.max(0, tiers.length - 1 + (pendingTier ? 1 : 0), linked.filter(retry).length) };
 }
 
 function inheritChildren(spans, codex, grant) {
@@ -309,8 +348,15 @@ function recoverPlans(instances, runs, calls) {
 function bindAgy(all, local, instances, links, runs, agy, orphan) {
   const headers = new Map(), calls = new Map(), owners = new Map(), seen = new Set();
   const steps = [], rows = [...instances.values()], receipts = new Map(), plans = new Map();
+  const pointers = new Map(), originals = new Map();
   for (const f of all) {
     const p = f.payload;
+    if (f.kind === 'ledger_turn') {
+      const event = { ...p.metrics, ...p };
+      for (const eventId of new Set([event.event_id, event.preflight_event_id])) {
+        append(originals, eventId, { repo: f.repo, event });
+      }
+    }
     if (f.kind === 'agy_header') append(headers, p.conv_id, p);
     const runtime = p.component === 'runtime_hook' && p.provider !== 'codex' &&
       ['post_tool_bbx', 'stop_check'].includes(p.action);
@@ -320,8 +366,9 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
       if (!owners.has(id)) owners.set(id, new Set());
       owners.get(id).add(f.repo);
       if (runtime && p.workspace) owners.get(id).add(p.workspace);
-      if (p.action === 'post_tool_bbx' && p.preflight_event_id) {
-        append(receipts, key(id, p.preflight_event_id), f.repo);
+      if (p.action === 'post_tool_bbx') {
+        if (p.preflight_event_id) append(receipts, key(id, p.preflight_event_id), f.repo);
+        else if (local.paths.has(f.repo) && (runtime || f.kind === 'ledger_hook')) append(pointers, id, p);
       }
       if (runtime && p.action === 'stop_check' && local.paths.has(f.repo) && p.exit_code === 0) {
         const plan = p.plan ?? p.plan_path;
@@ -335,14 +382,30 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
         p.component === 'codex_hook' || p.action === 'stop_check') continue;
     const id = p.conv_id ?? p.conversation_id;
     if (!id || !(p.tool_name?.startsWith('bbx_') || p.action === 'post_tool_bbx' || f.kind === 'ledger_occ_op')) continue;
-    const row = instances.get(p.instance_id ?? runs.get(p.run_id)?.instance_id);
+    const transcript = f.kind === 'agy_step_meta';
+    const run = runs.get(p.run_id);
+    if (run && p.instance_id && run.instance_id !== p.instance_id) continue;
+    const row = instances.get(p.instance_id ?? run?.instance_id);
     const receipt = receipts.get(key(id, p.preflight_event_id));
     if (receipt && !receipt.every(path => local.paths.has(path))) continue;
-    const verified = !!row || !!receipt || (f.kind === 'ledger_hook' && p.action === 'post_tool_bbx');
+    // A deduplicated runtime hook retains the conversation and target, but
+    // carries no preflight ID. The transcript must supply the missing proof.
+    const pointer = transcript && (pointers.get(id) ?? []).some(h =>
+      (!h.tool_name?.startsWith('bbx_') || h.tool_name === p.tool_name) &&
+      (!h.session_id || !p.session_id || h.session_id === p.session_id));
+    const candidates = originals.get(p.preflight_event_id);
+    const original = only(candidates);
+    const event = original?.event;
+    const eventMatch = pointer && original && local.paths.has(original.repo) && event.provider === 'codex' &&
+      ['exec', 'consult', 'review'].includes(role(event)) && p.tool_name === `bbx_${role(event)}` &&
+      (!p.session_id || p.session_id === event.session_id) && (!p.instance_id || p.instance_id === event.instance_id);
+    if (transcript && candidates && (!original || !local.paths.has(original.repo))) continue;
+    const opening = p.tool_name === 'bbx_branch' && !!p.instance_id && p.instance_id === row?.instance_id &&
+      (p.exit_code == null || p.exit_code === 0) && (!p.branch || reviewBranch(p.branch) === short(row.target_ref));
+    if (transcript && p.tool_name === 'bbx_branch' && !opening) continue;
+    const verified = !!row || !!receipt || !!eventMatch || (f.kind === 'ledger_hook' && p.action === 'post_tool_bbx');
     append(calls, id, { row, ts: p.step_ts ?? p.created_at ?? f.ts, step_index: p.step_index,
-      verified, plan: p.plan ?? p.plan_path, transcript: f.kind === 'agy_step_meta',
-      opening: p.tool_name === 'bbx_branch' && !!p.instance_id && p.instance_id === row?.instance_id &&
-        (p.exit_code == null || p.exit_code === 0) && (!p.branch || short(p.branch) === short(row.target_ref)),
+      verified, plan: p.plan ?? p.plan_path, transcript, opening,
       contract_version: p.contract_version,
       hook: p.action === 'post_tool_bbx', receipt_id: receipt?.length === 1 ? p.preflight_event_id : null });
   }
@@ -359,7 +422,7 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     if (!header || !detailId(id)) continue;
     const repos = owners.get(id);
     const shared = !repos || [...repos].some(repo => !local.paths.has(repo));
-    const allowedSteps = new Set((calls.get(id) ?? []).filter(c => c.verified)
+    const allowedSteps = new Set((calls.get(id) ?? []).filter(c => c.transcript && c.verified)
       .map(c => c.step_index).filter(Number.isSafeInteger));
     if (lock && local.paths.has(lock.repo)) {
       const ts = header.headerAt ?? header.created_at ?? all.find(f => f.payload === header)?.ts;

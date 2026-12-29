@@ -92,16 +92,23 @@ function auditFacts({ snapshot, facts }, owners) {
 function auditJoins(run, nodes) {
   const expected = new Map(), settled = new Set();
   const landing = run.landed ?? run.partial_landed;
-  function include(batch, sid, row, verify, failed = false, reason = null) {
+  function include(batch, sid, row, verify, failed = false, reason = null, attribution = row.failure_attribution) {
     if (!expected.has(batch)) expected.set(batch, { inputs: new Map(), checks: new Map(), failed, reason });
     const entry = expected.get(batch);
     const round = run.slices[sid].rounds.indexOf(row) + 1;
     entry.inputs.set(`local_gate:${run.run_id}:${sid}:r${round}`, identifier(row.pinned_oid));
     settled.add(row);
-    if (!verify) return;
-    const { command } = verify;
-    const execution = verify.execution_id ?? verify.batch_id ?? command ?? row.spec?.verify_cmd ?? sid;
-    entry.checks.set(execution, verify);
+    // Rebuild the execution set from raw OCC records independently of the DAG.
+    function record(result, tree) {
+      if (!result) return;
+      const { command } = result;
+      const identity = command ?? row.spec?.verify_cmd ?? result.execution_id ?? result.batch_id ?? sid;
+      const execution = JSON.stringify([result.tree_oid ?? tree, identity]);
+      if (!entry.checks.has(execution)) entry.checks.set(execution, result);
+    }
+    record(verify, attribution?.tree_oid);
+    const probe = attribution?.probe_failure;
+    if (probe) record(probe.verify, probe.tree_oid);
   }
   if (!(run.pending_landing != null && run.pending_f3_landing != null)) {
     for (const pub of run.publications ?? (landing ? [landing] : [])) {
@@ -128,7 +135,8 @@ function auditJoins(run, nodes) {
       }
       const row = run.slices[failed]?.rounds.at(-1);
       if (failed && row) include('failure:' + failed, failed, row,
-        row.join_verify ?? failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed], true);
+        row.join_verify ?? failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed], true, null,
+        row.failure_attribution ?? failure.failure_attribution);
     }
     for (const [sid, item] of Object.entries(run.slices)) {
       for (const [i, row] of item.rounds.entries()) {

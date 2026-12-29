@@ -65,6 +65,37 @@ test('group prefix, prior publication and failure have distinct nodes, shared ve
   assert.doesNotMatch(JSON.stringify(g), /private|command|output_tail/);
 });
 
+test('isolation probes bill distinct execution trees and the raw audit detects missing probe time', () => {
+  const primary = { ok: false, command: 'private-command', setup_ms: 1, exec_ms: 11, postcheck_ms: 2 };
+  const probe = { ...primary, setup_ms: 3, exec_ms: 17, postcheck_ms: 5 };
+  const build = (tree, verify, prefix) => {
+    const failure_attribution = { tree_oid: 'group', contributing_slices: ['s'],
+      probe_failure: { tree_oid: tree, verify } };
+    const row = { ok: true, pinned_oid: 'pin', join_verify: primary, failure_attribution };
+    const extra = prefix ? { partial_landed: { slice_heads: { good: 'head' }, landed_oid: 'head',
+      first_failure: { slice_id: 's', failure_attribution } } } : {};
+    const slices = { s: { rounds: [row] } };
+    if (prefix) slices.good = { rounds: [{ ok: true, pinned_oid: 'good' }] };
+    return replayOf([instance(), run('a', slices, extra)], { instances: 1, runs: 1, slice_rounds: prefix ? 2 : 1 });
+  };
+  for (const prefix of [false, true]) {
+    const replay = build('isolated', probe, prefix);
+    const [g] = replay.snapshot.traces;
+    const failed = g.nodes.find(n => n.kind === 'join_gate' && n.status === 'failed');
+    for (const [field, expected] of Object.entries({ setup_ms: 4, exec_ms: 28, postcheck_ms: 7 })) {
+      assert.equal(failed.det_metrics[field], expected);
+      assert.equal(g.bill.det[field], expected);
+    }
+    assert.doesNotMatch(JSON.stringify(g), /private-command|probe_failure/);
+    assert.equal(auditReplay(replay).dual_bill_ok, true);
+    const duplicate = build('group', primary, prefix);
+    assert.equal(duplicate.snapshot.traces[0].bill.det.exec_ms, 11);
+    assert.equal(auditReplay(duplicate).dual_bill_ok, true);
+    assert.throws(() => auditReplay({ ...duplicate, facts: replay.facts }), /JOIN_BILL_MISMATCH/);
+    assert.equal(build('group', { ...probe, command: 'different' }, prefix).snapshot.traces[0].bill.det.exec_ms, 28);
+  }
+});
+
 test('pending anchor and context packing failure do not imply absorption or inference', () => {
   const pending_f3_landing = { anchor_lease: { state: 'SUBMITTED' }, landed_oid: 'future' };
   for (const pending_landing of [null, {}]) {
@@ -95,6 +126,44 @@ test('context continuations and tier retries use separate dimensions, children a
   assert.deepEqual(m.subturns.map(s => [s.turn_id, s.duration_ms]), [['first', 100], ['last', 100]]);
   assert.equal(m.child_turns[0].input_tokens, 12);
   assert.deepEqual([...linked.grants.codex.get('child').allowedTurnIds], ['c']);
+});
+
+test('bound tier retries keep prior authorization without inventing a second started attempt', () => {
+  for (const state of ['ACTIVE', 'UNKNOWN']) {
+    const lease = { run_id: 'a', instance_id: 'i', slice_id: 's', generation: 1, lease_id: 'l', state,
+      pool_instance_id: 'pool', thread_id: 'thread', turn_id: 'second' };
+    const row = { lease_id: 'l', generation: 1, session_id: 'thread', pool_instance_id: 'pool',
+      budget: { attempt_id: 'base' }, prior_turn_ids: { base: 'first' },
+      attempt_states: { 'base:2': 'authorized', base: 'started' }, context_attempt_states: { 'base:ctx1': 'unused' } };
+    const build = (ticket, round = row) => link([instance(), run('a', { s: { lease: ticket, rounds: [round] } }),
+      turn('first', { session_id: 'thread', correlation_id: 'base', policy_id: 'guard:rpc_roles.worker.readonly',
+        duration_ms: 31, input_tokens: 7 })]);
+    for (const ticket of [lease, { ...lease, attempt_id: 'base:2' }, { ...lease, attempt_id: 'base' }]) {
+      const linked = build(ticket), [g] = reduceTraceGraphs(linked);
+      const node = g.nodes.find(n => n.kind === 'worker_infer');
+      assert.equal(node.turn_id, 'second');
+      assert.equal(node.status, state === 'UNKNOWN' ? 'unknown' : 'in_flight');
+      assert.equal(node.ended_at, null);
+      assert.deepEqual(node.llm_metrics.subturns.map(p => [p.context_index, p.turn_id, p.duration_ms]), [[0, 'second', 31]]);
+      assert.deepEqual(linked.grants.codex.get('thread').allowedTurnIds, new Set(['first', 'second']));
+      assert.deepEqual(g.attempts.map(a => a.attempt_id), ['base']);
+      assert.equal(g.bill.llm.input_tokens, 7);
+      assert.equal(g.bill.llm.tier_retries, 1);
+      assert.equal(g.alerts.active.some(a => a.code === 'LEASE_UNKNOWN'), state === 'UNKNOWN');
+    }
+    const context = build({ ...lease, attempt_id: 'base' }, { ...row, context_rounds: 1,
+      attempt_states: { base: 'started' }, context_attempt_states: { 'base:ctx1': 'authorized' } });
+    const [graph] = reduceTraceGraphs(context);
+    const worker = graph.nodes.find(n => n.kind === 'worker_infer');
+    assert.deepEqual(worker.llm_metrics.subturns.map(p => [p.context_index, p.turn_id, p.duration_ms]),
+      [[0, 'first', 31], [1, 'second', null]]);
+    assert.equal(graph.bill.llm.input_tokens, 7);
+    assert.equal(graph.bill.llm.tier_retries, 0);
+    assert.deepEqual(context.grants.codex.get('thread').allowedTurnIds, new Set(['first', 'second']));
+    for (const mismatch of [{ generation: 2 }, { pool_instance_id: 'wrong' }, { attempt_id: 'base:ctx1' }]) {
+      assert.deepEqual(build({ ...lease, ...mismatch }).grants.codex.get('thread').allowedTurnIds, new Set(['first']));
+    }
+  }
 });
 
 test('only a matching active generation recovers an interrupted continuation, UNKNOWN stays open', () => {
@@ -362,6 +431,53 @@ test('a settled replay conflict survives removal of first_failure and retires on
   assert.equal(auditReplay(done).dual_bill_ok, true);
 });
 
+test('manual continuation inherits fixed pins from a proven zero-round escalation', () => {
+  const original = { instance_id: 'i', run_id: 'a', slice_id: 's', lease_id: 'opening', generation: 1 };
+  const recovery = { ...original, state: 'ESCALATED', detail: 'JOB_HOST_START_FAILED',
+    read_pins: [{ path: 'fixed.txt', oid: 'fixed' }], pool_instance_id: null, thread_id: null,
+    turn_id: null, candidate_oid: null, manifest_sha256: null };
+  const manual = { lease_id: 'manual', generation: 2, ok: true, state: 'finished', dispatch_kind: 'edits' };
+  const build = (receipt, ticket = recovery, row = manual) => link([instance(),
+    run('a', { s: { recovery: ticket, rounds: [row] } }, { request: { receipt } })]);
+  const linked = build({ run_id: 'a', leases: [original, { ...original, slice_id: 'other', lease_id: 'other' }] });
+  assert.deepEqual(linked.runs.get('a').rounds[0].read_pins, recovery.read_pins);
+  assert.equal(linked.grants.codex.size, 0);
+  assert.equal(reduceTraceGraphs(linked)[0].nodes.find(n => n.kind === 'local_gate').det_metrics.read_pins_count, 1);
+  const other = build(original, { ...recovery, detail: 'POOL_UNAVAILABLE' });
+  assert.deepEqual(other.runs.get('a').rounds[0].read_pins, recovery.read_pins);
+  for (const field of ['pool_instance_id', 'thread_id', 'turn_id', 'candidate_oid', 'manifest_sha256']) {
+    const bound = build(original, { ...recovery, [field]: 'bound' });
+    assert.deepEqual(bound.runs.get('a').rounds[0].read_pins, []);
+    assert.equal(bound.grants.codex.size, 0);
+  }
+  for (const invalid of [build(null), build([original, original]), build({ ...original, generation: 2 }),
+    build({ ...original, slice_id: 'other' }), build({ ...original, run_id: 'other' }),
+    build(original, { ...recovery, detail: null }), build(original, { ...recovery, state: 'UNKNOWN' }),
+    build(original, { ...recovery, instance_id: 'other' }), build(original, recovery, { ...manual, generation: 1 })]) {
+    assert.deepEqual(invalid.runs.get('a').rounds[0].read_pins, []);
+  }
+});
+
+test('a settled blocked worker remains unresolved until successful rework', () => {
+  const row = { state: 'finished', ok: false, worker_state: 'blocked', ended_at: ts(2),
+    attempt_states: { base: 'started' }, turn: { ok: true, session_id: 'thread', turn_id: 'first' } };
+  const build = rounds => graphs([instance(), run('a', { s: { rounds } })])[0];
+  const first = build([row]);
+  const id = 'local_gate:a:s:r1';
+  assert.equal(first.nodes.find(n => n.id === id).status, 'blocked');
+  assert.equal(first.nodes.find(n => n.kind === 'worker_infer').status, 'blocked');
+  assert.deepEqual(first.alerts.active.map(a => [a.code, a.node_id]), [['UNRESOLVED_BLOCK', id]]);
+  for (const next of [{ state: 'running' }, { state: 'finished', ok: false, turn: { exit_code: 130 } }]) {
+    assert.equal(build([row, next]).alerts.active.length, 1);
+  }
+  const done = build([row, { state: 'finished', ok: true, fence_ok: true }]);
+  assert.deepEqual(done.alerts.active, []);
+  assert.deepEqual(done.alerts.closed.map(a => [a.code, a.node_id]), [['UNRESOLVED_BLOCK', id]]);
+  const failed = build([{ ...row, worker_state: 'failed' }]);
+  assert.deepEqual(failed.alerts.active.map(a => a.code), ['HARD_EXEC_FAIL']);
+  assert.equal(build([{ ...row, state: 'running', ended_at: null }]).alerts.active.length, 0);
+});
+
 test('UNKNOWN is attached once to the bound round or to its wave before the first round', () => {
   const lease = { instance_id: 'i', run_id: 'a', slice_id: 's', lease_id: 'lost', generation: 1, state: 'UNKNOWN' };
   const alerts = (ticket, rounds, extra = {}) => graphs([instance(), run('a', { s: { lease: ticket, rounds } }, extra)])[0]
@@ -411,6 +527,50 @@ test('fence audit preserves its physical fact and shares the local gate alert li
   assert.equal(done.snapshot.traces.flatMap(g => g.nodes.flatMap(n => n.fact_ids ?? [])).filter(id => id === 'physical').length, 1);
   assert.equal(auditReplay(done).dual_bill_ok, true);
   assert.equal(build([failed, { ...failed, round_id: 'r2' }]).linked.events[0].bound_round, undefined);
+});
+
+test('review branch spellings preserve lifecycle and reverse uniqueness after reset', () => {
+  const policy_id = 'guard:rpc_roles.review.readonly';
+  const current = instance('ui', { created_at: ts(10), reviews: [review(1, 11, 'current')] });
+  for (const branch of ['ui', 'feat/ui', 'refs/heads/feat/ui']) {
+    const event = turn('reviewed', { policy_id, branch, input_tokens: 8 }, 11);
+    const linked = link([current, event]);
+    assert.deepEqual(linked.orphan_facts, []);
+    assert.equal(linked.instances.get('ui').reviews[0].event.event_id, 'reviewed');
+    assert.equal(reduceTraceGraphs(linked)[0].bill.llm.input_tokens, 8);
+    const early = link([current, turn('before-reset', { policy_id, branch }, 9)]);
+    assert.equal(early.orphan_facts[0].reason_code, 'REVIEW_NOT_FOUND');
+    const ambiguous = link([current, event, turn('another', { policy_id, branch: 'ui' }, 12)]);
+    assert.deepEqual(ambiguous.orphan_facts.map(f => f.reason_code), ['AMBIGUOUS_REVIEW', 'AMBIGUOUS_REVIEW']);
+  }
+  assert.equal(link([current, turn('other', { policy_id, branch: 'refs/heads/ui' }, 11)])
+    .orphan_facts[0].reason_code, 'REVIEW_NOT_FOUND');
+});
+
+test('shared coordinator grants only proven transcript steps for deduplicated target hooks', () => {
+  const conv_id = 'shared';
+  const header = fact('agy_header', 'header', { conv_id, kind: 'coordinator', single_repo: true });
+  const pointer = fact('ledger_hook', 'pointer', { event_id: 'pointer', component: 'runtime_hook',
+    provider: 'agy', action: 'post_tool_bbx', conv_id, workspace: '/other', step_index: 99 });
+  const call = (step_index, extra) => fact('agy_step_meta', `call${step_index}`, { conv_id, step_index, ...extra });
+  const branch = call(1, { tool_name: 'bbx_branch', instance_id: 'i', branch: 'i' });
+  const exec = call(2, { tool_name: 'bbx_exec', preflight_event_id: 'original', session_id: 'session' });
+  const base = [instance(), header, pointer, branch, exec,
+    call(3, { tool_name: 'bbx_exec', preflight_event_id: 'missing' }),
+    call(4, { tool_name: 'bbx_branch', instance_id: 'missing' }),
+    call(5, { tool_name: 'bbx_exec', preflight_event_id: 'original', session_id: 'wrong' }),
+    call(6, { tool_name: 'bbx_consult', preflight_event_id: 'original' })];
+  const auth = more => link([...base, ...more]).grants.agy.get(conv_id);
+  const original = turn('original', {});
+  assert.equal(auth([original]).full, false);
+  assert.deepEqual(auth([original]).allowedSteps, new Set([1, 2]));
+  assert.deepEqual(auth([]).allowedSteps, new Set([1]));
+  assert.deepEqual(auth([turn('original', {}, 1, '/other')]).allowedSteps, new Set([1]));
+  assert.deepEqual(auth([original, turn('duplicate', { preflight_event_id: 'original' })]).allowedSteps, new Set([1]));
+  const unrelated = fact('ledger_hook', 'different', { event_id: 'different', component: 'runtime_hook',
+    provider: 'agy', action: 'post_tool_bbx', conv_id: 'different', workspace: '/other' });
+  const isolated = link([header, unrelated, original, exec]);
+  assert.ok(!isolated.grants.agy.get(conv_id)?.allowedSteps.has(2));
 });
 
 test('cleaned instance links the author only through consistent frozen contracts and branch evidence', () => {

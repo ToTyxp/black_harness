@@ -124,6 +124,19 @@ function reviewNodes(g, row, children) {
   return result;
 }
 
+function roundOutcome(row, unknown) {
+  if (unknown) return 'unknown';
+  if (row.turn?.exit_code === 130 && !row.pinned_oid) return 'cancelled';
+  const verify = row.local_verify ?? row.verify;
+  const settled = row.state === 'finished' || row.state === 'failed' || row.ended_at != null ||
+    (row.state == null && row.ok != null);
+  if (row.fence_ok === false || verify?.ok === false || row.turn?.ok === false ||
+      [row.reason, row.turn?.reason].some(v => v?.toUpperCase?.() === 'TURN_LOOP_BREAKER')) return 'failed';
+  if (settled && row.ok === false && (row.worker_state ?? row.turn?.worker_state) === 'blocked') return 'blocked';
+  if (row.state === 'failed' || (settled && row.ok === false)) return 'failed';
+  return settled ? 'finished' : 'pending';
+}
+
 function materializeRounds(g, run, wave, owner, children) {
   const gates = new Map();
   const absorbed = new Set();
@@ -138,6 +151,7 @@ function materializeRounds(g, run, wave, owner, children) {
     const fields = { instance_id: run.instance_id, run_id: run.run_id, slice_id, round,
       started_at: at(row.started_at), ended_at: unknown ? null : at(row.ended_at),
       detail_key: `slice:${run.run_id}/${slice_id}/${round}` };
+    const status = roundOutcome(row, unknown);
     const previous = gates.get(slice_id);
     let origin = previous ?? wave, label = previous ? 'rework_r1' : 'map_slice';
     if (part.infer) {
@@ -146,20 +160,19 @@ function materializeRounds(g, run, wave, owner, children) {
       metrics.tier_retries = part.tier_retries;
       const infer = g.add('worker_infer', 'worker_infer:' + suffix, { ...fields,
         session_id: identifier(last?.session_id), turn_id: identifier(last?.turn_id),
-        status: unknown ? 'unknown' : row.turn ? 'finished' : 'in_flight', fact_ids: part.events.map(e => e.fact_id) }, metrics);
+        status: ['unknown', 'blocked', 'cancelled'].includes(status) ? status : row.turn ? 'finished' : 'in_flight',
+        fact_ids: part.events.map(e => e.fact_id) }, metrics);
       g.edge(origin, infer, label);
       origin = infer;
       label = 'edits';
       for (const attempt_id of part.startedIds) g.graph.attempts.push({ node_id: infer.id, attempt_id });
     }
     const verify = row.local_verify ?? row.verify;
-    const cancelled = row.turn?.exit_code === 130 && !row.pinned_oid;
     const loop = [row.reason, row.turn?.reason].some(v => v?.toUpperCase?.() === 'TURN_LOOP_BREAKER');
-    const fail = !cancelled && (loop || row.fence_ok === false || verify?.ok === false || row.turn?.ok === false || row.state === 'failed');
-    const local = g.add('local_gate', 'local_gate:' + suffix, { ...fields,
-      status: unknown ? 'unknown' : fail ? 'failed' : row.ended_at ? 'finished' : 'pending' }, gate('local_gate', verify, {
-      fence_ok: cancelled ? null : boolean(row.fence_ok) ?? null,
-      failure_class: loop ? 'TURN_LOOP_BREAKER' : identifier(row.reason ?? row.turn?.reason) ?? null,
+    const local = g.add('local_gate', 'local_gate:' + suffix, { ...fields, status }, gate('local_gate', verify, {
+      fence_ok: status === 'cancelled' ? null : boolean(row.fence_ok) ?? null,
+      failure_class: loop ? 'TURN_LOOP_BREAKER' : identifier(row.reason ?? row.turn?.reason) ??
+        (status === 'blocked' ? 'WORKER_NOT_COMPLETED' : null),
       deliverables: list(row.deliverables ?? row.turn?.deliverables).map(v => typeof v === 'string' ? v : v?.path)
         .filter(v => shortText(v) !== undefined && v.length),
       read_pins_count: (part.read_pins ?? part.lease?.read_pins ?? []).length,
@@ -167,12 +180,17 @@ function materializeRounds(g, run, wave, owner, children) {
     g.edge(origin, local, label);
     gates.set(slice_id, local);
     gates.set(row, local);
-    if (!unknown && fail) {
-      const settledRow = r => r && (r.state === 'finished' || r.ended_at != null || r.ok != null ||
-        r.fence_ok != null || r.turn?.exit_code != null || (r.local_verify ?? r.verify)?.ok != null);
-      const superseded = run.slices[slice_id].rounds.slice(round).some(settledRow);
-      g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
-        local, owner.merge || superseded || absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
+    if (status === 'failed' || status === 'blocked') {
+      const later = run.slices[slice_id].rounds.slice(round);
+      const superseded = later.some(r => {
+        const outcome = roundOutcome(r, false);
+        if (status === 'blocked') return outcome === 'finished' && r.ok === true;
+        return outcome === 'finished' || outcome === 'failed' || outcome === 'blocked' ||
+          (outcome === 'pending' && (r.fence_ok === true || (r.local_verify ?? r.verify)?.ok === true));
+      });
+      const code = status === 'blocked' ? 'UNRESOLVED_BLOCK' :
+        row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL';
+      g.alert(code, local, owner.merge || superseded || absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
     }
   }
   return gates;
@@ -256,6 +274,21 @@ function publications(run) {
   return batches;
 }
 
+// A failed group check and its isolation probe may run the same command on
+// different trees. Keep execution identities private to the publication.
+function collectChecks(unique, member, attribution) {
+  const { row, sid, verify } = member;
+  const probe = attribution?.probe_failure;
+  for (const [check, tree] of [[verify, attribution?.tree_oid], [probe?.verify, probe?.tree_oid]]) {
+    if (!check) continue;
+    const { command } = check;
+    const treeId = check.tree_oid ?? tree;
+    const execution = command ?? row.spec?.verify_cmd ?? check.execution_id ?? check.batch_id ?? sid;
+    const id = JSON.stringify([treeId, execution]);
+    if (!unique.has(id)) unique.set(id, check);
+  }
+}
+
 function publish(g, run, gates, prior) {
   const outputs = [], batches = publications(run);
   const accepted = new Map();
@@ -265,18 +298,15 @@ function publish(g, run, gates, prior) {
   let seq = 0;
   for (const { oid, members, failed, attribution, ts, historical, reason } of batches) {
     const unique = new Map(), dates = [];
-    for (const { sid, row, verify, ticket } of members) {
+    for (const member of members) {
+      const { sid, row, ticket } = member;
       const lease = ticket ?? run.slices[sid].lease;
       const settled = lease && lease.lease_id === row.lease_id && lease.generation === row.generation &&
         ['ABSORBED', 'ESCALATED'].includes(lease.state) && Number.isFinite(lease.updated_ts) &&
         Math.abs(lease.updated_ts) < 8.64e12 ? new Date(lease.updated_ts * 1000).toISOString() : null;
       const date = settled ?? row.ended_at;
       if (at(date)) dates.push(date);
-      if (verify) {
-        const { command } = verify;
-        const execution = verify.execution_id ?? verify.batch_id ?? command ?? row.spec?.verify_cmd ?? sid;
-        unique.set(execution, verify);
-      }
+      collectChecks(unique, member, row.failure_attribution ?? attribution);
     }
     const checks = [...unique.values()];
     const contributors = list(attribution?.contributing_slices).filter(identifier);
