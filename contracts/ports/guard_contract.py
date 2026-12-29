@@ -225,6 +225,11 @@ class HostToolRequest:
     transcript_path: str = ""
     last_user_input: str = ""
     conversation_id: str = ""
+    subagent: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.subagent) is not bool:
+            raise TypeError("HostToolRequest subagent must be boolean")
 
 
 @dataclass(frozen=True)
@@ -283,7 +288,7 @@ class SecurityGuardPort(Protocol):
     ) -> GuardVerdict: ...
 
     def inspect_codex_tool(
-        self, req: HostToolRequest, *, subagent: bool, branch_binding: BranchBindingLookup,
+        self, req: HostToolRequest, *, subagent: bool = False, branch_binding: BranchBindingLookup,
     ) -> GuardVerdict:
         """Add restrictions to Codex permissions. Never authenticate a session or grant access."""
         ...

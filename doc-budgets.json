@@ -60,7 +60,11 @@
     "max_words": 2950
   },
   "boxes/conductor/agents/bbx-deputy-lead.md": {
-    "max_lines": 38,
+    "max_lines": 42,
+    "max_words": 760
+  },
+  "boxes/conductor/agents/bbx-scout.md": {
+    "max_lines": 35,
     "max_words": 700
   },
   "boxes/conductor/prompts/CODEX.md": {

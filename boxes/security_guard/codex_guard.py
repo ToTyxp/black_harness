@@ -162,7 +162,7 @@ _TOOL_HANDLERS = {"Bash": _inspect_bash, "apply_patch": _inspect_patch}
 
 
 def inspect_codex_tool(
-    req: HostToolRequest, *, subagent: bool, branch_binding: BranchBindingLookup,
+    req: HostToolRequest, *, subagent: bool = False, branch_binding: BranchBindingLookup,
 ) -> GuardVerdict:
     """Check visible host inputs without authenticating them as AGY or granting approval."""
     try:
