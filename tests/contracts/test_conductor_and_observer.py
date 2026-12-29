@@ -154,7 +154,21 @@ class ConductorTests(unittest.TestCase):
             self.assertTrue(writes.isdisjoint(paths))
             writes.update(paths)
         self.assertTrue(inline_examples)
+        inline_ops = set()
         for slices in inline_examples:
+            for item in slices:
+                for edit in item.get("edits", ()):
+                    self.assertIn(edit["path"], item["scope"]["allowed"])
+                    self.assertIn(edit["op"], VALID_BATCH_EDIT_OPS)
+                    if edit["op"] == "replace":
+                        self.assertEqual(set(edit), {"op", "path", "new"})
+                        self.assertTrue(edit["new"])
+                        inline_ops.add("replace")
+                    if edit["op"] == "edit" and "start_line" in edit:
+                        self.assertEqual(set(edit), {"op", "path", "start_line", "end_line", "new"})
+                        self.assertGreaterEqual(edit["start_line"], 1)
+                        self.assertGreaterEqual(edit["end_line"], edit["start_line"])
+                        inline_ops.add("line_edit")
             argv, payload = mcp_args_to_cli_argv("submit", {
                 "repo": "/path/to/repo", "branch": "feat/example", "request_id": "example-inline",
                 "verify_cmd": "make check", "slices": slices,
@@ -162,6 +176,7 @@ class ConductorTests(unittest.TestCase):
             options, _ = parse_bbx_subcommand_args(argv[0], argv[1:])
             self.assertIsNone(payload)
             self.assertEqual(json.loads(options["--slices"]), slices)
+        self.assertEqual(inline_ops, {"replace", "line_edit"})
 
     def test_workflow_mcp_entries_and_minimal_squad_examples_match_contract(self):
         workflows = self._read("rules/WORKFLOWS.md")
@@ -306,9 +321,7 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("勿硬压入平铺波次", codex)
         self.assertIn("同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema", squad)
         self.assertIn("保留终验前 `shrink` 可退租性", squad)
-        self.assertIn("既有 0 字节空文件", squad)
         self.assertIn("严禁在宿主 Shell 裸跑", deputy)
-        self.assertIn("既有 0 字节空文件", deputy)
 
         self.assertIn("--sandbox readonly", skill)
         self.assertIn("PLAN_AUDIT_PROMPT.md", skill)
@@ -339,6 +352,13 @@ class ConductorTests(unittest.TestCase):
         self.assertRegex(dispatch, r"P4_hybrid.*Wave 0.*单片冻结.*共享公开契约")
         self.assertRegex(dispatch, r"未冻结的直接相对导入边.*或.*未冻结的运行时字典键.*Wire 键.*注册表键.*合片或分波")
         self.assertRegex(dispatch, r"独立快叶.*1 个实现模块.*对应聚焦单测.*1 片.*单分支.*slices\[\].*写入范围.*不相交")
+        for guide in (dispatch, workflows, self._read("agents/bbx-deputy-lead.md")):
+            self.assertRegex(guide, r"同域[^。\n]*互斥[^。\n]*同批 `slices\[\]` 并行")
+            self.assertRegex(guide, r"高碰撞注册表[^。\n]*分片输入[^。\n]*禁止[^。\n]*共写")
+        for guide in (dispatch, workflows):
+            self.assertRegex(guide, r"高碰撞注册表[^。\n]*`make gen`[^。\n]*薄接线汇总")
+            self.assertIn("每个 `ScopeLease` 只绑定一个线程会话", guide)
+        self.assertRegex(workflows, r"`absorb_group`[^。\n]*`verify_many`[^。\n]*单次 CAS 发布")
         self.assertRegex(dispatch, r"intent.*冻结接缝清单.*禁贴对话流水")
         self.assertRegex(dispatch, r"并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波")
         self.assertRegex(dispatch, r"LPT[^\n]*`slices\[0\]`")
@@ -363,6 +383,14 @@ class ConductorTests(unittest.TestCase):
                 self.assertIn(field, guide)
         for field in (*VALID_BATCH_EDIT_OPS, "reads", "start_line", "end_line"):
             self.assertIn(f"`{field}`", workflows)
+        for guide in (workflows, squad, self._read("agents/bbx-deputy-lead.md")):
+            self.assertRegex(guide, r"缺失路径用 `create`[^。\n]*既有 0 字节空文件[^。\n]*用 `replace`")
+            self.assertNotRegex(guide, r"0 字节空文件[^。\n]*(?:child_wt|薄接线|勿派)")
+            self.assertIn("唯一非空 `old`", guide)
+            self.assertIn("1-based 闭区间 `start_line..end_line`", guide)
+            self.assertIn("二选一", guide)
+        self.assertIn('`new=""` 连行尾删除', workflows)
+        self.assertIn("沿用原末行终止符", workflows)
 
     def test_dispatch_guides_share_batch_and_waiter_limits_only(self):
         pool = get_pool_policy()
@@ -370,11 +398,12 @@ class ConductorTests(unittest.TestCase):
             with self.subTest(path=path):
                 guide = self._read(path)
                 self.assertIn(f"单批至多 {F3_MAX_PARALLEL_SLOTS} 片并行", guide)
+                self.assertNotIn("写工兵", guide)
                 if path == "rules/WORKFLOWS.md":
-                    self.assertIn(f"所有并行分支与委派共用单热池，在途写工兵软上限为 {pool.max_active_write_turns}，"
+                    self.assertIn(f"所有分支与委派共用热池，工兵槽软上限为 {pool.max_active_worker_turns}，"
                                   f"总回合槽位为 {pool.max_active_turns}。", guide)
                 else:
-                    self.assertNotRegex(guide, r"在途写工兵软上限|总回合槽位")
+                    self.assertNotRegex(guide, r"工兵槽软上限|总回合槽位")
                 self.assertRegex(guide, r"每条目标分支只设一名 (?:`bbx_wait`|bbx wait) 吸纳者")
 
     def test_branch_review_schema_is_strict(self):
