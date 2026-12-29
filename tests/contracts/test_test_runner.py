@@ -283,9 +283,93 @@ class Crash(unittest.TestCase):
         self.assertEqual(Counter(ordered), Counter(baseline))
         self.assertEqual(ordered, [small, tiny, large, medium])
 
-    def test_module_granularity_maps_class_to_selected_parent(self):
+    def write_assembly_suite(self):
+        package = self.root / "tests/assembly"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "_assembly_test_base.py").write_text('''
+from tempfile import TemporaryDirectory
+
+SHARED_RELEASE_DIR_ENV = "SAMPLE_CURRENT"
+SHARED_STABLE_RELEASES_DIR_ENV = "SAMPLE_STABLE"
+release_snapshot = TemporaryDirectory
+stable_release_snapshots = TemporaryDirectory
+''')
+        (package / "test_bulk.py").write_text('''
+import os
+from pathlib import Path
+import unittest
+
+class RuntimeTestBase(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(Path(os.environ["SAMPLE_CURRENT"]).is_dir())
+        if Path(".git").exists():
+            self.assertTrue(Path(os.environ["SAMPLE_STABLE"]).is_dir())
+        else:
+            self.assertNotIn("SAMPLE_STABLE", os.environ)
+
+class Heavy(RuntimeTestBase):
+    def test_a(self): pass
+    def test_b(self): self.assertEqual("abcd", "abcd")
+    def test_z(self): self.assertEqual("中文", "中文")
+
+class HeavyExtra(RuntimeTestBase):
+    def test_only(self): pass
+
+class Fixture(RuntimeTestBase):
+    @classmethod
+    def setUpClass(cls): pass
+
+class WithSetup(Fixture):
+    def test_a(self): pass
+    def test_b(self): pass
+
+class WithTeardown(RuntimeTestBase):
+    @classmethod
+    def tearDownClass(cls): pass
+    def test_a(self): pass
+    def test_b(self): pass
+
+class Light(unittest.TestCase):
+    def test_a(self): pass
+    def test_b(self): pass
+''')
+
+    def test_heavy_assembly_methods_and_four_selector_levels(self):
+        self.write_assembly_suite()
+        (self.root / ".git").mkdir()
+        self.write_module("outside", """
+class RuntimeTestBase(unittest.TestCase):
+    def test_a(self): pass
+    def test_b(self): pass
+""")
+        module = "tests.assembly.test_bulk"
+        heavy = f"{module}.Heavy"
+        ordered = self.passed_tasks("tests/assembly", "--first", f"{heavy}.test_a",
+                                    "--first", heavy, "--first", "tests.sample.test_c",
+                                    "--first", "tests/assembly/test_bulk.py")
+        # The remaining methods retain byte-weight order within their class tier.
+        self.assertEqual(ordered[:4], [f"{heavy}.test_a", f"{heavy}.test_z", f"{heavy}.test_b",
+                                       "tests.sample.test_c.Tiny"])
+        self.assertCountEqual(ordered[4:8], [f"{module}.{name}" for name in
+                                            ("HeavyExtra", "WithSetup", "WithTeardown", "Light")])
+        self.assertEqual(ordered[8:], ["tests.sample.test_outside.RuntimeTestBase",
+                                       "tests.sample.test_a.Large", "tests.sample.test_b.Medium",
+                                       "tests.sample.test_a.Small"])
+        self.assertIn("matches no selected tasks", self.run_cli(
+            "tests/assembly", "--first", f"{heavy}.test_missing", expected=2))
+
+    def test_assembly_module_without_git_has_only_current_snapshot(self):
+        self.write_assembly_suite()
+        ordered = self.passed_tasks("tests/assembly", "--granularity", "module",
+                                    "--first", "tests.assembly.test_bulk.Heavy.test_a")
+        self.assertEqual(ordered, ["tests.assembly.test_bulk", "tests.sample.test_a",
+                                   "tests.sample.test_b", "tests.sample.test_c"])
+
+    def test_module_granularity_maps_class_and_method_to_selected_parent(self):
         ordered = self.passed_tasks("--granularity", "module", "--first", "tests.sample.test_c.Tiny",
-                                    "--first", "tests/sample/test_b.py")
+                                    "--first", "tests.sample.test_b.Medium.test_example",
+                                    "--first", "tests/sample/test_a.py")
         self.assertEqual(ordered, ["tests.sample.test_c", "tests.sample.test_b", "tests.sample.test_a"])
 
     def test_rejects_each_unmatched_selector_and_removed_option(self):
@@ -294,6 +378,8 @@ class Crash(unittest.TestCase):
             ("--first", "tests.sample.test_a,"),
             ("--first", "tests/sample/test_missing.py"),
             ("--granularity", "module", "--first", "tests.sample.test_missing.Case"),
+            ("--granularity", "module", "--first", "tests.sample.test_a.Large."),
+            ("--first", "tests.sample"),
             ("--exclude-modules", "tests.sample.test_a"),
         ]:
             with self.subTest(args=args):

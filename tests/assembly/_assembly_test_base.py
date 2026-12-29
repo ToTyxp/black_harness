@@ -13,10 +13,12 @@ import subprocess
 import sys
 from unittest.mock import patch
 
+from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot
 from assembly.runtime_hook import main as hook_main
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.ports.runner_contract import TurnResult
+from contracts.primitives.runtime_env import clean_git_env
 from tests._support.runtime import RuntimeTestBase as IsolatedRuntimeTestBase
 from tests._support.sandbox import scratch_directory
 from tests.assembly.fixtures import LoopbackListener
@@ -24,6 +26,7 @@ from tests.assembly.fixtures import LoopbackListener
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = REPO_ROOT / "assembly" / "bbx_mcp.py"
 SHARED_RELEASE_DIR_ENV = "BBX_TEST_SHARED_RELEASE_DIR"
+SHARED_STABLE_RELEASES_DIR_ENV = "BBX_TEST_SHARED_STABLE_RELEASES_DIR"
 _SNAPSHOT_SHA = "a" * 40
 
 
@@ -81,6 +84,54 @@ sys.exit(7 if "--stats" in argv else 0)
 ''', encoding="utf-8",
     )
     return target
+
+
+def copy_release_tree(src: Path, dst: Path) -> Path:
+    """Give the caller independent files while preserving read-only modes and symlinks."""
+    if sys.platform == "darwin":
+        if os.path.lexists(dst):
+            raise FileExistsError(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # A failed clone can leave read-only subdirectories. Keep them out of dst.
+        with scratch_directory(prefix="clone-", parent=dst.parent) as scratch:
+            clone = scratch / "snapshot"
+            try:
+                subprocess.run(["/bin/cp", "-cRP", str(src.resolve(strict=True)), str(clone)], check=True)
+                # Moving a directory across parents requires permission to update its '..' entry.
+                clone.chmod(0o755)
+                clone.rename(dst)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"Release clone failed, copying files instead: {exc}", file=sys.stderr)
+            else:
+                try:
+                    shutil.copymode(src, dst)
+                except OSError:
+                    # Return the writable copy to its cleanup owner before propagating the error.
+                    dst.rename(clone)
+                    raise
+                return dst
+    return shutil.copytree(src, dst, symlinks=True)
+
+
+@contextmanager
+def stable_release_snapshots():
+    """Own the suite's read-only Git exports for available stable rollback targets."""
+    with scratch_directory(prefix="bbx10-stable-") as scratch:
+        releases = scratch / "releases"
+        releases.mkdir()
+        if (REPO_ROOT / ".git").exists():
+            for sha in STABLE_RELEASES:
+                # Isolated verification checkouts can contain only the candidate commit.
+                probe = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{sha}^{{commit}}"],
+                    env=clean_git_env(), capture_output=True,
+                )
+                if probe.returncode:
+                    print(f"Skipping shared snapshot {sha}: commit unavailable in {REPO_ROOT}", file=sys.stderr)
+                    continue
+                build_release_snapshot(REPO_ROOT, releases, sha, from_git=True, rollback=True)
+        releases.chmod(0o555)
+        yield releases
 
 
 @contextmanager
@@ -194,7 +245,7 @@ class AssemblyTestBase(RuntimeTestBase):
 
     def _copy_shared_snapshot(self, sha: str) -> Path:
         # Keep permissions and contents while giving cutover and tampering tests their own files.
-        return shutil.copytree(self._shared_snap_a, self.releases_dir / sha)
+        return copy_release_tree(self._shared_snap_a, self.releases_dir / sha)
 
     def _run_bbx(self, *args: str, extra_env: dict[str, str] | None = None, stdin: str | None = None) -> tuple[int, dict]:
         proc = subprocess.run(

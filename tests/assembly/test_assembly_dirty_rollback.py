@@ -25,7 +25,10 @@ from contracts.primitives.atomic_io import file_lock
 from contracts.primitives.runtime_env import lead_binding_key, resolve_pool_socket_path
 from tests._support.lease import crash_before_connect
 from tests._support.sandbox import reap_sandbox, sandbox_env
-from tests.assembly._assembly_test_base import REPO_ROOT, RuntimeTestBase, review_for_merge
+from tests.assembly._assembly_test_base import (
+    REPO_ROOT, SHARED_RELEASE_DIR_ENV, SHARED_STABLE_RELEASES_DIR_ENV,
+    RuntimeTestBase, copy_release_tree, review_for_merge,
+)
 from tests.assembly.fixtures import change, git, ledger_rows
 from tests.contracts._occ_test_base import OccTestBase, complete
 from vocab import BbxError, WORKTREE_ROOT_PREFIX
@@ -35,6 +38,12 @@ SYNTHETIC_PREFIXES = ("merge_cli_", "merge_sess_", "sess_ptr_", "plan_sess_", "p
 
 
 class _DirtyRollbackBase(RuntimeTestBase):
+    def setUp(self):
+        # The case sandbox clears BBX_* variables inherited from the suite.
+        self._shared_current = os.environ.get(SHARED_RELEASE_DIR_ENV)
+        self._shared_stable = os.environ.get(SHARED_STABLE_RELEASES_DIR_ENV)
+        super().setUp()
+
     def paths(self, home):
         self.releases = home / ".gemini-codex-runs/releases"
         self.plugins = home / ".gemini/config/plugins"
@@ -42,7 +51,25 @@ class _DirtyRollbackBase(RuntimeTestBase):
         for directory in (self.releases, self.plugins):
             directory.mkdir(parents=True)
 
-    def publish(self, option, sha, *, reject=False, pending=False):
+    def stage_current_release(self, current: str = "a" * 40) -> Path:
+        if self._shared_current and (source := Path(self._shared_current)).is_dir():
+            return copy_release_tree(source, self.releases / current)
+        return build_release_snapshot(REPO_ROOT, self.releases, current)
+
+    def publish_current(self):
+        if not (REPO_ROOT / ".git").exists():
+            self.skipTest("Source export has no Git history")
+        self.paths(self.home)
+        current = self.stage_current_release().name
+        self.publish("--target-sha", current)
+        return current
+
+    def publish(self, option, sha, *, reject=False, pending=False, cold_export=False):
+        if (option == "--rollback" and not reject and not cold_export and sha in STABLE_RELEASES
+                and not os.path.lexists(self.releases / sha) and self._shared_stable):
+            source = Path(self._shared_stable) / sha
+            if source.is_dir():
+                copy_release_tree(source, self.releases / sha)
         proc = subprocess.run(
             ["bash", str(REPO_ROOT / "scripts/publish-release.sh"), "--releases-dir", str(self.releases),
              "--plugins-dir", str(self.plugins), option, sha],
@@ -489,13 +516,8 @@ print(json.dumps(dict(event="result", result=result)))
             self.assertLess(decode.call_count, 2 * STATUS_RUNS_LIMIT)
 
     def test_rollback_allows_aborted_verification_and_superseded_inline_edits_across_move(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         parent = self.tmp / "project"
         parent.mkdir()
         self.repo = parent / "repo"
@@ -560,13 +582,8 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
     def test_stable_audit_rejects_submitted_staged_and_rebasing_exports(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/context"
@@ -638,13 +655,8 @@ with patch.object(_verify, "verify", side_effect=lambda *args: os._exit(17)):
 
 class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
     def test_failed_candidate_allows_rollback_before_and_after_cleanup(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         self.init_repo(self.repo, {"AGENTS.md": "Rules\n"})
         branch = "feat/cleanup"
@@ -660,13 +672,8 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
     def test_rollback_preserves_unpublishable_stages_for_explicit_withdrawal(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         base = self.init_repo(self.repo, {"AGENTS.md": "Rules\n", "one": "base\n"})
         occ = self.runtime.occ
@@ -705,13 +712,8 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         self.assertFalse(list((self.cfg_dir / "context-leases").glob("*.json")))
 
     def test_session_export_survives_stable_reverify_and_interrupted_batch_publication(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         base = self.init_repo(self.repo)
         branch = "feat/session"
@@ -760,12 +762,7 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
         self.assertEqual(after["slices"]["one"]["attempts_used"], item["attempts_used"])
 
     def recovery_branch(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
+        current = self.publish_current()
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/interrupted"
@@ -1244,13 +1241,8 @@ class DirtyRollbackRecoveryTests(_DirtyRollbackBase):
 
 class DirtyRollbackRoundTripTests(_DirtyRollbackBase):
     def test_stable_verify_patch_requires_restoring_inline_edits_before_dispatch(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/inline"
@@ -1307,13 +1299,8 @@ class DirtyRollbackRoundTripTests(_DirtyRollbackBase):
             worker.assert_not_called()
 
     def test_stable_reverify_and_dispatch_reject_inline_export(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/mixed"
@@ -1347,13 +1334,10 @@ class DirtyRollbackRoundTripTests(_DirtyRollbackBase):
         self._physical_round_trip(interrupted=False)
 
     def _physical_round_trip(self, *, interrupted):
-        if not (REPO_ROOT / ".git").exists() or not shutil.which("jj"):
-            self.skipTest("Creating a stable physical workspace requires Git history and jj")
-        self.paths(self.home)
-        current = "a" * 40
+        if not shutil.which("jj"):
+            self.skipTest("Creating a stable physical workspace requires jj")
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/physical"
@@ -1429,13 +1413,8 @@ if interrupted == "True":
         self.assertFalse(draft.parent.exists())
 
     def test_interrupted_context_and_legacy_submission_across_cutover(self):
-        if not (REPO_ROOT / ".git").exists():
-            self.skipTest("Source export has no Git history")
-        self.paths(self.home)
-        current = "a" * 40
+        current = self.publish_current()
         stable, = STABLE_RELEASES
-        build_release_snapshot(REPO_ROOT, self.releases, current)
-        self.publish("--target-sha", current)
         self.repo = self.tmp / "project"
         self.init_repo(self.repo)
         branch = "feat/context"
@@ -1624,11 +1603,11 @@ print(ticket.lease_id)
                     self.repo = root / "repo"
                     self.init_repo(self.repo)
                     try:
-                        self.round_trip(head, stable)
+                        self.round_trip(head, stable, cold_export=True)
                     finally:
                         reap_sandbox(root)
 
-    def round_trip(self, head, stable):
+    def round_trip(self, head, stable, *, cold_export):
         self.publish("--target-sha", head)
         self.seed()
         self.transcript = self.repo.parent / "transcript.jsonl"
@@ -1641,7 +1620,7 @@ print(ticket.lease_id)
         events = self.logs / "events"
         self.check_index(events)
         self.assertEqual((self.releases / stable).exists(), head == stable)
-        self.publish("--rollback", stable)
+        self.publish("--rollback", stable, cold_export=cold_export)
         self.check_lock_cleanup(self.ticket, sharded=True)
         self.recover()
         replay = self.cli("merge-main", self.merge_args["branch"], sha)

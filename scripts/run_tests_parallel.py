@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run unittest classes or modules from test directories, files, and module names."""
+"""Run unittest methods, classes or modules from test directories, files, and module names."""
 
 import argparse
 import ast
@@ -58,6 +58,22 @@ def _test_files(target, parser):
     parser.error(f"expected a test directory, Python file or module inside the repository: {target}")
 
 
+def _source_sizes(path):
+    source = path.read_bytes()
+    lines = source.splitlines(keepends=True)
+
+    def size(node):
+        return sum(map(len, lines[node.lineno - 1:node.end_lineno]))
+
+    return {
+        case.name: (size(case), {
+            method.name: size(method) for method in case.body
+            if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+        })
+        for case in ast.parse(source, filename=str(path)).body if isinstance(case, ast.ClassDef)
+    }
+
+
 def _class_tasks(module, path):
     size = path.stat().st_size
     try:
@@ -67,21 +83,29 @@ def _class_tasks(module, path):
         return [(False, size, module)]
     if any(hasattr(loaded, name) for name in ("load_tests", "setUpModule", "tearDownModule")):
         return [(False, size, module)]
-    source = path.read_bytes()
-    lines = source.splitlines(keepends=True)
-    sizes = {
-        node.name: sum(map(len, lines[node.lineno - 1:node.end_lineno]))
-        for node in ast.parse(source, filename=str(path)).body if isinstance(node, ast.ClassDef)
-    }
+    sizes = _source_sizes(path)
     loader = unittest.TestLoader()
     tasks = []
     for name in dir(loaded):
         case = getattr(loaded, name)
-        if (isinstance(case, type) and issubclass(case, unittest.TestCase)
-                and case not in (unittest.TestCase, unittest.FunctionTestCase)
-                and (loader.getTestCaseNames(case) or hasattr(case, "runTest"))):
-            weight = max(_BASE_WEIGHTS.get(base.__name__, 1) for base in case.__mro__)
-            tasks.append((weight > 1, sizes.get(case.__name__, size) * weight, f"{module}.{name}"))
+        if (not isinstance(case, type) or not issubclass(case, unittest.TestCase)
+                or case in (unittest.TestCase, unittest.FunctionTestCase)):
+            continue
+        methods = loader.getTestCaseNames(case)
+        if not methods and not hasattr(case, "runTest"):
+            continue
+        weight = max(_BASE_WEIGHTS.get(base.__name__, 1) for base in case.__mro__)
+        class_size, method_sizes = sizes.get(case.__name__, (size, {}))
+        target = f"{module}.{name}"
+        # Class fixtures, including inherited ones, must run once for the whole class.
+        if (module.startswith("tests.assembly.") and weight > 1 and len(methods) > 1
+                and getattr(case.setUpClass, "__func__", None) is unittest.TestCase.setUpClass.__func__
+                and getattr(case.tearDownClass, "__func__", None) is unittest.TestCase.tearDownClass.__func__):
+            average = class_size / len(methods)
+            tasks.extend((True, method_sizes.get(method, average) * weight, f"{target}.{method}")
+                         for method in methods)
+        else:
+            tasks.append((weight > 1, class_size * weight, target))
     return tasks or [(False, size, module)]
 
 
@@ -92,14 +116,17 @@ def _prioritize(tasks, modules, tiers, granularity, parser):
         for raw in csv.split(","):
             selector = raw.strip()
             name = paths.get(selector, selector)
-            if granularity == "module" and name not in modules and name.count(".") == 3:
-                parent, _, case = name.rpartition(".")
-                if case.isidentifier() and parent in modules:
-                    name = parent
+            module = name
+            while module not in modules and "." in module:
+                parent, _, part = module.rpartition(".")
+                if not part.isidentifier():
+                    break
+                module = parent
+            if granularity == "module":
+                name = module
             matches = [
-                task for task in tasks
-                if task == name or (name in modules and task.startswith(name + "."))
-            ]
+                task for task in tasks if task == name or task.startswith(name + ".")
+            ] if module in modules else []
             if not matches:
                 parser.error(f"--first selector matches no selected tasks: {selector!r}")
             for task in matches:
@@ -187,7 +214,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--granularity", choices=("class", "module"), default="class")
     parser.add_argument("--first", action="append", default=[], metavar="CSV",
-                        help="prioritize classes, modules or repository-relative files "
+                        help="prioritize methods, classes, modules or repository-relative files "
                              "(comma-separated; repeat for successive priority tiers)")
     parser.add_argument("--max-workers", type=int, default=os.cpu_count() or 1,
                         help="maximum concurrent test tasks (default: CPU count or 1)")
@@ -229,6 +256,10 @@ def _schedule(args, parser, modules, suite_scratch, stack):
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
 
         extra_env[SHARED_RELEASE_DIR_ENV] = str(stack.enter_context(release_snapshot()))
+        if (ROOT / ".git").exists():
+            from tests.assembly._assembly_test_base import SHARED_STABLE_RELEASES_DIR_ENV, stable_release_snapshots
+
+            extra_env[SHARED_STABLE_RELEASES_DIR_ENV] = str(stack.enter_context(stable_release_snapshots()))
     return _run_tasks(tasks, suite_scratch, extra_env, args.granularity, args.max_workers)
 
 
