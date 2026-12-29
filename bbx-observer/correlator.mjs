@@ -261,9 +261,16 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     if (receipt && !receipt.every(path => local.paths.has(path))) continue;
     const verified = !!row || !!receipt || (f.kind === 'ledger_hook' && p.action === 'post_tool_bbx');
     append(calls, id, { row, ts: p.step_ts ?? p.created_at ?? f.ts, step_index: p.step_index,
-      verified, plan: p.plan ?? p.plan_path });
+      verified, plan: p.plan ?? p.plan_path, transcript: f.kind === 'agy_step_meta',
+      hook: p.action === 'post_tool_bbx', receipt_id: receipt?.length === 1 ? p.preflight_event_id : null });
   }
-  for (const list of calls.values()) list.sort((a, b) => time(a.ts) - time(b.ts));
+  for (const [id, list] of calls) {
+    // A matching hook authenticates the transcript call. An unbound copy of that
+    // receipt must not compete with the call when selecting adjacent branches.
+    const bound = new Set(list.filter(c => c.transcript && c.row && c.receipt_id).map(c => c.receipt_id));
+    const distinct = list.filter(c => !c.hook || c.row || !bound.has(c.receipt_id));
+    calls.set(id, distinct.sort((a, b) => time(a.ts) - time(b.ts)));
+  }
   for (const [id, list] of headers) {
     const header = only(list), lock = header?.lock;
     if (!header || !detailId(id)) continue;

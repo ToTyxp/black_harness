@@ -126,6 +126,12 @@ function reviewNodes(g, row, children) {
 
 function materializeRounds(g, run, wave, owner, children) {
   const gates = new Map();
+  const absorbed = new Set();
+  for (const pub of run.publications ?? [run.landed ?? run.partial_landed]) {
+    for (const [sid, oid] of Object.entries(pub?.slice_heads ?? {})) {
+      if (identifier(oid)) absorbed.add(sid);
+    }
+  }
   for (const part of run.rounds) {
     const { row, slice_id, round, unknown } = part;
     const suffix = `${run.run_id}:${slice_id}:r${round}`;
@@ -163,7 +169,8 @@ function materializeRounds(g, run, wave, owner, children) {
     gates.set(row, local);
     if (unknown) g.alert('LEASE_UNKNOWN', local);
     else if (fail) g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
-      local, owner.merge || round < run.slices[slice_id].rounds.length || run.slices[slice_id].lease?.state === 'ABSORBED');
+      local, owner.merge || round < run.slices[slice_id].rounds.length || absorbed.has(slice_id) ||
+        run.slices[slice_id].lease?.state === 'ABSORBED');
   }
   return gates;
 }

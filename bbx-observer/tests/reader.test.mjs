@@ -14,8 +14,40 @@ import { createHash } from 'node:crypto';
 import { readJournal, readDetail, readPool, readRepos, readStatus, readTraceSnapshot,
   turnRepository, validDetail } from '../reader.mjs';
 import { fixture } from './fixture.mjs';
+import { diagnose } from '../public/diagnose.mjs';
 
 const jsonl = rows => rows.map(row => JSON.stringify(row)).join('\n');
+
+function saveLead({ dir, save, repo, branch }, recipient, version = branch.contract_version) {
+  const primary_key = createHash('sha256').update(repo + '\0' + branch.instance_id).digest('hex');
+  save(join(dir, 'leads', primary_key), { primary_key, contract_version: version, recipient });
+}
+
+function assertDiagnostics(status, expected) {
+  const leads = status.branches.map(branch => {
+    const runs = status.runs.filter(run => run.instance_ref === branch.instance_ref);
+    const workers = runs.flatMap(run => run.slices.map(data => ({ kind: 'worker', data, run,
+      rounds: run.worker_rounds.filter(row => row.slice_id === data.slice_id) })));
+    workers.push(...branch.reviews.map(data => ({ kind: 'review', data, end: Date.parse(data.ended_at) })));
+    return { instanceRef: branch.instance_ref, merged: Date.parse(branch.merged_at), workers,
+      leases: status.leases.filter(l => l.branch === branch.branch), delegations: status.delegations };
+  });
+  const alerts = diagnose([{ ...status, leads }]);
+  assert.deepEqual(alerts.active.map(a => [a.code, a.reason, a.worker?.data.slice_id ?? null]).sort(), expected.sort());
+  assert.deepEqual(alerts.closed, []);
+}
+
+function assertGraphAlerts(snapshot, active, closed) {
+  for (const [state, expected] of Object.entries({ active, closed })) {
+    const actual = snapshot.alerts[state].map(alert => {
+      const graph = snapshot.traces.find(g => g.trace_id === alert.trace_id);
+      assert.ok(graph.nodes.some(n => n.id === alert.node_id), `missing alert node ${alert.node_id}`);
+      assert.equal(alert.closed, state === 'closed');
+      return [alert.code, alert.node_id];
+    });
+    assert.deepEqual(actual.sort(), expected.sort(), state);
+  }
+}
 
 function secondRepo({ dir, save }) {
   const repo = join(dir, 'other/repo');
@@ -118,25 +150,86 @@ test('session_busy echoes never grant a foreign turn, including after an authori
   await assert.rejects(readDetail(other, 'codex:thread/private'), /INVALID_DETAIL/);
 });
 
+function agyResponse(repo, conversation_id, step, ts, input_tokens) {
+  return { provider: 'agy', action: 'agy_response', ts, component: 'agy_hook',
+    event_id: `response-${conversation_id}-${step}`, idempotency_key: `agy:${conversation_id}:${step}`,
+    local_only: { repo, conversation_id }, metrics: { created_at: ts, input_tokens, output_tokens: 2 } };
+}
+
+function toolReceipt(repo, workspace, conversation_id, preflight_event_id, ts) {
+  return { component: 'runtime_hook', action: 'post_tool_bbx', ts, event_id: `hook-${preflight_event_id}`,
+    preflight_event_id, exit_code: 0, local_only: { repo, workspace, conversation_id } };
+}
+
+function agyCall(step_index, created_at, tool, result, params = {}) {
+  const id = `call-${step_index}`;
+  return [{ type: 'PLANNER_RESPONSE', created_at, step_index, content: 'private-response',
+    tool_calls: [{ name: 'call_mcp_tool', id, arguments: JSON.stringify({ ServerName: 'bbx', ToolName: tool,
+      Arguments: JSON.stringify(params) }) }] },
+  { type: 'GENERIC', created_at, tool_call_id: id, content: JSON.stringify({ ...result, body: 'private-result' }) }];
+}
+
 test('shared coordinator returns only the requesting repository’s BBX tool summaries', async t => {
   const f = fixture(t);
   const { dir, repo, save, ts, journal } = f;
   const other = secondRepo(f);
   const owners = [repo, other];
   const tools = ['bbx_status', 'bbx_review'];
-  save(journal, jsonl(owners.map((owner, i) => ({ provider: 'agy', action: 'agy_response', ts,
-    component: 'agy_hook', event_id: 'response' + i, idempotency_key: `agy:shared:${i + 1}`,
-    local_only: { repo: owner, conversation_id: 'shared' }, metrics: { created_at: ts, input_tokens: 1, output_tokens: 2 } }))));
   save(join(dir, '.gemini/antigravity/brain/shared/.system_generated/logs/transcript.jsonl'), jsonl([
     { type: 'USER_INPUT', content: 'private-prompt', created_at: ts },
-    ...tools.map((tool, i) => ({ type: 'PLANNER_RESPONSE', created_at: ts, step_index: i + 1, content: 'private-response',
-      tool_calls: [{ name: 'call_mcp_tool', id: 'call' + i, arguments: JSON.stringify({ ServerName: 'bbx', ToolName: tool }) }] })),
+    ...tools.flatMap((tool, i) => agyCall(i + 1, ts, tool, { preflight_event_id: `pre-${i}` })),
   ]));
-  for (const [i, owner] of owners.entries()) {
-    const detail = await readDetail(owner, 'agy:shared');
-    assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[i + 1, tools[i]]]);
-    assert.doesNotMatch(JSON.stringify(detail), /private-prompt|private-response/);
+  // Stop meters both responses against the workspace. Only the providerless receipt identifies the other target.
+  for (const metered of [owners, [repo, repo]]) {
+    save(journal, jsonl(owners.flatMap((owner, i) => [
+      toolReceipt(owner, repo, 'shared', `pre-${i}`, ts), agyResponse(metered[i], 'shared', i + 1, ts, 1),
+    ])));
+    for (const [i, owner] of owners.entries()) {
+      const detail = await readDetail(owner, 'agy:shared');
+      assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[i + 1, tools[i]]]);
+      assert.doesNotMatch(JSON.stringify(detail), /private-prompt|private-response|private-result/);
+    }
   }
+});
+
+test('/compact keeps the author’s plan as a non-billing reference across physical conversations', async t => {
+  const { repo, root, dir, branch, journal, save, ts } = fixture(t);
+  const brain = join(dir, '.gemini/antigravity/brain');
+  const plan = join(brain, 'author', 'implementation_plan.md');
+  const created = Date.parse(branch.gate_evidence.created_at);
+  const written = new Date(created - 2000).toISOString();
+  const stopped = new Date(created - 1000).toISOString();
+  save(join(root, 'instances/ui.json'), { ...branch, contract: { ...branch.contract, plan } });
+  save(join(brain, 'author/.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', created_at: written, content: 'plan' },
+    { type: 'PLANNER_RESPONSE', step_index: 1, created_at: written, content: 'draft' },
+  ]));
+  save(join(brain, 'successor/.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: '/compact' },
+    ...agyCall(1, ts, 'bbx_branch', { preflight_event_id: 'open', instance_id: branch.instance_id }, { repo, plan }),
+  ]));
+  save(journal, jsonl([agyResponse(repo, 'author', 1, written, 11),
+    { component: 'runtime_hook', action: 'stop_check', event_id: 'stop', ts: stopped, exit_code: 0,
+      idempotency_key: 'plan_sess_author', local_only: { repo, workspace: repo, conversation_id: 'author',
+        raw_diag: join(brain, 'author') } },
+    agyResponse(repo, 'successor', 1, ts, 23), toolReceipt(repo, repo, 'successor', 'open', ts)]));
+  const ledger = await readJournal();
+  assert.equal(ledger.facts.find(f => f.payload.event_id === 'stop').payload.plan, plan);
+  const [author, successor] = ledger.facts.filter(f => f.kind === 'ledger_agy_step').map(f => f.fact_id);
+  assert.ok(author && successor && author !== successor);
+  const snapshot = await readTraceSnapshot(repo);
+  assert.equal(snapshot.raw_counts.agy_steps, 2);
+  assert.equal(snapshot.accounted_counts.agy_steps, 2);
+  const stream = snapshot.traces.find(g => g.trace_id === 'unbound_stream');
+  const tree = snapshot.traces.find(g => g.nodes.some(n => n.id === 'branch_open:current'));
+  const billed = g => g.nodes.filter(n => n.exec_kind === 'llm' && !n.non_billing_ref).flatMap(n => n.fact_ids);
+  assert.deepEqual(billed(stream), [author]);
+  assert.deepEqual(billed(tree), [successor]);
+  assert.deepEqual(tree.nodes.filter(n => n.non_billing_ref).flatMap(n => n.fact_ids), [author]);
+  assert.deepEqual(tree.edges.filter(e => e.non_billing_ref).map(e => [e.from, e.to, e.kind]),
+    [['ref:current:plan:author:1', 'branch_open:current', 'contract']]);
+  assert.deepEqual([stream.bill.llm.input_tokens, tree.bill.llm.input_tokens], [11, 23]);
+  assert.equal(snapshot.traces.reduce((sum, g) => sum + g.bill.llm.output_tokens, 0), 4);
 });
 
 test('shared lock authentication vectors', async () => {
@@ -355,6 +448,29 @@ test('fresh round ignores slice history and stale bindings until lease ID and ge
     local_verify: null, join_verify: null });
 });
 
+test('local gates share turn deliverables and dynamic pins with detail and count only matching lease pins', async t => {
+  const { repo, root, branch, save } = fixture(t);
+  const identity = { lease_id: 'lease', generation: 2 };
+  const lease = { ...identity, run_id: 'r', slice_id: 's', state: 'SUBMITTED', read_pins: [
+    { path: 'a.txt', blob_oid: 'a'.repeat(40) }, { path: 'b.txt', blob_oid: 'b'.repeat(40) }] };
+  const row = { ...identity, round_id: 'r1', turn: { exit_code: 0, deliverables: [
+    { op: 'modify', path: 'out.txt' }, { op: 'rename', path: 'new.txt', from_path: 'old.txt' }] },
+    dynamic_read_pins: [{ path: 'extra.txt', blob_oid: 'c'.repeat(40) }] };
+  for (const [patch, count] of [[{}, 2], [{ generation: 1 }, 0], [{ lease_id: 'other' }, 0]]) {
+    save(join(root, 'runs/r.json'), { instance_id: branch.instance_id, target_ref: branch.target_ref, run_id: 'r',
+      planned_slices: ['s'], slices: { s: { generation: 2, lease: { ...lease, ...patch }, rounds: [row] } } });
+    const detail = await readDetail(repo, 'slice:r/s/1');
+    assert.deepEqual(detail.deliverables, ['out.txt', 'new.txt']);
+    assert.deepEqual(detail.dynamic_read_pins, { 'extra.txt': 'c'.repeat(40) });
+    const gates = (await readTraceSnapshot(repo)).traces.flatMap(g => g.nodes).filter(n => n.kind === 'local_gate');
+    assert.equal(gates.length, 1);
+    const { det_metrics } = gates[0];
+    assert.deepEqual(det_metrics.deliverables, detail.deliverables);
+    assert.equal(det_metrics.dynamic_read_pins_count, Object.keys(detail.dynamic_read_pins).length);
+    assert.equal(det_metrics.read_pins_count, count);
+  }
+});
+
 test('slice verification is round-specific, byte bounded and absent from public snapshots', async t => {
   const f = fixture(t);
   const { root, repo, branch, save } = f;
@@ -433,6 +549,25 @@ test('receipt restores cleaned history and restricts reports and traces to the o
   }
 });
 
+test('versioned relay recipients are display-only and expire on contract changes', async t => {
+  const f = fixture(t);
+  const { repo, root, dir, branch, ts, save } = f;
+  save(join(dir, '.gemini/antigravity/brain/recipient/.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'private' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'private' },
+  ]));
+  saveLead({ ...f, branch: { ...branch, instance_id: 'other' } }, 'foreign');
+  const lead = async () => (await readStatus(repo)).branches[0].agy_lead_session_id;
+  assert.equal(await lead(), undefined);
+  saveLead(f, 'recipient');
+  assert.equal(await lead(), 'recipient');
+  await assert.rejects(readDetail(repo, 'agy:recipient'), /INVALID_DETAIL/);
+  save(join(root, 'instances/ui.json'), { ...branch, contract_version: 2 });
+  assert.equal(await lead(), undefined);
+  saveLead(f, 'updated', 2);
+  assert.equal(await lead(), 'updated');
+});
+
 test('AGY direct lock binds only the target branch and requires steps for body access', async t => {
   const { dir, repo, ts, save } = fixture(t);
   for (const id of ['direct', 'foreign']) {
@@ -463,8 +598,9 @@ test('bound review evidence retires the gate alert and preserves the latest sema
   assert.equal(review.mode, 'incremental');
   assert.equal(review.preflight_gate_ms, 37);
   assert.equal(review.review_llm_ms, 1250);
-  const { alerts } = await readTraceSnapshot(repo);
-  assert.ok(alerts.active.some(a => a.code === 'UNRESOLVED_BLOCK'));
+  assertDiagnostics(status, [['UNRESOLVED_BLOCK', 'REVIEW_ISSUES_FOUND', null]]);
+  assertGraphAlerts(await readTraceSnapshot(repo), [['UNRESOLVED_BLOCK', 'review_infer:current:r1']],
+    [['HARD_EXEC_FAIL', 'rev_gate_fail:current:e']]);
 });
 
 test('merged reviews preserve zero model time and expose missing legacy timings as null', async t => {
@@ -619,8 +755,11 @@ test('backfills round intervals from matched ledger events, ignores legacy merge
 });
 
 test('linked checkouts share discovery, journal and workspaces only with reciprocal registration', async t => {
-  const { repo, root, dir, save, journal, event, ts } = fixture(t);
+  const f = fixture(t);
+  const { repo, root, dir, save, journal, event, ts } = f;
   const linked = join(dir, 'external');
+  saveLead(f, 'primary-lead');
+  saveLead({ ...f, repo: linked }, 'wrong-checkout');
   const entry = join(repo, '.git/worktrees/linked');
   save(join(linked, '.git'), 'gitdir: ' + entry);
   save(join(entry, 'commondir'), '../..');
@@ -631,6 +770,8 @@ test('linked checkouts share discovery, journal and workspaces only with recipro
   const primary = await readStatus(repo);
   assert.equal(primary.events.length, 1);
   assert.ok(primary.checkout_paths.includes(linked));
+  assert.equal(primary.branches[0].agy_lead_session_id, 'primary-lead');
+  assert.equal((await readStatus(linked)).branches[0].agy_lead_session_id, 'primary-lead');
   assert.deepEqual(await readStatus(linked), primary);
   const turn = { role: 'exec', sandbox: 'readonly', repo: linked, elapsed_sec: 1 };
   const snapshots = JSON.parse(JSON.stringify([{ ref, status: primary }]));
@@ -699,9 +840,18 @@ test('large valid runs, damaged runs and lease indexes remain independent', asyn
   assert.equal(status.corrupt_runs, 2);
   assert.deepEqual(status.runs.map(row => row.run_id), ['large']);
   assert.deepEqual(status.leases.map(l => l.run_id).sort(), ['bad', 'huge']);
-  assert.ok(status.leases.every(l => l.state === 'ACTIVE' && !('private' in l)));
-  const { alerts } = await readTraceSnapshot(repo);
-  assert.ok(alerts.active.some(a => a.code === 'CONTROL_STATE_INCOMPLETE'));
+  // The damaged runs have no verifiable host PID. Both index entries remain open.
+  assert.deepEqual(status.leases.map(l => l.state), ['UNKNOWN', 'UNKNOWN']);
+  assert.ok(status.leases.every(l => !('private' in l)));
+  assertDiagnostics(status, [
+    ['CONTROL_STATE_INCOMPLETE', '无法读取批次记录 × 2', null],
+    ['LEASE_UNKNOWN', 'bad/s · 宿主失联，禁止重派', null],
+    ['LEASE_UNKNOWN', 'huge/s · 宿主失联，禁止重派', null],
+  ]);
+  assertGraphAlerts(await readTraceSnapshot(repo), [
+    ['CONTROL_STATE_INCOMPLETE', 'control_state'],
+    ['LEASE_UNKNOWN', 'control_state'], ['LEASE_UNKNOWN', 'control_state'],
+  ], []);
 });
 
 test('ready progress, committed absorption and current verification are independent', async t => {
@@ -730,7 +880,20 @@ test('ready progress, committed absorption and current verification are independ
   const snapshot = await readTraceSnapshot(repo);
   assert.equal(snapshot.raw_counts.slice_rounds, 6);
   assert.equal(snapshot.accounted_counts.slice_rounds, 6);
-  assert.ok(snapshot.alerts.active.some(a => a.code === 'HARD_EXEC_FAIL'));
+  assertDiagnostics(status, [
+    ['HARD_EXEC_FAIL', 'VERIFY_NONZERO_EXIT', 'b'],
+    ['HARD_EXEC_FAIL', 'fence_ok = false', 'd'],
+    ['HARD_EXEC_FAIL', 'TURN_LOOP_BREAKER', 'e'],
+  ]);
+  const failure = slice => ['HARD_EXEC_FAIL', `local_gate:r:${slice}:r1`];
+  assertGraphAlerts(snapshot, [failure('b'), ['SECURITY_DENY', 'local_gate:r:d:r1'], failure('e')],
+    [failure('a'), failure('c')]);
+  const gates = new Map(snapshot.traces.flatMap(g => g.nodes).filter(n => n.kind === 'local_gate')
+    .map(n => [n.id, n.det_metrics]));
+  assert.equal(gates.get('local_gate:r:b:r1').verify_reason, 'VERIFY_NONZERO_EXIT');
+  assert.equal(gates.get('local_gate:r:c:r2').fence_ok, null);
+  assert.equal(gates.get('local_gate:r:d:r1').fence_ok, false);
+  assert.equal(gates.get('local_gate:r:e:r1').failure_class, 'TURN_LOOP_BREAKER');
   assert.ok(status.branches[0].phases.some(p => p.kind === 'wait_user'));
   save(join(root, 'instances/ui.json'), { ...row, contract_version: 2 });
   assert.ok(!(await readStatus(repo)).branches[0].phases.some(p => p.kind === 'wait_user'));
