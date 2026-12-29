@@ -29,7 +29,7 @@ def validate_contract(contract):
 
 
 def _inline_edits(raw):
-    """Persist line numbers only for range edits. Worker receipts require explicit nulls."""
+    """Include line numbers only for range edits in typed request fingerprints and persisted specs."""
     rows = []
     for edit in parse_batch_edits(raw):
         row = asdict(edit)
@@ -53,7 +53,7 @@ def spec_fields(value):
 def _spec_dict(value: SliceSpec):
     raw = asdict(value)
     if value.edits:
-        raw["edits"] = list(raw["edits"])
+        raw["edits"] = _inline_edits(list(raw["edits"]))
     else:
         del raw["edits"]
     return raw

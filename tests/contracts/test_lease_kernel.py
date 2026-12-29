@@ -37,6 +37,32 @@ class LeaseAdmissionExam(LeaseKernelBase):
         inline = replace(value, edits=(BatchEdit("create", "one", new="new"),))
         self.check_error("REQUEST_CONFLICT", self.submit, "same", dict(slice_id="one", spec=inline))
 
+    def test_typed_inline_spec_replays_five_field_ticket_and_binds_edit_content(self):
+        five_fields = dict(op="create", path="one", old=None, new="inline", from_path=None)
+        edit = BatchEdit(**five_fields)
+        value = SliceSpec("Write", DEFAULT_VERIFY_CMD, SliceScope(("one",)), edits=(edit,))
+        original_spec = dict(asdict(value), edits=[five_fields])
+        original = self.submit("inline", dict(slice_id="one", spec=original_spec))
+        replay = self.submit("inline", dict(slice_id="one", spec=value))
+        self.assertEqual(replay, replace(original, replayed=True))
+
+        changed = replace(value, edits=(replace(edit, new="changed"),))
+        self.check_error("REQUEST_CONFLICT", self.submit, "inline", dict(slice_id="one", spec=changed))
+        explicit_nulls = dict(original_spec, edits=[asdict(edit)])
+        self.check_error("REQUEST_CONFLICT", self.submit, "inline", dict(slice_id="one", spec=explicit_nulls))
+
+    def test_typed_inline_spec_binds_both_line_numbers(self):
+        edit = BatchEdit("edit", "base.txt", new="changed", start_line=1, end_line=2)
+        value = SliceSpec("Write", DEFAULT_VERIFY_CMD, SliceScope(("base.txt",)), edits=(edit,))
+        original = self.submit("range", dict(slice_id="one", spec=value))
+        raw = dict(asdict(value), edits=[asdict(edit)])
+        replay = self.submit("range", dict(slice_id="one", spec=raw))
+        self.assertEqual(replay, replace(original, replayed=True))
+        for changed in (replace(edit, start_line=2), replace(edit, end_line=1)):
+            with self.subTest(edit=changed):
+                updated = replace(value, edits=(changed,))
+                self.check_error("REQUEST_CONFLICT", self.submit, "range", dict(slice_id="one", spec=updated))
+
     def test_stripped_edits_are_detected_from_manifest_or_round_history(self):
         edits = [dict(op="create", path="one", new="inline")]
         worker = Mock()
