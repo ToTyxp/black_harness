@@ -30,13 +30,13 @@
 ### 等待与吸纳
 
 1. `bbx_wait` 经 `wait_any` 对账，按 `planned_slices` 顺序取同一 `run_id` 全部就绪的 `SUBMITTED` 片。逐片隔离 `local_verify`，组验期间新就绪片归下组。
-2. 锁内验读集，锁外按 `histogram` 顺序重放，不动引用。终树汇总本组与同批已吸纳片的 `verify_cmd`，去重排序后锁外调用一次 `verify_many`。
-3. 同次验测同提交共用单提交模板，各命令独用 CoW 副本，`max_parallel_verifies` 限并发。`.git` 仅含候选、树和文件。复核跟踪文件、索引和引用，允许未跟踪产物。成功日志报零测试且无执行证据才判空测。
-4. 按 `(tree_oid, cmd)` 缓存成败，按命令字典序报首败。失败时保序二分，实测相邻前缀一过一败，原子发布健康前缀。首败片在组前基线上单独重放一次归因，转 `ESCALATED`，后续片保持 `SUBMITTED`。
-5. 复锁验实例、代次、租约、规约、保护、读集和尖端。单片写 `pending_landing`，多片写 `pending_f3_landing`（`mode="absorb_group"`），由 `publication_leases` 占位。单次 CAS 校验各源引用并推进分支，全组转 `ABSORBED`，逐片记 `join_verify`。
-6. 首票附 `group_lease_ids`、`group_landed_oid`，续等返回同组余票。同支新批将已吸纳旧票标为已报。
+2. 锁内验读集。锁外按 `histogram` 顺序重放，不动引用，再将本组及同批已吸纳片的 `verify_cmd` 去重排序，对组终态调用一次 `verify_many`。
+3. 同提交多命令在单次 `verify_many` 内共用单提交模板，各用私有 CoW 副本，`max_parallel_verifies` 限并发。`.git` 仅含候选、树和文件。复核跟踪文件、索引和引用，允许未跟踪产物。成功日志报零测试且无执行证据才判空测。
+4. 按 `(tree_oid, cmd)` 缓存成败，按命令字典序报首败。保序二分验明相邻前缀一过一败，原子发布健康前缀。首败片在组前基线上单独重放一次归因，转 `ESCALATED`，后续片保持 `SUBMITTED`。
+5. 复锁验实例、代次、租约、规约、保护、读集和尖端。单片写 `pending_landing`，多片写 `pending_f3_landing`（`mode="absorb_group"`、`lease_ids`、逐片 `group_verifies`），由 `publication_leases` 占位。单次 CAS 验各源引用并推进分支，全组转 `ABSORBED`，逐片记 `join_verify`。
+6. 首票附 `group_lease_ids`、`group_landed_oid`，续等取余票。同支新批将已吸纳旧票标为已报。
 
-`failure_attribution` 记 `failure_class`、`tree_oid`、`failed_cmd`、`contributing_slices`。自验失败为 `local_candidate_failure`，同树同命令结果矛盾为 `nondeterministic_command`。结合[组验与隔离探针](../../.agents/notes/implemented/architecture/2026-12-29-phase2-verify-group-publish-and-edit-compiler.md)区分既有门禁回归 `regression_obligation`、基线交互 `interaction_failure` 和多片交互 `multi_candidate_interaction`。归因不明时记 `inconclusive_attribution` 与 `probe_failure`。
+`failure_attribution` 记 `failure_class`、`tree_oid`、`failed_cmd`、`contributing_slices`。自验失败为 `local_candidate_failure`，同树同命令结果矛盾为 `nondeterministic_command`。[组验与隔离探针](../../.agents/notes/implemented/architecture/2026-12-29-phase2-verify-group-publish-and-edit-compiler.md)区分既有门禁回归 `regression_obligation`、基线交互 `interaction_failure` 和多片交互 `multi_candidate_interaction`。归因不明记 `inconclusive_attribution` 与 `probe_failure`。
 
 `pending_f3_rebase` 记变基目标。`git merge-tree` 用唯一基点，干净非空则重铸复验。续接沿用读集，仅重绑消解路径。仅同模式普通 UTF-8 文本冲突交工兵 `rebase_conflicts`，其余报 `REBASE_NON_TEXT_CONFLICT`。`bbx_reverify` 复验原候选，编辑变更须重铸。
 
