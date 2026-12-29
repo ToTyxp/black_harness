@@ -167,7 +167,7 @@ function countRun(row) {
       const prior = round.prior_turn_ids ?? round.turn?.prior_turn_ids ?? [];
       // OCC stores attempt_id → turn_id. Positional arrays retain their original ordering.
       check(Array.isArray(prior) ? prior.every(identifier) : object(prior) &&
-        Object.entries(prior).every(([attempt, tid]) => attempt.length > 0 && identifier(tid)));
+        Object.entries(prior).every(([attempt, tid]) => attempt.length > 0 && (tid === null || identifier(tid))));
       attempts += started.size;
     }
   }

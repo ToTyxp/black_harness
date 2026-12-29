@@ -144,7 +144,8 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
   const prior = round.prior_turn_ids ?? turn?.prior_turn_ids ?? [];
   // Dictionary order carries no chronology. Array positions are logical context indices.
-  const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id => states[id] !== 'unused');
+  const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id =>
+    states[id] !== 'unused' && detailId(prior[id]));
   const priorTurns = Array.isArray(prior) ? prior.map((tid, i) => [i, tid]) :
     priorAttempts.map(id => [context(id), prior[id]]).sort(([a], [b]) => a - b);
   const priorIds = new Set(priorTurns.map(([, tid]) => tid));
@@ -298,6 +299,17 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
     ids.add(tid);
     return true;
   }
+  // A ledger entry without a turn ID needs an unambiguous local rollout.
+  const exclusive = new Set(), conflicts = new Set();
+  for (const { kind, payload: p, repo: owner } of all) {
+    if (kind === 'ledger_turn' && !paths.has(owner)) conflicts.add(p.session_id);
+    if (kind === 'codex_session_meta') {
+      if (paths.has(p.cwd)) exclusive.add(p.session_id);
+      else conflicts.add(p.session_id);
+    }
+  }
+  for (const turn of live_turns) if (!paths.has(turn.repo)) conflicts.add(turn.session_id);
+  const unnumbered = new Set();
   const instances = instanceRows([...of('occ_instance'), ...of('occ_merge')], orphan);
   const delegations = connectTrees(instances, of('occ_delegation'), orphan);
   const turns = [], events = [], byAttempt = new Map(), byEvent = new Map(), seen = new Set();
@@ -313,12 +325,31 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
       p.gate_failure = true;
     } else if (fact.kind === 'ledger_turn') {
       turns.push(p);
-      if (started(p) && p.provider === 'codex' && ['review', 'exec', 'consult'].includes(role(p))) grant(p.session_id, p.turn_id);
+      if (started(p) && p.provider === 'codex' && ['review', 'exec', 'consult'].includes(role(p))) {
+        if (p.turn_id == null && detailId(p.session_id)) unnumbered.add(p.session_id);
+        else grant(p.session_id, p.turn_id);
+      } else if (!started(p) && !retry(p)) {
+        conflicts.add(p.session_id);
+      }
       append(byAttempt, p.correlation_id, p);
       for (const id of new Set([p.event_id, p.preflight_event_id])) append(byEvent, id, p);
       continue;
     }
     events.push(p);
+  }
+  if (unnumbered.size) {
+    const candidates = new Map();
+    for (const { kind, payload: p, repo: owner } of all) {
+      if (kind !== 'codex_turn_span' || !unnumbered.has(p.session_id)) continue;
+      if ((owner && !paths.has(owner)) || !detailId(p.turn_id) || candidates.has(p.session_id)) {
+        conflicts.add(p.session_id);
+      } else {
+        candidates.set(p.session_id, p.turn_id);
+      }
+    }
+    for (const [session, turn] of candidates) {
+      if (exclusive.has(session) && !conflicts.has(session)) grant(session, turn);
+    }
   }
   bindReviews(instances, turns, used, orphan);
   const runs = new Map();

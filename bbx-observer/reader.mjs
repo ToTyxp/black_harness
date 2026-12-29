@@ -444,7 +444,8 @@ function statusView({ snapshot, linked, occ, local, checkouts, workspaces }, hea
       open_child_leases: leases.length, unknown_child_leases: leases.filter(l => l.state === 'UNKNOWN').length });
   }
   for (const event of events) {
-    if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'verify_failed', 'pre_tool_deny'].includes(event.action)) {
+    if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'tier_retry',
+      'verify_failed', 'pre_tool_deny'].includes(event.action)) {
       status.events.push(event);
     }
     if (['turn_complete', 'turn_failed'].includes(event.action) && ObserverReadTurn(event)) status.read_turns.push(event);
@@ -509,6 +510,34 @@ function joinVerification(run, sid, row, item) {
   return null;
 }
 
+function detailDeliverables(items) {
+  if (!Array.isArray(items)) throw invalid();
+  return items.map(item => {
+    if (typeof item === 'string') return item;
+    if (!item || typeof item.path !== 'string' || !item.path ||
+        !['add', 'modify', 'delete', 'rename'].includes(item.op) ||
+        (item.op === 'rename' ? typeof item.from_path !== 'string' || !item.from_path : item.from_path != null)) {
+      throw invalid();
+    }
+    return item.path;
+  });
+}
+
+function detailReadPins(pins) {
+  if (!pins || typeof pins !== 'object') throw invalid();
+  // Python persists an ordered list of blob pins. The detail contract indexes them by path.
+  const entries = Array.isArray(pins)
+    ? pins.map(pin => [pin?.path, pin?.blob_oid])
+    : Object.entries(pins);
+  const result = new Map();
+  for (const [path, oid] of entries) {
+    if (typeof path !== 'string' || !path || typeof oid !== 'string' || !oid ||
+        (result.has(path) && result.get(path) !== oid)) throw invalid();
+    result.set(path, oid);
+  }
+  return Object.fromEntries(result);
+}
+
 async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
   const run = linked.runs.get(run_id);
   if (!run || run.corrupt || !Object.hasOwn(run.slices, slice_id)) throw invalid();
@@ -520,15 +549,10 @@ async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
   const intent = row?.spec?.intent ?? item.spec?.intent ?? '';
   const summary = row?.turn?.summary ?? '';
   const assumptions = row?.turn?.assumptions ?? [];
-  const deliverables = row?.deliverables ?? [];
-  if (!Array.isArray(assumptions) || !Array.isArray(deliverables) ||
-      ![intent, summary, ...assumptions, ...deliverables].every(v => typeof v === 'string')) throw invalid();
-  const pins = row?.dynamic_read_pins ?? {};
-  if (!pins || typeof pins !== 'object' || Array.isArray(pins)) throw invalid();
-  const dynamic_read_pins = Object.fromEntries(Object.entries(pins).map(([path, value]) => {
-    if (typeof value !== 'string') throw invalid();
-    return [path, value];
-  }));
+  if (!Array.isArray(assumptions) || typeof intent !== 'string' || typeof summary !== 'string' ||
+      !assumptions.every(value => typeof value === 'string')) throw invalid();
+  const deliverables = detailDeliverables(row?.deliverables ?? row?.turn?.deliverables ?? []);
+  const dynamic_read_pins = detailReadPins(row?.dynamic_read_pins ?? {});
   const reads = [];
   for (const { session_id, turn_id } of part?.subturns ?? []) {
     const grant = linked.grants.codex.get(session_id);
