@@ -76,8 +76,12 @@ class PathRulesTests(unittest.TestCase):
 
     def test_wildcard_product_budget(self):
         patterns = compile_scope(tuple(f"d/{i}*" + "a"*200 for i in range(12)))
-        with self.assertRaisesRegex(ValueError, "product"):
-            write_scopes_overlap(patterns, patterns)
+        other = compile_scope(tuple(f"d/{i}*" + "b"*200 for i in range(12)))
+        for left, right in ((patterns, patterns), (patterns, other), (other, patterns)):
+            witness = write_scopes_overlap(left, right)
+            self.assertEqual(witness, "d")
+            self.assertTrue(conflicts_path(witness, left))
+            self.assertTrue(conflicts_path(witness, right))
         with self.assertRaisesRegex(ValueError, "product"):
             scope_contains(patterns, patterns)
 
@@ -114,6 +118,7 @@ class PathRulesTests(unittest.TestCase):
         composed = "é" * 255
         for first, second, expected in (
             ("d/" + prefix + "*", "d/*" + suffix, "d/" + prefix + suffix),
+            ("d/" + "a" * 127 + "*", "d/*" + "b" * 128, "d/" + "a" * 127 + "b" * 128),
             ("d/" + composed, "d/*", "d/" + composed),
             (composed + "/a*", composed + "/*b", composed + "/ab"),
             (composed, "**", composed),
@@ -127,14 +132,15 @@ class PathRulesTests(unittest.TestCase):
                 self.assertTrue(allows_path(witness, right))
                 self.assertEqual(write_scopes_overlap(right, left), witness)
 
-    def test_unrepresentable_overlap_fails_closed(self):
-        left = compile_scope(["d/" + "a" * 128 + "*"])
-        right = compile_scope(["d/*" + "b" * 128])
-        for first, second in ((left, right), (right, left)):
-            with self.assertRaisesRegex(ValueError, "conflict"):
-                write_scopes_overlap(first, second)
-            extra = compile_scope(["other/file"])
-            self.assertEqual(write_scopes_overlap(first + extra, second + extra), "other/file")
+    def test_overlong_leaf_intersection_has_no_witness(self):
+        extra = compile_scope(["other/file"])
+        for width in (128, 160):
+            left = compile_scope(["d/" + "a" * width + "*"])
+            right = compile_scope(["d/*" + "b" * width])
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(width=width, first=first):
+                    self.assertIsNone(write_scopes_overlap(first, second))
+                    self.assertEqual(write_scopes_overlap(first + extra, second + extra), "other/file")
 
     def test_equal_length_overlap_is_symmetric(self):
         left = compile_scope(["d/b", "d/a"])
