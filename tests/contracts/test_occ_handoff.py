@@ -162,6 +162,42 @@ class OccHandoffExam(OccTestBase):
         self.assertIsNone(receipt["landed_oid"])
         self.assertEqual(receipt["conflicted_slices"], ["conflict"])
 
+    def test_python_merge_isolates_the_slice_introducing_duplicate_arguments(self):
+        path = "src/function.py"
+        base = "def f(left,\n    # separate hunks\n    right):\n    pass\n"
+        (self.repo / path).write_text(base)
+        commit_paths(self.repo, "Python input", path)
+        for name, second in (("invalid", "shared"), ("valid", "other")):
+            with self.subTest(name=name):
+                def worker(request):
+                    sid = parsed_prompt(request)["slice_id"]
+                    text = base.replace(sid, "shared" if sid == "left" else second)
+                    return complete(request, path, contents={path: text})
+
+                engine = WorktreeOccEngine(worker)
+                run = engine.batch_init(self.repo, branch=name, run_id=name, slices=[dict(
+                    slice_id=sid, intent="Rename argument", verify_cmd="test -f base.txt",
+                    scope=dict(allowed=[path])) for sid in ("left", "right")])["run"]
+                child = Path(run["child_wt"])
+                left, right = [self.run_and_stage(engine, sid, run_id=name) for sid in ("left", "right")]
+                if name == "invalid":
+                    with self.assertRaises(BbxError) as failed:
+                        engine.land_batch(self.repo, name)
+                    self.assertEqual(failed.exception.code, "BATCH_CONFLICT")
+                    self.assertIn("function.py", str(failed.exception))
+                    self.assertEqual(_git.head(child), run["base_sha"])
+                    self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+                    receipt = engine.land_batch(self.repo, name, handoff=True)
+                    self.assertEqual(receipt["conflicted_slices"], ["right"])
+                    self.assertIn("function.py", receipt["conflict_diagnostics"]["right"]["error"])
+                    self.assertEqual(_git.head(child), left["staged_oid"])
+                    self.assertEqual(_git.ref_oid(self.repo, right["staged_ref"]), right["staged_oid"])
+                    self.assertEqual((child / path).read_text(), base.replace("left", "shared"))
+                else:
+                    receipt = engine.land_batch(self.repo, name)
+                    self.assertEqual(receipt["shared_paths_merged"], [path])
+                    self.assertEqual((child / path).read_text(), base.replace("left", "shared").replace("right", second))
+
     def test_merge_tree_merges_disjoint_hunks_and_rechecks_merged_blob(self):
         base_lines = self.add_shared_base()
         limit = get_guard_policy().limits.max_blob_bytes

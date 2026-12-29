@@ -9,7 +9,7 @@ from contracts.primitives.path_rules import fold
 from vocab import BbxError
 
 from . import _context_pack, _edits, _git as g, _lease_state as leases, _records, _verify
-from ._candidate_tree import audit, changes, check_tree
+from ._candidate_tree import audit, changes, check_merged_python, check_tree
 from ._stage import check_pins, check_protection
 from ._spec import staged_round
 from ._state import pending_landing
@@ -89,7 +89,10 @@ def _replay(repo, tip, parent, commit, scope, *, rebase_manifest=None):
     if merged.returncode == 1:
         if rebase_manifest is not None:
             conflicts = _text_conflicts(repo, merged.stdout, parent, tip, commit, rebase_manifest)
-            return merged.stdout.partition(b"\0")[0].decode(), conflicts
+            tree = merged.stdout.partition(b"\0")[0].decode()
+            check_merged_python(repo, commit, changes(repo, tip, tree), rebase=True,
+                                unresolved={row["path"] for row in conflicts})
+            return tree, conflicts
         raise BbxError("land", "BATCH_CONFLICT", os.fsdecode(merged.stderr).strip() or
                        f"Replay of {commit} conflicts with {tip}")
     if merged.returncode:
@@ -105,6 +108,7 @@ def _replay(repo, tip, parent, commit, scope, *, rebase_manifest=None):
         check_tree(repo, tree)
     except ValueError as exc:
         raise BbxError("land", "GIT_FENCE_DENY", str(exc)) from exc
+    check_merged_python(repo, commit, delta, rebase=rebase_manifest is not None)
     if rebase_manifest is not None:
         return tree, []
     raw = g.output(repo, "cat-file", "commit", commit)

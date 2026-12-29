@@ -77,6 +77,56 @@ class MergedVerificationExam(OccTestBase):
 
 
 class GroupFunnelAndBisectionExam(LeaseKernelBase):
+    def python_absorption(self, *, grouped, valid):
+        path = "src/function.py"
+        base = "def f(left,\n    # separate hunks\n    right):\n    pass\n"
+        (self.child / path).write_text(base)
+        (self.child / "src/untouched.py").write_text("def broken\n")
+        commit_paths(self.child, "Python inputs", "src")
+        change = dict(spec("rename", path), edits=[dict(op="edit", path=path, old="left", new="shared")])
+        slices = [spec("prefix"), change, spec("tail")] if grouped else [change]
+        tickets = self.submit("python", *slices).tickets
+        jobs = [self.job(ticket.lease_id) for ticket in tickets]
+        self.assertTrue(all(job["ok"] for job in jobs), jobs)
+        target = base.replace("right", "other" if valid else "shared")
+        (self.child / path).write_text(target)
+        commit_paths(self.child, "Concurrent argument rename", path)
+        tip = _git.head(self.child)
+        index = 1 if grouped else 0
+        ticket = tickets[index]
+        receipt = self.wait(ticket.lease_id)
+        if valid:
+            self.assertEqual(receipt["state"], "ABSORBED")
+            self.assertEqual((self.child / path).read_text(), target.replace("left", "shared"))
+            if grouped:
+                self.assertEqual(receipt["group_lease_ids"], [t.lease_id for t in tickets])
+            return
+        self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "BATCH_CONFLICT"))
+        self.assertEqual((self.child / path).read_text(), target)
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref(ticket.run_id, "rename")), jobs[index]["pinned_oid"])
+        run = self.repo_state.run(ticket.run_id)
+        self.assertNotIn("join_verify", run["slices"]["rename"]["rounds"][-1])
+        if grouped:
+            self.assertEqual(self.wait(tickets[0].lease_id)["state"], "ABSORBED")
+            self.assertEqual(run["partial_landed"]["slice_heads"], {"prefix": _git.head(self.child)})
+            self.assertEqual(run["slices"]["tail"]["lease"]["state"], "SUBMITTED")
+            self.assertFalse((self.child / "src/tail.txt").exists())
+        else:
+            self.assertEqual(_git.head(self.child), tip)
+            self.assertIsNone(run["pending_landing"])
+
+    def test_single_absorption_rejects_invalid_python_merge(self):
+        self.python_absorption(grouped=False, valid=False)
+
+    def test_single_absorption_accepts_valid_python_merge(self):
+        self.python_absorption(grouped=False, valid=True)
+
+    def test_group_absorption_stops_before_invalid_python_merge(self):
+        self.python_absorption(grouped=True, valid=False)
+
+    def test_group_absorption_accepts_valid_python_merge(self):
+        self.python_absorption(grouped=True, valid=True)
+
     def test_fresh_four_slice_group_verifies_terminal_once_within_linear_budget(self):
         slices = [dict(spec(sid), verify_cmd=f"test -f src/{sid}.txt")
                   for sid in ("one", "two", "three", "four")]

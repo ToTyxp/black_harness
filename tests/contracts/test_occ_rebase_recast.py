@@ -228,6 +228,59 @@ class OccRecastExam(OccTestBase):
         retry = engine.run_slice(self.repo, "batch", "one", rebase_target=True, auto_stage=True)
         self.assertTrue(retry["staged"], retry)
 
+    def test_python_replay_checks_clean_hunks_before_dispatch_and_preserves_source(self):
+        path, conflict = "src/function.py", "src/choice.py"
+        base = "def f(left,\n    # separate hunks\n    right):\n    pass\n"
+        (self.repo / path).write_text(base)
+        (self.repo / conflict).write_text("choice = 0\n")
+        (self.repo / "src/untouched.py").write_text("def broken\n")
+        commit_paths(self.repo, "Python inputs", "src")
+        for name in ("clean", "mixed"):
+            with self.subTest(name=name):
+                edits = [BatchEdit("edit", path, "left", "shared"),
+                         BatchEdit("create", "src/copied.py", new="copied = True\n")]
+                if name == "mixed":
+                    edits.append(BatchEdit("edit", conflict, "0", "1"))
+                worker = Mock(side_effect=[
+                    TurnResult(True, 0, worker_state="completed", edits=tuple(edits)),
+                    TurnResult(True, 0, worker_state="completed", edits=(BatchEdit("edit", conflict, "2", "3"),)),
+                ])
+                engine = WorktreeOccEngine(worker)
+                engine.branch_configure(self.repo, name, BranchContract(max_attempts=2))
+                run = engine.batch_init(self.repo, branch=name, run_id=name, slices=[dict(
+                    slice_id="one", intent="Rename argument", verify_cmd=DEFAULT_VERIFY_CMD,
+                    scope=dict(allowed=["src/**"]))])["run"]
+                first = self.run_and_stage(engine, "one", run_id=name)
+                child = Path(run["child_wt"])
+                (child / path).write_text(base.replace("right", "shared"))
+                if name == "mixed":
+                    (child / conflict).write_text("choice = 2\n")
+                commit_paths(child, "Concurrent argument rename", "src")
+                target = _git.head(child)
+                before = self.repo_state.run(name)["slices"]["one"]
+                with self.assertRaises(BbxError) as failed:
+                    engine.run_slice(self.repo, name, "one", rebase_target=True, auto_stage=True)
+                self.assertEqual(failed.exception.code, "INVALID_EDITS")
+                self.assertIn("function.py", str(failed.exception))
+                self.assertEqual(self.repo_state.run(name)["slices"]["one"], before)
+                self.assertEqual(_git.head(child), target)
+                for ref in (first["staged_ref"], _git.imported_ref(name, "one")):
+                    self.assertEqual(_git.ref_oid(self.repo, ref), first["pinned_oid"])
+                worker.assert_called_once()
+                (child / path).write_text(base.replace("right", "other"))
+                commit_paths(child, "Use distinct argument", path)
+                expected = base.replace("left", "shared").replace("right", "other")
+                with patch.object(_candidate_tree, "check_python_syntax_batch",
+                                  wraps=_candidate_tree.check_python_syntax_batch) as check:
+                    retry = engine.run_slice(self.repo, name, "one", rebase_target=True, auto_stage=True)
+                self.assertTrue(retry["staged"], retry)
+                check.assert_any_call({path: expected.encode()})
+                engine.land_batch(self.repo, name)
+                self.assertEqual((child / path).read_text(), expected)
+                if name == "mixed":
+                    self.assertEqual((child / conflict).read_text(), "choice = 3\n")
+                self.assertEqual(worker.call_count, 2 if name == "mixed" else 1)
+
     def test_divergent_renames_of_one_source_reject_rebase_without_dispatch(self):
         (self.repo / "src/input").write_text("shared content\n")
         commit_paths(self.repo, "Input", "src/input")
