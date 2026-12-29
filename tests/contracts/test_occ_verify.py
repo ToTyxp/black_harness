@@ -1,6 +1,7 @@
 """Managed checkout retention and local gate cleanup."""
 
-from concurrent.futures import wait
+from concurrent.futures import ThreadPoolExecutor, wait
+import errno
 from io import BytesIO
 import os
 import signal
@@ -180,6 +181,138 @@ class CowExam(OccTestBase):
                     with self.assertRaises(ProcessLookupError):
                         os.killpg(pid, 0)
                 self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
+
+    def test_interruption_cleanup_error_matrix(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            for phase in (signal.SIGTERM, signal.SIGKILL):
+                for position in (0, 1):
+                    for failure in (PermissionError, OSError, ProcessLookupError, None):
+                        with self.subTest(sig=sig, phase=phase, position=position, failure=failure):
+                            self._check_interrupted_batch(sig, phase, position, failure)
+
+    def _check_interrupted_batch(self, sig, phase, position, failure):
+        previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        groups = _verify._ProcessGroups()
+        ready = Barrier(3, timeout=15)
+        release = Event()
+        workers = {}
+        broadcasts = []
+        shutdown_calls = []
+        pids = {"a": 101, "b": 202}
+        errors = {PermissionError: errno.EPERM, OSError: errno.EIO, ProcessLookupError: errno.ESRCH}
+
+        def check(template, oid, cmd, registry, template_ms):
+            pid = pids[cmd]
+            registry.register(pid)
+            workers[pid] = current_thread()
+            ready.wait()
+            release.wait(15)
+            registry.finish(pid)
+
+        def interrupt(pending, **kwargs):
+            ready.wait()
+            self.assertEqual(groups.active, set(pids.values()))
+            self.assertIsNot(signal.getsignal(sig), previous[sig])
+            signal.raise_signal(sig)
+            return set(), pending
+
+        def send(pid, sent):
+            index = sum(s == sent for _, s in broadcasts)
+            broadcasts.append((pid, sent))
+            if sent == phase and index == position and failure is not None:
+                raise failure(errors[failure], "injected group failure")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            shutdown = pool.shutdown
+
+            def join(*args, **kwargs):
+                shutdown_calls.append((args, kwargs, list(broadcasts)))
+                release.set()
+                shutdown(*args, **kwargs)
+
+            noisy = failure in (PermissionError, OSError)
+            capture = self.assertLogs if noisy else self.assertNoLogs
+            expected = SystemExit if sig == signal.SIGTERM else KeyboardInterrupt
+            with patch.object(_verify, "_checkout"), \
+                    patch.object(_verify, "_ProcessGroups", return_value=groups), \
+                    patch.object(_verify, "ThreadPoolExecutor", return_value=pool), \
+                    patch.object(pool, "shutdown", new=join), \
+                    patch.object(_verify, "_private_check", new=check), \
+                    patch.object(_verify, "wait", new=interrupt), \
+                    patch.object(os, "killpg", new=send), capture(level="WARNING") as logs:
+                try:
+                    with self.assertRaises(expected) as caught:
+                        _verify.verify_many(self.repo, self.base, list(pids), max_parallel=2)
+                    if sig == signal.SIGTERM:
+                        self.assertEqual(caught.exception.code, 143)
+                    self.assertTrue(groups.stopped)
+                    self.assertFalse(groups.active)
+                    self.assertEqual(set(workers), set(pids.values()))
+                    self.assertFalse(any(thread.is_alive() for thread in workers.values()))
+                    self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
+                    order = [pid for pid, sent in broadcasts if sent == signal.SIGTERM]
+                    self.assertCountEqual(order, pids.values())
+                    sequence = [(pid, sent) for sent in (signal.SIGTERM, signal.SIGKILL) for pid in order]
+                    self.assertEqual(broadcasts, sequence)
+                    self.assertEqual(shutdown_calls, [((), {"wait": True, "cancel_futures": True}, sequence)])
+                    if noisy:
+                        self.assertEqual(len(logs.output), 1)
+                        for evidence in (str(order[position]), phase.name, "injected group failure"):
+                            self.assertIn(evidence, logs.output[0])
+                finally:
+                    # Drain even a broken implementation before removing the signal mocks.
+                    release.set()
+                    shutdown(wait=True, cancel_futures=True)
+                    for sent, handler in previous.items():
+                        signal.signal(sent, handler)
+
+    def test_finish_and_late_registration_record_each_cleanup_failure(self):
+        groups = _verify._ProcessGroups()
+        broadcasts = []
+
+        def denied(pid, sig):
+            broadcasts.append((pid, sig))
+            raise PermissionError(errno.EPERM, "group denied")
+
+        with patch.object(os, "killpg", new=denied), self.assertLogs(level="WARNING") as logs:
+            groups.register(101)
+            groups.finish(101)
+            self.assertFalse(groups.active)
+            groups.cancel()
+            groups.register(202)
+            groups.finish(202)
+            self.assertFalse(groups.active)
+        self.assertEqual(broadcasts, [(101, signal.SIGKILL), (202, signal.SIGTERM), (202, signal.SIGKILL)])
+        self.assertEqual(len(logs.output), len(broadcasts))
+        for message, (pid, sig) in zip(logs.output, broadcasts):
+            for evidence in (str(pid), sig.name, "group denied"):
+                self.assertIn(evidence, message)
+
+    def test_interrupt_survives_cancel_and_shutdown_exceptions(self):
+        for sig, expected in ((signal.SIGTERM, SystemExit), (signal.SIGINT, KeyboardInterrupt)):
+            with self.subTest(sig=sig):
+                previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+
+                def interrupt(pending, **kwargs):
+                    signal.raise_signal(sig)
+                    return set(), pending
+
+                with patch.object(_verify, "_checkout"), patch.object(_verify, "wait", new=interrupt), \
+                        patch.object(_verify._ProcessGroups, "cancel", side_effect=OSError("cancel")) as cancel, \
+                        patch.object(_verify, "ThreadPoolExecutor") as executor:
+                    pool = executor.return_value
+                    pool.shutdown.side_effect = OSError("shutdown")
+                    try:
+                        with self.assertRaises(expected) as caught:
+                            _verify.verify_many(self.repo, self.base, ["a", "b"], max_parallel=2)
+                        if sig == signal.SIGTERM:
+                            self.assertEqual(caught.exception.code, 143)
+                        cancel.assert_called_once_with()
+                        pool.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+                        self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
+                    finally:
+                        for sent, handler in previous.items():
+                            signal.signal(sent, handler)
 
     def test_changed_gate_evidence_has_one_preview(self):
         for change in ("echo change >base.txt", "git rm --cached base.txt",

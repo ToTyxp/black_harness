@@ -91,6 +91,15 @@ def _checkout(repo, oid, target):
             raise ValueError(f"Verification symlink escapes the checkout: {link.relative_to(target)}")
 
 
+def _cleanup_group(pid, sig):
+    try:
+        _signal_group(pid, sig)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        logging.warning("Verification group %s cleanup failed for %s: %s", pid, sig.name, exc)
+
+
 class _ProcessGroups:
     """Own the live sessions of one batch, including launches racing cancellation."""
 
@@ -102,24 +111,26 @@ class _ProcessGroups:
     def register(self, pid):
         with self.lock:
             if self.stopped:
-                _signal_group(pid, signal.SIGTERM)
-                _signal_group(pid, signal.SIGKILL)
+                _cleanup_group(pid, signal.SIGTERM)
+                _cleanup_group(pid, signal.SIGKILL)
             else:
                 self.active.add(pid)
 
     def finish(self, pid):
         with self.lock:
             if pid in self.active:
-                _signal_group(pid, signal.SIGKILL)
                 self.active.remove(pid)
+                _cleanup_group(pid, signal.SIGKILL)
 
     def cancel(self):
         with self.lock:
             self.stopped = True
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                for pid in self.active:
-                    _signal_group(pid, sig)
-            self.active.clear()
+            try:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    for pid in self.active:
+                        _cleanup_group(pid, sig)
+            finally:
+                self.active.clear()
 
 
 _batch_groups = ContextVar("verification_groups", default=None)
@@ -317,6 +328,7 @@ def _parallel_checks(template, oid, commands, workers, template_ms):
         if interrupted is None:
             interrupted = signum
 
+    results = None
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bbx-verify")
     try:
         if current_thread() is main_thread():
@@ -334,23 +346,25 @@ def _parallel_checks(template, oid, commands, workers, template_ms):
             for future in done:
                 future.result()
         if interrupted is None:
-            return {cmd: future.result() for cmd, future in futures.items()}
-    except BaseException:
-        groups.cancel()
-        raise
+            results = {cmd: future.result() for cmd, future in futures.items()}
     finally:
         try:
-            if interrupted is not None:
-                groups.cancel()
-            pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                if results is None or interrupted is not None:
+                    groups.cancel()
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
         finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
-        # Include signals delivered during the last result collection or shutdown.
-        if interrupted == signal.SIGTERM:
-            raise SystemExit(128 + interrupted)
-        if interrupted == signal.SIGINT:
-            raise KeyboardInterrupt
+            try:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+            finally:
+                # The first recorded interrupt takes precedence over cleanup failures.
+                if interrupted == signal.SIGTERM:
+                    raise SystemExit(128 + interrupted)
+                if interrupted == signal.SIGINT:
+                    raise KeyboardInterrupt
+    return results
 
 
 def verify_many(repo, oid, commands, *, max_parallel=None):
