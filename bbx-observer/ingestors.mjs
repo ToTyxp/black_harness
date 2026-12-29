@@ -194,7 +194,8 @@ export async function ingestOcc({ primary, root }, cache = new ByteBudgetLru(OCC
   const rawCounts = { files: 0, instances: 0, reviews: 0, merges: 0, history_files: 0, history_reviews: 0,
     runs: 0, slice_rounds: 0, started_attempts: 0, delegations: 0, leases: 0 };
   const corrupt = { branches: 0, merges: 0, runs: 0, delegations: 0, leases: 0 };
-  const result = { facts, rawCounts, corrupt, leases };
+  const invalidParents = [], legacyReceipts = [];
+  const result = { facts, rawCounts, corrupt, leases, invalidParents, legacyReceipts };
   if (root === null) return result;
   check(localPath(primary) && localPath(root));
   const damaged = new Set(), inodes = new Set();
@@ -241,6 +242,16 @@ export async function ingestOcc({ primary, root }, cache = new ByteBudgetLru(OCC
   rawCounts.history_files = histories.size;
   rawCounts.files += histories.size;
   await scan('merges', 'merges', async (row, source, updated, name) => {
+    // Receipts predating verified_sha can date a status row, but cannot authenticate
+    // a history, establish a checkout alias or authorize any trajectory or report.
+    if (!Object.hasOwn(row, 'verified_sha')) {
+      const merged_at = row.merged_at ?? updated;
+      check(identifier(row.instance_id) && branch(row.target_ref) && timestamp(merged_at));
+      check(Array.isArray(row.run_ids) && row.run_ids.every(identifier));
+      legacyReceipts.push({ instance_ref: row.instance_id, target_ref: row.target_ref,
+        merged_at, run_ids: row.run_ids, reviews: [] });
+      return;
+    }
     const historyName = name.slice(0, -5) + '.history';
     let history = null, reviews = 0;
     if (histories.delete(historyName)) {
@@ -274,6 +285,13 @@ export async function ingestOcc({ primary, root }, cache = new ByteBudgetLru(OCC
     }
   });
   await scan('delegations', 'delegations', (row, source, updated) => {
+    if (row.parent_branch != null && !branch(row.parent_branch)) {
+      // Keep diagnostic state without introducing a parent edge or a read grant.
+      const projected = ObserverDelegation(delegation({ ...row, parent_branch: null }, updated));
+      invalidParents.push({ ...projected, child_instance_id: identifier(row.child_instance_id) ?? null });
+      corrupt.delegations++;
+      return;
+    }
     const payload = delegation(row, updated);
     emit('occ_delegation', source, payload, payload.created_at);
     rawCounts.delegations++;

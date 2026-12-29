@@ -2,9 +2,10 @@ import { basename, join } from 'node:path';
 import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
   DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
 import { QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount, rate,
-  signedInt, ObserverBranch, ObserverRun, ObserverReadTurn, projectObserverStatus } from './projection.mjs';
+  signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
+  projectObserverStatus } from './projection.mjs';
 import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, names, probePid,
-  readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
+  publishedHeads, readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
 import { ingestLedger, ingestOcc } from './ingestors.mjs';
 import { correlateFacts } from './correlator.mjs';
 import { reduceTraceGraphs } from './reducer.mjs';
@@ -213,7 +214,7 @@ async function build(repo, now, options = {}) {
     orphan_facts: linked.orphan_facts, corrupt, timing_ms };
   mark('reduce');
   timing_ms.total = last - start;
-  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy };
+  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy, checkout };
 }
 
 // Keep source evidence local to the verifier. It is never part of the HTTP snapshot.
@@ -364,7 +365,7 @@ function phases(branch, runs, children, row) {
   return rows;
 }
 
-function statusView({ snapshot, linked, occ, local, checkouts, workspaces }) {
+function statusView({ snapshot, linked, occ, local, checkouts, workspaces }, heads) {
   const { corrupt } = snapshot;
   const status = { checkout_paths: checkouts, branches: [], merges: [], runs: [], leases: [...occ.leases],
     delegations: [], events: [], read_turns: [], corrupt_branches: corrupt.branches, corrupt_merges: corrupt.merges,
@@ -390,7 +391,14 @@ function statusView({ snapshot, linked, occ, local, checkouts, workspaces }) {
   const versions = new Map();
   for (const row of linked.instances.values()) {
     const id = row.instance_id;
-    const source = row.facts.map(key => byId.get(key)).find(f => f.kind === 'occ_instance')?.payload;
+    const instance = row.facts.map(key => byId.get(key)).find(f => f.kind === 'occ_instance');
+    const source = instance?.payload;
+    if (!row.merge && instance?.source.startsWith('instances/') && heads && !heads.has(row.target_ref)) continue;
+    if (!row.merge && instance?.source.includes('delegation_branches/') && occ.invalidParents.some(d =>
+      d.child_instance_id === id && d.child_branch === short(row.target_ref))) {
+      status.corrupt_branches++;
+      continue;
+    }
     const history = row.merge?.history;
     const reviews = row.reviews.map(r => ({ ...r, detail_id: id }));
     const delegation = linked.delegations.find(d => d.child === row);
@@ -402,14 +410,34 @@ function statusView({ snapshot, linked, occ, local, checkouts, workspaces }) {
       parent_branch: delegation?.parent_branch ?? null, delegation_id: delegation?.delegation_id ??
         source?.contract?.delegation_id ?? history?.delegation_id ?? null,
       merged_children: (source?.merged_children ?? []).map(child => child?.child_ref),
-      agy_lead_session_id: lead?.[0] ?? null, reviews });
+      ...(lead ? { agy_lead_session_id: lead[0] } : {}), reviews });
     if (branch) status.branches.push(branch);
     else status.corrupt_branches++;
     versions.set(id, source?.contract_version);
-    if (row.merge) status.merges.push({ ...row.merge, ...history, reviews, instance_ref: id,
-      parent_instance_ref: row.parent_instance_id ?? null });
+    if (row.merge) {
+      // The receipt owns publication fields. Only the history schema may supplement them.
+      const merge = ObserverMerge({ ...row.merge, ...(history ? mergeHistoryFields(history) : {}),
+        reviews: branch?.reviews ?? reviews, instance_ref: id, merged_at: row.merged_at,
+        parent_instance_ref: row.parent_instance_id ?? null, run_ids: row.merge.run_ids ?? [] });
+      if (merge) status.merges.push(merge);
+      else status.corrupt_merges++;
+    }
   }
-  for (const d of linked.delegations) {
+  for (const receipt of occ.legacyReceipts) {
+    const merge = ObserverMerge(receipt);
+    if (!merge) {
+      status.corrupt_merges++;
+      continue;
+    }
+    status.merges.push(merge);
+    if (linked.instances.has(receipt.instance_ref)) continue;
+    const branch = ObserverBranch({ branch: short(receipt.target_ref), instance_ref: receipt.instance_ref,
+      coordinator: 'agy', created_at: null, merged_at: receipt.merged_at, base_ref: 'refs/heads/main',
+      child_wt: childPath(workspaces[0], receipt.target_ref), merged_children: [], reviews: [] });
+    if (branch) status.branches.push(branch);
+    else status.corrupt_branches++;
+  }
+  for (const d of [...linked.delegations, ...occ.invalidParents]) {
     const leases = status.leases.filter(l => l.instance_id === d.child_instance_id ||
       linked.runs.get(l.run_id)?.instance_id === d.child_instance_id);
     status.delegations.push({ ...d, child_instance_ref: d.child_instance_id, parent_instance_ref: d.parent_instance_id,
@@ -426,14 +454,21 @@ function statusView({ snapshot, linked, occ, local, checkouts, workspaces }) {
     const children = status.branches.filter(child => short(child.base_ref) === branch.branch &&
       (!branch.created_at || Date.parse(child.created_at) >= Date.parse(branch.created_at)) &&
       (!branch.merged_at || Date.parse(child.created_at) <= Date.parse(branch.merged_at)));
-    branch.phases = phases(branch, runs, children, { reviews: linked.instances.get(branch.instance_ref).reviews,
+    branch.phases = phases(branch, runs, children, { reviews: linked.instances.get(branch.instance_ref)?.reviews ?? [],
       contract_version: versions.get(branch.instance_ref) });
   }
-  return projectObserverStatus(status);
+  const projected = projectObserverStatus(status);
+  return { ...projected, branches: projected.branches.map(branch => {
+    if (branch.agy_lead_session_id != null) return branch;
+    const { agy_lead_session_id, ...unbound } = branch;
+    return unbound;
+  }) };
 }
 
 export async function readStatus(repo, now = Date.now(), journal) {
-  return statusView(await build(repo, now, { journal }));
+  const state = await build(repo, now, { journal });
+  const heads = state.checkout.root ? await publishedHeads(state.checkout.common) : null;
+  return statusView(state, heads);
 }
 
 function boundedTail(text) {

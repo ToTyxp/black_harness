@@ -59,9 +59,10 @@ export const pathKey = path => systemPath(path).normalize('NFD').toLowerCase();
 export async function inspect(path) {
   if (typeof path !== 'string' || path.includes('\0') || resolve(path) !== path) throw unsafe();
   const expected = systemPath(path);
-  const info = await lstat(expected);
+  // Darwin's /tmp and /var aliases affect the expected real path only.
+  const info = await lstat(path);
   if (info.isSymbolicLink() || info.uid !== process.getuid()) throw unsafe();
-  const canonical = await realpath(expected);
+  const canonical = await realpath(path);
   if (canonical !== expected) {
     if (process.platform !== 'darwin' || pathKey(canonical) !== pathKey(expected)) throw unsafe();
     for (let dir = dirname(expected); dir !== '/'; dir = dirname(dir)) {
@@ -171,6 +172,38 @@ async function registration(entry) {
   const repo = await directory(dirname(marker));
   if (await directory(resolve(repo, await pointer(marker, 'gitdir: '))) !== gitdir) throw invalid();
   return { common, repo };
+}
+
+// A present but empty heads directory is evidence that no loose branches remain.
+export async function publishedHeads(common) {
+  const heads = new Set();
+  let available = false;
+  async function collect(prefix) {
+    for (const name of await names(join(common, prefix))) {
+      const ref = prefix + '/' + name;
+      const info = await inspect(join(common, ref));
+      if (info.isDirectory()) await collect(ref);
+      else if (info.isFile() && info.nlink === 1) heads.add(ref);
+    }
+  }
+  try {
+    await directory(join(common, 'refs/heads'));
+    available = true;
+    await collect('refs/heads');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  try {
+    const { bytes } = await read(join(common, 'packed-refs'));
+    available = true;
+    for (const line of decoder.decode(bytes).split(/\r?\n/)) {
+      const match = /^(?:[0-9a-f]{40}|[0-9a-f]{64}) (refs\/heads\/\S+)$/.exec(line);
+      if (match) heads.add(match[1]);
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return available ? heads : null;
 }
 
 export async function resolveRepository(path) {
