@@ -17,7 +17,33 @@ from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
 from contracts.ports.ledger_contract import FactEventInput
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA
 from contracts.ports.worktree_contract import WorktreeOccPort
-from scripts.checks.check_mcp_schemas import check_tool_schemas
+from scripts.checks.check_mcp_schemas import Finding, check_tool_schemas
+
+
+class RegexSchemaTests(unittest.TestCase):
+    def test_regex_compilation_findings_are_field_specific(self):
+        for pattern in ("[", "a{999999999999999999999}", "a{1,3}"):
+            with self.subTest(pattern=pattern):
+                schema = {
+                    "type": "object",
+                    "properties": {"value": {"type": "string", "pattern": pattern}},
+                    "patternProperties": {pattern: {"type": "string"}},
+                }
+                findings = check_tool_schemas([
+                    {"name": "sample", "description": "Regex sample", "inputSchema": schema},
+                ])
+                if pattern == "a{1,3}":
+                    self.assertEqual(findings, [])
+                    continue
+                self.assertCountEqual([finding.location for finding in findings], [
+                    "sample.inputSchema.properties.value.pattern",
+                    f"sample.inputSchema.patternProperties[{pattern!r}]",
+                ])
+                for finding in findings:
+                    self.assertIsInstance(finding, Finding)
+                    self.assertIn("invalid regular expression", finding.reason)
+                    self.assertIn(f"pattern={pattern!r}", finding.reason)
+                    self.assertTrue(finding.fix)
 
 
 class SliceSchemaTests(unittest.TestCase):

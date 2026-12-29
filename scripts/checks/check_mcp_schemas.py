@@ -50,7 +50,7 @@ def check_regex_compatibility(pattern: str) -> list[str]:
     issues: list[str] = []
     try:
         re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError) as exc:
         issues.append(f"invalid regular expression ({exc})")
         return issues
 
