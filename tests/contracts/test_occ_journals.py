@@ -12,7 +12,7 @@ from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc as jj
 from boxes.worktree_occ._state import read_json, write_json
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT, BranchContract
 from tests._support.lease import LeaseKernelBase, spec
-from tests.contracts._occ_test_base import OccTestBase, DEFAULT_VERIFY_CMD
+from tests.contracts._occ_test_base import OccTestBase, DEFAULT_VERIFY_CMD, command
 from vocab import BbxError
 
 
@@ -213,6 +213,26 @@ class ArchivedLeaseExam(LeaseKernelBase):
         self.assertEqual(status["total_runs"], 2002 + STATUS_RUNS_LIMIT)
         self.assertEqual(len(status["runs"]), STATUS_RUNS_LIMIT)
         self.assertEqual(status["runs"][0]["run_id"], receipt.run_id)
+
+    def test_gc_reserves_missing_active_deputy_but_releases_aborted_deputy(self):
+        for deputy in ("active", "aborted"):
+            opened = self.engine.open_delegation(self.repo, branch="delivery", deputy_id=deputy, goal="API",
+                                                 gate=DEFAULT_VERIFY_CMD, allow=[f"{deputy}/**"])
+            branch = opened["child_branch"]
+            if deputy == "aborted":
+                self.engine.abort_delegation(self.repo, branch=branch)
+            command(self.repo, "worktree", "remove", str(opened["child_wt"]))
+            command(self.repo, "branch", "-m", branch, f"feat/renamed-{deputy}")
+        active = _records.child_ref("delivery--dep-active")
+        aborted = _records.child_ref("delivery--dep-aborted")
+        for apply in (False, True):
+            result = self.engine.gc(self.repo, apply=apply)
+            candidates = {row["target_ref"]: row["reclaimable"] for row in result["branches"]}
+            self.assertFalse(candidates[active])
+            self.assertTrue(candidates[aborted])
+            self.assertEqual(result["removed_branches"], [aborted] if apply else [])
+            self.assertEqual(_records.lookup(self.repo_state, active).state, "ACTIVE")
+            self.assertEqual(_records.instance_path(self.repo_state, aborted).exists(), not apply)
 
     def test_gc_moves_delegation_only_after_both_merges(self):
         opened = self.engine.open_delegation(self.repo, branch="delivery", deputy_id="api", goal="API",
