@@ -29,7 +29,7 @@
 | --- | --- |
 | `coordinator` | 只读切片，`--out` 同受限制。唤起 `bbx-squad-lead` 须带合法锁头。 |
 | `locked` | 队长受仓库、分支和保护范围约束。副队长另匹配父支、委派 ID、代次和 `ACTIVE` 状态，禁再委派、合并和送审。 |
-| `subagent` | 无锁子会话可读写常规文件，禁写切片或唤起编排代理，仅开放 `help`、`status` 与独占的 `consult`（仓库与提示词只读）。 |
+| `subagent` | 无锁 AGY 子代理可读写常规文件，禁写切片或唤起编排代理，仅开放 `help`、`status` 与独占的 `consult`（仓库与提示词只读）。 |
 | `untrusted` | 坏锁、异常会话或身份不可证时禁止写入与执行。 |
 
 - [确认清单](../../boxes/conductor/rules/WORKFLOWS.md)规定 `merge-main` 需 `force_ask`，`update-spec` 需 `ask`；嵌套 Shell 超 `limits.nested_shell_max_depth` 须确认，确认不扩权。

@@ -439,6 +439,12 @@ class ConductorTests(unittest.TestCase):
                     self.assertNotRegex(guide, r"工兵槽软上限|总回合槽位")
                 self.assertRegex(guide, r"每条目标分支只设一名 (?:`bbx_wait`|bbx wait) 吸纳者")
 
+    def test_scout_reads_only_caller_listed_absolute_paths(self):
+        scout = self._read("agents/bbx-scout.md").split("---", 2)[2]
+        self.assertIn("`read_file` 仅读取调用方明确列出的绝对路径。", scout)
+        self.assertIn("对未列出的引用只报告、不读取", scout)
+        self.assertNotIn("或已读文件内经绝对基路径拼接确认的路径", scout)
+
     def test_branch_review_schema_is_strict(self):
         schema = loads_strict(self._read(f"prompts/{REVIEW_SCHEMA}"))
         review_fields = {"verdict": "string", "intent_aligned": "boolean", "problem_summary": "string",
