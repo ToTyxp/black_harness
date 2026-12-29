@@ -94,13 +94,15 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None,
                              validate_output=None, gate_only_refresh: bool = False,
                              frozen_objective_reviewed: bool = False, plan_sha256: str | None = None,
-                             prior_reviewed_sha: str | None = None, review_mode: str | None = None):
+                             prior_reviewed_sha: str | None = None, review_mode: str | None = None,
+                             preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
         repo, state = self._repository(repo)
         return _review.commit_branch_review(repo, state, review, report, out=out, agy_session_dir=agy_session_dir,
                                              validate_output=validate_output, gate_only_refresh=gate_only_refresh,
                                              frozen_objective_reviewed=frozen_objective_reviewed,
                                              plan_sha256=plan_sha256, prior_reviewed_sha=prior_reviewed_sha,
-                                             review_mode=review_mode)
+                                             review_mode=review_mode, preflight_gate_ms=preflight_gate_ms,
+                                             review_llm_ms=review_llm_ms)
 
     def batch_init(self, repo: Path, *, branch: str, goal: str = "", slices, run_id=None):
         repo, state = self._repository(repo)

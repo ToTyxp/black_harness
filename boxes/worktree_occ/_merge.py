@@ -15,7 +15,7 @@ from vocab import MERGES_SUBDIR, HEADS_PREFIX, BbxError, parse_commit_oid, parse
 from . import _delegations, _git as g, _lease_state as leases, _records, _verify
 from ._candidate_tree import check_changed_links
 from ._snapshots import (
-    _clean_child_checkout, _instance_history, _read_merge, child_path, load_branch_snapshot,
+    _clean_child_checkout, _instance_history, _read_merge, _review_interval, child_path, load_branch_snapshot,
     merge_receipts, qualified_merge_key, read_pins, registered_child, save_branch_snapshot,
 )
 from ._journals import (
@@ -442,8 +442,7 @@ def _merge_into(repo, state, target, dest_ref, verified, runs, *, paths, cleanup
         for review in snapshot.reviews:
             row = asdict(review)
             if review.out_path in review_times:
-                interval = review_times[review.out_path]
-                row.update(started_at=interval["started_at"], ended_at=interval["ended_at"])
+                row.update(_review_interval(review_times[review.out_path]))
             history["reviews"].append(row)
     if delegation:
         record.update(delegation_id=delegation.delegation_id, delegation_generation=delegation.generation,

@@ -247,7 +247,17 @@ def _instance_history(state, snapshot, *, replaces=None):
     return {"created_at": _records.utc_now()}
 
 
-def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None, replaces=None):
+def _review_interval(values: Mapping[str, object]) -> dict[str, object]:
+    interval = {"started_at": values["started_at"], "ended_at": values["ended_at"]}
+    for key in ("preflight_gate_ms", "review_llm_ms"):
+        value = values.get(key)
+        if type(value) is int and value >= 0:
+            interval[key] = value
+    return interval
+
+
+def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=None, replaces=None,
+                         preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
     record = asdict(snapshot)
     record["contract"] = stored_contract(snapshot.contract)
     gate_sha = record.pop("gate_verified_sha")
@@ -259,9 +269,10 @@ def save_branch_snapshot(state, snapshot, *, review_started_at=None, ended_at=No
     # Keep the fixed snapshot and review row shapes readable across rollback.
     times = _instance_history(state, snapshot, replaces=replaces)
     if review_started_at is not None:
-        times.setdefault("review_times", {})[snapshot.reviews[-1].out_path] = {
+        times.setdefault("review_times", {})[snapshot.reviews[-1].out_path] = _review_interval({
             "started_at": review_started_at, "ended_at": _records.utc_now(),
-        }
+            "preflight_gate_ms": preflight_gate_ms, "review_llm_ms": review_llm_ms,
+        })
     if ended_at is not None:
         times["ended_at"] = ended_at
     record["gate_evidence"].update(times, instance_id=snapshot.instance_id,

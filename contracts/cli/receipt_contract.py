@@ -79,6 +79,7 @@ def _incomplete(data: dict[str, Any], *, body: str = "") -> bytes:
     committed = data.get("ok") is True and any(data.get(key) for key in _COMMIT_FIELDS)
     failure = {"ok": committed, "truncated": True, "evidence_incomplete": True}
     for key in (*_COMMIT_FIELDS, "verdict", "intent_aligned", "reviewed_sha", "instance_id", "round",
+                "preflight_gate_ms", "review_llm_ms",
                 "out_path", "out", "reason", "code", "exit_code", "partial_out", "session_id",
                 "partial_output_bytes", "idle_for_sec", "preflight_event_id", "request_id", "run_id",
                 "omitted_fields"):

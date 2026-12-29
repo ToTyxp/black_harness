@@ -91,7 +91,8 @@ class ReceiptTests(unittest.TestCase):
     def test_blocking_reviews_keep_identity_and_archive_evidence(self):
         for verdict, aligned in (("ISSUES_FOUND", True), ("PASS", False)):
             controls = dict(verdict=verdict, intent_aligned=aligned, reviewed_sha="a" * 40, instance_id="i",
-                            round=2, out_path="/archive", out="/copy", reason="BLOCKED", code="REVIEW")
+                            round=2, out_path="/archive", out="/copy", reason="BLOCKED", code="REVIEW",
+                            preflight_gate_ms=37, review_llm_ms=0)
             for large in ("findings", "future_control"):
                 receipt = self.mcp({"ok": True, **controls, large: ["x" * MCP_OUTPUT_LIMIT_BYTES]})
                 self.assertFalse(receipt["ok"])

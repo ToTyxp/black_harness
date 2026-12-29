@@ -563,6 +563,52 @@ class OccBranchReviewRefreshExam(OccTestBase):
             self.assertTrue(review.zero_overlap_sync_proven)
             self.assertFalse(review.reviews[-1].frozen_objective_reviewed)
 
+    def test_review_timings_stay_in_intervals_and_follow_each_archive_into_history(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        self.init(engine, "one")
+        self.run_and_stage(engine, "one")
+        verified = engine.land_batch(self.repo, "batch")["landed_oid"]
+        report = {"verdict": "ISSUES_FOUND", "intent_aligned": True}
+        cases = (
+            ({"preflight_gate_ms": True, "review_llm_ms": -1}, {}),
+            ({"preflight_gate_ms": 2.5, "review_llm_ms": 0}, {"review_llm_ms": 0}),
+            ({"preflight_gate_ms": 17, "review_llm_ms": 83}, {"preflight_gate_ms": 17, "review_llm_ms": 83}),
+        )
+        expected = {}
+        for supplied, durations in cases:
+            with engine.open_branch_review(self.repo, "delivery") as review:
+                self.assertEqual(review.head_sha, verified)
+                record = engine.commit_branch_review(self.repo, review, report, **supplied)
+                expected[record.out_path] = {"started_at": review.started_at, **durations}
+                self.assertEqual(json.loads(Path(record.out_path).read_bytes()), report)
+
+        self.approve_delivery(engine)
+        path = _snapshots._instance_path(self.repo_state, review.target_ref)
+        data = json.loads(path.read_bytes())
+        self.assertNotIn("review_evidence", data)
+        intervals = data["gate_evidence"]["review_times"]
+        approval = data["reviews"][-1]
+        self.assertEqual((approval["reviewed_sha"], approval["verdict"]), (verified, "PASS"))
+        self.assertNotIn(approval["out_path"], expected)
+        expected[approval["out_path"]] = {"started_at": intervals[approval["out_path"]]["started_at"]}
+        self.assertEqual(intervals.keys(), expected.keys())
+        for row in data["reviews"]:
+            self.assertTrue({"preflight_gate_ms", "review_llm_ms"}.isdisjoint(row))
+            out = row["out_path"]
+            self.assertTrue(intervals[out]["ended_at"])
+            expected[out]["ended_at"] = intervals[out]["ended_at"]
+            self.assertEqual(intervals[out], expected[out])
+
+        # Persisted timing evidence is independently checked when publishing history.
+        intervals[data["reviews"][0]["out_path"]].update(preflight_gate_ms=-1, review_llm_ms=False)
+        write_json(path, data)
+        receipt = engine.merge_main(self.repo, "delivery", verified, cleanup=True)
+        history = json.loads(Path(receipt.merge_record).with_suffix(".history").read_bytes())
+        self.assertEqual([row["out_path"] for row in history["reviews"]], list(expected))
+        for row in history["reviews"]:
+            keys = ("started_at", "ended_at", "preflight_gate_ms", "review_llm_ms")
+            self.assertEqual({key: row[key] for key in keys if key in row}, expected[row["out_path"]])
+
     def test_inline_review_evidence_survives_snapshot_rewrite(self):
         _, _, first = self._reviewed_branch()
         state = self.repo_state

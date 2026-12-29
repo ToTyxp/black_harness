@@ -299,7 +299,8 @@ def _discard_review_staging(archive, *, committed):
 
 def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, validate_output,
                          gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None,
-                         prior_reviewed_sha=None, review_mode=None):
+                         prior_reviewed_sha=None, review_mode=None,
+                         preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
@@ -375,7 +376,8 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                 out.parent.mkdir(parents=True, exist_ok=True)
                 write_json(out, report)
             save_branch_snapshot(state, replace(snapshot, reviews=(*snapshot.reviews, record)),
-                                 review_started_at=review.started_at)
+                                 review_started_at=review.started_at, preflight_gate_ms=preflight_gate_ms,
+                                 review_llm_ms=review_llm_ms)
         except BaseException:
             # Keep the archive if replacing the snapshot succeeded before its directory sync failed.
             _discard_review_staging(archive, committed=load_branch_snapshot(state, review.target_ref) != snapshot)

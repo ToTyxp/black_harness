@@ -441,11 +441,11 @@ class WorktreeOccPort(Protocol):
         self, repo: Path, review: BranchReviewSnapshot, report: Mapping[str, Any], *,
         out: Optional[Path] = None, agy_session_dir: Optional[str] = None,
         validate_output: Optional[Callable[[Path, bool], None]] = None,
-        gate_only_refresh: bool = False,
-        frozen_objective_reviewed: bool = False,
+        gate_only_refresh: bool = False, frozen_objective_reviewed: bool = False,
         plan_sha256: Optional[str] = None,
         prior_reviewed_sha: Optional[CommitOid] = None,
         review_mode: Optional[str] = None,
+        preflight_gate_ms: Optional[int] = None, review_llm_ms: Optional[int] = None,
     ) -> BranchReviewRecord:
         """Archive against the pinned tips and history. Gate-only refreshes require an explicit review mode."""
         ...
