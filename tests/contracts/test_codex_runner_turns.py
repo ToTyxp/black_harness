@@ -85,7 +85,8 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RpcError, "Oversized"):
             await failed
         self.assertEqual(await sibling, {"ok": True})
-        self.turn.final = "answer"
+        answer = dict(id="answer", type="agentMessage", text="answer")
+        self.stdout.feed_data(encode(dict(method="item/completed", params=dict(self.params, item=answer))))
         await self.oversized(b'"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"s"}')
         await self.oversized(b'"method":"item/completed","params":{"threadId":"s","turnId":"t",'
                              b'"item":{"id":"cmd","type":"commandExecution","exitCode":0}}')
@@ -100,6 +101,78 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
         self.approve.assert_not_called()
         self.assertIn(("s", "t"), self.turn.route.completed)
         self.assertFalse(self.app.reader.done())
+
+    async def test_oversized_terminal_cannot_confirm_partial_deltas(self):
+        self.stdout.feed_data(encode(dict(method="item/agentMessage/delta", params=dict(self.params, delta="part"))))
+        await self.oversized(b'"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t",'
+                             b'"status":"completed","items":[{"type":"agentMessage","text":"whole"}]}}')
+        result = await asyncio.wait_for(self.turn.events(), 2)
+        self.assertNotEqual(result["status"], 0)
+        self.assertIn("Oversized", result["detail"])
+        self.assertEqual(result["final"], "part")
+        self.assertIn(("s", "t"), self.turn.route.completed)
+        self.assertFalse(self.app.reader.done())
+
+    async def test_oversized_child_start_routes_nested_spawn(self):
+        await self.oversized(b'"method":"thread/started","params":{"thread":{"id":"child",'
+                             b'"source":{"subAgent":{"thread_spawn":{"parent_thread_id":"s","depth":1}}}}}')
+        self.stdout.feed_data(encode(dict(method="turn/completed", params=dict(
+            threadId="s", turn=dict(id="t", status="completed")))))
+        result = await asyncio.wait_for(self.turn.events(), 2)
+        self.assertIs(self.app.routes["child"], self.turn.route)
+        self.assertEqual(result["metrics"]["subagent_spawns"], 1)
+
+    def projected(self, method, **params):
+        envelope = Envelope()
+        envelope.feed(encode(dict(method=method, params=dict(self.params, **params))).rstrip(b"\n"))
+        self.app.dispatch(envelope.finish())
+
+    async def test_projected_starts_exclude_progress_from_interrupted_output(self):
+        for key, meta in (("note", dict(phase="commentary")), ("side", dict(delivery="async"))):
+            self.projected("item/started", item=dict(id=key, type="agentMessage", **meta))
+            self.app.dispatch(dict(method="item/agentMessage/delta", params=dict(self.params, itemId=key, delta=key)))
+        self.app.dispatch(dict(method="item/agentMessage/delta", params=dict(self.params, delta="draft")))
+        self.projected("turn/completed", turn=dict(id="t", status="interrupted"))
+        result = await self.turn.events()
+        self.assertEqual((result["status"], result["final"]), (130, "draft"))
+
+    async def test_projected_progress_completions_preserve_confirmed_answer(self):
+        answer = dict(id="answer", type="agentMessage", text="done")
+        self.app.dispatch(dict(method="item/completed", params=dict(self.params, item=answer)))
+        for key, meta in (("note", dict(phase="commentary")), ("side", dict(delivery="async"))):
+            self.app.dispatch(dict(method="item/agentMessage/delta", params=dict(self.params, itemId=key, delta=key)))
+            self.projected("item/completed", item=dict(id=key, type="agentMessage", **meta))
+        self.projected("turn/completed", turn=dict(id="t", status="completed"))
+        result = await self.turn.events()
+        self.assertEqual((result["status"], result["final"]), (0, "done"))
+
+    async def test_projected_answer_completion_does_not_promote_partial_deltas(self):
+        self.app.dispatch(dict(method="item/agentMessage/delta", params=dict(self.params, delta="part")))
+        self.projected("item/completed", item=dict(id="i", type="agentMessage", text="whole"))
+        self.projected("turn/completed", turn=dict(id="t", status="completed"))
+        result = await self.turn.events()
+        self.assertNotEqual(result["status"], 0)
+        self.assertIn("Oversized", result["detail"])
+
+    async def test_async_item_does_not_start_foreground_timing(self):
+        usage = self.turn.usage
+        method = "item/agentMessage/delta"
+        with patch("boxes.codex_runner._turn_usage.time") as clock:
+            clock.monotonic.return_value = 10.0
+            usage.start_attempt()
+            side = dict(id="i", type="agentMessage", delivery="async")
+            self.turn._item_event("s", "item/started", dict(self.params, item=side), True, False)
+            self.turn._item_event("s", method, dict(self.params, delta="side"), True, False)
+            usage.update("s", {"last": {"outputTokens": 10}})
+            clock.monotonic.return_value = 10.25
+            metrics = usage.snapshot()
+            for key in ("ttft_ms", "decode_ms", "decode_tok_per_sec"):
+                self.assertIsNone(metrics[key])
+            self.turn._item_event("s", method, dict(self.params, itemId="front", delta="answer"), True, False)
+            clock.monotonic.return_value = 10.75
+            metrics = usage.snapshot()
+            self.assertEqual((metrics["ttft_ms"], metrics["decode_ms"], metrics["decode_tok_per_sec"]),
+                             (250, 500, 20))
 
     async def test_stream_timing_tracks_root_attempt_and_freezes_at_completion(self):
         usage = self.turn.usage
