@@ -22,6 +22,7 @@ from contracts.ports.worktree_contract import (
     CONSULT_ARCHIVE_DIR, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
 )
 from tests._support.fixtures import init_repo, ledger_rows
+from tests._support.lease import LeaseKernelBase, spec
 from tests._support.runtime import RuntimeTestBase
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 from vocab import BbxError
@@ -60,6 +61,32 @@ class ExecCancellationTests(LiveRunnerTestBase):
         self.assertEqual(receipt["partial_output_bytes"], 5)
         self.assertGreaterEqual(receipt["idle_for_sec"], 0)
         self.assertEqual(out.read_text(), "previous")
+
+
+class CampHandoffTests(LeaseKernelBase):
+    def test_invalid_pid_preserves_ticket_for_valid_handoff(self):
+        receipt = self.submit("handoff", spec("one"))
+        ticket, = receipt.tickets
+        before = self.engine.status(self.repo, receipt.run_id)["run"]
+        for pid in (True, 0, -1, 2**31, 10**400):
+            with self.subTest(pid=pid):
+                self.check_error("INVALID_JOB_RECEIPT", self.engine.handoff_camp,
+                                 self.repo, receipt, job_pid=pid)
+                self.assertEqual(self.engine.status(self.repo, receipt.run_id)["run"], before)
+        self.engine.handoff_camp(self.repo, receipt, job_pid=os.getpid())
+        self.engine.run_camp(self.repo, receipt)
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ABSORBED")
+
+    def test_historical_out_of_range_pid_projects_unknown(self):
+        receipt = self.submit("historical-pid", spec("one"))
+        state = self.repo_state
+        run = state.run(receipt.run_id)
+        run["slices"]["one"]["lease"]["job_pid"] = 2**31
+        state.save_run(run)
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual(lease.lease_id, receipt.tickets[0].lease_id)
+        self.assertEqual((lease.state, lease.detail), ("UNKNOWN", "JOB_HOST_LOST"))
+        self.assertEqual(state.run(receipt.run_id), run)
 
 
 class JobHostTests(RuntimeTestBase):

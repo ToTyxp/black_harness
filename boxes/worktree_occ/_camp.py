@@ -113,7 +113,7 @@ def _release(state, run_id, sid, lease_id, error):
 
 class WorkerCamp:
     def handoff_camp(self, repo, receipt, *, job_pid=None, failure=None):
-        if not ((failure is None and type(job_pid) is int and job_pid > 0)
+        if not ((failure is None and leases.is_valid_pid(job_pid))
                 or (failure == "JOB_HOST_START_FAILED" and job_pid is None)):
             raise BbxError("submit", "INVALID_JOB_RECEIPT")
         _, state = self._repository(repo)

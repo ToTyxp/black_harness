@@ -1,6 +1,7 @@
 """Worktree OCC contracts for dirty worktrees and retry."""
 
 import json
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -8,8 +9,50 @@ from unittest.mock import patch
 from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _git, _rounds
 from contracts.ports.runner_contract import StopConfirmation, TurnResult
+from tests._support.lease import LeaseKernelBase, spec
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
+
+
+class CampRecoveryTests(LeaseKernelBase):
+    def test_released_launch_failure_allows_spec_recovery_on_both_sides_of_handoff(self):
+        for handed_off in (False, True):
+            with self.subTest(handed_off=handed_off):
+                sid = "after" if handed_off else "before"
+                receipt = self.submit(sid, spec(sid))
+                if handed_off:
+                    self.engine.handoff_camp(self.repo, receipt, job_pid=os.getpid())
+                self.engine.handoff_camp(self.repo, receipt, failure="JOB_HOST_START_FAILED")
+                failed = self.repo_state.run(receipt.run_id)
+                item = failed["slices"][sid]
+                self.assertTrue(item["host_released"])
+                self.assertEqual((item["rounds"], item["attempts_used"]), ([], 0))
+                self.assertEqual((item["lease"]["state"], item["lease"]["detail"]),
+                                 ("ESCALATED", "JOB_HOST_START_FAILED"))
+                result = self.engine.update_spec(self.repo, receipt.run_id, sid, patch={"intent": "Retry manually"})
+                self.assertEqual((result["spec_version"], result["spec"]["intent"]), (2, "Retry manually"))
+                recovered = self.repo_state.run(receipt.run_id)
+                self.assertEqual(recovered["request"], failed["request"])
+                current = recovered["slices"][sid]
+                self.assertEqual(current["recovery"], item["lease"])
+                self.assertNotIn("reservation", current)
+                self.assertNotIn("lease", current)
+                self.assertEqual((current["rounds"], current["attempts_used"]), ([], 0))
+
+    def test_active_reservation_only_allows_scope_edits_before_handoff(self):
+        receipt = self.submit("reserved", spec("one"))
+        args = self.repo, receipt.run_id, "one"
+        self.check_error("LEASE_REQUIRED", self.engine.update_spec, *args, patch={"intent": "Take over"})
+        scope = {"allowed": ["src/other.txt"]}
+        self.engine.update_spec(*args, patch={"scope": scope})
+        lease, = self.engine.open_leases(self.repo, "delivery")
+        self.assertEqual(lease.write_scope, ("src/other.txt",))
+        self.engine.handoff_camp(self.repo, receipt, job_pid=os.getpid())
+        before = self.repo_state.run(receipt.run_id)
+        for change in ({"intent": "Take over"}, {"scope": {"allowed": ["src/one.txt"]}}):
+            with self.subTest(change=change):
+                self.check_error("LEASE_REQUIRED", self.engine.update_spec, *args, patch=change)
+                self.assertEqual(self.repo_state.run(receipt.run_id), before)
 
 
 class OccRecoveryExam(OccTestBase):
