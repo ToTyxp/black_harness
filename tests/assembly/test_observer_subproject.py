@@ -448,12 +448,23 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         self.assertNotIn("LEASE_UNKNOWN", [a["code"] for a in settled["alerts"]["active"]])
 
     def test_pool_status_frame(self):
-        # Keep the socket fixture short even when the test home exceeds sun_path.
         root = Path(self.enterContext(TemporaryDirectory(dir=self.tmp.parent, prefix="")))
         path = new_socket_path(root)
         self.addCleanup(remove_socket, root, path)
+        self.assert_pool_status_frame(path.parent, path)
+
+    def test_pool_status_frame_long_config_fallback(self):
+        config = self.tmp / ("config-" + "x" * 104)
+        config.mkdir(mode=0o700)
+        self.assertGreater(len(os.fsencode(config / "pool.sock")), 103)
+        path = new_socket_path(config)
+        self.addCleanup(remove_socket, config, path)
+        self.assertNotEqual(path.parent, config)
+        self.assertRegex(str(path), r"^/(?:private/)?tmp/bbx-runner-[\w-]+/pool\.sock$")
+        self.assert_pool_status_frame(config, path)
+
+    def assert_pool_status_frame(self, config, path):
         self.assertLessEqual(len(os.fsencode(path)), 103)
-        config = path.parent
         pool = Pool(config, {}, {}, pid=os.getpid())
         self.assertNotEqual(pool.token, pool.observer_token)
         live = {"role": "worker", "sandbox": "readonly", "is_worker": True, "repo_name": "repo",
@@ -488,9 +499,8 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
                 import net from 'node:net';
                 import assert from 'node:assert/strict';
                 import { syncBuiltinESMExports } from 'node:module';
-                const [, config, fd] = process.argv;
+                const [, config, endpoint, fd] = process.argv;
                 process.env.BBX_CONFIG_DIR = config;
-                const endpoint = config + '/pool.sock';
                 const opened = [];
                 const open = fs.open;
                 fs.open = (path, ...args) => {
@@ -513,7 +523,7 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
                 assert.deepEqual(opened, fd ? [config + '/pool-observer.json'] : []);
                 console.log(JSON.stringify(result));
             """
-            result = self.node(script, str(config), str(client.fileno()), pass_fds=(client.fileno(),))
+            result = self.node(script, str(config), str(path), str(client.fileno()), pass_fds=(client.fileno(),))
             response.result()
         self.assertEqual(result["live_turns"], [live])
         self.assertNotIn(pool.token, json.dumps(result))
@@ -523,4 +533,4 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             self.assertEqual(result[key], frame[key], key)
         pool._set_observer(None)
         self.assertTrue((config / STATE).is_file())
-        self.assertEqual(self.node(script, str(config)), {"running": False, "live_turns": []})
+        self.assertEqual(self.node(script, str(config), str(path)), {"running": False, "live_turns": []})

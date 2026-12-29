@@ -112,7 +112,7 @@ export async function withFile(path, consume, { privateMode = false, review = fa
   const info = await inspect(path);
   if (!info.isFile() || (privateMode && ((info.mode & 0o7777) !== 0o600 || info.nlink !== 1))) throw unsafe();
   await checkLinks(info, review);
-  const file = await open(info.canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
     if (!sameFile(info, stat)) throw unsafe();
@@ -426,7 +426,7 @@ export async function readPool() {
   const config = resolve(roots().config);
   try {
     const base = await directory(config);
-    const credential = await read(join(base, 'pool-observer.json'), { privateMode: true, limit: frameLimit });
+    const credential = await read(join(config, 'pool-observer.json'), { privateMode: true, limit: frameLimit });
     const { socket_path: path, token } = decode(credential.bytes);
     if (typeof token !== 'string' || !token || typeof path !== 'string' || path.includes('\0') ||
         Buffer.byteLength(path) > 103 || resolve(path) !== path || basename(path) !== 'pool.sock') {
@@ -435,7 +435,7 @@ export async function readPool() {
     const endpoint = join(config, 'pool.sock');
     if (path !== endpoint && !(process.platform === 'darwin' && pathKey(path) === pathKey(endpoint) &&
         await directory(dirname(path)) === base)) {
-      if (!/^\/tmp\/bbx-runner-[\w-]+\/pool\.sock$/.test(path) ||
+      if (!/^\/(?:private\/)?tmp\/bbx-runner-[\w-]+\/pool\.sock$/.test(path) ||
           ((await inspect(dirname(path))).mode & 0o7777) !== 0o700) throw new QueryError('INVALID_POOL');
     }
     const info = await inspect(path);
