@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _snapshots, _git, _review
+from boxes.worktree_occ import _clones, _snapshots, _git, _review
 from boxes.worktree_occ._state import write_json
 from contracts.ports.worktree_contract import (
     REVIEW_ARCHIVE_DIR, VERIFY_OUTPUT_TAIL_BYTES, BranchContract, BranchReviewSnapshot, MergedChildRecord,
@@ -815,6 +815,43 @@ class OccBranchReviewRefreshExam(OccTestBase):
             self.assertFalse(review.zero_overlap_sync_proven)
             self.assertIsNone(review.prior_reviewed_sha)
             self.assertNotEqual(review.reviews[-1].contract_version, review.contract_version)
+
+    def test_amended_prior_commit_missing_from_isolated_clone_allows_full_trunk_review(self):
+        engine, child, first = self._reviewed_branch()
+        (child / "base.txt").write_text("amended child\n", encoding="utf-8")
+        command(child, "commit", "--amend", "-am", "Amend reviewed commit")
+        with (patch.object(_clones, "_plain_objects", return_value=False),
+              engine.open_branch_review(self.repo, "delivery") as review):
+            self.assertFalse(_git.commit_exists(review.sandbox_cwd, first.reviewed_sha))
+            self.assertEqual(review.prior_reviewed_sha, first.reviewed_sha)
+            self.assertFalse(review.incremental_ancestor_valid)
+            self.assertEqual(review.incremental_changed_files, ())
+            self.assertFalse(review.zero_overlap_sync_proven)
+            self.assertIsNone(review.prior_merge_base_sha)
+            self.assertEqual(review.prior_covered_landings, ())
+            second = engine.commit_branch_review(
+                self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                review_mode="trunk_final", frozen_objective_reviewed=True,
+            )
+            self.assertEqual(second.round, 2)
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
+
+    def test_optional_ancestor_propagates_git_execution_errors_without_masking(self):
+        engine, child, _ = self._reviewed_branch()
+        (child / "base.txt").write_text("next\n", encoding="utf-8")
+        command(child, "commit", "-am", "Advance child")
+        real_git = _git.git
+
+        def fail_rev_parse(repo, *args, **kwargs):
+            if args[:3] == ("rev-parse", "--verify", "--quiet"):
+                return real_git(self.root, *args, **kwargs)
+            return real_git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", side_effect=fail_rev_parse):
+            with self.assertRaises(BbxError) as failure:
+                with engine.open_branch_review(self.repo, "delivery"):
+                    self.fail("Expected GIT_FAILED on rev-parse execution error")
+            self.assertEqual(failure.exception.code, "GIT_FAILED")
 
 
 if __name__ == "__main__":

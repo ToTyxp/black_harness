@@ -93,11 +93,23 @@ def head(repo):
     return parse_commit_oid(line(repo, "rev-parse", "--verify", "HEAD^{commit}"), phase="git")
 
 
+def commit_exists(repo, oid):
+    result = git(repo, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}", check=False)
+    if result.returncode not in (0, 1):
+        raise _git_failure(result, "rev-parse")
+    return result.returncode == 0
+
+
 def ancestor(repo, older, newer):
     result = git(repo, "merge-base", "--is-ancestor", older, newer, check=False)
     if result.returncode not in (0, 1):
         raise _git_failure(result, "merge-base")
     return result.returncode == 0
+
+
+def optional_ancestor(repo, older, newer):
+    """Check ancestry for optional historical evidence without hiding Git failures."""
+    return commit_exists(repo, older) and commit_exists(repo, newer) and ancestor(repo, older, newer)
 
 
 def merge_tree(repo, *args, replay=False):

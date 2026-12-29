@@ -74,7 +74,7 @@ def _unique_merge_base(repo, base, head):
 
 
 def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
-    if old_base == base_sha or not g.ancestor(repo, old_base, base_sha):
+    if old_base == base_sha or not g.optional_ancestor(repo, old_base, base_sha):
         return False
     if head_sha != old_head:
         parents = g.line(repo, "rev-list", "--parents", "-n", "1", head_sha).split()
@@ -107,7 +107,7 @@ def _has_direct_runs(repo, state, snapshot, head_sha):
         if run["instance_id"] != snapshot.instance_id:
             continue
         pending = (pending_landing(run) or {}).get("landed_oid")
-        if run.get("landed") or run.get("partial_landed") or (pending and g.ancestor(repo, pending, head_sha)):
+        if run.get("landed") or run.get("partial_landed") or (pending and g.optional_ancestor(repo, pending, head_sha)):
             return True
     return False
 
@@ -166,7 +166,10 @@ def _trunk_facts(repo, rows, base, head, changed):
     tip = None
     valid = True
     for row in rows:
-        child, node_valid = _child_facts(repo, row)
+        if all(g.commit_exists(repo, oid) for oid in (row.parent_before, row.parent_after, row.verified_sha)):
+            child, node_valid = _child_facts(repo, row)
+        else:
+            child, node_valid = row, False
         children.append(child)
         valid &= node_valid
         if not valid:
@@ -174,12 +177,12 @@ def _trunk_facts(repo, rows, base, head, changed):
         if tip is None:
             direct.update(_interval_paths(repo, base, base, row.parent_before))
         elif tip != row.parent_before:
-            if not g.ancestor(repo, tip, row.parent_before):
+            if not g.optional_ancestor(repo, tip, row.parent_before):
                 valid = False
             else:
                 direct.update(_interval_paths(repo, base, tip, row.parent_before))
         tip = row.parent_after
-    if not valid or not g.ancestor(repo, tip, head):
+    if not valid or not g.optional_ancestor(repo, tip, head):
         return tuple(children), False, changed
     if tip != head:
         direct.update(_interval_paths(repo, base, tip, head))
@@ -248,11 +251,11 @@ def open_branch_review(repo, state, target):
         check = _diff_check(checkout, revisions)
         children, valid, direct = _trunk_facts(checkout, snapshot.merged_children, base_sha, head_sha, changed)
         prior = last.reviewed_sha if last and last.contract_version == snapshot.contract_version else None
-        ancestor = bool(prior and g.ancestor(checkout, prior, head_sha))
+        ancestor = bool(prior and g.optional_ancestor(checkout, prior, head_sha))
         merge_base = _unique_merge_base(checkout, base_sha, head_sha)
         prior_base = _unique_merge_base(checkout, last.main_base_sha, prior) if ancestor else None
         covered = tuple(row.parent_after for row in children
-                        if valid and ancestor and g.ancestor(checkout, row.parent_after, prior))
+                        if valid and ancestor and g.optional_ancestor(checkout, row.parent_after, prior))
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
         yield BranchReviewSnapshot(
