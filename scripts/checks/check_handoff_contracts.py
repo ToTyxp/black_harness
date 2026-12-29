@@ -511,7 +511,7 @@ def _boundaries(file, source):
             yield Finding(file, line, f"private storage owned by boxes/{owner}", "use its public Port")
 
 
-def _sources(directory, prefix, issues, production=True):
+def _sources(directory, prefix, issues):
     # Observer Python files are forbidden even under hidden or fixture directories.
     observer = prefix.startswith(_OBSERVER)
     children = []
@@ -523,15 +523,14 @@ def _sources(directory, prefix, issues, production=True):
                 issues.append(Finding(file, 1, "bbx-observer must contain zero Python files",
                                       "use read-only Node.js"))
             if entry.is_dir(follow_symlinks=False):
-                include = production and name not in _IGNORED_DIRS and not name.startswith(".")
-                if include or observer:
-                    children.append((entry.path, file + "/", include))
-            elif (production or observer) and entry.is_file(follow_symlinks=False):
+                if observer or (name not in _IGNORED_DIRS and not name.startswith(".")):
+                    children.append((entry.path, file + "/"))
+            elif entry.is_file(follow_symlinks=False):
                 suffix = os.path.splitext(name)[1]
                 if suffix in _SOURCE_SUFFIXES or (not suffix and (observer or prefix.endswith("/hooks/"))):
                     yield file, entry.path, suffix
-    for path, child, include in children:
-        yield from _sources(path, child, issues, include)
+    for path, child in children:
+        yield from _sources(path, child, issues)
 
 
 def _layer_sources(root, issues):

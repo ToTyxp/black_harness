@@ -94,7 +94,7 @@ def _validate_rel_posix_path(raw: Any, field_name: str) -> str:
     if "\x00" in raw or "\\" in raw or raw.startswith("/"):
         raise ValueError(f"{field_name} must be a repository-relative POSIX path: {raw!r}")
     pure = PurePosixPath(raw)
-    if not pure.parts or any(part in ("", ".", "..") for part in pure.parts):
+    if not pure.parts or ".." in pure.parts:
         raise ValueError(f"{field_name} contains invalid path segment: {raw!r}")
     normalized = pure.as_posix()
     if normalized != raw:

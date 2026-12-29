@@ -335,8 +335,6 @@ def _mcp_option_schema(opt: OptionSpec) -> dict[str, Any]:
         schema["enum"] = list(opt.choices)
     if opt.default is not None:
         schema["default"] = opt.default
-    if opt.file_operand:
-        schema["description"] = "Absolute host file path."
     return schema
 
 
