@@ -478,7 +478,7 @@ class OccBranchReviewArchiveExam(OccTestBase):
                                      (review.head_sha, review.main_base_sha))
                     self.assertEqual(command(checkout, "status", "--porcelain").stdout, "")
 
-    def test_rebuilt_public_review_is_rejected_before_publication(self):
+    def test_rebuilt_public_review_commits_once_and_rejects_invalid_start_times(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Review", agy_session_dir=str(self.root))
         instance = engine.branch_configure(self.repo, "delivery", contract)
@@ -489,22 +489,35 @@ class OccBranchReviewArchiveExam(OccTestBase):
             rebuilt = BranchReviewSnapshot(**{
                 item.name: getattr(review, item.name) for item in fields(BranchReviewSnapshot)
             })
-            for existing in (False, True):
-                with self.subTest(existing=existing):
-                    if existing:
-                        out.write_bytes(b"original")
-                    with self.assertRaises(BbxError) as denied:
-                        engine.commit_branch_review(self.repo, rebuilt, report, out=out)
-                    self.assertEqual(denied.exception.code, "INVALID_REVIEW_HANDLE")
-                    if existing:
-                        self.assertEqual(out.read_bytes(), b"original")
-                    else:
-                        self.assertFalse(out.exists())
-                    self.assertFalse(archive_dir.exists())
-                    self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, ())
-            record = engine.commit_branch_review(self.repo, review, report, out=out)
+            self.assertIs(type(review), BranchReviewSnapshot)
+            self.assertTrue(review.started_at.strip())
+            self.assertEqual(rebuilt, review)
+            for started_at in ("", "  ", None):
+                invalid = replace(rebuilt, started_at=started_at)
+                for existing in (False, True):
+                    with self.subTest(started_at=started_at, existing=existing):
+                        if existing:
+                            out.write_bytes(b"original")
+                        with self.assertRaises(BbxError) as denied:
+                            engine.commit_branch_review(self.repo, invalid, report, out=out)
+                        self.assertEqual(denied.exception.code, "INVALID_REVIEW_HANDLE")
+                        if existing:
+                            self.assertEqual(out.read_bytes(), b"original")
+                            out.unlink()
+                        else:
+                            self.assertFalse(out.exists())
+                        self.assertFalse(archive_dir.exists())
+                        self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, ())
+            record = engine.commit_branch_review(self.repo, rebuilt, report, out=out)
             self.assertEqual(record.round, 1)
             self.assertEqual(json.loads(out.read_bytes()), report)
+            self.assertEqual(json.loads((archive_dir / "r1.json").read_bytes()), report)
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, rebuilt, dict(report, verdict="ISSUES_FOUND"), out=out)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+            self.assertEqual(json.loads(out.read_bytes()), report)
+            self.assertFalse((archive_dir / "r2.json").exists())
+            self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, (record,))
 
     def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

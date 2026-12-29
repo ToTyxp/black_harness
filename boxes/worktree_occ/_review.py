@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -210,11 +210,6 @@ def _interval_paths(repo, base, start, end):
     return paths
 
 
-@dataclass(frozen=True)
-class _OpenReview(BranchReviewSnapshot):
-    started_at: str = field(default_factory=utc_now, compare=False)
-
-
 @contextmanager
 def open_branch_review(repo, state, target):
     with branch_policy(repo, state, target):
@@ -260,11 +255,11 @@ def open_branch_review(repo, state, target):
                         if valid and ancestor and g.ancestor(checkout, row.parent_after, prior))
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
-        yield _OpenReview(
+        yield BranchReviewSnapshot(
             short_branch_name(target), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, base_ref=base_ref,
-            base_sources=g.base_sources(checkout, base_sha, changed),
+            base_sources=g.base_sources(checkout, base_sha, changed), started_at=utc_now(),
             changed_files=changed, diff_check=check, reviews=snapshot.reviews, prior_reviewed_sha=prior,
             incremental_ancestor_valid=ancestor, incremental_changed_files=incremental,
             zero_overlap_sync_proven=sync, has_direct_branch_runs=direct_runs,
@@ -309,8 +304,9 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                          gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None,
                          prior_reviewed_sha=None, review_mode=None,
                          preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
-    if not isinstance(review, _OpenReview):
-        raise BbxError("review", "INVALID_REVIEW_HANDLE", "Use the snapshot returned by open_branch_review")
+    if (not isinstance(review, BranchReviewSnapshot)
+            or not isinstance(review.started_at, str) or not review.started_at.strip()):
+        raise BbxError("review", "INVALID_REVIEW_HANDLE", "Expected a review snapshot with a start time")
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)
