@@ -54,6 +54,8 @@ function reviews(row) {
     return {
       ...review, detail_id: row.instance_id,
       started_at: interval?.started_at ?? null, ended_at: interval?.ended_at ?? null,
+      preflight_gate_ms: interval?.preflight_gate_ms ?? null,
+      review_llm_ms: interval?.review_llm_ms ?? null,
       mode: review.review_mode ?? bound.review_mode ??
         (review.gate_only_refresh || bound.gate_only_refresh ? 'gate_only_skip' : 'trunk_final'),
     };

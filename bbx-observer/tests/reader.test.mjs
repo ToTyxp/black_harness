@@ -273,28 +273,53 @@ test('bound review evidence retires the gate alert and preserves the latest sema
   save(join(root, 'instances/ui.json'), { ...branch,
     reviews: [{ ...binding, out_path: '/report', round: 1, verdict: 'ISSUES_FOUND', intent_aligned: true }],
     review_evidence: { 1: { ...binding, review_mode: 'incremental' } },
-    gate_evidence: { ...branch.gate_evidence, review_times: { '/report': { started_at: ts, ended_at: ts } } },
+    gate_evidence: { ...branch.gate_evidence, review_times: {
+      '/report': { started_at: ts, ended_at: ts, preflight_gate_ms: 37, review_llm_ms: 1250 },
+    } },
   });
   save(journal, { ...event, action: 'verify_failed', ts: branch.gate_evidence.created_at, is_anomaly: true,
     metrics: { instance_id: branch.instance_id }, local_only: { repo, raw_diag: 'REVIEW_GATE_FAILED' } });
   const status = await readStatus(repo);
   assert.equal(status.events[0].action, 'review_gate_failed');
-  assert.equal(status.branches[0].reviews[0].mode, 'incremental');
+  const [review] = status.branches[0].reviews;
+  assert.equal(review.mode, 'incremental');
+  assert.equal(review.preflight_gate_ms, 37);
+  assert.equal(review.review_llm_ms, 1250);
   const now = Date.now();
   const { repos } = sessions([{ ref: (await readRepos())[0], status }], null, now, now);
   assert.deepEqual(diagnose(repos).active.map(a => a.code), ['UNRESOLVED_BLOCK']);
 });
 
-test('foreign instance evidence cannot date a branch or its reviews', async t => {
+test('merged reviews preserve zero model time and expose missing legacy timings as null', async t => {
+  const { root, repo, save, ts } = fixture(t);
+  const receipt = { target_ref: 'refs/heads/feat/timed', instance_id: 'timed-merge', verified_sha: 'abc' };
+  const review = { verdict: 'PASS', intent_aligned: true, reviewed_sha: receipt.verified_sha };
+  save(join(root, 'merges/timed.json'), receipt);
+  save(join(root, 'merges/timed.history'), { ...receipt, base_ref: 'refs/heads/main',
+    child_wt: repo, created_at: ts, merged_at: ts, reviews: [
+      { ...review, round: 1, started_at: ts, ended_at: ts },
+      { ...review, round: 2, started_at: ts, ended_at: ts, review_mode: 'gate_only_skip',
+        preflight_gate_ms: 42, review_llm_ms: 0 },
+    ] });
+  const { branches, merges } = await readStatus(repo);
+  for (const rows of [branches, merges]) {
+    const { reviews } = rows.find(row => row.instance_ref === receipt.instance_id);
+    assert.deepEqual(reviews.map(r => [r.preflight_gate_ms, r.review_llm_ms]), [[null, null], [42, 0]]);
+  }
+});
+
+test('foreign instance evidence cannot date a branch or supply review timings', async t => {
   const { root, repo, branch, save, ts } = fixture(t);
   save(join(root, 'instances/ui.json'), { ...branch,
     reviews: [{ out_path: '/report', round: 1, verdict: 'PASS', intent_aligned: true, reviewed_sha: 'abc' }],
     gate_evidence: { instance_id: 'other', child_wt: '/foreign', created_at: ts,
-      review_times: { '/report': { started_at: ts, ended_at: ts } } } });
+      review_times: { '/report': { started_at: ts, ended_at: ts, preflight_gate_ms: 17, review_llm_ms: 900 } } } });
   const [row] = (await readStatus(repo)).branches;
   assert.equal(row.created_at, null);
   assert.notEqual(row.child_wt, '/foreign');
   assert.equal(row.reviews[0].ended_at, null);
+  assert.equal(row.reviews[0].preflight_gate_ms, null);
+  assert.equal(row.reviews[0].review_llm_ms, null);
 });
 
 test('all active leases probe a positive host PID without sending a signal', async t => {

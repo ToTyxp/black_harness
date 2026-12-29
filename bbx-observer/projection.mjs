@@ -69,6 +69,8 @@ const ObserverReviewRecord = record({
   reviewed_sha: identifier,
   started_at: nullable(timestamp),
   ended_at: nullable(timestamp),
+  preflight_gate_ms: nullable(count),
+  review_llm_ms: nullable(count),
   detail_id: nullable(detailId),
 }, ["mode", "round", "verdict", "intent_aligned", "reviewed_sha"]);
 
