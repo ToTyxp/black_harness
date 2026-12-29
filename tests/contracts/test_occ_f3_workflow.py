@@ -365,6 +365,27 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         })
 
     def test_other_run_breaking_baseline_obligation_leaves_innocent_candidate_submitted(self):
+        self.assert_baseline_recovery()
+
+    def test_mixed_join_failure_keeps_original_ticket_until_baseline_repaired(self):
+        verify_many = _verify.verify_many
+        own = "test -f src/innocent.txt"
+        injected = []
+
+        def incomplete_join(repo, oid, commands):
+            results = verify_many(repo, oid, commands)
+            if own in commands and "test ! -f src/other.txt" in commands and not injected:
+                self.assertTrue(results[own].ok)
+                self.assertEqual(results["test ! -f src/other.txt"].reason, "VERIFY_NONZERO_EXIT")
+                results[own] = VerifyResult(False, 0, own, "missing evidence", "VERIFY_POSTCHECK_FAILED", False)
+                injected.append(oid)
+            return results
+
+        with patch.object(_verify, "verify_many", side_effect=incomplete_join):
+            self.assert_baseline_recovery()
+        self.assertEqual(len(injected), 1)
+
+    def assert_baseline_recovery(self):
         prior, innocent = self.submit(
             "original", dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),
             dict(spec("innocent"), verify_cmd="test -f src/innocent.txt"),

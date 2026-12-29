@@ -100,14 +100,20 @@ def _failed_obligation(oid, obligations, memo):
     return None
 
 
+def _confirmed_failures(oid, commands, memo):
+    for cmd in commands:
+        result = memo[oid, cmd]
+        if not result.ok and not _incomplete(result):
+            yield cmd, result
+
+
 def _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo):
     commands = sorted(prior_cmds)
     failed_cmd, failed_res = _verify_prefix(repo, tip, commands, memo)
     if failed_cmd is None:
         return None
-    for cmd in commands:
-        result = memo[tip, cmd]
-        if not result.ok and not _incomplete(result) and (tip, cmd) not in prior_passed:
+    for cmd, result in _confirmed_failures(tip, commands, memo):
+        if (tip, cmd) not in prior_passed:
             raise BbxError("lease", "BASELINE_VERIFY_FAILED", f"{tip} {cmd}\n{result.output_tail}")
     if _incomplete_evidence(tip, commands, memo):
         return None, failed_res
@@ -120,12 +126,15 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     prior_cmds = {cmd for _, cmd in prior_slices}
 
     commands = prior_cmds | {item.verify_cmd for item in group[:rank]}
-    if _incomplete_evidence(tree_r, commands, memo):
-        return None, failed_res
-    if rank == 1 and prior_cmds:
+    incomplete = _incomplete_evidence(tree_r, commands, memo)
+    baseline = None
+    # A confirmed prior failure can expose a broken tip even when attribution is unsafe.
+    if rank == 1 and prior_cmds and (not incomplete or any(_confirmed_failures(tree_r, prior_cmds, memo))):
         baseline = _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo)
-        if baseline is not None:
-            return baseline
+    if incomplete:
+        return None, failed_res
+    if baseline is not None:
+        return baseline
 
     if (tree_r, failed_cmd) in prior_passed:
         return _attr("nondeterministic_command", tree_r, failed_cmd, [candidate.slice_id]), failed_res
