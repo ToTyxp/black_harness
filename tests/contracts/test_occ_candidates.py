@@ -55,6 +55,34 @@ class OccCandidateExam(OccTestBase):
         for callback in (worker, events.preflight, events.finish):
             callback.assert_not_called()
 
+    def test_replacements_and_line_ranges_are_audited_as_modifications(self):
+        (self.repo / "src/__init__.py").write_bytes(b"")
+        script = self.repo / "src/tool"
+        script.write_text("before\n")
+        script.chmod(0o755)
+        (self.repo / "src/lines").write_bytes(b"same\r\nsame\r\ntail\r\n")
+        commit_paths(self.repo, "Text inputs", "src")
+        edits = (BatchEdit("replace", "src/__init__.py", new="ready = True\n"),
+                 BatchEdit("replace", "src/tool", new="after\n"),
+                 BatchEdit("edit", "src/lines", new="changed", start_line=2, end_line=2))
+        worker = Mock(return_value=TurnResult(True, 0, worker_state="completed", edits=edits))
+        engine = WorktreeOccEngine(worker)
+        self.init(engine, "one")
+        self.run_and_stage(engine, "one")
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        attempt, = item["rounds"]
+        self.assertEqual(attempt["turn"]["deliverables"],
+                         [dict(path=edit.path, op="modify", from_path=None) for edit in edits])
+        _candidate_tree.audit(self.repo, run, item, attempt)
+        engine.land_batch(self.repo, "batch")
+        child = Path(run["child_wt"])
+        self.assertEqual((child / "src/__init__.py").read_bytes(), b"ready = True\n")
+        self.assertFalse((child / "src/__init__.py").stat().st_mode & 0o100)
+        self.assertEqual((child / "src/tool").read_bytes(), b"after\n")
+        self.assertTrue((child / "src/tool").stat().st_mode & 0o100)
+        self.assertEqual((child / "src/lines").read_bytes(), b"same\r\nchanged\r\ntail\r\n")
+
     def test_batch_and_update_reject_invalid_or_protected_endpoints(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         self.init(engine, "one")
@@ -87,6 +115,7 @@ class OccCandidateExam(OccTestBase):
         for edit in (dict(op="delete", path="src/link"), dict(op="delete", path="src/sub"),
                      dict(op="create", path="src/a", new="x"), dict(op="edit", path="src/b", old="a", new="b"),
                      dict(op="edit", path="src/a", old="a", new="b"),
+                     dict(op="replace", path="src/b", new="x"), dict(op="replace", path="src/a", new="aa"),
                      dict(op="create", path="src/b.py", new="def broken")):
             engine.update_spec(self.repo, "batch", "one", patch={"edits": [edit]})
             result = engine.run_slice(self.repo, "batch", "one")

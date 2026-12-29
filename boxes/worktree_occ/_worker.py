@@ -20,7 +20,10 @@ WORKER_HARNESS_INSTRUCTIONS = (
     "Return need_context with reads for more one-based inclusive base lines. Line number prefixes are annotations. "
     "Return completed with all edits relative to base_sha, including prior rounds. For rebase_conflicts, "
     "return edit operations only for every conflicted path against target. The host keeps clean changes. "
-    "Use unique nonempty old anchors for edit and create only for missing paths. "
+    "Use create only for missing paths. Use replace with full new text for existing 0-byte files or "
+    "whole-file rewrites of small text files. For edit, use either a short unique nonempty old anchor "
+    "or a 1-based inclusive start_line..end_line range with old=null for large or repetitive blocks. "
+    "Ranges replace whole base lines. Use new=\"\" to delete them. Keep edits non-overlapping and avoid no-ops. "
     "Use null for unused fields. Blocked or failed requires empty edits and reads. "
     "Start summary with SCOPE_BLOCKED: if scope prevents a sound fix. The host runs verification."
 )
@@ -59,7 +62,10 @@ def _prompt(repo, state, run, item, attempt, policy):
     if "rebase_conflicts" in attempt:
         payload.pop("edits", None)
         payload["rebase_conflicts"] = attempt["rebase_conflicts"]
-    return _context_pack.encode(payload, policy.max_initial_bytes)
+    # Keep shared inputs ahead of slice-specific fields for prompt caching.
+    shared = ("instance_id", "base_sha", "branch_goal", "plan_role", "documents")
+    prefix = {key: payload[key] for key in shared if key in payload}
+    return _context_pack.encode(prefix | payload, policy.max_initial_bytes)
 
 
 def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, previous, policy):

@@ -64,7 +64,7 @@ class ContextExam(LeaseKernelBase):
             return self.edit_worker(request)
 
         self.engine = WorktreeOccEngine(worker)
-        self.engine.branch_configure(self.repo, "delivery", BranchContract(plan=str(plan)))
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery", plan=str(plan)))
         ticket, = self.submit("context", dict(spec("one"),
                                               context_refs=["src/*", "src/code.py:2-2"])).tickets
         (self.child / "src/code.py").write_text("drift")
@@ -76,7 +76,12 @@ class ContextExam(LeaseKernelBase):
         self.assertEqual(stat.S_IMODE(cwd.stat().st_mode), 0o700)
         self.assertFalse(any(cwd.iterdir()))
         payload = parsed_prompt(request)
+        self.assertEqual(list(payload)[:7], ["instance_id", "base_sha", "branch_goal", "plan_role",
+                                             "documents", "run_id", "slice_id"])
+        self.assertEqual(payload["branch_goal"], "Delivery")
         self.assertEqual(payload["documents"]["plan"], "objective")
+        self.assertIn("replace", request.instructions)
+        self.assertIn("1-based inclusive start_line..end_line", request.instructions)
         agents, outline, protected, lines = payload["context"]
         self.assertEqual(protected["path"], "src/protected.txt")
         self.assertEqual(agents["text"], "1: style\n")

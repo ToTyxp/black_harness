@@ -39,7 +39,7 @@ def entries(repo, base, paths=None):
 
 
 def manifest(edits):
-    ops = {"create": "add", "edit": "modify", "delete": "delete", "rename": "rename"}
+    ops = {"create": "add", "replace": "modify", "edit": "modify", "delete": "delete", "rename": "rename"}
     return [asdict(DeliverableItem(edit.path, ops[edit.op], edit.from_path))
             for edit in {edit.path: edit for edit in edits}.values()]
 
