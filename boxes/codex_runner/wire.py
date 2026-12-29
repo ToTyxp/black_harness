@@ -35,11 +35,44 @@ def valid_lease(lease_id: object, generation: object) -> bool:
     return isinstance(lease_id, str) and bool(lease_id.strip()) and type(generation) is int and generation > 0
 
 
-def encode(message: dict) -> bytes:
+def _json_bytes(value: object) -> bytes:
     try:
-        payload = dumps_bytes_strict(message, ensure_ascii=False) + b"\n"
+        return dumps_bytes_strict(value, ensure_ascii=False)
     except StrictJsonError as exc:
         raise PoolProtocolError("Invalid pool message JSON") from exc
+
+
+def _fits_result(frame: dict) -> bool:
+    # The empty string already accounts for the quotes. Measure escaped content
+    # in bounded chunks so an oversized answer never becomes a full JSON frame.
+    final = frame["final"]
+    if len(final) > MESSAGE_LIMIT:
+        return False
+    remaining = MESSAGE_LIMIT - len(_json_bytes({**frame, "final": ""})) - len(b"\n")
+    if len(final) > remaining:
+        return False
+    chunk_size = 64 * 1024
+    for offset in range(0, len(final), chunk_size):
+        remaining -= len(_json_bytes(final[offset:offset + chunk_size])) - 2
+        if remaining < 0:
+            return False
+    return True
+
+
+def result_frame(result: dict) -> dict:
+    frame = {"frame_type": "result", **result}
+    if "final" not in frame or _fits_result(frame):
+        return frame
+    # Keep the settled attempt and stop evidence, including any uncertainty.
+    return {
+        **frame, "status": 70, "reason": "result_too_large", "can_retry_salvage": False,
+        "detail": f"Turn result exceeds the pool frame limit of {MESSAGE_LIMIT} bytes",
+        "final": "", "metrics": {**frame["metrics"], "partial_output_bytes": 0},
+    }
+
+
+def encode(message: dict) -> bytes:
+    payload = _json_bytes(message) + b"\n"
     if len(payload) > MESSAGE_LIMIT:
         raise PoolProtocolError("Pool message exceeds the size limit")
     return payload
