@@ -174,8 +174,13 @@ class CleanroomFenceTests(unittest.TestCase):
 
     def test_pool_and_denied_subpath_policy_fields(self):
         file = "boxes/example/tool.py"
-        budgets = ("max_threads", "max_depth", "max_active_turns", "max_active_write_turns",
-                   "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec")
+        pool = ("max_threads", "max_depth", "max_active_turns", "max_active_worker_turns", "soft_max_rss_mb")
+        budgets = (*pool, "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec")
+        for key in pool:
+            with self.subTest(keyword=key):
+                issue, = check_hardcoding_ssot.findings(file, f"configure({key}=2 * 6)")
+                self.assertIn(key, issue.invariant)
+                self.assertFalse(list(check_hardcoding_ssot.findings(file, f"configure({key}=policy.pool.{key})")))
         for key in budgets:
             with self.subTest(budget=key):
                 issue, = check_hardcoding_ssot.findings(file, f"{key.upper()} = 2 * 6")

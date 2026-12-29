@@ -26,7 +26,8 @@
     "max_threads": 12,
     "max_depth": 1,
     "max_active_turns": 16,
-    "max_active_write_turns": 12
+    "max_active_worker_turns": 12,
+    "soft_max_rss_mb": 4096
   },
   "service_tiers": ["ultrafast", "fast", "default", "flex"],
   "service_tier_preference": ["ultrafast", "fast"],

@@ -28,7 +28,8 @@ class PoolConcurrencyPolicy:
     max_threads: int
     max_depth: int
     max_active_turns: int
-    max_active_write_turns: int
+    max_active_worker_turns: int
+    soft_max_rss_mb: int
 
 
 @dataclass(frozen=True)
@@ -129,8 +130,8 @@ def load_model_policy(path: Path = MODEL_POLICY_PATH) -> ModelPolicy:
         raise ValueError("Expected timeouts.detach_sec <= timeouts.stalled_detach_sec")
 
     pool = PoolConcurrencyPolicy(**_positive_limits(data["pool"], PoolConcurrencyPolicy, "pool"))
-    if pool.max_active_write_turns > pool.max_active_turns:
-        raise ValueError("pool.max_active_write_turns exceeds pool.max_active_turns")
+    if pool.max_active_worker_turns > pool.max_active_turns:
+        raise ValueError("pool.max_active_worker_turns exceeds pool.max_active_turns")
     max_parallel_verifies = data["max_parallel_verifies"]
     if type(max_parallel_verifies) is not int or not 1 <= max_parallel_verifies <= pool.max_active_turns:
         raise ValueError("Expected integer 1 <= max_parallel_verifies <= pool.max_active_turns")

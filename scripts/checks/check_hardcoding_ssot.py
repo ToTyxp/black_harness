@@ -12,7 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from contracts.policies.guard_policy import get_guard_policy
-from contracts.policies.model_policy import WorkerContextPolicy
+from contracts.policies.model_policy import PoolConcurrencyPolicy, WorkerContextPolicy
 from scripts.checks._common import Finding, run_repository_gate
 from scripts.checks.plugin_sources import scan_sources
 from vocab import protocol
@@ -26,8 +26,9 @@ _EXITS = {protocol.TURN_TIMEOUT_EXIT_CODE, protocol.TEMP_FAILURE_EXIT_CODE}
 _MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
 _HOTSPOT_BUDGETS = {"max_file_lines", "max_function_cc", "max_items"}
 _CONTEXT_BUDGETS = {field.name for field in fields(WorkerContextPolicy)}
-_BUDGETS = _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS | {
-    "max_threads", "max_depth", "max_active_turns", "max_active_write_turns", "max_parallel_verifies",
+_POOL_BUDGETS = {field.name for field in fields(PoolConcurrencyPolicy)}
+_KEYWORD_BUDGETS = _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS | _POOL_BUDGETS | {"max_parallel_verifies"}
+_BUDGETS = _KEYWORD_BUDGETS | {
     "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec",
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
     "idle_sec", "overtime_idle_sec", "lead_wall_timeout_sec", "soft_sec", "max_sec", "max_turn_sec",
@@ -155,7 +156,7 @@ def _python_findings(file, source):
             parent = parents[parent]
         if isinstance(parent, ast.keyword) and parent.arg == "name":
             parent = parents[parent]
-        if isinstance(parent, ast.keyword) and parent.arg in _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS | {"max_parallel_verifies"}:
+        if isinstance(parent, ast.keyword) and parent.arg in _KEYWORD_BUDGETS:
             targets.add(parent.arg)
         fields = {key.lower() for key in targets} & _BUDGETS
         if value == _MAX_BLOB_BYTES or fields and type(value) in (int, float):

@@ -46,7 +46,7 @@ class ModelPolicyTests(unittest.TestCase):
         path.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "max_parallel_verifies"):
             load_model_policy(path)
-        data["pool"].update(max_active_turns=3, max_active_write_turns=1)
+        data["pool"].update(max_active_turns=3, max_active_worker_turns=1)
         for limit in (1, 3):
             with self.subTest(limit=limit):
                 path.write_text(json.dumps({**data, "max_parallel_verifies": limit}))
@@ -58,10 +58,11 @@ class ModelPolicyTests(unittest.TestCase):
 
     def test_pool_defaults_and_equal_limits(self):
         self.assertEqual(get_pool_policy(), PoolConcurrencyPolicy(
-            max_threads=12, max_depth=1, max_active_turns=16, max_active_write_turns=12,
+            max_threads=12, max_depth=1, max_active_turns=16, max_active_worker_turns=12, soft_max_rss_mb=4096,
         ))
         data = json.loads(MODEL_POLICY_PATH.read_bytes())
-        data["pool"]["max_active_turns"] = data["pool"]["max_active_write_turns"]
+        data["pool"]["max_active_turns"] = data["pool"]["max_active_worker_turns"]
+        data["pool"]["soft_max_rss_mb"] = 1
         path = Path(self.enterContext(TemporaryDirectory())) / "model-policy.json"
         path.write_text(json.dumps(data))
         self.assertEqual(load_model_policy(path).pool, PoolConcurrencyPolicy(**data["pool"]))
@@ -73,7 +74,10 @@ class ModelPolicyTests(unittest.TestCase):
         path.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, "pool"):
             load_model_policy(path)
-        invalid = [None, {**pool, "extra": 1}, {**pool, "max_active_turns": 1}]
+        legacy = pool.copy()
+        legacy["max_active_write_turns"] = legacy.pop("max_active_worker_turns")
+        invalid = [None, {**pool, "extra": 1}, legacy, {**pool, **legacy},
+                   {**pool, "max_active_worker_turns": pool["max_active_turns"] + 1}]
         for key in pool:
             missing = pool.copy()
             del missing[key]
