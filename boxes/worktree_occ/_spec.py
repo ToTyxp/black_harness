@@ -78,8 +78,9 @@ def spec(raw):
             value = raw.get(key, "")
             if not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
+            value = value.strip()
             if value or key in ("intent", "verify_cmd"):
-                normalized[key] = value.strip()
+                normalized[key] = value
         if effort := validate_role_effort("worker", raw.get("effort")):
             normalized["effort"] = effort
         for key in ("agy_session_dir", "plan", "prior_review"):

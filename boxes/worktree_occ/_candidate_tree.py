@@ -191,7 +191,8 @@ def export(repo, run, item, attempt, edits, *, tree=None):
             tree = _tree(repo, base, edits, scope, attempt.get("conflict_tree", base))
         attempt["candidate_delta"] = _delta(repo, base, tree, manifest, scope)
         identity = run["run_id"], sid, attempt["round_id"]
-        intent = " ".join((attempt["spec"].get("intent") or run["goal"] or sid).split())
+        sources = (attempt["spec"].get("intent"), attempt["spec"].get("goal"), run["goal"], sid)
+        intent = next(" ".join(value.split()) for value in sources if value and value.strip())
         title = intent[:90]
         message = (f"feat({sid}): {title}\n\nIntent: {intent}\n"
                    f"Approach: Export {len(manifest)} declared changes against {base}\n"
