@@ -298,6 +298,37 @@ class OccGcExam(OccTestBase):
         self.assertIsNone(_git.ref_oid(self.repo, target))
         return target
 
+    def test_branch_discovery_shares_ownership_and_rechecks_each_deletion_under_lock(self):
+        _, first, _ = self._escalated_draft()
+        second = self.engine.open_delegation(self.repo, branch="plan", deputy_id="two", allow=["src/**"],
+                                             goal="Deliver", gate="test -f base.txt")
+        self.engine.escalate_delegation(self.repo, branch=second["child_branch"])
+        targets = {self._rename_missing_deputy(first)}
+        command(self.repo, "branch", "-m", "feat/renamed-deputy", "feat/saved-first")
+        targets.add(self._rename_missing_deputy(second["child_branch"]))
+        state = self.repo_state
+        ownership = _gc._ownership
+        scans = []
+
+        def observe(*args):
+            result = ownership(*args)
+            with try_lock_existing(state.root / POLICY_LOCK_FILE) as status:
+                locked = status == "busy"
+            scans.append(locked)
+            # Simulate a parent becoming active between discovery and deletion.
+            if not locked:
+                result[1].clear()
+            return result
+
+        inventory = {"branches": [], "removed_branches": [], "warnings": []}
+        with patch.object(_gc, "_ownership", observe):
+            _gc._branches(self.repo, state, inventory, True)
+        self.assertEqual(scans, [False, True, True])
+        self.assertEqual({row["target_ref"] for row in inventory["branches"] if row["reclaimable"]}, targets)
+        self.assertEqual(inventory["removed_branches"], [])
+        for target in targets:
+            self.assertIsNotNone(_records.lookup(state, target))
+
     def test_full_gc_preserves_takeover_by_original_branch_after_rename(self):
         ref, branch, tip = self._escalated_draft()
         target = self._rename_missing_deputy(branch)

@@ -87,6 +87,52 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual(engine.branch_configure(self.repo, "delivery", old.contract), old)
         self.assertEqual(engine.active_branch(self.repo, "delivery"), old)
 
+    def test_rebuild_interrupt_before_publication_rolls_back_checkout_and_ref(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self._move_delivery(checkout)
+        git = _git.git
+
+        def interrupt_switch(repo, *args, **kwargs):
+            result = git(repo, *args, **kwargs)
+            if args[:1] == ("switch",):
+                raise SystemExit(143)
+            return result
+
+        for stage, fault, error in (
+            ("switch", patch.object(_git, "git", interrupt_switch), SystemExit),
+            ("save", patch.object(_snapshots, "save_branch_snapshot", side_effect=KeyboardInterrupt), KeyboardInterrupt),
+        ):
+            with self.subTest(stage=stage):
+                with fault, self.assertRaises(error):
+                    engine.branch_configure(self.repo, "delivery", BranchContract(goal="Replacement"))
+                self.assertEqual(_snapshots.load_branch_snapshot(self.repo_state, old.target_ref), old)
+                self.assertIsNone(_git.ref_oid(self.repo, old.target_ref))
+                self.assertFalse(checkout.exists())
+                self.assertNotIn(checkout, [entry.path for entry in _git.worktrees(self.repo)])
+        command(self.repo, "branch", "-m", "feat/saved", "feat/delivery")
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", old.contract), old)
+
+    def test_rebuild_interrupt_after_replace_preserves_new_instance(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self._move_delivery(checkout)
+        contract = BranchContract(goal="Replacement")
+        save = _snapshots.save_branch_snapshot
+
+        def interrupt_sync(state, snapshot, *, replaces):
+            save(state, snapshot, replaces=replaces)
+            raise KeyboardInterrupt
+
+        with patch.object(_snapshots, "save_branch_snapshot", interrupt_sync), self.assertRaises(KeyboardInterrupt):
+            engine.branch_configure(self.repo, "delivery", contract)
+        published = _snapshots.load_branch_snapshot(self.repo_state, old.target_ref)
+        self.assertNotEqual(published.instance_id, old.instance_id)
+        self.assertEqual((published.contract, published.reviews), (contract, ()))
+        self.assertEqual(_git.ref_oid(self.repo, old.target_ref), self.base)
+        self.assertEqual(_git.head(checkout), self.base)
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", contract), published)
+
     def test_rebuild_save_failure_before_replace_restores_missing_branch(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         old, checkout = self._reviewed_delivery(engine)

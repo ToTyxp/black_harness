@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import ExitStack, nullcontext
+from functools import cache
 import os
 from pathlib import Path
 import re
@@ -645,15 +646,22 @@ def _branches(repo, state, out, apply):
             if row and _records.delegation_path(state, row["delegation_id"]).exists():
                 out["warnings"].append({"path": str(path), "detail": "Pending delegation registration"})
                 return
-    def parent_active(identity):
-        # Discovery and the locked deletion check must each observe current ownership.
+
+    def active_instances():
         runs = leases.runs(state)
         busy, _ = _locks(state, runs)
         _, active, _, _, _ = _ownership(repo, state, runs, busy)
-        return identity in active
+        return active
+
+    discovered = cache(active_instances)
+
+    def keep_delegation(lease, *, recheck):
+        # Only discovery shares a scan. Deletion requires fresh ownership under the policy lock.
+        scan_active = active_instances if recheck else discovered
+        return _keep_delegation(lease, lambda identity: identity in scan_active())
 
     _journals.collect_branch_snapshots(repo, state, out, apply=apply, pending_targets=pending_targets,
-                                       keep_delegation=lambda lease: _keep_delegation(lease, parent_active))
+                                       keep_delegation=keep_delegation)
 
 
 def collect(repo, fence, callback, apply, instance_ids, config_dir):

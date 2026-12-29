@@ -323,8 +323,7 @@ def _prepare_checkout(repo, state, target, base, current, *, delegated=False, re
                 g.git(repo, "worktree", "add", "--quiet", "--detach", "--", str(path), base)
                 try:
                     current = g.head(path)
-                    g.git(path, "switch", "--quiet", "-c", short)
-                except BbxError:
+                except BaseException:
                     g.git(repo, "worktree", "remove", "--", str(path))
                     raise
             else:
@@ -344,18 +343,36 @@ def child(repo, state, target, *, initial_contract=BranchContract(), coordinator
     path, short, current = _prepare_checkout(repo, state, target, initial_contract.base_ref, current,
                                              rebuilding=replaces is not None)
     if snapshot is None or replaces is not None:
-        snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract,
-                                          coordinator=coordinator)
         try:
-            save_branch_snapshot(state, snapshot, replaces=replaces)
-        except Exception:
+            snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract,
+                                              coordinator=coordinator)
             if replaces is not None:
-                # Directory sync can fail after atomic replacement. Undo only an unpublished checkout.
-                stored = load_branch_snapshot(state, target)
-                if stored is not None and stored.instance_id == replaces:
-                    _remove_child_checkout(repo, state, target, current)
+                g.git(child_path(state, target), "switch", "--quiet", "-c", short)
+            save_branch_snapshot(state, snapshot, replaces=replaces)
+        except BaseException as failure:
+            if replaces is not None:
+                try:
+                    _rollback_rebuild(repo, state, target, current, replaces)
+                except (BbxError, OSError) as cleanup:
+                    raise failure from cleanup
             raise
     return path, short, current, snapshot
+
+
+def _rollback_rebuild(repo, state, target, tip, replaces):
+    # Atomic replacement publishes the instance even if directory sync is interrupted.
+    stored = load_branch_snapshot(state, target)
+    if stored is None or stored.instance_id != replaces:
+        return
+    if registered_child(repo, state, target) is not None:
+        _remove_child_checkout(repo, state, target, tip)
+        return
+    # A failed switch can leave the checkout detached. Never force removal or delete a moved ref.
+    path = child_path(state, target)
+    if any(entry.path == path and not entry.branch for entry in g.worktrees(repo)) and g.clean(path, expected=tip):
+        g.git(repo, "worktree", "remove", "--", str(path))
+    if g.ref_oid(repo, target) == tip:
+        _remove_child_checkout(repo, state, target, tip)
 
 
 def _clean_child_checkout(repo, state, target, tip):

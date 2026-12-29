@@ -1394,6 +1394,10 @@ class LeaseRecoveryExam(LeaseKernelBase):
                                 "pool_instance_id": f"publishing-{one.run_id}"})
         self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], [two.lease_id])
         self.assertNotIn("lease", pending["slices"]["two"])
+        self.assertTrue(pending["slices"]["two"]["claimed"])
+        self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, one.run_id, "two",
+                         patch={"intent": "Change during publication"})
+        self.assertEqual(state.run(one.run_id), pending)
         self.assertCountEqual([(r.lease_id, r.state) for r in self.engine.open_leases(self.repo, "delivery")],
                               [(one.lease_id, "SUBMITTED"), (two.lease_id, "SUBMITTED")])
         journals, found = _lease_state.pending_leases(state, pending["target_ref"], pending["instance_id"], ())

@@ -54,7 +54,12 @@ def _spec_update_reservation(item):
     """Return the reservation that restricts in-place edits to scope changes."""
     if not item or "reservation" not in item:
         return None
-    row = item["lease"]
+    row = item.get("lease")
+    if row is None:
+        # Group publication moves claimed siblings' leases into the run journal.
+        if item.get("claimed"):
+            return None
+        raise BbxError("lease", "LEASE_REQUIRED", item["slice_id"])
     # A launch can fail on either side of PID handoff. Release settles both cases.
     if row["state"] == "ESCALATED" and row["detail"] == "JOB_HOST_START_FAILED" and not item["rounds"]:
         if item.get("host_released") is not True:
