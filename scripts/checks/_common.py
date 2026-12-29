@@ -203,12 +203,23 @@ def read_source(path, check_text):
     return None
 
 
+def python_snippets(source: str, is_python: bool, is_shell: bool) -> Iterator[tuple[str, int]]:
+    if is_python:
+        yield source, 0
+    elif is_shell:
+        yield from python_heredocs(source)
+
+
+INVALID_RELATIVE_IMPORT = "<invalid-relative-import>"
+
+
 def resolve_base_import(rel_parts: tuple[str, ...], node: ast.ImportFrom) -> str:
     base: tuple[str, ...] = ()
     if node.level:
         package_depth = len(rel_parts) - node.level
-        if package_depth < 0 or (package_depth == 0 and rel_parts[:2] == ("contracts", "primitives")):
-            return "<invalid-relative-import>"
+        # One dot keeps the current package. At least one package component must remain.
+        if package_depth <= 0:
+            return INVALID_RELATIVE_IMPORT
         base = rel_parts[:package_depth]
     if node.module:
         base += tuple(node.module.split("."))
@@ -222,16 +233,17 @@ def resolve_import_module(rel_parts: tuple[str, ...], node: ast.AST, extra_modul
         return []
 
     module = resolve_base_import(rel_parts, node)
-    if module == "<invalid-relative-import>":
+    if module == INVALID_RELATIVE_IMPORT:
         return [(module, node.lineno)]
     names = [alias.name for alias in node.names]
     return [(target, node.lineno) for target in _from_modules(rel_parts, module, names, extra_modules)]
 
 
 def _from_modules(rel_parts, module, names, extra_modules):
-    if names and rel_parts[0] == "contracts" and len(rel_parts) > 2 and module == "contracts":
+    # Within a layered package, check each requested child against its owner's boundary.
+    if names and len(rel_parts) > 2 and module == rel_parts[0] and module in {"contracts", "boxes"}:
         for name in names:
-            yield f"contracts.{name}"
+            yield module if name == "*" else f"{module}.{name}"
         return
     yield module
     for name in names:
