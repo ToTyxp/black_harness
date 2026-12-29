@@ -303,6 +303,48 @@ class OccPlanTreeExam(OccTestBase):
         self.assertEqual(error.exception.code, "CHILD_GATE_FAILED")
         self.assertEqual(_git.head(self.parent), parent)
 
+    def timed_child_merge(self, branch, tip):
+        now = 0
+
+        def delayed(operation, seconds):
+            def run(*args, **kwargs):
+                nonlocal now
+                now += seconds
+                return operation(*args, **kwargs)
+            return run
+
+        with (
+            patch.object(_merge, "monotonic", lambda: now),
+            patch.object(_merge, "_child_delta", delayed(_merge._child_delta, 1)),
+            patch.object(_merge, "_merge_commit", delayed(_merge._merge_commit, 3)),
+            patch.object(_merge, "_check_composite", delayed(_merge._check_composite, 5)),
+            patch.object(_merge._verify, "verify_at", delayed(_merge._verify.verify_at, 11)),
+            patch.object(_git, "advance", delayed(_git.advance, 17)),
+        ):
+            receipt = self.engine.merge_branch(self.repo, branch, tip)
+        return json.loads(Path(receipt.merge_record).read_bytes())["timing"]
+
+    def test_diverged_merge_times_both_construction_passes_separately_from_gate_and_cas(self):
+        tip = self.change(self.add_child("leaf"), "leaf.txt")
+        self.change(self.parent, "parent.txt")
+        self.assertEqual(self.timed_child_merge("leaf", tip), {
+            "merge_construct_ms": (1 + 3 + 1 + 5) * 1000,
+            "child_gate_ms": 11000, "cas_checkout_ms": 17000,
+        })
+
+    def test_fast_forward_timing_counts_only_executed_passes_on_gate_cache_hit(self):
+        tip = self.change(self.add_child("fresh"), "fresh.txt")
+        self.assertEqual(self.timed_child_merge("fresh", tip), {
+            "merge_construct_ms": 2000, "child_gate_ms": 11000, "cas_checkout_ms": 17000,
+        })
+        tip = self.change(self.add_child("cached"), "cached.txt")
+        snapshot = self.engine.active_branch(self.repo, "cached")
+        _snapshots.save_branch_snapshot(self.repo_state, replace(
+            snapshot, gate_verified_sha=tip, gate_verified_contract_version=snapshot.contract_version))
+        self.assertEqual(self.timed_child_merge("cached", tip), {
+            "merge_construct_ms": 1000, "child_gate_ms": 0, "cas_checkout_ms": 17000,
+        })
+
     def test_disjoint_merge_gates_diverged_tip(self):
         first = self.add_child("one")
         second = self.add_child("two")

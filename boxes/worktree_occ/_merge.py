@@ -37,6 +37,7 @@ class _ChildGate:
     verified: str
     current: str
     landing: str | None = field(default=None, compare=False)
+    construct_ms: int = field(default=0, compare=False)
 
 
 def _elapsed_ms(start):
@@ -294,8 +295,11 @@ def _audit_paths(paths, patterns, lease):
 def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, takeover):
     child, parent = request.child, request.parent
     current, verified = request.current, request.verified
-    if gated is not None and request != gated:
-        raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
+    pre_gate_ms = 0
+    if gated is not None:
+        if request != gated:
+            raise BbxError("merge", "BRANCH_CAS_FAILED", child.target_ref)
+        pre_gate_ms = gated.construct_ms
     if pending and pending["parent_instance_id"] != parent.instance_id:
         raise BbxError("merge", "BRANCH_INSTANCE_MISMATCH", parent.target_ref)
     checkout = g.checkout_for_update(repo, parent.target_ref, required=True)
@@ -329,7 +333,7 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
     cached = (cacheable and child.gate_verified_sha == verified
               and child.gate_verified_contract_version == child.contract_version)
     if not takeover and not cached and gated is None:
-        return replace(request, landing=after)
+        return replace(request, landing=after, construct_ms=_elapsed_ms(started))
     if gated and cacheable:
         save_branch_snapshot(state, replace(child, gate_verified_sha=verified,
                                             gate_verified_contract_version=child.contract_version))
@@ -338,7 +342,7 @@ def _prepare_child(repo, state, request, pending, gated, gate_ms, delegation, ta
         changed_files=files, merge_parents=() if fast_forward else (current, verified),
     )
     timing = pending["timing"] if pending and "timing" in pending else {
-        "child_gate_ms": gate_ms, "merge_construct_ms": _elapsed_ms(started), "cas_checkout_ms": 0,
+        "child_gate_ms": gate_ms, "merge_construct_ms": pre_gate_ms + _elapsed_ms(started), "cas_checkout_ms": 0,
     }
     return row, timing
 
