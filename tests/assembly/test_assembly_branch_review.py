@@ -108,7 +108,11 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             self.assertNotIn("prior_review", envelope["scope"])
             self.assertEqual(envelope["scope"]["changed_files"], ["feature.txt"])
             checks = envelope["preflight_checks"]
-            self.assertEqual(checks["gate_verified"], {
+            gate_verified = dict(checks["gate_verified"])
+            duration_ms = gate_verified.pop("duration_ms")
+            self.assertIs(type(duration_ms), int)
+            self.assertGreaterEqual(duration_ms, 0)
+            self.assertEqual(gate_verified, {
                 "ok": True, "command": gate, "exit_code": 0,
                 "full_suite_verified": False, "forbid_redundant_tests": False,
             })
@@ -129,6 +133,10 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             waited = self._submit_wait(*args, "--request-id", "initial", "--allow", "feature.txt", "--verify-cmd", gate)
             review = self._local_bbx(runtime, "review", *args)
         self.assertEqual((review["repo_head_sha"], review["main_base_sha"]), (waited["landed_oid"], base))
+        self.assertIs(type(review["preflight_gate_ms"]), int)
+        self.assertIs(type(review["review_llm_ms"]), int)
+        self.assertGreaterEqual(review["preflight_gate_ms"], 0)
+        self.assertGreaterEqual(review["review_llm_ms"], 0)
         self.assertEqual(len(seen), 2)
 
     def test_goal_only_batch_review_and_upsert_enforce_latest_protection(self) -> None:
