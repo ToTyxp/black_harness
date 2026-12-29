@@ -3,6 +3,7 @@
 from collections import namedtuple
 from contextlib import contextmanager
 from dataclasses import asdict, replace
+import errno
 import json
 import unittest
 from unittest.mock import patch
@@ -85,6 +86,51 @@ class OccBranchSnapshotExam(OccTestBase):
         command(self.repo, "branch", "-m", "feat/saved", "feat/delivery")
         self.assertEqual(engine.branch_configure(self.repo, "delivery", old.contract), old)
         self.assertEqual(engine.active_branch(self.repo, "delivery"), old)
+
+    def test_rebuild_save_failure_before_replace_restores_missing_branch(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self._move_delivery(checkout)
+        path = _records.instance_path(self.repo_state, old.target_ref)
+        original = path.read_bytes()
+
+        def fail_save(state, snapshot, *, replaces):
+            self.assertEqual(replaces, old.instance_id)
+            self.assertEqual(_git.ref_oid(self.repo, old.target_ref), self.base)
+            self.assertEqual(_git.head(checkout), self.base)
+            raise OSError(errno.ENOSPC, "snapshot write failed")
+
+        with patch.object(_snapshots, "save_branch_snapshot", fail_save), self.assertRaises(OSError) as failed:
+            engine.branch_configure(self.repo, "delivery", BranchContract(goal="Replacement"))
+        self.assertEqual(failed.exception.errno, errno.ENOSPC)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIsNone(_git.ref_oid(self.repo, old.target_ref))
+        self.assertFalse(checkout.exists())
+        self.assertNotIn(checkout, [entry.path for entry in _git.worktrees(self.repo)])
+        command(self.repo, "branch", "-m", "feat/saved", "feat/delivery")
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", old.contract), old)
+        self.assertEqual(_git.head(checkout), old.reviews[-1].reviewed_sha)
+
+    def test_rebuild_save_failure_after_replace_keeps_published_instance(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self._move_delivery(checkout)
+        save = _snapshots.save_branch_snapshot
+        contract = BranchContract(goal="Replacement")
+
+        def fail_sync(state, snapshot, *, replaces):
+            save(state, snapshot, replaces=replaces)
+            raise OSError("directory sync failed")
+
+        with patch.object(_snapshots, "save_branch_snapshot", fail_sync), self.assertRaisesRegex(OSError, "sync failed"):
+            engine.branch_configure(self.repo, "delivery", contract)
+        published = _snapshots.load_branch_snapshot(self.repo_state, old.target_ref)
+        self.assertNotEqual(published.instance_id, old.instance_id)
+        self.assertEqual((published.contract, published.reviews), (contract, ()))
+        self.assertEqual(_git.ref_oid(self.repo, old.target_ref), self.base)
+        self.assertEqual(_git.head(checkout), self.base)
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", contract), published)
+        self.assertEqual(_git.ref_oid(self.repo, "refs/heads/feat/saved"), old.reviews[-1].reviewed_sha)
 
     def test_rebuilt_branch_starts_with_independent_instance_and_review_history(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

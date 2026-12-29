@@ -145,6 +145,47 @@ class OccParallelRoundsExam(OccTestBase):
                 self.assertEqual(outcome.failed_result["reason"], "VERIFY_NONZERO_EXIT")
                 self.assertEqual(outcome.attribution["failure_class"], executed_class)
 
+    def test_group_mixed_failure_preserves_first_command_without_attribution(self):
+        candidate = _group_bisect.GroupCandidate("one", "lease", "joined", "ref", "a", {}, "joined", True)
+        failed = VerifyResult(False, 1, "a", "command failed", "VERIFY_NONZERO_EXIT", False)
+        for reason, code in (("VERIFY_SETUP_FAILED", 1), ("VERIFY_POSTCHECK_FAILED", 0),
+                             ("VERIFY_EXECUTION_FAILED", 1)):
+            with self.subTest(reason=reason):
+                incomplete = VerifyResult(False, code, "b", "incomplete", reason, False)
+                with patch.object(_verify, "verify_many", return_value={"b": incomplete, "a": failed}):
+                    outcome = _group_bisect.evaluate_group(
+                        self.repo, self.base, "tip", [("prior", "b")], set(), [candidate],
+                    )
+                self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
+                self.assertIsNone(outcome.attribution)
+
+    def test_group_incomplete_execution_is_not_nondeterministic(self):
+        candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "a", {}, "source", True)
+        for reason, code in (("VERIFY_POSTCHECK_FAILED", 0), ("VERIFY_EXECUTION_FAILED", 1)):
+            with self.subTest(reason=reason):
+                incomplete = VerifyResult(False, code, "a", "incomplete", reason, False)
+                with patch.object(_verify, "verify_many", return_value={"a": incomplete}):
+                    outcome = _group_bisect.evaluate_group(self.repo, self.base, "tip", [], set(), [candidate])
+                self.assertIsNone(outcome.attribution)
+                self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(incomplete))
+
+    def test_group_mixed_baseline_raises_for_real_failure_in_either_order(self):
+        candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "a", {}, "joined", True)
+        joined = {cmd: VerifyResult(False, 1, cmd, "joined", "VERIFY_NONZERO_EXIT", False) for cmd in ("a", "b")}
+        for real, missing in (("a", "b"), ("b", "a")):
+            with self.subTest(real=real):
+                baseline = {
+                    real: VerifyResult(False, 1, real, "baseline failed", "VERIFY_NONZERO_EXIT", False),
+                    missing: VerifyResult(False, 1, missing, "checkout", "VERIFY_SETUP_FAILED", False),
+                }
+                with (patch.object(_verify, "verify_many", side_effect=[joined, baseline]),
+                      self.assertRaises(BbxError) as error):
+                    _group_bisect.evaluate_group(
+                        self.repo, self.base, "tip", [("prior-b", "b"), ("prior-a", "a")], set(), [candidate],
+                    )
+                self.assertEqual(error.exception.code, "BASELINE_VERIFY_FAILED")
+                self.assertIn(f"tip {real}\nbaseline failed", str(error.exception))
+
     def test_group_baseline_setup_failure_preserves_diagnostic(self):
         candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "check", {}, "joined", True)
         failed = VerifyResult(False, 1, "check", "failed", "VERIFY_NONZERO_EXIT", False)
@@ -169,6 +210,21 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
         self.assertEqual(outcome.attribution["failure_class"], "inconclusive_attribution")
         self.assertEqual(outcome.attribution["probe_failure"]["verify"], _group_bisect.verify_dict(setup))
+
+    def test_group_probe_postcheck_failure_preserves_joined_failure(self):
+        first = _group_bisect.GroupCandidate("one", "l1", "first", "r1", "a", {}, "first", True)
+        second = _group_bisect.GroupCandidate("two", "l2", "solo", "r2", "b", {}, "joined", True)
+        passed = VerifyResult(True, 0, "a", "", "", False)
+        failed = VerifyResult(False, 1, "b", "joined failure", "VERIFY_NONZERO_EXIT", False)
+        postcheck = VerifyResult(False, 0, "b", "probe evidence", "VERIFY_POSTCHECK_FAILED", False)
+        checks = [{"a": passed, "b": failed}, {"a": passed}, {"b": postcheck}]
+        with (patch.object(_verify, "verify_many", side_effect=checks),
+              patch.object(_landing, "_replay", return_value="solo")):
+            outcome = _group_bisect.evaluate_group(self.repo, self.base, self.base, [], set(), [first, second])
+        self.assertEqual(outcome.healthy, (first,))
+        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
+        self.assertEqual(outcome.attribution["failure_class"], "inconclusive_attribution")
+        self.assertEqual(outcome.attribution["probe_failure"]["verify"], _group_bisect.verify_dict(postcheck))
 
     def test_dirty_child_retries_landing_without_dispatch(self):
         calls = []

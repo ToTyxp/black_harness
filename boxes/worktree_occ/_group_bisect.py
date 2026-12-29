@@ -55,8 +55,12 @@ def _regression(oid, result, obligations, candidate):
     return _attr("regression_obligation", oid, result.command, [*owners, candidate.slice_id]), result
 
 
-def _setup_failed(result):
-    return result.reason == "VERIFY_SETUP_FAILED"
+def _incomplete(result):
+    return result.reason in ("VERIFY_SETUP_FAILED", "VERIFY_EXECUTION_FAILED", "VERIFY_POSTCHECK_FAILED")
+
+
+def _incomplete_evidence(oid, commands, memo):
+    return any(_incomplete(memo[oid, cmd]) for cmd in commands)
 
 
 def _verify_prefix(repo, tree_oid, commands, memo):
@@ -65,15 +69,11 @@ def _verify_prefix(repo, tree_oid, commands, memo):
         results = _verify.verify_many(repo, tree_oid, pending)
         for cmd in pending:
             memo[tree_oid, cmd] = results[cmd]
-    failure = (None, None)
     for cmd in commands:
         res = memo[tree_oid, cmd]
-        # An incomplete check cannot support attribution across the command set.
-        if _setup_failed(res):
+        if not res.ok:
             return cmd, res
-        if not res.ok and failure[0] is None:
-            failure = (cmd, res)
-    return failure
+    return None, None
 
 
 def _bisect_failure(repo, trees, group, prior_cmds, memo):
@@ -105,12 +105,12 @@ def _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo):
     failed_cmd, failed_res = _verify_prefix(repo, tip, commands, memo)
     if failed_cmd is None:
         return None
-    if _setup_failed(failed_res):
-        return None, failed_res
     for cmd in commands:
         result = memo[tip, cmd]
-        if not result.ok and (tip, cmd) not in prior_passed:
+        if not result.ok and not _incomplete(result) and (tip, cmd) not in prior_passed:
             raise BbxError("lease", "BASELINE_VERIFY_FAILED", f"{tip} {cmd}\n{result.output_tail}")
+    if _incomplete_evidence(tip, commands, memo):
+        return None, failed_res
     return _attr("nondeterministic_command", tip, failed_cmd, [candidate.slice_id]), failed_res
 
 
@@ -119,7 +119,8 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     tree_r = candidate.landed_oid
     prior_cmds = {cmd for _, cmd in prior_slices}
 
-    if _setup_failed(failed_res):
+    commands = prior_cmds | {item.verify_cmd for item in group[:rank]}
+    if _incomplete_evidence(tree_r, commands, memo):
         return None, failed_res
     if rank == 1 and prior_cmds:
         baseline = _baseline_failure(repo, tip, prior_cmds, prior_passed, candidate, memo)
@@ -149,7 +150,7 @@ def _attribute(repo, base_sha, tip, prior_slices, prior_passed, group, rank, fai
     if probe_cmd is None:
         return _attr("multi_candidate_interaction", tree_r, failed_cmd,
                      [item.slice_id for item in group[:rank]]), failed_res
-    if not _setup_failed(probe_res):
+    if not _incomplete_evidence(probe_oid, u_probe, memo):
         for cmd in u_probe:
             if (probe_oid, cmd) in prior_passed and not memo[probe_oid, cmd].ok:
                 return _attr("nondeterministic_command", probe_oid, cmd, [candidate.slice_id]), memo[probe_oid, cmd]

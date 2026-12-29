@@ -322,6 +322,7 @@ def _prepare_checkout(repo, state, target, base, current, *, delegated=False, re
                 # A failed checkout with worktree add -b can leave a new ref bound to the old instance.
                 g.git(repo, "worktree", "add", "--quiet", "--detach", "--", str(path), base)
                 try:
+                    current = g.head(path)
                     g.git(path, "switch", "--quiet", "-c", short)
                 except BbxError:
                     g.git(repo, "worktree", "remove", "--", str(path))
@@ -330,7 +331,8 @@ def _prepare_checkout(repo, state, target, base, current, *, delegated=False, re
                 g.git(repo, "worktree", "add", "--quiet", "-b", short, "--", str(path), base)
         else:
             g.git(repo, "worktree", "add", "--quiet", "--", str(path), short)
-        current = g.ref_oid(repo, target)
+        if not rebuilding:
+            current = g.ref_oid(repo, target)
     return str(path), short, current
 
 
@@ -344,7 +346,15 @@ def child(repo, state, target, *, initial_contract=BranchContract(), coordinator
     if snapshot is None or replaces is not None:
         snapshot = BranchInstanceSnapshot(target, f"inst_{uuid4().hex}", contract=initial_contract,
                                           coordinator=coordinator)
-        save_branch_snapshot(state, snapshot, replaces=replaces)
+        try:
+            save_branch_snapshot(state, snapshot, replaces=replaces)
+        except Exception:
+            if replaces is not None:
+                # Directory sync can fail after atomic replacement. Undo only an unpublished checkout.
+                stored = load_branch_snapshot(state, target)
+                if stored is not None and stored.instance_id == replaces:
+                    _remove_child_checkout(repo, state, target, current)
+            raise
     return path, short, current, snapshot
 
 
@@ -362,10 +372,14 @@ def _clean_child_checkout(repo, state, target, tip):
     return None
 
 
-def _cleanup_child(repo, state, target, tip):
+def _remove_child_checkout(repo, state, target, tip):
     if path := _clean_child_checkout(repo, state, target, tip):
         g.git(repo, "worktree", "remove", "--", str(path))
     g.git(repo, "update-ref", "--no-deref", "-d", target, tip)
+
+
+def _cleanup_child(repo, state, target, tip):
+    _remove_child_checkout(repo, state, target, tip)
     _delete_branch_snapshot(state, target)
 
 
