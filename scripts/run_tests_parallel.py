@@ -102,7 +102,7 @@ def _class_tasks(module, path):
                 and getattr(case.setUpClass, "__func__", None) is unittest.TestCase.setUpClass.__func__
                 and getattr(case.tearDownClass, "__func__", None) is unittest.TestCase.tearDownClass.__func__):
             average = class_size / len(methods)
-            tasks.extend((True, method_sizes.get(method, average) * weight, f"{target}.{method}")
+            tasks.extend((True, (class_size + method_sizes.get(method, average)) * weight, f"{target}.{method}")
                          for method in methods)
         else:
             tasks.append((weight > 1, class_size * weight, target))

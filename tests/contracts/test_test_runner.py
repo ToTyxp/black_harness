@@ -359,6 +359,31 @@ class RuntimeTestBase(unittest.TestCase):
         self.assertIn("matches no selected tasks", self.run_cli(
             "tests/assembly", "--first", f"{heavy}.test_missing", expected=2))
 
+    def test_heavy_assembly_short_wrappers_inherit_class_weight_ahead_of_smaller_classes(self):
+        self.write_assembly_suite()
+        (self.root / "tests/assembly/test_wrappers.py").write_text('''
+import unittest
+
+class RuntimeTestBase(unittest.TestCase):
+    pass
+
+class LargeRollback(RuntimeTestBase):
+    def helper(self):
+        return "''' + ("x" * 600) + '''"
+    def test_wrap_a(self): return self.helper()
+    def test_wrap_b(self): return self.helper()
+
+class SmallBase(RuntimeTestBase):
+    def test_only(self):
+        return "''' + ("y" * 200) + '''"
+''')
+        ordered = self.passed_tasks("tests/assembly")
+        wrap_a = ordered.index("tests.assembly.test_wrappers.LargeRollback.test_wrap_a")
+        wrap_b = ordered.index("tests.assembly.test_wrappers.LargeRollback.test_wrap_b")
+        small = ordered.index("tests.assembly.test_wrappers.SmallBase")
+        self.assertLess(wrap_a, small)
+        self.assertLess(wrap_b, small)
+
     def test_assembly_module_without_git_has_only_current_snapshot(self):
         self.write_assembly_suite()
         ordered = self.passed_tasks("tests/assembly", "--granularity", "module",
