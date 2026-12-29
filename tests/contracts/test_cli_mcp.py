@@ -14,6 +14,16 @@ from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 
 
 class McpTransportTests(TestCase):
+    def test_wait_preserves_omitted_and_explicit_timeouts(self):
+        args = {"repo": "/repo", "branch": "feat/test"}
+        self.assertEqual(mcp_args_to_cli_argv("wait", args),
+                         (["wait", "--branch=feat/test", "--", "/repo"], None))
+        for value in (30, 30.5, "12.50"):
+            with self.subTest(value=value):
+                argv, payload = mcp_args_to_cli_argv("wait", {**args, "timeout_sec": value})
+                self.assertEqual(argv, ["wait", "--branch=feat/test", f"--timeout-sec={value}", "--", "/repo"])
+                self.assertIsNone(payload)
+
     def test_consult_default_repo_and_prompt_transport(self):
         for args in ({"prompt_text": "问"}, {"prompt_text": "问", "repo": "."}):
             self.assertEqual(mcp_args_to_cli_argv("consult", args, stdin_threshold_bytes=2),

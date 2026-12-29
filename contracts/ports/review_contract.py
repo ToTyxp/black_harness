@@ -86,8 +86,11 @@ class ReviewPreflightResult:
         object.__setattr__(self, "details", _freeze(self.details))
 
     def to_dict(self) -> dict[str, Any]:
-        result = {"ok": self.ok, **_plain(self.details)}
-        if not self.ok:
+        result = {**_plain(self.details), "ok": self.ok}
+        if self.ok:
+            result.pop("exit_code", None)
+            result.pop("reason", None)
+        else:
             result.update(exit_code=self.exit_code, reason=self.reason)
         return result
 

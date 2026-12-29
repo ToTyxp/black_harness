@@ -166,6 +166,20 @@ class ReviewEngineExam(TestCase):
                     with self.assertRaisesRegex(ValueError, f"preflight.{field}"):
                         load_review_policy(path)
 
+    def test_preflight_details_cannot_override_status_in_result_or_envelope(self):
+        nested = {"ok": False, "exit_code": 9, "reason": "nested"}
+        for ok, code, reason in ((True, 0, None), (False, 7, "REVIEW_GATE_FAILED")):
+            with self.subTest(ok=ok):
+                details = {"ok": not ok, "exit_code": 99, "reason": "other", "gate_result": nested}
+                checks = ReviewPreflightResult(ok, details, exit_code=code, reason=reason)
+                envelope = ReviewEnvelope("trunk_final", self.review.branch, HEAD, self.review.base_ref,
+                                          BASE, self.review.diff_stat, False, checks, {}, {})
+                expected = {"ok": ok, "gate_result": nested}
+                if not ok:
+                    expected.update(exit_code=code, reason=reason)
+                self.assertEqual(checks.to_dict(), expected)
+                self.assertEqual(envelope.to_dict()["preflight_checks"], expected)
+
     def test_review_values_are_frozen_through_nested_receipt_and_envelope_fields(self):
         policy = get_review_policy()
         checks = preflight(self.occ, self.review, self.contract.gate, (), policy)

@@ -213,6 +213,17 @@ class StrictJsonTests(unittest.TestCase):
         with self.assertRaises(StrictJsonError):
             loads_strict('"\ud800"')
 
+    def test_escaped_surrogates_require_pairs_in_keys_and_values(self):
+        for raw in (r'"\ud800"', r'"\udfff"', r'{"a":["before\ud800after"]}',
+                    r'[{"\udc00":1}]', r'{"a":{"\ud800":null}}', r'"\ud800\u0041"'):
+            for source in (raw, raw.encode(), bytearray(raw.encode())):
+                with self.subTest(source=source), self.assertRaises(StrictJsonError):
+                    loads_strict(source)
+            with self.assertRaises(StrictJsonError):
+                load_strict(BytesIO(raw.encode()))
+        self.assertEqual(loads_strict(r'[{"\ud83d\ude42":"\ud83d\ude42"}]'), [{"🙂": "🙂"}])
+        self.assertEqual(loads_strict(r'"\\ud800"'), r'\ud800')
+
     def test_invalid_payloads_fail(self):
         for raw in (
             b'', b' \n', b'\xef\xbb\xbf{}', '{}'.encode('utf-16'), b'"\xc0\x80"', b'"\xed\xa0\x80"',
@@ -229,7 +240,8 @@ class StrictJsonTests(unittest.TestCase):
     def test_cli_codes_and_phase(self):
         self.assertEqual(load_json_strict("{}"), {})
         for raw, code in ((b'[{"a":1,"a":2}]', "DUPLICATE_KEY"), ("1e999", "INVALID_JSON"),
-                          (b"\xff", "INVALID_JSON")):
+                          (b"\xff", "INVALID_JSON"), (r'"\ud800"', "INVALID_JSON"),
+                          (r'{"\udfff":0}', "INVALID_JSON")):
             with self.assertRaises(BbxError) as caught:
                 load_json_strict(raw, phase="mcp")
             exc = caught.exception
@@ -237,6 +249,28 @@ class StrictJsonTests(unittest.TestCase):
         with self.assertRaises(BbxError) as caught:
             load_json_strict("[")
         self.assertEqual(caught.exception.phase, "cli")
+
+    def test_encoder_rejects_non_string_keys_and_name_collisions(self):
+        for encode in (dumps_strict, dumps_bytes_strict):
+            for key, name in ((1, "1"), (1.5, "1.5"), (True, "true"), (False, "false"), (None, "null")):
+                for mapping in ({key: 1}, {key: 1, name: 2}):
+                    for obj in (mapping, {"items": [mapping]}, (mapping,)):
+                        with self.subTest(encode=encode, obj=obj), self.assertRaises(StrictJsonError):
+                            encode(obj)
+            valid = {"1": 1, "true": [{"1": 2}], "null": None}
+            self.assertEqual(loads_strict(encode(valid, sort_keys=True)), valid)
+
+    def test_encoder_rejects_distinct_string_keys_with_identical_wire_names(self):
+        class IdentityKey(str):
+            __hash__ = object.__hash__
+            __eq__ = object.__eq__
+
+        mapping = {IdentityKey("same"): 1, IdentityKey("same"): 2}
+        self.assertEqual(len(mapping), 2)
+        for encode in (dumps_strict, dumps_bytes_strict):
+            for obj in (mapping, [{"nested": mapping}]):
+                with self.subTest(encode=encode, obj=obj), self.assertRaises(StrictJsonError):
+                    encode(obj)
 
     def test_encoder_cannot_enable_non_finite_values(self):
         for encode in (dumps_strict, dumps_bytes_strict):

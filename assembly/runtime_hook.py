@@ -273,6 +273,16 @@ def _overflow_receipt(raw: str, artifact_dir: str, conv_id: str) -> tuple[dict[s
     return None, None
 
 
+def public_receipt_exit_code(receipt: Mapping[str, Any], process_exit: int | None) -> int:
+    """Preserve nonzero exits and require explicit success with complete evidence."""
+    if process_exit:
+        return process_exit
+    reported = receipt.get("exit_code")
+    if type(reported) is int and reported:
+        return reported
+    return 0 if receipt.get("ok") is True and receipt.get("evidence_incomplete") is not True else 1
+
+
 def _post_tool_result(payload: Mapping[str, Any], artifact_dir: str, conv_id: str) -> tuple[dict[str, Any], int, bool]:
     failed = bool(payload.get("error"))
     raw_output = next((payload[key] for key in ("toolResult", "output", "result")
@@ -291,11 +301,9 @@ def _post_tool_result(payload: Mapping[str, Any], artifact_dir: str, conv_id: st
         decoded, file_exit = _overflow_receipt(raw_output, artifact_dir, conv_id)
         wrapper_exit = wrapper_exit or file_exit
     if decoded is None:
-        failed |= has_output
-        decoded = {}
-    decoded_exit = decoded.get("exit_code")
-    exit_code = wrapper_exit or (decoded_exit if type(decoded_exit) is int else 0)
-    return decoded, exit_code or (1 if failed else 0), has_output
+        return {}, wrapper_exit or int(failed or has_output), has_output
+    exit_code = public_receipt_exit_code(decoded, wrapper_exit)
+    return decoded, exit_code or int(failed), has_output
 
 
 def _record_session_pointer(rt: RuntimeContainer, event: FactEventInput) -> None:
@@ -308,7 +316,7 @@ def _post_receipt(rt: RuntimeContainer, payload: Mapping[str, Any], subcommand: 
                   repo: str, branch: str, verified_sha: str,
                   artifact_dir: str, conv_id: str) -> tuple[bool, int, str, bool]:
     decoded, failed_exit, has_output = _post_tool_result(payload, artifact_dir, conv_id)
-    ok = failed_exit == 0 and decoded.get("ok") is True
+    ok = has_output and failed_exit == 0
     receipt_id = ""
     if not has_output and not failed_exit and subcommand == "merge-main" and repo:
         candidate = merge_receipt_key(repo, branch, verified_sha)

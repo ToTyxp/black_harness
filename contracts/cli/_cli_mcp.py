@@ -18,7 +18,7 @@ from contracts.policies.model_policy import (
     DETACH_TIMEOUT_SEC, MAX_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, WORKER_REASONING_EFFORTS,
 )
 from contracts.ports.runner_contract import POOL_STARTUP_TIMEOUT_SEC
-from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
+from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC
 from vocab import DELEGATION_BRANCH_SEP, BbxError
 
 MCP_SERVER_KEY = "bbx"
@@ -151,7 +151,7 @@ _MCP_OPTION_DESCRIPTIONS = {
     "wait": {
         "--branch": _DELIVERY_BRANCH_DESCRIPTION,
         "--lease-ids": "Optional subset of lease IDs to wait on; omit to wait on any open lease for the branch.",
-        "--timeout-sec": "Bounded wait timeout in seconds (default 240s to stay below MCP call timeout).",
+        "--timeout-sec": f"Bounded wait timeout in seconds (default {DEFAULT_WAIT_TIMEOUT_SEC:g}s to stay below MCP call timeout).",
     },
     "abort": {
         "--branch": _DELIVERY_BRANCH_DESCRIPTION,
