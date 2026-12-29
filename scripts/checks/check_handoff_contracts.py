@@ -88,12 +88,8 @@ _PLAIN_CLASS = re.compile(r"^(class \w+:)[ \t]*\n((?:[ \t][^\n]*\n|\n)+)", re.M)
 
 
 def _contract_ports(source, file, receipts, returns):
-    try:
-        headers = _PLAIN_CLASS.sub(lambda m: m[1] + " ...\n" + "\n" * m[2].count("\n"), source)
-        tree = _declarations(headers, file)
-    except SyntaxError:
-        # A column-zero comment or literal can interrupt an indented body.
-        tree = ast.parse(source, file)
+    headers = _PLAIN_CLASS.sub(lambda m: m[1] + " ...\n" + "\n" * m[2].count("\n"), source)
+    tree = _declarations(source, file, headers)
     ports = {}
     for cls in tree.body:
         if not isinstance(cls, ast.ClassDef):
@@ -124,8 +120,19 @@ def _stub(match):
     return match[1] + " ...\n" + "\n" * match[3].count("\n")
 
 
-def _declarations(source, file):
-    return ast.parse(_BODY.sub(_stub, source + "\n"), file)
+def _parse_projection(source, file, projection):
+    try:
+        return ast.parse(projection, file)
+    except SyntaxError:
+        # A column-zero comment or literal can interrupt an elided body.
+        # Only the unmodified module can establish a source syntax error.
+        return ast.parse(source, file)
+
+
+def _declarations(source, file, headers=None):
+    if headers is None:
+        headers = source
+    return _parse_projection(source, file, _BODY.sub(_stub, headers + "\n"))
 
 
 def _assembly_tree(source, file, markers):
@@ -158,11 +165,7 @@ def _assembly_tree(source, file, markers):
             gaps[index] += _stub(match)
         else:
             gaps[index] += "\n" * match[0].count("\n")
-    try:
-        return ast.parse("".join(gaps), file)
-    except SyntaxError:
-        # A column-zero comment or literal can interrupt an indented body.
-        return ast.parse(source, file)
+    return _parse_projection(source, file, "".join(gaps))
 
 
 _CLASS_HEAD = re.compile(r"^class[ \t]", re.M)
@@ -170,12 +173,15 @@ _CLASS_HEAD = re.compile(r"^class[ \t]", re.M)
 
 def _exported_function(source, file, name):
     # A staticmethod export needs just its top-level function signature.
-    start = source.rfind("\ndef " + name + "(") + 1
+    prefix = f"def {name}("
+    start = max(source.rfind("\n" + prefix), source.rfind("\nasync " + prefix)) + 1
     match = _BODY.match(source, start)
-    if match and match[1].startswith("def " + name + "("):
-        return ast.parse("\n" * source.count("\n", 0, start) + match[1] + " ...", file).body[0]
-    return next((fn for fn in _declarations(source, file).body
-                 if isinstance(fn, _FUNCTION) and fn.name == name), None)
+    if match and match[1].startswith((prefix, "async " + prefix)):
+        header = "\n" * source.count("\n", 0, start) + match[1] + " ..."
+        tree = _parse_projection(source, file, header)
+    else:
+        tree = _declarations(source, file)
+    return next((fn for fn in tree.body if isinstance(fn, _FUNCTION) and fn.name == name), None)
 
 
 def _implementations(boxes, ports, types, issues):
@@ -196,9 +202,10 @@ def _implementations(boxes, ports, types, issues):
         try:
             source = boxes[file][0]
             # Bases and static exports resolve through the declaration index.
+            headers = source
             if first := _CLASS_HEAD.search(source):
-                source = "\n" * source.count("\n", 0, first.start()) + source[first.start():]
-            tree = _declarations(source, file)
+                headers = "\n" * source.count("\n", 0, first.start()) + source[first.start():]
+            tree = _declarations(source, file, headers)
         except SyntaxError as exc:
             issues.append(Finding(file, exc.lineno, f"cannot scan source: {exc}", _FIX))
             continue
@@ -246,15 +253,20 @@ def _implementations(boxes, ports, types, issues):
     found = set()
     for (box, name), (file, cls) in classes.items():
         implements = {_name(base) for base in cls.bases} & ports.keys()
-        if name in types:
-            implements.add(types[name])
+        implements.update(types.get(name, ()))
         if not implements:
             continue
+        types[name] = implements
+        found.update(implements)
         available = methods(box, cls, set())
-        for port in implements:
-            types[name] = port
-            found.add(port)
+        declared_by = {}
+        for port in sorted(implements):
             for method, public in ports[port].items():
+                previous = declared_by.setdefault(method, port)
+                other = ports[previous][method]
+                if other != public:
+                    issues.append(Finding(file, cls.lineno, f"{name} has conflicting Port signatures: "
+                                          f"{previous}.{method}{other} and {port}.{method}{public}", _FIX))
                 if method not in available:
                     issues.append(Finding(file, cls.lineno, f"{name} missing {port}.{method}", _FIX))
                     continue
@@ -306,7 +318,10 @@ def _annotation(node, types, receipts):
 
 
 def _assembly(files, ports, types, issues, receipts, returns):
-    types.update(RuntimeContainer="RuntimeContainer", build_runtime="RuntimeContainer")
+    # Receiver sets must remain hashable through aliases, annotations and receipt checks.
+    types = {name: frozenset(owners) for name, owners in types.items()}
+    runtime = frozenset({"RuntimeContainer"})
+    types.update(RuntimeContainer=runtime, build_runtime=runtime)
     types.update({name: name for name in receipts})
     results = {key: _annotation(annotation, types, receipts) for key, annotation in returns.items()}
     fields, container_methods, imports = {}, {}, {}
@@ -331,20 +346,27 @@ def _assembly(files, ports, types, issues, receipts, returns):
                                for n in cls.body if isinstance(n, ast.AnnAssign)})
                 container_methods.update({fn.name: fn for fn in cls.body if isinstance(fn, _FUNCTION)})
     ports["RuntimeContainer"] = {name: _signature(fn) for name, fn in container_methods.items()}
-    runtime_names = dict.fromkeys(("rt", "runtime", "container"), "RuntimeContainer")
+    runtime_names = dict.fromkeys(("rt", "runtime", "container"), runtime)
 
     def resolve(node, bindings):
         if type(node) is ast.Name:
             return bindings.get(node.id)
         if isinstance(node, ast.Call):
-            return aliases.get(_name(node.func)) or results.get(resolve(node.func, bindings))
+            if kind := aliases.get(_name(node.func)):
+                return kind
+            target = resolve(node.func, bindings)
+            if isinstance(target, tuple):
+                owners, method = target
+                for port in sorted(owners):
+                    if kind := results.get((port, method)):
+                        return kind
         if isinstance(node, ast.Attribute):
             owner = resolve(node.value, bindings)
-            if owner == "RuntimeContainer" and node.attr in fields:
+            if owner == runtime and node.attr in fields:
                 return fields[node.attr]
-            if isinstance(owner, tuple) and owner[0] == "RuntimeContainer":
+            if isinstance(owner, tuple) and owner[0] == runtime:
                 return owner
-            if owner in ports:
+            if isinstance(owner, frozenset):
                 return (owner, node.attr)
         if isinstance(node, ast.IfExp):
             return resolve(node.body, bindings) or resolve(node.orelse, bindings)
@@ -364,6 +386,20 @@ def _assembly(files, ports, types, issues, receipts, returns):
             issues.append(Finding(file, node.lineno, f"dictionary revalidation of typed receipt {kind}",
                                   "use dataclass attributes and leave validation to the contract"))
 
+    def check_call(node, owners, method):
+        declared = sorted(port for port in owners if method in ports[port])
+        try:
+            if not declared:
+                raise TypeError("undeclared method")
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
+                raise TypeError("use explicit Port arguments")
+            keywords = {k.arg: k.value for k in node.keywords}
+            for port in declared:
+                ports[port][method].bind(*node.args, **keywords)
+        except TypeError as exc:
+            names = ", ".join(f"{port}.{method}" for port in declared or sorted(owners))
+            issues.append(Finding(file, node.lineno, f"{names}: {exc}", _FIX))
+
     def scan(node, bindings):
         # Attribute chains have no checks of their own, but their base may call a Port.
         while type(node) is ast.Attribute:
@@ -377,7 +413,7 @@ def _assembly(files, ports, types, issues, receipts, returns):
                 bindings[arg.arg] = (_annotation(arg.annotation, aliases, receipts) if arg.annotation
                                      else runtime_names.get(arg.arg))
             if node in container_methods.values():
-                bindings["self"] = "RuntimeContainer"
+                bindings["self"] = runtime
             # Annotations supply bindings. Only walk executable expressions here.
             for default in node.args.kw_defaults + node.args.defaults:
                 scan(default, bindings)
@@ -419,15 +455,7 @@ def _assembly(files, ports, types, issues, receipts, returns):
                     check_mapping(node, node.args[0], bindings)
             target = resolve(node.func, bindings)
             if isinstance(target, tuple):
-                port, method = target
-                try:
-                    if method not in ports[port]:
-                        raise TypeError("undeclared method")
-                    if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
-                        raise TypeError("use explicit Port arguments")
-                    ports[port][method].bind(*node.args, **{k.arg: k.value for k in node.keywords})
-                except TypeError as exc:
-                    issues.append(Finding(file, node.lineno, f"{port}.{method}: {exc}", _FIX))
+                check_call(node, *target)
         # Follow parser fields in order without building iterators for each node.
         for field in node._fields:
             value = getattr(node, field)
@@ -549,7 +577,7 @@ def _scan_repository(root: Path) -> list[Finding]:
                 if file.startswith("boxes/"):
                     # Keep standalone functions for staticmethod exports and
                     # classes for transitive mixins, even without a Port name.
-                    declarations = re.findall(r"\n(class|def)\s+(\w+)", "\n" + source)
+                    declarations = re.findall(r"\n(class|(?:async[ \t]+)?def)[ \t]+(\w+)", "\n" + source)
                     if declarations:
                         boxes[file] = source, declarations
                 elif file.startswith("assembly/"):
@@ -561,10 +589,10 @@ def _scan_repository(root: Path) -> list[Finding]:
 
     # Resolve across all contract files, including nested and forward references.
     receipts.intersection_update(name for annotation in returns.values() for name in _return_names(annotation))
-    types = {port: port for port in ports}
+    types = {port: {port} for port in ports}
     for port in ports:
         for suffix in ("", "Engine", "Impl"):
-            types[port.removesuffix("Port") + suffix] = port
+            types.setdefault(port.removesuffix("Port") + suffix, set()).add(port)
     _implementations(boxes, ports, types, issues)
     trees = {}
     markers = (*types, *receipts, "RuntimeContainer", "build_runtime")

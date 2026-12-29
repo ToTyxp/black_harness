@@ -9,12 +9,12 @@ from pathlib import Path
 if __package__:
     from ._common import (
         Finding, LAYERS, UNRESOLVED_IMPORT, call_aliases, call_name, dynamic_import, iter_repo_files,
-        python_heredocs, read_source, resolve_base_import,
+        python_snippets, read_source, resolve_base_import,
     )
 else:
     from _common import (
         Finding, LAYERS, UNRESOLVED_IMPORT, call_aliases, call_name, dynamic_import, iter_repo_files,
-        python_heredocs, read_source, resolve_base_import,
+        python_snippets, read_source, resolve_base_import,
     )
 
 
@@ -115,8 +115,8 @@ def _path_engine(node):
 
 
 def _persistent_temp(call):
-    # delete is the ninth positional parameter of NamedTemporaryFile.
-    values = list(call.args[8:9])
+    # NamedTemporaryFile accepts delete as its eighth positional argument.
+    values = list(call.args[7:8])
     values.extend(value for key, value, _ in _keyword_arguments(call) if key == "delete")
     return any(isinstance(value, ast.Constant) and not value.value for value in values)
 
@@ -205,18 +205,35 @@ def _environment_violation(node, aliases, keys):
     elif isinstance(node, ast.Compare):
         if isinstance(node.ops[0], (ast.In, ast.NotIn)) and _environment(node.comparators[0], aliases):
             key = _env_key(node.left, keys)
-    elif isinstance(node, (ast.comprehension, ast.For)):
-        # Command guards inspect GIT_ arguments too. Only flag iteration that filters keys.
-        filters = node.ifs if isinstance(node, ast.comprehension) else [
-            stmt.test for stmt in node.body if isinstance(stmt, ast.If)
-        ]
-        for test in filters:
-            for part in ast.walk(test):
-                if (isinstance(part, ast.Call) and call_name(part.func, aliases) == "startswith"
-                        and part.args and any(_env_key(arg, keys) == "GIT_" for arg in ast.walk(part.args[0]))):
-                    return "private Git environment cleanup"
     if key.startswith(("BBX_", "CODEX_")):
         return f"direct environment read {key}"
+
+
+def _filters_git_keys(filters, aliases, keys):
+    return any(
+        isinstance(part, ast.Call) and call_name(part.func, aliases) == "startswith"
+        and part.args and any(_env_key(arg, keys) == "GIT_" for arg in ast.walk(part.args[0]))
+        for test in filters for part in ast.walk(test)
+    )
+
+
+def _git_cleanup_lines(node, aliases, keys):
+    if isinstance(node, ast.For):
+        loops = [(node, [stmt.test for stmt in node.body if isinstance(stmt, ast.If)])]
+    elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        loops = ((loop, loop.ifs) for loop in node.generators)
+    else:
+        return
+    for loop, filters in loops:
+        if not _filters_git_keys(filters, aliases, keys):
+            continue
+        # Literal labels can be classified without touching an environment mapping.
+        # Inspect the whole expression so an env.pop() in the result stays visible.
+        if (isinstance(loop.iter, (ast.List, ast.Tuple, ast.Set))
+                and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in loop.iter.elts)
+                and not any(_environment(part, aliases) for part in ast.walk(node))):
+            continue
+        yield loop.target.lineno
 
 
 def _host_findings(file, nodes, offset, aliases):
@@ -239,9 +256,11 @@ def _host_findings(file, nodes, offset, aliases):
                 elif (key := _env_key(value, keys)).startswith(("BBX_", "CODEX_", "GIT_")):
                     keys[target.id] = key
     for node in nodes:
-        if check_env and (violation := _environment_violation(node, aliases, keys)):
-            line = node.target.lineno if isinstance(node, ast.comprehension) else node.lineno
-            yield Finding(file, offset + line, violation, f"use {ENV_OWNER}")
+        if check_env:
+            if violation := _environment_violation(node, aliases, keys):
+                yield Finding(file, offset + node.lineno, violation, f"use {ENV_OWNER}")
+            for line in _git_cleanup_lines(node, aliases, keys):
+                yield Finding(file, offset + line, "private Git environment cleanup", f"use {ENV_OWNER}")
         if isinstance(node, ast.Call):
             for operation, line in _stateful_calls(node, aliases):
                 if file not in _STATEFUL_OWNERS[operation]:
@@ -350,12 +369,10 @@ def scan_repository(root: Path, paths=None) -> list[Finding]:
         if report and primitive and path.suffix == ".py" and path.name != "__init__.py":
             primitives[".".join(rel.with_suffix("").parts)] = (file, 1)
         try:
-            contents = read_source(path, check_text=path.parent.name == "hooks")
+            contents = read_source(path, check_text=False)
             if contents is None:
                 continue
-            source, _, shell = contents
-            snippets = python_heredocs(source) if shell else [(source, 0)]
-            for snippet, offset in snippets:
+            for snippet, offset in python_snippets(*contents):
                 scanned += int(report)
                 issues.extend(findings(file, snippet, offset, report=report, primitives=primitives,
                                        callers=callers if production and not primitive else None))

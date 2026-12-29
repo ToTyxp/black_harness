@@ -1,6 +1,7 @@
 """Exercise primitive ownership fences against isolated source trees."""
 
 import contextlib
+import inspect
 import io
 from pathlib import Path
 import tempfile
@@ -48,6 +49,43 @@ class PrimitiveGateTests(unittest.TestCase):
                 self.write(path, source)
                 self.assertEqual([i.file for i in check_box_boundaries.scan_repository(self.root)], [path])
 
+    def test_relative_import_depth_is_independent_of_package_name(self):
+        paths = {
+            "contracts/primitives/example.py": "primitives",
+            "contracts/policies/example.py": "primitives",
+            "contracts/ports/example.py": "policies",
+            "contracts/cli/example.py": "ports",
+            "boxes/sample/example.py": "sample",
+            "assembly/nested/example.py": "shared",
+            "vocab/nested/example.py": "shared",
+        }
+        for path, member in paths.items():
+            self.write(path, f"from .. import {member}\nfrom ...os import path\nfrom ....os import path\n")
+        issues = check_box_boundaries.scan_repository(self.root)
+        self.assertCountEqual(
+            [(issue.file, issue.line, issue.invariant) for issue in issues],
+            [(path, line, "relative import escapes package root") for path in paths for line in (2, 3)],
+        )
+
+    def test_valid_relative_import_still_obeys_contract_order(self):
+        path = "contracts/policies/example.py"
+        self.write(path, "from .. import primitives\nfrom .. import ports\n")
+        issue, = check_box_boundaries.scan_repository(self.root)
+        self.assertEqual((issue.file, issue.line), (path, 2))
+        self.assertIn("contracts.policies".replace(".", "/"), issue.invariant)
+        self.assertIn("contracts.ports", issue.invariant)
+
+    def test_box_package_members_follow_the_same_boundary_as_direct_imports(self):
+        self.write("boxes/sample/__init__.py", "")
+        path = "boxes/sample/worker.py"
+        self.write(path, "import boxes.sample\nfrom boxes import sample as own\n"
+                   "from .. import sample\n__import__('boxes', fromlist=['sample'])\n"
+                   "from boxes import sample, other\nimport boxes.other\nimport boxes\nfrom boxes import *\n")
+        issues = check_box_boundaries.scan_repository(self.root)
+        self.assertEqual([(issue.file, issue.line) for issue in issues], [(path, n) for n in (5, 6, 7, 8)])
+        for issue in issues[:2]:
+            self.assertIn("boxes.other", issue.invariant)
+
     def test_direct_aliased_and_dynamic_json(self):
         for source in (
             "import os, json as j", "from json.decoder import JSONDecoder as D",
@@ -84,12 +122,39 @@ class PrimitiveGateTests(unittest.TestCase):
                  "u.normalize('NFC', value)\nwrite_scopes_overlap(a, b)")
         self.assertFalse(list(gate.findings("assembly/example.py", clean)))
 
+    def test_named_temporary_file_delete_matches_signature_binding(self):
+        signature = inspect.signature(tempfile.NamedTemporaryFile)
+        prefix = ("w", -1, None, None, None, None, None)
+        options = {"errors": None}
+        if "delete_on_close" in signature.parameters:
+            options["delete_on_close"] = False
+        for args, kwargs, delete in (
+            (prefix, {}, True),
+            (prefix + (False,), {}, False),
+            (prefix + (True,), options, True),
+            ((), {"delete": False}, False),
+            ((), {"delete": True}, True),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                self.assertIs(bound.arguments["delete"], delete)
+                arguments = [repr(value) for value in args]
+                arguments.extend(f"{key}={value!r}" for key, value in kwargs.items())
+                source = f"tempfile.NamedTemporaryFile({', '.join(arguments)})"
+                issues = list(gate.findings(gate.JSON_OWNER, source))
+                self.assertEqual([issue.invariant for issue in issues],
+                                 [] if delete else ["forbidden NamedTemporaryFile call"])
+                self.assertFalse(list(gate.findings(gate.ATOMIC_OWNER, source)))
+        with self.assertRaises(TypeError):
+            signature.bind(*prefix, True, False)
+
     def test_atomic_owner_and_safe_temporary_files(self):
         for source in (
             "import tempfile as t\nt.mkstemp()", "from tempfile import mkstemp as make\nmake()",
             "from tempfile import NamedTemporaryFile as tmp\ntmp(delete=False)",
             "tempfile.NamedTemporaryFile(**{'delete': False})",
-            "NamedTemporaryFile('w', -1, None, None, None, None, None, None, False)",
+            "NamedTemporaryFile('w', -1, None, None, None, None, None, False)",
             "stream.truncate()", "stream.truncate(0)", "clear = stream.truncate\nclear()",
         ):
             with self.subTest(source=source):
@@ -122,6 +187,26 @@ class PrimitiveGateTests(unittest.TestCase):
                  "messages.get('CODEX_ERROR')\n'BBX_EXIT' in codes\n"
                  "any(word.startswith('GIT_') for word in argv)")
         self.assertFalse(list(gate.findings("boxes/example/worker.py", clean)))
+
+    def test_literal_git_labels_are_distinct_from_environment_cleanup(self):
+        path = "assembly/example.py"
+        for source in (
+            "[tag for tag in ('GIT_OK', 'OTHER') if tag.startswith('GIT_')]",
+            "{tag for tag in ['GIT_OK', 'OTHER'] if not tag.startswith('GIT_')}",
+            "for tag in {'GIT_OK', 'OTHER'}:\n    if tag.startswith('GIT_'): print(tag)",
+        ):
+            with self.subTest(source=source):
+                self.assertFalse(list(gate.findings(path, source)))
+        for source in (
+            "source = os.environ.copy()\n[k for k in source.keys() if not k.startswith('GIT_')]",
+            "{k: v for k, v in mapping.items() if not k.startswith('GIT_')}",
+            "for k in ('GIT_DIR', 'PATH'):\n    if k.startswith('GIT_'): del env[k]",
+            "[env.pop(k) for k in ['GIT_DIR', 'PATH'] if k.startswith('GIT_')]",
+        ):
+            with self.subTest(source=source):
+                issue, = gate.findings(path, source)
+                self.assertEqual(issue.invariant, "private Git environment cleanup")
+                self.assertFalse(list(gate.findings(gate.ENV_OWNER, source)))
 
     def test_single_box_imports_and_tests_do_not_establish_reuse(self):
         path = "contracts/primitives/example.py"
@@ -190,6 +275,18 @@ class PrimitiveGateTests(unittest.TestCase):
             self.assertEqual(gate.main(args + ["assembly/a.py"]), 1)
         self.assertIn("assembly/a.py:1:", output.getvalue())
         self.assertNotIn("pre-commit", output.getvalue())
+
+    def test_extensionless_hooks_follow_their_interpreter(self):
+        hooks = "boxes/sample/hooks"
+        self.write(f"{hooks}/node", "#!/usr/bin/env node\nconst run = () => console.log('ok');\n")
+        self.write(f"{hooks}/python", "#!/usr/bin/env python3\nimport json\n")
+        self.write(f"{hooks}/shell", "#!/bin/sh\npython3 <<'PY'\nimport json\nPY\n")
+        self.assertEqual([(issue.file, issue.line, issue.invariant) for issue in gate.scan_repository(self.root)], [
+            (f"{hooks}/python", 2, "forbidden import 'json'"),
+            (f"{hooks}/shell", 3, "forbidden import 'json'"),
+        ])
+        issue, = gate.scan_repository(self.root, [f"{hooks}/node"])
+        self.assertEqual(issue.invariant, "zero Python sources scanned")
 
     def test_unparseable_python_fails_closed(self):
         self.write("scripts/publish-release.sh", "python3 <<PY\nimport (\nPY\n")

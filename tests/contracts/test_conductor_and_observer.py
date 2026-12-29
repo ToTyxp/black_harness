@@ -60,6 +60,31 @@ class ConductorTests(unittest.TestCase):
                     errors = check_plugin_manifests(root)
                     (root / file).write_text(original, encoding="utf-8")
                     self.assertEqual([error.file for error in errors], [file], errors)
+
+    def test_runtime_manifest_errors_identify_the_source_file(self):
+        defaults = "assembly/_defaults.py"
+        release = "assembly/build_release.py"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = root / "boxes/conductor/plugin.json"
+            plugin.parent.mkdir(parents=True)
+            shutil.copyfile(CONDUCTOR / "plugin.json", plugin)
+            (root / "assembly").mkdir()
+            for file in (defaults, release):
+                shutil.copyfile(ROOT / file, root / file)
+            self.assertEqual(check_plugin_manifests(root), [])
+            for file in (defaults, release):
+                for source, line in (("# valid first line\nbroken =\n", 2), (None, 1)):
+                    with self.subTest(file=file, source=source):
+                        path = root / file
+                        if source is None:
+                            path.unlink()
+                        else:
+                            path.write_text(source, encoding="utf-8")
+                        errors = check_plugin_manifests(root)
+                        shutil.copyfile(ROOT / file, path)
+                        self.assertEqual([(error.file, error.line) for error in errors], [(file, line)], errors)
+
     def test_plan_audit_model_drift_in_each_example(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
