@@ -90,6 +90,7 @@ class ObserverSubprojectTests(RuntimeTestBase):
         self.assertIsNone(current["merged_at"])
         review, = current["reviews"]
         self.assertTrue(review["started_at"] and review["ended_at"])
+        self.assertTrue(any(name == branch and kind == "write" and end for name, kind, _, end in workers))
         self.assertTrue(any(name == branch and kind == "review" and end for name, kind, _, end in workers))
         ready, = status["runs"][0]["slices"]
         self.assertEqual(ready["tier_retries"], 1)

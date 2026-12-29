@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { MIN, WINDOW } from '../public/timeline.mjs';
 
@@ -55,6 +56,13 @@ async function mount(t) {
   return { elements, listeners, stream, requests, ticks };
 }
 
+test('timeline legend distinguishes worker and read worker labels', async () => {
+  const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('<i class="write"></i>工兵</span>'));
+  assert.ok(html.includes('<i class="read"></i>读工兵</span>'));
+  assert.doesNotMatch(html, /写工兵/);
+});
+
 test('granted read slots include reviews and precede live turn registration', async t => {
   const { elements, stream } = await mount(t);
   function header(pool) {
@@ -86,7 +94,10 @@ test('worker details report the sandbox independently of the worker slot', async
     const turn = { role: 'worker', sandbox, is_worker: true, repo: ref.repo, slice_id: 's1', elapsed_sec: 5 };
     const pool = { running: true, active_worker_turns: 1, active_read_turns: 0, live_turns: [turn] };
     stream.pool({ data: JSON.stringify({ pool, at }) });
-    const [, id] = elements.get('timeline').innerHTML.match(/data-select="([^"]+)">\s*<title>s1 ·/);
+    const timeline = elements.get('timeline').innerHTML;
+    assert.match(timeline, />1 工兵(?: · |<)/);
+    assert.doesNotMatch(timeline, /写工兵/);
+    const [, id] = timeline.match(/data-select="([^"]+)">\s*<title>s1 ·/);
     const dataset = { select: id.replaceAll('&quot;', '"') };
     listeners.click({ target: { closest: () => ({ dataset }) } });
     const summary = elements.get('summary').innerHTML;
