@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { CanonicalFact, assertTopologicalDag } from '../projection.mjs';
 import { correlateFacts } from '../correlator.mjs';
 import { reduceTraceGraphs } from '../reducer.mjs';
+import { appendFileSync, linkSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { ingestLedger, ingestOcc } from '../ingestors.mjs';
+import { ByteBudgetLru } from '../vault.mjs';
+import { fixture } from './fixture.mjs';
 
 const repo = '/repo';
 const ts = n => new Date(Date.UTC(2026, 0, 1, 0, 0, n)).toISOString();
@@ -143,4 +148,98 @@ test('historical deputy generation remains linked after takeover', () => {
   const [g] = reduceTraceGraphs(linked);
   assert.ok(g.edges.some(e => e.to === 'takeover:d' && e.artifact_id === 'draft'));
   assert.equal(g.alerts.closed[0].code, 'UNRESOLVED_BLOCK');
+});
+
+test('daily ingestion isolates providers, unassigned failures and incomplete writes', async t => {
+  const { repo, journal, save, ts: now, event } = fixture(t);
+  const cache = new ByteBudgetLru(1024 * 1024);
+  const read = () => ingestLedger(Date.parse(now), 1, cache);
+  const step = { event_id: 'step', ts: now, provider: 'agy', action: 'agy_response',
+    idempotency_key: 'agy:main:7', local_only: { repo, conversation_id: 'main' },
+    metrics: { created_at: ts(2), input_tokens: 6 } };
+  const hook = { event_id: 'hook', ts: now, provider: 'codex', component: 'codex_hook',
+    action: 'post_tool_bbx', local_only: { repo, conversation_id: 'foreign' } };
+  const failed = { ...hook, event_id: 'denied', anomaly_type: 'HOOK_FAIL_CLOSED', local_only: { workspace: repo } };
+  const busy = { ...event, event_id: 'busy', action: 'turn_failed', local_only: { repo, raw_diag: 'session_busy' },
+    metrics: { ...event.metrics, turn_started: true, turn_id: 'foreign' } };
+  save(journal, [step, hook, failed, busy].map(row => JSON.stringify(row)).join('\n'));
+  appendFileSync(journal, '{bad}\n' + JSON.stringify({ ...event, metrics: { ...event.metrics, turn_id: 'ok' } }));
+  const first = await read();
+  assert.equal(first.corrupt.events, 1);
+  assert.equal(first.rawCounts.ledger_lines, 5);
+  assert.equal(first.unassigned[0].repo, null);
+  assert.equal(first.unassigned[0].payload.anomaly_type, 'HOOK_FAIL_CLOSED');
+  assert.equal(first.facts.find(f => f.kind === 'ledger_hook').payload.conv_id, undefined);
+  appendFileSync(journal, '\n');
+  const warm = await read();
+  assert.deepEqual(warm, await ingestLedger(Date.parse(now), 1));
+  assert.equal(warm.rawCounts.ledger_events, 4);
+  assert.equal(first.facts.length, 3);
+  assert.doesNotMatch(JSON.stringify(warm), /secret|raw_diag/);
+  const linked = correlateFacts({ repo, facts: warm.facts });
+  assert.deepEqual([...linked.grants.codex.get('thread').allowedTurnIds], ['ok']);
+  assert.deepEqual(linked.steps.map(s => [s.conv_id, s.step_index, s.ts, s.trace_id]), [['main', 7, ts(2), 'unbound_stream']]);
+  save(journal, step);
+  assert.equal((await read()).rawCounts.ledger_events, 1);
+  assert.deepEqual((await ingestOcc({ primary: repo, root: null })).facts, []);
+});
+
+test('OCC and ledger correlate archived worker attempts and paired deputy snapshots once', async t => {
+  const { root, repo, save, branch, event, journal, ts: now } = fixture(t);
+  const child = { ...branch, instance_id: 'child', target_ref: 'refs/heads/feat/ui--dep-d',
+    gate_evidence: { instance_id: 'child', created_at: ts(0) } };
+  const path = join(root, 'delegation_branches/d.json');
+  save(path, child);
+  mkdirSync(join(root, 'archive/delegation_branches'), { recursive: true });
+  linkSync(path, join(root, 'archive/delegation_branches/d.json'));
+  save(join(root, 'archive/delegations/d.json'), { delegation_id: 'd', generation: 2, state: 'ESCALATED',
+    parent_instance_id: 'current', child_instance_id: 'child', parent_branch: 'feat/ui', child_branch: 'feat/ui--dep-d',
+    created_ts: Date.parse(ts(1)) / 1000, updated_ts: Date.parse(ts(8)) / 1000 });
+  save(join(root, 'archive/runs/a.json'), { run_id: 'a', instance_id: 'child', target_ref: child.target_ref,
+    slices: { s: { rounds: [{ attempt_states: { base: 'started' }, context_attempt_states: { 'base:ctx1': 'unused' },
+      turn: { session_id: 'thread', turn_id: 'worker', metrics: { started_attempt_ids: ['base'] } } }] } } });
+  save(journal, { ...event, provider: 'codex', correlation_id: 'base', metrics: { session_id: 'thread',
+    turn_id: 'worker', policy_id: 'guard:rpc_roles.worker.readonly', input_tokens: 12 } });
+  const cache = new ByteBudgetLru(1024 * 1024);
+  const read = () => ingestOcc({ primary: repo, root }, cache);
+  const occ = await read();
+  assert.deepEqual(occ, await read());
+  assert.equal(occ.rawCounts.files, 5);
+  assert.equal(occ.rawCounts.instances, 2);
+  assert.equal(occ.rawCounts.started_attempts, 1);
+  assert.equal(occ.rawCounts.slice_rounds, 1);
+  const ledger = await ingestLedger(Date.parse(now), 1);
+  const linked = correlateFacts({ repo, facts: [...occ.facts, ...ledger.facts] });
+  assert.deepEqual(linked.orphan_facts, []);
+  assert.equal(linked.delegations[0].ended_at, ts(8));
+  assert.equal(linked.runs.get('a').trace_id, 'tree:current');
+  assert.equal(linked.runs.get('a').rounds[0].subturns[0].event.input_tokens, 12);
+  assert.deepEqual([...linked.grants.codex.get('thread').allowedTurnIds], ['worker']);
+});
+
+test('only authenticated merge history contributes reviews and damaged lease indexes grant no turns', async t => {
+  const { root, repo, save } = fixture(t);
+  const receipt = { instance_id: 'past', target_ref: 'refs/heads/feat/past', verified_sha: 'sha' };
+  const history = { ...receipt, created_at: ts(0), merged_at: ts(12), reviews: [review(1, 5, 'sha')] };
+  save(join(root, 'merges/past.json'), receipt);
+  save(join(root, 'merges/past.history'), history);
+  save(join(root, 'runs/broken.json'), '{');
+  save(join(root, 'leases/broken+s.json'), { lease_id: 'l', generation: 1, branch: 'feat/ui', run_id: 'broken',
+    slice_id: 's', state: 'UNKNOWN', thread_id: 'thread', turn_id: 'unverified' });
+  const cache = new ByteBudgetLru(1024 * 1024);
+  const read = () => ingestOcc({ primary: repo, root }, cache);
+  const valid = await read();
+  assert.equal(valid.rawCounts.history_reviews, 1);
+  assert.equal(valid.corrupt.runs, 1);
+  assert.equal(valid.leases[0].state, 'UNKNOWN');
+  const linked = correlateFacts({ repo, facts: valid.facts });
+  assert.equal(linked.instances.get('past').reviews[0].review_llm_ms, null);
+  assert.equal(linked.grants.codex.size, 0);
+  for (const field of ['instance_id', 'target_ref', 'verified_sha']) {
+    save(join(root, 'merges/past.history'), { ...history, [field]: 'unrelated' });
+    const invalid = await read();
+    assert.equal(invalid.corrupt.merges, 1);
+    assert.equal(invalid.rawCounts.history_reviews, 0);
+    assert.deepEqual(correlateFacts({ repo, facts: invalid.facts }).instances.get('past').reviews, []);
+  }
 });
