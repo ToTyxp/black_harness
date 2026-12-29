@@ -147,15 +147,20 @@ function materializeRounds(g, run, wave, owner, children) {
       for (const attempt_id of part.startedIds) g.graph.attempts.push({ node_id: infer.id, attempt_id });
     }
     const verify = row.local_verify ?? row.verify;
-    const fail = row.fence_ok === false || verify?.ok === false || row.turn?.ok === false || row.state === 'failed';
+    const cancelled = row.turn?.exit_code === 130 && !row.pinned_oid;
+    const loop = [row.reason, row.turn?.reason].some(v => v?.toUpperCase?.() === 'TURN_LOOP_BREAKER');
+    const fail = !cancelled && (loop || row.fence_ok === false || verify?.ok === false || row.turn?.ok === false || row.state === 'failed');
     const local = g.add('local_gate', 'local_gate:' + suffix, { ...fields,
       status: unknown ? 'unknown' : fail ? 'failed' : row.ended_at ? 'finished' : 'pending' }, gate('local_gate', verify, {
-      fence_ok: boolean(row.fence_ok) ?? null, failure_class: identifier(row.reason ?? row.turn?.reason) ?? null,
-      deliverables: list(row.deliverables).filter(v => shortText(v) !== undefined),
-      read_pins_count: Object.keys(row.read_pins ?? {}).length,
+      fence_ok: cancelled ? null : boolean(row.fence_ok) ?? null,
+      failure_class: loop ? 'TURN_LOOP_BREAKER' : identifier(row.reason ?? row.turn?.reason) ?? null,
+      deliverables: list(row.deliverables ?? row.turn?.deliverables).map(v => typeof v === 'string' ? v : v?.path)
+        .filter(v => shortText(v) !== undefined && v.length),
+      read_pins_count: Object.keys(part.lease?.read_pins ?? row.read_pins ?? {}).length,
       dynamic_read_pins_count: Object.keys(row.dynamic_read_pins ?? {}).length }));
     g.edge(origin, local, label);
     gates.set(slice_id, local);
+    gates.set(row, local);
     if (unknown) g.alert('LEASE_UNKNOWN', local);
     else if (fail) g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
       local, owner.merge || round < run.slices[slice_id].rounds.length || run.slices[slice_id].lease?.state === 'ABSORBED');
@@ -163,60 +168,83 @@ function materializeRounds(g, run, wave, owner, children) {
   return gates;
 }
 
-// A persisted slice_heads map is cumulative. Only commit_map members belong to the final group.
+// commit_map orders the cumulative history. Each settled round owns its verification.
 function publications(run) {
-  if (Array.isArray(run.publications)) return run.publications;
+  const batches = [], failures = new Set();
   const landing = run.landed ?? run.partial_landed;
-  if (!landing) return [];
-  const group = list(landing.commit_map).map(c => c.slice_id);
-  const result = [];
-  for (const [sid, oid] of Object.entries(landing.slice_heads ?? {})) {
-    if (!identifier(oid) || group.includes(sid) || oid === landing.landed_oid) continue;
-    result.push({ landed_oid: oid, slice_heads: { [sid]: oid }, landed_at: run.slices[sid]?.lease?.ended_at });
+  for (const pub of run.publications ?? (landing ? [landing] : [])) {
+    const heads = new Map(Object.entries(pub.slice_heads ?? {}));
+    const commits = list(pub.commit_map).filter(c => identifier(c.landed_oid) &&
+      (!pub.slice_heads || heads.get(c.slice_id) === c.landed_oid));
+    const order = new Map(commits.map(c => [c.slice_id, c]));
+    const groups = new Map();
+    const failed = identifier(pub.first_failure?.slice_id ?? pub.first_failure);
+    function member(sid, head, source) {
+      const rounds = run.slices[sid]?.rounds;
+      if (!rounds?.length || sid === failed || !identifier(head)) return;
+      const row = source ? rounds.findLast(r => r.pinned_oid === source) : rounds.at(-1);
+      if (!row) return;
+      const grouped = list(row.group_lease_ids).length && row.group_lease_ids.includes(row.lease_id);
+      const finalGroup = pub.group_verifies && Object.hasOwn(pub.group_verifies, sid);
+      const oid = grouped ? row.group_landed_oid : finalGroup || ['full', 'handoff'].includes(pub.mode) && !row.join_verify
+        ? pub.landed_oid : head;
+      if (!identifier(oid)) return;
+      const id = JSON.stringify([oid, grouped ? row.group_lease_ids : null]);
+      if (!groups.has(id)) groups.set(id, { oid, members: [], ts: oid === pub.landed_oid ? pub.landed_at ?? pub.ended_at : null });
+      const verify = row.join_verify ?? pub.group_verifies?.[sid] ??
+        (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null);
+      groups.get(id).members.push({ sid, row, verify });
+    }
+    for (const [sid, head] of heads) if (!order.has(sid)) member(sid, head);
+    for (const [sid, c] of order) member(sid, c.landed_oid, c.source_oid);
+    batches.push(...groups.values());
+    if (failed && run.slices[failed]?.rounds.length) {
+      const row = run.slices[failed].rounds.at(-1);
+      failures.add(row);
+      batches.push({ failed, attribution: pub.first_failure.failure_attribution ?? row.failure_attribution,
+        members: [{ sid: failed, row, verify: row.join_verify ?? pub.first_failure.join_verify ??
+          pub.first_failure.verify ?? pub.group_verifies?.[failed] }] });
+    }
   }
-  result.push(landing);
-  return result;
+  for (const { slice_id: sid, row } of run.rounds) {
+    if (failures.has(row) || !(row.join_verify?.ok === false || row.failure_attribution)) continue;
+    batches.push({ failed: sid, attribution: row.failure_attribution, members: [{ sid, row, verify: row.join_verify }] });
+  }
+  return batches;
 }
 
 function publish(g, run, wave, gates, prior) {
-  const outputs = [], executions = new Set();
+  const outputs = [];
   let seq = 0;
-  for (const pub of publications(run)) {
-    const commits = list(pub.commit_map);
-    const members = commits.length ? commits.filter(c => identifier(c.landed_oid) &&
-      (!pub.slice_heads || pub.slice_heads[c.slice_id] === c.landed_oid)).map(c => c.slice_id) :
-      Object.keys(pub.slice_heads ?? {}).filter(s => pub.slice_heads[s] === pub.landed_oid);
-    const failure = pub.first_failure;
-    const failed = identifier(failure?.slice_id ?? failure);
-    const good = members.filter(s => s !== failed && gates.has(s));
-    function join(slices, success, verifies) {
-      const id = `join_gate:${run.run_id}:pub${++seq}`;
-      const unique = [];
-      for (const [sid, v] of verifies) {
-        if (!v) continue;
-        const execution = v.execution_id ?? v.batch_id ?? run.slices[sid]?.rounds?.at(-1)?.spec?.verify_cmd ?? sid;
-        const k = JSON.stringify([pub.publication_id ?? pub.landed_oid ?? seq, success, execution]);
-        if (executions.has(k)) continue;
-        executions.add(k);
-        unique.push(v);
+  for (const { oid, members, failed, attribution, ts } of publications(run)) {
+    const unique = new Map(), dates = [];
+    for (const { sid, row, verify } of members) {
+      const lease = run.slices[sid].lease;
+      const settled = lease && lease.lease_id === row.lease_id && lease.generation === row.generation &&
+        ['ABSORBED', 'ESCALATED'].includes(lease.state) && Number.isFinite(lease.updated_ts) &&
+        Math.abs(lease.updated_ts) < 8.64e12 ? new Date(lease.updated_ts * 1000).toISOString() : null;
+      const date = settled ?? row.ended_at;
+      if (at(date)) dates.push(date);
+      if (verify) {
+        const { command } = verify;
+        const execution = verify.execution_id ?? verify.batch_id ?? command ?? row.spec?.verify_cmd ?? sid;
+        unique.set(execution, verify);
       }
-      const node = g.add('join_gate', id, { run_id: run.run_id, instance_id: run.instance_id,
-        status: success ? 'absorbed' : 'failed', ended_at: at(pub.landed_at ?? pub.ended_at ?? run.ended_at) },
-      gate('join_gate', unique[0], { ...totals(unique, timings), contributing_slices: slices, verify_ok: success }));
-      if (!slices.length) g.edge(wave, node, 'candidate');
-      for (const sid of slices) {
-        const row = run.slices[sid].rounds.at(-1);
-        g.edge(gates.get(sid), node, 'candidate', { artifact_id: identifier(row.pinned_oid),
-          failure_attribution: success ? undefined : [sid] });
-      }
-      if (success) outputs.push({ node, oid: pub.landed_oid, ts: node.ended_at, prior });
-      else g.alert('HARD_EXEC_FAIL', node);
     }
-    if (identifier(pub.landed_oid) && good.length) {
-      const verifies = pub.group_verifies ? good.map(s => [s, pub.group_verifies[s]]) : [[good[0], pub.join_verify ?? pub.verify]];
-      join(good, true, verifies);
+    const checks = [...unique.values()];
+    const contributors = list(attribution?.contributing_slices).filter(identifier);
+    const slices = contributors.length ? contributors : members.map(m => m.sid);
+    const node = g.add('join_gate', `join_gate:${run.run_id}:pub${++seq}`, { run_id: run.run_id,
+      instance_id: run.instance_id, slice_id: failed, status: failed ? 'failed' : 'absorbed',
+      ended_at: at(ts ?? dates.sort((a, b) => time(b) - time(a))[0] ?? run.ended_at) },
+    gate('join_gate', checks[0], { ...totals(checks, timings), contributing_slices: slices,
+      failure_class: identifier(attribution?.failure_class) ?? null, verify_ok: !failed }));
+    for (const { row } of members) {
+      g.edge(gates.get(row), node, 'candidate', { artifact_id: identifier(row.pinned_oid),
+        failure_attribution: failed ? slices : undefined });
     }
-    if (failed && gates.has(failed)) join([failed], false, [[failed, failure.verify ?? pub.group_verifies?.[failed]]]);
+    if (!failed) outputs.push({ node, oid, ts: node.ended_at, prior });
+    else g.alert('HARD_EXEC_FAIL', node, members[0].row !== run.slices[failed].rounds.at(-1));
   }
   return outputs;
 }

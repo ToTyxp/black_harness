@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { ingestLedger, ingestOcc } from '../ingestors.mjs';
 import { ByteBudgetLru } from '../vault.mjs';
 import { fixture } from './fixture.mjs';
+import { auditReplay } from '../cli.mjs';
 
 const repo = '/repo';
 const ts = n => new Date(Date.UTC(2026, 0, 1, 0, 0, n)).toISOString();
@@ -148,6 +149,99 @@ test('historical deputy generation remains linked after takeover', () => {
   const [g] = reduceTraceGraphs(linked);
   assert.ok(g.edges.some(e => e.to === 'takeover:d' && e.artifact_id === 'draft'));
   assert.equal(g.alerts.closed[0].code, 'UNRESOLVED_BLOCK');
+});
+
+test('providerless runtime receipts restrict coordinator access and preserve plan handoff', () => {
+  const plan = '/brain/author/implementation_plan.md';
+  const linked = link([instance('i', { created_at: ts(5), contract: { plan } }),
+    fact('agy_header', 'header', { conv_id: 'author', kind: 'coordinator', single_repo: true }),
+    fact('ledger_agy_step', 'step', { conv_id: 'author', step_index: 1, event_id: 'step', input_tokens: 7 }),
+    fact('ledger_occ_op', 'pointer', { event_id: 'pointer', component: 'runtime_hook', action: 'stop_check',
+      conv_id: 'author', plan, exit_code: 0 }, 2),
+    fact('ledger_hook', 'foreign', { component: 'runtime_hook', action: 'post_tool_bbx', workspace: repo,
+      conversation_id: 'author', event_id: 'foreign', preflight_event_id: 'other' }, 3, '/other'),
+    fact('agy_step_meta', 'tool', { conv_id: 'author', step_index: 1, tool_name: 'bbx_exec', preflight_event_id: 'other' }),
+    fact('agy_step_meta', 'open', { conv_id: 'successor', step_index: 2, tool_name: 'bbx_branch', instance_id: 'i', plan }, 5)]);
+  assert.deepEqual(linked.grants.agy.get('author'), { full: false, allowedSteps: new Set() });
+  const result = reduceTraceGraphs(linked);
+  assert.equal(result.find(g => g.trace_id === 'unbound_stream').bill.llm.input_tokens, 7);
+  const tree = result.find(g => g.trace_id === 'tree:i');
+  assert.equal(tree.bill.llm.input_tokens, null);
+  assert.deepEqual(tree.nodes.filter(n => n.non_billing_ref).map(n => n.session_id), ['author']);
+});
+
+test('unnumbered requests bind uniquely by interval and review children inherit only the matched turn', () => {
+  const request = (id, n, extra = {}) => turn(id, { turn_id: null, duration_ms: 1500, workspace: repo,
+    policy_id: 'guard:rpc_roles.exec.cow', ...extra }, n);
+  const span = (id, n) => fact('codex_turn_span', id, { session_id: 'session', turn_id: id,
+    started_at: ts(n - 1), ended_at: ts(n), child_turns: [{ session_id: 'child', turn_id: id }] });
+  const facts = [instance('i', { reviews: [review(1, 9, 'sha')] }),
+    fact('codex_session_meta', 'meta', { session_id: 'session', cwd: '/isolated' }),
+    request('a', 3), request('b', 10, { policy_id: 'guard:rpc_roles.review.readonly', branch: 'feat/i' }),
+    span('first', 3), span('last', 10)];
+  const linked = link(facts);
+  assert.deepEqual(linked.grants.codex.get('session').allowedTurnIds, new Set(['first', 'last']));
+  const reviewNode = reduceTraceGraphs(linked).flatMap(g => g.nodes).find(n => n.kind === 'review_infer');
+  assert.equal(reviewNode.turn_id, 'last');
+  assert.deepEqual(reviewNode.llm_metrics.child_turns.map(c => c.turn_id), ['last']);
+  for (const extra of [request('overlap', 3), span('duplicate', 3)]) {
+    assert.deepEqual(link([...facts, extra]).grants.codex.get('session').allowedTurnIds, new Set(['last']));
+  }
+});
+
+test('failed metered inference is billed without granting a body and verification rejects a lost charge', () => {
+  const facts = [turn('failed', { action: 'turn_failed', metrics: { input_tokens: 9, output_tokens: 2 } })];
+  const linked = link(facts), traces = reduceTraceGraphs(linked);
+  assert.equal(linked.grants.codex.size, 0);
+  assert.equal(traces[0].bill.llm.input_tokens, 9);
+  const counts = { ledger_events: 1, ledger_turns: 1 };
+  const snapshot = { traces, raw_counts: counts, accounted_counts: counts, orphan_facts: [] };
+  assert.equal(auditReplay({ facts, linked, snapshot }).dual_bill_ok, true);
+  const changed = [turn('failed', { action: 'turn_failed', metrics: { input_tokens: 10, output_tokens: 2 } })];
+  assert.throws(() => auditReplay({ facts: changed, linked, snapshot }), /BILL_MISMATCH/);
+});
+
+test('two physical tier attempts share ctx0 and retain the terminal turn and bound pins', () => {
+  const lease = { run_id: 'a', slice_id: 's', lease_id: 'l', generation: 2, state: 'ABSORBED', read_pins: [{ path: 'a' }] };
+  const row = { lease_id: 'l', generation: 2, attempt_states: { base: 'started', retry: 'started' },
+    prior_turn_ids: { base: 'first' }, turn: { session_id: 'session', turn_id: 'last',
+      deliverables: [{ op: 'modify', path: 'result' }], metrics: { input_tokens: 4 } } };
+  const linked = link([instance(), run('a', { s: { rounds: [row], lease } })]);
+  assert.deepEqual(linked.grants.codex.get('session').allowedTurnIds, new Set(['first', 'last']));
+  const [g] = reduceTraceGraphs(linked);
+  assert.deepEqual(g.nodes.find(n => n.kind === 'worker_infer').llm_metrics.subturns.map(t => t.turn_id), ['last']);
+  assert.equal(g.bill.llm.tier_retries, 1);
+  const gate = g.nodes.find(n => n.kind === 'local_gate').det_metrics;
+  assert.equal(gate.read_pins_count, 1);
+  assert.deepEqual(gate.deliverables, ['result']);
+});
+
+test('cumulative commits retain separate settlements, grouped charges and settled failure attribution', () => {
+  const item = (sid, n, ms, group = false) => ({ rounds: [{ ended_at: ts(n), lease_id: sid,
+    ...(group ? { group_lease_ids: ['c', 'd'], group_landed_oid: 'd' } : {}),
+    join_verify: { ok: true, exec_ms: ms, command: 'hidden' } }] });
+  const failed = { rounds: [{ ended_at: ts(8), join_verify: { ok: false, exec_ms: 13 },
+    failure_attribution: { failure_class: 'interaction_failure', contributing_slices: ['a', 'e'], failed_cmd: 'hidden' } }] };
+  const heads = { a: 'a', b: 'b', c: 'c', d: 'd' };
+  const facts = [instance('i', { reviews: [review(1, 10, 'd')] }), run('a', {
+    a: item('a', 2, 3), b: item('b', 4, 5), c: item('c', 5, 7, true), d: item('d', 6, 7, true), e: failed,
+  }, { partial_landed: { slice_heads: heads, landed_oid: 'd',
+    commit_map: Object.keys(heads).map(slice_id => ({ slice_id, landed_oid: slice_id })) } })];
+  const linked = link(facts), traces = reduceTraceGraphs(linked, { ancestors: new Map([['d', new Set(['a', 'b'])]]) });
+  const [g] = traces;
+  const joins = g.nodes.filter(n => n.kind === 'join_gate');
+  assert.deepEqual(joins.map(n => n.det_metrics.exec_ms), [3, 5, 7, 13]);
+  assert.deepEqual(g.edges.filter(e => e.kind === 'reduce_join').map(e => e.from), joins.slice(0, 3).map(n => n.id));
+  assert.deepEqual(g.edges.find(e => e.failure_attribution).failure_attribution, ['a', 'e']);
+  assert.equal(joins.at(-1).det_metrics.failure_class, 'interaction_failure');
+  assert.deepEqual(g.alerts.active.map(a => [a.code, a.node_id]), [['HARD_EXEC_FAIL', 'join_gate:a:pub4']]);
+  assert.doesNotMatch(JSON.stringify(g), /hidden/);
+  const counts = { instances: 1, reviews: 1, runs: 1, slice_rounds: 5, started_attempts: 0 };
+  assert.equal(auditReplay({ facts, linked, snapshot: { traces, raw_counts: counts, accounted_counts: counts,
+    orphan_facts: [] } }).dual_bill_ok, true);
+  const [onlyFailure] = graphs([instance(), run('f', { e: failed })]);
+  assert.deepEqual(onlyFailure.nodes.filter(n => n.kind === 'join_gate').map(n => n.status), ['failed']);
+  assert.equal(onlyFailure.bill.det.exec_ms, 13);
 });
 
 test('daily ingestion isolates providers, unassigned failures and incomplete writes', async t => {

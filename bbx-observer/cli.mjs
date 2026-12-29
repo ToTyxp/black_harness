@@ -87,35 +87,83 @@ function auditFacts({ snapshot, facts }, owners) {
     connection_rate: owners.size / facts.length };
 }
 
-// Reconstruct execution batches from the persisted publications, independently of node totals.
+// Use raw settled checks, independent of the reducer's publication sequence and totals.
 function auditJoins(run, nodes) {
+  const expected = new Map(), settled = new Set();
   const landing = run.landed ?? run.partial_landed;
-  const pubs = run.corrupt ? [] : run.publications ?? (landing ? [landing] : []);
-  const executions = new Set(), rows = [];
-  for (const [index, pub] of pubs.entries()) {
-    const failed = pub.first_failure?.slice_id ?? pub.first_failure;
-    const members = pub.commit_map?.length ? pub.commit_map.filter(c => c.landed_oid &&
-      (!pub.slice_heads || pub.slice_heads[c.slice_id] === c.landed_oid)).map(c => c.slice_id) :
-      Object.keys(pub.slice_heads ?? {}).filter(s => pub.slice_heads[s] === pub.landed_oid);
-    function include(sid, verify, success) {
-      const round = run.slices[sid]?.rounds.at(-1);
-      if (!round || !verify) return;
-      const execution = verify.execution_id ?? verify.batch_id ?? round.spec?.verify_cmd ?? sid;
-      const key = JSON.stringify([pub.publication_id ?? pub.landed_oid ?? index, success, execution]);
-      if (executions.has(key)) return;
-      executions.add(key);
-      rows.push(verify);
-    }
-    if (pub.landed_oid) {
-      const good = members.filter(s => s !== failed && run.slices[s]?.rounds.length);
-      if (pub.group_verifies) for (const sid of good) include(sid, pub.group_verifies[sid], true);
-      else if (good.length) include(good[0], pub.join_verify ?? pub.verify, true);
-    }
-    if (failed) include(failed, pub.first_failure.verify ?? pub.group_verifies?.[failed], false);
+  function include(batch, sid, row, verify) {
+    if (!expected.has(batch)) expected.set(batch, new Map());
+    if (!verify) return;
+    const { command } = verify;
+    const execution = verify.execution_id ?? verify.batch_id ?? command ?? row.spec?.verify_cmd ?? sid;
+    expected.get(batch).set(execution, verify);
   }
-  for (const field of times) {
-    const sum = values => values.reduce((total, v) => total + (rate(v[field]) ?? 0), 0);
-    check(sum(rows) === sum(nodes), 'JOIN_BILL_MISMATCH');
+  if (!run.corrupt) {
+    for (const [sid, item] of Object.entries(run.slices)) {
+      for (const [i, row] of item.rounds.entries()) {
+        const v = row.join_verify;
+        if (v?.ok === false || row.failure_attribution) {
+          include(`failure:${sid}:${i}`, sid, row, v);
+          settled.add(row);
+        } else if (v && !run.publications && landing?.slice_heads?.[sid]) {
+          include(row.group_landed_oid ?? landing.slice_heads[sid], sid, row, v);
+          settled.add(row);
+        }
+      }
+    }
+    for (const pub of run.publications ?? (landing ? [landing] : [])) {
+      const failure = pub.first_failure, failed = failure?.slice_id ?? failure;
+      const heads = pub.slice_heads ?? Object.fromEntries((pub.commit_map ?? []).map(c => [c.slice_id, c.landed_oid]));
+      for (const [sid, head] of Object.entries(heads)) {
+        const row = run.slices[sid]?.rounds.at(-1);
+        if (!head || !row || settled.has(row) || sid === failed) continue;
+        const group = pub.group_verifies?.[sid];
+        const batch = group || ['full', 'handoff'].includes(pub.mode) ? pub.landed_oid : head;
+        include(batch, sid, row, row.join_verify ?? group ?? (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null));
+      }
+      const row = run.slices[failed]?.rounds.at(-1);
+      if (failed && row && !settled.has(row)) include('failure:' + failed, failed, row,
+        failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed]);
+    }
+  }
+  check(nodes.length === expected.size, 'JOIN_COUNT_MISMATCH');
+  const remaining = [...nodes];
+  for (const checks of expected.values()) {
+    const rows = [...checks.values()];
+    const index = remaining.findIndex(n => times.every(field => {
+      const values = rows.map(r => rate(r[field])).filter(v => v !== undefined);
+      return n[field] === (values.length ? values.reduce((a, b) => a + b, 0) : null);
+    }));
+    check(index >= 0, 'JOIN_BILL_MISMATCH');
+    remaining.splice(index, 1);
+  }
+}
+
+function auditMetering(facts, owners, workers, orphans) {
+  const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
+  const ignored = new Set(orphans.map(o => o.fact_id));
+  for (const { kind, fact_id, payload } of facts) {
+    if (!['ledger_turn', 'ledger_agy_step'].includes(kind) || ignored.has(fact_id)) continue;
+    const source = { ...payload.metrics, ...payload };
+    if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
+    if (kind === 'ledger_turn' && source.action !== 'turn_complete' &&
+        !usage.slice(0, 4).some(k => count(source[k]) > 0)) continue;
+    const owner = owners.get(fact_id);
+    check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
+    if (owner.kind !== 'worker_infer') checkTotals(owner.llm_metrics, [source], usage);
+    else check(workers.get(owner.id)?.subturns.some(p => p.event?.fact_id === fact_id), 'MISSING_METERED_TURN');
+  }
+  for (const [id, part] of workers) {
+    if (!part.infer || !part.events.length) continue;
+    const node = owners.get(part.events[0].fact_id);
+    check(node?.id === id, 'MISSING_METERED_TURN');
+    const rows = part.subturns.map(p => {
+      if (!p.event) return p.metrics ?? p;
+      const source = raw.get(p.event.fact_id);
+      check(source, 'MISSING_METERED_TURN');
+      return { ...source.metrics, ...source };
+    });
+    checkTotals(node.llm_metrics, rows, usage);
   }
 }
 
@@ -157,12 +205,12 @@ export function auditReplay(replay) {
       } else if (node.kind === 'review_infer') {
         const review = reviews.get(node.id);
         check(review && review.mode !== 'gate_only_skip', 'AIR_LLM_NODE');
-        sources = review.event ? [review.event.metrics] : [];
+        sources = review.event ? [review.event] : [];
       } else {
         const event = events.get(node.fact_ids?.[0]);
         check(event && (event.inference || event.action === 'agy_response'), 'AIR_LLM_NODE');
         if (event.action === 'agy_response') claim(steps, JSON.stringify([event.conv_id, event.step_index]));
-        sources = [event.metrics];
+        sources = [event];
       }
       checkTotals(metrics, sources, usage);
       for (const turn of metrics.subturns) {
@@ -174,6 +222,7 @@ export function auditReplay(replay) {
     checkTotals(graph.bill.det, det, times);
   }
   for (const child of children) check(!roots.has(child), 'CHILD_DOUBLE_BILLED');
+  auditMetering(replay.facts, owners, workers, snapshot.orphan_facts);
   for (const run of linked.runs.values()) auditJoins(run, joins.get(run.run_id));
   return { ...auditFacts(replay, owners), dag_cycles: 0, mixed_exec_kind_nodes: 0, air_llm_nodes: 0,
     billed_agy_steps: steps.size, codex_root_turns: roots.size, child_turns: children.size, dual_bill_ok: true };
