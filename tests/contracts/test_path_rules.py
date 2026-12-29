@@ -155,6 +155,28 @@ class PathRulesTests(unittest.TestCase):
                 self.assertTrue(allows_path(witness, left))
                 self.assertTrue(allows_path(witness, right))
 
+    def test_ascii_wildcards_recover_unicode_witnesses(self):
+        suffix = "b" * 128
+        for folded, spelling in (("ss", "ß"), ("fi", "ﬁ"), ("ffi", "ﬃ"), ("ssfi", "ßﬁ")):
+            prefix = "a" * (127 - len(spelling))
+            left = compile_scope(["d/" + prefix + folded + "*"])
+            right = compile_scope(["d/*" + suffix])
+            expected = "d/" + prefix + spelling + suffix
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(folded=folded, first=first):
+                    witness = write_scopes_overlap(first, second)
+                    self.assertEqual(witness, expected)
+                    self.assertEqual(len(witness.split("/")[-1]), 255)
+                    self.assertEqual(repo_path(witness), witness)
+                    self.assertTrue(allows_path(witness, first))
+                    self.assertTrue(allows_path(witness, second))
+
+    def test_ascii_wildcard_contraction_must_fit_component(self):
+        left = compile_scope(["d/" + "a" * 127 + "ss*"])
+        right = compile_scope(["d/*" + "b" * 128])
+        self.assertIsNone(write_scopes_overlap(left, right))
+        self.assertIsNone(write_scopes_overlap(right, left))
+
     def test_expanding_directory_blocks_file_in_both_directions(self):
         name = "a" * 254 + "ß"
         file_scope = compile_scope(["d/*"])

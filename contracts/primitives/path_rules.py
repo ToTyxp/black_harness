@@ -180,27 +180,48 @@ def _conflict(a, b):
     return "/".join((*a.dirs, leaf)) if leaf else None
 
 
+@lru_cache(maxsize=1)
+def _fold_expansions():
+    """Index every expanding Unicode scalar by folded width and spelling."""
+    by_width = {}
+    for codepoint in range(0x110000):
+        if 0xD800 <= codepoint <= 0xDFFF:
+            continue
+        char = chr(codepoint)
+        folded = fold(char)
+        if len(folded) > 1:
+            # Ascending scalar order gives each expansion a stable representative.
+            by_width.setdefault(len(folded), {}).setdefault(folded, char)
+    return tuple(sorted(by_width.items()))
+
+
+def _shortest_spelling(part):
+    """Find a minimum-length segmentation of the bounded folded component."""
+    expansions = _fold_expansions()
+    best = [""]
+    for end, char in enumerate(part, 1):
+        shortest = best[-1] + char
+        for width, inverse in expansions:
+            if width > end:
+                break
+            start = end - width
+            scalar = inverse.get(part[start:end])
+            if scalar is not None:
+                candidate = best[start] + scalar
+                if (len(candidate), candidate) < (len(shortest), shortest):
+                    shortest = candidate
+        best.append(shortest)
+    return best[-1]
+
+
 def _witness_component(part, index, atoms):
-    spellings = {part, unicodedata.normalize("NFC", part)}
-    expansions = set()
+    spellings = {part, unicodedata.normalize("NFC", part), _shortest_spelling(part)}
+    # Whole input spellings also preserve canonical ordering across scalar boundaries.
     for atom in atoms:
         if index < len(atom.raw_dirs):
-            raw = atom.raw_dirs[index]
+            spellings.add(atom.raw_dirs[index])
         elif index == len(atom.dirs) and atom.raw_leaf is not None:
-            raw = atom.raw_leaf
-        else:
-            continue
-        if fold(raw) == part:
-            spellings.add(raw)
-        # A common wildcard leaf can contain literals from both patterns.
-        for char in raw:
-            folded = fold(char)
-            if len(folded) > 1:
-                expansions.add((folded, char))
-    restored = part
-    for folded, char in sorted(expansions, key=lambda item: (-len(item[0]), item)):
-        restored = restored.replace(folded, char)
-    spellings.add(unicodedata.normalize("NFC", restored))
+            spellings.add(atom.raw_leaf)
     return min((value for value in spellings if fold(value) == part),
                key=lambda value: (len(value), value), default=part)
 
@@ -210,8 +231,10 @@ def _witness_spellings(path, a, b):
     composed = unicodedata.normalize("NFC", path)
     if composed != path:
         yield composed
-    # NFC cannot reverse case folding such as ß → ss. Recover each component
-    # independently so a short directory and leaf can come from opposite sides.
+    # No spelling can reduce the folded width checked by repo_path.
+    if any(len(part) > 512 for part in path.split("/")):
+        return
+    # Wildcards can meet on a scalar absent from both input patterns.
     yield "/".join(_witness_component(part, i, (a, b))
                    for i, part in enumerate(path.split("/")))
 
