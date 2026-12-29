@@ -500,7 +500,7 @@ class WorktreeOccExam(OccTestBase):
 
     def test_status_marks_sealed_missing_and_non_active_delegation_runs_stale(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
-        stale_branch = self.init(engine, "one", run_id="sealed-run")
+        self.init(engine, "one", run_id="sealed-run")
         self.approve_delivery(engine)
         engine.merge_main(self.repo, "delivery", self.base, cleanup=False)
         status = {row["run_id"]: row["state"] for row in engine.status(self.repo)["runs"]}
