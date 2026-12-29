@@ -90,6 +90,23 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             snapshots.append(({p.relative_to(snapshot) for p in snapshot.rglob("*") if p.is_file()}, config))
         self.assertEqual(*snapshots)
 
+    def _publisher_with_extra_prompts(self):
+        publisher = self.tmp / "publisher-with-extras"
+        prompts = publisher / "boxes/conductor/prompts"
+        shutil.copytree(self.release_repo / "boxes/conductor/prompts", prompts)
+        for name in ("._CODEX.md", "local.json"):
+            (prompts / name).write_text("extra", encoding="utf-8")
+        return patch("assembly.build_release.__file__", str(publisher / "assembly/build_release.py"))
+
+    def test_git_snapshot_ignores_publisher_only_prompts(self):
+        args = self.release_repo, self.tmp / "pinned", self.second_release
+        with self._publisher_with_extra_prompts():
+            snapshot = build_release_snapshot(*args, from_git=True)
+            self.assertEqual(build_release_snapshot(*args, from_git=True), snapshot)
+            validate_release_snapshot(snapshot, rollback=True)
+            for name in ("._CODEX.md", "local.json"):
+                self.assertFalse((snapshot / "bbx-conductor/prompts" / name).exists())
+
     def test_incomplete_conductor_cannot_be_published_from_source_or_git(self):
         source = self.tmp / "partial-source"
         shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
@@ -107,22 +124,20 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         source = self.tmp / "publisher"
         shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
         conductor = source / "boxes/conductor"
-        # An unrelated file keeps the overall inventory count unchanged after removal.
-        (conductor / "extra.md").write_text("extra", encoding="utf-8")
         prompts = conductor / "prompts"
-        unnamed = next(p for p in prompts.iterdir() if p.is_file()
-                       and p.name not in {"CODEX.md", "PLAN_AUDIT_PROMPT.md"})
+        review_assets = ("prompts/CODE_REVIEW_PROMPT.md", "prompts/CODE_REVIEW_SCHEMA.json")
+        # An unrelated prompt keeps the file count above the minimum even with a missing template.
+        (prompts / "extra.md").write_text("extra", encoding="utf-8")
         releases = self.tmp / "incomplete"
         with patch("assembly.build_release.__file__", str(source / "assembly/build_release.py")):
             for relative in ("agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md", "skills/bbx-plan-max/SKILL.md",
-                             "prompts/PLAN_AUDIT_PROMPT.md", unnamed.relative_to(conductor).as_posix()):
+                             "prompts/PLAN_AUDIT_PROMPT.md", *review_assets):
                 with self.subTest(relative=relative):
                     entry = conductor / relative
                     saved = self.tmp / "saved"
                     entry.rename(saved)
                     try:
-                        expected = "prompts" if entry == unnamed else relative
-                        with self.assertRaisesRegex(ValueError, f"bbx-conductor/{expected}"):
+                        with self.assertRaisesRegex(ValueError, f"bbx-conductor/{relative}"):
                             build_release_snapshot(source, releases, self.second_release)
                         self.assertFalse((releases / self.second_release).exists())
                         self.assertEqual(list(releases.glob(".staging-*")), [])
@@ -180,9 +195,10 @@ def load_model_policy():
 ''', encoding="utf-8")
         (source / "contracts/cli/cli_contract.py").write_text("MCP_HOST_TIMEOUT_SEC = 2800\n", encoding="utf-8")
         args = source, self.tmp / "stable", init_repo(source)
-        snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
-        self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
-        self._check_stable_config(args, snapshot)
+        with self._publisher_with_extra_prompts():
+            snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
+            self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
+            self._check_stable_config(args, snapshot)
 
     def test_git_export_from_stable_release(self) -> None:
         if not (REPO_ROOT / ".git").exists():

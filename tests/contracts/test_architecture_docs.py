@@ -8,7 +8,7 @@ import unittest
 
 from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA
 from scripts import gen_architecture_index as index
-from scripts.checks import check_architecture_docs as gate, check_docs_and_notes
+from scripts.checks import check_architecture_docs as gate, check_docs_and_notes, markdown_sources
 from tests._support.fixtures import change, git, init_repo
 
 
@@ -192,7 +192,7 @@ raise RuntimeError("must not import")
         domain = (self.root / EXECUTION).read_text(encoding="utf-8")
         for fence in ("```", "~~~"):
             with self.subTest(fence=fence):
-                diagram = DIAGRAM.replace("```", fence)
+                diagram = f"{fence}mermaid\ngraph TD\nA\n{fence}"
                 hidden = f"<!--\n{diagram}\n-->\n"
                 self.write(OVERVIEW, overview.replace(DIAGRAM, hidden + DIAGRAM))
                 self.write(EXECUTION, domain + hidden)
@@ -200,11 +200,19 @@ raise RuntimeError("must not import")
                 self.reject(EXECUTION, hidden, hidden + diagram, "unexpected Mermaid")
                 self.reject(OVERVIEW, hidden, hidden + diagram + "\n", "unexpected Mermaid")
 
+    def test_first_comment_terminator_exposes_trailing_text_inside_mermaid_example(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                source = f"<!--\n{fence}mermaid\ngraph TD\nA --> B\n{fence}\n-->\n"
+                rows = list(markdown_sources.rows(source))
+                self.assertEqual(rows[3].text.strip(), "B")
+                self.assertEqual(rows[3].number, 4)
+
     def test_budget_skips_comment_lines_and_reports_physical_overflow(self):
         limits = {"max_words": 1, "max_lines": 1}
         for fence in ("```", "~~~"):
             with self.subTest(fence=fence):
-                diagram = DIAGRAM.replace("```", fence)
+                diagram = f"{fence}mermaid\ngraph TD\nA\n{fence}"
                 source = f"<!--\n{diagram}\n-->\nvisible\n"
                 self.assertEqual(list(check_docs_and_notes._budget_findings(OVERVIEW, source, limits)), [])
                 findings = list(check_docs_and_notes._budget_findings(OVERVIEW, source + diagram, limits))

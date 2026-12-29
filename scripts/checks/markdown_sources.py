@@ -48,25 +48,9 @@ class Row:
 
 
 def _comment_end(lines, start):
-    """Locate the closing line, allowing arrows in a wrapped Mermaid example."""
-    mermaid = None
-    first_arrow = None
-    for number in range(start + 1, len(lines) + 1):
-        line = lines[number - 1]
-        marker = _FENCE.match(line)
-        if mermaid is None and marker and re.match(r"\s*mermaid(?:\s|$)", marker['tail'], re.I):
-            mermaid = marker['run']
-        elif mermaid and marker and marker['run'].startswith(mermaid) and not marker['tail'].strip():
-            if first_arrow is not None:
-                if number < len(lines) and lines[number].lstrip().startswith('-->'):
-                    return number + 1
-                return first_arrow
-            mermaid = None
-        if '-->' in line:
-            if not mermaid or line.lstrip().startswith('-->'):
-                return first_arrow or number
-            first_arrow = first_arrow or number
-    return first_arrow
+    """HTML comments end at the first terminator, regardless of fenced examples."""
+    return next((number for number in range(start + 1, len(lines) + 1)
+                 if "-->" in lines[number - 1]), None)
 
 
 def rows(source):

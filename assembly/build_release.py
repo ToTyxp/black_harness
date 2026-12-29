@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
+from boxes.review_engine.engine import REVIEW_PROMPT_ASSETS
 from contracts.cli.cli_contract import derive_mcp_timeouts
 from contracts.policies.guard_policy import GUARD_POLICY_PATH, load_guard_policy
 from contracts.policies.model_policy import MODEL_POLICY_PATH, load_model_policy
@@ -406,9 +407,7 @@ def _conductor_assets(*, require_scout: bool) -> set[str]:
     }
     if require_scout:
         assets.add("agents/bbx-scout.md")
-    # Keep checking individual bundled prompts without duplicating template names.
-    prompts = Path(__file__).resolve().parents[1] / "boxes/conductor/prompts"
-    assets.update(f"prompts/{p.name}" for p in prompts.glob("*") if p.is_file() and p.suffix in {".md", ".json"})
+    assets.update(f"prompts/{name}" for name in REVIEW_PROMPT_ASSETS)
     return assets
 
 
@@ -424,9 +423,6 @@ def _validate_conductor(root: Path, policy: _TargetPolicy, *, rollback: bool) ->
     rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
     if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
-    prompts = conductor / "prompts"
-    if sum(p.is_file() and p.suffix in {".md", ".json"} for p in prompts.iterdir()) < 4:
-        raise ValueError("Incomplete bbx-conductor/prompts: expected at least 4 prompt files")
     if len(expected_rules) < 3:
         raise ValueError("Incomplete bbx-conductor/rules: expected at least 3 policy rules")
 

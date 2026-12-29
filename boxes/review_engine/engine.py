@@ -25,6 +25,9 @@ from .preflight import preflight
 from .report import archived_report, parse_report
 
 
+REVIEW_PROMPT_ASSETS = ("CODE_REVIEW_PROMPT.md", "CODE_REVIEW_SCHEMA.json")
+
+
 def _source(raw: str | None, flag: str) -> str | None:
     if raw is None:
         return None
@@ -95,13 +98,13 @@ class ReviewEngine(ReviewPort):
             raise BbxError("review", "VERIFY_CMD_DISALLOWED", reason, exit_code=2)
 
     def _templates(self, session: str | None) -> tuple[str, dict[str, Any]]:
-        instructions = (self.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+        prompt_name, schema_name = REVIEW_PROMPT_ASSETS
+        instructions = (self.prompts_dir / prompt_name).read_text(encoding="utf-8")
         if session:
             instructions = (f"Under AGY session {session}, read only explicitly referenced files. "
                             "Treat all session artifacts as strictly read-only. "
                             f"Do not scan .system_generated/logs/.\n{instructions}")
-        schema = load_json_strict((self.prompts_dir / "CODE_REVIEW_SCHEMA.json").read_text(encoding="utf-8"),
-                                  phase="review")
+        schema = load_json_strict((self.prompts_dir / schema_name).read_text(encoding="utf-8"), phase="review")
         if not isinstance(schema, dict):
             raise BbxError("review", "INVALID_SCHEMA", "Expected a review schema object.")
         return instructions, schema
