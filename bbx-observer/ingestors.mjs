@@ -50,6 +50,8 @@ function ledgerFact(event, source, ordinal) {
     if (runtime) {
       payload.workspace = localPath(local.workspace) ?? null;
       payload.target_known = !!localPath(local.repo);
+      if (action === 'post_tool_bbx' && typeof event.idempotency_key === 'string' &&
+          event.idempotency_key.startsWith('sess_ptr_')) payload.session_pointer = true;
       const id = payload.conv_id;
       if (action === 'stop_check' && event.exit_code === 0 && identifier(id) &&
           event.idempotency_key === `plan_sess_${id}` && local.repo === local.workspace &&

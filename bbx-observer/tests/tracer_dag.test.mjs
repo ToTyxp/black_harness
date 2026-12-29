@@ -564,6 +564,10 @@ test('shared coordinator grants only proven transcript steps for deduplicated ta
   const original = turn('original', {});
   assert.equal(auth([original]).full, false);
   assert.deepEqual(auth([original]).allowedSteps, new Set([1, 2]));
+  const repeated = call(7, { tool_name: 'bbx_exec', preflight_event_id: 'original', session_id: 'session' });
+  assert.deepEqual(auth([original, repeated]).allowedSteps, new Set([1]));
+  const alias = call(8, { tool_name: 'bbx_exec', preflight_event_id: 'alias', session_id: 'session' });
+  assert.deepEqual(auth([turn('original', { preflight_event_id: 'alias' }), alias]).allowedSteps, new Set([1]));
   assert.deepEqual(auth([]).allowedSteps, new Set([1]));
   assert.deepEqual(auth([turn('original', {}, 1, '/other')]).allowedSteps, new Set([1]));
   assert.deepEqual(auth([original, turn('duplicate', { preflight_event_id: 'original' })]).allowedSteps, new Set([1]));
@@ -706,6 +710,99 @@ test('sparse prior turn dictionaries preserve context indices across lease recov
   const [worker] = linked.runs.get('a').rounds;
   assert.deepEqual(worker.subturns.map(s => [s.context_index, s.turn_id]), [[2, 'prior'], [3, 'live']]);
   assert.deepEqual(linked.grants.codex.get('thread').allowedTurnIds, new Set(['prior', 'live']));
+});
+
+test('confirmed manual, async and context disconnects keep the UNKNOWN ticket and its final turn', () => {
+  for (const mode of ['manual', 'async', 'context']) {
+    const context = mode === 'context';
+    const lease = { run_id: 'disconnect', instance_id: 'i', slice_id: 's', lease_id: 'ticket', generation: 2,
+      state: 'UNKNOWN', pool_instance_id: 'pool', thread_id: 'thread', turn_id: 'last', attempt_id: 'base' };
+    const ids = context ? ['base', 'base:ctx1'] : ['base'];
+    const round = { lease_id: 'ticket', generation: 2, budget: { attempt_id: 'base' },
+      context_rounds: context ? 1 : 0, attempt_states: { base: 'consumed' },
+      ...(context ? { prior_turn_ids: { base: 'first' },
+        context_attempt_states: { 'base:ctx1': 'started', 'base:ctx2': 'unused' } } : {}),
+      turn: { reason: 'pool_unavailable', start_unknown: false,
+        ...(mode === 'async' ? { metrics: { started_attempt_ids: ids } } : { started_attempt_ids: ids }) } };
+    const bind = (ticket, row) => link([instance(), run('disconnect', { s: {
+      generation: 2, lease: ticket, rounds: [row] } }, { mode })]);
+    const linked = bind(lease, round), [worker] = linked.runs.get('disconnect').rounds;
+    assert.equal(worker.unknown, true);
+    assert.equal(worker.infer, true);
+    assert.deepEqual(worker.subturns.map(s => [s.context_index, s.session_id, s.turn_id]), context ?
+      [[0, 'thread', 'first'], [1, 'thread', 'last']] : [[0, 'thread', 'last']]);
+    assert.deepEqual(linked.grants.codex.get('thread').allowedTurnIds, new Set(context ? ['first', 'last'] : ['last']));
+    assert.equal(worker.lease.state, 'UNKNOWN');
+    for (const patch of [{ generation: 3 }, { lease_id: 'other' }, { run_id: 'other' },
+      { slice_id: 'other' }, { instance_id: 'other' }, { attempt_id: 'other' }, { pool_instance_id: null }]) {
+      assert.equal(bind({ ...lease, ...patch }, round).grants.codex.get('thread')?.allowedTurnIds.has('last') ?? false, false);
+    }
+    for (const patch of [{ reason: 'session_busy' }, { reason: 'POOL_BINDING_MISMATCH' },
+      { turn_started: false }, { start_unknown: true }, { pool_instance_id: 'other' },
+      { session_id: 'other' }, { turn_id: 'other' }]) {
+      const denied = bind(lease, { ...round, turn: { ...round.turn, ...patch } });
+      assert.equal(denied.grants.codex.get('thread')?.allowedTurnIds.has('last') ?? false, false);
+      assert.equal(denied.grants.codex.has('other'), false);
+    }
+    if (context) {
+      const repeated = bind({ ...lease, turn_id: 'first' }, round);
+      assert.equal(repeated.runs.get('disconnect').rounds[0].subturns[1].turn_id, undefined);
+      assert.deepEqual(repeated.grants.codex.get('thread').allowedTurnIds, new Set(['first']));
+    } else {
+      const unstarted = bind(lease, { ...round, attempt_states: { base: 'authorized' },
+        turn: { reason: 'pool_unavailable', started_attempt_ids: [], session_id: 'thread', turn_id: 'last' } });
+      assert.equal(unstarted.grants.codex.size, 0);
+      assert.equal(unstarted.runs.get('disconnect').rounds[0].infer, false);
+    }
+  }
+});
+
+test('branch hook and session pointer do not split a single tree billing interval', () => {
+  const meta = (step_index, tool_name, n, extra = {}) => fact('agy_step_meta', `meta${step_index}`,
+    { conv_id: 'c', step_index, created_at: ts(n), tool_name, ...extra }, n);
+  const hook = (id, n, extra = {}) => fact('ledger_hook', id, { event_id: id, component: 'runtime_hook',
+    provider: 'agy', action: 'post_tool_bbx', conv_id: 'c', workspace: repo, exit_code: 0, ...extra }, n);
+  const meter = fact('ledger_agy_step', 'meter', { event_id: 'meter', conv_id: 'c', step_index: 2,
+    step_ts: ts(5), metrics: { input_tokens: 17, cached_input_tokens: 3, output_tokens: 4 } }, 8);
+  const model = fact('agy_step_meta', 'model', { conv_id: 'c', step_index: 2, created_at: ts(5),
+    model: 'planner-model', input_tokens: 999, cached_input_tokens: 900 }, 5);
+  const facts = [instance(), meta(1, 'bbx_branch', 1, { instance_id: 'i', branch: 'i',
+    target_ref: 'refs/heads/feat/i' }), hook('post', 2), hook('pointer', 3, { session_pointer: true }),
+    meter, model, meta(3, 'bbx_submit', 7, { instance_id: 'i' })];
+  const [step] = link(facts).steps;
+  assert.equal(step.trace_id, 'tree:i');
+  assert.equal(step.model, 'planner-model');
+  assert.deepEqual(step.metrics, { input_tokens: 17, cached_input_tokens: 3, output_tokens: 4, model: 'planner-model' });
+  assert.equal(step.input_tokens, 17);
+  assert.equal(link([...facts, hook('ambiguous', 4)]).steps[0].trace_id, 'unbound_stream');
+  const duplicate = fact('agy_step_meta', 'duplicate', { conv_id: 'c', step_index: 2,
+    created_at: ts(5), model: 'other-model' }, 5);
+  assert.equal(link([...facts, duplicate]).steps[0].metrics.model, undefined);
+  const foreign = fact('agy_step_meta', 'foreign', duplicate.payload, 5, '/other');
+  assert.equal(link([...facts, foreign]).steps[0].metrics.model, 'planner-model');
+});
+
+test('shared AGY wait summaries require a unique original OCC event in the target repository', () => {
+  const original = (id, path = repo, extra = {}) => fact('ledger_occ_op', id, {
+    event_id: 'wait-event', component: 'worktree_occ', action: 'wait', ...extra }, 2, path);
+  const call = (index, tool = 'bbx_wait') => fact('agy_step_meta', `call${index}`, {
+    conv_id: 'shared', step_index: index, tool_name: tool, created_at: ts(1), preflight_event_id: 'wait-event' });
+  const pointer = (id, path) => fact('ledger_hook', id, { event_id: id, component: 'runtime_hook',
+    action: 'post_tool_bbx', provider: 'agy', conv_id: 'shared', workspace: path,
+    session_pointer: true, target_known: true, exit_code: 0 }, 3, path);
+  const shared = [fact('agy_header', 'header', { conv_id: 'shared', kind: 'coordinator', single_repo: false }),
+    pointer('local-pointer', repo), pointer('foreign-pointer', '/other')];
+  const grant = (...facts) => link([...shared, ...facts]).grants.agy.get('shared');
+  assert.equal(grant(call(1), original('event')).full, false);
+  assert.deepEqual(grant(call(1), original('event')).allowedSteps, new Set([1]));
+  assert.deepEqual(grant(call(1), call(2, 'bbx_exec'), original('event')).allowedSteps, new Set([1]));
+  for (const candidates of [[call(1)], [call(1), original('foreign', '/other')],
+    [call(1), original('event'), original('duplicate')], [call(1), original('event'), original('foreign', '/other')],
+    [call(1), original('event', repo, { component: 'runtime_hook' })],
+    [call(1), original('event', repo, { action: 'submit' })], [call(1, 'bbx_exec'), original('event')],
+    [call(1), call(2), original('event')]]) {
+    assert.deepEqual(grant(...candidates).allowedSteps, new Set());
+  }
 });
 
 test('only authenticated merge history contributes reviews and damaged lease indexes grant no turns', async t => {

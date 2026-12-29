@@ -1455,6 +1455,30 @@ test('native child turn usage survives rollout indexing without increasing the p
   assert.equal(cold.traces.reduce((sum, g) => sum + g.bill.llm.output_tokens, 0), 23);
 });
 
+test('shared AGY wait detail returns only the local deduplicated OCC call summary', async t => {
+  const { repo, dir, save, journal, ts } = fixture(t);
+  const conv = '626fe218-454c-4cb6-9412-2ee2ca4b3001';
+  const other = join(dir, 'other-repository');
+  const pointer = (event_id, target, digest) => ({ event_id, ts, component: 'runtime_hook', action: 'post_tool_bbx',
+    exit_code: 0, idempotency_key: `sess_ptr_${conv}_${digest}`,
+    local_only: { repo: target, workspace: target, conversation_id: conv }, metrics: {} });
+  const wait = (event_id, target) => ({ event_id, ts, component: 'worktree_occ', action: 'wait', exit_code: 0,
+    local_only: { workspace: target, repo: target }, metrics: {} });
+  save(journal, jsonl([pointer('ptr1', repo, '123456789abc'), pointer('ptr2', other, 'abcdef123456'),
+    wait('wait1', repo), wait('wait2', other)]));
+  const planner = (step_index, target) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts,
+    content: 'PRIVATE_WAIT_PLANNER', tool_calls: [{ name: 'call_mcp_tool', arguments: {
+      ServerName: 'bbx', ToolName: 'bbx_wait', Arguments: JSON.stringify({ repo: target }) } }] });
+  const receipt = preflight_event_id => ({ type: 'GENERIC', content: JSON.stringify({ ok: true,
+    preflight_event_id, message: 'PRIVATE_WAIT_RECEIPT' }) });
+  save(join(dir, '.gemini/antigravity/brain', conv, '.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'PRIVATE_WAIT_REQUEST' },
+    planner(1, repo), receipt('wait1'), planner(2, other), receipt('wait2')]));
+  const detail = await readDetail(repo, `agy:${conv}`);
+  assert.deepEqual(detail.steps, [{ kind: 'PLANNER_RESPONSE', ts, step_index: 1, summary: 'bbx_wait' }]);
+  assert.equal(JSON.stringify(detail).includes('PRIVATE_WAIT_'), false);
+});
+
 test('rollout lookup reuses verified paths but reads fresh content and invalidates missing files', async t => {
   const f = fixture(t);
   const { repo, event, journal, save } = f;

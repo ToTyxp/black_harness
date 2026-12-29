@@ -415,6 +415,9 @@ function tokens(data) {
   for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens']) {
     if (count(data?.[key]) != null) result[key] = data[key];
   }
+  if (data && !Object.hasOwn(data, 'cached_input_tokens') && count(data.cache_read_tokens) != null) {
+    result.cached_input_tokens = data.cache_read_tokens;
+  }
   return result;
 }
 
@@ -521,13 +524,26 @@ function tools(row) {
   return { items, bbx };
 }
 
-function receipt(row) {
+function receipt(row, tool) {
   const data = argumentObject(row.content);
   const result = {};
   for (const key of ['preflight_event_id', 'instance_id', 'run_id', 'session_id']) {
     if (data?.[key] == null) continue;
     if (!identifier(data[key])) return null;
     result[key] = data[key];
+  }
+  // Branch configuration returns the snapshot directly, without a preflight ID.
+  if (tool === 'bbx_branch' && data) {
+    if (Object.hasOwn(data, 'ok') && data.ok !== true) return null;
+    for (const key of ['branch', 'target_ref']) {
+      if (!Object.hasOwn(data, key)) continue;
+      if (!shortText(data[key])) return null;
+      result[key] = data[key];
+    }
+    if (data.contract_version != null) {
+      if (!Number.isSafeInteger(data.contract_version) || data.contract_version < 1) return null;
+      result.contract_version = data.contract_version;
+    }
   }
   return result;
 }
@@ -588,7 +604,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     if (row?.type === 'GENERIC') {
       const step = row.tool_call_id != null ? calls.get(row.tool_call_id) : previous;
       if (step && step.tool_name) {
-        const fields = receipt(row);
+        const fields = receipt(row, step.tool_name);
         if (!fields || Object.keys(fields).some(k => step[k] != null && step[k] !== fields[k])) {
           complete = false;
           steps.set(step.step_index, null);

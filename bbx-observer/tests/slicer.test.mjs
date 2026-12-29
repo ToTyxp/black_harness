@@ -437,6 +437,33 @@ test('AGY plan session pointers agree with quoted MCP plan arguments and reject 
   assert.equal(step.payload.plan, plan);
 });
 
+test('native AGY cache reads and successful branch snapshots retain only attribution fields', async t => {
+  const { dir, save, ts, repo } = fixture(t);
+  const path = join(dir, '.gemini/antigravity/brain/branch-session/.system_generated/logs/transcript.jsonl');
+  const planner = (step_index, token_usage) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts,
+    model: 'planner', token_usage, tool_calls: [{ name: 'call_mcp_tool', arguments: {
+      ServerName: 'bbx', ToolName: 'bbx_branch', Arguments: JSON.stringify({ repo }) } }] });
+  const response = extra => ({ type: 'GENERIC', content: JSON.stringify({ ok: true, branch: 'ui',
+    target_ref: 'refs/heads/feat/ui', instance_id: 'i', contract_version: 2, child_wt: 'PRIVATE_CHILD_PATH', ...extra }) });
+  save(path, jsonl([{ type: 'USER_INPUT', created_at: ts, content: 'plan' },
+    planner(1, { input_tokens: 20, cache_read_tokens: 12 }), response({}),
+    planner(2, { cached_input_tokens: 0, cache_read_tokens: 15 }), response({}),
+    planner(3, { cache_read_tokens: 9 }), response({ ok: false })]));
+  const facts = await ingestAgySteps('branch-session', { repo, stepRepos: new Map([[1, repo], [2, repo], [3, repo]]),
+    localIds: { instances: new Set(['i']) } });
+  assert.equal(facts.length, 3);
+  const [, first, second] = facts;
+  assert.equal(first.payload.model, 'planner');
+  assert.equal(first.payload.cached_input_tokens, 12);
+  assert.equal(second.payload.cached_input_tokens, 0);
+  assert.equal(first.payload.instance_id, 'i');
+  assert.equal(first.payload.branch, 'ui');
+  assert.equal(first.payload.target_ref, 'refs/heads/feat/ui');
+  assert.equal(first.payload.contract_version, 2);
+  assert.equal(first.payload.preflight_event_id, undefined);
+  assert.equal(JSON.stringify(facts).includes('PRIVATE_CHILD_PATH'), false);
+});
+
 test('AGY provisional headers, receipt metadata and shared conversation redaction', async t => {
   const { dir, save, ts, repo } = fixture(t), caches = createTraceCaches();
   const path = join(dir, '.gemini/antigravity/brain/c/.system_generated/logs/transcript.jsonl');
