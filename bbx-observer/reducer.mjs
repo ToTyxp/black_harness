@@ -162,28 +162,52 @@ function materializeRounds(g, run, wave, owner, children) {
       failure_class: loop ? 'TURN_LOOP_BREAKER' : identifier(row.reason ?? row.turn?.reason) ?? null,
       deliverables: list(row.deliverables ?? row.turn?.deliverables).map(v => typeof v === 'string' ? v : v?.path)
         .filter(v => shortText(v) !== undefined && v.length),
-      read_pins_count: Object.keys(part.lease?.read_pins ?? row.read_pins ?? {}).length,
+      read_pins_count: (part.read_pins ?? part.lease?.read_pins ?? []).length,
       dynamic_read_pins_count: Object.keys(row.dynamic_read_pins ?? {}).length }));
     g.edge(origin, local, label);
     gates.set(slice_id, local);
     gates.set(row, local);
-    if (unknown) g.alert('LEASE_UNKNOWN', local);
-    else if (fail) g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
-      local, owner.merge || round < run.slices[slice_id].rounds.length || absorbed.has(slice_id) ||
-        run.slices[slice_id].lease?.state === 'ABSORBED');
+    if (!unknown && fail) {
+      const laterSuccess = run.slices[slice_id].rounds.slice(round).some(r =>
+        r.fence_ok !== false && r.ok !== false && r.turn?.ok !== false &&
+        (r.ok === true || (r.local_verify ?? r.verify)?.ok === true));
+      g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
+        local, owner.merge || laterSuccess || absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
+    }
   }
   return gates;
 }
 
+// Only the staged sources belong to the latest manual publication. The old
+// cumulative prefix retains its own heads and has no inferred verification time.
+function manualMembers(pub, commits) {
+  if (!['handoff', 'full'].includes(pub.mode)) return null;
+  const staged = new Set(list(pub.staged_checks).filter(Array.isArray).map(pair => pair[1]).filter(identifier));
+  const boundary = commits.findLastIndex(c => c.landed_oid === pub.current_tip);
+  if (!staged.size && boundary < 0) return null;
+  return new Set(commits.filter((c, i) => i > boundary && (!staged.size || staged.has(c.source_oid)))
+    .map(c => c.slice_id));
+}
+
+function replayFailure(part) {
+  const { row } = part, ticket = part.recovery ?? part.lease;
+  if (ticket?.state !== 'ESCALATED' || row.ok !== true || row.fence_ok === false ||
+      (row.local_verify ?? row.verify)?.ok === false || row.join_verify || row.failure_attribution ||
+      !identifier(row.pinned_oid) || ticket.candidate_oid !== row.pinned_oid ||
+      !identifier(ticket.detail) || !/^(?:[A-Z]+_)*CONFLICT$/.test(ticket.detail)) return null;
+  return ticket;
+}
+
 // commit_map orders the cumulative history. Each settled round owns its verification.
 function publications(run) {
-  const batches = [], failures = new Set();
+  const batches = [], failures = new Set(), absorbed = new Set();
   const landing = run.landed ?? run.partial_landed;
   for (const pub of run.publications ?? (landing ? [landing] : [])) {
     const heads = new Map(Object.entries(pub.slice_heads ?? {}));
     const commits = list(pub.commit_map).filter(c => identifier(c.landed_oid) &&
       (!pub.slice_heads || heads.get(c.slice_id) === c.landed_oid));
     const order = new Map(commits.map(c => [c.slice_id, c]));
+    const current = manualMembers(pub, commits);
     const groups = new Map();
     const failed = identifier(pub.first_failure?.slice_id ?? pub.first_failure);
     function member(sid, head, source) {
@@ -193,11 +217,14 @@ function publications(run) {
       if (!row) return;
       const grouped = list(row.group_lease_ids).length && row.group_lease_ids.includes(row.lease_id);
       const finalGroup = pub.group_verifies && Object.hasOwn(pub.group_verifies, sid);
-      const oid = grouped ? row.group_landed_oid : finalGroup || ['full', 'handoff'].includes(pub.mode) && !row.join_verify
-        ? pub.landed_oid : head;
+      const manual = ['full', 'handoff'].includes(pub.mode) && !row.join_verify &&
+        (current ? current.has(sid) : true);
+      const oid = grouped ? row.group_landed_oid : finalGroup || manual ? pub.landed_oid : head;
       if (!identifier(oid)) return;
+      absorbed.add(row);
       const id = JSON.stringify([oid, grouped ? row.group_lease_ids : null]);
-      if (!groups.has(id)) groups.set(id, { oid, members: [], ts: oid === pub.landed_oid ? pub.landed_at ?? pub.ended_at : null });
+      if (!groups.has(id)) groups.set(id, { oid, members: [], historical: oid !== pub.landed_oid,
+        ts: oid === pub.landed_oid ? pub.landed_at ?? pub.ended_at : null });
       const verify = row.join_verify ?? pub.group_verifies?.[sid] ??
         (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null);
       groups.get(id).members.push({ sid, row, verify });
@@ -213,20 +240,32 @@ function publications(run) {
           pub.first_failure.verify ?? pub.group_verifies?.[failed] }] });
     }
   }
-  for (const { slice_id: sid, row } of run.rounds) {
-    if (failures.has(row) || !(row.join_verify?.ok === false || row.failure_attribution)) continue;
-    batches.push({ failed: sid, attribution: row.failure_attribution, members: [{ sid, row, verify: row.join_verify }] });
+  for (const part of run.rounds) {
+    const { slice_id: sid, row } = part;
+    if (failures.has(row) || absorbed.has(row)) continue;
+    const ticket = replayFailure(part);
+    if (!ticket && !(row.join_verify?.ok === false || row.failure_attribution)) continue;
+    const failure = { failed: sid, attribution: row.failure_attribution, reason: ticket?.detail,
+      members: [{ sid, row, verify: row.join_verify, ticket }] };
+    const later = batches.findIndex(b => !b.failed && b.members.some(m => m.sid === sid &&
+      run.slices[sid].rounds.indexOf(m.row) >= part.round));
+    if (later < 0) batches.push(failure);
+    else batches.splice(later, 0, failure);
   }
   return batches;
 }
 
-function publish(g, run, wave, gates, prior) {
-  const outputs = [];
+function publish(g, run, gates, prior) {
+  const outputs = [], batches = publications(run);
+  const accepted = new Map();
+  for (const batch of batches) if (!batch.failed) {
+    for (const { sid, row } of batch.members) accepted.set(sid, run.slices[sid].rounds.indexOf(row));
+  }
   let seq = 0;
-  for (const { oid, members, failed, attribution, ts } of publications(run)) {
+  for (const { oid, members, failed, attribution, ts, historical, reason } of batches) {
     const unique = new Map(), dates = [];
-    for (const { sid, row, verify } of members) {
-      const lease = run.slices[sid].lease;
+    for (const { sid, row, verify, ticket } of members) {
+      const lease = ticket ?? run.slices[sid].lease;
       const settled = lease && lease.lease_id === row.lease_id && lease.generation === row.generation &&
         ['ABSORBED', 'ESCALATED'].includes(lease.state) && Number.isFinite(lease.updated_ts) &&
         Math.abs(lease.updated_ts) < 8.64e12 ? new Date(lease.updated_ts * 1000).toISOString() : null;
@@ -243,15 +282,15 @@ function publish(g, run, wave, gates, prior) {
     const slices = contributors.length ? contributors : members.map(m => m.sid);
     const node = g.add('join_gate', `join_gate:${run.run_id}:pub${++seq}`, { run_id: run.run_id,
       instance_id: run.instance_id, slice_id: failed, status: failed ? 'failed' : 'absorbed',
-      ended_at: at(ts ?? dates.sort((a, b) => time(b) - time(a))[0] ?? run.ended_at) },
-    gate('join_gate', checks[0], { ...totals(checks, timings), contributing_slices: slices,
-      failure_class: identifier(attribution?.failure_class) ?? null, verify_ok: !failed }));
+      ended_at: at(ts ?? dates.sort((a, b) => time(b) - time(a))[0] ?? (historical ? null : run.ended_at)) },
+    gate('join_gate', checks[0] ?? (reason ? { reason } : null), { ...totals(checks, timings), contributing_slices: slices,
+      failure_class: identifier(attribution?.failure_class ?? reason) ?? null, verify_ok: !failed }));
     for (const { row } of members) {
       g.edge(gates.get(row), node, 'candidate', { artifact_id: identifier(row.pinned_oid),
         failure_attribution: failed ? slices : undefined });
     }
     if (!failed) outputs.push({ node, oid, ts: node.ended_at, prior });
-    else g.alert('HARD_EXEC_FAIL', node, members[0].row !== run.slices[failed].rounds.at(-1));
+    else g.alert('HARD_EXEC_FAIL', node, accepted.get(failed) > run.slices[failed].rounds.indexOf(members[0].row));
   }
   return outputs;
 }
@@ -276,7 +315,14 @@ function covered(output, reviews, ancestors) {
 // ancestors maps reviewed SHAs to proven ancestors. Unknown ancestry never creates a reduce_join edge.
 export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs = 0, leases = [] } = {}) {
   const { instances, runs, delegations, events, steps, children } = linked;
-  const graphs = new Map(), branches = new Map();
+  const graphs = new Map(), branches = new Map(), unknownTickets = new Set(), hostDenials = new Map();
+  function lost(g, node, lease) {
+    if (lease.state !== 'UNKNOWN' || lease.detail === 'DEPENDENCY_WAIT') return;
+    const id = JSON.stringify([lease.run_id, lease.slice_id, lease.lease_id, lease.generation]);
+    if (unknownTickets.has(id)) return;
+    unknownTickets.add(id);
+    g.alert('LEASE_UNKNOWN', node);
+  }
   function graph(id) {
     if (!graphs.has(id)) graphs.set(id, graphBuilder(id));
     return graphs.get(id);
@@ -328,10 +374,9 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     if (run.corrupt) {
       g.graph.corrupt_runs++;
       g.alert('CONTROL_STATE_INCOMPLETE', wave);
-    } else state.outputs.push(...publish(g, run, wave, gates, prior));
-    for (const lease of run.publication_leases ?? []) {
-      if (lease.state === 'UNKNOWN' && lease.detail !== 'DEPENDENCY_WAIT') g.alert('LEASE_UNKNOWN', wave);
-    }
+    } else state.outputs.push(...publish(g, run, gates, prior));
+    for (const part of run.rounds) if (part.unknown) lost(g, gates.get(part.row), part.lease);
+    for (const lease of run.unknown_leases) lost(g, wave, lease);
   }
   for (const d of delegations) {
     const parent = branches.get(d.parent.instance_id), child = branches.get(d.child.instance_id), g = parent.g;
@@ -371,9 +416,20 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     if (e.gate_failure) {
       g.edge(state.open, node, 'contract');
       g.alert('HARD_EXEC_FAIL', node, state.merge || state.reviews.some(r => time(r.r.ended_at) > time(e.ts)));
-    } else if (['GIT_FENCE_DENY', 'SUBAGENT_GUARD_DENY'].includes(e.anomaly_type)) g.alert('SECURITY_DENY', node);
-    else if (e.action === 'pre_tool_deny') g.deny(node, e.session_ref ?? e.conv_id, 1);
+    } else if (e.action === 'pre_tool_deny' || e.anomaly_type === 'SUBAGENT_GUARD_DENY') {
+      if (!identifier(e.session_ref)) continue;
+      const session = 'host:' + e.session_ref;
+      if (!hostDenials.has(session)) hostDenials.set(session, []);
+      hostDenials.get(session).push({ g, node });
+    } else if (e.anomaly_type === 'GIT_FENCE_DENY' && !e.bound_round) g.alert('SECURITY_DENY', node);
     else if (e.action === 'turn_failed' && e.exit_code !== 130 && e.is_anomaly !== false) g.alert('HARD_EXEC_FAIL', node);
+  }
+  // Correlation has already deduplicated physical event IDs across the repo.
+  for (const strikes of hostDenials.values()) {
+    if (strikes.length < SECURITY_DENY_THRESHOLD) continue;
+    strikes.sort((a, b) => time(a.node.ended_at) - time(b.node.ended_at));
+    const { g, node } = strikes[SECURITY_DENY_THRESHOLD - 1];
+    g.alert('SECURITY_DENY', node);
   }
   const rendered = new Set([...graphs.values()].flatMap(g => g.graph.nodes.flatMap(n =>
     (n.llm_metrics?.subturns ?? []).map(turnKey))));
@@ -389,7 +445,7 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     g.graph.corrupt_runs += corrupt_runs;
     const node = g.add('control_state', 'control_state', {}, gate('control_state'));
     if (corrupt_runs) g.alert('CONTROL_STATE_INCOMPLETE', node);
-    for (const lease of leases) if (lease.state === 'UNKNOWN' && lease.detail !== 'DEPENDENCY_WAIT') g.alert('LEASE_UNKNOWN', node);
+    for (const lease of leases) lost(g, node, lease);
   }
   return [...graphs.values()].map(g => g.finish());
 }

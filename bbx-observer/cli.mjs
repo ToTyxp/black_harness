@@ -1,7 +1,7 @@
 import { deepStrictEqual } from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { createReaderCaches, readPool, readRepos, readTraceReplay, readTraceSnapshot } from './reader.mjs';
-import { assertTopologicalDag, count, FlowNode, publicError, QueryError, rate } from './projection.mjs';
+import { assertTopologicalDag, count, FlowNode, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
 
 const categories = { occ_instance: 'instances', occ_merge: 'merges', occ_run: 'runs',
   occ_delegation: 'delegations', ledger_turn: 'ledger_turns', ledger_agy_step: 'agy_steps',
@@ -87,55 +87,89 @@ function auditFacts({ snapshot, facts }, owners) {
     connection_rate: owners.size / facts.length };
 }
 
-// Use raw settled checks, independent of the reducer's publication sequence and totals.
+// Audit raw settlement evidence against the actual candidate edges. Equal or
+// absent timings alone cannot distinguish two consecutive manual publications.
 function auditJoins(run, nodes) {
   const expected = new Map(), settled = new Set();
   const landing = run.landed ?? run.partial_landed;
-  function include(batch, sid, row, verify) {
-    if (!expected.has(batch)) expected.set(batch, new Map());
+  function include(batch, sid, row, verify, failed = false, reason = null) {
+    if (!expected.has(batch)) expected.set(batch, { inputs: new Map(), checks: new Map(), failed, reason });
+    const entry = expected.get(batch);
+    const round = run.slices[sid].rounds.indexOf(row) + 1;
+    entry.inputs.set(`local_gate:${run.run_id}:${sid}:r${round}`, identifier(row.pinned_oid));
+    settled.add(row);
     if (!verify) return;
     const { command } = verify;
     const execution = verify.execution_id ?? verify.batch_id ?? command ?? row.spec?.verify_cmd ?? sid;
-    expected.get(batch).set(execution, verify);
+    entry.checks.set(execution, verify);
   }
-  if (!run.corrupt) {
-    for (const [sid, item] of Object.entries(run.slices)) {
-      for (const [i, row] of item.rounds.entries()) {
-        const v = row.join_verify;
-        if (v?.ok === false || row.failure_attribution) {
-          include(`failure:${sid}:${i}`, sid, row, v);
-          settled.add(row);
-        } else if (v && !run.publications && landing?.slice_heads?.[sid]) {
-          include(row.group_landed_oid ?? landing.slice_heads[sid], sid, row, v);
-          settled.add(row);
-        }
-      }
-    }
+  if (!(run.pending_landing != null && run.pending_f3_landing != null)) {
     for (const pub of run.publications ?? (landing ? [landing] : [])) {
       const failure = pub.first_failure, failed = failure?.slice_id ?? failure;
-      const heads = pub.slice_heads ?? Object.fromEntries((pub.commit_map ?? []).map(c => [c.slice_id, c.landed_oid]));
+      const commits = (pub.commit_map ?? []).filter(c => identifier(c.landed_oid) &&
+        (!pub.slice_heads || pub.slice_heads[c.slice_id] === c.landed_oid));
+      const heads = pub.slice_heads ?? Object.fromEntries(commits.map(c => [c.slice_id, c.landed_oid]));
+      const staged = (pub.staged_checks ?? []).filter(Array.isArray).map(pair => pair[1]).filter(identifier);
+      const tip = commits.findLastIndex(c => c.landed_oid === pub.current_tip);
       for (const [sid, head] of Object.entries(heads)) {
-        const row = run.slices[sid]?.rounds.at(-1);
-        if (!head || !row || settled.has(row) || sid === failed) continue;
+        if (!identifier(head) || sid === failed) continue;
+        const index = commits.findLastIndex(c => c.slice_id === sid && c.landed_oid === head);
+        const source = commits[index]?.source_oid, rounds = run.slices[sid]?.rounds;
+        const row = source ? rounds?.findLast(r => r.pinned_oid === source) : rounds?.at(-1);
+        if (!row) continue;
         const group = pub.group_verifies?.[sid];
-        const batch = group || ['full', 'handoff'].includes(pub.mode) ? pub.landed_oid : head;
-        include(batch, sid, row, row.join_verify ?? group ?? (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null));
+        const latest = (!staged.length && tip < 0) || (index > tip && (!staged.length || staged.includes(source)));
+        const manual = ['handoff', 'full'].includes(pub.mode) && latest && !row.join_verify;
+        const shared = Array.isArray(row.group_lease_ids) && row.group_lease_ids.includes(row.lease_id);
+        const oid = shared ? row.group_landed_oid : group || manual ? pub.landed_oid : head;
+        if (!identifier(oid)) continue;
+        include(JSON.stringify([oid, shared ? row.group_lease_ids : null]), sid, row,
+          row.join_verify ?? group ?? (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null));
       }
       const row = run.slices[failed]?.rounds.at(-1);
-      if (failed && row && !settled.has(row)) include('failure:' + failed, failed, row,
-        failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed]);
+      if (failed && row) include('failure:' + failed, failed, row,
+        row.join_verify ?? failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed], true);
+    }
+    for (const [sid, item] of Object.entries(run.slices)) {
+      for (const [i, row] of item.rounds.entries()) {
+        if (settled.has(row)) continue;
+        const batch = `failure:${sid}:${i}`;
+        if (row.join_verify?.ok === false || row.failure_attribution) {
+          include(batch, sid, row, row.join_verify, true);
+          continue;
+        }
+        if (row.ok !== true || row.fence_ok === false || (row.local_verify ?? row.verify)?.ok === false ||
+            row.join_verify || !identifier(row.pinned_oid) || !identifier(row.lease_id) || !positiveCount(row.generation)) continue;
+        const tickets = [];
+        if (i === item.rounds.length - 1 && (item.generation == null || item.generation === row.generation)) tickets.push(item.lease);
+        if (item.recovery?.instance_id === run.instance_id && item.rounds.filter(r =>
+          r.lease_id === row.lease_id && r.generation === row.generation).length === 1) tickets.push(item.recovery);
+        const ticket = tickets.find(t => t?.state === 'ESCALATED' && t.run_id === run.run_id && t.slice_id === sid &&
+          (t.instance_id == null || t.instance_id === run.instance_id) && t.lease_id === row.lease_id &&
+          t.generation === row.generation && t.candidate_oid === row.pinned_oid && identifier(t.detail) &&
+          /^(?:[A-Z]+_)*CONFLICT$/.test(t.detail));
+        if (ticket) include(batch, sid, row, null, true, ticket.detail);
+      }
     }
   }
   check(nodes.length === expected.size, 'JOIN_COUNT_MISMATCH');
   const remaining = [...nodes];
-  for (const checks of expected.values()) {
-    const rows = [...checks.values()];
-    const index = remaining.findIndex(n => times.every(field => {
-      const values = rows.map(r => rate(r[field])).filter(v => v !== undefined);
-      return n[field] === (values.length ? values.reduce((a, b) => a + b, 0) : null);
-    }));
-    check(index >= 0, 'JOIN_BILL_MISMATCH');
-    remaining.splice(index, 1);
+  for (const { inputs, checks, failed, reason } of expected.values()) {
+    const index = remaining.findIndex(({ node, edges }) => node.status === (failed ? 'failed' : 'absorbed') &&
+      edges.length === inputs.size && new Set(edges.map(e => e.from)).size === inputs.size &&
+      edges.every(e => inputs.has(e.from) && inputs.get(e.from) === e.artifact_id));
+    check(index >= 0, 'JOIN_CANDIDATE_MISMATCH');
+    const [{ node, edges, alerts }] = remaining.splice(index, 1);
+    if (reason) {
+      check(node.det_metrics.failure_class === reason && node.det_metrics.verify_reason === reason &&
+        edges.every(e => e.failure_attribution?.includes(node.slice_id)), 'JOIN_FAILURE_MISMATCH');
+      check([...alerts.active, ...alerts.closed].filter(a => a.code === 'HARD_EXEC_FAIL' && a.node_id === node.id).length === 1,
+        'JOIN_ALERT_MISMATCH');
+    }
+    for (const field of times) {
+      const values = [...checks.values()].map(r => rate(r[field])).filter(v => v !== undefined);
+      check(node.det_metrics[field] === (values.length ? values.reduce((a, b) => a + b, 0) : null), 'JOIN_BILL_MISMATCH');
+    }
   }
 }
 
@@ -181,7 +215,11 @@ export function auditReplay(replay) {
   const events = new Map([...linked.events, ...linked.steps].map(e => [e.fact_id, e]));
   for (const graph of snapshot.traces) {
     assertTopologicalDag(graph);
-    const llm = [], det = [];
+    const llm = [], det = [], candidates = new Map();
+    for (const edge of graph.edges) if (edge.kind === 'candidate') {
+      if (!candidates.has(edge.to)) candidates.set(edge.to, []);
+      candidates.get(edge.to).push(edge);
+    }
     for (const node of graph.nodes) {
       FlowNode(node);
       if (node.non_billing_ref) continue;
@@ -191,7 +229,10 @@ export function auditReplay(replay) {
       }
       if (node.exec_kind === 'det') {
         det.push(node.det_metrics);
-        if (node.kind === 'join_gate' && node.run_id) joins.get(node.run_id).push(node.det_metrics);
+        if (node.kind === 'join_gate' && node.run_id) {
+          check(joins.has(node.run_id), 'UNKNOWN_JOIN_RUN');
+          joins.get(node.run_id).push({ node, edges: candidates.get(node.id) ?? [], alerts: graph.alerts });
+        }
         continue;
       }
       const metrics = node.llm_metrics;
@@ -223,7 +264,12 @@ export function auditReplay(replay) {
   }
   for (const child of children) check(!roots.has(child), 'CHILD_DOUBLE_BILLED');
   auditMetering(replay.facts, owners, workers, snapshot.orphan_facts);
-  for (const run of linked.runs.values()) auditJoins(run, joins.get(run.run_id));
+  const rawRuns = new Map(replay.facts.filter(f => f.kind === 'occ_run').map(f => [f.fact_id, f.payload]));
+  for (const run of linked.runs.values()) {
+    const raw = rawRuns.get(run.fact_id);
+    check(raw?.run_id === run.run_id, 'MISSING_RUN');
+    auditJoins(raw, joins.get(run.run_id));
+  }
   return { ...auditFacts(replay, owners), dag_cycles: 0, mixed_exec_kind_nodes: 0, air_llm_nodes: 0,
     billed_agy_steps: steps.size, codex_root_turns: roots.size, child_turns: children.size, dual_bill_ok: true };
 }
