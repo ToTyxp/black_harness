@@ -8,6 +8,9 @@ import { CanonicalFact, FlowNode, FlowEdge, DualBill, HardAlert, OrphanFact, ass
   projectPoolLive, QueryError, publicError } from '../projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, decode, probePid, read, resolveRepository } from '../vault.mjs';
 import { authenticate, transcriptLines } from '../lock.mjs';
+import { correlateFacts } from '../correlator.mjs';
+import { createTraceCaches, headerAt, indexCodexRollouts, ingestAgySteps, reviewDetail,
+  sliceAgyTrajectory, sliceCodexTrajectory } from '../traces.mjs';
 
 test('fact identity and immutable payload ownership', () => {
   const payload = { session_id: 's', turn_id: 't', data: [{ n: 1 }] };
@@ -156,4 +159,104 @@ test('JSONL cursor defers partial lines, skips oversize records and detects repl
   writeFileSync(path, '5\n6\n7\n');
   assert.equal((await scan()).reset, true);
   assert.deepEqual(rows.map(row => row.ordinal), [1, 2, 3]);
+});
+
+const jsonl = rows => rows.map(row => JSON.stringify(row)).join('\n');
+const msg = (type, turn_id, fields = {}) => ({ type: 'event_msg', payload: { type, turn_id, ...fields } });
+const meta = (id, spawn) => ({ type: 'session_meta', payload: { id, cwd: '/repo', cli_version: '0.179.0',
+  source: spawn ? { subagent: { thread_spawn: spawn } } : 'cli' } });
+const rollout = (dir, id) => join(dir, 'codex-home/sessions/2026/01/01/rollout-2026-01-01T00-00-00-' + id + '.jsonl');
+
+test('native rollout slices enforce grants, closed intervals and incremental checkpoints', async t => {
+  const { dir, save, repo } = fixture(t), caches = createTraceCaches();
+  const path = rollout(dir, 's');
+  const reads = [{ path: 'src/a', start_line: 1, end_line: 4 }];
+  save(path, jsonl([meta('s'), msg('task_started', 'first'),
+    msg('item_completed', undefined, { item: { type: 'commandExecution', started_at_ms: 5, completed_at_ms: 13, command: 'private' } }),
+    msg('token_usage_record', 'first', { usage: { input_tokens: 3 } }),
+    msg('task_complete', 'first', { time_to_first_token_ms: 17, last_agent_message: JSON.stringify({ state: 'need_context', reads }) }),
+    msg('item_completed', undefined, { item: { type: 'outside' } })]));
+  const cold = await indexCodexRollouts(caches);
+  assert.deepEqual(await indexCodexRollouts(caches), cold);
+  appendFileSync(path, 'x'.repeat(MAX_JSONL_LINE_BYTES + 1) + '\n' + jsonl([
+    msg('task_started', 'other'), msg('task_complete', 'other', { last_agent_message: 'private' })]) + '\n');
+  const facts = await indexCodexRollouts(caches);
+  assert.deepEqual(facts, await indexCodexRollouts());
+  assert.equal(facts.length, 3);
+  const busy = { kind: 'ledger_turn', repo, source: 'ledger', fact_id: 'busy', payload: { event_id: 'busy',
+    provider: 'codex', action: 'turn_failed', reason: 'session_busy', policy_id: 'guard:rpc_roles.exec.readonly',
+    session_id: 's', turn_id: 'other' } };
+  const { grants } = correlateFacts({ repo, facts: [...facts, busy], live_turns: [{ repo, session_id: 's', turn_id: 'first' }] });
+  const grant = grants.codex.get('s');
+  const detail = await sliceCodexTrajectory('s', null, grant, caches);
+  assert.deepEqual(detail.reads, reads);
+  assert.equal(detail.steps[1].duration_ms, 8);
+  assert.equal(detail.steps[2].input_tokens, 3);
+  assert.equal(detail.steps.at(-1).time_to_first_token_ms, 17);
+  assert.equal(detail.oversized_line, 1);
+  assert.equal(detail.unattributed_steps, 1);
+  assert.doesNotMatch(JSON.stringify(detail), /private|outside|other/);
+  await assert.rejects(sliceCodexTrajectory('s', 'other', grant), /INVALID_DETAIL/);
+  await assert.rejects(sliceCodexTrajectory('s', null, {}), /INVALID_DETAIL/);
+  save(path, jsonl([meta('s'), msg('task_started', 'new'), msg('turn_aborted', 'new')]));
+  await assert.rejects(sliceCodexTrajectory('s', 'first', grant, caches), /TRACE_UNAVAILABLE/);
+});
+
+test('only explicit parent calls propagate child grants across a reused thread', async t => {
+  const { dir, save, repo } = fixture(t);
+  const call = (turn, tool) => msg('item_completed', turn, { item: { type: 'collabAgentToolCall', tool, receiver_thread_ids: ['child'] } });
+  save(rollout(dir, 'parent'), jsonl([meta('parent'), msg('task_started', 'a'), call('a', 'spawnAgent'),
+    msg('task_complete', 'a'), msg('task_started', 'b'), call('b', 'sendInput'), msg('task_complete', 'b')]));
+  save(rollout(dir, 'child'), jsonl([meta('child', { parent_thread_id: 'parent', depth: 1, agent_role: 'worker' }),
+    msg('task_started', 'x', { root_turn_id: 'a' }), msg('task_complete', 'x'),
+    msg('task_started', 'y', { root_turn_id: 'b' }), msg('turn_aborted', 'y'),
+    msg('task_started', 'z'), msg('task_complete', 'z')]));
+  const facts = await indexCodexRollouts();
+  for (const [turn_id, child] of [['a', 'x'], ['b', 'y']]) {
+    const { grants } = correlateFacts({ repo, facts, live_turns: [{ repo, session_id: 'parent', turn_id }] });
+    assert.deepEqual([...grants.codex.get('child').allowedTurnIds], [child]);
+  }
+});
+
+test('AGY provisional headers, receipt metadata and shared conversation redaction', async t => {
+  const { dir, save, ts, repo } = fixture(t), caches = createTraceCaches();
+  const path = join(dir, '.gemini/antigravity/brain/c/.system_generated/logs/transcript.jsonl');
+  const sentinel = 'AGY_REDACTION_SENTINEL_7F3C';
+  save(path, jsonl([{ type: 'USER_INPUT', created_at: ts, content: sentinel + ' prelude' }]));
+  assert.equal(await headerAt('c', caches), null);
+  const planner = step_index => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts, content: sentinel,
+    model: 'model', token_usage: { input_tokens: 7 }, tool_calls: [{ name: 'call_mcp_tool', arguments: {
+      ServerName: '"bbx"', ToolName: JSON.stringify(JSON.stringify('bbx_review')), Other: sentinel } }] });
+  appendFileSync(path, jsonl([planner(1), { type: 'GENERIC', content: JSON.stringify({ instance_id: 'i', run_id: 'r' }) }, planner(2)]) + '\n');
+  const facts = await ingestAgySteps('c', { repo, stepRepos: new Map([[1, repo], [2, '/other']]), singleRepo: true }, caches);
+  assert.equal(facts[0].payload.single_repo, false);
+  assert.equal(facts[1].payload.instance_id, 'i');
+  assert.equal(facts[1].payload.input_tokens, 7);
+  assert.equal(facts.length, 2);
+  assert.equal(JSON.stringify(facts).includes(sentinel), false);
+  facts.push({ kind: 'ledger_agy_step', source: 'ledger', fact_id: 'e', repo, ts,
+    payload: { conv_id: 'c', step_index: 1, event_id: 'e' } });
+  const grant = correlateFacts({ repo, facts }).grants.agy.get('c');
+  assert.equal(grant.full, false);
+  const detail = await sliceAgyTrajectory('c', grant, caches);
+  assert.equal(JSON.stringify(detail).includes(sentinel), false);
+  assert.deepEqual(detail.steps, [{ kind: 'PLANNER_RESPONSE', ts, step_index: 1, summary: 'bbx_review' }]);
+  await assert.rejects(sliceAgyTrajectory('c', undefined), /INVALID_DETAIL/);
+  save(path, jsonl([{ type: 'USER_INPUT', created_at: ts, content: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo=${repo}]` }]));
+  assert.equal((await headerAt('c', caches)).payload.lock.repo, repo);
+});
+
+test('review detail validates both roots, pending links and verdict identity', async t => {
+  const { dir, save } = fixture(t);
+  const report = { verdict: 'PASS', intent_aligned: true };
+  for (const base of [dir, join(dir, '.gemini/antigravity/brain/c/scratch')]) {
+    const folder = join(base, 'bbx-reviews/i'), out_path = join(folder, 'r1.json');
+    save(out_path, report);
+    chmodSync(out_path, 0o400);
+    linkSync(out_path, join(folder, '.r1.json.pending'));
+    const review = { ...report, round: 1, out_path };
+    assert.deepEqual(JSON.parse((await reviewDetail('i', review)).report), report);
+    await assert.rejects(reviewDetail('i', { ...review, intent_aligned: false }), /INVALID_REPORT/);
+    await assert.rejects(reviewDetail('i', { ...review, out_path: join(dir, 'r1.json') }), /INVALID_DETAIL/);
+  }
 });
