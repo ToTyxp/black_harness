@@ -1,6 +1,8 @@
 # 仓库级状态摘要与派工回执有界瘦身
 
-Status: implemented
+Status: archived
+
+归档说明：文中 WORK_VERIFY_PASS_TAIL_CHARS、work() 回执剥离 spec 与 auto_heal_from 等同步派工字段已随异步票据契约与 text_budget.py 双端预算原语落地而退役；仓库级 status Top-20 流式摘要与 stale 实例投影现由 docs/architecture/runtime-surface.md 承接。
 
 ## Decision
 

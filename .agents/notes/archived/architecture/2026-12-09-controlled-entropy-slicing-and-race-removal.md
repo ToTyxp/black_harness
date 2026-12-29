@@ -1,6 +1,8 @@
 # 受控熵增拆片与移除 `--race`
 
-Status: implemented
+Status: archived
+
+归档说明：文中基于同步 work + handoff 允许同批切片并发修改同一文件不同区块并否决严格互斥写集的早期方案，已被 ScopeAtom 排他写所有权、集中注册表按输入分片与纯 Git 原子组发布取代（--race 维持永久退役），现行设计见 .agents/notes/implemented/architecture/2026-12-19-contracts-staircase-and-scope-algebra.md 与 .agents/notes/implemented/architecture/2026-12-29-phase2-verify-group-publish-and-edit-compiler.md。
 
 ## Decision
 

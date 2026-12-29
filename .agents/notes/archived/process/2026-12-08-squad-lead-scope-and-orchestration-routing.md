@@ -1,6 +1,8 @@
 # 分支队长与工兵职责划界及编排复杂度选模
 
-Status: implemented
+Status: archived
+
+归档说明：文中基于 agy_session_dir 工兵自读会话目录、bbx_work 同步派工与队长调 bbx_exec CoW 审查的早期流程已退役；按编排复杂度选择 flash/inherit 与子代理隔离规程现由 .agents/notes/implemented/architecture/2026-12-21-conductor-rule-ownership-and-budgets.md 与 docs/architecture/security-guard.md 承接。
 
 ## Decision
 

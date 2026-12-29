@@ -1,6 +1,8 @@
 # 安全守卫威胁模型、角色权限分界与双态钩子裁决
 
-Status: implemented
+Status: archived
+
+归档说明：文中基于同步 work、可写切片克隆自跑 Git 写命令、WORKER_READONLY_ROOTS 常量及回合免外层 Seatbelt 的早期守卫实现已被 guard-policy.json 四平面策略、池级 Seatbelt + TurnSandboxPolicy 与四态宿主认证矩阵取代，现行设计见 docs/architecture/security-guard.md。
 
 ## Decision
 

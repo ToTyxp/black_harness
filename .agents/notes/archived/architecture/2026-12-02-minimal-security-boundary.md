@@ -1,6 +1,8 @@
 # 收敛至最薄安全边界以消除沙盒嵌套死锁
 
-Status: implemented
+Status: archived
+
+归档说明：文中 worktree 与 cow 模式使用 danger-full-access 的早期过渡设计已被 guard-policy.json 四平面策略、线程级 TurnSandboxPolicy 及 worker:readonly 纯 Git 候选模式取代，现行设计见 docs/architecture/security-guard.md 与 .agents/notes/implemented/architecture/2026-12-28-f3-pure-git-cutover-and-ondemand-context.md。
 
 ## Decision
 

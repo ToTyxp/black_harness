@@ -1,6 +1,8 @@
 # 彻底剥离事后治理层并升级 merge-main 为强制人工确认
 
-Status: implemented
+Status: archived
+
+归档说明：文中 5 份扁平契约、导出含 bbx-observer 三件套快照及 allow_legacy_rollback 的过渡布局已被四子包契约阶梯、两件套快照加顶层独立 bbx-observer/ 及 STABLE_RELEASES 回滚机制取代，现行设计见 .agents/notes/implemented/architecture/2026-12-19-contracts-staircase-and-scope-algebra.md、.agents/notes/implemented/architecture/2026-12-21-top-level-observer-decoupling.md 与 .agents/notes/implemented/architecture/2026-12-25-stateful-resource-lifecycle-and-rollback-governance.md。
 
 ## Decision
 

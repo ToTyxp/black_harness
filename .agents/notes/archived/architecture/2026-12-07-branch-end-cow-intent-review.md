@@ -1,6 +1,8 @@
 # 分支收口 Codex CoW 集中意图对齐与 repo_head_sha 证据链
 
-Status: implemented
+Status: archived
+
+归档说明：由分支队长手工调用 bbx exec --sandbox cow 执行分支收口审查的早期机制已被独立 boxes/review_engine/ 黑盒与树干出口三态集中审查取代，现行设计见 .agents/notes/implemented/architecture/2026-12-21-trunk-exit-three-mode-review.md 与 docs/architecture/review-delivery.md。
 
 ## Decision
 

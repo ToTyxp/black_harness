@@ -1,6 +1,8 @@
 # CLI 子命令收口、无状态 Stdio MCP 薄桥与 V9 退役
 
-Status: implemented
+Status: archived
+
+归档说明：文中基于同步 work、run --auto-stage、10 个 CLI 子命令 / 8 个 MCP 工具及队长纯 CLI 调用的早期接口形态已被异步票据租约动词与全量 MCP 投影取代，现行 CLI/MCP 契约与帧边界热切桥见 docs/architecture/runtime-surface.md。
 
 ## Decision
 

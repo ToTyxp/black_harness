@@ -1,6 +1,8 @@
 # 跨智能体阶段边界交棒、统一 1vN 派工与按成本自主分流
 
-Status: implemented
+Status: archived
+
+归档说明：文中同步 work() / bbx_work 入口、race=2 竞跑及向工兵透传 --agy-session 宿主会话目录的设计已全部退役，现行异步租约派工与按需上下文设计见 docs/architecture/execution-occ.md 与 .agents/notes/implemented/architecture/2026-12-28-f3-pure-git-cutover-and-ondemand-context.md。
 
 ## Decision
 

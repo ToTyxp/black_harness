@@ -1,6 +1,8 @@
 # 吸收 Alma 高性价比确定性工程实践提案
 
-Status: proposed
+Status: archived
+
+归档说明：本提案各项条目已完成拆分裁决并进入现行架构或废案账本——跨语言锁头向量、双端交接预算原语 text_budget.py、面板增量行游标与运行器循环熔断现行契约见 docs/architecture/security-guard.md、docs/architecture/runtime-surface.md 与 docs/architecture/execution-occ.md；计划反引号机械提取核销清单已否决并备案于 .agents/notes/rejected/architecture/2026-12-26-alma-plan-backtick-checklist-and-init-partition.md；仓外摩擦链统计留归独立事后治理平台。
 
 ## Context
 

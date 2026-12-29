@@ -1,6 +1,8 @@
 # Plan 树合流与返修授权
 
-Status: implemented
+Status: archived
+
+归档说明：文中「写代码的子分支在合流前各自审查差异」的早期规则已被树干出口集中三态审查（子支禁调 bbx_review、仅凭冻结门禁交卷）取代；Plan 树扁平命名与主控续批轮次上限现由 .agents/notes/implemented/architecture/2026-12-21-trunk-exit-three-mode-review.md 与 docs/architecture/review-delivery.md 承接。
 
 ## Decision
 

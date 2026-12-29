@@ -1,6 +1,8 @@
 # 分支锁替换单切片队长锁与按任务动态 protect 双向强锁
 
-Status: implemented
+Status: archived
+
+归档说明：文中围绕同步 bbx work（含 --race）、8 个 MCP 工具与 --patch=- 的分支锁早期细则已被异步 submit/update-spec/delegate 与四态宿主守卫取代；[SUBAGENT_LOCK] 与分支快照保护并集不变式由 docs/architecture/security-guard.md 承接。
 
 ## Decision
 
