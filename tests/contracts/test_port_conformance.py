@@ -5,7 +5,10 @@ from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
+from unittest import TestCase
 from unittest.mock import ANY, call, create_autospec, patch
 
 from assembly import bbx_job_host, container
@@ -24,8 +27,124 @@ from contracts.ports.worktree_contract import (
     MergeReceipt,
     CowHandle, LeaseTicket, SubmitResult, TicketBinding, WorkerEvents, WorktreeOccPort,
 )
+from scripts.checks import check_handoff_contracts
 from tests._support.runtime import RuntimeTestBase
 from vocab import BbxError
+
+
+class PortScanTests(TestCase):
+    def scan(self, contract, engine, *, helper='', caller=''):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            for file, source in (
+                ('contracts/ports/sample_contract.py', contract),
+                ('boxes/sample/engine.py', engine),
+                ('boxes/sample/helpers.py', helper),
+                ('assembly/caller.py', caller),
+            ):
+                if source:
+                    path = root / file
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(source, encoding='utf-8')
+            return check_handoff_contracts.scan_repository(root)
+
+    def test_async_static_export_preserves_unbound_signature(self):
+        contract = 'class SamplePort(Protocol):\n    async def read(self, key, *, limit=1): ...\n'
+        facade = 'class SampleEngine:\n    read = staticmethod(fetch)\n'
+        function = 'async def fetch(key, *, limit=1):\n    return key\n'
+        for local in (False, True):
+            with self.subTest(local=local):
+                def scan(source):
+                    if local:
+                        return self.scan(contract, source + facade)
+                    return self.scan(contract, 'from .helpers import fetch\n' + facade, helper=source)
+
+                self.assertEqual(scan(function), [])
+                issue, = scan(function.replace('limit=1', 'limit'))
+                path = 'boxes/sample/engine.py' if local else 'boxes/sample/helpers.py'
+                self.assertEqual((issue.file, issue.line), (path, 1))
+                self.assertIn('incompatible with SamplePort.read', issue.invariant)
+
+    def test_implementation_projection_rechecks_original_source(self):
+        contract = 'class SamplePort(Protocol):\n    def read(self, key): ...\n'
+        engine = ('from .helpers import normalize\n'
+                  'class SampleEngine:\n'
+                  '    def read(self, key):\n'
+                  '        value = normalize(key)\n'
+                  '# The comment does not end the method.\n'
+                  '        return value\n')
+        self.assertEqual(self.scan(contract, engine), [])
+        issue, = self.scan(contract, engine.replace('self, key', 'self, other'))
+        self.assertEqual((issue.file, issue.line), ('boxes/sample/engine.py', 3))
+        self.assertIn('incompatible with SamplePort.read', issue.invariant)
+        issues = self.scan(contract, engine.replace('return value', 'return )'))
+        self.assertEqual([(i.file, i.line) for i in issues if 'cannot scan source' in i.invariant],
+                         [('boxes/sample/engine.py', 6)])
+
+    def test_static_export_projection_rechecks_original_source(self):
+        contract = 'class SamplePort(Protocol):\n    def read(self, key): ...\n'
+        engine = 'from .helpers import fetch\nclass SampleEngine:\n    read = staticmethod(fetch)\n'
+        helper = ('def normalize(key):\n    value = key\n# Still inside normalize.\n    return value\n'
+                  'def fetch(key): return normalize(key)\n')
+        self.assertEqual(self.scan(contract, engine, helper=helper), [])
+        issue, = self.scan(contract, engine, helper=helper.replace('fetch(key)', 'fetch()'))
+        self.assertEqual((issue.file, issue.line), ('boxes/sample/helpers.py', 5))
+        self.assertIn('incompatible with SamplePort.read', issue.invariant)
+
+    _PORTS = ('@dataclass(frozen=True)\nclass Receipt:\n    ok: bool\n'
+              'class ReaderPort(Protocol):\n'
+              '    def read(self, key) -> Receipt: ...\n'
+              '    def flush(self): ...\n'
+              'class WriterPort(Protocol):\n'
+              '    def write(self, *, value): ...\n'
+              '    def flush(self): ...\n')
+
+    def test_concrete_receiver_checks_each_declaring_port(self):
+        caller = ('from boxes.sample.engine import Combined as Client\n'
+                  'class RuntimeContainer:\n    service: Client\n'
+                  'def run(rt, reader: ReaderPort):\n'
+                  '    fetch = rt.service.read\n'
+                  '    result = fetch("key")\n'
+                  '    Client().write(value=result)\n'
+                  '    rt.service.flush()\n')
+        invalid = ('    fetch()\n'
+                   '    Client().write(1)\n'
+                   '    rt.service.other()\n'
+                   '    result.get("ok")\n'
+                   '    reader.write(value=result)\n'
+                   '    rt.service.flush(1)\n')
+        for bases in ('ReaderPort, WriterPort', 'WriterPort, ReaderPort'):
+            with self.subTest(bases=bases):
+                engine = (f'class Combined({bases}):\n'
+                          '    def read(self, key): pass\n'
+                          '    def write(self, *, value): pass\n'
+                          '    def flush(self): pass\n')
+                self.assertEqual(self.scan(self._PORTS, engine, caller=caller), [])
+                issues = self.scan(self._PORTS, engine, caller=caller + invalid)
+                self.assertEqual([(i.file, i.line) for i in issues],
+                                 [('assembly/caller.py', line) for line in range(9, 15)])
+                for issue, message in zip(issues, ('ReaderPort.read', 'WriterPort.write', 'undeclared method',
+                                                   'typed receipt Receipt', 'ReaderPort.write', 'ReaderPort.flush')):
+                    self.assertIn(message, issue.invariant)
+                self.assertIn('WriterPort.flush', issues[-1].invariant)
+
+    def test_multi_port_implementation_checks_missing_and_incompatible_methods(self):
+        engine = ('class Combined(ReaderPort, WriterPort):\n'
+                  '    def read(self): pass\n'
+                  '    def flush(self): pass\n')
+        missing, incompatible = self.scan(self._PORTS, engine)
+        self.assertIn('missing WriterPort.write', missing.invariant)
+        self.assertIn('incompatible with ReaderPort.read', incompatible.invariant)
+
+    def test_conflicting_public_signatures_are_visible_even_with_variadic_implementation(self):
+        contract = ('class ReaderPort(Protocol):\n    def open(self, key): ...\n'
+                    'class WriterPort(Protocol):\n    def open(self, *, value): ...\n')
+        engine = 'class Combined(WriterPort, ReaderPort):\n    def open(self, *args, **kwargs): pass\n'
+        issue, = self.scan(contract, engine)
+        self.assertEqual((issue.file, issue.line), ('boxes/sample/engine.py', 1))
+        self.assertIn('conflicting Port signatures', issue.invariant)
+        self.assertIn('ReaderPort.open(key)', issue.invariant)
+        self.assertIn('WriterPort.open(*, value)', issue.invariant)
 
 
 def _port(port):
