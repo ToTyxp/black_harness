@@ -69,6 +69,45 @@ class OccHandoffExam(OccTestBase):
         self.assertEqual(set(landed["slice_heads"]), {"ready", "later"})
         self.assertIsNone(state.run("batch")["partial_landed"])
 
+    def test_unpublished_handoff_cannot_downgrade_full_retry(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "ready", "later")
+        child = Path(run["child_wt"])
+        self.run_and_stage(engine, "ready")
+        with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch", handoff=True)
+        with self.assertRaises(BbxError) as caught:
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(caught.exception.code, "SLICES_NOT_STAGED")
+        self.assertEqual(_git.head(child), run["base_sha"])
+        self.assertFalse((child / "src/ready.txt").exists())
+        self.assertIsNone(self.repo_state.run("batch")["pending_f3_landing"])
+        self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+        self.assertTrue(engine.land_batch(self.repo, "batch", handoff=True)["partial"])
+
+    def test_unpublished_full_retry_uses_requested_mode(self):
+        engine = WorktreeOccEngine(self.edit_worker)
+        run = self.init(engine, "ready")
+        child = Path(run["child_wt"])
+        self.run_and_stage(engine, "ready")
+        with self.interrupt_after_checkout(child), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch")
+        self.assertEqual(self.repo_state.run("batch")["pending_f3_landing"]["mode"], "full")
+        self.assertEqual(_git.head(child), run["base_sha"])
+
+        # Checkout restoration also calls read-tree. Interrupt only the new publication.
+        with self.interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
+            engine.land_batch(self.repo, "batch", handoff=True)
+        pending = self.repo_state.run("batch")["pending_f3_landing"]
+        self.assertEqual(pending["mode"], "handoff")
+        self.assertEqual(_git.head(child), pending["landed_oid"])
+        with patch.object(_git, "advance") as advance:
+            result = engine.land_batch(self.repo, "batch")
+            advance.assert_not_called()
+        self.assertEqual(result["mode"], "handoff")
+        self.assertEqual(result["landed_oid"], pending["landed_oid"])
+        self.assertIsNone(self.repo_state.run("batch")["pending_f3_landing"])
+
     def test_handoff_isolates_reader_of_prior_slice_and_allows_recast(self):
         dependency = "src/writer.txt"
         (self.repo / dependency).write_text("old")

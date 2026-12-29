@@ -1191,6 +1191,57 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual(_git.head(self.child), tip)
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def _interrupt_conflicted_handoff(self, interruption):
+        slices = [dict(slice_id=sid, intent="Write one file", verify_cmd=DEFAULT_VERIFY_CMD,
+                       scope={"allowed": [f"src/{sid}.txt"]}) for sid in ("one", "two")]
+        self.engine.batch_init(self.repo, run_id="batch", branch="delivery", slices=slices)
+        for sid in ("one", "two"):
+            self.run_and_stage(self.engine, sid)
+        (self.child / "src/two.txt").write_text("external\n")
+        commit_paths(self.child, "Concurrent change", "src/two.txt")
+        with interruption, self.assertRaises(KeyboardInterrupt):
+            self.engine.land_batch(self.repo, "batch", handoff=True)
+        run = self.repo_state.run("batch")
+        self.assertEqual(run["pending_f3_landing"]["conflicted_slices"], ["two"])
+        self.assertEqual([row["slice_id"] for row in run["publication_leases"]], ["one"])
+        self.check_error("SCOPE_CONFLICT", self.submit, "busy", spec("one"))
+        self.submit("other", spec("two"))
+        return run
+
+    def test_published_handoff_settles_before_rechecking_conflicted_scope(self):
+        run = self._interrupt_conflicted_handoff(self.interrupt_after_advance())
+        pending = run["pending_f3_landing"]
+        self.assertEqual(_git.head(self.child), pending["landed_oid"])
+        with patch.object(_git, "advance") as advance:
+            recovered = self.engine.land_batch(self.repo, "batch")
+            self.assertEqual(recovered["mode"], "handoff")
+            self.assertEqual(recovered["landed_oid"], pending["landed_oid"])
+            settled = self.repo_state.run("batch")
+            self.assertEqual(settled["partial_landed"], pending)
+            self.assertIsNone(settled["pending_f3_landing"])
+            self.assertNotIn("publication_leases", settled)
+            self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+            self.check_error("SCOPE_CONFLICT", self.engine.land_batch, self.repo, "batch", handoff=True)
+            advance.assert_not_called()
+        self.submit("released", spec("one"))
+
+    def test_unpublished_handoff_rechecks_conflicted_scope_after_cancellation(self):
+        run = self._interrupt_conflicted_handoff(self.interrupt_after_checkout(self.child))
+        with patch.object(_landing, "_prepare") as prepare:
+            self.check_error("SCOPE_CONFLICT", self.engine.land_batch, self.repo, "batch")
+            prepare.assert_not_called()
+        self.assertEqual(_git.head(self.child), run["pending_f3_landing"]["current_tip"])
+        self.assertFalse((self.child / "src/one.txt").exists())
+        self.assertIsNone(self.repo_state.run("batch")["pending_f3_landing"])
+        self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+
+    def test_published_handoff_requires_matching_frozen_lease(self):
+        run = self._interrupt_conflicted_handoff(self.interrupt_after_advance())
+        run["publication_leases"][0]["generation"] += 1
+        self.repo_state.save_run(run)
+        self.check_error("LEASE_MISMATCH", self.engine.land_batch, self.repo, "batch")
+        self.assertEqual(self.repo_state.run("batch")["pending_f3_landing"], run["pending_f3_landing"])
+
     def test_contract_change_before_publication_allows_withdrawing_reverified_stage(self):
         ticket, = self.submit("recover", dict(spec("one"), context_refs=["base.txt"], verify_cmd="false")).tickets
         rid = ticket.run_id

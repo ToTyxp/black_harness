@@ -385,14 +385,15 @@ def land(repo, state, run_id, *, handoff=False):
                 return run["landed"]
             if run.get("merged_verified_sha"):
                 raise BbxError("land", "RUN_CLOSED", run_id)
-            leases.check_publication(state, run)
             target = run["target_ref"]
             snapshot = _check_instance(state, target, run["instance_id"])
             if pending := pending_landing(run):
-                handoff = pending.get("mode") == "handoff"
+                leases.check_publication(state, run)
                 if reconcile_landing(repo, state, run):
                     _finish_landing(repo, state, run, pending)
                     return pending
+            # Cancellation releases the journal's reservations. Check the entire new request.
+            leases.check_publication(state, run)
             protect = publication_protection(run, snapshot)
             current = g.ref_oid(repo, target)
             if current is None:
