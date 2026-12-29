@@ -139,6 +139,26 @@ class SharedStreamTests(unittest.IsolatedAsyncioTestCase):
                              (125, 250, 20))
             self.assertEqual(metrics["output_tokens"], 25)
 
+    async def test_child_usage_counts_toward_total_but_not_root_decode_rate(self):
+        usage = self.turn.usage
+        method = "thread/tokenUsage/updated"
+        child = dict(threadId="child", turnId="ct", tokenUsage={"total": {"outputTokens": 80}})
+        root = dict(threadId="s", turnId="t", tokenUsage={"last": {"outputTokens": 20}})
+        with patch("boxes.codex_runner._turn_usage.time") as clock:
+            clock.monotonic.return_value = 10.0
+            usage.start_attempt()
+            usage.children.add("child")
+            clock.monotonic.return_value = 10.5
+            self.turn._item_event("s", "item/agentMessage/delta", dict(self.params, delta="answer"), True, False)
+            clock.monotonic.return_value = 10.75
+            self.turn._notification("child", method, child, False, False)
+            self.assertIsNone(usage.snapshot()["decode_tok_per_sec"])
+            self.turn._notification("s", method, root, True, False)
+            clock.monotonic.return_value = 11.0
+            metrics = self.turn.result(0)["metrics"]
+            self.assertEqual(metrics["output_tokens"], 100)
+            self.assertEqual((metrics["decode_ms"], metrics["decode_tok_per_sec"]), (500, 40))
+
     async def test_unknown_request_bypasses_route_and_unknown_status_is_not_stop_evidence(self):
         self.app.dispatch(dict(id=1, method="unsupported", params=self.params))
         self.assertEqual(self.app.send.call_args.args[0]["error"]["code"], -32601)

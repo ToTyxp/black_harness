@@ -35,7 +35,7 @@ class TurnUsage:
         self.first_output: float | None = None
         self.first_message: float | None = None
         self.finished: float | None = None
-        self.attempt_output_base = 0
+        self.attempt_root_output = 0
         self.last_updated = 0.0
         self.totals = {}
         self.effort = effort
@@ -57,7 +57,7 @@ class TurnUsage:
         # Tier retries have distinct dispatch times but share the turn's token ledger.
         self.dispatched = time.monotonic()
         self.first_output = self.first_message = self.finished = None
-        self.attempt_output_base = self.output_tokens
+        self.attempt_root_output = 0
 
     def record_stream(self, method: str, params: dict) -> None:
         if self.dispatched is None or self.first_message is not None:
@@ -96,6 +96,9 @@ class TurnUsage:
         self.input_tokens += input_tokens
         self.cached_input_tokens += cached
         self.output_tokens += output
+        # The decode window tracks only the root thread's message stream.
+        if sid not in self.children:
+            self.attempt_root_output += output
         self.last_updated = time.monotonic()
 
     def record_step(self, sid: str, params: dict, item: dict) -> None:
@@ -125,7 +128,7 @@ class TurnUsage:
         ttft = (max(self.first_output - self.dispatched, 0.0)
                 if self.first_output is not None and self.dispatched is not None else None)
         decode = max(end - self.first_message, 0.0) if self.first_message is not None else None
-        output = self.output_tokens - self.attempt_output_base
+        output = self.attempt_root_output
         data = {
             "queue_wait_ms": self.queue_wait_ms,
             "ttft_ms": round(ttft * 1000, 3) if ttft is not None else None,
