@@ -197,7 +197,7 @@ def _replay_request(state, target, request_id, fingerprint):
     _check_fingerprint(run["request"], request_id, fingerprint)
     if run["target_ref"] != target:
         raise BbxError("submit", "INVALID_JOB_RECEIPT", run["run_id"])
-    receipt = _replay_receipt(run, request_id, None)
+    receipt = _replay_receipt(run, request_id)
     # A previous instance's admission is historical even while its run is hot.
     # Only the current instance can refresh live lease projections.
     if hot is None or run["instance_id"] != _records.instance(state, target):
@@ -474,7 +474,7 @@ class LeaseKernel(WorkerCamp):
                     return receipt
                 continue
             with state.slice_transaction(row.run_id, row.slice_id):
-                run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
+                run, _, current = _load(state, row.run_id, row.slice_id, row.lease_id)
                 if not delegation and _records.instance(state, target) != row.instance_id:
                     raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
                 if current["state"] in ("ACTIVE", "UNKNOWN"):

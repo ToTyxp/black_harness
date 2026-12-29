@@ -167,10 +167,10 @@ def _host_alive(pid):
     return True
 
 
-def projected(row, *, check_pid=True):
+def projected(row):
     lease = ScopeLease(**{**row, "write_scope": tuple(row["write_scope"]),
                           "read_pins": tuple(ReadPin(**pin) for pin in row["read_pins"])})
-    if check_pid and lease.state == "ACTIVE" and not _host_alive(lease.job_pid):
+    if lease.state == "ACTIVE" and not _host_alive(lease.job_pid):
         return replace(lease, state="UNKNOWN", detail="JOB_HOST_LOST")
     return lease
 
@@ -277,7 +277,7 @@ def pending_leases(state, target, instance_id, wanted):
             if not wanted and row["state"] not in OPEN_LEASE_STATES and not outstanding:
                 continue
             matched = True
-            if outstanding and row["state"] in ("ABSORBED", "ESCALATED"):
+            if outstanding:
                 ready.append(projected(row))
             elif row["state"] == "SUBMITTED":
                 submitted.append(projected(row))
@@ -325,8 +325,8 @@ def occupied_scopes(state, target, exclude=()) -> list[Scope]:
     return occupied
 
 
-def require_clear(state, target, phase, *, exclude_delegation=None):
-    if open_for(state, target) or _records.active_scopes(state, target, exclude_delegation):
+def require_clear(state, target, phase):
+    if open_for(state, target) or _records.active_scopes(state, target):
         raise BbxError(phase, "OPEN_LEASES", target)
 
 
