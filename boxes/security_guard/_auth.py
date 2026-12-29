@@ -136,9 +136,11 @@ def _identity_from_input(text: str, *, user_input: bool, subagent: bool = False)
     return None
 
 
-def _authenticate_transcript(path: str, *, subagent: bool = False) -> SessionIdentity:
-    coordinator = None
-    child_identity = None
+def _authenticate_transcript(
+    path: str, *, subagent: bool = False, last_user_input: str = "",
+) -> SessionIdentity:
+    ordinary_input = None
+    system_identity = None
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
@@ -162,23 +164,29 @@ def _authenticate_transcript(path: str, *, subagent: bool = False) -> SessionIde
                 if not isinstance(content, str):
                     raise ValueError("Invalid transcript content")
                 identity = _identity_from_input(content, user_input=kind == "USER_INPUT", subagent=subagent)
-                if identity is not None:
-                    if identity.kind in ("locked", "untrusted"):
-                        return identity
-                    if identity.kind == "coordinator":
-                        # A host preamble can precede the initial subagent message.
-                        coordinator = identity
-                    elif identity.kind == "subagent":
-                        child_identity = identity
+                if identity is None:
+                    continue
+                if identity.kind in ("locked", "untrusted"):
+                    return identity
+                # Ordinary child input and a host envelope can both identify a subagent.
+                if kind == "SYSTEM_MESSAGE":
+                    system_identity = identity
+                else:
+                    ordinary_input = identity
     except (OSError, ValueError, RecursionError):
         return SessionIdentity("untrusted", reason="Session transcript is unreadable or malformed.")
-    return child_identity or coordinator or SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
+    if system_identity is not None:
+        return system_identity
+    if ordinary_input is None:
+        return SessionIdentity("untrusted", reason="Session transcript lacks positive authentication.")
+    return _identity_from_input(last_user_input, user_input=True, subagent=subagent) or ordinary_input
 
 
 def authenticate(req: HostToolRequest) -> SessionIdentity:
     """Read the initial identity before the host verifies instance-dependent locks."""
-    transcript = _authenticate_transcript(req.transcript_path, subagent=req.subagent) if req.transcript_path else None
-    if transcript is not None and transcript.kind != "coordinator":
-        return transcript
+    if req.transcript_path:
+        return _authenticate_transcript(
+            req.transcript_path, subagent=req.subagent, last_user_input=req.last_user_input,
+        )
     direct = _identity_from_input(req.last_user_input, user_input=True, subagent=req.subagent)
-    return direct or transcript or SessionIdentity("untrusted", reason="Session identity is missing.")
+    return direct or SessionIdentity("untrusted", reason="Session identity is missing.")

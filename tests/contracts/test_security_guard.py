@@ -1169,6 +1169,46 @@ class DelegationGuardTests(_SecurityGuardTestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.guard.authenticate(replace(request, last_user_input=bad)).kind, "untrusted")
 
+    def test_child_user_transcript_preserves_direct_deputy_lock_checks(self):
+        transcript = self.root / "child.jsonl"
+        transcript.write_text(json.dumps({"type": "USER_INPUT", "content": "start"}), encoding="utf-8")
+        request = HostToolRequest(
+            "edit_file", {"path": "docs/other.py"}, cwd=str(self.dep), workspace=str(self.dep),
+            transcript_path=str(transcript), last_user_input=self.deputy, subagent=True,
+        )
+        expected = self.guard.authenticate(replace(request, transcript_path=""))
+        self.assertEqual(expected.kind, "locked")
+        self.assertEqual(self.guard.authenticate(request), expected)
+        verdict = self.guard.evaluate_host_tool(request, branch_binding=self.binding)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.outside_allow"))
+
+        bad = replace(request, last_user_input=self.deputy.replace("gen=2", "gen=0"))
+        self.assertEqual(self.guard.authenticate(bad).kind, "untrusted")
+        verdict = self.guard.evaluate_host_tool(bad, branch_binding=self.binding)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:host.untrusted"))
+
+        self.status = replace(self.status, delegation_state="ABORTED")
+        verdict = self.guard.evaluate_host_tool(request, branch_binding=self.binding)
+        self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.revoked"))
+
+    def test_child_system_envelope_and_malformed_transcript_precede_direct_lock(self):
+        transcript = self.root / "child.jsonl"
+        request = HostToolRequest(
+            "read_file", transcript_path=str(transcript), last_user_input=self.deputy, subagent=True,
+        )
+        ordinary = json.dumps({"type": "USER_INPUT", "content": "start"})
+        envelope = json.dumps({
+            "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>[Message] sender=lead content=inspect</SYSTEM_MESSAGE>",
+        })
+        for records, kind in (
+            ((ordinary, envelope), "subagent"), ((envelope, ordinary), "subagent"),
+            ((ordinary, "{"), "untrusted"), ((ordinary, envelope, "{"), "untrusted"),
+        ):
+            with self.subTest(records=records):
+                transcript.write_text("\n".join(records), encoding="utf-8")
+                identity = self.guard.authenticate(request)
+                self.assertEqual((identity.kind, identity.lock), (kind, None))
+
     def test_poisoned_deputy_transcript_cannot_fall_back_to_squad_lock(self):
         request = HostToolRequest("manage_subagents", {"Action": "list"}, last_user_input=self.lock)
         self.assertEqual(self.guard.evaluate_host_tool(request, branch_binding=self.binding).action, "allow")
