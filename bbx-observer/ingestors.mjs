@@ -16,8 +16,9 @@ function ledgerFact(event, source, ordinal) {
   const { local_only: local = {}, metrics = {}, event_id, ts, component, correlation_id } = event;
   check(object(local) && object(metrics));
   const { raw_diag: diagnostic } = local;
+  const runtime = component === 'runtime_hook' && ['post_tool_bbx', 'stop_check'].includes(event.action);
   const provider = event.provider ?? metrics.provider ?? local.provider ??
-    (['codex_runner', 'codex_hook'].includes(component) ? 'codex' : null);
+    (['codex_runner', 'codex_hook'].includes(component) ? 'codex' : runtime ? 'agy' : null);
   const failure = event.anomaly_type === 'HOOK_FAIL_CLOSED' || metrics.reason === 'HOOK_FAIL_CLOSED' ||
     diagnostic === 'HOOK_FAIL_CLOSED' || event.action === 'HOOK_FAIL_CLOSED';
   const repo = local.repo || (failure ? null : local.workspace || null);
@@ -46,6 +47,16 @@ function ledgerFact(event, source, ordinal) {
   if (event.start_unknown != null) payload.start_unknown = event.start_unknown;
   if (provider === 'agy' && component !== 'codex_hook') {
     payload.conv_id = local.conversation_id ?? metrics.conversation_id ?? null;
+    if (runtime) {
+      payload.workspace = localPath(local.workspace) ?? null;
+      payload.target_known = !!localPath(local.repo);
+      const id = payload.conv_id;
+      if (action === 'stop_check' && event.exit_code === 0 && identifier(id) &&
+          event.idempotency_key === `plan_sess_${id}` && local.repo === local.workspace &&
+          diagnostic === join(roots().brain, id)) {
+        payload.plan = join(diagnostic, 'implementation_plan.md');
+      }
+    }
     if (typeof metrics.tool_name === 'string') payload.tool_name = metrics.tool_name;
     if (Number.isSafeInteger(metrics.step_index)) payload.step_index = metrics.step_index;
   }

@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { appendFileSync, chmodSync, linkSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixture } from './fixture.mjs';
+import { createHash } from 'node:crypto';
+import { deflateSync } from 'node:zlib';
+import { readAncestors } from '../vault.mjs';
+import { ingestLedger } from '../ingestors.mjs';
 import { MAX_JSONL_LINE_BYTES, ACTIVE_WINDOW_HOURS, INACTIVE_HIDE_HOURS } from '../config.mjs';
 import { CanonicalFact, FlowNode, FlowEdge, DualBill, HardAlert, OrphanFact, assertTopologicalDag,
   projectPoolLive, QueryError, publicError } from '../projection.mjs';
@@ -91,6 +95,26 @@ test('Git identity survives absent OCC and verifies linked registrations in both
   await assert.rejects(resolveRepository(linked));
   symlinkSync(dir, join(common, 'bbx'));
   await assert.rejects(resolveRepository(primary), /UNSAFE_PATH/);
+});
+
+test('review ancestry follows verified commit parents and ignores message text and replacement objects', async t => {
+  const { repo } = fixture(t), common = join(repo, '.git');
+  const ancestor = 'a'.repeat(40), unrelated = 'b'.repeat(40);
+  function commit(parent) {
+    const body = `tree ${'c'.repeat(40)}\nparent ${parent}\n\nparent ${unrelated}\n`;
+    const raw = Buffer.from(`commit ${body.length}\0${body}`);
+    const oid = createHash('sha1').update(raw).digest('hex');
+    const folder = join(common, 'objects', oid.slice(0, 2));
+    mkdirSync(folder, { recursive: true });
+    const path = join(folder, oid.slice(2));
+    writeFileSync(path, deflateSync(raw));
+    return { oid, path };
+  }
+  const middle = commit(ancestor), tip = commit(middle.oid);
+  const query = () => readAncestors(common, [tip.oid], [ancestor, unrelated]);
+  assert.deepEqual((await query()).get(tip.oid), new Set([ancestor]));
+  writeFileSync(middle.path, deflateSync('commit 0\0'));
+  assert.equal((await query()).get(tip.oid).size, 0);
 });
 
 test('exact GC hard-link pairs, immutable pending reports and ancestor protection', async t => {
@@ -218,6 +242,24 @@ test('only explicit parent calls propagate child grants across a reused thread',
   }
 });
 
+test('AGY plan session pointers agree with quoted MCP plan arguments and reject mismatched identities', async t => {
+  const { dir, save, ts, repo, journal } = fixture(t);
+  const folder = join(dir, '.gemini/antigravity/brain/author');
+  const plan = join(folder, 'implementation_plan.md');
+  const pointer = { ts, event_id: 'stop', component: 'runtime_hook', action: 'stop_check', exit_code: 0,
+    idempotency_key: 'plan_sess_author', local_only: { repo, workspace: repo, conversation_id: 'author', raw_diag: folder } };
+  save(journal, jsonl([pointer, { ...pointer, event_id: 'wrong', idempotency_key: 'plan_sess_other' }]));
+  const { facts } = await ingestLedger();
+  assert.equal(facts[0].payload.plan, plan);
+  assert.equal(facts[1].payload.plan, undefined);
+  save(join(dir, '.gemini/antigravity/brain/next/.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', content: 'resume', created_at: ts },
+    { type: 'PLANNER_RESPONSE', step_index: 1, created_at: ts, tool_calls: [{ name: 'call_mcp_tool',
+      arguments: { ServerName: 'bbx', ToolName: 'bbx_branch', Arguments: JSON.stringify({ plan }) } }] }]));
+  const [, step] = await ingestAgySteps('next', { repo, stepRepos: new Map([[1, repo]]) });
+  assert.equal(step.payload.plan, plan);
+});
+
 test('AGY provisional headers, receipt metadata and shared conversation redaction', async t => {
   const { dir, save, ts, repo } = fixture(t), caches = createTraceCaches();
   const path = join(dir, '.gemini/antigravity/brain/c/.system_generated/logs/transcript.jsonl');
@@ -227,7 +269,8 @@ test('AGY provisional headers, receipt metadata and shared conversation redactio
   const planner = step_index => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts, content: sentinel,
     model: 'model', token_usage: { input_tokens: 7 }, tool_calls: [{ name: 'call_mcp_tool', arguments: {
       ServerName: '"bbx"', ToolName: JSON.stringify(JSON.stringify('bbx_review')), Other: sentinel } }] });
-  appendFileSync(path, jsonl([planner(1), { type: 'GENERIC', content: JSON.stringify({ instance_id: 'i', run_id: 'r' }) }, planner(2)]) + '\n');
+  const receipt = { instance_id: 'i', run_id: 'r', preflight_event_id: 'pf1' };
+  appendFileSync(path, jsonl([planner(1), { type: 'GENERIC', content: JSON.stringify(receipt) }, planner(2)]) + '\n');
   const facts = await ingestAgySteps('c', { repo, stepRepos: new Map([[1, repo], [2, '/other']]), singleRepo: true }, caches);
   assert.equal(facts[0].payload.single_repo, false);
   assert.equal(facts[1].payload.instance_id, 'i');
@@ -236,8 +279,17 @@ test('AGY provisional headers, receipt metadata and shared conversation redactio
   assert.equal(JSON.stringify(facts).includes(sentinel), false);
   facts.push({ kind: 'ledger_agy_step', source: 'ledger', fact_id: 'e', repo, ts,
     payload: { conv_id: 'c', step_index: 1, event_id: 'e' } });
+  // Metering alone does not establish the target of the tool call.
+  const unverified = correlateFacts({ repo, facts }).grants.agy.get('c');
+  assert.equal(unverified.full, false);
+  assert.deepEqual(unverified.allowedSteps, new Set());
+  assert.deepEqual((await sliceAgyTrajectory('c', unverified, caches)).steps, []);
+  facts.push({ kind: 'ledger_hook', source: 'ledger', fact_id: 'hook1', repo, ts,
+    payload: { event_id: 'hook1', component: 'runtime_hook', action: 'post_tool_bbx',
+      workspace: repo, conv_id: 'c', preflight_event_id: 'pf1', exit_code: 0 } });
   const grant = correlateFacts({ repo, facts }).grants.agy.get('c');
   assert.equal(grant.full, false);
+  assert.deepEqual(grant.allowedSteps, new Set([1]));
   const detail = await sliceAgyTrajectory('c', grant, caches);
   assert.equal(JSON.stringify(detail).includes(sentinel), false);
   assert.deepEqual(detail.steps, [{ kind: 'PLANNER_RESPONSE', ts, step_index: 1, summary: 'bbx_review' }]);

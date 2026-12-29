@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { inflateSync } from 'node:zlib';
 import { constants, realpathSync } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
@@ -230,6 +231,176 @@ export async function resolveRepository(path) {
     if (error.code !== 'ENOENT') throw error;
   }
   return { primary, common, root };
+}
+
+const gitOid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+
+// Locate a packed object through the sorted v2 index without loading the pack or index in memory.
+async function packedOffset(path, oid) {
+  const target = Buffer.from(oid, 'hex');
+  return withFile(path, async (_, range) => {
+    const header = await range(0, 1032);
+    if (header.readUInt32BE(0) !== 0xff744f63 || header.readUInt32BE(4) !== 2) throw invalid();
+    const total = header.readUInt32BE(1028), width = target.length;
+    let lo = target[0] ? header.readUInt32BE(4 + 4 * target[0]) : 0;
+    let hi = header.readUInt32BE(8 + 4 * target[0]);
+    if (hi > total || lo > hi) throw invalid();
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const cmp = target.compare(await range(1032 + width * mid, width));
+      if (cmp < 0) hi = mid;
+      else if (cmp > 0) lo = mid + 1;
+      else {
+        const table = 1032 + (width + 4) * total;
+        const offset = (await range(table + mid * 4, 4)).readUInt32BE();
+        if (offset < 0x80000000) return offset;
+        return Number((await range(table + total * 4 + (offset & 0x7fffffff) * 8, 8)).readBigUInt64BE());
+      }
+    }
+    return null;
+  });
+}
+
+function unpackDelta(base, delta) {
+  let pos = 0;
+  function byte() {
+    if (pos >= delta.length) throw invalid();
+    return delta[pos++];
+  }
+  function size() {
+    let n = 0, scale = 1;
+    for (;;) {
+      const b = byte();
+      n += (b & 127) * scale;
+      if (n > frameLimit || scale > frameLimit) throw invalid();
+      if (!(b & 128)) return n;
+      scale *= 128;
+    }
+  }
+  if (size() !== base.length) throw invalid();
+  const result = Buffer.alloc(size());
+  let written = 0;
+  while (pos < delta.length) {
+    const op = byte();
+    if (!op) throw invalid();
+    let start = 0, length = 0;
+    if (op & 128) {
+      for (let i = 0; i < 4; i++) if (op & (1 << i)) start += byte() * 256 ** i;
+      for (let i = 0; i < 3; i++) if (op & (16 << i)) length += byte() * 256 ** i;
+      length ||= 65536;
+      if (start + length > base.length) throw invalid();
+      base.copy(result, written, start, start + length);
+    } else {
+      length = op;
+      delta.copy(result, written, pos, pos + length);
+      pos += length;
+    }
+    written += length;
+    if (written > result.length || pos > delta.length) throw invalid();
+  }
+  if (written !== result.length) throw invalid();
+  return result;
+}
+
+function inflateCommit(bytes) {
+  try {
+    return inflateSync(bytes, { maxOutputLength: frameLimit });
+  } catch {
+    throw invalid();
+  }
+}
+
+async function packedCommit(path, offset, width, lookup, depth) {
+  if (depth > 64 || offset < 12) throw invalid();
+  const bytes = await withFile(path, (stat, range) => range(offset, Math.min(frameLimit + 4096, stat.size - offset)));
+  const type = (bytes[0] >> 4) & 7;
+  let pos = 1;
+  while (bytes[pos - 1] & 128) if (++pos > 10) throw invalid();
+  if (type === 1) return inflateCommit(bytes.subarray(pos));
+  let base;
+  if (type === 6) {
+    let b = bytes[pos++], distance = b & 127;
+    while (b & 128) {
+      b = bytes[pos++];
+      distance = (distance + 1) * 128 + (b & 127);
+      if (distance > offset) throw invalid();
+    }
+    if (!distance) throw invalid();
+    base = await packedCommit(path, offset - distance, width, lookup, depth + 1);
+  } else if (type === 7) {
+    const id = bytes.subarray(pos, pos + width).toString('hex');
+    pos += width;
+    base = await lookup(id, depth + 1);
+  } else throw invalid();
+  return unpackDelta(base, inflateCommit(bytes.subarray(pos)));
+}
+
+// Only authenticated commit headers establish parent links. No refs, grafts, alternates or lazy fetches.
+export async function readAncestors(common, tips, artifacts) {
+  const wanted = new Set([...artifacts].filter(gitOid)), result = new Map();
+  if (!wanted.size) return result;
+  const objects = join(common, 'objects'), packs = join(objects, 'pack');
+  let indexes;
+  async function lookup(oid, depth = 0) {
+    if (!gitOid(oid) || depth > 64) throw invalid();
+    let body;
+    try {
+      const file = await read(join(objects, oid.slice(0, 2), oid.slice(2)), { limit: frameLimit + 4096 });
+      const raw = inflateCommit(file.bytes);
+      const sep = raw.indexOf(0);
+      body = raw.subarray(sep + 1);
+      if (sep < 0 || raw.toString('ascii', 0, sep) !== `commit ${body.length}`) throw invalid();
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      indexes ??= (await names(packs)).filter(name => /^pack-(?:[a-f0-9]{40}|[a-f0-9]{64})\.idx$/.test(name));
+      for (const name of indexes) {
+        if (name.length !== oid.length + 9) continue;
+        const offset = await packedOffset(join(packs, name), oid);
+        if (offset == null) continue;
+        body = await packedCommit(join(packs, name.slice(0, -4) + '.pack'), offset, oid.length / 2, lookup, depth);
+        break;
+      }
+      if (!body) throw invalid();
+    }
+    const digest = createHash(oid.length === 40 ? 'sha1' : 'sha256').update(`commit ${body.length}\0`).update(body);
+    if (digest.digest('hex') !== oid) throw invalid();
+    return body;
+  }
+  const parents = new Map();
+  for (const tip of new Set(tips)) {
+    if (!gitOid(tip)) continue;
+    const found = new Set(), seen = new Set(), queue = [tip];
+    result.set(tip, found);
+    for (const oid of queue) {
+      if (seen.has(oid)) continue;
+      seen.add(oid);
+      if (!parents.has(oid)) {
+        const ids = [];
+        try {
+          const body = await lookup(oid);
+          const end = body.indexOf('\n\n');
+          if (end < 0) throw invalid();
+          const lines = body.toString('latin1', 0, end).split('\n');
+          for (const line of lines.slice(1)) {
+            if (!line.startsWith('parent ')) break;
+            const parent = line.slice(7);
+            if (!gitOid(parent) || parent.length !== oid.length) throw invalid();
+            ids.push(parent);
+          }
+        } catch (error) {
+          if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+          ids.length = 0;
+        }
+        parents.set(oid, ids);
+      }
+      for (const parent of parents.get(oid)) {
+        if (wanted.has(parent)) found.add(parent);
+        queue.push(parent);
+      }
+      if (found.size + Number(wanted.has(tip)) === wanted.size) break;
+    }
+  }
+  return result;
 }
 
 export async function checkoutPaths({ primary, common }, repo, events = []) {

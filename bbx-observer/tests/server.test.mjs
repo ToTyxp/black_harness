@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { POOL_INTERVAL_MS, REPO_INTERVAL_MS, VERIFY_TAIL_MAX_BYTES } from '../config.mjs';
 import { auditReplay, verify } from '../cli.mjs';
-import { readDetail, readTraceReplay, readTraceSnapshot } from '../reader.mjs';
+import { readDetail, readStatus, readTraceReplay, readTraceSnapshot } from '../reader.mjs';
+import { hash } from '../vault.mjs';
 import { startObserver } from '../server.mjs';
 import { fixture } from './fixture.mjs';
 
@@ -95,6 +96,64 @@ test('loopback, GET and discovery restrictions, shared polling, lazy detail and 
     await pending;
     assert.equal(first.body, before);
   });
+
+test('providerless runtime receipts restrict a workspace-metered conversation to local tool summaries', async t => {
+  const { dir, repo, save, journal, ts } = fixture(t);
+  const local_only = { workspace: repo, repo, conversation_id: 'shared' };
+  const events = [], rows = [{ type: 'USER_INPUT', created_at: ts, content: 'private' }];
+  for (const [index, target] of [[1, repo], [2, '/other']]) {
+    const preflight_event_id = 'pf' + index;
+    events.push({ event_id: 'usage' + index, ts, provider: 'agy', action: 'agy_response', local_only,
+      idempotency_key: 'shared:' + index, metrics: { created_at: ts, input_tokens: 2 } },
+    { event_id: 'hook' + index, ts, component: 'runtime_hook', action: 'post_tool_bbx', exit_code: 0,
+      preflight_event_id, local_only: { ...local_only, repo: target } });
+    rows.push({ type: 'PLANNER_RESPONSE', step_index: index, created_at: ts, content: 'private',
+      tool_calls: [{ name: 'call_mcp_tool', arguments: { ServerName: 'bbx', ToolName: 'bbx_review' } }] },
+    { type: 'GENERIC', content: JSON.stringify({ preflight_event_id, instance_id: 'current' }) });
+  }
+  const lines = values => values.map(v => JSON.stringify(v)).join('\n');
+  save(journal, lines(events));
+  save(join(dir, '.gemini/antigravity/brain/shared/.system_generated/logs/transcript.jsonl'), lines(rows));
+  const detail = await readDetail(repo, 'agy:shared');
+  assert.deepEqual(detail.steps, [{ kind: 'PLANNER_RESPONSE', ts, step_index: 1, summary: 'bbx_review' }]);
+  assert.doesNotMatch(JSON.stringify(detail), /private/);
+});
+
+test('relay recipient is versioned, shared by linked checkouts and grants no body access', async t => {
+  const { dir, repo, save } = fixture(t);
+  const linked = join(dir, 'linked'), entry = join(repo, '.git/worktrees/linked');
+  save(join(linked, '.git'), 'gitdir: ' + entry);
+  save(join(entry, 'commondir'), '../..');
+  save(join(entry, 'gitdir'), join(linked, '.git'));
+  const primary_key = hash(repo + '\0current'), path = join(dir, 'leads', primary_key);
+  const binding = { primary_key, recipient: 'recipient', conversation: 'relay', contract_version: 1 };
+  save(path, binding);
+  for (const checkout of [repo, linked]) {
+    assert.equal((await readStatus(checkout)).branches[0].agy_lead_session_id, 'recipient');
+    await assert.rejects(readDetail(checkout, 'agy:recipient'), /INVALID_DETAIL/);
+  }
+  save(path, { ...binding, contract_version: 2 });
+  assert.equal((await readStatus(repo)).branches[0].agy_lead_session_id, undefined);
+  save(path, { ...binding, primary_key: 'other' });
+  assert.equal((await readStatus(repo)).branches[0].agy_lead_session_id, undefined);
+});
+
+test('dead ACTIVE host becomes UNKNOWN before both graph and status projection', async t => {
+  const { root, repo, save } = fixture(t);
+  const lease = { state: 'ACTIVE', job_pid: 12345, branch: 'feat/ui', run_id: 'r', slice_id: 's', lease_id: 'l', generation: 1 };
+  save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: 'current', target_ref: 'refs/heads/feat/ui',
+    slices: { s: { lease, rounds: [{ lease_id: 'l', generation: 1, started_attempt_ids: ['a'] }] } } });
+  t.mock.method(process, 'kill', (pid, signal) => {
+    assert.equal(pid, lease.job_pid);
+    assert.equal(signal, 0);
+    throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+  });
+  const { linked, snapshot, facts } = await readTraceReplay(repo, Date.now());
+  assert.equal(facts.find(f => f.kind === 'occ_run').payload.slices.s.lease.state, 'ACTIVE');
+  assert.equal(linked.runs.get('r').rounds[0].unknown, true);
+  assert.equal(snapshot.alerts.active.filter(a => a.code === 'LEASE_UNKNOWN').length, 1);
+  assert.equal((await readStatus(repo)).leases[0].state, 'UNKNOWN');
+});
 
 test('slice tails preserve complete UTF-8 suffixes and stay out of snapshots', async t => {
   const { root, repo, save } = fixture(t);

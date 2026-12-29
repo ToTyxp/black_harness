@@ -386,7 +386,19 @@ function tools(row) {
     if (call?.name !== 'call_mcp_tool') continue;
     const args = embedded(call.arguments ?? call.args);
     const server_name = unquote(args?.ServerName), tool_name = unquote(args?.ToolName);
-    if (server_name && tool_name) result.push({ server_name, tool_name, call_id: detailId(call.id) ?? null });
+    if (!server_name || !tool_name) continue;
+    const item = { server_name, tool_name, call_id: detailId(call.id) ?? null };
+    if (server_name === 'bbx' && tool_name.startsWith('bbx_')) {
+      let params = args.Arguments ?? args.ToolArguments ?? args;
+      for (let i = 0; i < 2 && typeof params === 'string'; i++) params = embedded(params);
+      for (const key of ['plan', 'repo']) {
+        let path = params?.[key];
+        for (let i = 0; i < 2 && typeof path === 'string' && path.startsWith('"'); i++) path = embedded(path);
+        if (localPath(path) && resolve(path) === path) item[key] = path;
+        else if (key === 'repo' && path != null) item.repo = null;
+      }
+    }
+    result.push(item);
   }
   return result;
 }
@@ -402,12 +414,14 @@ function receipt(row) {
 
 // The caller supplies independently established ledger ownership by physical step. Never
 // promote an entire conversation to the repo of the first matching receipt.
-export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = false }, caches = createTraceCaches()) {
+export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = false,
+  paths = new Set([repo]), receipts = new Map() }, caches = createTraceCaches()) {
   if (!localPath(repo) || !(stepRepos instanceof Map)) throw invalid();
   const header = await headerAt(conv_id, caches);
   const auth = header?.payload;
   const locked = auth?.kind === 'locked' && auth.lock.repo === repo;
-  if (!locked && !(auth?.kind === 'coordinator' && [...stepRepos.values()].includes(repo))) throw invalid();
+  const anchored = [...stepRepos.values()].includes(repo) || [...receipts.values()].includes(true);
+  if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
   const steps = new Map(), calls = new Map();
   let previous = null, complete = true;
   const cursor = new JsonlTailCursor();
@@ -423,11 +437,12 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       }
       const owner = stepRepos.get(step_index) ?? (locked ? repo : null);
       if (owner !== repo) complete = false;
-      const items = tools(row), bbx = items.filter(item => item.tool_name.startsWith('bbx_'));
+      const items = tools(row), bbx = items.filter(item => item.server_name === 'bbx' && item.tool_name.startsWith('bbx_'));
+      if (bbx.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) complete = false;
       const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
         ...tokens(row.token_usage ?? row), tools: items };
       if (bbx.length === 1) Object.assign(step, bbx[0]);
-      steps.set(step_index, owner === repo ? step : null);
+      steps.set(step_index, step);
       for (const item of bbx) {
         if (item.call_id) calls.set(item.call_id, calls.has(item.call_id) ? null : step);
       }
@@ -436,7 +451,13 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     }
     if (row?.type === 'GENERIC') {
       const step = row.tool_call_id != null ? calls.get(row.tool_call_id) : previous;
-      if (step) Object.assign(step, receipt(row));
+      if (step && step.tool_name) {
+        const fields = receipt(row);
+        if (Object.keys(fields).some(k => step[k] != null && step[k] !== fields[k])) {
+          complete = false;
+          steps.set(step.step_index, null);
+        } else Object.assign(step, fields);
+      }
     }
     previous = null;
   });
@@ -444,7 +465,11 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     [...stepRepos.values()].every(owner => owner === repo);
   const facts = [fact('agy_header', conv_id, { ...auth, single_repo }, header.ts, repo)];
   for (const step of steps.values()) {
-    if (step) facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
+    if (!step || (Object.hasOwn(step, 'repo') && !paths.has(step.repo))) continue;
+    const match = receipts.get(step.preflight_event_id);
+    const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
+    if (match === false || (owner !== repo && match !== true)) continue;
+    facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
   }
   return facts;
 }
@@ -463,7 +488,7 @@ export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTrac
       if (row.type !== 'PLANNER_RESPONSE' || step_index == null || !authGrant.allowedSteps.has(step_index)) return;
       if (seen.has(step_index)) throw invalid();
       seen.add(step_index);
-      const bbx = tools(row).filter(item => item.tool_name.startsWith('bbx_'));
+      const bbx = tools(row).filter(item => item.server_name === 'bbx' && item.tool_name.startsWith('bbx_'));
       if (bbx.length === 1) add({ kind: row.type, ts, step_index, summary: bbx[0].tool_name });
       return;
     }

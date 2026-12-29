@@ -5,7 +5,7 @@ import { QueryError, boolean, count, detailId, goalSummary, identifier, positive
   signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
   projectObserverStatus } from './projection.mjs';
 import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, names, probePid,
-  publishedHeads, readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
+  decode, publishedHeads, read, readAncestors, readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
 import { ingestLedger, ingestOcc } from './ingestors.mjs';
 import { correlateFacts } from './correlator.mjs';
 import { reduceTraceGraphs } from './reducer.mjs';
@@ -91,10 +91,16 @@ function conversationOwners(facts, paths, primary) {
   const owners = new Map();
   for (const { payload: p, repo, kind } of facts) {
     if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
-    if (!owners.has(p.conv_id)) owners.set(p.conv_id, { stepRepos: new Map(), repos: new Set() });
-    const { stepRepos, repos } = owners.get(p.conv_id);
+    if (!owners.has(p.conv_id)) owners.set(p.conv_id, { stepRepos: new Map(), repos: new Set(), receipts: new Map() });
+    const { stepRepos, repos, receipts } = owners.get(p.conv_id);
     const owner = paths.has(repo) ? primary : repo;
     repos.add(owner);
+    if (p.component === 'runtime_hook' || p.workspace) repos.add(paths.has(p.workspace) ? primary : p.workspace);
+    if (p.target_known === false) repos.add(null);
+    if (p.action === 'post_tool_bbx' && identifier(p.preflight_event_id)) {
+      const key = p.preflight_event_id;
+      receipts.set(key, !receipts.has(key) && owner === primary && p.target_known !== false);
+    }
     if (kind !== 'ledger_agy_step' || count(p.step_index) == null) continue;
     const previous = stepRepos.get(p.step_index);
     stepRepos.set(p.step_index, previous === undefined || previous === owner ? owner : false);
@@ -127,7 +133,7 @@ async function agySources(input, paths, cache, corrupt) {
     const stepRepos = new Map();
     for (const [index, path] of owner?.stepRepos ?? []) stepRepos.set(index, path === input.repo ? repo : path);
     try {
-      const rows = await ingestAgySteps(conv_id, { repo, stepRepos,
+      const rows = await ingestAgySteps(conv_id, { repo, stepRepos, paths, receipts: owner?.receipts,
         singleRepo: !owner || (owner.repos.size === 1 && owner.repos.has(input.repo)) }, cache);
       result.push(...rows);
     } catch (error) {
@@ -196,7 +202,8 @@ async function build(repo, now, options = {}) {
   const local = ledger.facts.filter(f => paths.has(f.repo));
   const corrupt = { ...occ.corrupt, ...ledger.corrupt, agy: 0 };
   mark('occ');
-  const input = { repo: checkout.primary, checkoutPaths: [...paths], facts: [...occ.facts, ...ledger.facts] };
+  const input = { repo: checkout.primary, checkoutPaths: [...paths], facts: [...occ.facts.map(liveFact), ...ledger.facts] };
+  occ.leases = occ.leases.map(lease => projectedLease(lease));
   const agy = await agySources(input, paths, cache, corrupt);
   mark('agy');
   const rollouts = await indexCodexRollouts(cache);
@@ -206,7 +213,9 @@ async function build(repo, now, options = {}) {
     live_turns: pool.running ? pool.live_turns : [] });
   mark('correlate');
   const represented = [...linked.runs.values()].filter(run => run.corrupt).length;
-  const traces = reduceTraceGraphs(linked, { ancestors: options.ancestors, leases: occ.leases,
+  const ancestors = options.ancestors ?? await reviewAncestors(checkout.common, linked);
+  mark('ancestry');
+  const traces = reduceTraceGraphs(linked, { ancestors, leases: occ.leases,
     corrupt_runs: Math.max(0, corrupt.runs - represented) });
   const alerts = { active: traces.flatMap(g => g.alerts.active), closed: traces.flatMap(g => g.alerts.closed) };
   const raw_counts = { ...occ.rawCounts, ...ledgerCounts(local) };
@@ -242,8 +251,45 @@ function indexTurns(events) {
   return { byId, byAttempt, audits };
 }
 
-function projectedLease(lease, anchor, sliceId) {
+function reviewAncestors(common, { instances, runs, delegations }) {
+  const tips = new Set(), artifacts = new Set();
+  for (const row of instances.values()) {
+    for (const review of row.reviews) tips.add(review.reviewed_sha);
+    artifacts.add(row.merge?.main_after);
+  }
+  for (const d of delegations) artifacts.add(d.takeover_oid ?? d.merged_oid);
+  for (const run of runs.values()) {
+    if (run.corrupt) continue;
+    for (const pub of run.publications ?? [run.landed, run.partial_landed]) {
+      if (!pub) continue;
+      artifacts.add(pub.landed_oid);
+      for (const oid of Object.values(pub.slice_heads ?? {})) artifacts.add(oid);
+      for (const commit of pub.commit_map ?? []) artifacts.add(commit?.landed_oid);
+    }
+    for (const { row } of run.rounds) artifacts.add(row.group_landed_oid ?? row.landed_oid);
+  }
+  return readAncestors(common, tips, artifacts);
+}
+
+// Overlay process liveness without mutating the cached record or the verifier's raw evidence.
+function liveFact(fact) {
+  if (fact.kind !== 'occ_run') return fact;
+  const run = fact.payload, pending = run.pending_f3_landing;
+  const anchor = !run.pending_landing && pending?.mode === 'absorb_group' ? pending.anchor_lease : null;
+  const slices = Object.fromEntries(Object.entries(run.slices).map(([id, item]) => {
+    if (!item.lease) return [id, item];
+    const lease = projectedLease(item.lease, anchor, id, run.run_id);
+    return [id, { ...item, lease }];
+  }));
+  const payload = { ...run, slices };
+  if (run.publication_leases) payload.publication_leases = run.publication_leases.map(l => projectedLease(l));
+  return { ...fact, payload };
+}
+
+function projectedLease(lease, anchor, sliceId, runId) {
   if (lease.state === 'UNKNOWN' && anchor?.state === 'SUBMITTED' && anchor.slice_id === sliceId &&
+      lease.slice_id === sliceId && anchor.run_id === runId && lease.run_id === runId &&
+      positiveCount(anchor.generation) && anchor.generation === lease.generation &&
       anchor.lease_id && anchor.lease_id === lease.lease_id) return anchor;
   if (lease.state !== 'ACTIVE') return lease;
   if (Number.isSafeInteger(lease.job_pid) && lease.job_pid > 0 && lease.job_pid <= 0x7fffffff &&
@@ -281,15 +327,13 @@ function summarizeRun(run, updated, turns) {
   if (run.pending_landing != null && run.pending_f3_landing != null) throw new QueryError('INVALID_RUN');
   const slices = [], worker_rounds = [], leases = [];
   const landing = run.landed ?? run.partial_landed;
-  const pending = run.pending_f3_landing;
-  const anchor = pending?.mode === 'absorb_group' ? pending.anchor_lease : null;
   const committed = new Set(Object.keys(landing?.slice_heads ?? {}));
   const planned = run.planned_slices ?? Object.keys(run.slices);
   const ready = planned.filter(id => run.slices[id]?.staged_oid || committed.has(id)).length;
   const parts = new Map(run.rounds.map(part => [part.row, part]));
   let staged = 0;
   for (const [slice_id, item] of Object.entries(run.slices)) {
-    const lease = item.lease && projectedLease(item.lease, anchor, slice_id);
+    const lease = item.lease;
     if (openLease(lease)) leases.push(lease);
     if (item.staged_oid) staged++;
     const rounds = item.rounds.map((row, index) => {
@@ -331,7 +375,7 @@ function summarizeRun(run, updated, turns) {
     slices.push({ ...latest, absorbed: committed.has(slice_id) });
   }
   for (const lease of run.publication_leases ?? []) {
-    if (openLease(lease)) leases.push(projectedLease(lease));
+    if (openLease(lease)) leases.push(lease);
   }
   const summary = ObserverRun({
     ...run, instance_ref: run.instance_id, updated_at: run.ended_at ?? updated.toISOString(),
@@ -365,7 +409,23 @@ function phases(branch, runs, children, row) {
   return rows;
 }
 
-function statusView({ snapshot, linked, occ, local, checkouts, workspaces }, heads) {
+// Relay bindings supply a display identifier only. They never enter the grant table.
+async function displayLead(primary, instance) {
+  if (!instance || !positiveCount(instance.contract_version) || !identifier(instance.instance_id)) return null;
+  const key = hash(primary + '\0' + instance.instance_id);
+  try {
+    const { bytes } = await read(join(roots().config, 'leads', key), { limit: 65536 });
+    const binding = decode(bytes);
+    if (binding?.contract_version !== instance.contract_version ||
+        (Object.hasOwn(binding, 'primary_key') && binding.primary_key !== key)) return null;
+    return detailId(binding.recipient) ?? null;
+  } catch (error) {
+    if (!optionalSource(error)) throw error;
+    return null;
+  }
+}
+
+async function statusView({ snapshot, linked, occ, local, checkouts, workspaces, checkout }, heads) {
   const { corrupt } = snapshot;
   const status = { checkout_paths: checkouts, branches: [], merges: [], runs: [], leases: [...occ.leases],
     delegations: [], events: [], read_turns: [], corrupt_branches: corrupt.branches, corrupt_merges: corrupt.merges,
@@ -402,7 +462,8 @@ function statusView({ snapshot, linked, occ, local, checkouts, workspaces }, hea
     const history = row.merge?.history;
     const reviews = row.reviews.map(r => ({ ...r, detail_id: id }));
     const delegation = linked.delegations.find(d => d.child === row);
-    const lead = [...linked.grants.agy].find(([, grant]) => grant.instance_id === id);
+    const lead = await displayLead(checkout.primary, source) ??
+      [...linked.grants.agy].find(([, grant]) => grant.instance_id === id)?.[0];
     const branch = ObserverBranch({ branch: short(row.target_ref), instance_ref: id,
       coordinator: source?.coordinator ?? 'agy', created_at: row.created_at, merged_at: row.merged_at ?? null,
       base_ref: source?.contract?.base_ref ?? history?.base_ref ?? row.merge?.dest_ref ?? 'refs/heads/main',
@@ -410,7 +471,7 @@ function statusView({ snapshot, linked, occ, local, checkouts, workspaces }, hea
       parent_branch: delegation?.parent_branch ?? null, delegation_id: delegation?.delegation_id ??
         source?.contract?.delegation_id ?? history?.delegation_id ?? null,
       merged_children: (source?.merged_children ?? []).map(child => child?.child_ref),
-      ...(lead ? { agy_lead_session_id: lead[0] } : {}), reviews });
+      ...(lead ? { agy_lead_session_id: lead } : {}), reviews });
     if (branch) status.branches.push(branch);
     else status.corrupt_branches++;
     versions.set(id, source?.contract_version);
