@@ -502,6 +502,78 @@ test('AGY provisional headers, receipt metadata and shared conversation redactio
   assert.equal((await headerAt('c', caches)).payload.lock.repo, repo);
 });
 
+test('AGY boundaries stay on the header and cannot authorize prose or summaries', async t => {
+  const { dir, save, repo, ts } = fixture(t);
+  const path = join(dir, '.gemini/antigravity/brain/boundary/.system_generated/logs/transcript.jsonl');
+  const call = id => ({ id, call_id: id, name: 'call_mcp_tool', arguments: {
+    ServerName: '"bbx"', ToolName: '"bbx_wait"' } });
+  save(path, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'prelude' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 7, content: 'foreign prose', tool_calls: [call('a'), call('b')] },
+    { type: 'GENERIC', tool_call_id: 'b', content: JSON.stringify({ instance_id: 'other', preflight_event_id: 'b' }) },
+    { type: 'GENERIC', tool_call_id: 'a', content: JSON.stringify({ instance_id: 'local', preflight_event_id: 'a' }) },
+  ]));
+  const facts = await ingestAgySteps('boundary', { repo, singleRepo: true, stepRepos: new Map([[7, repo]]),
+    receipts: new Map([['a', true], ['b', true]]) });
+  assert.equal(facts.length, 1);
+  assert.equal(facts[0].payload.single_repo, false);
+  assert.deepEqual(facts[0].payload.boundary_steps, [7]);
+  assert.equal(JSON.stringify(facts).includes('foreign prose'), false);
+  const result = await sliceAgyTrajectory('boundary', { full: true, allowedSteps: new Set([7]), boundarySteps: new Set([7]) });
+  assert.deepEqual(result.steps, []);
+});
+
+test('shared AGY summaries validate ticketed wait, timeout and the uniquely bound review', async t => {
+  const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
+  const path = join(dir, '.gemini/antigravity/brain/tickets/.system_generated/logs/transcript.jsonl');
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const planner = (step_index, tool) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: at(step_index),
+    content: 'private conversation', tool_calls: [{ name: 'call_mcp_tool', arguments: {
+      ServerName: '"bbx"', ToolName: JSON.stringify(tool) } }] });
+  const ticket = { instance_id: 'i', run_id: 'run', slice_id: 's', lease_id: 'l1', generation: 1 };
+  const wait = { ok: true, ...ticket, preflight_event_id: 'wait', timed_out: false };
+  const timeout = { ok: true, ...ticket, preflight_event_id: 'timeout', timed_out: true, pending: ['l1'] };
+  const reviewed_sha = 'a'.repeat(40);
+  const reviewed = { instance_id: 'i', session_id: 'reviewer', preflight_event_id: 'pf',
+    reviewed_sha, round: 1, contract_version: 1, verdict: 'PASS', gate_only_refresh: false };
+  save(path, jsonl([{ type: 'USER_INPUT', created_at: ts, content: 'prelude' },
+    planner(1, 'bbx_wait'), { type: 'GENERIC', content: JSON.stringify(wait) },
+    planner(2, 'bbx_review'), { type: 'GENERIC', content: JSON.stringify(reviewed) },
+    planner(3, 'bbx_wait'), { type: 'GENERIC', content: JSON.stringify(timeout) }]));
+  const facts = await ingestAgySteps('tickets', { repo, stepRepos: new Map([[1, repo], [2, repo], [3, repo], [4, '/other']]),
+    receipts: new Map([['wait', true], ['pf', true], ['timeout', true]]) }, caches);
+  assert.equal(facts[1].payload.lease_id, 'l1');
+  assert.equal(facts[2].payload.reviewed_sha, reviewed_sha);
+  assert.deepEqual(facts[3].payload.pending, ['l1']);
+  assert.equal(facts[3].payload.timed_out, true);
+  function add(kind, payload, n) {
+    facts.push({ kind, payload, repo, ts: at(n), source: 'fixture', fact_id: `receipt${facts.length}` });
+  }
+  add('occ_instance', { instance_id: 'i', created_at: ts, target_ref: 'refs/heads/feat/ui', reviews: [
+    { round: 1, reviewed_sha, verdict: 'PASS', intent_aligned: true, started_at: at(1), ended_at: at(3) }] }, 0);
+  add('occ_run', { run_id: 'run', instance_id: 'i', created_at: ts, slices: { s: {
+    generation: 1, lease: { ...ticket, state: 'ABORTED' }, rounds: [] } } }, 0);
+  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'wait', lease_id: 'l1' }, 1);
+  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'timeout',
+    timed_out: true, pending: ['l1'] }, 3);
+  add('ledger_turn', { provider: 'codex', action: 'turn_complete', event_id: 'reviewed', preflight_event_id: 'pf',
+    policy_id: 'guard:rpc_roles.review', branch: 'ui', session_id: 'reviewer', turn_id: 't', turn_started: true,
+    exit_code: 0, metrics: { input_tokens: 11, output_tokens: 4 } }, 2);
+  for (const index of [1, 2, 3]) add('ledger_agy_step', { event_id: `step${index}`, provider: 'agy',
+    action: 'agy_response', step_index: index, conv_id: 'tickets', step_ts: at(index) }, index);
+  const linked = correlateFacts({ repo, facts });
+  const grant = linked.grants.agy.get('tickets');
+  assert.deepEqual(grant, { full: false, allowedSteps: new Set([1, 2, 3]) });
+  const detail = await sliceAgyTrajectory('tickets', grant, caches);
+  assert.deepEqual(detail.steps.map(s => s.summary), ['bbx_wait', 'bbx_review', 'bbx_wait']);
+  assert.equal(JSON.stringify(detail).includes('private conversation'), false);
+  const wrong = structuredClone(facts);
+  wrong[1].payload.generation = 2;
+  wrong[2].payload.reviewed_sha = 'b'.repeat(40);
+  wrong[3].payload.pending = ['different'];
+  assert.deepEqual(correlateFacts({ repo, facts: wrong }).grants.agy.get('tickets').allowedSteps, new Set());
+});
+
 test('review detail validates both roots, pending links and verdict identity', async t => {
   const { dir, save } = fixture(t);
   const report = { verdict: 'PASS', intent_aligned: true };

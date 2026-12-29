@@ -92,19 +92,20 @@ function auditFacts({ snapshot, facts }, owners) {
 function auditJoins(run, nodes, merge) {
   const expected = new Map(), settled = new Set(), accepted = new Map();
   const landing = run.landed ?? run.partial_landed;
-  function include(batch, sid, row, verify, failed = false, reason = null, attribution = row.failure_attribution) {
+  function include(batch, sid, row, verify, failed = false, reason = null, attribution = row?.failure_attribution) {
     if (!expected.has(batch)) expected.set(batch, { inputs: new Map(), checks: new Map(), failed, reason });
     const entry = expected.get(batch);
-    const round = run.slices[sid].rounds.indexOf(row) + 1;
-    entry.inputs.set(`local_gate:${run.run_id}:${sid}:r${round}`, identifier(row.pinned_oid));
+    const round = row ? run.slices[sid].rounds.indexOf(row) + 1 : undefined;
+    const input = row ? `local_gate:${run.run_id}:${sid}:r${round}` : `wave_dispatch:${run.run_id}`;
+    entry.inputs.set(input, identifier(row?.pinned_oid));
     if (failed) Object.assign(entry, { sid, round, verify });
     else accepted.set(sid, round);
-    settled.add(row);
+    if (row) settled.add(row);
     // Rebuild the execution set from raw OCC records independently of the DAG.
     function record(result, tree) {
       if (!result) return;
       const { command } = result;
-      const identity = command ?? row.spec?.verify_cmd ?? result.execution_id ?? result.batch_id ?? sid;
+      const identity = command ?? row?.spec?.verify_cmd ?? result.execution_id ?? result.batch_id ?? sid;
       const execution = JSON.stringify([result.tree_oid ?? tree, identity]);
       if (!entry.checks.has(execution)) entry.checks.set(execution, result);
     }
@@ -135,16 +136,23 @@ function auditJoins(run, nodes, merge) {
         include(JSON.stringify([oid, shared ? row.group_lease_ids : null]), sid, row,
           row.join_verify ?? group ?? (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null));
       }
+      const diagnosed = new Set();
       for (const [sid, diagnostic] of Object.entries(pub.conflict_diagnostics ?? {})) {
-        if (diagnostic?.verify?.ok !== false) continue;
-        const rounds = run.slices[sid]?.rounds;
-        const row = handoffRound(pub, sid, rounds);
-        if (!row || settled.has(row)) continue;
-        include(`failure:${sid}:${rounds.indexOf(row)}`, sid, row, diagnostic.verify, true, null,
-          row.failure_attribution ?? diagnostic.failure_attribution);
+        if ((pub.mode != null && pub.mode !== 'handoff') || pub.slice_heads?.[sid] != null ||
+            (Array.isArray(pub.conflicted_slices) && !pub.conflicted_slices.includes(sid))) continue;
+        const conflict = diagnostic?.ok === false && diagnostic.verify == null &&
+          ['API_PIN_DRIFT', 'BATCH_CONFLICT', 'EMPTY_DELTA'].includes(diagnostic.code);
+        if (!conflict && diagnostic?.verify?.ok !== false) continue;
+        diagnosed.add(sid);
+        const item = run.slices[sid];
+        const row = handoffRound(pub, sid, item);
+        if (row && settled.has(row)) continue;
+        const identity = row ? item.rounds.indexOf(row) : `publication:${expected.size}`;
+        include(`failure:${sid}:${identity}`, sid, row, diagnostic.verify ?? { ok: false, reason: diagnostic.code },
+          true, conflict ? diagnostic.code : null, row?.failure_attribution ?? diagnostic.failure_attribution);
       }
       const row = run.slices[failed]?.rounds.at(-1);
-      if (failed && row && !settled.has(row) && pub.conflict_diagnostics?.[failed]?.verify?.ok !== false) {
+      if (failed && row && !settled.has(row) && !diagnosed.has(failed)) {
         include(`failure:${failed}:${run.slices[failed].rounds.indexOf(row)}`, failed, row,
           row.join_verify ?? failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed], true, null,
           row.failure_attribution ?? failure.failure_attribution);
@@ -201,7 +209,29 @@ function auditJoins(run, nodes, merge) {
   }
 }
 
-function auditMetering(facts, owners, workers, orphans) {
+function nativeUsageAudit(replay) {
+  const sessions = new Map(), spans = new Map();
+  for (const { kind, payload } of replay.rollouts ?? []) {
+    if (kind === 'codex_session_meta') {
+      const id = payload.session_id;
+      sessions.set(id, sessions.has(id) ? null : payload);
+    } else if (kind === 'codex_turn_span') {
+      const id = turnKey(payload);
+      spans.set(id, spans.has(id) ? null : payload);
+    }
+  }
+  return (source, identity) => {
+    if (source.reasoning_tokens != null || !identity?.session_id || !identity.turn_id) return source;
+    if ((source.session_id && source.session_id !== identity.session_id) ||
+        (source.turn_id && source.turn_id !== identity.turn_id)) return source;
+    const session = sessions.get(identity.session_id), span = spans.get(turnKey(identity));
+    if (!session || session.parent_thread_id || !span || span.ambiguous || count(span.reasoning_tokens) == null ||
+        !replay.linked.grants.codex.get(identity.session_id)?.allowedTurnIds.has(identity.turn_id)) return source;
+    return { ...source, reasoning_tokens: span.reasoning_tokens };
+  };
+}
+
+function auditMetering(facts, owners, workers, orphans, nativeUsage) {
   const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
   const ignored = new Set(orphans.map(o => o.fact_id));
   for (const { kind, fact_id, payload } of facts) {
@@ -212,7 +242,10 @@ function auditMetering(facts, owners, workers, orphans) {
         !usage.slice(0, 4).some(k => count(source[k]) > 0)) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
-    if (owner.kind !== 'worker_infer') checkTotals(owner.llm_metrics, [source], usage);
+    if (owner.kind !== 'worker_infer') {
+      const identity = owner.llm_metrics.subturns[0] ?? owner;
+      checkTotals(owner.llm_metrics, [kind === 'ledger_turn' ? nativeUsage(source, identity) : source], usage);
+    }
     else check(workers.get(owner.id)?.subturns.some(p => p.event?.fact_id === fact_id), 'MISSING_METERED_TURN');
   }
   for (const [id, part] of workers) {
@@ -220,10 +253,13 @@ function auditMetering(facts, owners, workers, orphans) {
     const node = owners.get(part.events[0].fact_id);
     check(node?.id === id, 'MISSING_METERED_TURN');
     const rows = part.subturns.map(p => {
-      if (!p.event) return p.metrics ?? p;
+      if (!p.event) {
+        const original = part.row.turn && part.row.turn.turn_id === p.turn_id ? part.row.turn.metrics : null;
+        return nativeUsage({ ...p.metrics, reasoning_tokens: original?.reasoning_tokens ?? null }, p);
+      }
       const source = raw.get(p.event.fact_id);
       check(source, 'MISSING_METERED_TURN');
-      return { ...source.metrics, ...source };
+      return nativeUsage({ ...source.metrics, ...source }, p);
     });
     checkTotals(node.llm_metrics, rows, usage);
   }
@@ -231,6 +267,8 @@ function auditMetering(facts, owners, workers, orphans) {
 
 export function auditReplay(replay) {
   const { snapshot, linked } = replay;
+  const nativeUsage = nativeUsageAudit(replay);
+  const ledger = new Map(replay.facts.filter(f => f.kind === 'ledger_turn').map(f => [f.fact_id, f.payload]));
   const owners = new Map(), roots = new Set(), children = new Set(), steps = new Set();
   const joins = new Map(), workers = new Map(), reviews = new Map();
   const merges = new Map(), billedMerges = new Set();
@@ -295,6 +333,24 @@ export function auditReplay(replay) {
         sources = [event];
       }
       checkTotals(metrics, sources, usage);
+      if (metrics.provider === 'codex' && sources.length) {
+        const part = workers.get(node.id);
+        const expected = sources.map((source, i) => {
+          const identity = part?.subturns[i] ?? source;
+          const raw = ledger.get(source.fact_id);
+          const turn = part?.row.turn;
+          const original = raw ? { ...raw.metrics, ...raw } : { ...source,
+            reasoning_tokens: turn && turn.turn_id === identity.turn_id ? turn.metrics?.reasoning_tokens : null };
+          return nativeUsage(original, identity);
+        });
+        checkTotals(metrics, expected, ['reasoning_tokens']);
+        const complete = expected.every(r => count(r.input_tokens) != null && count(r.output_tokens) != null &&
+          count(r.reasoning_tokens) != null);
+        check(metrics.completeness === (complete ? 'complete' : 'partial'), 'CODEX_COMPLETENESS_MISMATCH');
+        const identified = expected.filter((_, i) => identifier((part?.subturns[i] ?? sources[i]).turn_id));
+        check(identified.length === metrics.subturns.length && identified.every((r, i) =>
+          (count(r.reasoning_tokens) ?? null) === metrics.subturns[i].reasoning_tokens), 'ROOT_REASONING_MISMATCH');
+      }
       for (const turn of metrics.subturns) {
         if (turn.session_id) claim(roots, turnKey(turn));
       }
@@ -305,7 +361,7 @@ export function auditReplay(replay) {
   }
   check(billedMerges.size === merges.size, 'MISSING_MERGE_BILL');
   for (const child of children) check(!roots.has(child), 'CHILD_DOUBLE_BILLED');
-  auditMetering(replay.facts, owners, workers, snapshot.orphan_facts);
+  auditMetering(replay.facts, owners, workers, snapshot.orphan_facts, nativeUsage);
   const rawRuns = new Map(replay.facts.filter(f => f.kind === 'occ_run').map(f => [f.fact_id, f.payload]));
   for (const run of linked.runs.values()) {
     const raw = rawRuns.get(run.fact_id);

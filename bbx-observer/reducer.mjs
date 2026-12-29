@@ -23,6 +23,8 @@ function totals(rows, fields, zero = []) {
   return result;
 }
 
+import { handoffDiagnostic } from './projection.mjs';
+
 function inference(parts, children, provider = 'codex') {
   const rows = parts.map(p => p.event ?? p.metrics ?? p);
   const sums = totals(rows, [...tokens, ...latency], counters);
@@ -53,7 +55,8 @@ function inference(parts, children, provider = 'codex') {
     cache_hit_rate: sums.input_tokens && sums.cached_input_tokens != null && sums.cached_input_tokens <= sums.input_tokens
       ? sums.cached_input_tokens / sums.input_tokens : null,
     tok_per_sec: rate(last.tok_per_sec) ?? null,
-    completeness: rows.length && rows.every(r => count(r.input_tokens) != null && count(r.output_tokens) != null) ? 'complete' : 'partial' };
+    completeness: rows.length && rows.every(r => count(r.input_tokens) != null && count(r.output_tokens) != null &&
+      (provider !== 'codex' || count(r.reasoning_tokens) != null)) ? 'complete' : 'partial' };
 }
 
 function gate(kind, verify, extra = {}) {
@@ -124,7 +127,10 @@ function reviewNodes(g, row, children) {
   return result;
 }
 
-function roundOutcome(row, unknown) {
+function roundOutcome(row, unknown, lease) {
+  if (lease?.state === 'ABORTED' && row.lease_id != null && row.generation != null &&
+      row.lease_id === lease.lease_id && row.generation === lease.generation &&
+      row.ended_at != null && row.turn == null) return 'cancelled';
   if (unknown) return 'unknown';
   if (row.turn?.exit_code === 130 && !row.pinned_oid) return 'cancelled';
   const verify = row.local_verify ?? row.verify;
@@ -151,7 +157,7 @@ function materializeRounds(g, run, wave, owner, children) {
     const fields = { instance_id: run.instance_id, run_id: run.run_id, slice_id, round,
       started_at: at(row.started_at), ended_at: unknown ? null : at(row.ended_at),
       detail_key: `slice:${run.run_id}/${slice_id}/${round}` };
-    const status = roundOutcome(row, unknown);
+    const status = roundOutcome(row, unknown, part.lease);
     const previous = gates.get(slice_id);
     let origin = previous ?? wave, label = previous ? 'rework_r1' : 'map_slice';
     if (part.infer) {
@@ -218,19 +224,21 @@ function replayFailure(part) {
   return ticket;
 }
 
-function publicationFailure(pub, sid, rounds) {
-  const diagnostic = pub.conflict_diagnostics?.[sid];
+function publicationFailure(pub, sid, item) {
+  const diagnostic = handoffDiagnostic(pub, sid);
   const first = pub.first_failure;
-  const explicit = (first?.slice_id ?? first) === sid;
-  const handoff = diagnostic?.verify?.ok === false;
-  if (!handoff && !explicit) return;
-  const row = handoff ? handoffRound(pub, sid, rounds) : rounds?.at(-1);
+  if (diagnostic) {
+    const row = handoffRound(pub, sid, item);
+    const verify = diagnostic.verify ?? { ok: false, reason: diagnostic.code,
+      output_tail: typeof diagnostic.error === 'string' ? diagnostic.error : '' };
+    return { failed: sid, handoff: true, attribution: diagnostic.failure_attribution ?? row?.failure_attribution,
+      reason: identifier(diagnostic.code ?? verify.reason), members: [{ sid, row, verify }] };
+  }
+  if ((first?.slice_id ?? first) !== sid) return;
+  const row = item?.rounds?.at(-1);
   if (!row) return;
-  const evidence = handoff ? diagnostic : first;
-  return { failed: sid, attribution: evidence.failure_attribution ?? row.failure_attribution,
-    reason: handoff ? identifier(diagnostic.code ?? diagnostic.verify.reason) : undefined,
-    members: [{ sid, row, verify: handoff ? diagnostic.verify : row.join_verify ??
-      first.join_verify ?? first.verify ?? pub.group_verifies?.[sid] }] };
+  return { failed: sid, attribution: first.failure_attribution ?? row.failure_attribution,
+    members: [{ sid, row, verify: row.join_verify ?? first.join_verify ?? first.verify ?? pub.group_verifies?.[sid] }] };
 }
 
 // Raw verification stays inside the kernel. The reader applies its bounded
@@ -243,8 +251,8 @@ export function joinVerification(run, sid, row, item) {
     (row.generation == null || !item.lease || row.generation === item.lease.generation);
   for (const pub of [...pubs].reverse()) {
     if (!pub) continue;
-    const failure = publicationFailure(pub, sid, item.rounds);
-    if (failure?.members[0].row === row && (latest || pub.conflict_diagnostics?.[sid]?.verify?.ok === false)) {
+    const failure = publicationFailure(pub, sid, item);
+    if (failure?.members[0].row === row && (latest || failure.handoff)) {
       return failure.members[0].verify;
     }
     if (row.join_verify != null) return row.join_verify;
@@ -283,8 +291,11 @@ function publications(run) {
       if (!identifier(oid)) return;
       absorbed.add(row);
       const id = JSON.stringify([oid, grouped ? row.group_lease_ids : null]);
-      if (!groups.has(id)) groups.set(id, { oid, members: [], historical: oid !== pub.landed_oid,
+      if (!groups.has(id)) groups.set(id, { oid, oids: new Set([oid]), members: [], historical: oid !== pub.landed_oid,
         ts: oid === pub.landed_oid ? pub.landed_at ?? pub.ended_at : null });
+      const batch = groups.get(id);
+      batch.oids.add(head);
+      if (batch.ts == null && row.landed_at != null) batch.ts = row.landed_at;
       const verify = row.join_verify ?? pub.group_verifies?.[sid] ??
         (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null);
       groups.get(id).members.push({ sid, row, verify });
@@ -295,11 +306,11 @@ function publications(run) {
     const failedSlices = new Set(Object.keys(pub.conflict_diagnostics ?? {}));
     if (failed) failedSlices.add(failed);
     for (const sid of failedSlices) {
-      const failure = publicationFailure(pub, sid, run.slices[sid]?.rounds);
+      const failure = publicationFailure(pub, sid, run.slices[sid]);
       if (!failure) continue;
       const { row } = failure.members[0];
-      if (failures.has(row) || absorbed.has(row)) continue;
-      failures.add(row);
+      if (row && (failures.has(row) || absorbed.has(row))) continue;
+      if (row) failures.add(row);
       batches.push(failure);
     }
   }
@@ -327,13 +338,13 @@ function collectChecks(unique, member, attribution) {
     if (!check) continue;
     const { command } = check;
     const treeId = check.tree_oid ?? tree;
-    const execution = command ?? row.spec?.verify_cmd ?? check.execution_id ?? check.batch_id ?? sid;
+    const execution = command ?? row?.spec?.verify_cmd ?? check.execution_id ?? check.batch_id ?? sid;
     const id = JSON.stringify([treeId, execution]);
     if (!unique.has(id)) unique.set(id, check);
   }
 }
 
-function publish(g, run, gates, prior, merge) {
+function publish(g, run, gates, prior, merge, wave) {
   const dispositions = merge?.instance_id === run.instance_id ? merge.slice_dispositions?.[run.run_id] : null;
   const outputs = [], batches = publications(run);
   const accepted = new Map();
@@ -341,10 +352,14 @@ function publish(g, run, gates, prior, merge) {
     for (const { sid, row } of batch.members) accepted.set(sid, run.slices[sid].rounds.indexOf(row));
   }
   let seq = 0;
-  for (const { oid, members, failed, attribution, ts, historical, reason } of batches) {
+  for (const { oid, oids, members, failed, attribution, ts, historical, reason } of batches) {
     const unique = new Map(), dates = [];
     for (const member of members) {
       const { sid, row, ticket } = member;
+      if (!row) {
+        collectChecks(unique, member, attribution);
+        continue;
+      }
       const lease = ticket ?? run.slices[sid].lease;
       const settled = lease && lease.lease_id === row.lease_id && lease.generation === row.generation &&
         ['ABSORBED', 'ESCALATED'].includes(lease.state) && Number.isFinite(lease.updated_ts) &&
@@ -362,12 +377,12 @@ function publish(g, run, gates, prior, merge) {
     gate('join_gate', checks[0] ?? (reason ? { reason } : null), { ...totals(checks, timings), contributing_slices: slices,
       failure_class: identifier(attribution?.failure_class ?? reason) ?? null, verify_ok: !failed }));
     for (const { row } of members) {
-      g.edge(gates.get(row), node, 'candidate', { artifact_id: identifier(row.pinned_oid),
+      g.edge(row ? gates.get(row) : wave, node, 'candidate', { artifact_id: identifier(row?.pinned_oid),
         failure_attribution: failed ? slices : undefined });
     }
-    if (!failed) outputs.push({ node, oid, ts: node.ended_at, prior });
+    if (!failed) outputs.push({ node, oid, oids, landed_at: ts ?? null, prior });
     else g.alert('HARD_EXEC_FAIL', node, dispositions?.[failed] === 'coordinator_resolved' ||
-      accepted.get(failed) > run.slices[failed].rounds.indexOf(members[0].row));
+      (!!members[0].row && accepted.get(failed) > run.slices[failed].rounds.indexOf(members[0].row)));
   }
   return outputs;
 }
@@ -380,12 +395,16 @@ function rework(reviews, run) {
 }
 
 function covered(output, reviews, ancestors) {
+  const landed = time(output.landed_at);
   for (const [i, { r, pre }] of reviews.entries()) {
     if (output.prior && r.round <= output.prior.r.round) continue;
     const previous = reviews[i - 1]?.r;
-    if (!(time(output.ts) < time(r.started_at)) || (previous && !(time(output.ts) > time(previous.ended_at)))) continue;
-    if (output.oid === r.reviewed_sha || list(r.ancestor_oids).includes(output.oid) ||
-        ancestors.get(r.reviewed_sha)?.has(output.oid)) return pre;
+    if (Number.isFinite(landed) && (!(landed < time(r.started_at)) ||
+        (previous && !(landed > time(previous.ended_at))))) continue;
+    for (const oid of output.oids ?? [output.oid]) {
+      if (oid === r.reviewed_sha || list(r.ancestor_oids).includes(oid) ||
+          ancestors.get(r.reviewed_sha)?.has(oid)) return { pre, oid };
+    }
   }
 }
 
@@ -425,7 +444,7 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     const kind = step.lead ? 'lead_orchestrate' : 'plan';
     const id = `${kind}:${step.conv_id}:${step.step_index}`;
     const fields = { session_id: step.conv_id, started_at: at(step.ts), fact_ids: [step.fact_id],
-      instance_id: step.instance_id, detail_key: linked.grants.agy.has(step.conv_id) ? 'agy:' + step.conv_id : null };
+      instance_id: step.instance_id, detail_key: !step.boundary && linked.grants.agy.has(step.conv_id) ? 'agy:' + step.conv_id : null };
     const node = g.add(kind, id, fields, inference([step], children, 'agy'));
     if (state) {
       g.edge(state.open, node, 'contract');
@@ -452,9 +471,18 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     if (run.corrupt) {
       g.graph.corrupt_runs++;
       g.alert('CONTROL_STATE_INCOMPLETE', wave);
-    } else state.outputs.push(...publish(g, run, gates, prior, row.merge));
+    } else state.outputs.push(...publish(g, run, gates, prior, row.merge, wave));
     for (const part of run.rounds) if (part.unknown) lost(g, gates.get(part.row), part.lease);
     for (const lease of run.unknown_leases) lost(g, wave, lease);
+  }
+  // Register child receipts before consuming any parent's inputs. An intermediate
+  // branch can merge without a review of its own, regardless of iteration order.
+  const delegated = new Set(delegations.map(d => d.child.instance_id));
+  for (const { row, merge } of branches.values()) {
+    const parent = branches.get(row.parent_instance_id);
+    if (merge && parent && !delegated.has(row.instance_id) && identifier(row.merge.main_after)) {
+      parent.outputs.push({ node: merge, oid: row.merge.main_after, landed_at: row.merged_at ?? null });
+    }
   }
   for (const d of delegations) {
     const parent = branches.get(d.parent.instance_id), child = branches.get(d.child.instance_id), g = parent.g;
@@ -464,23 +492,18 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     const node = g.add(kind, `${kind}:delegation:${d.delegation_id}`.replace('takeover:delegation:', 'takeover:'),
       { delegation_id: d.delegation_id, instance_id: d.parent.instance_id, fact_ids: [d.fact_id],
         ended_at: at(d.ended_at ?? d.updated_at), status: identifier(d.state) }, gate(kind));
-    const inputs = child.outputs.length ? child.outputs.map(o => o.node) : [child.merge ?? child.open];
+    const inputs = child.merge ? [child.merge] : child.outputs.length ? child.outputs.map(o => o.node) : [child.open];
     for (const input of inputs) g.edge(input, node, 'reduce_join', { artifact_id: identifier(d.frozen_draft_sha) });
-    if (oid) parent.outputs.push({ node, oid, ts: node.ended_at });
+    if (oid) parent.outputs.push({ node, oid, landed_at: d.ended_at ?? null });
     if (d.unknown_child_leases > 0) g.alert('LEASE_UNKNOWN', node);
     if (['ESCALATED', 'ABORTED'].includes(d.state)) g.alert('UNRESOLVED_BLOCK', node, oid || parent.merge);
   }
   for (const state of branches.values()) {
-    const { g, row, reviews, outputs, merge } = state;
+    const { g, reviews, outputs, merge } = state;
     for (const output of outputs) {
-      const pre = covered(output, reviews, ancestors);
-      if (pre) g.edge(output.node, pre, 'reduce_join', { artifact_id: output.oid });
+      const match = covered(output, reviews, ancestors);
+      if (match) g.edge(output.node, match.pre, 'reduce_join', { artifact_id: match.oid });
       else if (merge && !reviews.length) g.edge(output.node, merge, 'reduce_join', { artifact_id: output.oid });
-    }
-    const parent = branches.get(row.parent_instance_id);
-    if (merge && parent && !delegations.some(d => d.child === row) && identifier(row.merge.main_after)) {
-      const pre = covered({ ts: row.merged_at, oid: row.merge.main_after }, parent.reviews, ancestors);
-      if (pre) g.edge(merge, pre, 'reduce_join', { artifact_id: row.merge.main_after });
     }
   }
   for (const e of events) {

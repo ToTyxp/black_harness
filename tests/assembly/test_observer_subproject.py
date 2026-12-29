@@ -1395,3 +1395,28 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         pool._set_observer(None)
         self.assertTrue((config / STATE).is_file())
         self.assertEqual(self.node(script, str(config), str(path)), {"running": False, "live_turns": []})
+
+    def test_staged_publication_first_covered_after_intervening_review(self):
+        script = r"""
+            const { correlateFacts } = await import('./bbx-observer/correlator.mjs');
+            const { reduceTraceGraphs } = await import('./bbx-observer/reducer.mjs');
+            const repo = '/repo';
+            const at = n => new Date(Date.UTC(2026, 0, 1, 0, 0, n)).toISOString();
+            const reviews = ['before', 'landed'].map((reviewed_sha, i) => ({
+                round: i + 1, reviewed_sha, started_at: at(4 + i * 4), ended_at: at(5 + i * 4),
+                mode: 'gate_only_skip', verdict: 'PASS', intent_aligned: true,
+            }));
+            const instance = { instance_id: 'i', target_ref: 'refs/heads/feat/ui', created_at: at(0), reviews };
+            const staged = { round_id: 'r1', started_at: at(1), ended_at: at(2), pinned_oid: 'pin', ok: true };
+            const run = { run_id: 'batch', instance_id: 'i', created_at: at(1),
+                slices: { s: { staged_oid: 'pin', staged_round_id: 'r1', rounds: [staged] } },
+                landed: { mode: 'full', current_tip: 'before', landed_oid: 'landed', slice_heads: { s: 'landed' },
+                    commit_map: [{ slice_id: 's', source_oid: 'pin', landed_oid: 'landed' }] } };
+            const facts = [instance, run].map((payload, i) => ({ repo, payload, source: 'occ',
+                fact_id: `occ${i}`, kind: i ? 'occ_run' : 'occ_instance' }));
+            const graphs = reduceTraceGraphs(correlateFacts({ repo, facts }));
+            const inputs = graphs.flatMap(g => g.edges.filter(e => e.kind === 'reduce_join' &&
+                e.from === 'join_gate:batch:pub1').map(e => g.nodes.find(n => n.id === e.to).round));
+            console.log(JSON.stringify(inputs));
+        """
+        self.assertEqual(self.node(script), [2])

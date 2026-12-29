@@ -805,6 +805,154 @@ test('shared AGY wait summaries require a unique original OCC event in the targe
   }
 });
 
+import { handoffRound as stagedHandoff } from '../projection.mjs';
+import { joinVerification as stagedVerification, reduceTraceGraphs as materializeEvidence } from '../reducer.mjs';
+
+test('handoff uses the staged reverify identity and retains an unattributable failure at publication level', () => {
+  const rounds = ['r1', 'r2'].map(round_id => ({ round_id, pinned_oid: 'pin', ok: true, ended_at: ts(2) }));
+  const item = { rounds, staged_round_id: 'r2', staged_oid: 'pin' };
+  const pub = { mode: 'handoff', conflicted_slices: ['s'], conflict_diagnostics: {
+    s: { ok: false, phase: 'land', code: 'API_PIN_DRIFT', error: 'pin changed' } } };
+  assert.equal(stagedHandoff(pub, 's', rounds), undefined);
+  assert.equal(stagedHandoff(pub, 's', item), rounds[1]);
+  assert.deepEqual(stagedVerification({ publications: [pub] }, 's', rounds[1], item),
+    { ok: false, reason: 'API_PIN_DRIFT', output_tail: 'pin changed' });
+  assert.equal(stagedVerification({ publications: [pub] }, 's', rounds[0], item), null);
+  const repo = '/repo';
+  const facts = [
+    { kind: 'occ_instance', source: 'occ', fact_id: 'instance', repo, payload: {
+      instance_id: 'i', target_ref: 'refs/heads/feat/ui', created_at: ts(0), reviews: [] } },
+    { kind: 'occ_run', source: 'occ', fact_id: 'run', repo, payload: {
+      instance_id: 'i', run_id: 'run', created_at: ts(1), slices: { s: { rounds } }, publications: [pub] } },
+  ];
+  for (const diagnostic of [pub.conflict_diagnostics.s, { ok: false, code: 'BATCH_CONFLICT', phase: 'land' },
+    { verify: { ok: false, reason: 'FAILED', exec_ms: 17 } }]) {
+    const input = structuredClone(facts);
+    input[1].payload.publications[0].conflict_diagnostics.s = diagnostic;
+    const graph = materializeEvidence(correlateFacts({ repo, facts: input })).find(g => g.nodes.some(n => n.run_id === 'run'));
+    const join = graph.nodes.find(n => n.kind === 'join_gate');
+    assert.equal(join.status, 'failed');
+    assert.equal(join.det_metrics.exec_ms, diagnostic.verify?.exec_ms ?? null);
+    assert.ok(graph.edges.some(e => e.from === 'wave_dispatch:run' && e.to === join.id));
+    assert.ok(graph.alerts.active.some(a => a.code === 'HARD_EXEC_FAIL' && a.node_id === join.id));
+  }
+});
+
+test('wait tickets corroborate extra receipt fields and mixed AGY steps break adjacency', () => {
+  const repo = '/repo', facts = [];
+  function add(kind, payload, at, target = repo) {
+    facts.push({ kind, payload, repo: target, source: 'fixture', fact_id: `f${facts.length}`, ts: ts(at) });
+  }
+  add('occ_instance', { instance_id: 'i', created_at: ts(0), target_ref: 'refs/heads/feat/ui', reviews: [] }, 0);
+  const ticket = { run_id: 'run', instance_id: 'i', slice_id: 's', lease_id: 'lease', generation: 1 };
+  add('occ_run', { instance_id: 'i', run_id: 'run', created_at: ts(1), slices: { s: {
+    generation: 1, lease: { ...ticket, state: 'ABORTED' }, rounds: [] } } }, 1);
+  add('agy_header', { conv_id: 'c', kind: 'coordinator', single_repo: false, boundary_steps: [3] }, 0);
+  for (const index of [2, 4]) {
+    const event_id = `wait${index}`;
+    add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id, lease_id: 'lease' }, index);
+    add('agy_step_meta', { conv_id: 'c', step_index: index, created_at: ts(index), tool_name: 'bbx_wait',
+      preflight_event_id: event_id, ...ticket }, index);
+  }
+  for (const index of [2, 3, 4]) add('ledger_agy_step', { provider: 'agy', conv_id: 'c', step_index: index,
+    step_ts: ts(index), event_id: `step${index}`, action: 'agy_response', metrics: { input_tokens: 5, output_tokens: 1 } }, index);
+  const linked = correlateFacts({ repo, facts });
+  assert.deepEqual(linked.grants.agy.get('c'), { full: false, allowedSteps: new Set([2, 4]) });
+  const mixed = linked.steps.find(s => s.step_index === 3);
+  assert.equal(mixed.trace_id, 'unbound_stream');
+  assert.deepEqual(mixed.refs, []);
+  const graphs = materializeEvidence(linked);
+  assert.equal(graphs.reduce((sum, g) => sum + (g.bill.llm.input_tokens ?? 0), 0), 15);
+  assert.equal(graphs.flatMap(g => g.nodes).find(n => n.id === 'plan:c:3').detail_key, null);
+  const synthetic = structuredClone(facts).filter(f => f.kind !== 'agy_header');
+  synthetic.push({ kind: 'agy_step_meta', source: 'fixture', fact_id: 'boundary', repo,
+    payload: { conv_id: 'c', step_index: 3, created_at: ts(3), boundary: true } });
+  assert.equal(correlateFacts({ repo, facts: synthetic }).steps.find(s => s.step_index === 3).trace_id, 'unbound_stream');
+});
+
+test('UNKNOWN to ABORTED stops both nodes without losing prior context usage or granting the stopped turn', () => {
+  const repo = '/repo';
+  const facts = [
+    { kind: 'occ_instance', source: 'occ', fact_id: 'instance', repo, payload: {
+      instance_id: 'i', target_ref: 'refs/heads/feat/ui', created_at: ts(0), reviews: [] } },
+    { kind: 'occ_run', source: 'occ', fact_id: 'run', repo, payload: {
+      instance_id: 'i', run_id: 'run', created_at: ts(1), slices: { s: { rounds: [
+        { round_id: 'r1', lease_id: 'ticket', generation: 1, started_at: ts(1) }] } } } },
+  ];
+  const linked = correlateFacts({ repo, facts });
+  const part = linked.runs.get('run').rounds[0];
+  const ticket = { lease_id: 'ticket', generation: 1, run_id: 'run', slice_id: 's', instance_id: 'i',
+    thread_id: 'thread', turn_id: 'stopped', pool_instance_id: 'pool' };
+  Object.assign(part, { infer: true, startedIds: ['attempt'], tier_retries: 0,
+    subturns: [{ context_index: 0, session_id: 'thread', turn_id: 'prior', metrics: {
+      input_tokens: 7, output_tokens: 2, reasoning_tokens: 1 } }] });
+  for (const [state, status] of [['UNKNOWN', 'unknown'], ['ABORTED', 'cancelled']]) {
+    part.lease = { ...ticket, state };
+    part.unknown = state === 'UNKNOWN';
+    part.row = { ...part.row, ended_at: part.unknown ? null : ts(3) };
+    const graphs = materializeEvidence(linked);
+    const nodes = graphs.flatMap(g => g.nodes).filter(n => n.run_id === 'run');
+    assert.equal(nodes.find(n => n.kind === 'worker_infer').status, status);
+    assert.equal(nodes.find(n => n.kind === 'local_gate').status, status);
+    assert.equal(nodes.find(n => n.kind === 'worker_infer').llm_metrics.input_tokens, 7);
+    assert.equal(linked.grants.codex.get('thread')?.allowedTurnIds.has('stopped') ?? false, false);
+  }
+});
+
+test('ordinary and delegated settlements preserve the child merge gate on the artifact path', () => {
+  const repo = '/repo';
+  for (const delegated of [false, true]) {
+    const facts = ['root', 'middle', 'leaf'].map(instance_id => ({ kind: 'occ_instance', source: 'occ',
+      repo, fact_id: `instance-${instance_id}`, payload: { instance_id, target_ref: `refs/heads/feat/${instance_id}`,
+        created_at: ts(0), reviews: instance_id === 'root' ? [review(1, 10, 'top')] : [] } }));
+    facts.push({ kind: 'occ_run', source: 'occ', fact_id: 'leaf-run', repo, payload: {
+      instance_id: 'leaf', run_id: 'run', created_at: ts(1), slices: { s: { rounds: [
+        { round_id: 'r1', pinned_oid: 'pin', ok: true, ended_at: ts(2) }] } },
+      landed: { landed_oid: 'published', slice_heads: { s: 'published' } } } });
+    const linked = correlateFacts({ repo, facts });
+    const root = linked.instances.get('root'), middle = linked.instances.get('middle'), leaf = linked.instances.get('leaf');
+    for (const [row, parent, oid, at] of [[middle, root, 'top', 7], [leaf, middle, 'mid', 5]]) {
+      row.trace_id = root.trace_id;
+      row.parent_instance_id = parent.instance_id;
+      row.merged_at = ts(at);
+      row.merge = { instance_id: row.instance_id, target_ref: row.target_ref, main_after: oid,
+        fact_id: `merge-${row.instance_id}`, verified_sha: 'published', timing: { child_gate_ms: 11 } };
+      row.merge_fact_id = row.merge.fact_id;
+    }
+    linked.runs.get('run').trace_id = root.trace_id;
+    if (delegated) linked.delegations.push({ delegation_id: 'd', parent: middle, child: leaf, fact_id: 'delegation',
+      generation: 1, state: 'MERGED', merged_oid: 'mid', ended_at: ts(5), frozen_draft_sha: 'published' });
+    const graph = materializeEvidence(linked).find(g => g.nodes.some(n => n.id === 'join_gate:run:pub1'));
+    const find = (kind, instance) => graph.nodes.find(n => n.kind === kind && n.instance_id === instance).id;
+    const path = ['join_gate:run:pub1', find('merge_commit', 'leaf'),
+      ...(delegated ? ['join_gate:delegation:d'] : []), find('merge_commit', 'middle'), find('review_preflight', 'root')];
+    for (let i = 1; i < path.length; i++) assert.ok(graph.edges.some(e =>
+      e.kind === 'reduce_join' && e.from === path[i - 1] && e.to === path[i]), `${path[i - 1]} -> ${path[i]}`);
+    assert.equal(graph.bill.det.child_gate_ms, 22);
+  }
+});
+
+test('authorized root reasoning fills a missing ledger measurement exactly once', () => {
+  const repo = '/repo';
+  const facts = [
+    { kind: 'ledger_turn', source: 'ledger', fact_id: 'exec', repo, ts: ts(2), payload: {
+      event_id: 'exec', provider: 'codex', action: 'turn_complete', policy_id: 'guard:rpc_roles.exec',
+      session_id: 'thread', turn_id: 't', turn_started: true, exit_code: 0, metrics: { input_tokens: 13, output_tokens: 7 } } },
+    { kind: 'codex_session_meta', source: 'rollout', fact_id: 'session', payload: { session_id: 'thread', cwd: repo } },
+    { kind: 'codex_turn_span', source: 'rollout', fact_id: 'span', payload: {
+      session_id: 'thread', turn_id: 't', started_at: ts(1), ended_at: ts(2), reasoning_tokens: 3, child_turns: [] } },
+  ];
+  for (const [value, expected] of [[undefined, 3], [0, 0], [2, 2]]) {
+    const input = structuredClone(facts);
+    if (value != null) input[0].payload.metrics.reasoning_tokens = value;
+    const graph = materializeEvidence(correlateFacts({ repo, facts: input })).find(g => g.nodes.some(n => n.kind === 'exec_infer'));
+    assert.equal(graph.bill.llm.reasoning_tokens, expected);
+    assert.equal(graph.nodes.find(n => n.kind === 'exec_infer').llm_metrics.completeness, 'complete');
+  }
+  const missing = materializeEvidence(correlateFacts({ repo, facts: facts.slice(0, 1) }));
+  assert.equal(missing.flatMap(g => g.nodes).find(n => n.kind === 'exec_infer').llm_metrics.completeness, 'partial');
+});
+
 test('only authenticated merge history contributes reviews and damaged lease indexes grant no turns', async t => {
   const { root, repo, save } = fixture(t);
   const receipt = { instance_id: 'past', target_ref: 'refs/heads/feat/past', verified_sha: 'sha' };

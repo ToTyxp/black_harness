@@ -110,7 +110,8 @@ function callEvidence(p) {
 
 function newIndex() {
   return { meta: null, spans: [], calls: [], open: null, oversized_line: 0, invalid_json: 0,
-    usage: Object.create(null), pendingUsage: {}, startedMs: null };
+    usage: Object.create(null), pendingUsage: {}, startedMs: null,
+    roots: Object.create(null), responses: Object.create(null), baseline: null };
 }
 
 function usageTokens(p) {
@@ -147,6 +148,72 @@ function closeChild(index, span, p) {
   if (duration != null) usage.duration_ms = duration;
 }
 
+// Response records are per request. Token-count events describe a cumulative
+// thread counter and are used only when no response records exist for a turn.
+function rootUsage(index, p, id) {
+  const active = index.open;
+  const turn = id ?? (p.turn_id == null ? active?.turn_id : null);
+  const usage = turn ? (index.roots[turn] ??= {}) : null;
+  if (p.type === 'token_usage_record') {
+    if (!usage) return;
+    const value = count(usageTokens(p).reasoning_tokens);
+    const response = p.response_id ?? p.usage?.response_id ?? p.token_usage?.response_id;
+    if (typeof response === 'string' && response) {
+      const previous = index.responses[response];
+      if (previous) {
+        if (previous.turn !== turn || previous.value !== value) {
+          usage.invalid = true;
+          index.roots[previous.turn].invalid = true;
+        }
+        return;
+      }
+      index.responses[response] = { turn, value };
+    }
+    if (value == null) return;
+    const sum = (usage.explicit ?? 0) + value;
+    if (count(sum) == null) usage.invalid = true;
+    else usage.explicit = sum;
+    if (!id) usage.provisional = true;
+    return;
+  }
+  const info = p.info ?? p;
+  const total = info.total_token_usage ?? info.total_usage ?? (p.type === 'token_usage' ? info.token_usage : null);
+  if (!object(total)) return;
+  const current = count(usageTokens(total).reasoning_tokens);
+  const size = count(total.total_tokens);
+  const previous = index.baseline;
+  if (current == null) { index.baseline = null; return; }
+  index.baseline = { current, size };
+  if (!usage || !active || active.turn_id !== turn) return;
+  usage.hasTotal = true;
+  let delta;
+  if (previous) {
+    if (current === previous.current && size === previous.size) return;
+    if (current < previous.current || (size != null && previous.size != null && size < previous.size)) {
+      usage.discontinuous = true;
+      return;
+    }
+    delta = current - previous.current;
+  } else {
+    const last = info.last_token_usage;
+    // A resumed thread may start with an arbitrary cumulative total.
+    if (!object(last) || size == null || size !== count(last.total_tokens) ||
+        current !== count(usageTokens(last).reasoning_tokens)) {
+      usage.discontinuous = true;
+      return;
+    }
+    delta = current;
+  }
+  usage.delta = (usage.delta ?? 0) + delta;
+}
+
+function rootReasoning(index, span) {
+  const usage = index.roots[span.turn_id];
+  if (!usage || usage.invalid || span.ambiguous || index.meta.parent_thread_id) return null;
+  if (usage.explicit != null) return usage.provisional && span.end_ordinal == null ? null : usage.explicit;
+  return !usage.discontinuous && span.end_ordinal != null ? count(usage.delta) ?? null : null;
+}
+
 function indexLine(index, { value: row, ordinal, error }) {
   if (error) index[error]++;
   if (ordinal === 1) index.meta = sessionMeta(row);
@@ -155,7 +222,8 @@ function indexLine(index, { value: row, ordinal, error }) {
     index.meta = null;
     return;
   }
-  const p = event(row);
+  const p = event(row) ?? (['token_usage_record', 'token_usage'].includes(row?.type) && object(row.payload)
+    ? { ...row.payload, type: row.type } : null);
   if (!p) return;
   const id = detailId(p.turn_id);
   if (p.type === 'task_started') {
@@ -173,6 +241,10 @@ function indexLine(index, { value: row, ordinal, error }) {
     return;
   }
   const active = index.open;
+  if (!index.meta.parent_thread_id && ['token_usage_record', 'token_count', 'token_usage'].includes(p.type)) {
+    rootUsage(index, p, id);
+    return;
+  }
   if (active && id && active.turn_id !== id) active.ambiguous = true;
   if (p.type === 'token_usage_record' && index.meta.parent_thread_id) {
     childUsage(index, p, id);
@@ -183,6 +255,7 @@ function indexLine(index, { value: row, ordinal, error }) {
       active.end_ordinal = ordinal;
       active.ended_at = stamp(row.timestamp);
       if (index.meta.parent_thread_id) closeChild(index, active, p);
+      else if (!index.roots[active.turn_id]?.hasTotal) index.baseline = null;
     }
     index.open = null;
     return;
@@ -274,7 +347,7 @@ export async function indexCodexRollouts(caches = createTraceCaches()) {
     facts.push(fact('codex_session_meta', id, { ...meta, oversized_line, invalid_json }, meta.created_at));
     for (const span of uniqueSpans(file.index).values()) {
       if (span) facts.push(fact('codex_turn_span', id + ':' + span.turn_id,
-        { ...span, child_turns: links.get(span) ?? [] }, span.started_at));
+        { ...span, reasoning_tokens: rootReasoning(file.index, span), child_turns: links.get(span) ?? [] }, span.started_at));
     }
   }
   return facts;
@@ -532,6 +605,34 @@ function receipt(row, tool) {
     if (!identifier(data[key])) return null;
     result[key] = data[key];
   }
+  // Ticket and review fields belong to their respective receipt types.
+  if (tool === 'bbx_wait' || tool === 'bbx_review') {
+    const wait = tool === 'bbx_wait';
+    for (const key of wait ? ['lease_id', 'slice_id'] : ['verdict']) {
+      if (data?.[key] == null) continue;
+      if (!identifier(data[key])) return null;
+      result[key] = data[key];
+    }
+    for (const key of wait ? ['generation'] : ['round', 'contract_version']) {
+      if (data?.[key] == null) continue;
+      if (!positiveCount(data[key])) return null;
+      result[key] = data[key];
+    }
+    const flag = wait ? 'timed_out' : 'gate_only_refresh';
+    if (data?.[flag] != null) {
+      if (typeof data[flag] !== 'boolean') return null;
+      result[flag] = data[flag];
+    }
+    if (wait && data?.pending != null) {
+      if (!Array.isArray(data.pending) || !data.pending.every(v => Boolean(identifier(v)))) return null;
+      result.pending = data.pending;
+    }
+    if (!wait && data?.reviewed_sha != null) {
+      const isOid = value => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+      if (!isOid(data.reviewed_sha)) return null;
+      result.reviewed_sha = data.reviewed_sha;
+    }
+  }
   // Branch configuration returns the snapshot directly, without a preflight ID.
   if (tool === 'bbx_branch' && data) {
     if (Object.hasOwn(data, 'ok') && data.ok !== true) return null;
@@ -569,8 +670,13 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   const locked = auth?.kind === 'locked' && auth.lock.repo === repo;
   const anchored = anchoredHint === true || [...stepRepos.values()].includes(repo) || [...receipts.values()].includes(true);
   if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
-  const steps = new Map(), calls = new Map();
+  const steps = new Map(), calls = new Map(), boundaries = new Set();
   let previous = null, complete = true;
+  function reject(index) {
+    complete = false;
+    boundaries.add(index);
+    steps.set(index, null);
+  }
   const cursor = new JsonlTailCursor();
   await cursor.scan(transcript(conv_id), ({ value: row, error }) => {
     if (error) complete = false;
@@ -586,29 +692,37 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       if (owner !== repo) complete = false;
       const parsed = tools(row);
       if (!parsed || parsed.bbx.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) {
-        complete = false;
-        steps.set(step_index, null);
+        reject(step_index);
         return;
       }
       const { items, bbx } = parsed;
       const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
         ...tokens(row.token_usage ?? row), tools: items };
       if (bbx.length === 1) Object.assign(step, bbx[0]);
+      if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
       steps.set(step_index, step);
-      for (const item of bbx) {
-        if (item.call_id) calls.set(item.call_id, calls.has(item.call_id) ? null : step);
+      for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
+        const binding = { step, item };
+        if (item.call_id) {
+          const other = calls.get(item.call_id);
+          if (calls.has(item.call_id)) {
+            if (other?.step.bbx_calls) reject(other.step.step_index);
+            if (step.bbx_calls) reject(step_index);
+            calls.set(item.call_id, null);
+          } else calls.set(item.call_id, binding);
+        } else if (step.bbx_calls) reject(step_index);
+        if (list(row.tool_calls).length === 1 && bbx.length === 1) previous = binding;
       }
-      if (list(row.tool_calls).length === 1 && bbx.length === 1) previous = step;
       return;
     }
     if (row?.type === 'GENERIC') {
-      const step = row.tool_call_id != null ? calls.get(row.tool_call_id) : previous;
-      if (step && step.tool_name) {
-        const fields = receipt(row, step.tool_name);
-        if (!fields || Object.keys(fields).some(k => step[k] != null && step[k] !== fields[k])) {
-          complete = false;
-          steps.set(step.step_index, null);
-        } else Object.assign(step, fields);
+      const binding = row.tool_call_id != null ? calls.get(row.tool_call_id) : previous;
+      if (binding?.item.tool_name) {
+        const { step, item } = binding;
+        const fields = receipt(row, item.tool_name);
+        if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
+          reject(step.step_index);
+        } else Object.assign(item, fields);
       }
     }
     previous = null;
@@ -616,6 +730,16 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   const facts = [];
   for (const step of steps.values()) {
     if (!step) continue;
+    if (step.bbx_calls) {
+      const group = step.bbx_calls, first = group[0];
+      const sameTarget = (first.instance_id || first.run_id) && group.every(call =>
+        (call.repo ?? repo) === (first.repo ?? repo) && call.instance_id === first.instance_id &&
+        call.run_id === first.run_id && receiptMatch(call, receipts, localIds) === true);
+      const ids = group.map(call => call.preflight_event_id).filter(Boolean);
+      if (!sameTarget || new Set(ids).size !== ids.length) { reject(step.step_index); continue; }
+      facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
+      continue;
+    }
     const match = receiptMatch(step, receipts, localIds);
     // Stop meters the workspace even when the tool queried another repository.
     // A missing target needs an independently matched receipt for this exact call.
@@ -627,7 +751,9 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   }
   const single_repo = singleRepo === true && complete && steps.size > 0 &&
     [...stepRepos.values()].every(owner => owner === repo);
-  return [fact('agy_header', conv_id, { ...auth, single_repo }, header.ts, repo), ...facts];
+  const boundary_steps = [...boundaries].sort((a, b) => a - b);
+  return [fact('agy_header', conv_id, { ...auth, single_repo,
+    ...(boundary_steps.length ? { boundary_steps } : {}) }, header.ts, repo), ...facts];
 }
 
 export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTraceCaches()) {
@@ -640,12 +766,13 @@ export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTrac
   const stats = await cursor.scan(transcript(conv_id), ({ value: row }) => {
     if (!object(row) || !identifier(row.type)) return;
     const ts = stamp(row.created_at), step_index = count(row.step_index) ?? null;
-    if (!authGrant.full) {
+    if (authGrant.boundarySteps?.has(step_index)) return;
+    if (!authGrant.full || authGrant.boundarySteps?.size) {
       if (row.type !== 'PLANNER_RESPONSE' || step_index == null || !authGrant.allowedSteps.has(step_index)) return;
       if (seen.has(step_index)) throw invalid();
       seen.add(step_index);
       const bbx = tools(row)?.bbx;
-      if (bbx?.length === 1) add({ kind: row.type, ts, step_index, summary: bbx[0].tool_name });
+      if (bbx?.length) for (const call of bbx) add({ kind: row.type, ts, step_index, summary: call.tool_name });
       return;
     }
     const summary = isLock(row) ? '队长会话绑定' : goalSummary(row.content);

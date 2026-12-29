@@ -1479,6 +1479,39 @@ test('shared AGY wait detail returns only the local deduplicated OCC call summar
   assert.equal(JSON.stringify(detail).includes('PRIVATE_WAIT_'), false);
 });
 
+import { indexCodexRollouts as indexedRootUsage } from '../traces.mjs';
+
+test('native root usage deduplicates responses and distinguishes zero from unbaselined totals', async t => {
+  const f = fixture(t);
+  const path = rollout(f, 'thread', [['t1', 'one']]);
+  const meta = JSON.parse((await fs.readFile(path, 'utf8')).split('\n')[0]);
+  const rows = [meta];
+  function event(type, turn_id, fields = {}) {
+    rows.push({ type: 'event_msg', timestamp: f.ts, payload: { type, turn_id, ...fields } });
+  }
+  function total(turn, total_tokens, reasoning_output_tokens) {
+    event('token_count', turn, { info: { total_token_usage: { total_tokens, reasoning_output_tokens } } });
+  }
+  event('task_started', 't1');
+  total('t1', 100, 40);
+  event('task_complete', 't1');
+  event('task_started', 't2');
+  total('t2', 110, 43);
+  total('t2', 110, 43);
+  event('task_complete', 't2');
+  event('task_started', 't3');
+  for (const response_id of ['one', 'one', 'two']) event('token_usage_record', 't3',
+    { response_id, usage: { reasoning_output_tokens: 4 } });
+  event('task_complete', 't3');
+  event('task_started', 't4');
+  event('token_usage_record', 't4', { response_id: 'zero', usage: { reasoning_output_tokens: 0 } });
+  event('task_complete', 't4');
+  await fs.writeFile(path, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+  const facts = await indexedRootUsage();
+  const turns = facts.filter(fact => fact.kind === 'codex_turn_span' && fact.payload.session_id === 'thread');
+  assert.deepEqual(turns.map(fact => fact.payload.reasoning_tokens), [null, 3, 8, 0]);
+});
+
 test('rollout lookup reuses verified paths but reads fresh content and invalidates missing files', async t => {
   const f = fixture(t);
   const { repo, event, journal, save } = f;

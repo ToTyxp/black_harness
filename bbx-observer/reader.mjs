@@ -260,13 +260,13 @@ async function build(repo, now, options = {}) {
     orphan_facts: linked.orphan_facts, corrupt, timing_ms };
   mark('reduce');
   timing_ms.total = last - start;
-  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy, checkout };
+  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy, checkout, rollouts };
 }
 
 // Keep source evidence local to the verifier. It is never part of the HTTP snapshot.
 export async function readTraceReplay(repo, now, options) {
-  const { snapshot, occ, local, linked } = await build(repo, now, options);
-  return { snapshot, facts: [...occ.facts, ...local], linked };
+  const { snapshot, occ, local, linked, rollouts } = await build(repo, now, options);
+  return { snapshot, facts: [...occ.facts, ...local], linked, rollouts };
 }
 
 export async function readTraceSnapshot(repo, now = Date.now(), options = {}) {
@@ -719,10 +719,14 @@ export async function readDetail(repo, key) {
   const grant = linked.grants.agy.get(id);
   if (!grant) throw invalid();
   const header = state.agy.find(f => f.kind === 'agy_header' && f.payload.conv_id === id);
-  const allowedSteps = new Set(state.agy.filter(f => f.kind === 'agy_step_meta' && f.payload.conv_id === id &&
+  const metadata = state.agy.filter(f => f.kind === 'agy_step_meta' && f.payload.conv_id === id);
+  const boundarySteps = new Set(header?.payload.boundary_steps ?? []);
+  for (const f of metadata) if (f.payload.boundary) boundarySteps.add(f.payload.step_index);
+  for (const step of linked.steps) if (step.conv_id === id && step.boundary) boundarySteps.add(step.step_index);
+  const allowedSteps = new Set(metadata.filter(f => !f.payload.boundary && !boundarySteps.has(f.payload.step_index) &&
     grant.allowedSteps.has(f.payload.step_index)).map(f => f.payload.step_index));
-  const full = Boolean(grant.full && header?.payload.single_repo === true);
-  const detail = await sliceAgyTrajectory(id, { allowedSteps, full }, cache);
+  const full = Boolean(!boundarySteps.size && grant.full && header?.payload.single_repo === true);
+  const detail = await sliceAgyTrajectory(id, { allowedSteps, full, boundarySteps }, cache);
   if (version !== await transcriptVersion(id)) throw new QueryError('TRACE_UNAVAILABLE');
   return detail;
 }
