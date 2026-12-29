@@ -1,7 +1,7 @@
 """Contracts for parallel unittest scheduling and the Node test gate."""
 
 from collections import Counter
-from contextlib import redirect_stdout, suppress
+from contextlib import contextmanager, redirect_stdout, suppress
 from io import StringIO
 import os
 from pathlib import Path
@@ -310,6 +310,39 @@ class Crash(unittest.TestCase):
         self.assertIn("OK", detail)
         self.assertIn(f"Sandbox cleanup failed for {task}: OSError: reap denied", summary)
         self.assertTrue(summary.endswith("0/1 test tasks passed\n"))
+        self.assertFalse(list(self.root.glob("task-*")))
+
+    def test_scratch_exit_failure_preserves_results_and_summary(self):
+        self.write_module("failure", _case("Broken", 0, "self.fail('original failure')"))
+        broken = "tests.sample.test_failure.Broken"
+        passing = "tests.sample.test_c.Tiny"
+        remaining = "tests.sample.test_b.Medium"
+        scratch_directory = runner.scratch_directory
+
+        @contextmanager
+        def fail_on_exit(**kwargs):
+            with scratch_directory(**kwargs) as directory:
+                yield directory
+            if scratch.call_count <= 2:
+                raise PermissionError("directory removal denied")
+
+        with (patch.object(runner, "ROOT", self.root),
+              patch.object(runner, "scratch_directory", side_effect=fail_on_exit) as scratch,
+              redirect_stdout(StringIO()) as stream):
+            status = runner._run_tasks([passing, broken, remaining], self.root, {}, "class", 1)
+        output = stream.getvalue()
+        self.assertEqual(status, 1, output)
+        self.assertEqual(scratch.call_count, 3)
+        detail, summary = output.split("=== FAILED SUMMARY (2 failed) ===")
+        self.assertIn("OK", detail)
+        self.assertIn("AssertionError: original failure", detail)
+        self.assertIn(f"PASS {remaining} (", detail)
+        for task in (passing, broken):
+            diagnostic = f"Scratch directory cleanup failed for {task}: PermissionError: directory removal denied"
+            self.assertIn(diagnostic, detail)
+            line, = [line for line in summary.splitlines() if line.startswith(f"FAIL {task} (")]
+            self.assertIn(diagnostic if task == passing else "FAIL: test_example", line)
+        self.assertTrue(summary.endswith("1/3 test tasks passed\n"))
         self.assertFalse(list(self.root.glob("task-*")))
 
     def test_hard_timeout_kills_the_task_group(self):

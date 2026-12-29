@@ -111,7 +111,8 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self._use_local_snapshot()
         source = REPO_ROOT / "boxes/conductor"
         assets = {p.relative_to(source) for p in source.rglob("*")
-                  if p.is_file() and p.name not in {".DS_Store", ".gitkeep"} and "__pycache__" not in p.parts}
+                  if p.is_file() and not p.name.startswith("._")
+                  and p.name not in {".DS_Store", ".gitkeep"} and "__pycache__" not in p.parts}
         self.assertIn(Path("agents/bbx-scout.md"), assets)
         self.assertIn(Path("plugin.json"), assets)
         required = [Path("bbx-conductor") / name for name in sorted(assets)]

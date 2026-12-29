@@ -158,48 +158,62 @@ def _prioritize(tasks, modules, tiers, parser):
     tasks.sort(key=lambda task: ranks.get(task, len(tiers)))
 
 
+def _with_cleanup_failure(code, detail, diagnostic):
+    # Keep the original test diagnostic first when both operations fail.
+    if code:
+        return code, f"{detail}\n{diagnostic}"
+    return 1, diagnostic + detail
+
+
 def _run(target, suite_scratch, extra_env):
     start = perf_counter()
-    with scratch_directory(prefix="task-", parent=suite_scratch) as task_scratch:
-        env = {**sandbox_env(task_scratch), **extra_env}
-        # A detached child retaining stdout must never delay detection of the test's exit.
-        with tempfile.TemporaryFile(dir=task_scratch) as output:
-            diagnostic = ""
-            cleanup_error = ""
+    result = None
+    try:
+        with scratch_directory(prefix="task-", parent=suite_scratch) as task_scratch:
+            result = _run_in_scratch(target, task_scratch, extra_env)
+    except Exception as exc:
+        if result is None:
+            raise
+        diagnostic = f"Scratch directory cleanup failed for {target}: {type(exc).__name__}: {exc}\n"
+        result = _with_cleanup_failure(*result, diagnostic)
+    return *result, perf_counter() - start
+
+
+def _run_in_scratch(target, task_scratch, extra_env):
+    env = {**sandbox_env(task_scratch), **extra_env}
+    # A detached child retaining stdout must never delay detection of the test's exit.
+    with tempfile.TemporaryFile(dir=task_scratch) as output:
+        diagnostic = ""
+        cleanup_error = ""
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-B", "-m", "unittest", target], cwd=ROOT,
+                stdout=output, stderr=subprocess.STDOUT, env=env, start_new_session=True,
+            )
             try:
-                process = subprocess.Popen(
-                    [sys.executable, "-B", "-m", "unittest", target], cwd=ROOT,
-                    stdout=output, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-                )
-                try:
-                    code = process.wait(timeout=_TASK_TIMEOUT_SEC)
-                except subprocess.TimeoutExpired:
-                    code = -signal.SIGKILL
-                    diagnostic = f"Timeout after {_TASK_TIMEOUT_SEC}s: {target}\n"
-                finally:
-                    # macOS can report EPERM for a group containing only zombies.
-                    with suppress(ProcessLookupError, PermissionError):
-                        os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                code = process.wait(timeout=_TASK_TIMEOUT_SEC)
+            except subprocess.TimeoutExpired:
+                code = -signal.SIGKILL
+                diagnostic = f"Timeout after {_TASK_TIMEOUT_SEC}s: {target}\n"
             finally:
-                # Pool daemons and fake AppServers each register a separate session
-                # outside the unittest process group. Reap both before removing scratch.
-                try:
-                    reap_sandbox(task_scratch)
-                except Exception as exc:
-                    cleanup_error = f"Sandbox cleanup failed for {target}: {type(exc).__name__}: {exc}\n"
-            output.seek(0)
-            if code < 0 and not diagnostic:
-                diagnostic = f"Test task terminated by signal {-code}\n"
-            detail = diagnostic + output.read().decode(errors="replace")
-            if cleanup_error:
-                # Keep the original test diagnostic first when both operations fail.
-                if code:
-                    detail = f"{detail}\n{cleanup_error}"
-                else:
-                    code = 1
-                    detail = cleanup_error + detail
-    return code, detail, perf_counter() - start
+                # macOS can report EPERM for a group containing only zombies.
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        finally:
+            # Pool daemons and fake AppServers each register a separate session
+            # outside the unittest process group. Reap both before removing scratch.
+            try:
+                reap_sandbox(task_scratch)
+            except Exception as exc:
+                cleanup_error = f"Sandbox cleanup failed for {target}: {type(exc).__name__}: {exc}\n"
+        output.seek(0)
+        if code < 0 and not diagnostic:
+            diagnostic = f"Test task terminated by signal {-code}\n"
+        detail = diagnostic + output.read().decode(errors="replace")
+        if cleanup_error:
+            return _with_cleanup_failure(code, detail, cleanup_error)
+        return code, detail
 
 
 def _failure_line(output):
