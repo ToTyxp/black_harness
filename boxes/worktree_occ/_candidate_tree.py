@@ -79,7 +79,7 @@ def _tree(repo, base, edits, scope, seed):
         if len(data) > MAX_BLOB_BYTES:
             raise ValueError(f"Git blob exceeds {BLOB_LIMIT}: {path}")
     try:
-        check_python_syntax_batch({e.path: updated[e.path][1] for e in edits if e.op in ("create", "edit")})
+        check_python_syntax_batch({e.path: updated[e.path][1] for e in edits if e.op in ("create", "replace", "edit")})
     except (SyntaxError, ValueError, OverflowError) as exc:
         raise BbxError("audit", "INVALID_EDITS", str(exc)) from exc
     with temporary_index(repo, seed) as env:
@@ -192,7 +192,12 @@ def exporter(item, attempt):
 
 
 def edits_changed(frozen, current):
-    return frozen.get("edits") != current.get("edits")
+    if "edits" not in frozen or "edits" not in current:
+        return ("edits" in frozen) != ("edits" in current)
+    try:
+        return parse_batch_edits(frozen["edits"]) != parse_batch_edits(current["edits"])
+    except ValueError as exc:
+        raise BbxError("audit", "CANDIDATE_REBUILD_REQUIRED", str(exc)) from exc
 
 
 def owner(item, attempt, *, run=None):

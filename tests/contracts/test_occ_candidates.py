@@ -83,6 +83,19 @@ class OccCandidateExam(OccTestBase):
         self.assertTrue((child / "src/tool").stat().st_mode & 0o100)
         self.assertEqual((child / "src/lines").read_bytes(), b"same\r\nchanged\r\ntail\r\n")
 
+    def test_invalid_python_replacement_is_rejected_before_export(self):
+        path = "src/__init__.py"
+        (self.repo / path).write_bytes(b"")
+        commit_paths(self.repo, "Empty package initializer", path)
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        engine.update_spec(self.repo, "batch", "one", patch={
+            "edits": [dict(op="replace", path=path, new="def broken\n")]})
+        result = engine.run_slice(self.repo, "batch", "one")
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result["reason"], "INVALID_EDITS")
+        self.assertNotIn("pinned_oid", result)
+
     def test_batch_and_update_reject_invalid_or_protected_endpoints(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         self.init(engine, "one")
@@ -225,6 +238,64 @@ class OccCandidateExam(OccTestBase):
                     engine.recast_slice(self.repo, name, "one")
                     self.assertEqual((child / dest).read_text(), "before")
                 worker.assert_called_once()
+
+    def test_five_field_inline_candidate_survives_verifier_update_and_batch_replay(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        edit = dict(op="create", path="src/one", new="one\n")
+        five_fields = dict(edit, old=None, from_path=None)
+        args = dict(branch="delivery", run_id="batch", slices=[dict(
+            slice_id="one", intent="Create one", verify_cmd="test -f base.txt",
+            scope=dict(allowed=["src/**"]), edits=[edit])])
+        engine.batch_init(self.repo, **args)
+        first = engine.run_slice(self.repo, "batch", "one")
+        self.assertTrue(first["ok"], first)
+        run = self.repo_state.run("batch")
+        item = run["slices"]["one"]
+        for value in (run["manifest"]["one"], item["spec"], item["rounds"][0]["spec"]):
+            self.assertEqual(value["edits"], [five_fields])
+
+        updated = engine.update_spec(self.repo, "batch", "one", patch={"verify_cmd": "test -f src/one"})
+        self.assertEqual(updated["spec"]["edits"], [five_fields])
+        verified = engine.reverify_slice(self.repo, "batch", "one")
+        self.assertTrue(verified["ok"], verified)
+        self.assertEqual(verified["pinned_oid"], first["pinned_oid"])
+        self.assertEqual(verified["candidate_round_id"], first["round_id"])
+        replay = engine.batch_init(self.repo, **args)["run"]
+        self.assertEqual(replay["slices"]["one"]["head_sha"], first["pinned_oid"])
+        self.assertEqual(replay["slices"]["one"]["spec"], updated["spec"])
+
+    def test_inline_replay_and_reuse_ignore_null_lines_but_bind_real_ranges(self):
+        path = "src/lines"
+        (self.repo / path).write_text("same\nsame\n")
+        commit_paths(self.repo, "Repeated lines", path)
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        create = dict(op="create", path="src/one", new="one")
+        line = dict(op="edit", path=path, start_line=1, end_line=1, new="changed")
+        value = dict(slice_id="one", intent="Edit one line", verify_cmd="true",
+                     scope=dict(allowed=["src/**"]), edits=[create, line])
+        args = dict(branch="delivery", run_id="batch", slices=[value])
+        engine.batch_init(self.repo, **args)
+        first = engine.run_slice(self.repo, "batch", "one")
+        self.assertTrue(first["ok"], first)
+        state = self.repo_state
+        run = state.run("batch")
+        original = run["slices"]["one"]["rounds"][0]
+        for frozen in (run["manifest"]["one"], original["spec"]):
+            frozen["edits"][0].update(start_line=None, end_line=None)
+        state.save_run(run)
+
+        engine.batch_init(self.repo, **args)
+        verified = engine.reverify_slice(self.repo, "batch", "one")
+        self.assertTrue(verified["ok"], verified)
+        self.assertEqual(verified["pinned_oid"], first["pinned_oid"])
+        changed = [create, dict(line, start_line=2, end_line=2)]
+        with self.assertRaises(BbxError) as conflict:
+            engine.batch_init(self.repo, **dict(args, slices=[dict(value, edits=changed)]))
+        self.assertEqual(conflict.exception.code, "RUN_MANIFEST_CONFLICT")
+        engine.update_spec(self.repo, "batch", "one", patch={"edits": changed})
+        with self.assertRaises(BbxError) as rebuild:
+            engine.reverify_slice(self.repo, "batch", "one")
+        self.assertEqual(rebuild.exception.code, "CANDIDATE_REBUILD_REQUIRED")
 
     def test_updated_inline_edits_require_a_new_candidate(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

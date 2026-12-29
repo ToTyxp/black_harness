@@ -28,9 +28,26 @@ def validate_contract(contract):
     return contract
 
 
+def _inline_edits(raw):
+    """Persist line numbers only for range edits. Worker receipts require explicit nulls."""
+    rows = []
+    for edit in parse_batch_edits(raw):
+        row = asdict(edit)
+        if edit.start_line is None:
+            del row["start_line"], row["end_line"]
+        rows.append(row)
+    return rows
+
+
 def spec_fields(value):
     """Project persisted specs onto fields used by current workers and manifests."""
-    return {key: item for key, item in value.items() if key in SLICE_SPEC_FIELDS}
+    projected = {key: item for key, item in value.items() if key in SLICE_SPEC_FIELDS}
+    if "edits" in projected:
+        try:
+            projected["edits"] = _inline_edits(projected["edits"])
+        except ValueError as exc:
+            raise BbxError("state", "BAD_STATE_RECORD", str(exc)) from exc
+    return projected
 
 
 def _spec_dict(value: SliceSpec):
@@ -79,7 +96,7 @@ def spec(raw):
             parse_context_ref(ref)
         normalized["context_refs"] = list(refs)
         if "edits" in raw:
-            normalized["edits"] = [asdict(edit) for edit in parse_batch_edits(raw["edits"])]
+            normalized["edits"] = _inline_edits(raw["edits"])
         return normalized
     except ValueError as exc:
         raise BbxError("spec", "BAD_SLICE_SPEC", str(exc)) from exc
