@@ -13,6 +13,7 @@ from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_sc
 from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
 from contracts.ports.ledger_contract import FactEventInput
+from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA
 from contracts.ports.worktree_contract import WorktreeOccPort
 from scripts.checks.check_mcp_schemas import check_tool_schemas
 
@@ -22,17 +23,29 @@ class SliceSchemaTests(unittest.TestCase):
         schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in build_mcp_tool_schemas()}
         submit = schemas["bbx_submit"]
         self.assertIn("path:start-end", submit["context_refs"]["description"])
+        worker = WORKER_RECEIPT_SCHEMA["properties"]["edits"]["items"]
+        self.assertFalse(worker["additionalProperties"])
+        self.assertCountEqual(worker["required"], worker["properties"])
+        properties = worker["properties"]
+        self.assertEqual(properties["op"]["enum"], ["create", "replace", "edit", "delete", "rename"])
+        for name in ("start_line", "end_line"):
+            self.assertEqual(properties[name], {"type": ["integer", "null"], "minimum": 1})
         for spec in (submit["slices"]["items"], schemas["bbx_update_spec"]["patch"]):
             edits = spec["properties"]["edits"]
             self.assertEqual((edits["type"], edits["minItems"]), ("array", 1))
             self.assertFalse(edits["items"]["additionalProperties"])
-            self.assertEqual(edits["items"]["properties"]["op"]["enum"], ["create", "edit", "delete", "rename"])
-        spec = {"edits": [{"op": "create", "path": "a", "new": "abc"}], "context_refs": ["b:1-1"]}
+            self.assertEqual(edits["items"]["required"], ["op", "path"])
+            self.assertEqual(edits["items"]["properties"], properties)
+        spec = {"edits": [
+            {"op": "create", "path": "a", "new": "abc"},
+            {"op": "edit", "path": "b", "start_line": 1, "end_line": 1, "new": "line"},
+            {"op": "replace", "path": "c", "new": "full"},
+        ], "context_refs": ["b:1-1"]}
         for command in ("submit", "update-spec"):
             for changes in ({}, {"edits": None}, {"edits": []}, {"context_refs": ["b:4-1"]}):
                 value = spec | changes
                 if command == "submit":
-                    value = [{"slice_id": "s", "scope": {"allowed": ["a"]}, **value}]
+                    value = [{"slice_id": "s", "scope": {"allowed": ["a", "b", "c"]}, **value}]
                     args = dict(repo="/repo", branch="feat/test", request_id="req", slices=value)
                 else:
                     args = dict(repo="/repo", run_id="r", slice_id="s", patch=value)

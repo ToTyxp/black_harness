@@ -11,7 +11,7 @@ from contracts.primitives.batch_edits import (
 
 class BatchTests(TestCase):
     def test_operations_preserve_base_and_opaque_bytes(self):
-        self.assertEqual(VALID_BATCH_EDIT_OPS, ("create", "edit", "delete", "rename"))
+        self.assertEqual(VALID_BATCH_EDIT_OPS, ("create", "replace", "edit", "delete", "rename"))
         edits = parse_batch_edits([
             {"path": "dst", "op": "rename", "from_path": "src"},
             {"path": "empty", "op": "create", "new": ""},
@@ -28,6 +28,91 @@ class BatchTests(TestCase):
         self.assertEqual(base["src"], b"\xff")
         self.assertEqual(base["text"], b"a\r\nz")
 
+    def test_replace_rewrites_existing_text_including_empty_files_verbatim(self):
+        base = {"empty": b"", "text": b"before\r\n", "clear": b"x"}
+        edits = parse_batch_edits([
+            dict(op="replace", path="empty", new="字\n"),
+            dict(op="replace", path="text", new="after"),
+            dict(op="replace", path="clear", new=""),
+        ])
+        self.assertEqual(parse_batch_edits([asdict(item) for item in edits]), edits)
+        self.assertEqual(apply_batch_edits(base, edits),
+                         {"empty": "字\n".encode(), "text": b"after", "clear": b""})
+        self.assertEqual(base, {"empty": b"", "text": b"before\r\n", "clear": b"x"})
+
+    def test_replace_requires_existing_text_and_a_file_delta(self):
+        base = {"empty": b"", "text": b"x", "binary": b"\xff", "nul": b"a\0b"}
+        for path, new in (("missing", "x"), ("empty", ""), ("text", "x"), ("binary", "x"), ("nul", "x")):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                apply_batch_edits(base, (BatchEdit("create", "other", new="ok"), BatchEdit("replace", path, new=new)))
+            self.assertNotIn("other", base)
+
+    def test_replace_reserves_the_whole_path(self):
+        replace = dict(op="replace", path="a", new="all")
+        for other in (replace, dict(op="create", path="a", new="x"), dict(op="delete", path="A"),
+                      dict(op="edit", path="a", old="x", new="y"),
+                      dict(op="edit", path="a", start_line=1, end_line=1, new="y"),
+                      dict(op="rename", path="b", from_path="a"), dict(op="rename", path="a", from_path="b")):
+            for rows in ([replace, other], [other, replace]):
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    parse_batch_edits(rows)
+
+    def test_ranges_and_literal_anchors_share_frozen_character_offsets(self):
+        original = "首\v行\u2028字\r\n重复\n重复\r尾".encode()
+        edits = parse_batch_edits([
+            dict(op="edit", path="a", start_line=3, end_line=3, new="第三"),
+            dict(op="edit", path="a", old="尾", new="末尾"),
+            dict(op="edit", path="a", start_line=1, end_line=2, new="新\r\n尾"),
+        ])
+        self.assertEqual(parse_batch_edits([asdict(item) for item in edits]), edits)
+        for batch in (edits, edits[::-1]):
+            self.assertEqual(apply_batch_edits({"a": original}, batch), {"a": "新\r\n尾\n第三\r末尾".encode()})
+
+    def test_range_preserves_last_terminator_unless_explicit_or_deleted(self):
+        for ending in ("\r\n", "\n", "\r", ""):
+            tail = "next" if ending else ""
+            base = {"a": ("first\nold" + ending + tail).encode()}
+            for new in ("new", "new\n", "new\r", "new\r\n", "", "one\ntwo"):
+                with self.subTest(ending=ending, new=new):
+                    edit = BatchEdit("edit", "a", new=new, start_line=2, end_line=2)
+                    expected = new + ending if new in ("new", "one\ntwo") else new
+                    self.assertEqual(apply_batch_edits(base, (edit,)), {"a": ("first\n" + expected + tail).encode()})
+        delete = BatchEdit("edit", "a", new="", start_line=1, end_line=2)
+        self.assertEqual(apply_batch_edits({"a": b"x\r\n\n"}, (delete,)), {"a": b""})
+
+    def test_range_rejects_invalid_base_overlap_and_unchanged_spans(self):
+        first = BatchEdit("edit", "a", new="changed", start_line=1, end_line=1)
+        for data in (b"", b"\xff", b"x\0"):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                apply_batch_edits({"a": data}, (first,))
+        base = {"a": b"a\r\nb\n"}
+        for other in (
+            BatchEdit("edit", "a", new="x", start_line=2, end_line=3),
+            BatchEdit("edit", "a", new="x", start_line=1, end_line=2),
+            BatchEdit("edit", "a", "\r\n", "\n"),
+            BatchEdit("edit", "a", new="b", start_line=2, end_line=2),
+            BatchEdit("edit", "a", new="b\n", start_line=2, end_line=2),
+        ):
+            for edits in ((first, other), (other, first)):
+                with self.subTest(edits=edits), self.assertRaises(ValueError):
+                    apply_batch_edits(base, edits)
+                self.assertEqual(base, {"a": b"a\r\nb\n"})
+        cancelling = (BatchEdit("edit", "a", "a", ""), BatchEdit("edit", "a", "b", "ab"))
+        with self.assertRaises(ValueError):
+            apply_batch_edits({"a": b"ab"}, (*cancelling, BatchEdit("create", "other", new="x")))
+
+    def test_line_range_requires_exactly_one_complete_edit_anchor(self):
+        row = dict(op="edit", path="a", start_line=1, end_line=2, new="x")
+        for changes in (
+            dict(start_line=None), dict(end_line=None), dict(start_line=0), dict(start_line=-1),
+            dict(start_line=True), dict(end_line=True), dict(start_line=1.0), dict(end_line="2"),
+            dict(start_line=3), dict(old="a"), dict(old=""), dict(path="*.py"), dict(new=None),
+            dict(new="\0"), dict(new="\ud800"), dict(from_path="b"), dict(op="replace"),
+            dict(op="create"), dict(op="delete", new=None), dict(op="rename", new=None, from_path="b"),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                parse_batch_edits([row | changes])
+
     def test_invalid_wire_shapes(self):
         self.assertEqual(parse_batch_edits([], allow_empty=True), ())
         for raw in (None, [], {}, [None], [{"op": "create"}], [{"path": "x"}]):
@@ -35,6 +120,9 @@ class BatchTests(TestCase):
                 parse_batch_edits(raw)
         for row in (
             dict(op="add"), dict(op="create"), dict(op="create", old="", new="x"),
+            dict(op="replace"), dict(op="replace", new=1), dict(op="replace", new="\0"),
+            dict(op="replace", old="a", new="x"), dict(op="replace", new="x", from_path="y"),
+            dict(op="edit", new="x"),
             dict(op="edit", old="", new="x"), dict(op="edit", old="a", new="a"),
             dict(op="edit", old="a"), dict(op="edit", old=1, new="x"),
             dict(op="create", new="\0"), dict(op="create", new=1), dict(op="delete", new=""),

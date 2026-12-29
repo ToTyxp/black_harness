@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
+from io import StringIO
 import re
 
 from .path_rules import fold, is_metadata_path, repo_path
 
-VALID_BATCH_EDIT_OPS = ("create", "edit", "delete", "rename")
+VALID_BATCH_EDIT_OPS = ("create", "replace", "edit", "delete", "rename")
 
 
 def _path(raw: str) -> str:
@@ -26,17 +27,24 @@ class BatchEdit:
     old: str | None = None
     new: str | None = None
     from_path: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
 
     def __post_init__(self) -> None:
         if self.op not in VALID_BATCH_EDIT_OPS:
             raise ValueError("Invalid batch edit operation")
-        _path(self.path)
-        if self.op == "edit":
-            if not isinstance(self.old, str) or not self.old or self.old == self.new:
-                raise ValueError("edit requires a nonempty old anchor and a distinct replacement")
-        elif self.old is not None:
-            raise ValueError("Only edit accepts old")
-        if self.op in ("create", "edit"):
+        if self.start_line is not None or self.end_line is not None:
+            if self.op != "edit" or self.old is not None:
+                raise ValueError("Only edit without old accepts a line range")
+            _check_range(self.path, self.start_line, self.end_line)
+        else:
+            _path(self.path)
+            if self.op == "edit":
+                if not isinstance(self.old, str) or not self.old or self.old == self.new:
+                    raise ValueError("edit requires a nonempty old anchor and a distinct replacement")
+            elif self.old is not None:
+                raise ValueError("Only edit accepts old")
+        if self.op in ("create", "replace", "edit"):
             if not isinstance(self.new, str):
                 raise ValueError(f"{self.op} requires new text")
         elif self.new is not None:
@@ -61,9 +69,17 @@ def batch_edit_item_schema(*, require_all: bool) -> dict:
         "properties": {
             "op": {"type": "string", "enum": list(VALID_BATCH_EDIT_OPS)},
             "path": {"type": "string"},
-            "old": {"type": ["string", "null"], "description": "Unique nonempty base text for edit only."},
-            "new": {"type": ["string", "null"], "description": "Complete create contents or edit replacement."},
+            "old": {
+                "type": ["string", "null"],
+                "description": "For edit, use unique nonempty base text or a one-based inclusive start_line..end_line range.",
+            },
+            "new": {
+                "type": ["string", "null"],
+                "description": "Full text for create (missing file) or replace (existing file), or edit replacement.",
+            },
             "from_path": {"type": ["string", "null"], "description": "Source path for rename only."},
+            "start_line": {"type": ["integer", "null"], "minimum": 1},
+            "end_line": {"type": ["integer", "null"], "minimum": 1},
         },
     }
 
@@ -110,26 +126,65 @@ def parse_batch_edits(raw: object, *, allow_empty: bool = False) -> tuple[BatchE
     return batch
 
 
-def _replace_anchors(data: bytes, edits: list[BatchEdit]) -> bytes:
-    text = data.decode("utf-8")
-    if "\0" in text:
-        raise ValueError("Cannot edit binary data")
-    spans = []
-    for edit in edits:
-        assert edit.old is not None and edit.new is not None
+def _line_offsets(text: str, edits: list[BatchEdit]) -> dict[int, int]:
+    """Index only requested boundaries, counting CRLF, LF and CR as in frozen context."""
+    boundaries = {edit.start_line - 1 for edit in edits if edit.start_line is not None}
+    boundaries.update(edit.end_line for edit in edits if edit.end_line is not None)
+    if not boundaries:
+        return {}
+    offsets = {0: 0}
+    last = max(boundaries)
+    cursor = 0
+    for number, line in enumerate(StringIO(text, newline=""), 1):
+        cursor += len(line)
+        if number in boundaries:
+            offsets[number] = cursor
+        if number == last:
+            return offsets
+    raise ValueError(f"Line range out of bounds in {edits[0].path}")
+
+
+def _edit_span(text: str, offsets: Mapping[int, int], edit: BatchEdit) -> tuple[int, int, str]:
+    """Compile an edit to a half-open character span in the unchanged base."""
+    assert edit.new is not None
+    if edit.op == "replace":
+        return 0, len(text), edit.new
+    if edit.old is not None:
         start = text.find(edit.old)
         if start < 0 or text.find(edit.old, start + 1) >= 0:
             raise ValueError(f"Missing or ambiguous anchor in {edit.path}")
-        spans.append((start, start + len(edit.old), edit.new))
+        return start, start + len(edit.old), edit.new
+    assert edit.start_line is not None and edit.end_line is not None
+    start, end = offsets[edit.start_line - 1], offsets[edit.end_line]
+    replacement = edit.new
+    if replacement and not replacement.endswith(("\r", "\n")):
+        for ending in ("\r\n", "\n", "\r"):
+            if text.endswith(ending, start, end):
+                replacement += ending
+                break
+    return start, end, replacement
+
+
+def _replace_edits(data: bytes, edits: list[BatchEdit]) -> bytes:
+    text = data.decode("utf-8")
+    if "\0" in text:
+        raise ValueError("Cannot edit binary data")
+    offsets = _line_offsets(text, edits)
+    spans = sorted(_edit_span(text, offsets, edit) for edit in edits)
     chunks = []
     cursor = 0
-    for start, end, replacement in sorted(spans):
+    for start, end, replacement in spans:
         if start < cursor:
             raise ValueError("Overlapping batch edit anchors")
+        if text[start:end] == replacement:
+            raise ValueError(f"Unchanged edit in {edits[0].path}")
         chunks.extend((text[cursor:start], replacement))
         cursor = end
     chunks.append(text[cursor:])
-    return "".join(chunks).encode("utf-8")
+    updated = "".join(chunks).encode("utf-8")
+    if updated == data:
+        raise ValueError(f"Empty file delta in {edits[0].path}")
+    return updated
 
 
 def apply_batch_edits(files: Mapping[str, bytes], edits: Sequence[BatchEdit]) -> dict[str, bytes]:
@@ -145,8 +200,8 @@ def apply_batch_edits(files: Mapping[str, bytes], edits: Sequence[BatchEdit]) ->
         if edit.op == "create":
             assert edit.new is not None
             result[path] = edit.new.encode("utf-8")
-        elif edit.op == "edit":
-            result[path] = _replace_anchors(files[path], group)
+        elif edit.op in ("replace", "edit"):
+            result[path] = _replace_edits(files[path], group)
         elif edit.op == "delete":
             del result[path]
         else:
