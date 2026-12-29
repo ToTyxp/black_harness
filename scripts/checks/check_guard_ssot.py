@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from contracts.primitives.json_strict import loads_strict
 from scripts.checks._common import Finding, run_repository_gate
 from scripts.checks.plugin_sources import scan_sources
 
@@ -156,6 +157,168 @@ def _confirmation_findings(file, text, policy):
             yield Finding(file, 1, f"missing {level} commands: {sorted(missing)}", _POLICY_FIX)
 
 
+_AGENT_FLAGS = {"mainAgent", "subagent", "hidden", "excludeDefaultComponents"}
+_AGENT_REQUIRED = {"name", "description", "mainAgent", "subagent", "tools"}
+_AGENT_KEYS = _AGENT_REQUIRED | _AGENT_FLAGS | {"model", "mcpServers"}
+_AGENT_TOOLS = {
+    "read_file", "edit_file", "write_file", "run_command", "manage_task", "send_message",
+    "invoke_subagent", "manage_subagents",
+}
+
+
+def _agent_fields(source):
+    # Conductor uses one mapping entry per line and inline YAML collections only.
+    lines = source.splitlines()
+    if not lines or lines[0] != "---":
+        raise ValueError("missing opening frontmatter delimiter")
+    fields = {}
+    for number, line in enumerate(lines[1:], 2):
+        if line == "---":
+            break
+        match = re.fullmatch(r"([A-Za-z]+): +(.+)", line)
+        if not match or match[1] not in _AGENT_KEYS:
+            raise ValueError(f"unsupported frontmatter entry on line {number}: {line!r}")
+        key, value = match[1], match[2].strip()
+        if key in fields:
+            raise ValueError(f"duplicate frontmatter key {key} on line {number}")
+        if key in _AGENT_FLAGS and value not in ("true", "false"):
+            raise ValueError(f"{key} must be a boolean on line {number}")
+        fields[key] = value
+    else:
+        raise ValueError("missing closing frontmatter delimiter")
+    if missing := _AGENT_REQUIRED - fields.keys():
+        raise ValueError(f"missing agent fields {sorted(missing)}")
+    return fields
+
+
+def _check_agent(path):
+    fields = _agent_fields(path.read_text(encoding="utf-8"))
+    if fields["name"] != path.stem or not re.fullmatch(r"[a-z][a-z0-9-]*", path.stem):
+        raise ValueError("agent name must match its filename")
+    description = fields["description"]
+    if (not re.fullmatch(r"[^\W\d_].*", description) or ": " in description
+            or description.lower() in {"true", "false", "null", "yes", "no", "on", "off"}):
+        raise ValueError("description must be a nonempty plain string")
+    if "model" in fields and (path.stem == "bbx-relay" or fields["model"] not in {"flash", "pro", "inherit"}):
+        raise ValueError(f"invalid model for {path.stem}")
+    tools = fields["tools"]
+    if not re.fullmatch(r"\[ *[a-z_]+(?: *, *[a-z_]+)* *\]", tools):
+        raise ValueError("tools must be a nonempty inline list")
+    names = [item.strip() for item in tools[1:-1].split(",")]
+    if len(set(names)) != len(names) or set(names) - _AGENT_TOOLS:
+        raise ValueError(f"unknown or duplicate tools in {tools}")
+    # Agents either inherit runtime MCP or explicitly disable it with the sentinel.
+    if "mcpServers" in fields and not re.fullmatch(
+        r"\[ *\{ *name: +none *, *disabled: +true *\} *\]", fields["mcpServers"]
+    ):
+        raise ValueError("mcpServers must be [{name: none, disabled: true}] when specified")
+
+
+def _require_keys(value, keys, label):
+    if not isinstance(value, dict) or value.keys() != keys:
+        raise ValueError(f"{label} must contain exactly {sorted(keys)}, got {value!r}")
+
+
+def _nonempty_list(value, label):
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{label} must be a nonempty list")
+    return value
+
+
+def _require_text(value, label):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a nonempty string")
+
+
+def _check_plugin(value, name):
+    keys = {"name", "displayName", "version", "description"}
+    extra = {"suggestedPrompts"} if name == "bbx-conductor" else set()
+    _require_keys(value, keys | extra, name)
+    for key in sorted(keys):
+        _require_text(value[key], key)
+    if value["name"] != name or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value["version"]):
+        raise ValueError(f"expected name {name} and numeric major.minor.patch version")
+    if extra:
+        for prompt in _nonempty_list(value["suggestedPrompts"], "suggestedPrompts"):
+            _require_text(prompt, "suggestedPrompts item")
+
+
+def _check_command(command):
+    _require_keys(command, {"type", "command", "timeout"}, "hook command")
+    if command["type"] != "command":
+        raise ValueError("hook type must be command")
+    _require_text(command["command"], "command")
+    if type(command["timeout"]) is not int or command["timeout"] <= 0:
+        raise ValueError("hook timeout must be a positive integer")
+
+
+def _check_hooks(value):
+    _require_keys(value, {"bbx-runtime-lifecycle"}, "RUNTIME_HOOKS_JSON")
+    events = value["bbx-runtime-lifecycle"]
+    _require_keys(events, {"PreToolUse", "PostToolUse", "Stop"}, "hook events")
+    for event, entries in events.items():
+        for entry in _nonempty_list(entries, event):
+            if event == "Stop":
+                _check_command(entry)
+                continue
+            _require_keys(entry, {"matcher", "hooks"}, event)
+            _require_text(entry["matcher"], "matcher")
+            for command in _nonempty_list(entry["hooks"], "hooks"):
+                _check_command(command)
+
+
+def _assignment(tree, name):
+    matches = [node.value for node in tree.body if isinstance(node, ast.Assign)
+               for target in node.targets if isinstance(target, ast.Name) and target.id == name]
+    if len(matches) != 1:
+        raise ValueError(f"expected one assignment to {name}")
+    return matches[0]
+
+
+def _manifest_literal(node, timeout):
+    # Read the candidate tree without importing or executing release code.
+    if isinstance(node, ast.Name) and node.id == "HOOK_TIMEOUT_SEC":
+        return timeout
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.List):
+        return [_manifest_literal(item, timeout) for item in node.elts]
+    if isinstance(node, ast.Dict):
+        result = {}
+        for key, value in zip(node.keys, node.values):
+            if not isinstance(key, ast.Constant) or not isinstance(key.value, str) or key.value in result:
+                raise ValueError(f"invalid or duplicate manifest key near line {value.lineno}")
+            result[key.value] = _manifest_literal(value, timeout)
+        return result
+    raise ValueError(f"unsupported manifest expression on line {node.lineno}")
+
+
+def _check_runtime(path):
+    defaults = ast.parse(path.with_name("_defaults.py").read_text(encoding="utf-8"))
+    timeout = ast.literal_eval(_assignment(defaults, "HOOK_TIMEOUT_SEC"))
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    _check_plugin(_manifest_literal(_assignment(tree, "RUNTIME_PLUGIN_JSON"), timeout), "bbx-runtime")
+    _check_hooks(_manifest_literal(_assignment(tree, "RUNTIME_HOOKS_JSON"), timeout))
+
+
+def _check_conductor(path):
+    _check_plugin(loads_strict(path.read_bytes()), "bbx-conductor")
+
+
+def check_plugin_manifests(root: Path) -> list[Finding]:
+    conductor = root / "boxes/conductor"
+    checks = [(conductor / "plugin.json", _check_conductor), (root / "assembly/build_release.py", _check_runtime)]
+    checks.extend((path, _check_agent) for path in sorted((conductor / "agents").glob("*.md")))
+    issues = []
+    for path, check in checks:
+        try:
+            check(path)
+        except (OSError, ValueError, SyntaxError, RecursionError) as exc:
+            issues.append(Finding(path.relative_to(root).as_posix(), getattr(exc, "lineno", None) or 1,
+                                  str(exc), "repair plugin metadata against the conductor and runtime schemas"))
+    return issues
+
+
 def scan_repository(root: Path) -> list[Finding]:
     # The contract also validates the default policy on import.
     try:
@@ -173,6 +336,7 @@ def scan_repository(root: Path) -> list[Finding]:
     except (OSError, ValueError) as exc:
         issues.append(Finding(file, 1, str(exc), _POLICY_FIX))
 
+    issues.extend(check_plugin_manifests(root))
     issues.extend(scan_sources(root, findings))
     return sorted(issues, key=lambda item: (item.file, item.line, item.invariant))
 

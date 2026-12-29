@@ -21,6 +21,8 @@ from contracts.policies.model_policy import get_pool_policy, resolve_role_turn_p
 from contracts.policies.review_policy import get_review_policy
 from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, F3_MAX_PARALLEL_SLOTS
 from contracts.primitives.batch_edits import VALID_BATCH_EDIT_OPS, parse_context_ref
+from contracts.primitives.json_strict import loads_strict
+from scripts.checks.check_guard_ssot import check_plugin_manifests
 from scripts.checks.check_model_policy import check_plan_audit_models
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,13 +36,30 @@ class ConductorTests(unittest.TestCase):
     def _read(self, path):
         return (CONDUCTOR / path).read_text(encoding="utf-8")
 
-    def _json_object(self, pairs):
-        result = {}
-        for key, value in pairs:
-            self.assertNotIn(key, result, f"Duplicate JSON field: {key}")
-            result[key] = value
-        return result
-
+    def test_plugin_manifest_rejections(self):
+        scout, relay = (f"boxes/conductor/agents/bbx-{role}.md" for role in ("scout", "relay"))
+        release = "assembly/build_release.py"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(CONDUCTOR, root / "boxes/conductor")
+            (root / "assembly").mkdir()
+            for file in (release, "assembly/_defaults.py"):
+                shutil.copyfile(ROOT / file, root / file)
+            self.assertEqual(check_plugin_manifests(root), [])
+            for file, old, new in (
+                (scout, "model: flash", "model: unknown"), (scout, "hidden: true", 'hidden: "true"'),
+                (scout, "model: flash", "commandExecutionPolicy: allow"), (scout, "model: flash", "hidden: true"),
+                (scout, "[read_file, send_message]", "read_file"), (scout, "read_file", "unsupported_tool"),
+                (scout, "disabled: true", 'disabled: "true"'), (relay, "hidden: true", "hidden: true\nmodel: pro"),
+                (release, '"Stop":', '"Unknown":'), (release, '"timeout": HOOK_TIMEOUT_SEC', '"timeout": True'),
+                (release, '"bbx-runtime"', '"wrong"'), ("boxes/conductor/plugin.json", '"10.0.0"', 'false'),
+            ):
+                with self.subTest(file=file, change=new):
+                    original = (ROOT / file).read_text(encoding="utf-8")
+                    (root / file).write_text(original.replace(old, new), encoding="utf-8")
+                    errors = check_plugin_manifests(root)
+                    (root / file).write_text(original, encoding="utf-8")
+                    self.assertEqual([error.file for error in errors], [file], errors)
     def test_plan_audit_model_drift_in_each_example(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -77,7 +96,7 @@ class ConductorTests(unittest.TestCase):
             self.assertFalse((CONDUCTOR / name).exists())
         for name in (
             "prompts/CODEX.md", "rules/GEMINI.md", "rules/WORKFLOWS.md", "rules/REPO_HYGIENE.md",
-            "agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md",
+            "agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md", "agents/bbx-relay.md", "agents/bbx-scout.md",
             "skills/bbx-plan-max/SKILL.md", "prompts/CODE_REVIEW_PROMPT.md", "prompts/PLAN_AUDIT_PROMPT.md",
             f"prompts/{REVIEW_SCHEMA}",
         ):
@@ -91,6 +110,23 @@ class ConductorTests(unittest.TestCase):
         for path in CONDUCTOR.rglob("*"):
             if path.is_file():
                 self.assertNotRegex(path.read_text(encoding="utf-8"), retired, str(path))
+
+    def test_agent_isolation(self):
+        for role in ("relay", "scout", "squad-lead", "deputy-lead"):
+            with self.subTest(role=role):
+                header = self._read(f"agents/bbx-{role}.md").split("\n---\n", 1)[0].splitlines()
+                self.assertIn("excludeDefaultComponents: true", header)
+                self.assertIn("mainAgent: " + ("true" if role == "relay" else "false"), header)
+                self.assertIn("subagent: " + ("false" if role == "relay" else "true"), header)
+                if role != "squad-lead":
+                    self.assertIn("hidden: true", header)
+                if role in ("relay", "scout"):
+                    self.assertIn("mcpServers: [{name: none, disabled: true}]", header)
+                else:
+                    self.assertFalse(any(line.startswith("mcpServers:") for line in header))
+                if role == "scout":
+                    self.assertIn("model: flash", header)
+                    self.assertIn("tools: [read_file, send_message]", header)
 
     def test_deputy_delegation_is_single_level(self):
         squad = self._read("agents/bbx-squad-lead.md")
@@ -128,7 +164,7 @@ class ConductorTests(unittest.TestCase):
                         self.assertTrue(options["--request-id"])
                         self.assertIn("--slices", options)
                     if command == "submit" and "--slices" in options:
-                        slices = json.loads(options["--slices"], object_pairs_hook=self._json_object)
+                        slices = loads_strict(options["--slices"])
                         if name == squad_path:
                             squad_examples.append(slices)
                         if any("edits" in item for item in slices):
@@ -289,14 +325,15 @@ class ConductorTests(unittest.TestCase):
             self.assertIn("可共进退", guide)
             self.assertIn("需独立发票或首票即触发下游时逐片提交", guide)
             self.assertIn("审查范围由快照证据决定", guide)
-        self.assertIn("非活动记录默认展示 6 小时", workflows)
-        self.assertIn("凭 `bbx_status` 与未决清单核销", workflows)
-        self.assertIn("`focus` 仅传现场关注点，不改变比较基准", workflows)
+        for anchor in ("非活动记录默认展示 6 小时", "凭 `bbx_status` 与未决清单核销",
+                       "`focus` 仅传现场关注点，不改变比较基准"):
+            self.assertIn(anchor, workflows)
         self.assertIn("`focus` 不触发全审", squad)
 
         self.assertIn(BRANCH_LOCK, squad)
         self.assertIn("最多做 1 次目录或接口签名核对", squad)
-        self.assertIn("只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema", squad)
+        self.assertIn("只按需用 `read_file` 读取 `~/.gemini/antigravity/mcp/bbx-runtime_bbx/<tool>.json` 中 "
+                      "`bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema", squad)
         self.assertIn("薄接线最多 1 轮返工", squad)
         self.assertIn(REVIEW_SCHEMA, squad)
         self.assertRegex(squad, r"base_ref != refs/heads/main.*verified_sha == HEAD.*禁止调用 `bbx_review`")
@@ -305,12 +342,10 @@ class ConductorTests(unittest.TestCase):
         self.assertRegex(squad, rf"最多补派 {budget.window_rounds} 轮 `bbx_submit`[^。\n]*`bbx_wait`[^。\n]*复审")
         self.assertRegex(squad, r"正常交卷要求 `PASS`[^。\n]*`reviewed_sha == verified_sha == HEAD`")
 
-        self.assertIn("trigger: model_decision", workflows)
-        self.assertIn("批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集", workflows)
-        self.assertIn("中途禁止 `merge-main`", workflows)
+        for anchor in ("trigger: model_decision", "批次 `protect`、快照 `protect` 与每片的 `scope.protected` 自动取并集",
+                       "中途禁止 `merge-main`", "已用轮次继续计入", "覆盖未审子支"):
+            self.assertIn(anchor, workflows)
         self.assertRegex(workflows, r"`--out`[^。\n]*禁止写入 `child_wt`")
-        self.assertIn("已用轮次继续计入", workflows)
-        self.assertIn("覆盖未审子支", workflows)
         self.assertNotRegex(workflows + squad, r"trunk_final|incremental|gate_only_skip|git merge-tree")
         self.assertNotRegex(workflows, r"\d+\s*(?:轮|个窗口)")
         self.assertIn("`git merge --no-edit <base>`", squad)
@@ -323,10 +358,8 @@ class ConductorTests(unittest.TestCase):
         self.assertIn("保留终验前 `shrink` 可退租性", squad)
         self.assertIn("严禁在宿主 Shell 裸跑", deputy)
 
-        self.assertIn("--sandbox readonly", skill)
-        self.assertIn("PLAN_AUDIT_PROMPT.md", skill)
-        self.assertIn("本次审阅焦点", skill)
-        self.assertIn("锁定不调整范围", skill)
+        for anchor in ("--sandbox readonly", "PLAN_AUDIT_PROMPT.md", "本次审阅焦点", "锁定不调整范围"):
+            self.assertIn(anchor, skill)
         self.assertIn("按 [GEMINI.md](../../rules/GEMINI.md) 与 [WORKFLOWS.md](../../rules/WORKFLOWS.md) 进入执行", skill)
 
         self.assertNotIn(RUNTIME, gemini)
@@ -407,15 +440,9 @@ class ConductorTests(unittest.TestCase):
                 self.assertRegex(guide, r"每条目标分支只设一名 (?:`bbx_wait`|bbx wait) 吸纳者")
 
     def test_branch_review_schema_is_strict(self):
-        schema = json.loads(self._read(f"prompts/{REVIEW_SCHEMA}"), object_pairs_hook=self._json_object)
-        review_fields = {
-            "verdict": "string",
-            "intent_aligned": "boolean",
-            "problem_summary": "string",
-            "issues": "array",
-            "assumptions": "array",
-            "open_items": "array",
-        }
+        schema = loads_strict(self._read(f"prompts/{REVIEW_SCHEMA}"))
+        review_fields = {"verdict": "string", "intent_aligned": "boolean", "problem_summary": "string",
+                         "issues": "array", "assumptions": "array", "open_items": "array"}
         self.assertEqual(schema["type"], "object")
         self.assertIs(schema["additionalProperties"], False)
         self.assertCountEqual(schema["required"], review_fields)
@@ -449,6 +476,8 @@ class ConductorTests(unittest.TestCase):
             self.assertIn(clause, final)
         self.assertRegex(review, r"`incremental`[^\n]*`prior_reviewed_sha\.\.head_sha`")
         self.assertNotRegex(review, r"git diff [^`\n]*(?:HEAD|base_ref)|\.\.HEAD")
+        for anchor in ("`plan`", "`prior_review`"):
+            self.assertIn(anchor, review)
         self.assertRegex(review, r"`plan`[^\n]*只读打开该一手计划原件[^\n]*锁定目标、功能边界和设计取舍")
         self.assertRegex(review, r"`prior_review`[^\n]*直接只读打开该一手报告[^\n]*上轮 `P0/P1` 阻断项已闭环")
         self.assertRegex(review, r"`multi_agent`[^\n]*最多 3 个盒内子代理（深度 1 层）[^\n]*根审查者")
