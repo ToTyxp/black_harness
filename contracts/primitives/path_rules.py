@@ -105,13 +105,14 @@ def allows_path(path: str, scope: Scope) -> bool:
     return any(_hit(parts, atom) for atom in scope)
 
 
-def _product_too_large(left, right):
+def _check_product(left, right):
     # Only leaves in the same directory require a wildcard product.
     widths = {}
     for atom in left:
         if atom.dirs and atom.leaf and any(c in atom.leaf for c in "*?"):
             widths[atom.dirs] = widths.get(atom.dirs, 0) + 1 + len(atom.leaf)
-    return sum(widths.get(atom.dirs, 0) * (1 + len(atom.leaf or "*")) for atom in right) > 4_000_000
+    if sum(widths.get(atom.dirs, 0) * (1 + len(atom.leaf or "*")) for atom in right) > 4_000_000:
+        raise ValueError("Write scope product too large")
 
 
 def _covered(atom, outer):
@@ -124,8 +125,7 @@ def _covered(atom, outer):
 
 
 def scope_contains(outer: Scope, inner: Scope) -> bool:
-    if _product_too_large(outer, inner):
-        raise ValueError("Write scope product too large")
+    _check_product(outer, inner)
     return all(_covered(atom, outer) for atom in inner)
 
 
@@ -133,29 +133,302 @@ def strict_shrink(inner: Scope, outer: Scope) -> bool:
     return bool(inner) and scope_contains(outer, inner) and not scope_contains(inner, outer)
 
 
-def _common_leaf(a, b):
-    """0-1 BFS. Empty, dot and double dot prefixes cannot terminate a file."""
-    queue = deque([(0, 0, "")])
-    seen = set()
-    while queue:
-        i, j, word = queue.popleft()
-        state = (i, j, word if word in ("", ".", "..") else unicodedata.combining(word[-1]))
-        if state in seen:
+_WILDCARD_REPS = (
+    ("ss", "ß", 0, 0),
+    ("ffi", "ﬃ", 0, 0),
+    ("α\u0313\u0300ι", "ᾂ", 0, 240),
+)
+
+
+@lru_cache(maxsize=1)
+def _non_hangul_table():
+    """Index expanding non-Hangul scalars once for spelling and wildcard search."""
+    entries = {}
+    for codepoint in range(0x110000):
+        if 0xD800 <= codepoint <= 0xDFFF or 0xAC00 <= codepoint <= 0xD7A3:
             continue
-        seen.add(state)
-        x, y = a[i:i+1], b[j:j+1]
-        if not x and not y and word not in ("", ".", ".."):
-            return word
-        if x == "*":
-            queue.appendleft((i + 1, j, word))
-        if y == "*":
-            queue.appendleft((i, j + 1, word))
-        if x and y and (x == y or x in "*?" or y in "*?"):
-            char = x if x not in "*?" else y if y not in "*?" else "a"
-            # A folded filename has canonically ordered combining marks.
-            if word and unicodedata.combining(word[-1]) > unicodedata.combining(char) > 0:
+        char = chr(codepoint)
+        folded = fold(char)
+        if len(folded) <= 1:
+            continue
+        preferred = char == unicodedata.normalize("NFC", folded)
+        prev = entries.get(folded)
+        if prev is None or (not prev[4] and preferred):
+            nfd = unicodedata.normalize("NFD", char)
+            entries[folded] = (folded, char, unicodedata.combining(nfd[0]), unicodedata.combining(nfd[-1]), preferred)
+    clean = tuple(item[:4] for item in entries.values())
+    by_width = {}
+    for folded, char, _, _ in clean:
+        by_width.setdefault(len(folded), {})[folded] = char
+    return clean, tuple(sorted(by_width.items()))
+
+
+def _hangul_syllable(text):
+    if len(text) not in (2, 3):
+        return None
+    lead, vowel = ord(text[0]) - 0x1100, ord(text[1]) - 0x1161
+    if not (0 <= lead < 19 and 0 <= vowel < 21):
+        return None
+    tail = 0 if len(text) == 2 else ord(text[2]) - 0x11A7
+    if len(text) == 3 and not (1 <= tail < 28):
+        return None
+    return chr(0xAC00 + (lead * 21 + vowel) * 28 + tail)
+
+
+def _collapse_stars(pattern):
+    out = []
+    for char in pattern:
+        if char != "*" or not out or out[-1] != "*":
+            out.append(char)
+    return "".join(out)
+
+
+def _step_pattern(pattern, start, text):
+    offsets = {start}
+    n = len(pattern)
+    for char in text:
+        following = set()
+        for idx in offsets:
+            while idx < n and pattern[idx] == "*":
+                following.add(idx)
+                idx += 1
+            if idx < n and (pattern[idx] == "?" or pattern[idx] == char):
+                following.add(idx + 1)
+        if not following:
+            return ()
+        offsets = following
+    return offsets
+
+
+def _add_hangul_units(units, literals, has_q):
+    leads = [ch for ch in literals if 0x1100 <= ord(ch) <= 0x1112]
+    vowels = [ch for ch in literals if 0x1161 <= ord(ch) <= 0x1175]
+    tails = [ch for ch in literals if 0x11A8 <= ord(ch) <= 0x11C2]
+    if not (leads or vowels or tails):
+        return
+    need = 1 if has_q else 2
+    for lead in leads or ("\u1100",):
+        for vowel in vowels or ("\u1161",):
+            base_hits = (lead in literals) + (vowel in literals)
+            if base_hits >= need:
+                folded = lead + vowel
+                units.setdefault(folded, (folded, _hangul_syllable(folded), 1, 0, 0))
+            for tail in tails:
+                if base_hits + 1 >= need:
+                    folded = lead + vowel + tail
+                    units.setdefault(folded, (folded, _hangul_syllable(folded), 1, 0, 0))
+
+
+def _record_unit(units, folded, raw):
+    nfd = unicodedata.normalize("NFD", raw)
+    item = (folded, raw, len(raw), unicodedata.combining(nfd[0]), unicodedata.combining(nfd[-1]))
+    prev = units.get(folded)
+    if prev is None or (item[2], item[1]) < (prev[2], prev[1]):
+        units[folded] = item
+
+
+def _add_reordered_units(units, literals, patterns, raw_leaves, entries):
+    low_marks = [ch for ch in literals if 0 < unicodedata.combining(ch) < 240]
+    if not low_marks:
+        return
+    for folded, char, _s_cc, e_cc in entries:
+        if not e_cc or not any(ch in literals for ch in folded):
+            continue
+        for mark in low_marks:
+            if unicodedata.combining(mark) < e_cc:
+                raw = char + mark
+                reordered = fold(raw)
+                if len(reordered) > 2 and sum(ch in literals for ch in reordered) >= 3:
+                    _record_unit(units, reordered, raw)
+    for raw_leaf in raw_leaves:
+        if not raw_leaf:
+            continue
+        idx = 0
+        while idx < len(raw_leaf):
+            if raw_leaf[idx] in "*?":
+                idx += 1
                 continue
-            queue.append((i + (x != "*"), j + (y != "*"), word + char))
+            end = idx + 1
+            while (end < len(raw_leaf) and raw_leaf[end] not in "*?"
+                   and unicodedata.combining(unicodedata.normalize("NFD", raw_leaf[end])[0]) > 0):
+                end += 1
+            if end - idx >= 2:
+                raw = raw_leaf[idx:end]
+                reordered = fold(raw)
+                if len(reordered) > len(raw):
+                    _record_unit(units, reordered, raw)
+            idx = end
+    by_base = {}
+    for folded, char, _s_cc, e_cc in entries:
+        if e_cc:
+            by_base.setdefault(folded[0], []).append((folded, char))
+    for pattern in patterns:
+        idx = 0
+        while idx < len(pattern):
+            base = pattern[idx]
+            if base in "*?" or base not in by_base:
+                idx += 1
+                continue
+            end = idx + 1
+            while end < len(pattern) and unicodedata.combining(pattern[end]) > 0:
+                end += 1
+            if end - idx >= 3:
+                run = pattern[idx:end]
+                for folded, char in by_base[base]:
+                    if len(folded) < len(run) and all(mark in run[1:] for mark in folded[1:]):
+                        remaining = list(run[1:])
+                        for mark in folded[1:]:
+                            remaining.remove(mark)
+                        raw = char + "".join(remaining)
+                        if len(raw) < len(run) and fold(raw) == run:
+                            _record_unit(units, run, raw)
+            idx = end
+
+
+def _relevant_units(a, b, raw_leaves):
+    entries, _ = _non_hangul_table()
+    literals = {ch for ch in a + b if ch not in "*?"}
+    has_q = "?" in a or "?" in b
+    units = {}
+    one_lit_reps = {}
+    for folded, char, s_cc, e_cc in entries:
+        hits = sum(ch in literals for ch in folded)
+        if hits >= 2:
+            units[folded] = (folded, char, 1, s_cc, e_cc)
+        elif hits == 1 and has_q:
+            for pos, ch in enumerate(folded):
+                if ch in literals:
+                    key = (ch, pos, len(folded), s_cc)
+                    prev = one_lit_reps.get(key)
+                    if prev is None or (e_cc, char) < (prev[4], prev[1]):
+                        one_lit_reps[key] = (folded, char, 1, s_cc, e_cc)
+    for item in one_lit_reps.values():
+        units.setdefault(item[0], item)
+    if has_q:
+        for folded, char, s_cc, e_cc in _WILDCARD_REPS:
+            units.setdefault(folded, (folded, char, 1, s_cc, e_cc))
+    _add_hangul_units(units, literals, has_q)
+    _add_reordered_units(units, literals, (a, b), raw_leaves, entries)
+    all_units = sorted(units.values(), key=lambda unit: (unit[2], unit[1]))
+    by_first, by_char = {}, {}
+    for unit in all_units:
+        by_first.setdefault(unit[0][0], []).append(unit)
+        for ch in set(unit[0]):
+            by_char.setdefault(ch, []).append(unit)
+    return all_units, by_first, by_char
+
+
+def _select_units(a, b, i, j, x, y, all_units, by_first, by_char):
+    if x not in "*?":
+        return () if y not in "*?" and x != y else by_first.get(x, ())
+    if y not in "*?":
+        return by_first.get(y, ())
+    if x == "*" and y == "*":
+        nx, ny = a[i + 1:i + 2], b[j + 1:j + 2]
+        if nx and ny and nx != ny:
+            left_u, right_u = by_char.get(nx, ()), by_char.get(ny, ())
+            return left_u if not right_u else right_u if not left_u else dict.fromkeys((*left_u, *right_u))
+        return by_char.get(nx or ny, ()) if (nx or ny) else ()
+    return all_units
+
+
+def _close_stars(current, a, b, best_flen):
+    queue = deque(current.items())
+    while queue:
+        state, entry = queue.popleft()
+        if current.get(state) != entry:
+            continue
+        i, j, tag = state
+        flen, _ = entry
+        for ni, nj in (((i + 1, j),) if i < len(a) and a[i] == "*" else ()) + (
+            ((i, j + 1),) if j < len(b) and b[j] == "*" else ()
+        ):
+            nxt = (ni, nj, tag)
+            if flen < best_flen.get(nxt, 513):
+                prev = current.get(nxt)
+                if prev is None or entry < prev:
+                    current[nxt] = entry
+                    queue.append((nxt, entry))
+
+
+def _suffix_min_folded(pattern):
+    counts = [0] * (len(pattern) + 1)
+    for idx in range(len(pattern) - 1, -1, -1):
+        counts[idx] = counts[idx + 1] + (pattern[idx] != "*")
+    return counts
+
+
+def _common_leaf(a, b, max_raw=255, raw_leaves=()):
+    """Raw-length BFS with folded-length dominance. Never drops compressible spellings."""
+    if max_raw < 1:
+        return None
+    a, b = sorted((_collapse_stars(a), _collapse_stars(b)))
+    all_units, by_first, by_char = _relevant_units(a, b, raw_leaves)
+    rem_a, rem_b = _suffix_min_folded(a), _suffix_min_folded(b)
+    max_fold_step = max((len(unit[0]) for unit in all_units), default=1)
+    buckets = [{} for _ in range(max_raw + 1)]
+    buckets[0][(0, 0, "")] = (0, "")
+    best_flen = {}
+
+    for rlen in range(max_raw + 1):
+        current = buckets[rlen]
+        buckets[rlen] = None
+        if not current:
+            continue
+        _close_stars(current, a, b, best_flen)
+        found = None
+        rem_raw = max_raw - rlen
+        for (i, j, tag), (flen, word) in current.items():
+            if flen >= best_flen.get((i, j, tag), 513):
+                continue
+            best_flen[(i, j, tag)] = flen
+            x, y = a[i:i + 1], b[j:j + 1]
+            if not x and not y and tag not in ("", ".", ".."):
+                if found is None or word < found:
+                    found = word
+                continue
+            if found is not None or not rem_raw or not x or not y:
+                continue
+            min_rem = max(rem_a[i], rem_b[j])
+            if min_rem > rem_raw * max_fold_step or flen + min_rem > 512:
+                continue
+            end_cc = 0 if isinstance(tag, str) else tag
+            if flen + 1 <= 512 and (x == y or x in "*?" or y in "*?"):
+                char = x if x not in "*?" else y if y not in "*?" else "a"
+                ch_cc = unicodedata.combining(char)
+                if not (end_cc > ch_cc > 0):
+                    ni, nj = i + (x != "*"), j + (y != "*")
+                    nw, nf = word + char, flen + 1
+                    nxt = (ni, nj, nw if nw in (".", "..") else ch_cc)
+                    if nf < best_flen.get(nxt, 513) and nf + max(rem_a[ni], rem_b[nj]) <= 512:
+                        dst = buckets[rlen + 1]
+                        prev = dst.get(nxt)
+                        if prev is None or (nf, nw) < prev:
+                            dst[nxt] = (nf, nw)
+            if not all_units:
+                continue
+            for folded, raw, cost, s_cc, e_cc in _select_units(a, b, i, j, x, y, all_units, by_first, by_char):
+                if cost > rem_raw or flen + len(folded) > 512 or end_cc > s_cc > 0:
+                    continue
+                oa = _step_pattern(a, i, folded)
+                if not oa:
+                    continue
+                ob = _step_pattern(b, j, folded)
+                if not ob:
+                    continue
+                nf, nw = flen + len(folded), word + raw
+                dst = buckets[rlen + cost]
+                for ni in oa:
+                    for nj in ob:
+                        if ni == i and nj == j:
+                            continue
+                        nxt = (ni, nj, e_cc)
+                        if nf < best_flen.get(nxt, 513) and nf + max(rem_a[ni], rem_b[nj]) <= 512:
+                            prev = dst.get(nxt)
+                            if prev is None or (nf, nw) < prev:
+                                dst[nxt] = (nf, nw)
+        if found is not None:
+            return found
     return None
 
 
@@ -176,31 +449,23 @@ def _conflict(a, b):
         if exact.leaf and "*" not in exact.leaf and "?" not in exact.leaf:
             parts = (*exact.dirs, exact.leaf)
             return "/".join(parts) if _hit(parts, other) else None
-    leaf = _common_leaf(*sorted((a.leaf or "*", b.leaf or "*")))
-    return "/".join((*a.dirs, leaf)) if leaf else None
-
-
-@lru_cache(maxsize=1)
-def _fold_expansions():
-    """Index every expanding Unicode scalar by folded width and spelling."""
-    by_width = {}
-    for codepoint in range(0x110000):
-        if 0xD800 <= codepoint <= 0xDFFF:
-            continue
-        char = chr(codepoint)
-        folded = fold(char)
-        if len(folded) > 1:
-            # Ascending scalar order gives each expansion a stable representative.
-            by_width.setdefault(len(folded), {}).setdefault(folded, char)
-    return tuple(sorted(by_width.items()))
+    dir_prefix = "/".join(_witness_component(part, i, (a, b)) for i, part in enumerate(a.dirs))
+    max_raw = min(255, 4096 - len(dir_prefix) - 1)
+    leaf = _common_leaf(a.leaf or "*", b.leaf or "*", max_raw=max_raw, raw_leaves=(a.raw_leaf, b.raw_leaf))
+    return f"{dir_prefix}/{leaf}" if leaf else None
 
 
 def _shortest_spelling(part):
     """Find a minimum-length segmentation of the bounded folded component."""
-    expansions = _fold_expansions()
+    _, expansions = _non_hangul_table()
     best = [""]
     for end, char in enumerate(part, 1):
         shortest = best[-1] + char
+        for width in (2, 3):
+            if width <= end and (syllable := _hangul_syllable(part[end - width:end])) is not None:
+                candidate = best[end - width] + syllable
+                if (len(candidate), candidate) < (len(shortest), shortest):
+                    shortest = candidate
         for width, inverse in expansions:
             if width > end:
                 break
@@ -223,7 +488,7 @@ def _witness_component(part, index, atoms):
         elif index == len(atom.dirs) and atom.raw_leaf is not None:
             spellings.add(atom.raw_leaf)
     return min((value for value in spellings if fold(value) == part),
-               key=lambda value: (len(value), value), default=part)
+               key=lambda value: (len(value), value != part, value), default=part)
 
 
 def _witness_spellings(path, a, b):
@@ -253,17 +518,13 @@ def _validated_witness(path, a, b):
 
 
 def write_scopes_overlap(left: Scope, right: Scope) -> str | None:
-    """Shortest valid conflict, conservatively reserving shared directories over budget."""
-    bounded = _product_too_large(left, right) or _product_too_large(right, left)
+    """Shortest valid conflicting file or file/directory prefix."""
+    _check_product(left, right)
+    _check_product(right, left)
     best = None
     for a in left:
         for b in right:
-            if (bounded and a.dirs and a.dirs == b.dirs
-                    and any(c in (atom.leaf or "*") for atom in (a, b) for c in "*?")):
-                # Avoid the wildcard product. Both writers require this directory.
-                witness = "/".join(a.dirs)
-            else:
-                witness = _conflict(a, b)
+            witness = _conflict(a, b)
             if witness is None:
                 continue
             witness = _validated_witness(witness, a, b)

@@ -76,12 +76,8 @@ class PathRulesTests(unittest.TestCase):
 
     def test_wildcard_product_budget(self):
         patterns = compile_scope(tuple(f"d/{i}*" + "a"*200 for i in range(12)))
-        other = compile_scope(tuple(f"d/{i}*" + "b"*200 for i in range(12)))
-        for left, right in ((patterns, patterns), (patterns, other), (other, patterns)):
-            witness = write_scopes_overlap(left, right)
-            self.assertEqual(witness, "d")
-            self.assertTrue(conflicts_path(witness, left))
-            self.assertTrue(conflicts_path(witness, right))
+        with self.assertRaisesRegex(ValueError, "product"):
+            write_scopes_overlap(patterns, patterns)
         with self.assertRaisesRegex(ValueError, "product"):
             scope_contains(patterns, patterns)
 
@@ -176,6 +172,50 @@ class PathRulesTests(unittest.TestCase):
         right = compile_scope(["d/*" + "b" * 128])
         self.assertIsNone(write_scopes_overlap(left, right))
         self.assertIsNone(write_scopes_overlap(right, left))
+
+    def test_wildcard_search_preserves_compressible_orderings(self):
+        cases = (
+            ("d/" + "a" * 126 + "*i*", "d/*f*" + "b" * 128, "d/" + "a" * 126 + "ﬁ" + "b" * 128),
+            ("d/" + "a" * 126 + "*ff*", "d/*i*" + "b" * 128, "d/" + "a" * 126 + "ﬃ" + "b" * 128),
+            ("d/" + "a" * 126 + "*\u1161*", "d/*\u1100*" + "b" * 128, "d/" + "a" * 126 + "가" + "b" * 128),
+            ("d/" + "a" * 125 + "à\u0316*", "d/*" + "b" * 128, "d/" + "a" * 125 + "à\u0316" + "b" * 128),
+        )
+        for first_pat, second_pat, expected in cases:
+            left, right = compile_scope([first_pat]), compile_scope([second_pat])
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(first_pat=first_pat, second_pat=second_pat, swapped=first is right):
+                    witness = write_scopes_overlap(first, second)
+                    self.assertEqual(witness, expected)
+                    self.assertEqual(len(witness.split("/")[-1]), 255)
+                    self.assertEqual(repo_path(witness), witness)
+                    self.assertTrue(allows_path(witness, first))
+                    self.assertTrue(allows_path(witness, second))
+        for first_pat, second_pat in (
+            ("d/" + "a" * 127 + "*i*", "d/*f*" + "b" * 128),
+            ("d/" + "a" * 126 + "*i*", "d/*z*" + "b" * 128),
+        ):
+            left, right = compile_scope([first_pat]), compile_scope([second_pat])
+            with self.subTest(no_witness=(first_pat, second_pat)):
+                self.assertIsNone(write_scopes_overlap(left, right))
+                self.assertIsNone(write_scopes_overlap(right, left))
+        for pattern in ("d/" + "é" * 127 + "?" * 128, "d/" + "ᾂ" * 127 + "?" * 4):
+            scope = compile_scope([pattern])
+            star = compile_scope(["d/*"])
+            for first, second in ((scope, scope), (scope, star), (star, scope)):
+                with self.subTest(pattern=pattern, second=second):
+                    witness = write_scopes_overlap(first, second)
+                    self.assertIsNotNone(witness)
+                    self.assertEqual(repo_path(witness), witness)
+                    self.assertTrue(allows_path(witness, first))
+                    self.assertTrue(allows_path(witness, second))
+        left = compile_scope(["d/" + "ᾂ" * 126 + "*α*ι*"])
+        right = compile_scope(["d/" + "ᾂ" * 126 + "*xxxxx"])
+        for first, second in ((left, right), (right, left)):
+            witness = write_scopes_overlap(first, second)
+            self.assertIsNotNone(witness)
+            self.assertEqual(repo_path(witness), witness)
+            self.assertTrue(allows_path(witness, first))
+            self.assertTrue(allows_path(witness, second))
 
     def test_expanding_directory_blocks_file_in_both_directions(self):
         name = "a" * 254 + "ß"
