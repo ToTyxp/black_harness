@@ -140,6 +140,16 @@ def _stderr_preview(errors) -> str:
     return clip_utf8_edges(first, last, size, lines, _DIAGNOSTIC_BYTES).strip()
 
 
+def _launch(argv, repo, env, errors):
+    try:
+        return subprocess.Popen(
+            argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=errors, start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise BbxError("lead", "AGY_UNAVAILABLE", str(exc)) from exc
+
+
 def _run(repo, request, conversation, bind):
     argv = ["agy", "--agent", RELAY_AGENT, "--output-format", "stream-json"]
     if conversation:
@@ -153,10 +163,7 @@ def _run(repo, request, conversation, bind):
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
     with TemporaryFile() as errors:
         # Popen.__exit__ waits without a timeout, so close stdout explicitly.
-        proc = subprocess.Popen(
-            argv, cwd=repo, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=errors, start_new_session=True,
-        )
+        proc = _launch(argv, repo, env, errors)
         try:
             for line in _lines(proc.stdout, deadline):
                 event = loads_strict(line)
@@ -336,7 +343,5 @@ class AgyRelay(LeadPort):
             raise
         except subprocess.TimeoutExpired as exc:
             raise BbxError("lead", "AGY_FAILED", "AGY did not exit in time.", details=binding) from exc
-        except FileNotFoundError as exc:
-            raise BbxError("lead", "AGY_UNAVAILABLE", str(exc), details=binding) from exc
         except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
             raise BbxError("lead", "AGY_PROTOCOL_ERROR", str(exc), details=binding) from exc
