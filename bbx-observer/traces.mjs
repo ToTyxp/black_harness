@@ -512,7 +512,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
   }
   const single_repo = singleRepo === true && complete && steps.size > 0 &&
-    cursor.committedOffset === cursor.checkpoint.size && [...stepRepos.values()].every(owner => owner === repo);
+    [...stepRepos.values()].every(owner => owner === repo);
   return [fact('agy_header', conv_id, { ...auth, single_repo }, header.ts, repo), ...facts];
 }
 

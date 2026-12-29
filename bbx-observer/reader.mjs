@@ -17,7 +17,7 @@ export { readPool };
 
 export function createReaderCaches() {
   return { ...createTraceCaches(), ledger: new ByteBudgetLru(LEDGER_CACHE_MAX_BYTES),
-    occ: new ByteBudgetLru(OCC_JSON_CACHE_MAX_BYTES) };
+    occ: new ByteBudgetLru(OCC_JSON_CACHE_MAX_BYTES), ancestry: new Map() };
 }
 let shared = createReaderCaches();
 
@@ -213,7 +213,7 @@ async function build(repo, now, options = {}) {
     live_turns: pool.running ? pool.live_turns : [] });
   mark('correlate');
   const represented = [...linked.runs.values()].filter(run => run.corrupt).length;
-  const ancestors = options.ancestors ?? await reviewAncestors(checkout.common, linked);
+  const ancestors = options.ancestors ?? await reviewAncestors(checkout.common, linked, cache.ancestry);
   mark('ancestry');
   const traces = reduceTraceGraphs(linked, { ancestors, leases: occ.leases,
     corrupt_runs: Math.max(0, corrupt.runs - represented) });
@@ -237,38 +237,70 @@ export async function readTraceSnapshot(repo, now = Date.now(), options = {}) {
 }
 
 function indexTurns(events) {
-  const byId = new Map(), byAttempt = new Map(), audits = new Map();
+  const byId = new Map(), byAttempt = new Map();
   for (const event of events) {
     if (event.action === 'turn_complete' || event.action === 'turn_failed') {
       byId.set(event.event_id, event);
       if (event.preflight_event_id) byId.set(event.preflight_event_id, event);
       if (event.correlation_id) byAttempt.set(event.correlation_id, event);
-    } else if (event.action === 'verify_failed' && event.lease_id && event.anomaly_type === 'GIT_FENCE_DENY') {
-      if (!audits.has(event.lease_id)) audits.set(event.lease_id, []);
-      audits.get(event.lease_id).push(event);
     }
   }
-  return { byId, byAttempt, audits };
+  return { byId, byAttempt };
 }
 
-function reviewAncestors(common, { instances, runs, delegations }) {
-  const tips = new Set(), artifacts = new Set();
-  for (const row of instances.values()) {
-    for (const review of row.reviews) tips.add(review.reviewed_sha);
-    artifacts.add(row.merge?.main_after);
+async function reviewAncestors(common, { instances, runs, delegations }, cache) {
+  const scopes = new Map();
+  function scope(id) {
+    if (!scopes.has(id)) scopes.set(id, { wanted: new Set(), stops: new Set() });
+    return scopes.get(id);
   }
-  for (const d of delegations) artifacts.add(d.takeover_oid ?? d.merged_oid);
+  function add(set, ...oids) {
+    for (const oid of oids) if (typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid)) set.add(oid);
+  }
+  for (const row of instances.values()) {
+    const { wanted, stops } = scope(row.instance_id);
+    add(stops, row.main_base_sha, row.merge?.history?.main_base_sha);
+    add(wanted, row.merge?.verified_sha, row.merge?.main_after);
+    if (row.parent_instance_id) {
+      add(scope(row.parent_instance_id).wanted, row.merge?.verified_sha, row.merge?.main_after);
+    }
+  }
+  for (const d of delegations) {
+    add(scope(d.parent_instance_id).wanted, d.merged_oid, d.takeover_oid);
+  }
   for (const run of runs.values()) {
     if (run.corrupt) continue;
+    const { wanted, stops } = scope(run.instance_id);
+    add(stops, run.base_sha);
+    add(wanted, run.landed_oid);
     for (const pub of run.publications ?? [run.landed, run.partial_landed]) {
       if (!pub) continue;
-      artifacts.add(pub.landed_oid);
-      for (const oid of Object.values(pub.slice_heads ?? {})) artifacts.add(oid);
-      for (const commit of pub.commit_map ?? []) artifacts.add(commit?.landed_oid);
+      add(wanted, pub.landed_oid);
+      for (const oid of Object.values(pub.slice_heads ?? {})) add(wanted, oid);
+      for (const commit of pub.commit_map ?? []) add(wanted, commit?.landed_oid);
     }
-    for (const { row } of run.rounds) artifacts.add(row.group_landed_oid ?? row.landed_oid);
+    for (const { row } of run.rounds) {
+      add(wanted, row.group_landed_oid, row.landed_oid, row.head_sha, row.pinned_oid);
+    }
   }
-  return readAncestors(common, tips, artifacts);
+  const queries = [];
+  let allArtifacts;
+  for (const row of instances.values()) {
+    for (const review of row.reviews) {
+      const id = review.instance_id ?? row.instance_id;
+      const { wanted, stops } = scope(id);
+      const boundaries = new Set(stops);
+      add(boundaries, review.main_base_sha);
+      if (!id) allArtifacts ??= new Set([...scopes.values()].flatMap(s => [...s.wanted]));
+      queries.push({ tip: review.reviewed_sha, wanted: id ? wanted : allArtifacts, stops: boundaries });
+    }
+  }
+  // Commit parents are immutable. Reachability depends on the current query's boundaries.
+  try {
+    return await readAncestors(common, queries, undefined, cache);
+  } finally {
+    if (cache.size > 8192) cache.clear();
+  }
 }
 
 // Overlay process liveness without mutating the cached record or the verifier's raw evidence.
@@ -345,8 +377,9 @@ function summarizeRun(run, updated, turns) {
       const session_id = turn?.session_id || row.session_id || (bound && lease.thread_id) || null;
       const attempt = metrics.authorized_attempt_ids?.at(-1) ?? row.budget?.attempt_id;
       const event = turns.byId.get(turn?.preflight_event_id) ?? turns.byAttempt.get(attempt);
-      const audits = turns.audits.get(row.lease_id) ?? [];
-      const audit = audits.at(-1);
+      const part = parts.get(row);
+      const audit_event_ids = part?.audit_event_ids ?? [];
+      const audit = audit_event_ids.at(-1);
       const eventEnd = Number.isFinite(Date.parse(event?.ts)) ? Date.parse(event.ts) : null;
       const eventStart = eventEnd != null && Number.isSafeInteger(event?.duration_ms) && event.duration_ms >= 0
         ? iso(eventEnd - event.duration_ms) : null;
@@ -360,16 +393,16 @@ function summarizeRun(run, updated, turns) {
         exit_code: turn?.exit_code ?? null,
         fence_ok: turn?.exit_code === 130 && !row.pinned_oid ? null : row.fence_ok ?? null,
         verify_ok: verify?.ok ?? null, verify_reason: verify?.reason || null,
-        event_id: event?.event_id ?? turn?.preflight_event_id ?? null, audit_event_ids: audits.map(e => e.event_id),
+        event_id: event?.event_id ?? turn?.preflight_event_id ?? null, audit_event_ids,
         approval_red: metrics.approval_red ?? event?.approval_red ?? 0,
         denial_rules: metrics.denial_rules ?? event?.denial_rules ?? [], subagent_spawns: metrics.subagent_spawns ?? 0,
         has_assumptions: !!turn?.assumptions?.length, cache_hit_rate: metrics.cache_hit_rate ?? null,
-        compaction_count: metrics.compaction_count ?? 0, tier_retries: parts.get(row)?.tier_retries ?? 0,
+        compaction_count: metrics.compaction_count ?? 0, tier_retries: part?.tier_retries ?? 0,
         anomaly_type: audit || row.reason === 'GIT_FENCE_DENY' ? 'GIT_FENCE_DENY' :
           loop ? 'TURN_LOOP_BREAKER' : null,
       };
       worker_rounds.push(result);
-      return audit ? { ...result, event_id: audit.event_id } : result;
+      return audit ? { ...result, event_id: audit } : result;
     });
     const latest = rounds.at(-1) ?? { slice_id, round: 0, session_id: lease?.thread_id || item.session_id || null };
     slices.push({ ...latest, absorbed: committed.has(slice_id) });
@@ -431,9 +464,10 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
     delegations: [], events: [], read_turns: [], corrupt_branches: corrupt.branches, corrupt_merges: corrupt.merges,
     corrupt_runs: corrupt.runs, corrupt_delegations: corrupt.delegations, corrupt_events: corrupt.events };
   const events = local.map(({ payload: p, ts }) => {
-    const session = p.provider === 'agy' ? p.conv_id : p.session_id;
+    const rawSession = p.host_session_id ?? p.conv_id ?? (detailId(p.session_id) ? p.session_id : null);
+    const session_ref = rawSession ? hash(rawSession) : null;
     return { ...p.metrics, ...p, ts, instance_ref: p.instance_id, session_id: detailId(p.session_id) ?? null,
-      session_ref: detailId(session) ? hash(session) : null };
+      session_ref };
   });
   const turns = indexTurns(events);
   const byId = new Map(occ.facts.map(f => [f.fact_id, f]));
@@ -613,6 +647,7 @@ async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
   if (!Array.isArray(assumptions) || typeof intent !== 'string' || typeof summary !== 'string' ||
       !assumptions.every(value => typeof value === 'string')) throw invalid();
   const deliverables = detailDeliverables(row?.deliverables ?? row?.turn?.deliverables ?? []);
+  const read_pins = detailReadPins(part?.read_pins ?? []);
   const dynamic_read_pins = detailReadPins(row?.dynamic_read_pins ?? {});
   const reads = [];
   for (const { session_id, turn_id } of part?.subturns ?? []) {
@@ -625,7 +660,7 @@ async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
       if (!['TRACE_UNAVAILABLE', 'ENOENT'].includes(error.code)) throw error;
     }
   }
-  const detail = { run_id, slice_id, round, intent, summary, assumptions, deliverables, dynamic_read_pins,
+  const detail = { run_id, slice_id, round, intent, summary, assumptions, deliverables, read_pins, dynamic_read_pins,
     reads, ranges_unavailable: !reads.length, local_verify: verifyDetail(row?.local_verify ?? row?.verify),
     join_verify: verifyDetail(joinVerification(run, slice_id, row, item)) };
   if (Buffer.byteLength(JSON.stringify(detail)) > DETAIL_TEXT_BUDGET_BYTES) throw new QueryError('OUTPUT_LIMIT');
@@ -663,7 +698,8 @@ export async function readDetail(repo, key) {
   const header = state.agy.find(f => f.kind === 'agy_header' && f.payload.conv_id === id);
   const allowedSteps = new Set(state.agy.filter(f => f.kind === 'agy_step_meta' && f.payload.conv_id === id &&
     grant.allowedSteps.has(f.payload.step_index)).map(f => f.payload.step_index));
-  const detail = await sliceAgyTrajectory(id, { allowedSteps, full: grant.full && header?.payload.single_repo === true }, cache);
+  const full = Boolean(grant.full && header?.payload.single_repo === true);
+  const detail = await sliceAgyTrajectory(id, { allowedSteps, full }, cache);
   if (version !== await transcriptVersion(id)) throw new QueryError('TRACE_UNAVAILABLE');
   return detail;
 }

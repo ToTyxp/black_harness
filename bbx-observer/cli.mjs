@@ -139,15 +139,16 @@ function auditJoins(run, nodes) {
           continue;
         }
         if (row.ok !== true || row.fence_ok === false || (row.local_verify ?? row.verify)?.ok === false ||
-            row.join_verify || !identifier(row.pinned_oid) || !identifier(row.lease_id) || !positiveCount(row.generation)) continue;
+            row.join_verify || !identifier(row.pinned_oid ?? row.head_sha) || !identifier(row.lease_id) ||
+            !positiveCount(row.generation)) continue;
         const tickets = [];
         if (i === item.rounds.length - 1 && (item.generation == null || item.generation === row.generation)) tickets.push(item.lease);
         if (item.recovery?.instance_id === run.instance_id && item.rounds.filter(r =>
           r.lease_id === row.lease_id && r.generation === row.generation).length === 1) tickets.push(item.recovery);
         const ticket = tickets.find(t => t?.state === 'ESCALATED' && t.run_id === run.run_id && t.slice_id === sid &&
           (t.instance_id == null || t.instance_id === run.instance_id) && t.lease_id === row.lease_id &&
-          t.generation === row.generation && t.candidate_oid === row.pinned_oid && identifier(t.detail) &&
-          /^(?:[A-Z]+_)*CONFLICT$/.test(t.detail));
+          t.generation === row.generation && t.candidate_oid === (row.pinned_oid ?? row.head_sha) && identifier(t.detail) &&
+          /^(?:(?:[A-Z]+_)*CONFLICT|EMPTY_DELTA|API_PIN_DRIFT|CANDIDATE_REBUILD_REQUIRED)$/.test(t.detail));
         if (ticket) include(batch, sid, row, null, true, ticket.detail);
       }
     }

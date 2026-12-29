@@ -9,12 +9,13 @@ import { authenticate } from '../lock.mjs';
 import { QueryError, assertTopologicalDag } from '../projection.mjs';
 import { requestStatus, resolveRepository } from '../vault.mjs';
 import { RETENTION_DAYS, VERIFY_TAIL_MAX_BYTES } from '../config.mjs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readJournal, readDetail, readPool, readRepos, readStatus, readTraceSnapshot,
   turnRepository, validDetail } from '../reader.mjs';
 import { fixture } from './fixture.mjs';
 import { diagnose } from '../public/diagnose.mjs';
+import { sessions } from '../public/timeline.mjs';
 
 const jsonl = rows => rows.map(row => JSON.stringify(row)).join('\n');
 
@@ -23,16 +24,15 @@ function saveLead({ dir, save, repo, branch }, recipient, version = branch.contr
   save(join(dir, 'leads', primary_key), { primary_key, contract_version: version, recipient });
 }
 
+function diagnostics(status, repo = status.checkout_paths[0], now = Date.now()) {
+  const ref = { repo, repo_name: basename(repo), updated_at: new Date(now).toISOString() };
+  const { repos } = sessions([{ ref, status }], null, now, now);
+  assert.equal(repos.length, 1);
+  return diagnose(repos);
+}
+
 function assertDiagnostics(status, expected) {
-  const leads = status.branches.map(branch => {
-    const runs = status.runs.filter(run => run.instance_ref === branch.instance_ref);
-    const workers = runs.flatMap(run => run.slices.map(data => ({ kind: 'worker', data, run,
-      rounds: run.worker_rounds.filter(row => row.slice_id === data.slice_id) })));
-    workers.push(...branch.reviews.map(data => ({ kind: 'review', data, end: Date.parse(data.ended_at) })));
-    return { instanceRef: branch.instance_ref, merged: Date.parse(branch.merged_at), workers,
-      leases: status.leases.filter(l => l.branch === branch.branch), delegations: status.delegations };
-  });
-  const alerts = diagnose([{ ...status, leads }]);
+  const alerts = diagnostics(status);
   assert.deepEqual(alerts.active.map(a => [a.code, a.reason, a.worker?.data.slice_id ?? null]).sort(), expected.sort());
   assert.deepEqual(alerts.closed, []);
 }
@@ -60,11 +60,11 @@ function secondRepo({ dir, save }) {
 function rollout({ dir, save, ts, repo }, session, turns) {
   const date = ts.slice(0, 10);
   const path = join(dir, 'codex-home/sessions', ...date.split('-'), `rollout-${date}T12-00-00-${session}.jsonl`);
-  const event = payload => ({ timestamp: ts, type: 'event_msg', payload });
+  const event = (timestamp, payload) => ({ timestamp, type: 'event_msg', payload });
   save(path, jsonl([{ timestamp: ts, type: 'session_meta', payload: { id: session, cwd: repo, source: 'cli' } },
-    ...turns.flatMap(([turn_id, message]) => [event({ type: 'task_started', turn_id }),
-      event({ type: 'agent_message', turn_id, message }),
-      event({ type: 'task_complete', turn_id, last_agent_message: message })])]));
+    ...turns.flatMap(([turn_id, message, timestamp = ts]) => [event(timestamp, { type: 'task_started', turn_id }),
+      event(timestamp, { type: 'agent_message', turn_id, message }),
+      event(timestamp, { type: 'task_complete', turn_id, last_agent_message: message })])]));
   return path;
 }
 
@@ -134,16 +134,20 @@ test('session_busy echoes never grant a foreign turn, including after an authori
   const f = fixture(t);
   const { repo, save, event, journal } = f;
   const other = secondRepo(f);
-  const completed = { ...event, exit_code: 0, turn_started: true, metrics: { ...event.metrics, turn_id: 'private' } };
-  const rejected = { ...completed, event_id: 'busy', action: 'turn_failed', exit_code: 1,
+  const first = new Date(Date.parse(f.ts) - 60000).toISOString();
+  const metrics = { policy_id: 'guard:rpc_roles.exec.readonly', session_id: 'thread', input_tokens: 7, output_tokens: 2 };
+  const completed = { ...event, ts: first, exit_code: 0, duration_ms: 1000, metrics };
+  const rejected = { ...event, ts: first, event_id: 'busy', action: 'turn_failed', exit_code: 1, duration_ms: 0,
+    metrics: { ...metrics, input_tokens: 0, output_tokens: 0 },
     local_only: { repo: other, workspace: other, raw_diag: 'session_busy' } };
-  rollout(f, 'thread', [['private', 'owner-only'], ['shared', 'other-only']]);
+  rollout({ ...f, ts: first }, 'thread', [['private', 'owner-only'], ['shared', 'other-only', f.ts]]);
   save(journal, jsonl([completed, rejected]));
   assert.equal((await readTraceSnapshot(other)).raw_counts.ledger_turns, 1);
   assert.match(JSON.stringify(await readDetail(repo, 'codex:thread/private')), /owner-only/);
   for (const key of ['codex:thread', 'codex:thread/private']) await assert.rejects(readDetail(other, key), /INVALID_DETAIL/);
-  save(journal, jsonl([completed, rejected, { ...completed, event_id: 'second', local_only: { repo: other, workspace: other },
-    metrics: { ...event.metrics, turn_id: 'shared' } }]));
+  save(journal, jsonl([completed, rejected, { ...completed, ts: f.ts, event_id: 'second',
+    local_only: { repo: other, workspace: other } }]));
+  assert.doesNotMatch(JSON.stringify(await readDetail(repo, 'codex:thread')), /other-only/);
   const detail = JSON.stringify(await readDetail(other, 'codex:thread'));
   assert.match(detail, /other-only/);
   assert.doesNotMatch(detail, /owner-only/);
@@ -161,13 +165,36 @@ function toolReceipt(repo, workspace, conversation_id, preflight_event_id, ts) {
     preflight_event_id, exit_code: 0, local_only: { repo, workspace, conversation_id } };
 }
 
-function agyCall(step_index, created_at, tool, result, params = {}) {
+function agyCall(step_index, created_at, tool, result, params = {}, server = 'bbx') {
   const id = `call-${step_index}`;
   return [{ type: 'PLANNER_RESPONSE', created_at, step_index, content: 'private-response',
-    tool_calls: [{ name: 'call_mcp_tool', id, arguments: JSON.stringify({ ServerName: 'bbx', ToolName: tool,
+    tool_calls: [{ name: 'call_mcp_tool', id, arguments: JSON.stringify({ ServerName: server, ToolName: tool,
       Arguments: JSON.stringify(params) }) }] },
   { type: 'GENERIC', created_at, tool_call_id: id, content: JSON.stringify({ ...result, body: 'private-result' }) }];
 }
+
+test('receipt-free plugin status calls restrict even a locally locked and metered conversation', async t => {
+  const f = fixture(t);
+  const { dir, repo, save, ts, journal } = f;
+  const other = secondRepo(f);
+  const server = 'bbx-runtime_bbx';
+  const path = join(dir, '.gemini/antigravity/brain/plugin/.system_generated/logs/transcript.jsonl');
+  const lock = { type: 'USER_INPUT', created_at: ts,
+    content: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo="${repo}"]` };
+  const foreign = agyCall(2, ts, 'bbx_status', { status: 'foreign-only' }, { repo: other }, server);
+  const stop = agyResponse(repo, 'plugin', 2, ts, 5);
+  save(path, jsonl([lock, ...agyCall(1, ts, 'bbx_review', { preflight_event_id: 'local' }, { repo }, server),
+    ...foreign]));
+  save(journal, jsonl([agyResponse(repo, 'plugin', 1, ts, 3), toolReceipt(repo, repo, 'plugin', 'local', ts), stop]));
+  const detail = await readDetail(repo, 'agy:plugin');
+  assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_review']]);
+  assert.doesNotMatch(JSON.stringify(detail), /private-response|private-result|foreign-only|bbx_status|SUBAGENT_LOCK/);
+  save(path, jsonl([lock, ...foreign]));
+  save(journal, stop);
+  const restricted = await readDetail(repo, 'agy:plugin');
+  assert.deepEqual(restricted.steps, []);
+  assert.doesNotMatch(JSON.stringify(restricted), /private-response|private-result|foreign-only|bbx_status|SUBAGENT_LOCK/);
+});
 
 test('shared coordinator returns only the requesting repository’s BBX tool summaries', async t => {
   const f = fixture(t);
@@ -192,8 +219,7 @@ test('shared coordinator returns only the requesting repository’s BBX tool sum
   }
 });
 
-test('/compact keeps the author’s plan as a non-billing reference across physical conversations', async t => {
-  const { repo, root, dir, branch, journal, save, ts } = fixture(t);
+function savePlanRelay({ repo, root, dir, branch, journal, save, ts }) {
   const brain = join(dir, '.gemini/antigravity/brain');
   const plan = join(brain, 'author', 'implementation_plan.md');
   const created = Date.parse(branch.gate_evidence.created_at);
@@ -213,6 +239,46 @@ test('/compact keeps the author’s plan as a non-billing reference across physi
       idempotency_key: 'plan_sess_author', local_only: { repo, workspace: repo, conversation_id: 'author',
         raw_diag: join(brain, 'author') } },
     agyResponse(repo, 'successor', 1, ts, 23), toolReceipt(repo, repo, 'successor', 'open', ts)]));
+  return { brain, plan, created, written, stopped };
+}
+
+test('cleanup retains a unique frozen plan handoff and rejects conflicting contracts', async t => {
+  const f = fixture(t);
+  const { repo, root, branch, save, ts } = f;
+  const { plan } = savePlanRelay(f);
+  const author = (await readJournal()).facts.find(fact => fact.payload.event_id === 'response-author-1').fact_id;
+  await fs.unlink(join(root, 'instances/ui.json'));
+  const { instance_id, target_ref, contract_version } = branch;
+  const verified_sha = 'a'.repeat(40);
+  const identity = { instance_id, target_ref, verified_sha };
+  save(join(root, 'merges/main.json'), { ...identity, merged_at: ts, main_after: verified_sha,
+    dest_ref: 'refs/heads/main', run_ids: ['frozen', 'later'] });
+  save(join(root, 'merges/main.history'), { ...identity, created_at: branch.gate_evidence.created_at,
+    merged_at: ts, base_ref: 'refs/heads/main', contract_version, reviews: [] });
+  function freeze(run_id, path) {
+    save(join(root, `archive/runs/${run_id}.json`), { run_id, instance_id, target_ref, contract_version,
+      spec_version: contract_version, branch_contract: { ...branch.contract, plan: path },
+      planned_slices: [], slices: {} });
+  }
+  async function references() {
+    const snapshot = await readTraceSnapshot(repo);
+    assert.equal(snapshot.raw_counts.instances, 0);
+    assert.equal(snapshot.raw_counts.merges, 1);
+    const nodes = snapshot.traces.flatMap(g => g.nodes);
+    assert.equal(nodes.filter(n => !n.non_billing_ref && n.fact_ids?.includes(author)).length, 1);
+    return nodes.filter(n => n.non_billing_ref && n.fact_ids?.includes(author));
+  }
+  freeze('frozen', plan);
+  freeze('later', plan);
+  assert.equal((await references()).length, 1);
+  freeze('later', join(f.dir, 'different', 'implementation_plan.md'));
+  assert.deepEqual(await references(), []);
+});
+
+test('/compact keeps the author’s plan as a non-billing reference across physical conversations', async t => {
+  const f = fixture(t);
+  const { repo, root, dir, branch, journal, save, ts } = f;
+  const { brain, plan, created, written, stopped } = savePlanRelay(f);
   const ledger = await readJournal();
   assert.equal(ledger.facts.find(f => f.payload.event_id === 'stop').payload.plan, plan);
   const [author, successor] = ledger.facts.filter(f => f.kind === 'ledger_agy_step').map(f => f.fact_id);
@@ -444,7 +510,7 @@ test('fresh round ignores slice history and stale bindings until lease ID and ge
   current.turn = { session_id: 'final', summary: 'done', assumptions: ['a'] };
   assert.equal(await latest(), 'final');
   assert.deepEqual(await readDetail(repo, 'slice:r/s'), { run_id: 'r', slice_id: 's', round: 2, intent: 'new',
-    summary: 'done', assumptions: ['a'], deliverables: [], dynamic_read_pins: {}, reads: [], ranges_unavailable: true,
+    summary: 'done', assumptions: ['a'], deliverables: [], dynamic_read_pins: {}, reads: [], read_pins: {}, ranges_unavailable: true,
     local_verify: null, join_verify: null });
 });
 
@@ -645,13 +711,17 @@ test('all active leases probe a positive host PID without sending a signal', asy
   for (const [id, job_pid, state, claimed] of [['pending', 10, 'ACTIVE', false], ['lost', 10, 'ACTIVE', true],
     ['alive', 12, 'ACTIVE', true], ['denied', 11, 'ACTIVE', true], ['missing', null, 'ACTIVE', true],
     ['submitted', 10, 'SUBMITTED', true]]) {
-    slices[id] = { reservation: {}, claimed, rounds: [], lease: { state, job_pid, slice_id: id } };
+    slices[id] = { reservation: {}, claimed, generation: 1, rounds: [], lease: { state, job_pid, slice_id: id,
+      run_id: 'r', instance_id: branch.instance_id, branch: 'feat/ui', generation: 1, lease_id: `lease-${id}` } };
   }
   save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: branch.instance_id,
     planned_slices: Object.keys(slices), slices });
   const { leases } = await readStatus(repo);
   assert.deepEqual(leases.map(l => l.state), ['UNKNOWN', 'UNKNOWN', 'ACTIVE', 'ACTIVE', 'UNKNOWN', 'SUBMITTED']);
   assert.deepEqual(probe.mock.calls.map(c => c.arguments), [[10, 0], [10, 0], [12, 0], [11, 0]]);
+  save(join(root, 'runs/r.json'), { run_id: 'r', instance_id: branch.instance_id,
+    planned_slices: ['lost'], slices: { lost: slices.lost } });
+  assertGraphAlerts(await readTraceSnapshot(repo), [['LEASE_UNKNOWN', 'wave_dispatch:r']], []);
 });
 
 test('lost shared hosts leave projected UNKNOWN rounds open despite matching ledger events', async t => {
@@ -716,7 +786,9 @@ test('deputy header binds by repo, branch, parent and delegation without exposin
   save(path, stale.trim());
   const { branches } = await readStatus(repo);
   assert.equal(branches.find(b => b.instance_ref === 'deputy').agy_lead_session_id, 'dep');
-  assert.doesNotMatch(JSON.stringify(await readDetail(repo, 'agy:dep')), /SUBAGENT_LOCK|secret/);
+  const detail = await readDetail(repo, 'agy:dep');
+  assert.deepEqual(detail.steps, []);
+  assert.doesNotMatch(JSON.stringify(detail), /SUBAGENT_LOCK|secret/);
 });
 
 test('backfills round intervals from matched ledger events, ignores legacy merge review IDs, and hides deleted refs', async t => {
@@ -787,6 +859,35 @@ test('linked checkouts share discovery, journal and workspaces only with recipro
   const unlinked = await readStatus(repo);
   assert.deepEqual(unlinked.events, []);
   assert.equal(turnRepository([{ ref, status: unlinked }], turn), null);
+});
+
+test('the timeline attaches live and historical readonly turns to the registered child checkout lead', async t => {
+  const f = fixture(t);
+  const { repo, root, dir, branch, save, journal, event, ts } = f;
+  const child = join(dir, 'linked-child');
+  const entry = join(repo, '.git/worktrees/child');
+  save(join(child, '.git'), 'gitdir: ' + entry);
+  save(join(entry, 'commondir'), '../..');
+  save(join(entry, 'gitdir'), join(child, '.git'));
+  save(join(root, 'instances/ui.json'), { ...branch, gate_evidence: { ...branch.gate_evidence, child_wt: child } });
+  save(journal, { ...event, event_id: 'linked-history', session_id: 'past-session', duration_ms: 1000,
+    exit_code: 0, local_only: { repo: child, workspace: child },
+    metrics: { policy_id: 'guard:rpc_roles.exec.readonly' } });
+  const now = Date.parse(ts);
+  const [ref] = await readRepos(now);
+  assert.equal(ref.repo, repo);
+  const status = await readStatus(repo, now);
+  assert.equal(status.branches[0].child_wt, child);
+  assert.equal(status.read_turns.length, 1);
+  const turn = { role: 'exec', sandbox: 'readonly', is_worker: false, repo: child, workspace: child,
+    repo_name: basename(child), session_id: 'live-session', turn_id: 'linked-live', elapsed_sec: 1 };
+  const snapshots = JSON.parse(JSON.stringify([{ ref, status }]));
+  assert.equal(turnRepository(snapshots, turn), repo);
+  const { repos } = sessions(snapshots, { live_turns: [turn] }, now, now);
+  const lead = repos[0].leads.find(row => row.instanceRef === branch.instance_id);
+  assert.ok(lead);
+  assert.match(JSON.stringify(lead), /linked-history|past-session/);
+  assert.match(JSON.stringify(lead), /linked-live|live-session/);
 });
 
 test('Darwin recovers APFS spelling and historical workspace hashes without accepting arbitrary symlinks',
@@ -897,6 +998,89 @@ test('ready progress, committed absorption and current verification are independ
   assert.ok(status.branches[0].phases.some(p => p.kind === 'wait_user'));
   save(join(root, 'instances/ui.json'), { ...row, contract_version: 2 });
   assert.ok(!(await readStatus(repo)).branches[0].phases.some(p => p.kind === 'wait_user'));
+});
+
+for (const provider of ['agy', 'codex']) {
+  test(`${provider} hook denials count distinct events per host session without granting detail`, async t => {
+    const f = fixture(t);
+    const { repo, journal, dir, ts, save } = f;
+    const id = 'host-one';
+    if (provider === 'codex') rollout(f, id, [['private', 'not-authorized']]);
+    else save(join(dir, '.gemini/antigravity/brain', id, '.system_generated/logs/transcript.jsonl'),
+      { type: 'USER_INPUT', created_at: ts, content: 'not-authorized' });
+    const deny = (event_id, conversation_id) => ({ provider, ts, event_id,
+      component: provider === 'agy' ? 'runtime_hook' : 'codex_hook', action: 'pre_tool_deny',
+      is_anomaly: true, anomaly_type: 'SUBAGENT_GUARD_DENY', exit_code: 2,
+      local_only: { repo, workspace: repo, conversation_id }, metrics: {} });
+    const events = [deny('one', id), deny('different', 'host-two'), deny('two', id), deny('three', id), deny('four', id)];
+    for (const length of [1, 3, 4, 5]) {
+      save(journal, jsonl(events.slice(0, length)));
+      const status = await readStatus(repo);
+      assert.equal(status.events.length, length);
+      assert.ok(status.events.every(e => /^[0-9a-f]{64}$/.test(e.session_ref)));
+      const expected = length >= 4 ? ['SECURITY_DENY'] : [];
+      assert.deepEqual(diagnostics(status, repo).active.map(a => a.code), expected);
+      const snapshot = await readTraceSnapshot(repo);
+      assert.deepEqual(snapshot.alerts.active.map(a => a.code), expected);
+      assert.deepEqual(snapshot.alerts.closed, []);
+    }
+    await assert.rejects(readDetail(repo, `${provider}:${id}`), /INVALID_DETAIL/);
+  });
+}
+
+test('one lease fence audit follows its failed round into closed alerts after rework lands', async t => {
+  const { repo, root, journal, save, ts, branch } = fixture(t);
+  const identity = { run_id: 'fence', slice_id: 's', instance_id: branch.instance_id, branch: 'feat/ui' };
+  const ticket = { ...identity, lease_id: 'first-ticket', generation: 1 };
+  const failed = { lease_id: ticket.lease_id, generation: 1, started_at: ts, ended_at: ts,
+    ok: false, fence_ok: false, turn: { exit_code: 0 } };
+  const audit = { ts, event_id: 'fence-audit', component: 'worktree_occ', action: 'verify_failed',
+    is_anomaly: true, anomaly_type: 'GIT_FENCE_DENY', exit_code: 1, lease_id: ticket.lease_id,
+    local_only: { repo }, metrics: ticket };
+  save(journal, audit);
+  const run = { run_id: 'fence', target_ref: branch.target_ref, instance_id: branch.instance_id, planned_slices: ['s'] };
+  const path = join(root, 'runs/fence.json');
+  save(path, { ...run, slices: { s: { generation: 1, rounds: [failed],
+    lease: { ...ticket, state: 'ESCALATED', detail: 'GIT_FENCE_DENY' } } } });
+  const expected = [['SECURITY_DENY', 'local_gate:fence:s:r1']];
+  const status = await readStatus(repo);
+  assert.deepEqual(status.runs[0].worker_rounds[0].audit_event_ids, [audit.event_id]);
+  assert.deepEqual(diagnostics(status, repo).active.map(a => a.code), ['SECURITY_DENY']);
+  assertGraphAlerts(await readTraceSnapshot(repo), expected, []);
+  const landed_oid = 'a'.repeat(40);
+  const repaired = { lease_id: 'next-ticket', generation: 2, ok: true, fence_ok: true, pinned_oid: landed_oid,
+    started_at: ts, ended_at: ts, verify: { ok: true }, turn: { exit_code: 0 } };
+  save(path, { ...run, slices: { s: { generation: 2, rounds: [failed, repaired],
+    lease: { ...identity, generation: 2, lease_id: repaired.lease_id, state: 'ABSORBED' } } },
+    landed: { lease_id: repaired.lease_id, landed_oid, slice_heads: { s: landed_oid }, landed_at: ts } });
+  const after = await readStatus(repo);
+  assert.deepEqual(after.runs[0].worker_rounds.map(r => r.audit_event_ids), [[audit.event_id], []]);
+  assert.deepEqual(diagnostics(after, repo).active, []);
+  const snapshot = await readTraceSnapshot(repo);
+  assertGraphAlerts(snapshot, [], expected);
+  assert.equal(snapshot.accounted_counts.ledger_events, 1);
+});
+
+test('replay escalations require the matching candidate and preserve absent verification timings', async t => {
+  const { repo, root, branch, save } = fixture(t);
+  const candidate = 'a'.repeat(40);
+  const row = { ok: true, generation: 1, lease_id: 'ticket', head_sha: candidate, fence_ok: true, verify: { ok: true } };
+  const lease = { run_id: 'replay', slice_id: 's', instance_id: branch.instance_id, branch: 'feat/ui',
+    generation: 1, lease_id: row.lease_id, state: 'ESCALATED', candidate_oid: candidate };
+  async function joins(detail, candidate_oid = candidate) {
+    save(join(root, 'runs/replay.json'), { run_id: 'replay', instance_id: branch.instance_id, planned_slices: ['s'],
+      slices: { s: { generation: 1, rounds: [row], lease: { ...lease, detail, candidate_oid } } } });
+    const snapshot = await readTraceSnapshot(repo);
+    return snapshot.traces.flatMap(g => g.nodes).filter(n => n.kind === 'join_gate');
+  }
+  for (const reason of ['BATCH_CONFLICT', 'EMPTY_DELTA', 'API_PIN_DRIFT', 'CANDIDATE_REBUILD_REQUIRED']) {
+    const gates = await joins(reason);
+    assert.equal(gates.length, 1, reason);
+    assert.ok(JSON.stringify(gates[0]).includes(reason));
+    assert.equal(gates[0].det_metrics.exec_ms, null);
+  }
+  assert.deepEqual(await joins('EMPTY_DELTA', 'b'.repeat(40)), []);
+  assert.deepEqual(await joins('VERIFY_TIMEOUT'), []);
 });
 
 test('journal resumes closed records, isolates derived references and rescans replacements at the cursor', async t => {

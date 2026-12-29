@@ -453,8 +453,8 @@ function bindRollouts(all, paths, turns, live, grant) {
     const sid = e.session_id, session = only(meta.get(sid));
     if (e.turn_id != null || !started(e) || e.provider !== 'codex' || !detailId(sid) ||
         !['review', 'exec', 'consult'].includes(role(e)) || !session || session.parent_thread_id) continue;
-    const isolated = role(e) === 'review' || e.policy_id.endsWith('.cow');
-    if (!paths.has(session.cwd) && !(isolated && localPath(session.cwd) && paths.has(e.workspace))) continue;
+    // A resumed thread retains its original cwd. The ledger records this turn's workspace.
+    if (!paths.has(session.cwd) && !(localPath(session.cwd) && paths.has(e.workspace))) continue;
     for (const span of spans.get(sid) ?? []) {
       if (span.ambiguous || !detailId(span.turn_id) || reserved.has(key(sid, span.turn_id)) || !matchesSpan(e, span)) continue;
       append(forward, e, span);

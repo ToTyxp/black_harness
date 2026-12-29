@@ -168,11 +168,11 @@ function materializeRounds(g, run, wave, owner, children) {
     gates.set(slice_id, local);
     gates.set(row, local);
     if (!unknown && fail) {
-      const laterSuccess = run.slices[slice_id].rounds.slice(round).some(r =>
-        r.fence_ok !== false && r.ok !== false && r.turn?.ok !== false &&
-        (r.ok === true || (r.local_verify ?? r.verify)?.ok === true));
+      const settledRow = r => r && (r.state === 'finished' || r.ended_at != null || r.ok != null ||
+        r.fence_ok != null || r.turn?.exit_code != null || (r.local_verify ?? r.verify)?.ok != null);
+      const superseded = run.slices[slice_id].rounds.slice(round).some(settledRow);
       g.alert(row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL',
-        local, owner.merge || laterSuccess || absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
+        local, owner.merge || superseded || absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
     }
   }
   return gates;
@@ -191,10 +191,11 @@ function manualMembers(pub, commits) {
 
 function replayFailure(part) {
   const { row } = part, ticket = part.recovery ?? part.lease;
+  const candidate = row.pinned_oid ?? row.head_sha;
   if (ticket?.state !== 'ESCALATED' || row.ok !== true || row.fence_ok === false ||
       (row.local_verify ?? row.verify)?.ok === false || row.join_verify || row.failure_attribution ||
-      !identifier(row.pinned_oid) || ticket.candidate_oid !== row.pinned_oid ||
-      !identifier(ticket.detail) || !/^(?:[A-Z]+_)*CONFLICT$/.test(ticket.detail)) return null;
+      !identifier(candidate) || ticket.candidate_oid !== candidate || !identifier(ticket.detail) ||
+      !/^(?:(?:[A-Z]+_)*CONFLICT|EMPTY_DELTA|API_PIN_DRIFT|CANDIDATE_REBUILD_REQUIRED)$/.test(ticket.detail)) return null;
   return ticket;
 }
 
