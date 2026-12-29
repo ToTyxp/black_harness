@@ -61,13 +61,13 @@ def _graph(state, run):
     return state.workspace_root / ".branches" / identity / "branch_jj"
 
 
-def validate_worker_directory(state, run, item, *, create=False):
+def validate_worker_directory(state, run, item):
     path = worker_path(state, run["run_id"], item["slice_id"])
     recorded = Path(item["wt_real"])
     if (path.resolve() != path or resolve_canonical_path(path) != resolve_canonical_path(recorded)
             or recorded.is_symlink() or recorded.parent.is_symlink() or recorded.parent.parent.is_symlink()):
         raise BbxError("worktree", "WORKER_PATH_DENY", str(path))
-    directory(path.parent, create=create)
+    directory(path.parent, create=False)
     return directory(path)
 
 
@@ -132,7 +132,7 @@ def _require_operation(graph, journal):
     if not expected or not (current := _operation(graph)):
         raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
     if pending is None and current == expected:
-        return current
+        return
     if (not isinstance(pending, dict) or pending.get("parent_op_id") != expected
             or not isinstance(pending.get("args"), list) or not pending["args"]
             or not all(isinstance(arg, str) for arg in pending["args"])):
@@ -142,7 +142,6 @@ def _require_operation(graph, journal):
                     "-T", 'id ++ "\\n"').splitlines()
         if chain != [current, expected]:
             raise BbxError("worktree", "JJ_OP_CONFLICT", str(graph))
-    return current
 
 
 def _journal(state, run, *, create=False):

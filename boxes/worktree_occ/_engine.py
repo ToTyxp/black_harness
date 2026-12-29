@@ -126,7 +126,7 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             _records.require_active_branch(state, target)
             run = state.run(run_id, required=False)
             if run is None:
-                run = self._init_run(repo, state, run_id, target, goal, manifest)
+                self._init_run(repo, state, run_id, target, goal, manifest)
             elif "request" in run:
                 raise BbxError("lease", "LEASE_REQUIRED", run_id)
             elif (run["target_ref"], run.get("requested_goal", run["goal"]),
