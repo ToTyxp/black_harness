@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
 import { readAncestors } from '../vault.mjs';
 import { ingestLedger } from '../ingestors.mjs';
+import { readDetail } from '../reader.mjs';
 import { MAX_JSONL_LINE_BYTES, ACTIVE_WINDOW_HOURS, INACTIVE_HIDE_HOURS } from '../config.mjs';
 import { CanonicalFact, FlowNode, FlowEdge, DualBill, HardAlert, OrphanFact, assertTopologicalDag,
   projectPoolLive, QueryError, publicError } from '../projection.mjs';
@@ -113,8 +114,22 @@ test('review ancestry follows verified commit parents and ignores message text a
   const middle = commit(ancestor), tip = commit(middle.oid);
   const query = () => readAncestors(common, [tip.oid], [ancestor, unrelated]);
   assert.deepEqual((await query()).get(tip.oid), new Set([ancestor]));
+  const cache = new ByteBudgetLru(4096);
+  const window = { tip: tip.oid, wanted: new Set([middle.oid, ancestor]), stops: new Set([middle.oid]) };
+  const bounded = await readAncestors(common, [window, { tip: middle.oid, wanted: [ancestor], stops: [middle.oid] }], cache);
+  assert.deepEqual(bounded.get(tip.oid), new Set([middle.oid]));
+  assert.deepEqual(bounded.get(middle.oid), new Set());
+  assert.equal(cache.size, 1);
   writeFileSync(middle.path, deflateSync('commit 0\0'));
   assert.equal((await query()).get(tip.oid).size, 0);
+  const unbounded = { tip: tip.oid, wanted: [ancestor] };
+  assert.deepEqual((await readAncestors(common, unbounded, cache)).get(tip.oid), new Set());
+  assert.equal(cache.size, 1);
+  assert.equal(commit(ancestor).oid, middle.oid);
+  assert.deepEqual((await readAncestors(common, [unbounded], cache)).get(tip.oid), new Set([ancestor]));
+  assert.equal(cache.size, 2);
+  assert.deepEqual((await readAncestors(common, [window], cache)).get(tip.oid), new Set([middle.oid]));
+  assert.deepEqual((await readAncestors(join(repo, 'other.git'), [unbounded], cache)).get(tip.oid), new Set());
 });
 
 test('exact GC hard-link pairs, immutable pending reports and ancestor protection', async t => {
@@ -239,6 +254,86 @@ test('only explicit parent calls propagate child grants across a reused thread',
   for (const [turn_id, child] of [['a', 'x'], ['b', 'y']]) {
     const { grants } = correlateFacts({ repo, facts, live_turns: [{ repo, session_id: 'parent', turn_id }] });
     assert.deepEqual([...grants.codex.get('child').allowedTurnIds], [child]);
+  }
+});
+
+test('host hook identities group both providers without creating Codex or AGY read grants', async t => {
+  const { repo, journal, save, ts } = fixture(t);
+  const hook = { component: 'runtime_hook', action: 'pre_tool_deny', ts, exit_code: 1,
+    anomaly_type: 'SUBAGENT_GUARD_DENY', local_only: { repo, conversation_id: 'host' } };
+  save(journal, jsonl([
+    { ...hook, event_id: 'a', provider: 'agy' },
+    { ...hook, event_id: 'b', provider: 'codex' },
+    { ...hook, event_id: 'c', component: 'codex_hook' },
+    { ...hook, event_id: 'd', component: 'codex_hook', local_only: { repo, conversation_id: 'other' } },
+    { ...hook, event_id: 'e', component: 'codex_hook', local_only: { repo, conversation_id: '../bad' } },
+  ]));
+  const { facts } = await ingestLedger();
+  assert.deepEqual(facts.map(f => f.payload.host_session_id), ['host', 'host', 'host', 'other', null]);
+  assert.equal(facts[0].payload.conv_id, 'host');
+  for (const { payload } of facts.slice(1)) {
+    assert.equal(payload.provider, 'codex');
+    assert.equal(payload.conv_id, undefined);
+    assert.equal(payload.session_id, null);
+  }
+  const { grants } = correlateFacts({ repo, facts });
+  assert.equal(grants.codex.size, 0);
+  assert.equal(grants.agy.size, 0);
+});
+
+test('AGY status without a receipt cannot expose a foreign target through workspace metering', async t => {
+  const { repo, dir, journal, save, ts } = fixture(t);
+  const path = join(dir, '.gemini/antigravity/brain/shared/.system_generated/logs/transcript.jsonl');
+  const local_only = { repo, workspace: repo, conversation_id: 'shared' };
+  save(journal, jsonl([...[1, 2].map(index => ({ provider: 'agy', component: 'agy_hook', action: 'agy_response',
+    event_id: `step-${index}`, idempotency_key: `agy:shared:${index}`, ts, local_only, metrics: { created_at: ts } })),
+    { component: 'runtime_hook', action: 'post_tool_bbx', event_id: 'local', preflight_event_id: 'pf',
+      exit_code: 0, ts, local_only }]));
+  const foreign = join(dir, 'foreign');
+  const planner = (step_index, ...tool_calls) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts,
+    content: 'private response', tool_calls });
+  const local = { name: 'bbx-runtime_bbx_bbx_review', id: 'review', args: { repo } };
+  const lazy = { name: 'call_mcp_tool', arguments: JSON.stringify({ ServerName: '"bbx-runtime_bbx"',
+    ToolName: '"bbx_status"', Arguments: JSON.stringify({ repo: JSON.stringify(foreign) }) }) };
+  for (const calls of [
+    [lazy],
+    [{ name: 'call_mcp_tool', args: { serverName: 'extension_bbx', toolName: 'bbx_status', arguments: { repo: foreign } } }],
+    [{ name: 'bbx_status', arguments: { repo: foreign } }],
+    [{ name: 'bbx_bbx_status', args: JSON.stringify({ repo: foreign }) }],
+    [{ name: 'bbx-runtime_bbx_bbx_status', arguments: { repo: foreign } }],
+    [{ name: 'extension_bbx_bbx_status', args: { repo: foreign } }],
+    [local, lazy],
+    [{ name: 'call_mcp_tool', args: { ServerName: 'bbx', ToolName: 'bbx_status', Arguments: '{' } }],
+    [{ name: 'call_mcp_tool', args: { ServerName: 'bbx', ToolName: 'bbx_status', Arguments: { repo }, arguments: { repo: foreign } } }],
+    [{ name: 'bbx_status', args: {} }],
+  ]) {
+    save(path, jsonl([{ type: 'USER_INPUT', created_at: ts, content: 'private prompt' }, planner(1, local),
+      { type: 'GENERIC', tool_call_id: 'review', content: JSON.stringify({ preflight_event_id: 'pf' }) },
+      planner(2, ...calls), { type: 'GENERIC', content: 'private result' }]));
+    const detail = await readDetail(repo, 'agy:shared');
+    assert.deepEqual(detail.steps, [{ kind: 'PLANNER_RESPONSE', ts, step_index: 1, summary: 'bbx_review' }]);
+  }
+});
+
+test('AGY local plugin calls normalize to one tool identity and retain verified plan paths', async t => {
+  const { repo, dir, save, ts } = fixture(t);
+  const plan = join(dir, 'plan.md');
+  const calls = [
+    { name: 'call_mcp_tool', args: { serverName: 'bbx-runtime_bbx', toolName: 'bbx_branch',
+      arguments: JSON.stringify(JSON.stringify({ repo, plan })) } },
+    { name: 'call_mcp_tool', arguments: { ServerName: 'plugin_bbx', ToolName: 'bbx_branch', Arguments: { repo, plan } } },
+    { name: 'bbx_branch', args: { repo, plan } },
+    { name: 'plugin_bbx_bbx_branch', arguments: JSON.stringify({ repo, plan }) },
+  ];
+  const rows = calls.map((call, step_index) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: ts, tool_calls: [call] }));
+  save(join(dir, '.gemini/antigravity/brain/local/.system_generated/logs/transcript.jsonl'), jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'local' }, ...rows]));
+  const [header, ...steps] = await ingestAgySteps('local', { repo, singleRepo: true,
+    stepRepos: new Map(rows.map(row => [row.step_index, repo])) });
+  assert.equal(header.payload.single_repo, true);
+  assert.equal(steps.length, calls.length);
+  for (const { payload } of steps) {
+    assert.deepEqual([payload.server_name, payload.tool_name, payload.repo, payload.plan], ['bbx', 'bbx_branch', repo, plan]);
   }
 });
 

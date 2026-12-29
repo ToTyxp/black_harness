@@ -73,6 +73,8 @@ function ledgerFact(event, source, ordinal) {
     check(provider === 'codex');
     kind = 'ledger_turn';
   } else kind = 'ledger_occ_op';
+  // Host identity groups hook diagnostics only. It never supplies a rollout or AGY grant.
+  if (kind === 'ledger_hook') payload.host_session_id = identifier(local.conversation_id ?? metrics.conversation_id) ?? null;
   return CanonicalFact({ kind, fact_id: `${source}:${ordinal}:${event_id}`, source, repo, ts, payload });
 }
 

@@ -336,9 +336,15 @@ async function packedCommit(path, offset, width, lookup, depth) {
 }
 
 // Only authenticated commit headers establish parent links. No refs, grafts, alternates or lazy fetches.
-export async function readAncestors(common, tips, artifacts) {
-  const wanted = new Set([...artifacts].filter(gitOid)), result = new Map();
-  if (!wanted.size) return result;
+// Accept (common, tips, artifacts[, cache]) or (common, queries[, cache]), where
+// each query has { tip, wanted, stops }. The reader owns any cross-scan cache.
+export async function readAncestors(common, tips, artifacts, cache) {
+  if (typeof artifacts?.get === 'function' && typeof artifacts?.set === 'function') {
+    cache = artifacts;
+    artifacts = undefined;
+  }
+  const shared = new Set([...(artifacts ?? [])].filter(gitOid)), result = new Map();
+  const queries = tips && Object.hasOwn(tips, 'tip') ? [tips] : tips;
   const objects = join(common, 'objects'), packs = join(objects, 'pack');
   let indexes;
   async function lookup(oid, depth = 0) {
@@ -366,38 +372,53 @@ export async function readAncestors(common, tips, artifacts) {
     if (digest.digest('hex') !== oid) throw invalid();
     return body;
   }
-  const parents = new Map();
-  for (const tip of new Set(tips)) {
+  const parents = cache ?? new Map();
+  async function parentIds(oid) {
+    const key = common + '\0' + oid;
+    const cached = parents.get(key);
+    if (cached) return cached;
+    const body = await lookup(oid);
+    const end = body.indexOf('\n\n');
+    if (end < 0) throw invalid();
+    const [tree, ...lines] = body.toString('latin1', 0, end).split('\n');
+    if (!tree.startsWith('tree ') || !gitOid(tree.slice(5)) || tree.length !== oid.length + 5) throw invalid();
+    const ids = [];
+    for (const line of lines) {
+      if (!line.startsWith('parent ')) break;
+      const parent = line.slice(7);
+      if (!gitOid(parent) || parent.length !== oid.length) throw invalid();
+      ids.push(parent);
+    }
+    parents.set(key, Object.freeze(ids));
+    return ids;
+  }
+  for (const query of new Set(queries)) {
+    const tip = typeof query === 'string' ? query : query?.tip;
     if (!gitOid(tip)) continue;
-    const found = new Set(), seen = new Set(), queue = [tip];
+    const wanted = typeof query === 'string' ? shared : new Set([...(query.wanted ?? [])].filter(gitOid));
+    if (!wanted.size) continue;
+    const found = result.get(tip) ?? new Set();
     result.set(tip, found);
+    // A boundary may itself be a wanted parent. Never open it or walk past it.
+    const seen = new Set(query.stops ?? []), queue = [tip];
+    const remaining = new Set(wanted);
+    remaining.delete(tip);
     for (const oid of queue) {
+      if (!remaining.size) break;
       if (seen.has(oid)) continue;
       seen.add(oid);
-      if (!parents.has(oid)) {
-        const ids = [];
-        try {
-          const body = await lookup(oid);
-          const end = body.indexOf('\n\n');
-          if (end < 0) throw invalid();
-          const lines = body.toString('latin1', 0, end).split('\n');
-          for (const line of lines.slice(1)) {
-            if (!line.startsWith('parent ')) break;
-            const parent = line.slice(7);
-            if (!gitOid(parent) || parent.length !== oid.length) throw invalid();
-            ids.push(parent);
-          }
-        } catch (error) {
-          if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
-          ids.length = 0;
-        }
-        parents.set(oid, ids);
+      let ids;
+      try {
+        ids = await parentIds(oid);
+      } catch (error) {
+        if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+        // A missing or unreadable object can become available on a later scan.
+        continue;
       }
-      for (const parent of parents.get(oid)) {
-        if (wanted.has(parent)) found.add(parent);
-        queue.push(parent);
+      for (const parent of ids) {
+        if (remaining.delete(parent)) found.add(parent);
+        if (!seen.has(parent)) queue.push(parent);
       }
-      if (found.size + Number(wanted.has(tip)) === wanted.size) break;
     }
   }
   return result;

@@ -376,31 +376,64 @@ function tokens(data) {
 }
 
 function unquote(value) {
-  for (let i = 0; i < 2 && typeof value === 'string' && value.startsWith('"'); i++) value = embedded(value);
-  return identifier(value) ?? null;
+  for (let i = 0; i < 2 && typeof value === 'string' && value.trimStart().startsWith('"'); i++) value = embedded(value);
+  return value;
 }
 
+function argumentObject(value) {
+  for (let i = 0; i < 2 && typeof value === 'string'; i++) value = embedded(value);
+  return object(value) ? value : null;
+}
+
+// Multiple spellings in one envelope leave the effective operand ambiguous.
+function operand(input, keys, absent) {
+  const present = keys.filter(key => Object.hasOwn(input, key));
+  if (present.length > 1) return null;
+  return present.length ? input[present[0]] : absent;
+}
+
+const bbxServer = name => typeof name === 'string' && (name === 'bbx' || name.endsWith('_bbx'));
+
+// Match the host's lazy MCP envelope and eager [server_]bbx_* spelling. A null
+// result invalidates the whole step, including any otherwise local sibling call.
 function tools(row) {
-  const result = [];
+  if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
+  const items = [], bbx = [];
   for (const call of list(row.tool_calls)) {
-    if (call?.name !== 'call_mcp_tool') continue;
-    const args = embedded(call.arguments ?? call.args);
-    const server_name = unquote(args?.ServerName), tool_name = unquote(args?.ToolName);
-    if (!server_name || !tool_name) continue;
-    const item = { server_name, tool_name, call_id: detailId(call.id) ?? null };
-    if (server_name === 'bbx' && tool_name.startsWith('bbx_')) {
-      let params = args.Arguments ?? args.ToolArguments ?? args;
-      for (let i = 0; i < 2 && typeof params === 'string'; i++) params = embedded(params);
-      for (const key of ['plan', 'repo']) {
-        let path = params?.[key];
-        for (let i = 0; i < 2 && typeof path === 'string' && path.startsWith('"'); i++) path = embedded(path);
-        if (localPath(path) && resolve(path) === path) item[key] = path;
-        else if (key === 'repo' && path != null) item.repo = null;
-      }
+    const raw = unquote(call?.name);
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const name = raw.trim(), lazy = name === 'call_mcp_tool';
+    let server = 'bbx', tool = name;
+    if (!lazy) {
+      const split = name.lastIndexOf('_bbx_');
+      if (split >= 0 && bbxServer(name.slice(0, split))) tool = name.slice(split + 1);
+      else if (!name.startsWith('bbx_')) continue;
     }
-    result.push(item);
+    const args = argumentObject(operand(call, ['arguments', 'args'], {}));
+    if (!args) return null;
+    if (lazy) {
+      server = unquote(operand(args, ['ServerName', 'serverName']));
+      tool = unquote(operand(args, ['ToolName', 'toolName']));
+    }
+    if (typeof server !== 'string' || !server || !identifier(tool)) return null;
+    const isBbx = bbxServer(server);
+    const item = { server_name: isBbx ? 'bbx' : identifier(server), tool_name: tool, call_id: detailId(call.id) ?? null };
+    if (!item.server_name) continue;
+    if (isBbx) {
+      if (!tool.startsWith('bbx_')) return null;
+      const params = lazy ? argumentObject(operand(args, ['Arguments', 'arguments', 'ToolArguments'], args)) : args;
+      if (!params || (params !== args && Object.hasOwn(args, 'repo'))) return null;
+      for (const key of ['plan', 'repo']) {
+        if (!Object.hasOwn(params, key)) continue;
+        const path = unquote(params[key]);
+        if (localPath(path) && resolve(path) === path) item[key] = path;
+        else if (key === 'repo') return null;
+      }
+      bbx.push(item);
+    }
+    items.push(item);
   }
-  return result;
+  return { items, bbx };
 }
 
 function receipt(row) {
@@ -437,8 +470,13 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       }
       const owner = stepRepos.get(step_index) ?? (locked ? repo : null);
       if (owner !== repo) complete = false;
-      const items = tools(row), bbx = items.filter(item => item.server_name === 'bbx' && item.tool_name.startsWith('bbx_'));
-      if (bbx.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) complete = false;
+      const parsed = tools(row);
+      if (!parsed || parsed.bbx.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) {
+        complete = false;
+        steps.set(step_index, null);
+        return;
+      }
+      const { items, bbx } = parsed;
       const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
         ...tokens(row.token_usage ?? row), tools: items };
       if (bbx.length === 1) Object.assign(step, bbx[0]);
@@ -461,17 +499,21 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     }
     previous = null;
   });
-  const single_repo = singleRepo === true && complete && steps.size > 0 &&
-    [...stepRepos.values()].every(owner => owner === repo);
-  const facts = [fact('agy_header', conv_id, { ...auth, single_repo }, header.ts, repo)];
+  const facts = [];
   for (const step of steps.values()) {
-    if (!step || (Object.hasOwn(step, 'repo') && !paths.has(step.repo))) continue;
+    if (!step) continue;
     const match = receipts.get(step.preflight_event_id);
+    // Stop meters the workspace even when the tool queried another repository.
+    // A missing target needs an independently matched receipt for this exact call.
+    const implicit = step.tools.some(item => item.server_name === 'bbx' && !item.repo);
+    if (match === false || (implicit && !(step.tool_name && match === true))) complete = false;
     const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
     if (match === false || (owner !== repo && match !== true)) continue;
     facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
   }
-  return facts;
+  const single_repo = singleRepo === true && complete && steps.size > 0 &&
+    cursor.committedOffset === cursor.checkpoint.size && [...stepRepos.values()].every(owner => owner === repo);
+  return [fact('agy_header', conv_id, { ...auth, single_repo }, header.ts, repo), ...facts];
 }
 
 export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTraceCaches()) {
@@ -488,8 +530,8 @@ export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTrac
       if (row.type !== 'PLANNER_RESPONSE' || step_index == null || !authGrant.allowedSteps.has(step_index)) return;
       if (seen.has(step_index)) throw invalid();
       seen.add(step_index);
-      const bbx = tools(row).filter(item => item.server_name === 'bbx' && item.tool_name.startsWith('bbx_'));
-      if (bbx.length === 1) add({ kind: row.type, ts, step_index, summary: bbx[0].tool_name });
+      const bbx = tools(row)?.bbx;
+      if (bbx?.length === 1) add({ kind: row.type, ts, step_index, summary: bbx[0].tool_name });
       return;
     }
     const summary = isLock(row) ? '队长会话绑定' : goalSummary(row.content);
