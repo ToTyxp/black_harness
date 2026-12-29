@@ -26,6 +26,97 @@ LegacySnapshot = namedtuple("LegacySnapshot", (
 
 
 class OccBranchSnapshotExam(OccTestBase):
+    def _reviewed_delivery(self, engine):
+        contract = BranchContract(goal="Deliver", gate="test -f base.txt", agy_session_dir=str(self.root))
+        engine.branch_configure(self.repo, "delivery", contract)
+        checkout = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        (checkout / "reviewed.txt").write_text("original\n")
+        commit_paths(checkout, "Delivery", "reviewed.txt")
+        self.approve_delivery(engine)
+        snapshot = engine.active_branch(self.repo, "delivery")
+        self.assertTrue(snapshot.reviews)
+        return snapshot, checkout
+
+    def _move_delivery(self, checkout):
+        command(self.repo, "worktree", "remove", str(checkout))
+        command(self.repo, "branch", "-m", "feat/delivery", "feat/saved")
+
+    def test_missing_branch_with_open_ticket_keeps_review_and_lease_on_restoration(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        engine.submit(self.repo, branch="delivery", request_id="pending", slices=[
+            {"slice_id": "one", "intent": "Write", "verify_cmd": old.contract.gate,
+             "scope": {"allowed": ["src/a"]}},
+        ])
+        leases = engine.open_leases(self.repo, "delivery")
+        self.assertEqual([lease.instance_id for lease in leases], [old.instance_id])
+        self._move_delivery(checkout)
+        with self.assertRaises(BbxError) as denied:
+            engine.branch_configure(self.repo, "delivery", BranchContract(goal="Replacement"))
+        self.assertEqual(denied.exception.code, "OPEN_LEASES")
+        self.assertIsNone(_git.ref_oid(self.repo, old.target_ref))
+        self.assertFalse(checkout.exists())
+        self.assertEqual(_records.instance(self.repo_state, old.target_ref), old.instance_id)
+        command(self.repo, "branch", "-m", "feat/saved", "feat/delivery")
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", old.contract), old)
+        self.assertEqual(engine.open_leases(self.repo, "delivery"), leases)
+        self.assertEqual(_git.head(checkout), old.reviews[-1].reviewed_sha)
+
+    def test_failed_rebuild_preserves_snapshot_until_original_ref_returns(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self._move_delivery(checkout)
+        path = _records.instance_path(self.repo_state, old.target_ref)
+        original = path.read_bytes()
+        git = _git.git
+
+        def fail_add(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "add"):
+                self.assertEqual(path.read_bytes(), original)
+                raise BbxError("git", "GIT_FAILED", "checkout failed")
+            return git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", side_effect=fail_add), self.assertRaises(BbxError) as failed:
+            engine.branch_configure(self.repo, "delivery", BranchContract(goal="Replacement"))
+        self.assertEqual(failed.exception.code, "GIT_FAILED")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIsNone(_git.ref_oid(self.repo, old.target_ref))
+        self.assertEqual(_git.ref_oid(self.repo, "refs/heads/feat/saved"), old.reviews[-1].reviewed_sha)
+        command(self.repo, "branch", "-m", "feat/saved", "feat/delivery")
+        self.assertEqual(engine.branch_configure(self.repo, "delivery", old.contract), old)
+        self.assertEqual(engine.active_branch(self.repo, "delivery"), old)
+
+    def test_rebuilt_branch_starts_with_independent_instance_and_review_history(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self.init(engine, "one")
+        self.assertEqual(engine.open_leases(self.repo, "delivery"), ())
+        self._move_delivery(checkout)
+        contract = BranchContract(goal="Replacement")
+        new = engine.branch_configure(self.repo, "delivery", contract)
+        self.assertNotEqual(new.instance_id, old.instance_id)
+        self.assertEqual((new.contract, new.contract_version, new.reviews), (contract, 1, ()))
+        self.assertEqual(engine.active_branch(self.repo, "delivery"), new)
+        self.assertEqual(_git.head(checkout), self.base)
+        self.assertEqual(_git.ref_oid(self.repo, "refs/heads/feat/saved"), old.reviews[-1].reviewed_sha)
+        self.assertFalse(engine.run_matches_branch(self.repo, "batch", "delivery", ()))
+        self.assertEqual(self.init(engine, "one", run_id="fresh")["instance_id"], new.instance_id)
+
+    def test_missing_branch_rejects_damaged_snapshot_before_checkout(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        old, checkout = self._reviewed_delivery(engine)
+        self._move_delivery(checkout)
+        path = _records.instance_path(self.repo_state, old.target_ref)
+        record = json.loads(path.read_bytes())
+        record["reviews"] = [{}]
+        write_json(path, record)
+        with self.assertRaises(BbxError) as damaged:
+            engine.branch_configure(self.repo, "delivery", BranchContract())
+        self.assertEqual(damaged.exception.code, "BAD_BRANCH_SNAPSHOT")
+        self.assertEqual(json.loads(path.read_bytes()), record)
+        self.assertIsNone(_git.ref_oid(self.repo, old.target_ref))
+        self.assertFalse(checkout.exists())
+
     def test_ordinary_snapshots_and_runs_unpack_with_the_legacy_branch_contract(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         contract = BranchContract(goal="Deliver", gate="test -f base.txt", max_parallel=2)

@@ -7,7 +7,7 @@ import shutil
 from time import time
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc
+from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc, _records
 from boxes.worktree_occ._state import write_json
 from contracts.ports.runner_contract import StopConfirmation
 from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR, STATUS_RUNS_LIMIT
@@ -289,6 +289,51 @@ class OccGcExam(OccTestBase):
         ref = "refs/bbx/drafts/" + child["delegation_id"]
         self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
         return ref, child["child_branch"], _git.head(path)
+
+    def _rename_missing_deputy(self, branch):
+        target = _records.child_ref(branch)
+        checkout = next(w.path for w in _git.worktrees(self.repo) if w.branch == target)
+        command(self.repo, "worktree", "remove", str(checkout))
+        command(self.repo, "branch", "-m", branch, "feat/renamed-deputy")
+        self.assertIsNone(_git.ref_oid(self.repo, target))
+        return target
+
+    def test_full_gc_preserves_takeover_by_original_branch_after_rename(self):
+        ref, branch, tip = self._escalated_draft()
+        target = self._rename_missing_deputy(branch)
+        state = self.repo_state
+        original = _records.lookup(state, target)
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                result = self.engine.gc(self.repo, apply=apply)
+                binding = next(row for row in result["branches"] if row["target_ref"] == target)
+                draft = next(row for row in result["refs"] if row["ref"] == ref)
+                self.assertEqual(binding["instance_id"], original.child_instance_id)
+                self.assertFalse(binding["reclaimable"])
+                self.assertEqual(draft["bucket"], "active")
+                self.assertNotIn(target, result["removed_branches"])
+                self.assertNotIn(ref, result["removed_refs"])
+                self.assertEqual(_records.lookup(state, target), original)
+                self.assertEqual(_git.ref_oid(self.repo, ref), tip)
+        taken = self.engine.takeover_delegation(self.repo, branch=branch, draft_sha=tip)
+        self.assertTrue(taken["takeover_oid"])
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertIn(target, result["removed_branches"])
+        self.assertIn(ref, result["removed_refs"])
+        self.assertEqual(_git.ref_oid(self.repo, "refs/heads/feat/renamed-deputy"), tip)
+
+    def test_sealed_parent_releases_missing_deputy_and_draft(self):
+        ref, branch, _ = self._escalated_draft()
+        target = self._rename_missing_deputy(branch)
+        self.approve_delivery(self.engine, "plan")
+        receipt = self.engine.merge_main(self.repo, "plan", self.base)
+        preview = self.engine.gc(self.repo)
+        self.assertIn(receipt.instance_id, preview["sealed_instances"])
+        self.assertTrue(next(row["reclaimable"] for row in preview["branches"] if row["target_ref"] == target))
+        self.assertTrue(next(row["reclaimable"] for row in preview["refs"] if row["ref"] == ref))
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertIn(target, result["removed_branches"])
+        self.assertIn(ref, result["removed_refs"])
 
     def test_taken_over_draft_is_disposed_while_parent_is_active(self):
         ref, branch, tip = self._escalated_draft()

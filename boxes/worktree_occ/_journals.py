@@ -313,13 +313,13 @@ def recover_open(repo, state, pending):
     sync_directory(pending.parent)
 
 
-def collect_branch_snapshots(repo, state, inventory, *, apply, pending_targets=()):
+def collect_branch_snapshots(repo, state, inventory, *, apply, keep_delegation, pending_targets=()):
     def orphaned(target):
         return g.ref_oid(repo, target) is None and all(entry.branch != target for entry in g.worktrees(repo))
 
     def reserved(snapshot):
         if snapshot.contract.delegation_id:
-            return _records.for_child(state, snapshot).state == "ACTIVE"
+            return keep_delegation(_records.for_child(state, snapshot))
         return bool(_records.active_scopes(state, snapshot.target_ref))
 
     if apply:
