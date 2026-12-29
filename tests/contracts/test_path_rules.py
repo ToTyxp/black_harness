@@ -132,6 +132,39 @@ class PathRulesTests(unittest.TestCase):
                 self.assertTrue(allows_path(witness, right))
                 self.assertEqual(write_scopes_overlap(right, left), witness)
 
+    def test_casefold_expansion_witnesses(self):
+        name = "a" * 254 + "ß"
+        prefix = "a" * 126 + "ß"
+        suffix = "b" * 128
+        for first, second, expected in (
+            (name, name, name),
+            (name, "**", name),
+            ("d/" + name, "d/*", "d/" + name),
+            ("d/" + name, "d/" + name[:-1] + "ẞ", "d/" + name),
+            (name + "/a*", name + "/*b", name + "/ab"),
+            (name + "/" + name, name + "/**", name + "/" + name),
+            ("d/" + prefix + "*", "d/*" + suffix, "d/" + prefix + suffix),
+            ("d/" + "x" * 254 + "ﬃ", "d/*", "d/" + "x" * 254 + "ﬃ"),
+        ):
+            with self.subTest(first=first, second=second):
+                left, right = compile_scope([first]), compile_scope([second])
+                witness = write_scopes_overlap(left, right)
+                self.assertEqual(witness, expected)
+                self.assertEqual(write_scopes_overlap(right, left), witness)
+                self.assertEqual(repo_path(witness), witness)
+                self.assertTrue(allows_path(witness, left))
+                self.assertTrue(allows_path(witness, right))
+
+    def test_expanding_directory_blocks_file_in_both_directions(self):
+        name = "a" * 254 + "ß"
+        file_scope = compile_scope(["d/*"])
+        child_scope = compile_scope(["d/" + name + "/child"])
+        for left, right in ((file_scope, child_scope), (child_scope, file_scope)):
+            witness = write_scopes_overlap(left, right)
+            self.assertEqual(witness, "d/" + name)
+            self.assertTrue(conflicts_path(witness, left))
+            self.assertTrue(conflicts_path(witness, right))
+
     def test_overlong_leaf_intersection_has_no_witness(self):
         extra = compile_scope(["other/file"])
         for width in (128, 160):

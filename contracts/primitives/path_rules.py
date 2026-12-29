@@ -1,7 +1,7 @@
 """Positive file ownership and independent protection globs."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import unicodedata
 
@@ -44,6 +44,9 @@ def is_metadata_path(path: str) -> bool:
 class ScopeAtom:
     dirs: tuple[str, ...]
     leaf: str | None  # None owns only strict descendants.
+    # Spelling helps construct witnesses without changing ownership equality.
+    raw_dirs: tuple[str, ...] = field(default=(), compare=False)
+    raw_leaf: str | None = field(default=None, compare=False)
 
 
 Scope = tuple[ScopeAtom, ...]
@@ -58,7 +61,9 @@ def compile_scope(patterns, *, allow_brackets: bool = True) -> Scope:
                 or any(c in part for part in dirs for c in "*?")
                 or (dirs and "*" in leaf and "?" in leaf)):
             raise ValueError(f"Unsupported write scope: {pattern!r}")
-        atoms.append(ScopeAtom(tuple(dirs), None if leaf == "**" else leaf))
+        *raw_dirs, raw_leaf = pattern.split("/")
+        atoms.append(ScopeAtom(tuple(dirs), None if leaf == "**" else leaf,
+                               tuple(raw_dirs), None if leaf == "**" else raw_leaf))
     return tuple(atoms)
 
 
@@ -175,10 +180,44 @@ def _conflict(a, b):
     return "/".join((*a.dirs, leaf)) if leaf else None
 
 
+def _witness_component(part, index, atoms):
+    spellings = {part, unicodedata.normalize("NFC", part)}
+    expansions = set()
+    for atom in atoms:
+        if index < len(atom.raw_dirs):
+            raw = atom.raw_dirs[index]
+        elif index == len(atom.dirs) and atom.raw_leaf is not None:
+            raw = atom.raw_leaf
+        else:
+            continue
+        if fold(raw) == part:
+            spellings.add(raw)
+        # A common wildcard leaf can contain literals from both patterns.
+        for char in raw:
+            folded = fold(char)
+            if len(folded) > 1:
+                expansions.add((folded, char))
+    restored = part
+    for folded, char in sorted(expansions, key=lambda item: (-len(item[0]), item)):
+        restored = restored.replace(folded, char)
+    spellings.add(unicodedata.normalize("NFC", restored))
+    return min((value for value in spellings if fold(value) == part),
+               key=lambda value: (len(value), value), default=part)
+
+
+def _witness_spellings(path, a, b):
+    yield path
+    composed = unicodedata.normalize("NFC", path)
+    if composed != path:
+        yield composed
+    # NFC cannot reverse case folding such as ß → ss. Recover each component
+    # independently so a short directory and leaf can come from opposite sides.
+    yield "/".join(_witness_component(part, i, (a, b))
+                   for i, part in enumerate(path.split("/")))
+
+
 def _validated_witness(path, a, b):
-    # Folded components can exceed the repository limit even when their
-    # composed spelling fits. Never truncate a witness or change its meaning.
-    for candidate in (path, unicodedata.normalize("NFC", path)):
+    for candidate in _witness_spellings(path, a, b):
         try:
             repo_path(candidate)
         except ValueError:
