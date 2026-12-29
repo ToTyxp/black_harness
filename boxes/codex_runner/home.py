@@ -101,7 +101,9 @@ def _copy_auth(source: Path, home: Path) -> None:
 
 
 def _toml_key(key: str) -> str:
-    return key if key and all(ch.isalnum() or ch in "-_" for ch in key) else dumps_strict(key, ensure_ascii=False)
+    if key and key.isascii() and all(ch.isalnum() or ch == "_" for ch in key):
+        return key
+    return dumps_strict(key, ensure_ascii=False)
 
 
 def _toml_value(value: object) -> str:

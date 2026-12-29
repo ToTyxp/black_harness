@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 import time
+import tomllib
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -218,6 +219,20 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
         pool.home = home
         return pool
 
+    def test_service_tier_fallback_requires_a_tier_rejection(self) -> None:
+        for detail in (
+            "unknown model frontier", "unsupported model frontier-v2", "invalid serviceTierName",
+            "unknown my_service_tier", "serviceTier recorded successfully",
+        ):
+            with self.subTest(detail=detail):
+                self.assertFalse(should_fallback_service_tier(detail, "ultrafast", ("fast",)))
+        for detail in (
+            "unknown tier: ultrafast", "Invalid serviceTier: ultrafast", "service_tier not supported",
+            "service tier unavailable", "ultrafast is disabled",
+        ):
+            with self.subTest(detail=detail):
+                self.assertTrue(should_fallback_service_tier(detail, "ultrafast", ("fast",)))
+
     def test_service_tier_catalog_selection(self) -> None:
         profile_home = self.config.parent
         (profile_home / "config.toml").write_text(
@@ -316,6 +331,33 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
         unsupported_pool._last_catalog_attempt = 0.0
         await unsupported_pool._ensure_model_catalog()
         self.assertEqual(len(rpc_calls), 1)
+
+    def test_prepare_home_round_trips_quoted_profile_and_nested_keys(self) -> None:
+        source = self.config.parent
+        self.enterContext(patch.dict(os.environ, HOME=str(source), CODEX_HOME=str(source)))
+        native = (
+            'profile = "中文"\n'
+            '[profiles."中文"]\n'
+            'model = "selected-model"\n'
+            'model_reasoning_effort = "high"\n'
+            '[profiles."中文"."嵌套.表"]\n'
+            '"选项" = true\n'
+            '[profiles."two words"]\n'
+            'model = "second-model"\n'
+            '[profiles."fast-lane"]\n'
+            'model = "third-model"\n'
+            '[model_providers."提供商".http_headers]\n'
+            '"X-Custom" = "value"\n'
+        )
+        (source / "config.toml").write_text(native, encoding="utf-8")
+        home = prepare_home(self.config, {})
+        rendered = (home / "config.toml").read_text(encoding="utf-8")
+        actual = tomllib.loads(rendered)
+        for key, value in tomllib.loads(native).items():
+            self.assertEqual(actual[key], value)
+        self.assertIn('[profiles."fast-lane"]', rendered)
+        self.assertEqual(inherited_model(home), "selected-model")
+        self.assertEqual(inherited_effort(home), "high")
 
     def test_prepare_home_preserves_valid_cache_regardless_of_tiers(self) -> None:
         self.enterContext(patch.dict(os.environ, HOME=str(self.config.parent), CODEX_HOME=str(self.config.parent)))
