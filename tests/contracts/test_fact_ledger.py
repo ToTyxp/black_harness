@@ -493,6 +493,61 @@ class FactLedgerTests(unittest.TestCase):
                          "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12])
         self.assertEqual(self.ledger.summarize_recent().total_events, 1)
 
+    def test_legacy_surrogate_escaped_paths_remain_readable_without_rewriting_journal(self):
+        self.events.mkdir(parents=True)
+        daily = self.events / "2026-01-01.jsonl"
+        workspace = os.fsdecode(b"/workspace/repo-\xff-\x80/" + "中文/🙂/".encode("utf-8")) + r"\udcff"
+        repo = os.fsdecode(b"/workspace/repo-\xff")
+        transcript = os.fsdecode(b"/logs/turn-\xfe.jsonl")
+        legacy_row = {
+            "event_id": "evt_20260101_abcdef012345",
+            "ts": "2026-01-01T00:00:00+00:00",
+            "ts_minute": "2026-01-01T00:00Z",
+            "repo_hash": "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12],
+            "component": "codex_runner",
+            "action": "turn_failed",
+            "exit_code": 1,
+            "duration_ms": 15,
+            "is_anomaly": True,
+            "anomaly_type": "TURN_EXEC_ERROR",
+            "local_only": {
+                "workspace": workspace,
+                "repo": repo,
+                "conversation_id": None,
+                "transcript_path": transcript,
+                "raw_diag": r"\udcff",
+            },
+        }
+        legacy_line = json.dumps(legacy_row, separators=(",", ":")).encode("utf-8") + b"\n"
+        with self.assertRaises(ValueError):
+            loads_strict(legacy_line)
+        corrupt_lines = (
+            b'{"event_id":"evt_20260101_000000000001","local_only":{"repo":"\\ud800"}}\n'
+            b'{"event_id":"evt_20260101_000000000002","local_only":{"repo":"\\udc7f"}}\n'
+            b'{"event_id":"evt_20260101_000000000003","local_only":{"raw_diag":"\\udcff"}}\n'
+            b'{"event_id":"\\udcff","local_only":{"repo":"/ok"}}\n'
+            b'{"event_id":"evt_20260101_000000000004","local_only":{"\\udcff":"/ok"}}\n'
+            b'{"event_id":"evt_20260101_000000000005","x":1,"x":2,"local_only":{"repo":"\\udcff"}}\n'
+        )
+        daily.write_bytes(legacy_line + corrupt_lines)
+        before = daily.read_bytes()
+
+        summary = self.ledger.summarize_recent()
+        self.assertEqual((summary.total_events, summary.anomaly_count), (1, 1))
+        self.assertEqual(summary.recent_anomalies[0]["event_id"], "evt_20260101_abcdef012345")
+        self.assertNotIn("local_only", summary.recent_anomalies[0])
+
+        matched = self.ledger.summarize_recent(workspace=workspace)
+        self.assertEqual((matched.total_events, matched.anomaly_count), (1, 1))
+        self.assertEqual(self.ledger.summarize_recent(workspace=os.fsencode(workspace).hex()).total_events, 0)
+        self.assertEqual(self.ledger.summarize_recent(workspace=os.fsdecode(b"/workspace/repo-\xfe")).total_events, 0)
+        self.assertEqual(daily.read_bytes(), before)
+
+        new_id = self.ledger.append_event(FactEventInput("codex_runner", "probe", 0, workspace=workspace, repo=repo))
+        self.assertNotEqual(new_id, "evt_20260101_abcdef012345")
+        self.assertEqual(self.ledger.summarize_recent(workspace=workspace).total_events, 2)
+        self.assertEqual(daily.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

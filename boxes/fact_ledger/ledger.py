@@ -22,22 +22,13 @@ from vocab import BbxError, EventId
 
 from ._index import WriteIndex, _reference_key, has_reference
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
-from .storage import append_record, append_records, daily_files, events_directory, open_regular, read_records
+from .storage import (
+    append_record, append_records, daily_files, encode_local_path, events_directory, open_regular, read_records,
+)
 
 
 def _digest(value: str) -> str:
     return hashlib.sha256(os.fsencode(value)).hexdigest()
-
-
-def _local_path(value: str | None) -> str | dict[str, str] | None:
-    """Tag filesystem bytes separately so no literal UTF-8 path can alias them."""
-    if value is None:
-        return None
-    try:
-        str.encode(value, "utf-8")
-    except UnicodeEncodeError:
-        return {"fs_bytes_hex": os.fsencode(value).hex()}
-    return value
 
 
 def _repo_hash(repo: str) -> str:
@@ -83,10 +74,10 @@ def _record(event: FactEventInput, action: str, key: str | None) -> tuple[str, d
         }
     else:
         record["local_only"] = {
-            "workspace": _local_path(event.workspace),
-            "repo": _local_path(event.repo),
+            "workspace": encode_local_path(event.workspace),
+            "repo": encode_local_path(event.repo),
             "conversation_id": event.conversation_id,
-            "transcript_path": _local_path(event.transcript_path),
+            "transcript_path": encode_local_path(event.transcript_path),
             "raw_diag": event.raw_diag,
         }
         if event.preflight_event_id:
@@ -169,7 +160,7 @@ class FactLedger:
         metric_totals = {"tok_per_sec": 0.0, "cache_hit_rate": 0.0}
         metric_counts = dict.fromkeys(metric_totals, 0)
         workspace_hash = _digest(workspace)
-        workspace_path = _local_path(workspace)
+        workspace_path = encode_local_path(workspace)
         with events_directory(self._log_dir) as dir_fd:
             if dir_fd is None:
                 return LedgerStatsSummary(0, 0)
