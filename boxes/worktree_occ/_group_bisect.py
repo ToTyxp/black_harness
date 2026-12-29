@@ -182,7 +182,7 @@ def evaluate_group(repo, base_sha, tip, prior_slices, passed, group):
 
     trees = [tip, *(item.landed_oid for item in group)]
     u_full = sorted(prior_cmds | {item.verify_cmd for item in group})
-    fail_cmd, fail_res = _verify_prefix(repo, trees[-1], u_full, memo)
+    fail_cmd, _ = _verify_prefix(repo, trees[-1], u_full, memo)
     if fail_cmd is None:
         return BisectOutcome(
             tuple(group), None, None, None,

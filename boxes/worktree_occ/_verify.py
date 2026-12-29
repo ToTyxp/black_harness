@@ -577,9 +577,7 @@ def _postcheck(log, checkout, head, main, base_ref, base_sha):
 
 
 def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sha=None, *,
-               start=None, template_ms=0, mark_stopped=None):
-    if start is None:
-        start = time.perf_counter()
+               start, template_ms=0, mark_stopped=None):
     safe_to_release = True
     rc = None
     paths, tail = (), ""
