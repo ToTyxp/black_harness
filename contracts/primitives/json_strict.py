@@ -80,8 +80,10 @@ def load_json_strict(raw: str | bytes | bytearray, *, phase: str = "cli") -> Any
         raise BbxError(phase, code, str(exc), exit_code=2) from exc
 
 
-def _check_object_keys(value: Any) -> None:
-    if isinstance(value, dict):
+def _check_encodable(value: Any) -> None:
+    if isinstance(value, str):
+        str.encode(value, "utf-8")
+    elif isinstance(value, dict):
         names = set()
         for key, child in value.items():
             if not isinstance(key, str):
@@ -91,16 +93,16 @@ def _check_object_keys(value: Any) -> None:
             if name in names:
                 raise _DuplicateKey(f"Duplicate JSON key: {name}")
             names.add(name)
-            _check_object_keys(child)
+            _check_encodable(child)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            _check_object_keys(child)
+            _check_encodable(child)
 
 
 def dumps_strict(obj: Any, *, ensure_ascii: bool = True, sort_keys: bool = False,
                  indent: int | str | None = None, separators: tuple[str, str] | None = None) -> str:
     try:
-        _check_object_keys(obj)
+        _check_encodable(obj)
         return json.dumps(obj, allow_nan=False, ensure_ascii=ensure_ascii, sort_keys=sort_keys,
                           indent=indent, separators=separators)
     except StrictJsonError:

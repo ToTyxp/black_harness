@@ -48,6 +48,32 @@ class FactLedgerIndexTests(unittest.TestCase):
         self.assertEqual(reopened.append_event(followup), ids[0])
         self.assertEqual(reopened.summarize_recent().total_events, 1)
 
+    def test_filesystem_byte_paths_survive_preflight_lookup_and_index_rebuild(self):
+        repo = os.fsdecode(b"/workspace/repo-\xff")
+        event = FactEventInput(
+            "codex_runner", "turn_preflight", 0, repo=repo, workspace=repo,
+            transcript_path=repo + "/turn.jsonl", preflight_event_id="byte-path-ref",
+            idempotency_key="byte-path-reserve",
+        )
+        first = self.ledger.append_event(event)
+        daily, = self.events.glob("*.jsonl")
+        index, = self.events.glob(".*.keys-v2")
+        before = daily.read_bytes()
+        self.assertTrue(self.ledger.has_preflight_event("byte-path-ref"))
+        index.unlink()
+        reopened = FactLedger(self.root)
+        self.assertTrue(reopened.has_preflight_event("byte-path-ref"))
+        self.assertTrue(reopened.has_preflight_event(first))
+        self.assertFalse(index.exists())
+        self.assertEqual(reopened.append_event(event), first)
+        self.assertTrue(index.is_file())
+        rebuilt = json.loads(index.read_bytes().split(b"\n", 1)[1])
+        self.assertEqual(rebuilt["keys"]["byte-path-reserve"], first)
+        self.assertEqual(rebuilt["refs"]["byte-path-ref"], first)
+        self.assertEqual(FactLedger(self.root).append_event(replace(event, idempotency_key=None)), first)
+        self.assertEqual(daily.read_bytes(), before)
+        self.assertEqual(reopened.summarize_recent(workspace=repo).total_events, 1)
+
     def test_merge_session_folds_only_sha_in_pending_and_persisted_refs(self):
         prefix = "merge_sess_Team_A_"
         raw = prefix + "ABCdef012345"

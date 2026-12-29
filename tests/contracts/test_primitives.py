@@ -250,6 +250,17 @@ class StrictJsonTests(unittest.TestCase):
             load_json_strict("[")
         self.assertEqual(caught.exception.phase, "cli")
 
+    def test_encoder_requires_unicode_scalars_in_keys_and_values(self):
+        for encode in (dumps_strict, dumps_bytes_strict):
+            for ensure_ascii in (True, False):
+                for bad in ("\ud800", "\udcff", "before\udfffafter", "\ud83d\ude42"):
+                    for obj in (bad, {"items": [(bad,)]}, ({"nested": [{bad: 1}]},)):
+                        with self.subTest(encode=encode, ensure_ascii=ensure_ascii, obj=obj), \
+                                self.assertRaises(StrictJsonError):
+                            encode(obj, ensure_ascii=ensure_ascii)
+                valid = {"🙂": ["消息", r"\ud800", "🎫"]}
+                self.assertEqual(loads_strict(encode(valid, ensure_ascii=ensure_ascii)), valid)
+
     def test_encoder_rejects_non_string_keys_and_name_collisions(self):
         for encode in (dumps_strict, dumps_bytes_strict):
             for key, name in ((1, "1"), (1.5, "1.5"), (True, "true"), (False, "false"), (None, "null")):

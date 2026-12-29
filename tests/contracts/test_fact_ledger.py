@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
+from contracts.primitives.json_strict import loads_strict
 from vocab import BbxError
 
 
@@ -455,12 +456,42 @@ class FactLedgerTests(unittest.TestCase):
         expected = "repo_" + sha256(os.fsencode(real_repo.resolve())).hexdigest()[:12]
         self.assertEqual([item["repo_hash"] for item in items], [expected, expected])
 
+    def test_filesystem_paths_round_trip_and_match_only_the_original_workspace(self):
+        workspace = os.fsdecode(b"/workspace/project-\xff")
+        repo = os.fsdecode(b"/workspace/repo-\xfe")
+        transcript = os.fsdecode(b"/logs/turn-\x80.jsonl")
+        event = FactEventInput(
+            "codex_runner", "turn_failed", 1, workspace=workspace, repo=repo,
+            transcript_path=transcript, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+        )
+        literal = os.fsencode(workspace).hex()
+        ordinary = replace(event, workspace=literal, repo="/工作区/项目", transcript_path="/日志/🙂.jsonl")
+        delegated = FactEventInput("worktree_occ", "delegate_open", 0, workspace=workspace, repo=repo)
+        ids = self.ledger.append_events((event, ordinary, delegated))
+        rows = [loads_strict(line) for daily in sorted(self.events.glob("*.jsonl"))
+                for line in daily.read_bytes().splitlines()]
+        self.assertEqual(tuple(row["event_id"] for row in rows), ids)
+        for field in ("workspace", "repo", "transcript_path"):
+            encoded = rows[0]["local_only"][field]
+            self.assertEqual(os.fsdecode(bytes.fromhex(encoded["fs_bytes_hex"])), getattr(event, field))
+            self.assertEqual(rows[1]["local_only"][field], getattr(ordinary, field))
+        self.assertEqual(rows[2]["local_only"], {"workspace_hash": sha256(os.fsencode(workspace)).hexdigest()})
+        reopened = FactLedger(self.root)
+        self.assertEqual(reopened.summarize_recent().total_events, 3)
+        summary = reopened.summarize_recent(workspace=workspace)
+        self.assertEqual((summary.total_events, summary.anomaly_count), (2, 1))
+        self.assertEqual(summary.recent_anomalies[0]["event_id"], ids[0])
+        self.assertNotIn("local_only", summary.recent_anomalies[0])
+        self.assertEqual(reopened.summarize_recent(workspace=literal).total_events, 1)
+        self.assertEqual(reopened.summarize_recent(workspace=os.fsdecode(b"/workspace/project-\xfe")).total_events, 0)
+
     def test_repo_hash_preserves_filesystem_bytes(self):
         repo = os.fsdecode(b"/workspace/repo-\xff")
         self.ledger.append_event(FactEventInput("bbx_cli", "probe", 0, repo=repo))
         (daily,) = self.events.glob("*.jsonl")
-        self.assertEqual(json.loads(daily.read_bytes())["repo_hash"],
+        self.assertEqual(loads_strict(daily.read_bytes())["repo_hash"],
                          "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12])
+        self.assertEqual(self.ledger.summarize_recent().total_events, 1)
 
 
 if __name__ == "__main__":
