@@ -207,7 +207,7 @@ def _capture(
     return code, output, stderr.text()
 
 
-def _limit_text(request_id: str | None = None) -> str:
+def _limit_text(request_id: str | None) -> str:
     payload = {"ok": False, "code": "MCP_OUTPUT_LIMIT_EXCEEDED", "evidence_incomplete": True}
     if request_id is not None:
         text = dumps_strict({**payload, "request_id": request_id}, ensure_ascii=False, separators=(",", ":"))
@@ -216,13 +216,13 @@ def _limit_text(request_id: str | None = None) -> str:
     return dumps_strict(payload)
 
 
-def _tool_result(text: str, *, failed: bool = False, request_id: str | None = None) -> dict[str, Any]:
+def _tool_result(text: str, *, failed: bool, request_id: str | None = None) -> dict[str, Any]:
     if len(text.encode("utf-8")) > _OUTPUT_LIMIT:
         text, failed = _limit_text(request_id), True
     return {"content": [{"type": "text", "text": text}], "isError": failed}
 
 
-def _output_result(code: int, stdout: str, request_id: str | None = None) -> dict[str, Any]:
+def _output_result(code: int, stdout: str, request_id: str | None) -> dict[str, Any]:
     try:
         decoded = loads_strict(stdout)
     except (ValueError, RecursionError):
