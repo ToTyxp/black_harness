@@ -141,8 +141,16 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   const ids = new Set([...(metrics.started_attempt_ids ?? []), ...(turn?.started_attempt_ids ?? []),
     ...(round.started_attempt_ids ?? []), ...Object.keys(states).filter(id => states[id] === 'started')]);
   const startedIds = [...ids].filter(id => states[id] !== 'unused');
+  const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
+  const prior = round.prior_turn_ids ?? turn?.prior_turn_ids ?? [];
+  // Dictionary order carries no chronology. Array positions are logical context indices.
+  const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id => states[id] !== 'unused');
+  const priorTurns = Array.isArray(prior) ? prior.map((tid, i) => [i, tid]) :
+    priorAttempts.map(id => [context(id), prior[id]]).sort(([a], [b]) => a - b);
+  const priorIds = new Set(priorTurns.map(([, tid]) => tid));
+  const nextContext = priorTurns.length ? priorTurns.at(-1)[0] + 1 : 0;
   const events = new Set();
-  for (const id of new Set([...startedIds, ...Object.keys(states), round.budget?.attempt_id])) {
+  for (const id of new Set([...startedIds, ...priorAttempts, ...Object.keys(states), round.budget?.attempt_id])) {
     if (states[id] === 'unused') continue;
     for (const event of byAttempt.get(id) ?? []) events.add(event);
   }
@@ -152,10 +160,8 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     (!e.instance_id || e.instance_id === run.instance_id) && (!e.run_id || e.run_id === run.run_id) &&
     (!e.slice_id || e.slice_id === slice_id));
   const actual = linked.filter(started);
-  const prior = round.prior_turn_ids ?? turn?.prior_turn_ids ?? [];
-  const infer = !deterministic && !!(startedIds.length || actual.length || prior.length || recover);
+  const infer = !deterministic && !!(startedIds.length || actual.length || priorTurns.length || recover);
   const subturns = new Map();
-  const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
   const session = turn?.session_id || (recover && lease.thread_id) || round.session_id;
   function add(n, sid, tid, event) {
     const part = subturns.get(n) ?? { context_index: n };
@@ -166,15 +172,18 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   }
   if (infer) {
     for (const id of startedIds) add(context(id));
-    prior.forEach((tid, i) => add(i, session, tid));
+    for (const [n, tid] of priorTurns) {
+      add(n, session, tid);
+      grant(session, tid);
+    }
     for (const e of actual) add(context(e.correlation_id), e.session_id, e.turn_id, e);
     const last = Math.max(0, ...subturns.keys());
-    if (recover && !prior.includes(lease.turn_id) && (!lease.attempt_id || states[lease.attempt_id] !== 'unused')) {
-      add(Math.max(last, prior.length), lease.thread_id, lease.turn_id);
+    if (recover && !priorIds.has(lease.turn_id) && (!lease.attempt_id || states[lease.attempt_id] !== 'unused')) {
+      add(Math.max(last, nextContext), lease.thread_id, lease.turn_id);
     } else if (turn && (startedIds.length || actual.length) && metrics.turn_started !== false &&
         !['session_busy', 'POOL_BINDING_MISMATCH', 'BUDGET_REJECTED'].includes(turn.reason) &&
-        (!turn.turn_id || !prior.includes(turn.turn_id))) {
-      const n = Math.max(last, prior.length);
+        (!turn.turn_id || !priorIds.has(turn.turn_id))) {
+      const n = Math.max(last, nextContext);
       if (!turn.turn_id || startedIds.some(id => context(id) === n) || actual.some(e => e.turn_id === turn.turn_id)) {
         add(n, session, turn.turn_id);
         if (!subturns.get(n).event) subturns.get(n).metrics = metrics;

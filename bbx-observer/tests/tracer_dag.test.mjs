@@ -217,6 +217,50 @@ test('OCC and ledger correlate archived worker attempts and paired deputy snapsh
   assert.deepEqual([...linked.grants.codex.get('thread').allowedTurnIds], ['worker']);
 });
 
+test('OCC prior turn dictionaries bind by attempt context and authorize only executed turns', async t => {
+  const { root, repo, save, branch } = fixture(t);
+  const path = join(root, 'archive/runs/prior.json');
+  const round = {
+    attempt_states: { base: 'started' },
+    context_attempt_states: { 'base:ctx1': 'started', 'base:ctx2': 'started', 'base:ctx3': 'unused' },
+    prior_turn_ids: { 'base:ctx1': 'second', 'base:ctx3': 'unused', base: 'first' },
+    turn: { session_id: 'thread', turn_id: 'last' },
+  };
+  const write = prior_turn_ids => save(path, { run_id: 'prior', instance_id: branch.instance_id,
+    target_ref: branch.target_ref, slices: { s: { rounds: [{ ...round, prior_turn_ids }] } } });
+  write(round.prior_turn_ids);
+  const cache = new ByteBudgetLru(1024 * 1024);
+  const read = () => ingestOcc({ primary: repo, root }, cache);
+  const occ = await read();
+  assert.deepEqual(await read(), occ);
+  assert.equal(occ.corrupt.runs, 0);
+  assert.equal(occ.rawCounts.runs, 1);
+  assert.equal(occ.rawCounts.slice_rounds, 1);
+  assert.equal(occ.rawCounts.started_attempts, 3);
+  const linked = correlateFacts({ repo, facts: occ.facts });
+  const [worker] = linked.runs.get('prior').rounds;
+  assert.deepEqual(worker.subturns.map(s => [s.context_index, s.turn_id]),
+    [[0, 'first'], [1, 'second'], [2, 'last']]);
+  assert.deepEqual(linked.grants.codex.get('thread').allowedTurnIds, new Set(['first', 'second', 'last']));
+  for (const invalid of [{ base: 42 }, { '': 'first' }, 'first']) {
+    write(invalid);
+    const damaged = await read();
+    assert.equal(damaged.corrupt.runs, 1);
+    assert.equal(damaged.rawCounts.runs, 0);
+    assert.equal(correlateFacts({ repo, facts: damaged.facts }).grants.codex.size, 0);
+  }
+});
+
+test('sparse prior turn dictionaries preserve context indices across lease recovery', () => {
+  const lease = { run_id: 'a', slice_id: 's', lease_id: 'l', generation: 1, state: 'UNKNOWN',
+    thread_id: 'thread', turn_id: 'live', pool_instance_id: 'pool' };
+  const linked = link([instance(), run('a', { s: { lease, rounds: [{ lease_id: 'l', generation: 1,
+    prior_turn_ids: { 'base:ctx2': 'prior' } }] } })]);
+  const [worker] = linked.runs.get('a').rounds;
+  assert.deepEqual(worker.subturns.map(s => [s.context_index, s.turn_id]), [[2, 'prior'], [3, 'live']]);
+  assert.deepEqual(linked.grants.codex.get('thread').allowedTurnIds, new Set(['prior', 'live']));
+});
+
 test('only authenticated merge history contributes reviews and damaged lease indexes grant no turns', async t => {
   const { root, repo, save } = fixture(t);
   const receipt = { instance_id: 'past', target_ref: 'refs/heads/feat/past', verified_sha: 'sha' };

@@ -165,7 +165,9 @@ function countRun(row) {
         for (const id of ids) if (states[id] !== 'unused') started.add(id);
       }
       const prior = round.prior_turn_ids ?? round.turn?.prior_turn_ids ?? [];
-      check(Array.isArray(prior) && prior.every(identifier));
+      // OCC stores attempt_id → turn_id. Positional arrays retain their original ordering.
+      check(Array.isArray(prior) ? prior.every(identifier) : object(prior) &&
+        Object.entries(prior).every(([attempt, tid]) => attempt.length > 0 && identifier(tid)));
       attempts += started.size;
     }
   }
