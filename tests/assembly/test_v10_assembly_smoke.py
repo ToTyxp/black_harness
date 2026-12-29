@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+from unittest.mock import patch
+
+from contracts.ports.runner_contract import TurnResult
 from tests.assembly import _assembly_test_base
 from tests.assembly.fixtures import git, ledger_rows
 
@@ -23,6 +27,80 @@ class AssemblySmokeTests(_assembly_test_base.AssemblyTestBase):
         event = next(row for row in rows if row["event_id"] == result["preflight_event_id"])
         self.assertEqual(event["anomaly_type"], "TURN_LOOP_BREAKER")
         self.assertEqual(event["metrics"]["step_count"], 4)
+
+    def test_expect_round_rejects_non_ascii_digits(self) -> None:
+        repo = self.tmp / "round"
+        self.init_repo(repo)
+        for command in ("run", "reverify"):
+            for value in ("²", "r²", "１", "r١"):
+                with self.subTest(command=command, value=value):
+                    result = self._local_bbx(self.runtime, command, str(repo), "run1", "s1",
+                                             "--expect-round", value, expected_code=2)
+                    self.assertEqual(result["code"], "INVALID_EXPECT_ROUND")
+
+    def test_consult_initial_head_failure(self) -> None:
+        repo = self.tmp / "unborn"
+        self.init_repo(repo)
+        git(repo, "symbolic-ref", "HEAD", "refs/heads/unborn")
+        with patch.object(self.runtime.runner, "run_turn") as runner:
+            result = self._local_bbx(self.runtime, "consult", str(repo), "--prompt-text", "Read", expected_code=2)
+        runner.assert_not_called()
+        self.assertEqual((result["phase"], result["code"]), ("consult", "REPO_HEAD_UNAVAILABLE"))
+
+    def test_post_turn_head_failure_preserves_text_and_separate_events(self) -> None:
+        text = "完整正文\n"
+        for command in ("exec", "consult"):
+            with self.subTest(command=command):
+                repo = self.tmp / command
+                self.init_repo(repo)
+                out = self.tmp / "answer.md"
+                out.write_text("previous", encoding="utf-8")
+                options = ("--out", str(out)) if command == "exec" else ()
+
+                def finish(request):
+                    git(repo, "symbolic-ref", "HEAD", "refs/heads/unborn")
+                    return TurnResult(True, 0, raw_text=text, metrics={"step_count": 3})
+
+                with patch.object(self.runtime.runner, "run_turn", side_effect=finish):
+                    result = self._local_bbx(self.runtime, command, str(repo), "--prompt-text", "Read",
+                                             *options, expected_code=2)
+                self.assertFalse(result["ok"])
+                self.assertEqual((result["phase"], result["code"]), (command, "REPO_HEAD_UNAVAILABLE"))
+                self.assertEqual(result["exit_code"], 2)
+                self.assertIsNone(result["repo_head_sha"])
+                self.assertIsNone(result["out"])
+                self.assertEqual(result["raw_text"], text)
+                self.assertEqual(result["partial_output_bytes"], len(text.encode("utf-8")))
+                self.assertEqual(Path(result["partial_out"]).read_text(encoding="utf-8"), text)
+                self.assertEqual(out.read_text(encoding="utf-8"), "previous")
+                if command == "exec":
+                    self.assertEqual(Path(result["partial_out"]), out.with_suffix(".md.partial"))
+                rows = ledger_rows(self.log_dir)
+                completed = [row for row in rows if row["action"] == "turn_complete"]
+                rejected = [row for row in rows if row["action"] == "cli_rejected"]
+                expected = 1 if command == "exec" else 2
+                self.assertEqual((len(completed), len(rejected)), (expected, expected))
+                self.assertEqual(completed[-1]["metrics"]["step_count"], 3)
+                self.assertEqual(rejected[-1]["event_id"], result["preflight_event_id"])
+                self.assertEqual(rejected[-1]["exit_code"], 2)
+
+    def test_exec_reports_committed_output_when_partial_cleanup_fails(self) -> None:
+        repo = self.tmp / "cleanup"
+        self.init_repo(repo)
+        out = self.tmp / "answer.md"
+        partial = self.tmp / "answer.md.partial"
+        partial.mkdir()
+        unrelated = partial / "keep"
+        unrelated.write_bytes(b"keep")
+        with patch.object(self.runtime.runner, "run_turn", return_value=TurnResult(True, 0, raw_text="answer")):
+            result = self._local_bbx(self.runtime, "exec", str(repo), "--prompt-text", "Read",
+                                     "--out", str(out), expected_code=1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "PARTIAL_CLEANUP_FAILED")
+        self.assertIn(str(partial), result["error"])
+        self.assertEqual(result["out"], str(out))
+        self.assertEqual(out.read_bytes(), b"answer")
+        self.assertEqual(unrelated.read_bytes(), b"keep")
 
     def test_submit_single_intent_and_agy_session(self) -> None:
         repo = self.tmp / "single"
