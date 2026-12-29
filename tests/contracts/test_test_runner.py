@@ -397,12 +397,81 @@ class SmallBase(RuntimeTestBase):
                                     "--first", "tests/sample/test_a.py")
         self.assertEqual(ordered, ["tests.sample.test_c", "tests.sample.test_b", "tests.sample.test_a"])
 
+    def test_first_validates_members_before_mapping_to_scheduled_tasks(self):
+        contracts = self.root / "tests/contracts"
+        contracts.mkdir()
+        (contracts / "__init__.py").touch()
+        (contracts / "test_priority.py").write_text('''
+import unittest
+
+class Ordinary(unittest.TestCase):
+    def test_a(self): pass
+    def test_b(self): pass
+''')
+        self.write_assembly_suite()
+        (self.root / "tests/assembly/test_bulk.py").write_text('''
+import unittest
+from pathlib import Path
+
+class RuntimeTestBase(unittest.TestCase):
+    pass
+
+class Split(RuntimeTestBase):
+    def test_a(self): self.assertEqual("longer method", "longer method")
+    def test_b(self): pass
+
+class Shared(RuntimeTestBase):
+    @classmethod
+    def setUpClass(cls):
+        with Path("fixture_calls").open("a") as stream:
+            print("setup", file=stream)
+
+    def test_a(self): pass
+    def test_b(self): pass
+''')
+        ordinary = "tests.contracts.test_priority"
+        bulk = "tests.assembly.test_bulk"
+        marker = self.root / "fixture_calls"
+        for module, granularity, member, expected in (
+            (ordinary, "class", "Ordinary", f"{ordinary}.Ordinary"),
+            (ordinary, "class", "Ordinary.test_b", f"{ordinary}.Ordinary"),
+            (ordinary, "class", "Ordinary.test_unknown", None),
+            (bulk, "class", "Split.test_b", f"{bulk}.Split.test_b"),
+            (bulk, "class", "Shared.test_b", f"{bulk}.Shared"),
+            (bulk, "class", "Split.test_unknown", None),
+            (ordinary, "module", "Ordinary.test_b", ordinary),
+            (ordinary, "module", "Ordinary.test_unknown", None),
+        ):
+            selector = f"{module}.{member}"
+            with self.subTest(granularity=granularity, selector=selector):
+                args = (module, "--granularity", granularity)
+                marker.unlink(missing_ok=True)
+                if expected is None:
+                    output = self.run_cli(*args, "--first", selector, expected=2)
+                    self.assertIn(f"matches no selected tasks: {selector!r}", output)
+                    self.assertNotIn("PASS ", output)
+                    self.assertFalse(marker.exists())
+                    continue
+                baseline = self.passed_tasks(*args)
+                marker.unlink(missing_ok=True)
+                ordered = self.passed_tasks(*args, "--first", selector,
+                                            "--first", "tests.sample.test_c")
+                tiny = "tests.sample.test_c" if granularity == "module" else "tests.sample.test_c.Tiny"
+                self.assertEqual(ordered, [expected, tiny] + [
+                    task for task in baseline if task not in (expected, tiny)
+                ])
+                self.assertCountEqual(ordered, baseline)
+                if module == bulk:
+                    self.assertEqual(marker.read_text().splitlines(), ["setup"])
+
     def test_rejects_each_unmatched_selector_and_removed_option(self):
         for args in [
             ("--first", "tests.sample.test_a,tests.sample.test_b.Missing"),
             ("--first", "tests.sample.test_a,"),
             ("--first", "tests/sample/test_missing.py"),
             ("--granularity", "module", "--first", "tests.sample.test_missing.Case"),
+            ("--granularity", "module", "--first", "tests.sample.test_a.Missing"),
+            ("--granularity", "module", "--first", "tests.sample.test_a.Large.setUp"),
             ("--granularity", "module", "--first", "tests.sample.test_a.Large."),
             ("--first", "tests.sample"),
             ("--exclude-modules", "tests.sample.test_a"),

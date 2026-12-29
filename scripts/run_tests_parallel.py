@@ -74,6 +74,16 @@ def _source_sizes(path):
     }
 
 
+def _test_methods(case, loader):
+    if (not isinstance(case, type) or not issubclass(case, unittest.TestCase)
+            or case in (unittest.TestCase, unittest.FunctionTestCase)):
+        return []
+    methods = loader.getTestCaseNames(case)
+    if not methods and hasattr(case, "runTest"):
+        return ["runTest"]
+    return methods
+
+
 def _class_tasks(module, path):
     size = path.stat().st_size
     try:
@@ -88,11 +98,8 @@ def _class_tasks(module, path):
     tasks = []
     for name in dir(loaded):
         case = getattr(loaded, name)
-        if (not isinstance(case, type) or not issubclass(case, unittest.TestCase)
-                or case in (unittest.TestCase, unittest.FunctionTestCase)):
-            continue
-        methods = loader.getTestCaseNames(case)
-        if not methods and not hasattr(case, "runTest"):
+        methods = _test_methods(case, loader)
+        if not methods:
             continue
         weight = max(_BASE_WEIGHTS.get(base.__name__, 1) for base in case.__mro__)
         class_size, method_sizes = sizes.get(case.__name__, (size, {}))
@@ -109,24 +116,41 @@ def _class_tasks(module, path):
     return tasks or [(False, size, module)]
 
 
-def _prioritize(tasks, modules, tiers, granularity, parser):
+def _selector_tasks(tasks, modules, name):
+    module = name
+    members = []
+    while module not in modules:
+        module, sep, part = module.rpartition(".")
+        if not sep or not part.isidentifier() or len(members) == 2:
+            return []
+        members.insert(0, part)
+    if members:
+        try:
+            loaded = import_module(module)
+        except Exception:
+            # An unimportable module cannot establish membership for a selector.
+            return []
+        methods = _test_methods(getattr(loaded, members[0], None), unittest.TestLoader())
+        if not methods or (len(members) == 2 and members[1] not in methods):
+            return []
+
+    # A fixture can keep a whole class or module in a single scheduled task.
+    while name != module and name not in tasks:
+        children = [task for task in tasks if task.startswith(name + ".")]
+        if children:
+            return children
+        name = name.rpartition(".")[0]
+    return [task for task in tasks if task == name or task.startswith(name + ".")]
+
+
+def _prioritize(tasks, modules, tiers, parser):
     paths = {path.relative_to(ROOT).as_posix(): name for name, path in modules.items()}
     ranks = {}
     for rank, csv in enumerate(tiers):
         for raw in csv.split(","):
             selector = raw.strip()
             name = paths.get(selector, selector)
-            module = name
-            while module not in modules and "." in module:
-                parent, _, part = module.rpartition(".")
-                if not part.isidentifier():
-                    break
-                module = parent
-            if granularity == "module":
-                name = module
-            matches = [
-                task for task in tasks if task == name or task.startswith(name + ".")
-            ] if module in modules else []
+            matches = _selector_tasks(tasks, modules, name)
             if not matches:
                 parser.error(f"--first selector matches no selected tasks: {selector!r}")
             for task in matches:
@@ -250,7 +274,7 @@ def _schedule(args, parser, modules, suite_scratch, stack):
     estimates.sort(key=lambda item: (not item[0], -item[1], item[2]))
     tasks = [name for _, _, name in estimates]
     if args.first:
-        _prioritize(tasks, modules, args.first, args.granularity, parser)
+        _prioritize(tasks, modules, args.first, parser)
     extra_env = {}
     if any(module.startswith("tests.assembly.") for module in modules):
         from tests.assembly._assembly_test_base import SHARED_RELEASE_DIR_ENV, release_snapshot
