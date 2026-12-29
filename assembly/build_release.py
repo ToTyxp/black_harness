@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import fcntl
 import os
@@ -11,7 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from assembly._defaults import HOOK_TIMEOUT_SEC
 from contracts.cli.cli_contract import derive_mcp_timeouts
@@ -28,6 +28,11 @@ RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger"
 RUNTIME_MODULES = (
     "__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "bbx_job_host.py", "runtime_hook.py",
     "_defaults.py", "confirmation.py", "codex_project.py", "codex_hook.py",
+)
+RUNTIME_EXECUTABLES = (
+    "bin/bbx-codex-mode", "bin/bbx", "bin/bbx-mcp", "runtime/runtime_hook.py",
+    *(f"{directory}/{hook}" for directory in ("hooks", "boxes/worktree_occ/hooks")
+      for hook in ("pre-commit", "commit-msg")),
 )
 RETIRED_POSTHOC_SOURCE_PATHS = (
     "boxes/posthoc_steward", "boxes/arch_atlas", "contracts/atlas_contract.py", "assembly/steward_cli.py",
@@ -101,16 +106,7 @@ except Exception:
     raise SystemExit(0)""")
 
 
-def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:
-    if from_git:
-        host_timeout = _target_policy(src_root).host_timeout
-    else:
-        policy = load_model_policy(src_root / MODEL_POLICY_PATH.name)
-        _, host_timeout = derive_mcp_timeouts(
-            policy.max_turn_sec, worker_turn_sec=policy.max_worker_turn_sec,
-            worker_context=policy.worker_context,
-            catalog_sec=policy.timeouts["model_catalog_sec"], detach_sec=policy.timeouts["detach_sec"],
-        )
+def _runtime_mcp_config(host_timeout: int) -> dict:
     return {
         "mcpServers": {
             "bbx": {
@@ -123,14 +119,14 @@ def _runtime_mcp_config(src_root: Path, *, from_git: bool) -> dict:
     }
 
 
+def _ignore_release_entries(_dir: str, names: list[str]) -> set[str]:
+    return {n for n in names if n in {"__pycache__", ".DS_Store", ".gitkeep"} or n.endswith((".pyc", ".pyo"))}
+
+
 def _copy_clean_tree(src: Path, dst: Path) -> None:
     if not src.is_dir():
         raise BbxError("release", "MISSING_SOURCE_DIR", f"Missing required release source directory: {src}")
-
-    def _ignore(_dir: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in {"__pycache__", ".DS_Store", ".gitkeep"} or n.endswith((".pyc", ".pyo"))}
-
-    shutil.copytree(src, dst, symlinks=False, ignore=_ignore, dirs_exist_ok=True)
+    shutil.copytree(src, dst, symlinks=False, ignore=_ignore_release_entries, dirs_exist_ok=True)
 
 
 def _make_writable_recursive(target: Path) -> None:
@@ -154,6 +150,43 @@ def _freeze_readonly_recursive(target: Path, executables: set[Path]) -> None:
         os.chmod(dirpath, 0o555)
 
 
+@contextmanager
+def _pipeline_process(argv: list[str], **options):
+    with subprocess.Popen(argv, **options) as child:
+        try:
+            yield child
+        except BaseException:
+            child.kill()
+            raise
+
+
+def _extract_archive(repo_root: Path, oid: str, dest: Path, env: dict[str, str]) -> None:
+    # Neither producer nor consumer may block on diagnostics while the tar stream is live.
+    with TemporaryFile() as git_errors, TemporaryFile() as tar_errors:
+        with _pipeline_process(
+            ["git", "-C", str(repo_root), "archive", "--format=tar", oid],
+            stdout=subprocess.PIPE, stderr=git_errors, env=env,
+        ) as archive:
+            assert archive.stdout is not None
+            with _pipeline_process(
+                ["tar", "-xf", "-", "-C", str(dest)], stdin=archive.stdout,
+                stdout=subprocess.DEVNULL, stderr=tar_errors,
+            ) as untar:
+                # An early tar exit must leave no reader in the parent.
+                archive.stdout.close()
+                tar_status = untar.wait()
+                git_status = archive.wait()
+        if git_status or tar_status:
+            git_errors.seek(0)
+            tar_errors.seek(0)
+            raise BbxError(
+                "release", "GIT_ARCHIVE_FAILED",
+                f"git archive rc={git_status}, tar rc={tar_status}\n"
+                f"git archive stderr: {git_errors.read().decode('utf-8', 'replace')}\n"
+                f"tar stderr: {tar_errors.read().decode('utf-8', 'replace')}",
+            )
+
+
 def _extract_git_commit_tree(repo_root: Path, oid: str, dest: Path) -> Path:
     env = clean_git_env()
     verify = subprocess.run(
@@ -163,17 +196,7 @@ def _extract_git_commit_tree(repo_root: Path, oid: str, dest: Path) -> Path:
     )
     if verify.returncode != 0 or verify.stdout.strip().lower() != oid.lower():
         raise BbxError("release", "COMMIT_NOT_FOUND", f"Commit {oid} does not exist in {repo_root}")
-    archive = subprocess.Popen(
-        ["git", "-C", str(repo_root), "archive", "--format=tar", oid],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-    )
-    assert archive.stdout is not None and archive.stderr is not None
-    untar = subprocess.run(["tar", "-xf", "-", "-C", str(dest)], stdin=archive.stdout, capture_output=True)
-    archive.stdout.close()
-    err = archive.stderr.read().decode("utf-8", "replace").strip()
-    archive.stderr.close()
-    if archive.wait() != 0 or untar.returncode != 0:
-        raise BbxError("release", "GIT_ARCHIVE_FAILED", err or "Failed to extract commit archive")
+    _extract_archive(repo_root, oid, dest, env)
     if not (dest / "assembly" / "bbx_cli.py").is_file():
         raise BbxError(
             "release",
@@ -226,7 +249,6 @@ def build_release_snapshot(
                 _make_writable_recursive(staging_dir)
                 shutil.rmtree(staging_dir)
 
-            executables: set[Path] = set()
             try:
                 rt_dir = staging_dir / "bbx-runtime"
                 for sub in ("bin", "runtime", "hooks", "boxes"):
@@ -242,8 +264,9 @@ def build_release_snapshot(
                     if policy.is_symlink() or not policy.is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Expected regular {name} in {oid}")
                     shutil.copyfile(policy, rt_dir / name)
+                policy = _release_policy(src_root, use_target=from_git or rollback)
                 (rt_dir / "mcp_config.json").write_text(
-                    dumps_strict(_runtime_mcp_config(src_root, from_git=from_git), indent=2) + "\n", encoding="utf-8"
+                    dumps_strict(_runtime_mcp_config(policy.host_timeout), indent=2) + "\n", encoding="utf-8"
                 )
                 _copy_clean_tree(src_root / "vocab", rt_dir / "vocab")
                 _copy_clean_tree(src_root / "contracts", rt_dir / "contracts")
@@ -267,19 +290,9 @@ def build_release_snapshot(
                     raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing scripts/codex-mode.py in {oid}")
                 installed = rt_dir / "bin" / "bbx-codex-mode"
                 shutil.copyfile(manager, installed)
-                executables.add(installed.resolve())
                 hook_entry = rt_dir / "runtime" / "runtime_hook.py"
                 hook_entry.write_text(HOOK_WRAPPER, encoding="utf-8")
-
-                executables.update({
-                    bin_bbx.resolve(),
-                    bin_mcp.resolve(),
-                    hook_entry.resolve(),
-                    (rt_dir / "hooks" / "pre-commit").resolve(),
-                    (rt_dir / "hooks" / "commit-msg").resolve(),
-                    (rt_dir / "boxes" / "worktree_occ" / "hooks" / "pre-commit").resolve(),
-                    (rt_dir / "boxes" / "worktree_occ" / "hooks" / "commit-msg").resolve(),
-                })
+                executables = {(rt_dir / relative).resolve() for relative in RUNTIME_EXECUTABLES}
 
                 cd_dir = staging_dir / "bbx-conductor"
                 _copy_clean_tree(src_root / "boxes" / "conductor", cd_dir)
@@ -303,6 +316,20 @@ def build_release_snapshot(
 class _TargetPolicy:
     host_timeout: int
     release_rule_files: tuple[str, ...]
+    has_worker_context: bool
+
+
+def _release_policy(root: Path, *, use_target: bool) -> _TargetPolicy:
+    if use_target:
+        return _target_policy(root)
+    guard = load_guard_policy(root / GUARD_POLICY_PATH.name)
+    model = load_model_policy(root / MODEL_POLICY_PATH.name)
+    load_review_policy(root / REVIEW_POLICY_PATH.name)
+    _, timeout = derive_mcp_timeouts(
+        model.max_turn_sec, worker_turn_sec=model.max_worker_turn_sec, worker_context=model.worker_context,
+        catalog_sec=model.timeouts["model_catalog_sec"], detach_sec=model.timeouts["detach_sec"],
+    )
+    return _TargetPolicy(timeout, guard.host_confirmation.release_rule_files, True)
 
 
 def _probe_runtime(runtime: Path, script: str) -> str:
@@ -335,18 +362,67 @@ if hasattr(model, "max_turn_sec"):
     timeout = {"host_timeout": MCP_HOST_TIMEOUT_SEC}
 else:
     timeout = {"turn_sec": model.timeouts["turn_sec"]}
-print(dumps_strict({**timeout,
+print(dumps_strict({**timeout, "has_worker_context": hasattr(model, "worker_context"),
                     "release_rule_files": guard.host_confirmation.release_rule_files}))
 """
     data = loads_strict(_probe_runtime(runtime, script))
     key = "host_timeout" if "host_timeout" in data else "turn_sec"
-    check_keys(data, {key, "release_rule_files"}, "target policy")
+    check_keys(data, {key, "release_rule_files", "has_worker_context"}, "target policy")
+    if type(data["has_worker_context"]) is not bool:
+        raise ValueError("Invalid target worker context capability")
     timeout = data[key]
     if key == "turn_sec":
         _, timeout = derive_mcp_timeouts(timeout, worker_context=None)
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("Invalid target host timeout")
-    return _TargetPolicy(timeout, str_tuple(data["release_rule_files"], "release_rule_files"))
+    return _TargetPolicy(timeout, str_tuple(data["release_rule_files"], "release_rule_files"),
+                         data["has_worker_context"])
+
+
+def _validate_mcp_config(runtime: Path, timeout: int) -> None:
+    path = runtime / "mcp_config.json"
+    try:
+        config = loads_strict(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid bbx-runtime/mcp_config.json: {exc}") from exc
+    # JSON numeric equality alone also accepts an integral float.
+    if config != _runtime_mcp_config(timeout) or type(config["mcpServers"]["bbx"]["timeoutSeconds"]) is not int:
+        raise ValueError(f"Invalid bbx-runtime/mcp_config.json: expected bbx launch command, args and timeoutSeconds={timeout}")
+
+
+def _conductor_assets(*, require_scout: bool) -> set[str]:
+    # Inventory the publisher's bundled assets independently of the candidate being validated.
+    # Rule names belong to the target guard policy and are checked separately.
+    source = Path(__file__).resolve().parents[1] / "boxes/conductor"
+    assets = {"plugin.json", "agents/bbx-relay.md", "prompts/CODEX.md"}
+    for directory, dirs, files in os.walk(source):
+        ignored = _ignore_release_entries(directory, dirs + files)
+        dirs[:] = [name for name in dirs if name not in ignored]
+        if Path(directory) == source and "rules" in dirs:
+            dirs.remove("rules")
+        assets.update((Path(directory) / name).relative_to(source).as_posix() for name in files if name not in ignored)
+    if require_scout:
+        assets.add("agents/bbx-scout.md")
+    else:
+        assets.discard("agents/bbx-scout.md")
+    return assets
+
+
+def _validate_conductor(root: Path, policy: _TargetPolicy, *, rollback: bool) -> None:
+    conductor = root / "bbx-conductor"
+    require_scout = not rollback or policy.has_worker_context
+    assets = _conductor_assets(require_scout=require_scout)
+    for relative in sorted(assets):
+        if not (conductor / relative).is_file():
+            raise ValueError(f"Missing release file: bbx-conductor/{relative}")
+    expected_rules = set(policy.release_rule_files)
+    rules_dir = conductor / "rules"
+    rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
+    if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
+        raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
+    # Reject a truncated publisher inventory even when it is also the build source.
+    if len(assets) + len(expected_rules) < 12 + int(require_scout):
+        raise ValueError("Incomplete bbx-conductor release asset inventory")
 
 
 def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from_git: bool = False) -> None:
@@ -392,7 +468,8 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
     if os.path.lexists(root / observer_contract):
         raise ValueError(f"Unexpected release file: {observer_contract}")
     for relative in (
-        "bbx-runtime/mcp_config.json", "bbx-runtime/vocab/protocol.py",
+        "bbx-runtime/mcp_config.json", "bbx-runtime/plugin.json", "bbx-runtime/hooks.json",
+        "bbx-runtime/vocab/__init__.py", "bbx-runtime/vocab/protocol.py", "bbx-runtime/boxes/__init__.py",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
             "source_metrics.py", "text_budget.py",
@@ -407,32 +484,17 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
         *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
         *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),
         "bbx-runtime/boxes/review_engine/engine.py",
-        "bbx-conductor/agents/bbx-relay.md", "bbx-conductor/prompts/CODEX.md",
     ):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
 
-    expected_execs = (
-        "bbx-runtime/bin/bbx-codex-mode",
-        "bbx-runtime/bin/bbx",
-        "bbx-runtime/bin/bbx-mcp",
-        "bbx-runtime/runtime/runtime_hook.py",
-        "bbx-runtime/hooks/pre-commit",
-        "bbx-runtime/hooks/commit-msg",
-    )
-    for rel_exec in expected_execs:
-        target = root / rel_exec
+    for relative in RUNTIME_EXECUTABLES:
+        target = runtime / relative
         if not target.is_file() or not (target.stat().st_mode & 0o111):
-            raise ValueError(f"Missing or non-executable release entry: {rel_exec}")
+            raise ValueError(f"Missing or non-executable release entry: bbx-runtime/{relative}")
 
-    if rollback or from_git:
-        expected_rules = set(_target_policy(runtime).release_rule_files)
-    else:
+    if not (rollback or from_git):
         _probe_runtime(runtime, "")
-        expected_rules = set(load_guard_policy(guard_path).host_confirmation.release_rule_files)
-        load_model_policy(runtime / MODEL_POLICY_PATH.name)
-        load_review_policy(runtime / REVIEW_POLICY_PATH.name)
-    rules_dir = root / "bbx-conductor/rules"
-    rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
-    if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
-        raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
+    policy = _release_policy(runtime, use_target=rollback or from_git)
+    _validate_mcp_config(runtime, policy.host_timeout)
+    _validate_conductor(root, policy, rollback=rollback)
