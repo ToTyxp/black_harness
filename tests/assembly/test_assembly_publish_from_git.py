@@ -103,6 +103,45 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                 self.assertFalse(os.path.lexists(releases / sha))
                 self.assertEqual(list(releases.glob(".staging-*")), [])
 
+    def test_incomplete_publisher_cannot_mask_missing_conductor_assets(self):
+        source = self.tmp / "publisher"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        conductor = source / "boxes/conductor"
+        # An unrelated file keeps the overall inventory count unchanged after removal.
+        (conductor / "extra.md").write_text("extra", encoding="utf-8")
+        prompts = conductor / "prompts"
+        unnamed = next(p for p in prompts.iterdir() if p.is_file()
+                       and p.name not in {"CODEX.md", "PLAN_AUDIT_PROMPT.md"})
+        releases = self.tmp / "incomplete"
+        with patch("assembly.build_release.__file__", str(source / "assembly/build_release.py")):
+            for relative in ("agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md", "skills/bbx-plan-max/SKILL.md",
+                             "prompts/PLAN_AUDIT_PROMPT.md", unnamed.relative_to(conductor).as_posix()):
+                with self.subTest(relative=relative):
+                    entry = conductor / relative
+                    saved = self.tmp / "saved"
+                    entry.rename(saved)
+                    try:
+                        expected = "prompts" if entry == unnamed else relative
+                        with self.assertRaisesRegex(ValueError, f"bbx-conductor/{expected}"):
+                            build_release_snapshot(source, releases, self.second_release)
+                        self.assertFalse((releases / self.second_release).exists())
+                        self.assertEqual(list(releases.glob(".staging-*")), [])
+                    finally:
+                        saved.rename(entry)
+
+    def test_invalid_conductor_manifest_rejected_before_source_and_git_publication(self):
+        source = self.tmp / "invalid-manifest"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        (source / "boxes/conductor/plugin.json").write_bytes(b'{"name":1,"name":2}')
+        sha = init_repo(source)
+        for from_git in (False, True):
+            with self.subTest(from_git=from_git):
+                releases = self.tmp / f"invalid-{from_git}"
+                with self.assertRaisesRegex(ValueError, "bbx-conductor/plugin.json"):
+                    build_release_snapshot(source, releases, sha, from_git=from_git)
+                self.assertFalse((releases / sha).exists())
+                self.assertEqual(list(releases.glob(".staging-*")), [])
+
     def _check_stable_config(self, args, snapshot):
         conductor = snapshot / "bbx-conductor"
         self.assertFalse((conductor / "agents/bbx-scout.md").exists())

@@ -141,6 +141,29 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                     entry.parent.chmod(0o555)
         validate_release_snapshot(self.snap_a)
 
+    def test_plugin_metadata_requires_nonempty_strict_objects_without_repair(self):
+        self._use_local_snapshot()
+        for relative in ("bbx-runtime/plugin.json", "bbx-runtime/hooks.json", "bbx-conductor/plugin.json"):
+            path = self.snap_a / relative
+            original = path.read_bytes()
+            before = path.stat()
+            for contents in (b'{}', b'[1]', b'null', b'{"name":', b'{"x":1,"x":2}', b'{"x":NaN}', b'\xff'):
+                with self.subTest(relative=relative, contents=contents):
+                    path.chmod(0o644)
+                    path.write_bytes(contents)
+                    path.chmod(0o444)
+                    with self.assertRaisesRegex(ValueError, relative):
+                        validate_release_snapshot(self.snap_a, rollback=True)
+                    with self.assertRaisesRegex(ValueError, relative):
+                        build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+                    self.assertTrue(os.path.samestat(before, path.stat()))
+                    self.assertEqual(path.read_bytes(), contents)
+                    self.assertFalse(path.stat().st_mode & 0o222)
+            path.chmod(0o644)
+            path.write_bytes(original)
+            path.chmod(0o444)
+        validate_release_snapshot(self.snap_a)
+
     def test_source_release_rejects_invalid_mcp_config_without_repair(self):
         self._use_local_snapshot()
         path = self.snap_a / "bbx-runtime/mcp_config.json"

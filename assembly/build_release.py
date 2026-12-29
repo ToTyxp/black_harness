@@ -379,32 +379,36 @@ print(dumps_strict({**timeout, "has_worker_context": hasattr(model, "worker_cont
                          data["has_worker_context"])
 
 
-def _validate_mcp_config(runtime: Path, timeout: int) -> None:
-    path = runtime / "mcp_config.json"
+def _release_json_object(path: Path) -> dict:
+    relative = f"{path.parent.name}/{path.name}"
+    if not path.is_file():
+        raise ValueError(f"Missing release file: {relative}")
     try:
-        config = loads_strict(path.read_bytes())
+        data = loads_strict(path.read_bytes())
     except (OSError, ValueError, RecursionError) as exc:
-        raise ValueError(f"Invalid bbx-runtime/mcp_config.json: {exc}") from exc
+        raise ValueError(f"Invalid {relative}: {exc}") from exc
+    if not isinstance(data, dict) or not data:
+        raise ValueError(f"Invalid {relative}: expected a non-empty JSON object")
+    return data
+
+
+def _validate_mcp_config(runtime: Path, timeout: int) -> None:
+    config = _release_json_object(runtime / "mcp_config.json")
     # JSON numeric equality alone also accepts an integral float.
     if config != _runtime_mcp_config(timeout) or type(config["mcpServers"]["bbx"]["timeoutSeconds"]) is not int:
         raise ValueError(f"Invalid bbx-runtime/mcp_config.json: expected bbx launch command, args and timeoutSeconds={timeout}")
 
 
 def _conductor_assets(*, require_scout: bool) -> set[str]:
-    # Inventory the publisher's bundled assets independently of the candidate being validated.
-    # Rule names belong to the target guard policy and are checked separately.
-    source = Path(__file__).resolve().parents[1] / "boxes/conductor"
-    assets = {"plugin.json", "agents/bbx-relay.md", "prompts/CODEX.md"}
-    for directory, dirs, files in os.walk(source):
-        ignored = _ignore_release_entries(directory, dirs + files)
-        dirs[:] = [name for name in dirs if name not in ignored]
-        if Path(directory) == source and "rules" in dirs:
-            dirs.remove("rules")
-        assets.update((Path(directory) / name).relative_to(source).as_posix() for name in files if name not in ignored)
+    assets = {
+        "plugin.json", "agents/bbx-relay.md", "agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md",
+        "skills/bbx-plan-max/SKILL.md", "prompts/CODEX.md", "prompts/PLAN_AUDIT_PROMPT.md",
+    }
     if require_scout:
         assets.add("agents/bbx-scout.md")
-    else:
-        assets.discard("agents/bbx-scout.md")
+    # Keep checking individual bundled prompts without duplicating template names.
+    prompts = Path(__file__).resolve().parents[1] / "boxes/conductor/prompts"
+    assets.update(f"prompts/{p.name}" for p in prompts.glob("*") if p.is_file() and p.suffix in {".md", ".json"})
     return assets
 
 
@@ -420,9 +424,11 @@ def _validate_conductor(root: Path, policy: _TargetPolicy, *, rollback: bool) ->
     rules = list(rules_dir.iterdir()) if rules_dir.is_dir() else []
     if {p.name for p in rules} != expected_rules or not all(p.is_file() for p in rules):
         raise ValueError(f"bbx-conductor/rules must contain exactly {sorted(expected_rules)}")
-    # Reject a truncated publisher inventory even when it is also the build source.
-    if len(assets) + len(expected_rules) < 12 + int(require_scout):
-        raise ValueError("Incomplete bbx-conductor release asset inventory")
+    prompts = conductor / "prompts"
+    if sum(p.is_file() and p.suffix in {".md", ".json"} for p in prompts.iterdir()) < 4:
+        raise ValueError("Incomplete bbx-conductor/prompts: expected at least 4 prompt files")
+    if len(expected_rules) < 3:
+        raise ValueError("Incomplete bbx-conductor/rules: expected at least 3 policy rules")
 
 
 def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from_git: bool = False) -> None:
@@ -468,7 +474,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
     if os.path.lexists(root / observer_contract):
         raise ValueError(f"Unexpected release file: {observer_contract}")
     for relative in (
-        "bbx-runtime/mcp_config.json", "bbx-runtime/plugin.json", "bbx-runtime/hooks.json",
+        "bbx-runtime/mcp_config.json",
         "bbx-runtime/vocab/__init__.py", "bbx-runtime/vocab/protocol.py", "bbx-runtime/boxes/__init__.py",
         *(f"bbx-runtime/contracts/primitives/{mod}" for mod in (
             "__init__.py", "atomic_io.py", "json_strict.py", "path_rules.py", "schema.py", "runtime_env.py",
@@ -487,6 +493,12 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
     ):
         if not (root / relative).is_file():
             raise ValueError(f"Missing release file: {relative}")
+
+    for bundle in BUNDLES:
+        _release_json_object(root / bundle / "plugin.json")
+        hooks = root / bundle / "hooks.json"
+        if bundle == "bbx-runtime" or hooks.exists():
+            _release_json_object(hooks)
 
     for relative in RUNTIME_EXECUTABLES:
         target = runtime / relative
