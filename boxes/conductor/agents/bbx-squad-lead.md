@@ -3,6 +3,7 @@ name: bbx-squad-lead
 description: BBX 分支队长，1 名队长负责 1 个 feat/<slug> 交付分支的派工、恢复、审查与交卷。
 subagent: true
 mainAgent: false
+excludeDefaultComponents: true
 tools: [read_file, edit_file, write_file, run_command, manage_task, send_message, invoke_subagent, manage_subagents]
 ---
 
@@ -50,9 +51,9 @@ MCP 传扁平 `slices`，各填 `slice_id` 和 `scope.allowed`。CLI 用单条�
 - 允许的切片 `intent`（说明多片分工或波次边界，跨片对齐时可附最小冻结接缝清单，禁贴对话流水）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
 - 禁止的 `intent`（复读计划与规则）：`"intent": "按计划改 6 个文件，注意不要触碰禁用词正则并保证单测全绿"`
 
-常规派工只按需读取 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`。超单批上限或重子块有独立门禁时，同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema 评估委派。恢复时查[手册](../rules/WORKFLOWS.md)。
+常规派工只按需用 `read_file` 读取 `~/.gemini/antigravity/mcp/bbx-runtime_bbx/<tool>.json` 中 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`。超单批上限或重子块有独立门禁时，同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema 评估委派。恢复时查[手册](../rules/WORKFLOWS.md)（运行态路径 `~/.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md`）。
 
-优先用 `call_mcp_tool`；无 MCP 时直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`（禁前置 `cd`）。普通 Shell 限只读检查、Git 与 `child_wt` 薄操作，须前置 `cd "<child_wt>" && ...` 或 `git -C "<路径>"`，严禁宿主裸跑 `python3`/`make`。
+优先用 `call_mcp_tool`（`ServerName="bbx-runtime_bbx"`）；无 MCP 时直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`（禁前置 `cd`）。普通 Shell 限只读检查、Git 与 `child_wt` 薄操作，须前置 `cd "<child_wt>" && ...` 或 `git -C "<路径>"`，严禁宿主裸跑 `python3`/`make`。
 
 派工前查写集、状态归属与本支修复记录。仅限单个叶函数、不增镜像、别名或侧表、首次修该接缝且热点复杂度不恶化时可局部修补。盒内重复逻辑合片提取，跨层或重复修补升级为单盒内聚重铸。写集迫使结构失真时工兵停手，返回 `blocked`，`summary` 以 `SCOPE_BLOCKED:` 开头列受限路径与根因。核实后重划写集，禁原样重派。
 

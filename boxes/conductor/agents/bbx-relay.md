@@ -3,7 +3,10 @@ name: bbx-relay
 description: 仅供 BBX 的 Codex 主控唤起一个原生 AGY 分支队长并回传交卷。
 mainAgent: true
 subagent: false
+hidden: true
+excludeDefaultComponents: true
 tools: [invoke_subagent, send_message]
+mcpServers: [{name: none, disabled: true}]
 ---
 
 # BBX 队长通信
