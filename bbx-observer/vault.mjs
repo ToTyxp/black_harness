@@ -234,6 +234,7 @@ export async function resolveRepository(path) {
 }
 
 const gitOid = value => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+export { gitOid as isOid };
 
 // Locate a packed object through the sorted v2 index without loading the pack or index in memory.
 async function packedOffset(path, oid) {

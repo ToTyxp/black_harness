@@ -101,6 +101,158 @@ class ObserverSubprojectTests(RuntimeTestBase):
         self.assertIn(marker, verify["output_tail"])
         self.assertLessEqual(len(verify["output_tail"].encode("utf-8")), 8192)
 
+    def test_review_covers_multiple_publications_in_both_git_object_formats(self):
+        for algorithm, width in (("sha1", 40), ("sha256", 64)):
+            with self.subTest(algorithm=algorithm), TemporaryDirectory() as directory:
+                repo = Path(directory).resolve()
+
+                def git(*args):
+                    return subprocess.run(
+                        ["git", "-c", "user.name=Observer", "-c", "user.email=observer@example.org",
+                         "-c", "commit.gpgsign=false", *args], cwd=repo, check=True,
+                        capture_output=True, text=True, timeout=15,
+                    ).stdout.strip()
+
+                git("init", "--quiet", "--object-format=" + algorithm)
+                commits = []
+                for message in ("base", "first", "second"):
+                    git("commit", "--quiet", "--allow-empty", "-m", message)
+                    commits.append(git("rev-parse", "HEAD"))
+                self.assertEqual([len(oid) for oid in commits], [width] * 3)
+                result = self.node("""
+                    import { reviewAncestors } from './bbx-observer/reader.mjs';
+                    import { reduceTraceGraphs } from './bbx-observer/reducer.mjs';
+                    const [, common, base, first, second] = process.argv;
+                    const instance = { instance_id: 'delivery', trace_id: 'delivery', facts: [],
+                      main_base_sha: base, target_ref: 'delivery', reviews: [{ round: 1,
+                        mode: 'gate_only_skip', reviewed_sha: second, started_at: '2026-01-01T00:03:00Z',
+                        ended_at: '2026-01-01T00:04:00Z' }] };
+                    const runs = new Map();
+                    for (const [i, oid] of [first, second].entries()) {
+                      const id = 'batch' + i, row = { pinned_oid: oid, ok: true };
+                      runs.set(id, { run_id: id, instance_id: 'delivery', fact_id: id,
+                        slices: { work: { rounds: [row] } }, rounds: [{ row, round: 1, slice_id: 'work' }],
+                        unknown_leases: [], landed: { landed_oid: oid, slice_heads: { work: oid },
+                          landed_at: `2026-01-01T00:0${i + 1}:00Z` } });
+                    }
+                    const linked = { instances: new Map([['delivery', instance]]), runs, delegations: [],
+                      children: new Map(), steps: [], events: [], live: [] };
+                    const cache = new Map(), results = [];
+                    for (let i = 0; i < 2; i++) {
+                      const ancestors = await reviewAncestors(common, linked, cache);
+                      const [graph] = reduceTraceGraphs(linked, { ancestors });
+                      results.push(graph.edges.filter(e => e.kind === 'reduce_join' &&
+                        e.to === 'review_preflight:delivery:r1').map(e => e.artifact_id));
+                    }
+                    console.log(JSON.stringify(results));
+                """, str(repo / ".git"), *commits)
+                self.assertEqual(result, [commits[1:], commits[1:]])
+
+    def test_handoff_diagnostic_and_child_merge_receipt_accounting(self):
+        first, failed, retry = (letter * 40 for letter in "abc")
+        verify = {"ok": False, "exit_code": 1, "reason": "VERIFY_NONZERO_EXIT", "vacuous": False,
+                  "setup_ms": 3, "exec_ms": 11, "postcheck_ms": 5,
+                  "output_tail": "private-handoff-tail", "command": "private-handoff-command"}
+        run = {
+            "run_id": "batch", "instance_id": "child", "planned_slices": ["one", "two"],
+            "slices": {
+                "one": {"rounds": [{"ok": True, "pinned_oid": first}]},
+                "two": {"rounds": [
+                    {"ok": True, "pinned_oid": failed, "ended_at": "2026-01-01T00:01:00Z"},
+                    {"ok": True, "pinned_oid": retry, "ended_at": "2026-01-01T00:03:00Z"},
+                ]},
+            },
+            "partial_landed": {
+                "mode": "handoff", "landed_oid": first, "landed_at": "2026-01-01T00:02:00Z",
+                "slice_heads": {"one": first}, "conflicted_slices": ["two"],
+                "commit_map": [{"slice_id": "one", "source_oid": first, "landed_oid": first}],
+                "staged_checks": [["refs/heads/one", first]],
+                "conflict_diagnostics": {"two": {"code": "VERIFY_NONZERO_EXIT", "verify": verify}},
+            },
+        }
+        receipt = {
+            "instance_id": "child", "parent_instance_id": "parent", "verified_sha": first,
+            "main_after": first, "run_ids": ["batch"], "timing": {"child_gate_ms": 37},
+            "slice_dispositions": {"batch": {"one": "engine_landed", "two": "coordinator_resolved"}},
+        }
+        result = self.node("""
+            import assert from 'node:assert/strict';
+            import { joinVerification, reduceTraceGraphs } from './bbx-observer/reducer.mjs';
+            import { auditReplay } from './bbx-observer/cli.mjs';
+            const raw = JSON.parse(process.argv[1]), receipt = JSON.parse(process.argv[2]);
+            const item = raw.slices.two;
+            const detail = joinVerification(raw, 'two', item.rounds[0], item);
+            assert.equal(joinVerification(raw, 'two', item.rounds[1], item), null);
+            const ambiguous = structuredClone(raw);
+            delete ambiguous.partial_landed.landed_at;
+            for (const row of ambiguous.slices.two.rounds) {
+              assert.equal(joinVerification(ambiguous, 'two', row, ambiguous.slices.two), null);
+            }
+            function replay(merge) {
+              const child = { instance_id: 'child', trace_id: 'parent', parent_instance_id: 'parent',
+                target_ref: 'child', facts: ['child'], reviews: [], merge };
+              const parent = { instance_id: 'parent', trace_id: 'parent', target_ref: 'parent',
+                facts: ['parent'], reviews: [] };
+              const facts = [child, parent].map(row => ({ kind: 'occ_instance', fact_id: row.instance_id,
+                payload: { instance_id: row.instance_id, reviews: [] } }));
+              if (merge) {
+                child.facts.push('receipt');
+                facts.push({ kind: 'occ_merge', fact_id: 'receipt', payload: merge });
+              }
+              const run = { ...raw, fact_id: 'batch', unknown_leases: [], rounds: [] };
+              for (const [slice_id, part] of Object.entries(raw.slices)) {
+                part.rounds.forEach((row, i) => run.rounds.push({ slice_id, row, round: i + 1 }));
+              }
+              facts.push({ kind: 'occ_run', fact_id: 'batch', payload: raw });
+              const delegation = { delegation_id: 'delegate', fact_id: 'delegate', parent, child,
+                state: merge ? 'MERGED' : 'ACTIVE', merged_oid: merge?.main_after };
+              facts.push({ kind: 'occ_delegation', fact_id: 'delegate', payload: { delegation_id: 'delegate' } });
+              const linked = { instances: new Map([['parent', parent], ['child', child]]),
+                runs: new Map([['batch', run]]), delegations: [delegation], children: new Map(),
+                steps: [], events: [], live: [] };
+              const counts = { instances: 2, runs: 1, slice_rounds: 3, delegations: 1, merges: merge ? 1 : 0 };
+              const snapshot = { traces: reduceTraceGraphs(linked), raw_counts: counts,
+                accounted_counts: counts, orphan_facts: [] };
+              const data = { snapshot, linked, facts };
+              assert.equal(auditReplay(data).dual_bill_ok, true);
+              if (merge) {
+                const altered = structuredClone(facts);
+                altered.find(f => f.kind === 'occ_merge').payload.timing.child_gate_ms++;
+                assert.throws(() => auditReplay({ ...data, facts: altered }));
+              }
+              const missing = structuredClone(facts);
+              delete missing.find(f => f.kind === 'occ_run').payload.partial_landed.conflict_diagnostics;
+              assert.throws(() => auditReplay({ ...data, facts: missing }));
+              return snapshot.traces[0];
+            }
+            const other = structuredClone(receipt);
+            other.slice_dispositions = { batch: { one: 'coordinator_resolved' },
+              unrelated: { two: 'coordinator_resolved' } };
+            console.log(JSON.stringify({ detail: detail.output_tail, graphs: [replay(null), replay(other), replay(receipt)] }));
+        """, json.dumps(run), json.dumps(receipt))
+        self.assertEqual(result["detail"], verify["output_tail"])
+        for index, graph in enumerate(result["graphs"]):
+            self.assertNotIn("private-handoff", json.dumps(graph))
+            joins = [node for node in graph["nodes"] if node["kind"] == "join_gate" and node.get("run_id") == "batch"]
+            self.assertEqual([node["status"] for node in joins], ["absorbed", "failed"])
+            failure = joins[1]
+            edge = self.assert_edge(graph, "local_gate:batch:two:r1", failure["id"], "candidate")
+            self.assertEqual(edge["artifact_id"], failed)
+            self.assertEqual(edge["failure_attribution"], ["two"])
+            self.assertIs(failure["det_metrics"]["verify_ok"], False)
+            self.assertEqual(failure["det_metrics"]["verify_reason"], verify["reason"])
+            for field in ("setup_ms", "exec_ms", "postcheck_ms"):
+                self.assertEqual(failure["det_metrics"][field], verify[field])
+                self.assertEqual(graph["bill"]["det"][field], verify[field])
+            for bucket in ("active", "closed"):
+                alerts = [a for a in graph["alerts"][bucket]
+                          if a["code"] == "HARD_EXEC_FAIL" and a["node_id"] == failure["id"]]
+                self.assertEqual(len(alerts), int((bucket == "closed") == (index == 2)))
+            self.assertEqual(graph["bill"]["det"]["child_gate_ms"], 37 if index else None)
+            charged = [node["id"] for node in graph["nodes"]
+                       if node.get("det_metrics", {}).get("child_gate_ms") is not None]
+            self.assertEqual(charged, ["merge_commit:child"] if index else [])
+
     def snapshot(self, repo):
         return self.node("""
             import { readRepos, readStatus } from './bbx-observer/reader.mjs';

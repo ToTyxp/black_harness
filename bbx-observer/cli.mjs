@@ -1,7 +1,7 @@
 import { deepStrictEqual } from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { createReaderCaches, readPool, readRepos, readTraceReplay, readTraceSnapshot } from './reader.mjs';
-import { assertTopologicalDag, count, FlowNode, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
+import { assertTopologicalDag, count, FlowNode, handoffRound, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
 
 const categories = { occ_instance: 'instances', occ_merge: 'merges', occ_run: 'runs',
   occ_delegation: 'delegations', ledger_turn: 'ledger_turns', ledger_agy_step: 'agy_steps',
@@ -89,14 +89,16 @@ function auditFacts({ snapshot, facts }, owners) {
 
 // Audit raw settlement evidence against the actual candidate edges. Equal or
 // absent timings alone cannot distinguish two consecutive manual publications.
-function auditJoins(run, nodes) {
-  const expected = new Map(), settled = new Set();
+function auditJoins(run, nodes, merge) {
+  const expected = new Map(), settled = new Set(), accepted = new Map();
   const landing = run.landed ?? run.partial_landed;
   function include(batch, sid, row, verify, failed = false, reason = null, attribution = row.failure_attribution) {
     if (!expected.has(batch)) expected.set(batch, { inputs: new Map(), checks: new Map(), failed, reason });
     const entry = expected.get(batch);
     const round = run.slices[sid].rounds.indexOf(row) + 1;
     entry.inputs.set(`local_gate:${run.run_id}:${sid}:r${round}`, identifier(row.pinned_oid));
+    if (failed) Object.assign(entry, { sid, round, verify });
+    else accepted.set(sid, round);
     settled.add(row);
     // Rebuild the execution set from raw OCC records independently of the DAG.
     function record(result, tree) {
@@ -133,10 +135,20 @@ function auditJoins(run, nodes) {
         include(JSON.stringify([oid, shared ? row.group_lease_ids : null]), sid, row,
           row.join_verify ?? group ?? (head === pub.landed_oid ? pub.join_verify ?? pub.verify : null));
       }
+      for (const [sid, diagnostic] of Object.entries(pub.conflict_diagnostics ?? {})) {
+        if (diagnostic?.verify?.ok !== false) continue;
+        const rounds = run.slices[sid]?.rounds;
+        const row = handoffRound(pub, sid, rounds);
+        if (!row || settled.has(row)) continue;
+        include(`failure:${sid}:${rounds.indexOf(row)}`, sid, row, diagnostic.verify, true, null,
+          row.failure_attribution ?? diagnostic.failure_attribution);
+      }
       const row = run.slices[failed]?.rounds.at(-1);
-      if (failed && row) include('failure:' + failed, failed, row,
-        row.join_verify ?? failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed], true, null,
-        row.failure_attribution ?? failure.failure_attribution);
+      if (failed && row && !settled.has(row) && pub.conflict_diagnostics?.[failed]?.verify?.ok !== false) {
+        include(`failure:${failed}:${run.slices[failed].rounds.indexOf(row)}`, failed, row,
+          row.join_verify ?? failure.join_verify ?? failure.verify ?? pub.group_verifies?.[failed], true, null,
+          row.failure_attribution ?? failure.failure_attribution);
+      }
     }
     for (const [sid, item] of Object.entries(run.slices)) {
       for (const [i, row] of item.rounds.entries()) {
@@ -163,7 +175,7 @@ function auditJoins(run, nodes) {
   }
   check(nodes.length === expected.size, 'JOIN_COUNT_MISMATCH');
   const remaining = [...nodes];
-  for (const { inputs, checks, failed, reason } of expected.values()) {
+  for (const { inputs, checks, failed, reason, sid, round, verify } of expected.values()) {
     const index = remaining.findIndex(({ node, edges }) => node.status === (failed ? 'failed' : 'absorbed') &&
       edges.length === inputs.size && new Set(edges.map(e => e.from)).size === inputs.size &&
       edges.every(e => inputs.has(e.from) && inputs.get(e.from) === e.artifact_id));
@@ -172,8 +184,15 @@ function auditJoins(run, nodes) {
     if (reason) {
       check(node.det_metrics.failure_class === reason && node.det_metrics.verify_reason === reason &&
         edges.every(e => e.failure_attribution?.includes(node.slice_id)), 'JOIN_FAILURE_MISMATCH');
-      check([...alerts.active, ...alerts.closed].filter(a => a.code === 'HARD_EXEC_FAIL' && a.node_id === node.id).length === 1,
-        'JOIN_ALERT_MISMATCH');
+    }
+    if (failed) {
+      const closed = accepted.get(sid) > round || (merge?.instance_id === run.instance_id &&
+        merge.slice_dispositions?.[run.run_id]?.[sid] === 'coordinator_resolved');
+      const matches = a => a.code === 'HARD_EXEC_FAIL' && a.node_id === node.id;
+      check(node.slice_id === sid && node.det_metrics.verify_ok === false, 'JOIN_FAILURE_MISMATCH');
+      if (verify) check(node.det_metrics.verify_reason === (identifier(verify.reason) ?? null), 'JOIN_FAILURE_MISMATCH');
+      check(alerts.active.filter(matches).length === (closed ? 0 : 1) &&
+        alerts.closed.filter(matches).length === (closed ? 1 : 0), 'JOIN_ALERT_MISMATCH');
     }
     for (const field of times) {
       const values = [...checks.values()].map(r => rate(r[field])).filter(v => v !== undefined);
@@ -214,6 +233,13 @@ export function auditReplay(replay) {
   const { snapshot, linked } = replay;
   const owners = new Map(), roots = new Set(), children = new Set(), steps = new Set();
   const joins = new Map(), workers = new Map(), reviews = new Map();
+  const merges = new Map(), billedMerges = new Set();
+  const orphanIds = new Set(snapshot.orphan_facts.map(o => o.fact_id));
+  for (const { kind, fact_id, payload } of replay.facts) {
+    if (kind !== 'occ_merge' || orphanIds.has(fact_id)) continue;
+    check(!merges.has(payload.instance_id), 'DUPLICATE_MERGE');
+    merges.set(payload.instance_id, payload);
+  }
   for (const run of linked.runs.values()) {
     joins.set(run.run_id, []);
     for (const part of run.rounds) workers.set(`worker_infer:${run.run_id}:${part.slice_id}:r${part.round}`, part);
@@ -238,6 +264,12 @@ export function auditReplay(replay) {
       }
       if (node.exec_kind === 'det') {
         det.push(node.det_metrics);
+        if (node.kind === 'merge_commit') {
+          const receipt = merges.get(node.instance_id);
+          check(receipt, 'MISSING_MERGE_RECEIPT');
+          claim(billedMerges, node.instance_id);
+          check(node.det_metrics.child_gate_ms === (rate(receipt.timing?.child_gate_ms) ?? null), 'CHILD_GATE_MISMATCH');
+        } else check(node.det_metrics.child_gate_ms == null, 'CHILD_GATE_DOUBLE_BILLED');
         if (node.kind === 'join_gate' && node.run_id) {
           check(joins.has(node.run_id), 'UNKNOWN_JOIN_RUN');
           joins.get(node.run_id).push({ node, edges: candidates.get(node.id) ?? [], alerts: graph.alerts });
@@ -269,15 +301,16 @@ export function auditReplay(replay) {
       for (const child of metrics.child_turns) children.add(turnKey(child));
     }
     checkTotals(graph.bill.llm, llm, usage, counters);
-    checkTotals(graph.bill.det, det, times);
+    checkTotals(graph.bill.det, det, [...times, 'child_gate_ms']);
   }
+  check(billedMerges.size === merges.size, 'MISSING_MERGE_BILL');
   for (const child of children) check(!roots.has(child), 'CHILD_DOUBLE_BILLED');
   auditMetering(replay.facts, owners, workers, snapshot.orphan_facts);
   const rawRuns = new Map(replay.facts.filter(f => f.kind === 'occ_run').map(f => [f.fact_id, f.payload]));
   for (const run of linked.runs.values()) {
     const raw = rawRuns.get(run.fact_id);
     check(raw?.run_id === run.run_id, 'MISSING_RUN');
-    auditJoins(raw, joins.get(run.run_id));
+    auditJoins(raw, joins.get(run.run_id), merges.get(raw.instance_id));
   }
   return { ...auditFacts(replay, owners), dag_cycles: 0, mixed_exec_kind_nodes: 0, air_llm_nodes: 0,
     billed_agy_steps: steps.size, codex_root_turns: roots.size, child_turns: children.size, dual_bill_ok: true };

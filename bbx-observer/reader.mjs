@@ -4,11 +4,11 @@ import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
 import { QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount, rate,
   signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
   projectObserverStatus } from './projection.mjs';
-import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, names, probePid,
+import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, isOid, names, probePid,
   decode, publishedHeads, read, readAncestors, readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
 import { ingestLedger, ingestOcc } from './ingestors.mjs';
 import { correlateFacts } from './correlator.mjs';
-import { reduceTraceGraphs } from './reducer.mjs';
+import { joinVerification, reduceTraceGraphs } from './reducer.mjs';
 import { createTraceCaches, headerAt, indexCodexRollouts, ingestAgySteps, reviewDetail,
   sliceAgyTrajectory, sliceCodexTrajectory } from './traces.mjs';
 
@@ -285,14 +285,14 @@ function indexTurns(events) {
   return { byId, byAttempt };
 }
 
-async function reviewAncestors(common, { instances, runs, delegations }, cache) {
+export async function reviewAncestors(common, { instances, runs, delegations }, cache) {
   const scopes = new Map();
   function scope(id) {
     if (!scopes.has(id)) scopes.set(id, { wanted: new Set(), stops: new Set() });
     return scopes.get(id);
   }
   function add(set, ...oids) {
-    for (const oid of oids) if (typeof oid === 'string' && /^[0-9a-f]{40}$/.test(oid)) set.add(oid);
+    for (const oid of oids) if (isOid(oid)) set.add(oid);
   }
   for (const row of instances.values()) {
     const { wanted, stops } = scope(row.instance_id);
@@ -626,24 +626,6 @@ function verifyDetail(v) {
     reason: identifier(v.reason) ?? null, vacuous: boolean(v.vacuous) ?? null,
     setup_ms: rate(v.setup_ms) ?? null, exec_ms: rate(v.exec_ms) ?? null,
     postcheck_ms: rate(v.postcheck_ms) ?? null, output_tail: boundedTail(output_tail) };
-}
-
-function joinVerification(run, sid, row, item) {
-  if (row?.join_verify != null) return row.join_verify;
-  if (!row || row !== item.rounds.at(-1)) return null;
-  if (row.lease_id && item.lease && row.lease_id !== item.lease.lease_id) return null;
-  if (row.generation != null && item.lease && row.generation !== item.lease.generation) return null;
-  const publications = run.publications ?? [run.landed ?? run.partial_landed];
-  for (const pub of [...publications].reverse()) {
-    if (!pub) continue;
-    if (pub.first_failure?.slice_id === sid) return pub.first_failure.verify ?? pub.group_verifies?.[sid];
-    const head = pub.slice_heads?.[sid];
-    if (pub.commit_map?.some(c => c.slice_id === sid && c.landed_oid && (!pub.slice_heads || c.landed_oid === head))) {
-      return pub.group_verifies?.[sid];
-    }
-    if (head && head === pub.landed_oid && (!pub.lease_id || pub.lease_id === row.lease_id)) return pub.join_verify ?? pub.verify;
-  }
-  return null;
 }
 
 function detailDeliverables(items) {

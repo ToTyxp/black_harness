@@ -1,5 +1,5 @@
 import { FlowNode, FlowEdge, DualBill, HardAlert, assertTopologicalDag, identifier, count, rate,
-  timestamp, shortText, ruleId, signedInt, boolean, branch } from './projection.mjs';
+  timestamp, shortText, ruleId, signedInt, boolean, branch, handoffRound } from './projection.mjs';
 import { SECURITY_DENY_THRESHOLD } from './config.mjs';
 
 const tokens = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens'];
@@ -89,7 +89,7 @@ function graphBuilder(trace_id) {
     for (const { node, n } of denials.values()) if (n >= SECURITY_DENY_THRESHOLD) alert('SECURITY_DENY', node);
     const billed = nodes.filter(n => !n.non_billing_ref);
     graph.bill = DualBill({ llm: totals(billed.flatMap(n => n.llm_metrics ? [n.llm_metrics] : []), [...tokens, ...latency], counters),
-      det: totals(billed.flatMap(n => n.det_metrics ? [n.det_metrics] : []), timings) });
+      det: totals(billed.flatMap(n => n.det_metrics ? [n.det_metrics] : []), [...timings, 'child_gate_ms']) });
     assertTopologicalDag(graph);
     return graph;
   }
@@ -218,6 +218,46 @@ function replayFailure(part) {
   return ticket;
 }
 
+function publicationFailure(pub, sid, rounds) {
+  const diagnostic = pub.conflict_diagnostics?.[sid];
+  const first = pub.first_failure;
+  const explicit = (first?.slice_id ?? first) === sid;
+  const handoff = diagnostic?.verify?.ok === false;
+  if (!handoff && !explicit) return;
+  const row = handoff ? handoffRound(pub, sid, rounds) : rounds?.at(-1);
+  if (!row) return;
+  const evidence = handoff ? diagnostic : first;
+  return { failed: sid, attribution: evidence.failure_attribution ?? row.failure_attribution,
+    reason: handoff ? identifier(diagnostic.code ?? diagnostic.verify.reason) : undefined,
+    members: [{ sid, row, verify: handoff ? diagnostic.verify : row.join_verify ??
+      first.join_verify ?? first.verify ?? pub.group_verifies?.[sid] }] };
+}
+
+// Raw verification stays inside the kernel. The reader applies its bounded
+// detail projection after checking the repository and slice grant.
+export function joinVerification(run, sid, row, item) {
+  if (!row) return null;
+  const pubs = run.publications ?? [run.landed ?? run.partial_landed];
+  const latest = row === item.rounds.at(-1) &&
+    (!row.lease_id || !item.lease || row.lease_id === item.lease.lease_id) &&
+    (row.generation == null || !item.lease || row.generation === item.lease.generation);
+  for (const pub of [...pubs].reverse()) {
+    if (!pub) continue;
+    const failure = publicationFailure(pub, sid, item.rounds);
+    if (failure?.members[0].row === row && (latest || pub.conflict_diagnostics?.[sid]?.verify?.ok === false)) {
+      return failure.members[0].verify;
+    }
+    if (row.join_verify != null) return row.join_verify;
+    if (!latest) continue;
+    const head = pub.slice_heads?.[sid];
+    if (pub.commit_map?.some(c => c.slice_id === sid && c.landed_oid && (!pub.slice_heads || c.landed_oid === head))) {
+      return pub.group_verifies?.[sid];
+    }
+    if (head && head === pub.landed_oid && (!pub.lease_id || pub.lease_id === row.lease_id)) return pub.join_verify ?? pub.verify;
+  }
+  return row.join_verify ?? null;
+}
+
 // commit_map orders the cumulative history. Each settled round owns its verification.
 function publications(run) {
   const batches = [], failures = new Set(), absorbed = new Set();
@@ -252,12 +292,15 @@ function publications(run) {
     for (const [sid, head] of heads) if (!order.has(sid)) member(sid, head);
     for (const [sid, c] of order) member(sid, c.landed_oid, c.source_oid);
     batches.push(...groups.values());
-    if (failed && run.slices[failed]?.rounds.length) {
-      const row = run.slices[failed].rounds.at(-1);
+    const failedSlices = new Set(Object.keys(pub.conflict_diagnostics ?? {}));
+    if (failed) failedSlices.add(failed);
+    for (const sid of failedSlices) {
+      const failure = publicationFailure(pub, sid, run.slices[sid]?.rounds);
+      if (!failure) continue;
+      const { row } = failure.members[0];
+      if (failures.has(row) || absorbed.has(row)) continue;
       failures.add(row);
-      batches.push({ failed, attribution: pub.first_failure.failure_attribution ?? row.failure_attribution,
-        members: [{ sid: failed, row, verify: row.join_verify ?? pub.first_failure.join_verify ??
-          pub.first_failure.verify ?? pub.group_verifies?.[failed] }] });
+      batches.push(failure);
     }
   }
   for (const part of run.rounds) {
@@ -290,7 +333,8 @@ function collectChecks(unique, member, attribution) {
   }
 }
 
-function publish(g, run, gates, prior) {
+function publish(g, run, gates, prior, merge) {
+  const dispositions = merge?.instance_id === run.instance_id ? merge.slice_dispositions?.[run.run_id] : null;
   const outputs = [], batches = publications(run);
   const accepted = new Map();
   for (const batch of batches) if (!batch.failed) {
@@ -322,7 +366,8 @@ function publish(g, run, gates, prior) {
         failure_attribution: failed ? slices : undefined });
     }
     if (!failed) outputs.push({ node, oid, ts: node.ended_at, prior });
-    else g.alert('HARD_EXEC_FAIL', node, accepted.get(failed) > run.slices[failed].rounds.indexOf(members[0].row));
+    else g.alert('HARD_EXEC_FAIL', node, dispositions?.[failed] === 'coordinator_resolved' ||
+      accepted.get(failed) > run.slices[failed].rounds.indexOf(members[0].row));
   }
   return outputs;
 }
@@ -367,7 +412,8 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     const state = { row, g, open, reviews, outputs: [], leads: [] };
     branches.set(id, state);
     if (row.merge) {
-      state.merge = g.add('merge_commit', 'merge_commit:' + id, { instance_id: id, ended_at: at(row.merged_at) }, gate('merge_commit'));
+      state.merge = g.add('merge_commit', 'merge_commit:' + id, { instance_id: id, ended_at: at(row.merged_at) },
+        gate('merge_commit', null, { child_gate_ms: rate(row.merge.timing?.child_gate_ms) ?? null }));
       const last = reviews.at(-1);
       if (last && last.r.verdict === 'PASS' && last.r.intent_aligned === true && last.r.reviewed_sha === row.merge.verified_sha) {
         g.edge(last.end, state.merge, 'review_verdict', { artifact_id: row.merge.verified_sha });
@@ -406,7 +452,7 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     if (run.corrupt) {
       g.graph.corrupt_runs++;
       g.alert('CONTROL_STATE_INCOMPLETE', wave);
-    } else state.outputs.push(...publish(g, run, gates, prior));
+    } else state.outputs.push(...publish(g, run, gates, prior, row.merge));
     for (const part of run.rounds) if (part.unknown) lost(g, gates.get(part.row), part.lease);
     for (const lease of run.unknown_leases) lost(g, wave, lease);
   }

@@ -436,7 +436,35 @@ const llmTotals = {
   decode_ms: nullable(rate), step_count: count, compaction_count: count, subagent_spawns: count,
   approval_green: count, approval_red: count, tier_retries: count,
 };
-const detTotals = { setup_ms: nullable(rate), exec_ms: nullable(rate), postcheck_ms: nullable(rate) };
+const detTotals = {
+  setup_ms: nullable(rate), exec_ms: nullable(rate), postcheck_ms: nullable(rate), child_gate_ms: nullable(rate),
+};
+
+// A handoff records staged_checks only for accepted candidates. A failed
+// candidate must be identifiable independently of the current lease.
+export function handoffRound(pub, sid, rounds) {
+  const diagnostic = pub?.conflict_diagnostics?.[sid];
+  if (!Array.isArray(rounds) || diagnostic?.verify?.ok !== false ||
+      (pub.mode != null && pub.mode !== 'handoff') || pub.slice_heads?.[sid] != null ||
+      (Array.isArray(pub.conflicted_slices) && !pub.conflicted_slices.includes(sid))) return;
+  const source = diagnostic.source_oid ?? diagnostic.pinned_oid;
+  const cutoff = Date.parse(pub.landed_at ?? pub.ended_at);
+  const candidates = rounds.filter(row => {
+    if (!identifier(row?.pinned_oid) || row.ok === false || row.fence_ok === false ||
+        (row.local_verify ?? row.verify)?.ok === false || (source != null && source !== row.pinned_oid)) return false;
+    if (diagnostic.lease_id != null && diagnostic.lease_id !== row.lease_id) return false;
+    if (diagnostic.generation != null && diagnostic.generation !== row.generation) return false;
+    return !(Date.parse(row.ended_at ?? row.started_at) > cutoff);
+  });
+  if (candidates.length === 1) return candidates[0];
+  // Reverification can retain the same pin. Without a publication boundary
+  // only a single candidate without its own earlier settlement is provable.
+  if (Number.isFinite(cutoff) && candidates.every(row => Number.isFinite(Date.parse(row.ended_at)))) {
+    return candidates.at(-1);
+  }
+  const unsettled = candidates.filter(row => !row.join_verify && !row.failure_attribution);
+  if (unsettled.length === 1) return unsettled[0];
+}
 const turnSummary = exact({
   session_id: identifier, turn_id: identifier, attempt_id: identifier, context_index: count,
   state: identifier, started_at: nullable(timestamp), ended_at: nullable(timestamp),
