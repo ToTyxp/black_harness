@@ -29,9 +29,6 @@ _TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")
 IDENTITY_CONFIG = {
     "user.name": "BBX Worker",
     "user.email": "bbx-worker@localhost",
-    "commit.gpgsign": "false",
-    "maintenance.auto": "false",
-    "gc.auto": "0",
 }
 
 

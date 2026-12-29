@@ -36,15 +36,15 @@ def wait_receipt(run, lease):
             if lease.state == "ABSORBED":
                 group_ids = attempt.get("group_lease_ids")
                 group_oid = attempt.get("group_landed_oid")
-                if group_ids is None and landing and landing.get("mode") == "absorb_group" and lease.lease_id in landing.get("lease_ids", ()):
-                    group_ids = list(landing["lease_ids"])
-                    group_oid = landing["landed_oid"]
-                if group_ids is None and landing and lease.slice_id in landing.get("slice_heads", {}):
-                    group_ids = [lease.lease_id]
-                    group_oid = landing["slice_heads"][lease.slice_id]
-                if group_ids is not None:
-                    summary["group_lease_ids"] = list(group_ids)
-                    summary["group_landed_oid"] = group_oid
+                if group_ids is None:
+                    if landing.get("mode") == "absorb_group" and lease.lease_id in landing.get("lease_ids", ()):
+                        group_ids = landing["lease_ids"]
+                        group_oid = landing["landed_oid"]
+                    else:
+                        group_ids = [lease.lease_id]
+                        group_oid = summary["landed_oid"]
+                summary["group_lease_ids"] = list(group_ids)
+                summary["group_landed_oid"] = group_oid
             if lease.state == "ESCALATED":
                 if "failure_attribution" in attempt:
                     summary["failure_attribution"] = attempt["failure_attribution"]
