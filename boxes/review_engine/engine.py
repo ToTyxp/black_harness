@@ -1,6 +1,6 @@
 """Synchronous branch review through injected capability ports."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -138,6 +138,8 @@ class ReviewEngine(ReviewPort):
             turn = self.runner.run_turn(request)
             try:
                 review_llm_ms = max(0, int((time.monotonic() - turn_started) * 1000))
+                if not turn.ok and turn.exit_code == 0:
+                    turn = replace(turn, exit_code=1)
                 event = self.record_turn_event(self.ledger, repo, turn, turn_started)
             finally:
                 if turn.can_release_checkout:
@@ -214,7 +216,7 @@ class ReviewEngine(ReviewPort):
                            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
                            preflight_event_id=turn.preflight_event_id or event or None)
             if not turn.ok:
-                return ReviewOutcome(receipt, turn.exit_code or 1)
+                return ReviewOutcome(receipt, turn.exit_code)
             report = parse_report(turn.raw_text or turn.summary, policy.report_schema)
             if digest != _digest(plan):
                 raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", "Plan changed during review.")
