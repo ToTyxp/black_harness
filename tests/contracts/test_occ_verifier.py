@@ -29,6 +29,63 @@ class OccVerifierExam(OccTestBase):
         self.assertTrue(verify.ok, verify)
         self.assertFalse((self.repo / "local-cache.tmp").exists())
 
+    def test_postcheck_errors_preserve_execution_and_phase_timings(self):
+        listdir = os.listdir
+        for stage in ("git", "enumeration"):
+            for code in (0, 7):
+                with self.subTest(stage=stage, code=code), patch.object(_verify, "time") as clock:
+                    clock.perf_counter.return_value = 1.0
+                    gates = []
+
+                    def execute(checkout, writable, command, log):
+                        gates.append(checkout)
+                        log.write(b"command output: base.txt\n")
+                        clock.perf_counter.return_value = 3.0
+                        return code
+
+                    def git_failure(*args, **kwargs):
+                        clock.perf_counter.return_value = 6.0
+                        raise OSError("Git evidence unavailable")
+
+                    def enumerate_files(path):
+                        if gates and path == gates[-1]:
+                            clock.perf_counter.return_value = 6.0
+                            raise OSError("log enumeration unavailable")
+                        return listdir(path)
+
+                    failure = (patch.object(_verify.g, "hidden_tracked", new=git_failure) if stage == "git"
+                               else patch.object(os, "listdir", new=enumerate_files))
+                    with patch.object(_verify, "_execute", new=execute), failure:
+                        result = _verify.verify_at(self.repo, "gate", self.base, _verify.g.MAIN_REF,
+                                                   self.base, start=0.0)
+                    self.assertFalse(result.ok)
+                    self.assertFalse(result.vacuous)
+                    self.assertEqual(result.reason, "VERIFY_POSTCHECK_FAILED")
+                    self.assertEqual(result.exit_code, code)
+                    self.assertEqual(result.command, "gate")
+                    self.assertIn("command output: base.txt", result.output_tail)
+                    self.assertIn("unavailable", result.output_tail)
+                    self.assertEqual((result.setup_ms, result.exec_ms, result.postcheck_ms), (1000, 2000, 3000))
+                    self.assertEqual(result.matched_repo_paths, ("base.txt",) if stage == "git" else ())
+                    self.assertEqual(len(gates), 1)
+                    self.assertFalse(gates[0].parent.exists())
+
+    def test_log_facts_failure_preserves_bounded_output_in_parallel(self):
+        commands = ["printf 'start%50000send' x", "printf 'second'; exit 9"]
+        with patch.object(_verify, "_log_facts", side_effect=OSError("evidence unavailable")):
+            results = _verify.verify_many(self.repo, self.base, commands, max_parallel=2)
+        for cmd, code in zip(commands, (0, 9)):
+            result = results[cmd]
+            self.assertFalse(result.ok)
+            self.assertEqual(result.reason, "VERIFY_POSTCHECK_FAILED")
+            self.assertEqual(result.exit_code, code)
+            self.assertIn("evidence unavailable", result.output_tail)
+        preview = results[commands[0]].output_tail
+        self.assertIn("start", preview)
+        self.assertIn("end", preview)
+        self.assertEqual(preview.count("[... elided"), 1)
+        self.assertIn("second", results[commands[1]].output_tail)
+
     def test_successful_shell_exit_kills_background_process(self):
         pid_file = self.root / "background.pid"
         frozen = f"trap '' TERM; sleep 30 & echo $! > {shlex.quote(str(pid_file))}; exit 0"

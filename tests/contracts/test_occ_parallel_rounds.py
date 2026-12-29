@@ -5,14 +5,15 @@ import json
 from pathlib import Path
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git
+from boxes.worktree_occ import _git, _group_bisect, _landing, _verify
 from boxes.worktree_occ._worker import WORKER_HARNESS_INSTRUCTIONS
 from contracts.policies.model_policy import resolve_role_turn_policy
 from contracts.ports.runner_contract import TurnResult
-from contracts.ports.worktree_contract import BranchContract
-from tests.contracts._occ_test_base import OccTestBase, command, complete, parsed_prompt
+from contracts.ports.worktree_contract import BranchContract, VerifyResult
+from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
 
@@ -105,6 +106,69 @@ class OccParallelRoundsExam(OccTestBase):
         for ticket, expected in zip(tickets, ("ESCALATED", "ABSORBED")):
             result = engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=0)
             self.assertEqual(result["state"], expected, result)
+
+    def test_group_checkout_failure_does_not_blame_an_unstarted_command(self):
+        (self.repo / "src/one.txt").write_text("one\n", encoding="utf-8")
+        commit_paths(self.repo, "Candidate", "src/one.txt")
+        source = _git.head(self.repo)
+        self.assertTrue(_verify.verify(self.repo, source, DEFAULT_VERIFY_CMD).ok)
+        command(self.repo, "checkout", "-b", "advanced", self.base)
+        (self.repo / "unrelated.txt").write_text("unrelated\n", encoding="utf-8")
+        commit_paths(self.repo, "Advance target", "unrelated.txt")
+        advanced = _git.head(self.repo)
+        command(self.repo, "cherry-pick", source)
+        replayed = _git.head(self.repo)
+        self.assertNotEqual(source, replayed)
+
+        for tip, landed, executed_class in (
+            (self.base, source, "nondeterministic_command"),
+            (advanced, replayed, "interaction_failure"),
+        ):
+            with self.subTest(tip=tip):
+                candidate = _group_bisect.GroupCandidate(
+                    "one", "lease", source, "ref", DEFAULT_VERIFY_CMD, {}, landed, True,
+                )
+                with patch.object(_verify, "_checkout", side_effect=OSError("checkout unavailable")), \
+                        self.verifier() as execute:
+                    outcome = _group_bisect.evaluate_group(self.repo, self.base, tip, [], set(), [candidate])
+                execute.assert_not_called()
+                self.assertEqual(outcome.healthy, ())
+                self.assertEqual(outcome.failed, candidate)
+                self.assertIsNone(outcome.attribution)
+                self.assertEqual(outcome.failed_result["reason"], "VERIFY_SETUP_FAILED")
+                self.assertEqual(outcome.failed_result["output_tail"], "checkout unavailable")
+                self.assertEqual(outcome.failed_result["command"], DEFAULT_VERIFY_CMD)
+
+                with self.verifier(return_value=1) as execute:
+                    outcome = _group_bisect.evaluate_group(self.repo, self.base, tip, [], set(), [candidate])
+                execute.assert_called_once()
+                self.assertEqual(outcome.failed_result["reason"], "VERIFY_NONZERO_EXIT")
+                self.assertEqual(outcome.attribution["failure_class"], executed_class)
+
+    def test_group_baseline_setup_failure_preserves_diagnostic(self):
+        candidate = _group_bisect.GroupCandidate("one", "lease", "source", "ref", "check", {}, "joined", True)
+        failed = VerifyResult(False, 1, "check", "failed", "VERIFY_NONZERO_EXIT", False)
+        setup = VerifyResult(False, 1, "check", "baseline checkout", "VERIFY_SETUP_FAILED", False, setup_ms=17)
+        with patch.object(_verify, "verify_many", side_effect=[{"check": failed}, {"check": setup}]):
+            outcome = _group_bisect.evaluate_group(
+                self.repo, self.base, "tip", [("prior", "check")], {("tip", "check")}, [candidate],
+            )
+        self.assertIsNone(outcome.attribution)
+        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(setup))
+
+    def test_group_probe_setup_failure_cannot_establish_interaction(self):
+        first = _group_bisect.GroupCandidate("one", "l1", "first", "r1", "a", {}, "first", True)
+        second = _group_bisect.GroupCandidate("two", "l2", "solo", "r2", "b", {}, "joined", True)
+        passed = VerifyResult(True, 0, "a", "", "", False)
+        failed = VerifyResult(False, 1, "b", "joined failure", "VERIFY_NONZERO_EXIT", False)
+        setup = VerifyResult(False, 1, "b", "probe checkout", "VERIFY_SETUP_FAILED", False, setup_ms=23)
+        checks = [{"a": passed, "b": failed}, {"a": passed}, {"b": setup}]
+        with patch.object(_verify, "verify_many", side_effect=checks), patch.object(_landing, "_replay", return_value="solo"):
+            outcome = _group_bisect.evaluate_group(self.repo, self.base, self.base, [], set(), [first, second])
+        self.assertEqual(outcome.healthy, (first,))
+        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
+        self.assertEqual(outcome.attribution["failure_class"], "inconclusive_attribution")
+        self.assertEqual(outcome.attribution["probe_failure"]["verify"], _group_bisect.verify_dict(setup))
 
     def test_dirty_child_retries_landing_without_dispatch(self):
         calls = []
