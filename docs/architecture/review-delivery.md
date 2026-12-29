@@ -25,7 +25,7 @@
 ## 3. 状态与不变式
 
 - 仅复用同实例最近归档，禁止越过不利记录挑选历史报告。`PASS` 要求 `issues` 为空，`ISSUES_FOUND` 要求有阻断项。`intent_aligned` 独立判定，假设与待办分别写入 `assumptions` 和 `open_items`。报告不合规报 `INVALID_REVIEW_REPORT`。
-- 开审、归档和合入均须零开放租约。归档时 OCC 复核实例、版本、两端 SHA、计划摘要、审查历史与合流事实，拒绝过期写入。报告按实例与轮次在树外只读归档。发布回执的 `summary` 取归档报告的 `problem_summary`。仅基准漂移不扣修复轮次，单批与分支累计额度见 `repair_budget`。
+- 开审、归档和合入均须零开放租约。归档时 OCC 复核实例、版本、两端 SHA、计划摘要、审查历史与合流事实，拒绝过期写入。报告按实例与轮次在树外只读归档。发布回执的 `summary` 取归档报告的 `problem_summary`。审查回执顶层与归档的 `gate_evidence.review_times` 分别用 `preflight_gate_ms` 和 `review_llm_ms` 记录门禁执行与模型回合耗时，`gate_only_skip` 的模型耗时为 0。仅基准漂移不扣修复轮次，单批与分支累计额度见 `repair_budget`。
 - `lead` 按 `base_ref` 验收。Plan 子支与委派支须核对实例、版本、零租约、工作树洁净、冻结的仓库快速检查与聚焦单测绿灯及 `verified_sha == HEAD`。子支合流记录 Git 事实，仍由树干统一审查。
 - `bbx_status` 按版本、HEAD 和基准判定新鲜度。树干交卷与合入 `main` 须工作树洁净、`FRESH`、`PASS`、`intent_aligned == true` 且 `reviewed_sha == verified_sha == HEAD`。`bbx_merge_main` 锁外等待人工确认，锁内复核快进条件。同步用 `git merge --no-edit <base>`，上游触及保护项时交回主控。
 

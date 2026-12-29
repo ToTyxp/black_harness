@@ -137,11 +137,12 @@ class ReviewEngine(ReviewPort):
             turn_started = time.monotonic()
             turn = self.runner.run_turn(request)
             try:
+                review_llm_ms = max(0, int((time.monotonic() - turn_started) * 1000))
                 event = self.record_turn_event(self.ledger, repo, turn, turn_started)
             finally:
                 if turn.can_release_checkout:
                     handle.mark_stopped()
-            return turn, event
+            return turn, event, review_llm_ms
 
     def run_review(self, request: ReviewRequest) -> ReviewOutcome:
         try:
@@ -164,7 +165,7 @@ class ReviewEngine(ReviewPort):
             checks = preflight(self.occ, review, gate, request.protect, policy)
             if not checks.ok:
                 return ReviewOutcome({**receipt, **checks.to_dict()}, checks.exit_code)
-            receipt["preflight_checks"] = checks.to_dict()
+            receipt.update(preflight_checks=checks.to_dict(), preflight_gate_ms=checks.details["preflight_gate_ms"])
             frozen = bool(review.contract.plan or (goal and not plan))
             previous = None
             if last and raw_prior == last.out_path:
@@ -176,14 +177,15 @@ class ReviewEngine(ReviewPort):
             def validate_output(path: Path, archive: bool) -> None:
                 self._paths({"out": str(path)}, review.child_wt, archive)
 
-            def publish(route: Route, report: dict[str, Any]) -> ReviewOutcome:
+            def publish(route: Route, report: dict[str, Any], *, review_llm_ms: int) -> ReviewOutcome:
                 record = self.occ.commit_branch_review(
                     repo, review, report, out=out, agy_session_dir=session, validate_output=validate_output,
                     gate_only_refresh=not route.mode.llm_required, frozen_objective_reviewed=frozen,
                     plan_sha256=digest, prior_reviewed_sha=route.prior_sha, review_mode=route.mode.name,
+                    preflight_gate_ms=checks.details.get("preflight_gate_ms"), review_llm_ms=review_llm_ms,
                 )
                 if not route.mode.llm_required:
-                    receipt.update(ok=True, exit_code=0, skipped_llm=True)
+                    receipt.update(ok=True, exit_code=0, skipped_llm=True, review_llm_ms=review_llm_ms)
                 return ReviewOutcome({**receipt, **asdict(record), "summary": report["problem_summary"],
                                       "out": str(out) if out else record.out_path}, 0)
 
@@ -193,7 +195,7 @@ class ReviewEngine(ReviewPort):
             if not route.mode.llm_required:
                 report = _refresh_report(review, route, gate)
                 try:
-                    return publish(route, report)
+                    return publish(route, report, review_llm_ms=0)
                 except BbxError as exc:
                     if exc.code != "BRANCH_REVIEW_PLAN_CHANGED":
                         raise
@@ -206,8 +208,9 @@ class ReviewEngine(ReviewPort):
             instructions, schema = self._templates(session)
             envelope = build_envelope(review, route, checks, plan=plan, prior=prior, focus=focus,
                                       multi_agent=route.multi_agent(request.multi_agent, len(review.changed_files)))
-            turn, event = self._run_turn(repo, review, envelope, turn_policy, instructions, schema)
+            turn, event, review_llm_ms = self._run_turn(repo, review, envelope, turn_policy, instructions, schema)
             receipt.update(ok=turn.ok, exit_code=turn.exit_code, session_id=turn.session_id,
+                           review_llm_ms=review_llm_ms,
                            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
                            preflight_event_id=turn.preflight_event_id or event or None)
             if not turn.ok:
@@ -215,4 +218,4 @@ class ReviewEngine(ReviewPort):
             report = parse_report(turn.raw_text or turn.summary, policy.report_schema)
             if digest != _digest(plan):
                 raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", "Plan changed during review.")
-            return publish(route, report)
+            return publish(route, report, review_llm_ms=review_llm_ms)

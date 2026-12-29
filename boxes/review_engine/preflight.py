@@ -1,6 +1,7 @@
 """Decide deterministic checks from the pinned checkout and its complete path delta."""
 
 from dataclasses import asdict
+import time
 from typing import Any
 
 from contracts.policies.review_policy import MAX_PREFLIGHT_WHITESPACE_WARNINGS, ReviewPolicy, is_full_suite_gate
@@ -55,11 +56,14 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
     if warnings and rules.whitespace_issues == "block":
         return ReviewPreflightResult(False, whitespace, exit_code=1, reason="REVIEW_WHITESPACE_ISSUES")
 
+    gate_started = time.monotonic()
     result = occ.verify_checkout(review.sandbox_cwd, gate)
+    preflight_gate_ms = max(0, int((time.monotonic() - gate_started) * 1000))
     if not result.ok or result.exit_code != 0:
         attribution = _attribution(review, set(result.matched_repo_paths))
-        return ReviewPreflightResult(False, {"gate_result": asdict(result), "child_attribution": attribution},
-                                     exit_code=result.exit_code or 1, reason="REVIEW_GATE_FAILED")
+        return ReviewPreflightResult(False, {
+            "preflight_gate_ms": preflight_gate_ms, "gate_result": asdict(result), "child_attribution": attribution,
+        }, exit_code=result.exit_code or 1, reason="REVIEW_GATE_FAILED")
     full = is_full_suite_gate(gate, policy)
     limits = rules.hotspot_advisory
     advisories = collect_hotspot_advisories(
@@ -67,11 +71,12 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         max_function_cc=limits.max_function_cc, max_items=limits.max_items, base_sources=review.base_sources,
     )
     return ReviewPreflightResult(True, {
-        "head_verified": True, "base_verified": True,
+        "head_verified": True, "base_verified": True, "preflight_gate_ms": preflight_gate_ms,
         "hotspot_advisories": list(advisories),
         "protect_check": {"ok": not violations, "protect": protect, "violations": violations},
         "diff_check": {"ok": not diff.conflict_markers, "conflict_markers": list(diff.conflict_markers),
                        **whitespace},
         "gate_verified": {"ok": True, "command": gate, "exit_code": 0, "full_suite_verified": full,
+                          "duration_ms": preflight_gate_ms,
                           "forbid_redundant_tests": full and rules.forbid_redundant_tests_when_full_suite},
     })

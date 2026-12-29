@@ -251,6 +251,9 @@ class PortHandoffTests(RuntimeTestBase):
             ReviewRequest(self.tmp, snapshot.branch, model=policy.model, effort=policy.effort),
         )
         self.assertEqual(receipt["reason"], "REVIEW_GATE_FAILED")
+        self.assertIs(type(receipt["preflight_gate_ms"]), int)
+        self.assertGreaterEqual(receipt["preflight_gate_ms"], 0)
+        self.assertNotIn("review_llm_ms", receipt)
         self.runner.run_turn.assert_not_called()
         self.ledger.append_event.assert_called_once()
         event = self.ledger.append_event.call_args.args[0]
@@ -293,15 +296,21 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertEqual(envelope["scope"]["diff_range"], f"{snapshot.main_base_sha}...{snapshot.head_sha}")
         self.ledger.append_event.assert_called_once_with(ANY)
         self.assertEqual(self.ledger.append_event.call_args.args[0].action, "turn_complete")
+        receipt = outcome.receipt
+        for key in ("preflight_gate_ms", "review_llm_ms"):
+            self.assertIs(type(receipt[key]), int)
+            self.assertGreaterEqual(receipt[key], 0)
+        self.assertEqual(envelope["preflight_checks"]["preflight_gate_ms"], receipt["preflight_gate_ms"])
+        self.assertEqual(envelope["preflight_checks"]["gate_verified"]["duration_ms"], receipt["preflight_gate_ms"])
         self.occ.commit_branch_review.assert_called_once_with(
             self.tmp, snapshot, report, out=None, agy_session_dir=None, validate_output=ANY,
             gate_only_refresh=False, frozen_objective_reviewed=True, plan_sha256=digest,
             prior_reviewed_sha=None, review_mode="trunk_final",
+            preflight_gate_ms=receipt["preflight_gate_ms"], review_llm_ms=receipt["review_llm_ms"],
         )
         self.occ.commit_branch_review.call_args.kwargs["validate_output"](archive, True)
         self.guard.validate_bbx_paths.assert_called_with("review", {"out": str(archive)}, ANY,
                                                          child_wt=snapshot.child_wt, review_archive=True)
-        receipt = outcome.receipt
         self.assertEqual((outcome.exit_code, receipt["verdict"], receipt["reviewed_sha"], receipt["out"]),
                          (0, "PASS", snapshot.head_sha, str(archive)))
         self.assertEqual(receipt["preflight_event_id"], "event")

@@ -61,6 +61,10 @@ class ReviewEngineExam(TestCase):
         self.occ.create_cow_sandbox.return_value = nullcontext(CowHandle(self.root / "runner", self.stopped))
 
     def archive(self, repo, review, report, *, validate_output, out, agy_session_dir, **metadata):
+        for key in ("preflight_gate_ms", "review_llm_ms"):
+            elapsed = metadata.pop(key)
+            self.assertIs(type(elapsed), int)
+            self.assertGreaterEqual(elapsed, 0)
         path = self.root / "archive.json"
         validate_output(path, True)
         if out:
@@ -108,8 +112,10 @@ class ReviewEngineExam(TestCase):
         receipt, _ = self.run_review()
         self.assertEqual(receipt["summary"], BLOCKED["problem_summary"])
 
+    @patch("boxes.review_engine.preflight.time")
     @patch("boxes.review_engine.engine.time")
-    def test_turn_event_excludes_preflight_and_sandbox_lifetime(self, clock):
+    def test_turn_event_excludes_preflight_and_sandbox_lifetime(self, clock, gate_clock):
+        gate_clock.monotonic.side_effect = (2, 3.25)
         clock.monotonic.return_value = 0
 
         def sandbox(_):
@@ -124,6 +130,7 @@ class ReviewEngineExam(TestCase):
         def record(ledger, repo, turn, started):
             self.stopped.assert_not_called()
             self.assertEqual(clock.monotonic() - started, 7)
+            clock.monotonic.return_value = 150
             return "turn-event"
 
         self.occ.create_cow_sandbox.side_effect = sandbox
@@ -131,6 +138,10 @@ class ReviewEngineExam(TestCase):
         self.event.side_effect = record
         receipt, _ = self.run_review()
         self.assertEqual(receipt["preflight_event_id"], "turn-event")
+        self.assertEqual((receipt["preflight_gate_ms"], receipt["review_llm_ms"]), (1250, 7000))
+        self.assertEqual(receipt["preflight_checks"]["gate_verified"]["duration_ms"], 1250)
+        archived = self.occ.commit_branch_review.call_args.kwargs
+        self.assertEqual((archived["preflight_gate_ms"], archived["review_llm_ms"]), (1250, 7000))
         self.stopped.assert_called_once_with()
 
     def test_repair_budget(self):
@@ -311,6 +322,13 @@ class ReviewEngineExam(TestCase):
                 for key in result.details:
                     self.assertEqual(result.to_dict()[key], details[key])
 
+    def test_protect_block_has_no_gate_or_turn_timing(self):
+        receipt, _ = self.run_review(protect=("a.py",))
+        self.assertEqual(receipt["reason"], "REVIEW_PROTECT_VIOLATION")
+        self.assertNotIn("preflight_gate_ms", receipt)
+        self.assertNotIn("review_llm_ms", receipt)
+        self.occ.verify_checkout.assert_not_called()
+
     def test_red_gate_uses_only_complete_log_matches_and_never_retries(self):
         tree = self.tree(self.child("a"), self.child("b", changed_files=("b.py", "c.py")))
         for matches, expected, counts in (
@@ -321,7 +339,11 @@ class ReviewEngineExam(TestCase):
                 self.occ.verify_checkout.reset_mock()
                 gate = VerifyResult(False, 7, self.contract.gate, "a.py", "VERIFY_NONZERO_EXIT", False, matches)
                 self.occ.verify_checkout.return_value = gate
-                receipt, code = self.run_review(tree)
+                with patch("boxes.review_engine.preflight.time") as clock:
+                    clock.monotonic.side_effect = (3, 3.375)
+                    receipt, code = self.run_review(tree)
+                self.assertEqual(receipt["preflight_gate_ms"], 375)
+                self.assertNotIn("review_llm_ms", receipt)
                 self.occ.verify_checkout.assert_called_once_with(tree.sandbox_cwd, self.contract.gate)
                 self.assertEqual((receipt["reason"], code, receipt["gate_result"]),
                                  ("REVIEW_GATE_FAILED", 7, {**asdict(gate), "matched_repo_paths": list(matches)}))
@@ -466,9 +488,15 @@ class ReviewEngineExam(TestCase):
             (replace(full, verdict="ISSUES_FOUND"), "make check", "incremental"),
             (replace(full, intent_aligned=False), "make check", "trunk_final"),
         ):
-            with self.subTest(root=root, gate=gate):
+            with self.subTest(root=root, gate=gate), patch("boxes.review_engine.engine.time") as clock:
                 review = replace(tree, reviews=(root, delta), contract=replace(self.contract, gate=gate))
-                self.assertEqual(self.run_review(review)[0]["review_mode"], expected)
+                clock.monotonic.side_effect = (1, 1.25)
+                receipt, _ = self.run_review(review)
+                self.assertEqual(receipt["review_mode"], expected)
+                self.assertEqual(receipt["review_llm_ms"], 0 if expected == "gate_only_skip" else 250)
+                archived = self.occ.commit_branch_review.call_args.kwargs
+                for key in ("preflight_gate_ms", "review_llm_ms"):
+                    self.assertEqual(receipt[key], archived[key])
 
     def test_incremental_pass_cannot_bridge_unaligned_evidence(self):
         history = self.history(PASS, review_mode="trunk_final")
@@ -839,7 +867,11 @@ class ReviewEngineExam(TestCase):
 
     def test_turn_failure_records_event_without_archive(self):
         self.runner.run_turn.return_value = TurnResult(False, 9, reason="timeout", preflight_event_id="runner")
-        result, code = self.run_review()
+        with patch("boxes.review_engine.engine.time") as clock:
+            clock.monotonic.side_effect = (4, 4.75)
+            result, code = self.run_review()
+        self.assertEqual(result["review_llm_ms"], 750)
+        self.assertEqual(result["preflight_gate_ms"], result["preflight_checks"]["preflight_gate_ms"])
         self.assertEqual((code, result["reason"], result["preflight_event_id"]), (9, "timeout", "runner"))
         self.event.assert_called_once()
         self.occ.commit_branch_review.assert_not_called()
