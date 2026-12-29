@@ -50,6 +50,19 @@ def _spec_snapshot(value, version):
     return snapshot
 
 
+def _spec_update_reservation(item):
+    """Return the reservation that restricts in-place edits to scope changes."""
+    if not item or "reservation" not in item:
+        return None
+    row = item["lease"]
+    # A launch can fail on either side of PID handoff. Release settles both cases.
+    if row["state"] == "ESCALATED" and row["detail"] == "JOB_HOST_START_FAILED" and not item["rounds"]:
+        if item.get("host_released") is not True:
+            raise BbxError("lease", "LEASE_REQUIRED", item["slice_id"])
+        return None
+    return None if item.get("claimed") else row
+
+
 class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
     def __init__(
         self, worker_turn: WorkerTurnCallable, git_fence: Optional[GitFenceCallable] = None,
@@ -193,15 +206,14 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
             run = state.run(run_id)
             _records.require_active_branch(state, run["target_ref"], run=run)
             item = run["slices"].get(slice_id)
-            if item and "reservation" in item and not item.get("claimed"):
-                row = item["lease"]
+            row = _spec_update_reservation(item)
+            if row is not None:
                 if leases.projected(row).state != "ACTIVE" or not patch or patch.keys() - {"scope"}:
                     raise BbxError("lease", "LEASE_REQUIRED", slice_id)
                 leases.require_owner(run, item, row["lease_id"])
             else:
                 item = item_for(run, slice_id)
                 leases.prepare_manual(run, item)
-                row = None
             require_open(run, item)
             value = _patched_spec(item, run, patch)
             if value["scope"] != item["spec"]["scope"]:

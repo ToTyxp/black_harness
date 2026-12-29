@@ -148,18 +148,30 @@ def transition(row, state, detail="", **fields):
     row.update(state=state, detail=detail, updated_ts=time(), **fields)
 
 
+def is_valid_pid(pid):
+    return type(pid) is int and 0 < pid <= 2**31 - 1
+
+
+def _host_alive(pid):
+    """An unrepresentable PID proves neither liveness nor exit."""
+    if not is_valid_pid(pid):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OverflowError:
+        return None
+    return True
+
+
 def projected(row, *, check_pid=True):
     lease = ScopeLease(**{**row, "write_scope": tuple(row["write_scope"]),
                           "read_pins": tuple(ReadPin(**pin) for pin in row["read_pins"])})
-    if check_pid and lease.state == "ACTIVE":
-        try:
-            if not lease.job_pid:
-                raise ProcessLookupError
-            os.kill(lease.job_pid, 0)
-        except ProcessLookupError:
-            return replace(lease, state="UNKNOWN", detail="JOB_HOST_LOST")
-        except PermissionError:
-            pass
+    if check_pid and lease.state == "ACTIVE" and not _host_alive(lease.job_pid):
+        return replace(lease, state="UNKNOWN", detail="JOB_HOST_LOST")
     return lease
 
 
@@ -183,14 +195,10 @@ def lease_binding(row):
 
 
 def host_exited(pid):
-    if type(pid) is int and pid > 0:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except (OSError, OverflowError):
-            pass
-    return False
+    try:
+        return _host_alive(pid) is False
+    except OSError:
+        return False
 
 
 def open_for(state, target):

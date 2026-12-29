@@ -1,14 +1,16 @@
 """Resume an interrupted stage and preserve the candidate for rebase."""
 
+from contextlib import contextmanager
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _git, _landing, _stage
-from contracts.ports.worktree_contract import BranchContract
+from boxes.worktree_occ import _git, _landing, _stage, _state
+from contracts.ports.worktree_contract import BranchContract, STATUS_RUNS_LIMIT
 from tests.contracts._occ_test_base import OccTestBase, complete, interrupt_at_staged_ref, interrupt_reverify_stage
-from vocab import BbxError
+from vocab import BbxError, RUN_LOCKS_SUBDIR
 
 
 class OccStageRecoveryExam(OccTestBase):
@@ -282,6 +284,106 @@ class OccStageRecoveryExam(OccTestBase):
         landed = engine.land_batch(self.repo, "batch", handoff=True)
         self.assertFalse(landed["partial"], landed)
         self.assertEqual((Path(run["child_wt"]) / "src/shared.txt").read_text(), "second\n")
+
+
+class OccArchiveReadExam(OccTestBase):
+    def setUp(self):
+        super().setUp()
+        self.engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(self.engine, "one", "two")
+        self.state = self.repo_state
+        self.record = self.state.run("batch")
+        self.hot = self.state.record_path(RUN_LOCKS_SUBDIR, "batch")
+        self.cold = self.state.archive(RUN_LOCKS_SUBDIR, create=True) / self.hot.name
+
+    @contextmanager
+    def _archive_on_open(self):
+        read = _state.read_json_with_mtime
+        opened = []
+
+        def move_then_read(path):
+            if path == self.hot:
+                path.replace(self.cold)
+            if path in (self.hot, self.cold):
+                opened.append(path)
+            return read(path)
+
+        with patch.object(_state, "read_json_with_mtime", move_then_read):
+            yield
+        self.assertEqual(opened, [self.hot, self.cold])
+        self.assertFalse(self.hot.exists())
+        self.assertTrue(self.cold.is_file())
+
+    def test_run_status_follows_archive_without_reheating(self):
+        with self._archive_on_open():
+            self.assertEqual(self.engine.status(self.repo, "batch")["run"], self.record)
+
+    def test_slice_status_follows_archive_without_changing_stored_slices(self):
+        with self._archive_on_open():
+            run = self.engine.status(self.repo, "batch", "one")["run"]
+        self.assertEqual(run["slices"], {"one": self.record["slices"]["one"]})
+        self.assertEqual(self.state.run("batch"), self.record)
+        self.assertFalse(self.hot.exists())
+
+    def test_run_iteration_preserves_mtime_across_archive(self):
+        mtime = self.hot.stat().st_mtime_ns
+        with self._archive_on_open():
+            self.assertEqual(list(self.state.iter_runs_with_mtime()), [(mtime, self.record)])
+
+    def test_repository_status_counts_archived_run_at_preview_boundary(self):
+        oldest = dict(self.record, merged_verified_sha=self.base)
+        self.state.save_run(oldest)
+        os.utime(self.hot, (1, 1))
+        newer = [f"new{index:02d}" for index in range(STATUS_RUNS_LIMIT)]
+        for run_id in newer[:-1]:
+            self.state.save_run(dict(oldest, run_id=run_id))
+        before = self.engine.status(self.repo)
+        self.assertEqual(before["total_runs"], STATUS_RUNS_LIMIT)
+        self.assertCountEqual([row["run_id"] for row in before["runs"]], ["batch", *newer[:-1]])
+
+        self.state.save_run(dict(oldest, run_id=newer[-1]))
+        with self._archive_on_open():
+            after = self.engine.status(self.repo)
+        self.assertEqual(after["total_runs"], STATUS_RUNS_LIMIT + 1)
+        self.assertCountEqual([row["run_id"] for row in after["runs"]], newer)
+        self.assertEqual(self.engine.status(self.repo, "batch")["run"], oldest)
+        self.assertFalse(self.hot.exists())
+
+    def test_hot_run_wins_even_when_archive_is_newer(self):
+        _state.write_json(self.cold, dict(self.record, goal="obsolete"))
+        os.utime(self.hot, (1, 1))
+        self.assertEqual(self.engine.status(self.repo, "batch")["run"], self.record)
+        summary = self.engine.status(self.repo)
+        self.assertEqual(summary["total_runs"], 1)
+        self.assertEqual([row["goal"] for row in summary["runs"]], [self.record["goal"]])
+
+    def test_bad_hot_json_and_open_errors_cannot_expose_an_old_archive(self):
+        self.hot.replace(self.cold)
+        self.hot.write_bytes(b"{")
+        with self.assertRaises(BbxError) as corrupt:
+            self.state.run("batch", required=False)
+        self.assertEqual(corrupt.exception.code, "BAD_STATE_RECORD")
+        self.hot.unlink()
+        self.hot.symlink_to(self.cold)
+        with self.assertRaises(BbxError) as denied:
+            self.engine.status(self.repo, "batch")
+        self.assertEqual(denied.exception.code, "BAD_STATE_RECORD")
+
+    def test_archive_lookup_validates_identity_and_landing_journals(self):
+        for changes, code in ((dict(run_id="other"), "RUN_ID_CASE_CONFLICT"),
+                              (dict(pending_landing={}, pending_f3_landing={}), "BAD_STATE_RECORD")):
+            with self.subTest(code=code):
+                _state.write_json(self.hot, dict(self.record, **changes))
+                with self._archive_on_open(), self.assertRaises(BbxError) as error:
+                    self.state.run("batch", required=False)
+                self.assertEqual(error.exception.code, code)
+
+    def test_missing_run_stays_missing_without_an_archive(self):
+        self.hot.unlink()
+        self.assertIsNone(self.state.run("batch", required=False))
+        with self.assertRaises(BbxError) as missing:
+            self.engine.status(self.repo, "batch")
+        self.assertEqual(missing.exception.code, "RUN_NOT_FOUND")
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import (
-    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _landing, _git, _lease_state, _state, _verify,
+    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _gc, _landing, _git, _lease_state, _state, _verify,
 )
 from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import (
@@ -646,6 +646,39 @@ class DelegatedLeaseExam(LeaseKernelBase):
         self.check_error("LEASE_NOT_FOUND", self.engine.wait_any, self.repo, branch=self.branch,
                          lease_ids=[old.lease_id], timeout_sec=0)
         self.assertNotIn("reported", self.repo_state.run(old.run_id)["slices"]["one"])
+
+    def test_reopened_delegation_replays_history_without_execution_authority(self):
+        original = self.dispatch("history", spec("one"))
+        ticket, = original.tickets
+        self.engine.abort_lease(self.repo, branch=self.branch, lease_id=ticket.lease_id)
+        self.engine.merge_branch(self.repo, self.branch, self.base, cleanup=True)
+        current = self.engine.open_delegation(self.repo, branch="delivery", deputy_id="api", allow=["src/**"],
+                                              gate=DEFAULT_VERIFY_CMD, goal="New API")
+        self.assertNotEqual(current["child_instance_id"], ticket.instance_id)
+        state = self.repo_state
+
+        def check_history():
+            replay = self.dispatch("history", spec("one"))
+            self.assertEqual(replay, replace(original, replayed=True))
+            self.check_error("REQUEST_CONFLICT", self.dispatch, "history", spec("two"))
+            self.check_error("INVALID_JOB_RECEIPT", self.engine.handoff_camp, self.repo, replay, job_pid=os.getpid())
+            self.check_error("LEASE_NOT_FOUND", self.engine.wait_any, self.repo, branch=self.branch,
+                             lease_ids=[ticket.lease_id], timeout_sec=0)
+            self.assertEqual(self.engine.open_leases(self.repo, self.branch), ())
+
+        check_history()
+        self.check_error("DELEGATION_REVOKED", self.job, ticket.lease_id)
+        state.request_path("history").unlink()
+        check_history()
+        with state.policy_lock():
+            _gc._archive_run(state, state.run(original.run_id))
+        self.assertFalse(any(run["run_id"] == original.run_id for run in state.hot_runs()))
+        check_history()
+        state.request_path("history").unlink()
+        check_history()
+        self.check_error("LEASE_NOT_FOUND", self.job, ticket.lease_id)
+        fresh, = self.dispatch("fresh", spec("one")).tickets
+        self.assertEqual(fresh.instance_id, current["child_instance_id"])
 
     def test_admission_shrink_and_late_job_fences(self):
         self.check_error("SCOPE_CONFLICT", self.submit, "parent", spec("one"))

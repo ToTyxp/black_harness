@@ -205,14 +205,24 @@ class State:
             return True
         return any(path.stem.casefold() == key for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json"))
 
-    def run(self, run_id, *, required=True):
+    def _run_snapshot(self, run_id, *, required=True):
         path = self.record_path(RUN_LOCKS_SUBDIR, run_id)
-        snapshot = _read_run_with_mtime(path, run_id, required=required)
+        if path.parent == self.root / RUN_LOCKS_SUBDIR:
+            snapshot = _read_run_with_mtime(path, run_id, required=False)
+            if snapshot is not None:
+                return snapshot
+            # GC can rename a hot run between lstat and open. Only ENOENT
+            # warrants one more lookup, still preferring a newly written hot run.
+            path = self.record_path(RUN_LOCKS_SUBDIR, run_id)
+        return _read_run_with_mtime(path, run_id, required=required)
+
+    def run(self, run_id, *, required=True):
+        snapshot = self._run_snapshot(run_id, required=required)
         return snapshot[1] if snapshot is not None else None
 
     def iter_runs_with_mtime(self):
         for run_id in self.effective_keys(RUN_LOCKS_SUBDIR):
-            yield _read_run_with_mtime(self.record_path(RUN_LOCKS_SUBDIR, run_id), run_id)
+            yield self._run_snapshot(run_id)
 
     def recent_runs(self, limit):
         hot = {path.stem: path for path in scan(self.subdir(RUN_LOCKS_SUBDIR), "*.json")}
@@ -221,7 +231,7 @@ class State:
         paths = list(hot.values())
         if len(paths) < limit:
             paths.extend(nlargest(limit - len(paths), cold, key=lambda p: (p.lstat().st_mtime_ns, p.stem)))
-        return total, (_read_run_with_mtime(self.record_path(RUN_LOCKS_SUBDIR, p.stem), p.stem) for p in paths)
+        return total, (self._run_snapshot(p.stem) for p in paths)
 
     def iter_archived_runs(self):
         """Skip archived copies superseded by a hot transition under the policy lock."""
