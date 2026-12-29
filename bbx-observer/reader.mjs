@@ -14,11 +14,27 @@ import { createTraceCaches, headerAt, indexCodexRollouts, ingestAgySteps, review
 export { publicError } from './projection.mjs';
 export { readPool };
 
-function caches() {
+export function createReaderCaches() {
   return { ...createTraceCaches(), ledger: new ByteBudgetLru(LEDGER_CACHE_MAX_BYTES),
     occ: new ByteBudgetLru(OCC_JSON_CACHE_MAX_BYTES) };
 }
-let shared = caches();
+let shared = createReaderCaches();
+
+// Used for retaining discovered repositories only. Detail grants require authenticated paths.
+export function turnRepository(snapshots, turn) {
+  const matches = path => !!path && (path === turn.repo || path === turn.workspace);
+  const unique = rows => rows.length === 1 ? rows[0].ref.repo : null;
+  const paths = snapshots.filter(({ ref, status }) => matches(ref.repo) ||
+    status?.checkout_paths?.some(matches) || status?.branches?.some(b => matches(b.child_wt)));
+  if (paths.length) return unique(paths);
+  const leased = snapshots.filter(({ status }) => status?.leases?.some(lease =>
+    turn.lease_id && lease.lease_id === turn.lease_id && lease.generation === turn.generation &&
+    (!turn.run_id || turn.run_id === lease.run_id) && (!turn.slice_id || turn.slice_id === lease.slice_id)));
+  if (leased.length) return unique(leased);
+  if (turn.repo || !turn.repo_name) return null;
+  return unique(snapshots.filter(({ ref, status }) => ref.repo_name === turn.repo_name ||
+    status?.branches?.some(b => b.child_wt?.split('/').at(-1) === turn.repo_name)));
+}
 const invalid = () => new QueryError('INVALID_DETAIL');
 const roundNumber = value => /^[1-9]\d{0,15}$/.test(value) && !!positiveCount(Number(value));
 
@@ -155,8 +171,9 @@ function accounted(traces, occ, local) {
 }
 
 async function build(repo, now, options = {}) {
-  if (options.cold) shared = caches();
-  const cache = shared;
+  if (options.cold && !options.caches) shared = createReaderCaches();
+  const cache = options.caches ?? shared;
+  if (options.caches && (options.cold || !cache.ledger)) Object.assign(cache, createReaderCaches());
   const start = performance.now(), timing_ms = {};
   let last = start;
   function mark(name) {
@@ -197,6 +214,12 @@ async function build(repo, now, options = {}) {
   mark('reduce');
   timing_ms.total = last - start;
   return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy };
+}
+
+// Keep source evidence local to the verifier. It is never part of the HTTP snapshot.
+export async function readTraceReplay(repo, now, options) {
+  const { snapshot, occ, local, linked } = await build(repo, now, options);
+  return { snapshot, facts: [...occ.facts, ...local], linked };
 }
 
 export async function readTraceSnapshot(repo, now = Date.now(), options = {}) {
@@ -413,17 +436,24 @@ export async function readStatus(repo, now = Date.now(), journal) {
   return statusView(await build(repo, now, { journal }));
 }
 
+function boundedTail(text) {
+  if (text == null) return null;
+  if (typeof text !== 'string') throw invalid();
+  // At most one UTF-16 code unit per UTF-8 byte. Keep the final complete code points.
+  const bytes = Buffer.from(text.slice(-VERIFY_TAIL_MAX_BYTES));
+  let start = Math.max(0, bytes.length - VERIFY_TAIL_MAX_BYTES);
+  while ((bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.toString('utf8', start);
+}
+
 function verifyDetail(v) {
   if (v == null) return null;
   if (typeof v !== 'object' || Array.isArray(v)) throw invalid();
   const { output_tail } = v;
-  if (output_tail != null && (typeof output_tail !== 'string' || Buffer.byteLength(output_tail) > VERIFY_TAIL_MAX_BYTES)) {
-    throw invalid();
-  }
   return { ok: boolean(v.ok) ?? null, exit_code: signedInt(v.exit_code) ?? null,
     reason: identifier(v.reason) ?? null, vacuous: boolean(v.vacuous) ?? null,
     setup_ms: rate(v.setup_ms) ?? null, exec_ms: rate(v.exec_ms) ?? null,
-    postcheck_ms: rate(v.postcheck_ms) ?? null, output_tail: output_tail ?? null };
+    postcheck_ms: rate(v.postcheck_ms) ?? null, output_tail: boundedTail(output_tail) };
 }
 
 function joinVerification(run, sid, row, item) {

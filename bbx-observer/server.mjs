@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { publicError, readDetail, readPool, readJournal, readRepos, readStatus, validDetail } from './reader.mjs';
+import { publicError, readDetail, readPool, readJournal, readRepos, readStatus,
+  readTraceSnapshot, turnRepository, validDetail } from './reader.mjs';
 import { POOL_INTERVAL_MS, REPO_INTERVAL_MS } from './config.mjs';
-import { turnRepository } from './public/timeline.mjs';
 
 const host = '127.0.0.1';
 const assets = new Map();
@@ -48,7 +48,7 @@ export function startObserver(port = 0) {
   function publish(name, data) {
     if (closing) return;
     const message = `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
-    if (latest.get(name) === message && (name === 'repos' || data.pool?.live_turns.length === 0)) return;
+    if (latest.get(name) === message) return;
     latest.set(name, message);
     for (const client of clients) {
       if (client.writableNeedDrain) client.destroy();
@@ -113,14 +113,18 @@ export function startObserver(port = 0) {
       res.once('close', () => clients.delete(res));
       return;
     }
-    if (!req.url.startsWith('/api/detail?')) return res.writeHead(404).end();
-    const params = new URLSearchParams(req.url.slice(req.url.indexOf('?') + 1));
+    const [route] = req.url.split('?', 1);
+    if (route !== '/api/detail' && route !== '/api/traces') return res.writeHead(404).end();
+    const params = new URLSearchParams(req.url.slice(route.length + 1));
     const repo = params.get('repo');
     const key = params.get('key');
-    if (params.size !== 2 || !repos.has(repo) || !validDetail(key)) return res.writeHead(400).end();
+    const trace = route === '/api/traces';
+    if (!repos.has(repo) || (trace ? params.size !== 1 : params.size !== 2 || !validDetail(key))) {
+      return res.writeHead(400).end();
+    }
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     try {
-      res.end(JSON.stringify(await readDetail(repo, key)));
+      res.end(JSON.stringify(trace ? await readTraceSnapshot(repo) : await readDetail(repo, key)));
     } catch (error) {
       res.writeHead(502).end(JSON.stringify({ error: publicError(error) }));
     }
