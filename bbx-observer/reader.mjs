@@ -86,30 +86,64 @@ function optionalSource(error) {
   return error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code);
 }
 
-// A ledger step has one physical owner. Conflicting observations cannot authorize either body.
+// A conversation pointer permits inspection. Only independent evidence identifies a tool result.
 function conversationOwners(facts, paths, primary) {
-  const owners = new Map();
+  const owners = new Map(), receipts = new Map();
   for (const { payload: p, repo, kind } of facts) {
-    if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
-    if (!owners.has(p.conv_id)) owners.set(p.conv_id, { stepRepos: new Map(), repos: new Set(), receipts: new Map() });
-    const { stepRepos, repos, receipts } = owners.get(p.conv_id);
     const owner = paths.has(repo) ? primary : repo;
+    const local = owner === primary && p.target_known !== false;
+    if (kind === 'ledger_turn' || kind === 'ledger_occ_op') {
+      for (const key of new Set([p.event_id, p.preflight_event_id])) {
+        if (identifier(key)) receipts.set(key, local && !receipts.has(key));
+      }
+    }
+    if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
+    if (!owners.has(p.conv_id)) owners.set(p.conv_id, {
+      stepRepos: new Map(), repos: new Set(), pointers: new Map(), anchored: false,
+    });
+    const conversation = owners.get(p.conv_id);
+    const { stepRepos, repos, pointers } = conversation;
     repos.add(owner);
     if (p.component === 'runtime_hook' || p.workspace) repos.add(paths.has(p.workspace) ? primary : p.workspace);
     if (p.target_known === false) repos.add(null);
-    if (p.action === 'post_tool_bbx' && identifier(p.preflight_event_id)) {
+    if (p.action === 'post_tool_bbx') {
+      if (local) conversation.anchored = true;
       const key = p.preflight_event_id;
-      receipts.set(key, !receipts.has(key) && owner === primary && p.target_known !== false);
+      if (identifier(key)) pointers.set(key, local && !pointers.has(key));
     }
     if (kind !== 'ledger_agy_step' || count(p.step_index) == null) continue;
     const previous = stepRepos.get(p.step_index);
     stepRepos.set(p.step_index, previous === undefined || previous === owner ? owner : false);
   }
-  return owners;
+  return { owners, receipts };
+}
+
+function localReceiptIds(linked, facts, paths) {
+  const instances = new Set(linked.instances.keys());
+  const runs = new Set([...linked.runs].filter(([, run]) => !run.corrupt).map(([id]) => id));
+  const sessions = new Set();
+  for (const [id, grant] of linked.grants.codex) {
+    if (grant.allowedTurnIds.size) sessions.add(id);
+  }
+  // An identifier observed in another repository cannot prove unique ownership here.
+  for (const { kind, repo, payload: p } of facts) {
+    if (!kind.startsWith('ledger_') || (paths.has(repo) && p.target_known !== false)) continue;
+    instances.delete(p.instance_id);
+    runs.delete(p.run_id);
+    sessions.delete(p.session_id);
+  }
+  return { instances, runs, sessions };
+}
+
+function conversationReceipts(receipts, pointers) {
+  if (!pointers?.size) return receipts;
+  const result = new Map(receipts);
+  for (const [key, local] of pointers) result.set(key, local && receipts.get(key) !== false);
+  return result;
 }
 
 async function agySources(input, paths, cache, corrupt) {
-  const owners = conversationOwners(input.facts, paths, input.repo);
+  const { owners, receipts } = conversationOwners(input.facts, paths, input.repo);
   const headers = [];
   for (const id of await names(roots().brain)) {
     if (!detailId(id)) continue;
@@ -124,16 +158,19 @@ async function agySources(input, paths, cache, corrupt) {
   if (!headers.length) return [];
   // Authenticate the lock, generation and lifetime before scanning beyond the header.
   const preliminary = correlateFacts({ ...input, facts: [...input.facts, ...headers] });
+  const localIds = localReceiptIds(preliminary, input.facts, paths);
   const result = [];
   for (const header of headers) {
     const { conv_id, lock } = header.payload;
-    if (!preliminary.grants.agy.has(conv_id)) continue;
     const owner = owners.get(conv_id);
+    const anchoredHint = header.payload.kind === 'coordinator' && owner?.anchored === true;
+    if (!anchoredHint && !preliminary.grants.agy.has(conv_id)) continue;
     const repo = lock?.repo ?? input.repo;
     const stepRepos = new Map();
     for (const [index, path] of owner?.stepRepos ?? []) stepRepos.set(index, path === input.repo ? repo : path);
     try {
-      const rows = await ingestAgySteps(conv_id, { repo, stepRepos, paths, receipts: owner?.receipts,
+      const rows = await ingestAgySteps(conv_id, { repo, stepRepos, paths, anchoredHint, localIds,
+        receipts: conversationReceipts(receipts, owner?.pointers),
         singleRepo: !owner || (owner.repos.size === 1 && owner.repos.has(input.repo)) }, cache);
       result.push(...rows);
     } catch (error) {
@@ -270,8 +307,8 @@ async function reviewAncestors(common, { instances, runs, delegations }, cache) 
   }
   for (const run of runs.values()) {
     if (run.corrupt) continue;
-    const { wanted, stops } = scope(run.instance_id);
-    add(stops, run.base_sha);
+    // A batch freezes the preceding tip, which can itself cover earlier publications.
+    const { wanted } = scope(run.instance_id);
     add(wanted, run.landed_oid);
     for (const pub of run.publications ?? [run.landed, run.partial_landed]) {
       if (!pub) continue;
@@ -373,7 +410,11 @@ function summarizeRun(run, updated, turns) {
       const metrics = turn?.metrics ?? {};
       const bound = lease && row.lease_id && row.lease_id === lease.lease_id && row.generation > 0 &&
         row.generation === lease.generation && lease.run_id === run.run_id && lease.slice_id === slice_id;
-      const verify = verification(row, item, bound, landing);
+      const blocked = row.state === 'finished' && row.ok === false && turn?.ok === true &&
+        turn.exit_code !== 130 && row.fence_ok !== false &&
+        (turn.worker_state === 'blocked' || row.worker_state === 'blocked');
+      const verify = verification(row, item, bound, landing) ??
+        (blocked ? { ok: false, reason: 'WORKER_NOT_COMPLETED' } : null);
       const session_id = turn?.session_id || row.session_id || (bound && lease.thread_id) || null;
       const attempt = metrics.authorized_attempt_ids?.at(-1) ?? row.budget?.attempt_id;
       const event = turns.byId.get(turn?.preflight_event_id) ?? turns.byAttempt.get(attempt);

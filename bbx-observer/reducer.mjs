@@ -182,15 +182,16 @@ function materializeRounds(g, run, wave, owner, children) {
     gates.set(row, local);
     if (status === 'failed' || status === 'blocked') {
       const later = run.slices[slice_id].rounds.slice(round);
-      const superseded = later.some(r => {
-        const outcome = roundOutcome(r, false);
-        if (status === 'blocked') return outcome === 'finished' && r.ok === true;
-        return outcome === 'finished' || outcome === 'failed' || outcome === 'blocked' ||
-          (outcome === 'pending' && (r.fence_ok === true || (r.local_verify ?? r.verify)?.ok === true));
-      });
-      const code = status === 'blocked' ? 'UNRESOLVED_BLOCK' :
+      const settledRow = r => r && (r.state === 'finished' || r.ended_at != null || r.ok != null ||
+        r.fence_ok != null || r.turn?.exit_code != null || (r.local_verify ?? r.verify)?.ok != null);
+      const superseded = later.some(settledRow);
+      const laterSuccess = later.some(r => r?.ok === true && r.turn?.exit_code !== 130 &&
+        r.fence_ok !== false && (r.local_verify ?? r.verify)?.ok !== false);
+      const blocked = status === 'blocked';
+      const code = blocked ? 'UNRESOLVED_BLOCK' :
         row.fence_ok === false || row.reason === 'GIT_FENCE_DENY' ? 'SECURITY_DENY' : 'HARD_EXEC_FAIL';
-      g.alert(code, local, owner.merge || superseded || absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
+      g.alert(code, local, owner.merge || (blocked ? laterSuccess : superseded) ||
+        absorbed.has(slice_id) || run.slices[slice_id].lease?.state === 'ABSORBED');
     }
   }
   return gates;

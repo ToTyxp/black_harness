@@ -836,7 +836,8 @@ test('linked checkouts share discovery, journal and workspaces only with recipro
   save(join(linked, '.git'), 'gitdir: ' + entry);
   save(join(entry, 'commondir'), '../..');
   save(join(entry, 'gitdir'), join(linked, '.git'));
-  save(journal, { ...event, local_only: { repo: linked }, metrics: { policy_id: 'guard:rpc_roles.exec.readonly' } });
+  save(journal, { ...event, event_id: 'external-history', duration_ms: 1000, exit_code: 0,
+    local_only: { repo: linked }, metrics: { policy_id: 'guard:rpc_roles.exec.readonly', session_id: 'external-past' } });
   const ref = { repo, repo_name: 'repo', updated_at: ts };
   assert.deepEqual(await readRepos(), [ref]);
   const primary = await readStatus(repo);
@@ -845,9 +846,19 @@ test('linked checkouts share discovery, journal and workspaces only with recipro
   assert.equal(primary.branches[0].agy_lead_session_id, 'primary-lead');
   assert.equal((await readStatus(linked)).branches[0].agy_lead_session_id, 'primary-lead');
   assert.deepEqual(await readStatus(linked), primary);
-  const turn = { role: 'exec', sandbox: 'readonly', repo: linked, elapsed_sec: 1 };
+  const turn = { role: 'exec', sandbox: 'readonly', is_worker: false, repo: linked,
+    session_id: 'external-live', turn_id: 'external-turn', elapsed_sec: 1 };
   const snapshots = JSON.parse(JSON.stringify([{ ref, status: primary }]));
   assert.equal(turnRepository(snapshots, turn), repo);
+  assert.equal(primary.read_turns.length, 1);
+  const now = Date.parse(ts);
+  const { repos } = sessions(snapshots, { live_turns: [turn] }, now, now);
+  assert.equal(repos.length, 1);
+  const main = repos[0].leads.find(lead => !lead.name);
+  assert.ok(main);
+  assert.equal(main.workers.length, 2);
+  assert.equal(main.workers.find(worker => worker.live)?.live, turn);
+  assert.equal(main.workers.find(worker => !worker.live)?.data.workspace, linked);
   save(join(root, 'workspace_id'), 'a1b2c3d4');
   assert.ok((await readStatus(linked)).branches[0].child_wt.startsWith(join(dir, '.bbx-worktrees-a1b2c3d4/children/')));
   save(join(root, 'workspace_id'), '../escape');
@@ -1028,6 +1039,31 @@ for (const provider of ['agy', 'codex']) {
   });
 }
 
+test('a finished blocked worker fails the status projection until a successful rework', async t => {
+  const { repo, root, branch, save, ts } = fixture(t);
+  const path = join(root, 'runs/blocked.json');
+  const blocked = { state: 'finished', ok: false, started_at: ts, ended_at: ts,
+    turn: { ok: true, exit_code: 0, worker_state: 'blocked' } };
+  const write = rounds => save(path, { run_id: 'blocked', instance_id: branch.instance_id,
+    target_ref: branch.target_ref, planned_slices: ['s'], slices: { s: { rounds } } });
+  write([blocked]);
+  const status = await readStatus(repo);
+  const [slice] = status.runs[0].slices;
+  assert.deepEqual([slice.verify_ok, slice.verify_reason], [false, 'WORKER_NOT_COMPLETED']);
+  assert.equal((await readDetail(repo, 'slice:blocked/s/1')).local_verify, null);
+  const before = await readTraceSnapshot(repo);
+  const node = 'local_gate:blocked:s:r1';
+  const expected = [['UNRESOLVED_BLOCK', node]];
+  assertGraphAlerts(before, expected, []);
+  const repaired = { state: 'finished', ok: true, started_at: ts, ended_at: ts,
+    turn: { ok: true, exit_code: 0, worker_state: 'completed' }, fence_ok: true, verify: { ok: true } };
+  write([blocked, repaired]);
+  const [run] = (await readStatus(repo)).runs;
+  assert.deepEqual(run.worker_rounds.map(row => row.round), [1, 2]);
+  assert.equal(run.slices[0].verify_ok, true);
+  assertGraphAlerts(await readTraceSnapshot(repo), [], expected);
+});
+
 test('one lease fence audit follows its failed round into closed alerts after rework lands', async t => {
   const { repo, root, journal, save, ts, branch } = fixture(t);
   const identity = { run_id: 'fence', slice_id: 's', instance_id: branch.instance_id, branch: 'feat/ui' };
@@ -1128,6 +1164,97 @@ test('in-flight transcript prelude is provisional and only closed steps authoriz
   assert.deepEqual(detail.steps.map(s => s.summary), ['prepare', '队长会话绑定', 'last']);
   save(path, row('prepare') + '\n' + JSON.stringify({ type: 'PLANNER_RESPONSE' }) + '\n' + lock);
   await assert.rejects(readDetail(repo, 'agy:lead'), /INVALID_DETAIL/);
+});
+
+test('a receipt-free CLI status query outside a locked checkout revokes transcript body access', async t => {
+  const f = fixture(t);
+  const { repo, dir, save, ts } = f;
+  const foreign = secondRepo(f);
+  const path = join(dir, '.gemini/antigravity/brain/cli-owner/.system_generated/logs/transcript.jsonl');
+  const rows = [
+    { type: 'USER_INPUT', created_at: ts, content: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo="${repo}"]` },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'private-local-body' },
+  ];
+  save(path, jsonl(rows));
+  assert.match(JSON.stringify(await readDetail(repo, 'agy:cli-owner')), /private-local-body/);
+  for (const target of [foreign, '$UNRESOLVED_REPOSITORY']) {
+    save(path, jsonl([...rows,
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'private-status-request',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: JSON.stringify(`bbx status ${target}`),
+          Cwd: JSON.stringify(repo) } }] },
+      { type: 'GENERIC', created_at: ts, content: 'private-foreign-status' },
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 3, content: 'private-status-analysis' },
+    ]));
+    const detail = await readDetail(repo, 'agy:cli-owner');
+    assert.doesNotMatch(JSON.stringify(detail), /private-|UNRESOLVED_REPOSITORY/);
+  }
+});
+
+test('deduplicated AGY pointers recover only independently verified local tool summaries', async t => {
+  const f = fixture(t);
+  const { repo, dir, save, ts, journal, event, branch } = f;
+  const workspace = secondRepo(f);
+  const conversation_id = 'shared-coordinator';
+  const path = join(dir, '.gemini/antigravity/brain', conversation_id, '.system_generated/logs/transcript.jsonl');
+  const pointer = (event_id, tool_name) => ({ ts, event_id, provider: 'agy', component: 'runtime_hook',
+    action: 'post_tool_bbx', exit_code: 0, local_only: { repo, workspace, conversation_id },
+    metrics: { tool_name, target_known: true } });
+  const original = { ...event, event_id: 'original-exec', turn_started: true,
+    exit_code: 0, local_only: { repo }, metrics: { ...event.metrics, session_id: 'local-exec', turn_id: 'local-turn',
+      policy_id: 'guard:rpc_roles.exec.readonly' } };
+  save(journal, jsonl([original, pointer('branch-pointer', 'bbx_branch'), pointer('exec-pointer', 'bbx_exec')]));
+  const call = (step_index, name, result) => [
+    { type: 'PLANNER_RESPONSE', step_index, created_at: ts, content: 'private-planner-body',
+      tool_calls: [{ name: 'call_mcp_tool', args: { ServerName: '"bbx"', ToolName: JSON.stringify(name),
+        Arguments: JSON.stringify({ repo }) } }] },
+    { type: 'GENERIC', created_at: ts, content: JSON.stringify(result) },
+  ];
+  const write = (instance_id, preflight_event_id) => save(path, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'private-workspace-body' },
+    ...call(1, 'bbx_branch', { instance_id }),
+    ...call(2, 'bbx_exec', { preflight_event_id, session_id: 'local-exec' }),
+  ]));
+  const read = async () => JSON.stringify((await readDetail(repo, `agy:${conversation_id}`)).steps);
+  write(branch.instance_id, original.event_id);
+  const verified = await read();
+  assert.match(verified, /bbx_branch/);
+  assert.match(verified, /bbx_exec/);
+  assert.doesNotMatch(verified, /private-/);
+  write('unrelated-instance', original.event_id);
+  const unmatched = await read();
+  assert.doesNotMatch(unmatched, /bbx_branch|private-/);
+  assert.match(unmatched, /bbx_exec/);
+  write(branch.instance_id, 'unrelated-event');
+  const unknown = await read();
+  assert.match(unknown, /bbx_branch/);
+  assert.doesNotMatch(unknown, /bbx_exec|private-/);
+});
+
+test('review ledger branch spellings resolve to one active instance and never cross a reset', async t => {
+  const { repo, root, save, ts, event, branch, journal } = fixture(t);
+  const now = Date.parse(ts);
+  const started_at = new Date(now - 1000).toISOString();
+  const created_at = new Date(now - 10000).toISOString();
+  const review = { round: 1, verdict: 'PASS', intent_aligned: true, reviewed_sha: 'a'.repeat(40),
+    contract_version: 1, out_path: 'r1.json' };
+  const path = join(root, 'instances/ui.json');
+  save(path, { ...branch, created_at, reviews: [review], gate_evidence: { ...branch.gate_evidence,
+    review_times: { 'r1.json': { started_at, ended_at: ts } } } });
+  for (const spelling of ['ui', 'feat/ui', 'refs/heads/feat/ui']) {
+    save(journal, { ...event, event_id: 'review-call', ts, duration_ms: 1000, exit_code: 0, turn_started: true,
+      metrics: { ...event.metrics, policy_id: 'guard:rpc_roles.review.readonly', branch: spelling,
+        turn_id: 'review-turn', input_tokens: 17, output_tokens: 3 } });
+    const snapshot = await readTraceSnapshot(repo, now);
+    assert.equal(snapshot.raw_counts.ledger_turns, 1, spelling);
+    assert.equal(snapshot.accounted_counts.ledger_turns, 1, spelling);
+    const reviews = snapshot.traces.flatMap(g => g.nodes).filter(n => n.kind === 'review_infer');
+    assert.equal(reviews.length, 1, spelling);
+    assert.equal(reviews[0].llm_metrics.input_tokens, 17, spelling);
+  }
+  save(path, { ...branch, instance_id: 'replacement', created_at: new Date(now + 1000).toISOString(), reviews: [] });
+  const reset = await readTraceSnapshot(repo, now + 2000);
+  assert.equal(reset.accounted_counts.ledger_turns, 0);
+  assert.ok(reset.orphan_facts.some(row => row.reason_code === 'REVIEW_NOT_FOUND'));
 });
 
 test('review detail only accepts trusted archives and the read-only pending publication link', async t => {
@@ -1288,6 +1415,44 @@ test('only matching lease generations provide merged-tree verification evidence'
   row.generation++;
   lease.state = 'SUBMITTED';
   assert.deepEqual(await latest(), [false, 'VERIFY_NONZERO_EXIT']);
+});
+
+test('native child turn usage survives rollout indexing without increasing the parent bill', async t => {
+  const f = fixture(t);
+  const { repo, ts, event, journal, save } = f;
+  const parent = 'thread', child = 'child-thread', turn_id = 'parent-turn';
+  save(journal, { ...event, turn_started: true, exit_code: 0,
+    metrics: { ...event.metrics, session_id: parent, branch: null, turn_id, input_tokens: 101, output_tokens: 23 } });
+  const parentPath = rollout(f, parent, []);
+  const childPath = rollout(f, child, []);
+  const meta = (id, source) => ({ timestamp: ts, type: 'session_meta', payload: { id, cwd: repo, source } });
+  const msg = payload => ({ timestamp: ts, type: 'event_msg', payload });
+  save(parentPath, jsonl([
+    meta(parent, 'cli'),
+    msg({ type: 'task_started', turn_id }),
+    msg({ type: 'item_completed', turn_id, thread_id: parent, item: { type: 'CollabAgentToolCall',
+      id: 'spawn-child', tool: 'spawnAgent', status: 'completed', sender_thread_id: parent,
+      receiver_thread_ids: [child] } }),
+    msg({ type: 'task_complete', turn_id, last_agent_message: 'parent finished' }),
+  ]));
+  const childTurn = 'child-turn';
+  save(childPath, jsonl([
+    meta(child, { subagent: { thread_spawn: { parent_thread_id: parent, depth: 1,
+      agent_nickname: 'helper', agent_role: 'worker' } } }),
+    msg({ type: 'task_started', turn_id: childTurn, root_turn_id: turn_id }),
+    msg({ type: 'token_usage_record', turn_id: childTurn, usage: { input_tokens: 19,
+      cached_input_tokens: 4, output_tokens: 7, reasoning_output_tokens: 2, total_tokens: 26 } }),
+    msg({ type: 'task_complete', turn_id: childTurn, last_agent_message: 'child finished' }),
+  ]));
+  const now = Date.parse(ts);
+  const cold = await readTraceSnapshot(repo, now, { cold: true });
+  const warm = await readTraceSnapshot(repo, now);
+  assert.deepEqual(warm.traces, cold.traces);
+  const children = cold.traces.flatMap(g => g.nodes).flatMap(n => n.llm_metrics?.child_turns ?? []);
+  assert.deepEqual(children.map(row => [row.session_id, row.turn_id, row.input_tokens, row.output_tokens]),
+    [[child, childTurn, 19, 7]]);
+  assert.equal(cold.traces.reduce((sum, g) => sum + g.bill.llm.input_tokens, 0), 101);
+  assert.equal(cold.traces.reduce((sum, g) => sum + g.bill.llm.output_tokens, 0), 23);
 });
 
 test('rollout lookup reuses verified paths but reads fresh content and invalidates missing files', async t => {
