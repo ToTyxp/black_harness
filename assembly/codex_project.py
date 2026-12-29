@@ -152,6 +152,19 @@ def _is_tracked(repo):
     return bool(_git(repo, "ls-files", *(["--with-tree=HEAD"] if head else []), "--", HOOKS))
 
 
+def _remove_exclude(old: bytes) -> bytes | None:
+    before, _, after = old.partition(EXCLUDE)
+    if not before:
+        return after or None
+    if not before.endswith(b"\n"):
+        raise ValueError("Malformed BBX info/exclude entry")
+    # Keep the installation newline only when it separates two user rules.
+    original = before[:-1]
+    if original and after and not original.endswith(b"\n") and not after.startswith((b"\n", b"\r\n")):
+        return before + after
+    return original + after
+
+
 def _manage(repo, git_dir, action):
     path = repo / HOOKS
     exclude = git_dir / "info/exclude"
@@ -187,12 +200,7 @@ def _manage(repo, git_dir, action):
         if enabled and EXCLUDE not in old:
             updated = old + b"\n" + EXCLUDE if ignored is not None else EXCLUDE
         elif not enabled and EXCLUDE in old:
-            if old.startswith(EXCLUDE):
-                updated = old.removeprefix(EXCLUDE) or None
-            elif b"\n" + EXCLUDE in old:
-                updated = old.replace(b"\n" + EXCLUDE, b"")
-            else:
-                raise ValueError("Malformed BBX info/exclude entry")
+            updated = _remove_exclude(old)
         if not enabled and toggle and config == {"hooks": {}}:
             new = None
         _replace(exclude, ignored, updated)
