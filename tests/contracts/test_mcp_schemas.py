@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import Mock, create_autospec, patch
 
 import assembly
-from contracts.cli.cli_contract import MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv
+from contracts.cli.cli_contract import (
+    MCP_OUTPUT_LIMIT_BYTES, build_mcp_tool_schemas, mcp_args_to_cli_argv, normalize_host_mcp_tool,
+)
 from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
 from contracts.ports.ledger_contract import FactEventInput
@@ -185,3 +187,21 @@ class DelegateHandoffTests(unittest.TestCase):
         self.hook.handle_pre_tool_use('{"toolCall":{"name":"bbx_delegate"}}', self.rt)
         binding = self.rt.guard.evaluate_host_tool.call_args.kwargs["branch_binding"]
         self.assertIs(binding.resolve_child_worktree(self.repo, "feat/a--dep-b"), snapshot)
+
+
+class HostMcpMetaTests(unittest.TestCase):
+    def test_strips_valid_tool_summary_and_rejects_invalid_meta_or_unknown(self):
+        self.assertEqual(
+            normalize_host_mcp_tool("mcp_bbx_bbx_status", {"repo": "/repo", "toolSummary": "Check status"}),
+            ("status", {"repo": "/repo"}),
+        )
+        self.assertEqual(
+            mcp_args_to_cli_argv("status", {"repo": "/repo", "toolSummary": "Check status"}),
+            (["status", "--", "/repo"], None),
+        )
+        with self.assertRaises(ValueError):
+            normalize_host_mcp_tool("mcp_bbx_bbx_status", {"repo": "/repo", "toolSummary": 123})
+        with self.assertRaises(ValueError):
+            mcp_args_to_cli_argv("status", {"repo": "/repo", "toolSummary": 123})
+        with self.assertRaises(ValueError):
+            mcp_args_to_cli_argv("status", {"repo": "/repo", "bogus": True})

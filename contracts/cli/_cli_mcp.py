@@ -202,8 +202,22 @@ def subcommand_from_mcp_tool(tool_name: str) -> Optional[str]:
     return subcommand if subcommand in MCP_EXPOSED_SUBCOMMANDS else None
 
 
+_HOST_MCP_META_KEYS = frozenset({"toolSummary"})
+
+
 def _is_bbx_mcp_server(server: Any) -> bool:
     return isinstance(server, str) and (server in MCP_PLUGIN_SERVER_NAMES or server.endswith("_bbx"))
+
+
+def _strip_host_mcp_meta(arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate and strip host-injected MCP metadata keys like toolSummary."""
+    present = _HOST_MCP_META_KEYS.intersection(arguments.keys())
+    if not present:
+        return arguments
+    for key in present:
+        if not isinstance(arguments[key], str):
+            raise ValueError(f"{key} requires a string")
+    return {key: value for key, value in arguments.items() if key not in _HOST_MCP_META_KEYS}
 
 
 def normalize_host_mcp_tool(
@@ -234,7 +248,7 @@ def normalize_host_mcp_tool(
             raise ValueError(f"BBX MCP arguments must be a valid JSON object ({exc.code})") from exc
     if not isinstance(arguments, Mapping):
         raise ValueError("BBX MCP arguments must be a JSON object")
-    return subcommand, arguments
+    return subcommand, _strip_host_mcp_meta(arguments)
 
 
 def _mcp_option_key(flag: str) -> str:
@@ -472,6 +486,7 @@ def mcp_args_to_cli_argv(
     """Default to stdin for patches and for slices or prompts over 64 KiB."""
     if subcommand not in MCP_EXPOSED_SUBCOMMANDS:
         raise ValueError(f"Unknown BBX MCP subcommand: {subcommand}")
+    arguments = _strip_host_mcp_meta(arguments)
     spec = BBX_SUBCOMMANDS[subcommand]
     option_specs = {_mcp_option_key(opt.flag): opt for opt in spec.options if opt.mcp_exposed}
     unknown = arguments.keys() - option_specs.keys() - {name for name, _ in _positional_specs(spec)}
