@@ -16,6 +16,9 @@ export function fixture(t) {
   const repo = join(dir, 'repo');
   const root = join(repo, '.git/bbx');
   mkdirSync(root, { recursive: true });
+  mkdirSync(join(repo, '.git/objects'));
+  mkdirSync(join(repo, '.git/refs'));
+  save(join(repo, '.git/HEAD'), 'ref: refs/heads/main');
   const ts = new Date().toISOString();
   const journal = join(dir, 'logs/events', ts.slice(0, 10) + '.jsonl');
   function save(path, value) {

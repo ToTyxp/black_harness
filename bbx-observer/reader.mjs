@@ -1,24 +1,44 @@
-import { checkoutPaths, childPath, repository, workspaceRoots } from './repository.mjs';
-import { readJournal, readPolicies } from './journal.mjs';
 import { basename, join } from 'node:path';
-import { HISTORY } from './public/timeline.mjs';
-import { decode, inspect, names, QueryError, read, readPool } from './source.mjs';
-import {
-  goalSummary, ObserverBranch, ObserverDelegation, ObserverMerge, ObserverRun, ObserverLease,
-  mergeHistoryFields, projectObserverStatus,
-} from './projection.mjs';
-import { bindLeads, traceDetail, reviewDetail } from './traces.mjs';
+import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
+  DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
+import { QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount, rate,
+  signedInt, ObserverBranch, ObserverRun, ObserverReadTurn, projectObserverStatus } from './projection.mjs';
+import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, names, probePid,
+  readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
+import { ingestLedger, ingestOcc } from './ingestors.mjs';
+import { correlateFacts } from './correlator.mjs';
+import { reduceTraceGraphs } from './reducer.mjs';
+import { createTraceCaches, headerAt, indexCodexRollouts, ingestAgySteps, reviewDetail,
+  sliceAgyTrajectory, sliceCodexTrajectory } from './traces.mjs';
 
-export { readJournal };
-export { publicError, readPool } from './source.mjs';
+export { publicError } from './projection.mjs';
+export { readPool };
+
+function caches() {
+  return { ...createTraceCaches(), ledger: new ByteBudgetLru(LEDGER_CACHE_MAX_BYTES),
+    occ: new ByteBudgetLru(OCC_JSON_CACHE_MAX_BYTES) };
+}
+let shared = caches();
+const invalid = () => new QueryError('INVALID_DETAIL');
+const roundNumber = value => /^[1-9]\d{0,15}$/.test(value) && !!positiveCount(Number(value));
+
 export function validDetail(key) {
-  if (typeof key !== 'string' || key.includes('..')) return false;
-  if (/^(agy|codex):[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(key)) return true;
-  if (/^review:[A-Za-z0-9][A-Za-z0-9._-]{0,119}\/[1-9]\d{0,15}$/.test(key)) {
-    return Number.isSafeInteger(Number(key.split('/')[1]));
-  }
-  return /^slice:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(key)
-    && !/^slice:children\//i.test(key) && !/\.lock(\/|$)/.test(key);
+  if (typeof key !== 'string' || key.length > 260) return false;
+  const [kind, body, extra] = key.split(':');
+  if (!body || extra !== undefined) return false;
+  const parts = body.split('/');
+  const [id, second, third] = parts;
+  if (!detailId(id)) return false;
+  if (kind === 'agy') return parts.length === 1;
+  if (kind === 'codex') return parts.length === 1 || (parts.length === 2 && !!detailId(second));
+  if (kind === 'review') return parts.length === 2 && roundNumber(second);
+  return kind === 'slice' && !!detailId(second) && id.toLowerCase() !== 'children' &&
+    [id, second].every(s => s.length <= 64 && !s.endsWith('.lock')) &&
+    (parts.length === 2 || (parts.length === 3 && roundNumber(third)));
+}
+
+export function readJournal(now = Date.now()) {
+  return ingestLedger(now, RETENTION_DAYS, shared.ledger);
 }
 
 const short = target => target.replace(/^refs\/heads\//, '');
@@ -28,13 +48,13 @@ const iso = value => new Date(value).toISOString();
 export async function readRepos(now = Date.now(), journal) {
   journal ??= await readJournal(now);
   const latest = new Map();
-  for (const { repo, ts } of journal.events) {
+  for (const { repo, ts } of journal.facts) {
     if (!latest.has(repo) || Date.parse(ts) > Date.parse(latest.get(repo))) latest.set(repo, ts);
   }
   const refs = new Map();
   for (const [repo, updated_at] of latest) {
     try {
-      const { primary } = await repository(repo);
+      const { primary } = await resolveRepository(repo);
       if (!refs.has(primary) || Date.parse(updated_at) > Date.parse(refs.get(primary).updated_at)) {
         refs.set(primary, { repo: primary, repo_name: basename(primary), updated_at });
       }
@@ -45,21 +65,142 @@ export async function readRepos(now = Date.now(), journal) {
   return [...refs.values()].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
 }
 
-function reviews(row) {
-  return (row.reviews ?? []).map(review => {
-    const interval = row.contract ? row.gate_evidence?.review_times?.[review.out_path] : review;
-    const evidence = row.review_evidence?.[review.round];
-    const bound = evidence && ['reviewed_sha', 'main_base_sha', 'contract_version']
-      .every(field => evidence[field] === review[field]) ? evidence : {};
-    return {
-      ...review, detail_id: row.instance_id,
-      started_at: interval?.started_at ?? null, ended_at: interval?.ended_at ?? null,
-      preflight_gate_ms: interval?.preflight_gate_ms ?? null,
-      review_llm_ms: interval?.review_llm_ms ?? null,
-      mode: review.review_mode ?? bound.review_mode ??
-        (review.gate_only_refresh || bound.gate_only_refresh ? 'gate_only_skip' : 'trunk_final'),
-    };
-  });
+function optionalSource(error) {
+  return error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code);
+}
+
+// A ledger step has one physical owner. Conflicting observations cannot authorize either body.
+function conversationOwners(facts, paths, primary) {
+  const owners = new Map();
+  for (const { payload: p, repo, kind } of facts) {
+    if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
+    if (!owners.has(p.conv_id)) owners.set(p.conv_id, { stepRepos: new Map(), repos: new Set() });
+    const { stepRepos, repos } = owners.get(p.conv_id);
+    const owner = paths.has(repo) ? primary : repo;
+    repos.add(owner);
+    if (kind !== 'ledger_agy_step' || count(p.step_index) == null) continue;
+    const previous = stepRepos.get(p.step_index);
+    stepRepos.set(p.step_index, previous === undefined || previous === owner ? owner : false);
+  }
+  return owners;
+}
+
+async function agySources(input, paths, cache, corrupt) {
+  const owners = conversationOwners(input.facts, paths, input.repo);
+  const headers = [];
+  for (const id of await names(roots().brain)) {
+    if (!detailId(id)) continue;
+    try {
+      const header = await headerAt(id, cache);
+      if (header && (paths.has(header.payload.lock?.repo) || owners.get(id)?.repos.has(input.repo))) headers.push(header);
+    } catch (error) {
+      if (!optionalSource(error)) throw error;
+      if (error.code !== 'ENOENT') corrupt.agy++;
+    }
+  }
+  if (!headers.length) return [];
+  // Authenticate the lock, generation and lifetime before scanning beyond the header.
+  const preliminary = correlateFacts({ ...input, facts: [...input.facts, ...headers] });
+  const result = [];
+  for (const header of headers) {
+    const { conv_id, lock } = header.payload;
+    if (!preliminary.grants.agy.has(conv_id)) continue;
+    const owner = owners.get(conv_id);
+    const repo = lock?.repo ?? input.repo;
+    const stepRepos = new Map();
+    for (const [index, path] of owner?.stepRepos ?? []) stepRepos.set(index, path === input.repo ? repo : path);
+    try {
+      const rows = await ingestAgySteps(conv_id, { repo, stepRepos,
+        singleRepo: !owner || (owner.repos.size === 1 && owner.repos.has(input.repo)) }, cache);
+      result.push(...rows);
+    } catch (error) {
+      if (!optionalSource(error)) throw error;
+      corrupt.agy++;
+    }
+  }
+  return result;
+}
+
+const categories = { ledger_turn: 'ledger_turns', ledger_agy_step: 'agy_steps', ledger_hook: 'hooks',
+  ledger_occ_op: 'occ_ops', occ_instance: 'instances', occ_merge: 'merges', occ_run: 'runs', occ_delegation: 'delegations' };
+
+function ledgerCounts(facts) {
+  const counts = { ledger_events: 0, ledger_turns: 0, agy_steps: 0, hooks: 0, occ_ops: 0 };
+  for (const f of facts) {
+    counts.ledger_events++;
+    counts[categories[f.kind]]++;
+  }
+  return counts;
+}
+
+function accounted(traces, occ, local) {
+  const nodes = traces.flatMap(g => g.nodes);
+  const ids = new Set(nodes.flatMap(n => n.non_billing_ref ? [] : n.fact_ids ?? []));
+  const reviews = new Set(traces.flatMap(g => g.reviews.map(r => `${r.instance_id}:${r.round}`)));
+  const counts = { ...ledgerCounts(local.filter(f => ids.has(f.fact_id))), instances: 0, merges: 0,
+    reviews: 0, history_reviews: 0, runs: 0, delegations: 0,
+    slice_rounds: nodes.filter(n => n.kind === 'local_gate').length,
+    started_attempts: traces.reduce((sum, g) => sum + g.attempts.length, 0) };
+  for (const f of occ.facts) {
+    if (!ids.has(f.fact_id)) continue;
+    counts[categories[f.kind]]++;
+    if (!['occ_instance', 'occ_merge'].includes(f.kind)) continue;
+    const history = f.kind === 'occ_merge';
+    const row = history ? f.payload.history : f.payload;
+    for (const r of row?.reviews ?? []) {
+      if (reviews.has(`${row.instance_id}:${r.round}`)) counts[history ? 'history_reviews' : 'reviews']++;
+    }
+  }
+  return counts;
+}
+
+async function build(repo, now, options = {}) {
+  if (options.cold) shared = caches();
+  const cache = shared;
+  const start = performance.now(), timing_ms = {};
+  let last = start;
+  function mark(name) {
+    const at = performance.now();
+    timing_ms[name] = at - last;
+    last = at;
+  }
+  const checkout = await resolveRepository(repo);
+  const ledger = options.journal ?? await ingestLedger(now, RETENTION_DAYS, cache.ledger);
+  mark('ledger');
+  const occ = await ingestOcc(checkout, cache.occ);
+  const paths = await checkoutPaths(checkout, repo, ledger.facts);
+  const workspaces = await workspaceRoots(checkout, paths);
+  const checkouts = [...paths].sort();
+  for (const f of occ.facts) {
+    if (!['occ_instance', 'occ_merge'].includes(f.kind)) continue;
+    for (const workspace of workspaces) paths.add(childPath(workspace, f.payload.target_ref));
+  }
+  const local = ledger.facts.filter(f => paths.has(f.repo));
+  const corrupt = { ...occ.corrupt, ...ledger.corrupt, agy: 0 };
+  mark('occ');
+  const input = { repo: checkout.primary, checkoutPaths: [...paths], facts: [...occ.facts, ...ledger.facts] };
+  const agy = await agySources(input, paths, cache, corrupt);
+  mark('agy');
+  const rollouts = await indexCodexRollouts(cache);
+  mark('rollouts');
+  const pool = options.pool ?? await readPool();
+  const linked = correlateFacts({ ...input, facts: [...input.facts, ...agy, ...rollouts],
+    live_turns: pool.running ? pool.live_turns : [] });
+  mark('correlate');
+  const represented = [...linked.runs.values()].filter(run => run.corrupt).length;
+  const traces = reduceTraceGraphs(linked, { ancestors: options.ancestors, leases: occ.leases,
+    corrupt_runs: Math.max(0, corrupt.runs - represented) });
+  const alerts = { active: traces.flatMap(g => g.alerts.active), closed: traces.flatMap(g => g.alerts.closed) };
+  const raw_counts = { ...occ.rawCounts, ...ledgerCounts(local) };
+  const snapshot = { traces, alerts, raw_counts, accounted_counts: accounted(traces, occ, local),
+    orphan_facts: linked.orphan_facts, corrupt, timing_ms };
+  mark('reduce');
+  timing_ms.total = last - start;
+  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy };
+}
+
+export async function readTraceSnapshot(repo, now = Date.now(), options = {}) {
+  return (await build(repo, now, options)).snapshot;
 }
 
 function indexTurns(events) {
@@ -81,15 +222,8 @@ function projectedLease(lease, anchor, sliceId) {
   if (lease.state === 'UNKNOWN' && anchor?.state === 'SUBMITTED' && anchor.slice_id === sliceId &&
       anchor.lease_id && anchor.lease_id === lease.lease_id) return anchor;
   if (lease.state !== 'ACTIVE') return lease;
-  if (Number.isInteger(lease.job_pid) && lease.job_pid > 0 && lease.job_pid <= 0x7fffffff) {
-    try {
-      process.kill(lease.job_pid, 0);
-      return lease;
-    } catch (error) {
-      if (error.code === 'EPERM') return lease;
-      if (error.code !== 'ESRCH') throw error;
-    }
-  }
+  if (Number.isSafeInteger(lease.job_pid) && lease.job_pid > 0 && lease.job_pid <= 0x7fffffff &&
+      probePid(lease.job_pid)) return lease;
   return { ...lease, state: 'UNKNOWN' };
 }
 
@@ -126,7 +260,9 @@ function summarizeRun(run, updated, turns) {
   const pending = run.pending_f3_landing;
   const anchor = pending?.mode === 'absorb_group' ? pending.anchor_lease : null;
   const committed = new Set(Object.keys(landing?.slice_heads ?? {}));
-  const ready = run.planned_slices.filter(id => run.slices[id]?.staged_oid || committed.has(id)).length;
+  const planned = run.planned_slices ?? Object.keys(run.slices);
+  const ready = planned.filter(id => run.slices[id]?.staged_oid || committed.has(id)).length;
+  const parts = new Map(run.rounds.map(part => [part.row, part]));
   let staged = 0;
   for (const [slice_id, item] of Object.entries(run.slices)) {
     const lease = item.lease && projectedLease(item.lease, anchor, slice_id);
@@ -160,7 +296,7 @@ function summarizeRun(run, updated, turns) {
         approval_red: metrics.approval_red ?? event?.approval_red ?? 0,
         denial_rules: metrics.denial_rules ?? event?.denial_rules ?? [], subagent_spawns: metrics.subagent_spawns ?? 0,
         has_assumptions: !!turn?.assumptions?.length, cache_hit_rate: metrics.cache_hit_rate ?? null,
-        compaction_count: metrics.compaction_count ?? 0, tier_retries: Math.max(0, (metrics.authorized_attempt_ids?.length ?? 0) - 1),
+        compaction_count: metrics.compaction_count ?? 0, tier_retries: parts.get(row)?.tier_retries ?? 0,
         anomaly_type: audit || row.reason === 'GIT_FENCE_DENY' ? 'GIT_FENCE_DENY' :
           loop ? 'TURN_LOOP_BREAKER' : null,
       };
@@ -175,7 +311,7 @@ function summarizeRun(run, updated, turns) {
   }
   const summary = ObserverRun({
     ...run, instance_ref: run.instance_id, updated_at: run.ended_at ?? updated.toISOString(),
-    goal: goalSummary(run.goal ?? ''), total_slices: run.planned_slices.length, staged_slices: staged, ready_slices: ready,
+    goal: goalSummary(run.goal ?? ''), total_slices: planned.length, staged_slices: staged, ready_slices: ready,
     last_event: run.landed ? 'batch_landed' : run.partial_landed ? 'batch_partial_landed' : 'run_active', slices, worker_rounds,
   });
   if (!summary) throw new QueryError('INVALID_RUN');
@@ -205,240 +341,179 @@ function phases(branch, runs, children, row) {
   return rows;
 }
 
-async function gitRefs(common) {
-  try {
-    await inspect(join(common, 'HEAD'));
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-  const packed = new Set();
-  try {
-    const text = (await read(join(common, 'packed-refs'))).bytes.toString('utf8');
-    for (const line of text.split('\n')) {
-      if (!line || line.startsWith('#') || line.startsWith('^')) continue;
-      const [, ref] = line.split(' ');
-      if (ref) packed.add(ref);
-    }
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-  return async targetRef => {
-    if (typeof targetRef !== 'string' || !targetRef.startsWith('refs/') || targetRef.includes('..')) return false;
-    if (packed.has(targetRef)) return true;
-    try {
-      return (await inspect(join(common, targetRef))).isFile();
-    } catch (error) {
-      if (error.code === 'ENOENT') return false;
-      throw error;
-    }
-  };
-}
-
-async function collect(repo, now, journal, detail) {
-  const checkout = await repository(repo);
-  const { root, common } = checkout;
-  const checkouts = await checkoutPaths(checkout, repo, journal.events);
-  const workspaces = await workspaceRoots(checkout, checkouts);
-  const refExists = await gitRefs(common);
-  function eventPaths(targets) {
-    const paths = new Set(checkouts);
-    for (const target of targets) {
-      for (const workspace of workspaces) paths.add(childPath(workspace, target));
-    }
-    return paths;
-  }
-  const status = { checkout_paths: [...checkouts].sort(),
-    branches: [], merges: [], runs: [], leases: [], delegations: [], events: [], read_turns: [],
-    corrupt_branches: 0, corrupt_merges: 0, corrupt_runs: 0, corrupt_delegations: 0, corrupt_events: journal.corrupt };
-  const instances = new Map(), receipts = new Map(), versions = new Map();
-  const damaged = new Set();
-  async function scan(folder, field, visit) {
-    const files = new Map();
-    const folders = ['runs', 'delegations'].includes(folder) ? [folder, 'archive/' + folder] : [folder];
-    for (const source of folders) {
-      const dir = join(root, source);
-      for (const name of await names(dir)) {
-        if (!name.endsWith('.json') || files.has(name)) continue;
-        if (folder === 'leases' && !damaged.has(name.split('+', 1)[0])) continue;
-        files.set(name, join(dir, name));
-      }
-    }
-    for (const [name, path] of files) {
-      try {
-        const { bytes, updated } = await read(path, folder === 'runs' ? { limit: 64 * 1024 * 1024 } : {});
-        const row = decode(bytes);
-        if (!row || typeof row !== 'object' || Array.isArray(row)) throw new QueryError('INVALID_RECORD');
-        await visit(row, updated, name);
-      } catch {
-        status['corrupt_' + field]++;
-        if (folder === 'runs') damaged.add(name.slice(0, -5));
-      }
-    }
-  }
-  for (const folder of ['instances', 'delegation_branches']) {
-    await scan(folder, 'branches', row => {
-      if (typeof row.instance_id !== 'string' || typeof row.target_ref !== 'string' || !row.contract ||
-          !Array.isArray(row.reviews ?? []) || !Array.isArray(row.merged_children ?? []) ||
-          row.reviews?.some(review => !review) || row.merged_children?.some(child => !child)) throw new QueryError('INVALID_BRANCH');
-      if (row.gate_evidence?.instance_id !== row.instance_id) delete row.gate_evidence;
-      instances.set(row.instance_id, row);
-    });
-  }
-  await scan('merges', 'merges', async (record, updated, name) => {
-    const row = { ...record, reviews: [], merged_at: updated.toISOString() };
-    // Only a published receipt with the same OCC owner authenticates its history.
-    try {
-      const path = join(root, 'merges', name.replace(/\.json$/, '.history'));
-      const history = decode((await read(path)).bytes);
-      if (!['target_ref', 'instance_id', 'verified_sha'].every(key =>
-        typeof record[key] === 'string' && history[key] === record[key])) throw new QueryError('INVALID_MERGE');
-      Object.assign(row, mergeHistoryFields(history));
-    } catch (error) {
-      if (error.code !== 'ENOENT') status.corrupt_merges++;
-    }
-    const merge = ObserverMerge({ ...row, instance_ref: row.instance_id, parent_instance_ref: row.parent_instance_id ?? null,
-      reviews: reviews(row) });
-    if (!merge || !merge.instance_ref || !merge.target_ref) throw new QueryError('INVALID_MERGE');
-    receipts.set(row.instance_id, row);
-    status.merges.push(merge);
-    if (!instances.has(row.instance_id)) instances.set(row.instance_id, row);
+function statusView({ snapshot, linked, occ, local, checkouts, workspaces }) {
+  const { corrupt } = snapshot;
+  const status = { checkout_paths: checkouts, branches: [], merges: [], runs: [], leases: [...occ.leases],
+    delegations: [], events: [], read_turns: [], corrupt_branches: corrupt.branches, corrupt_merges: corrupt.merges,
+    corrupt_runs: corrupt.runs, corrupt_delegations: corrupt.delegations, corrupt_events: corrupt.events };
+  const events = local.map(({ payload: p, ts }) => {
+    const session = p.provider === 'agy' ? p.conv_id : p.session_id;
+    return { ...p.metrics, ...p, ts, instance_ref: p.instance_id, session_id: detailId(p.session_id) ?? null,
+      session_ref: detailId(session) ? hash(session) : null };
   });
-  const livePaths = eventPaths([...instances.values()].map(row => row.target_ref));
-  const events = journal.events.filter(e => livePaths.has(e.repo) && Date.parse(e.ts) >= now - HISTORY);
   const turns = indexTurns(events);
-  const scannedRuns = [];
-  const openInstances = new Set();
-  await scan('runs', 'runs', (run, updated, name) => {
-    if (name !== run.run_id + '.json') throw new QueryError('INVALID_RUN');
-    const { summary, leases } = summarizeRun(run, updated, turns);
-    if (leases.length && typeof run.instance_id === 'string') openInstances.add(run.instance_id);
-    const slice_id = detail?.key.startsWith('slice:' + run.run_id + '/') ? detail.key.split('/')[1] : null;
-    const slice = slice_id && Object.hasOwn(run.slices, slice_id) ? run.slices[slice_id] : null;
-    scannedRuns.push({ summary, leases, slice });
-  });
-  if (damaged.size) {
-    await scan('leases', 'runs', (row, updated, name) => {
-      const lease = ObserverLease(row);
-      if (!lease?.lease_id || !lease.generation || !lease.branch || !lease.slice_id || !damaged.has(lease.run_id) ||
-          !openLease(lease) ||
-          name !== lease.run_id + '+' + lease.slice_id + '.json') throw new QueryError('INVALID_LEASE');
-      status.leases.push(lease);
-      for (const [id, instance] of instances) {
-        if (short(instance.target_ref) === short(lease.branch)) openInstances.add(id);
-      }
-    });
-  }
-  const deleted = new Set();
-  if (refExists) {
-    for (const [id, row] of instances) {
-      if (!receipts.has(id) && !openInstances.has(id) && !(await refExists(row.target_ref))) {
-        deleted.add(id);
-        instances.delete(id);
-      }
+  const byId = new Map(occ.facts.map(f => [f.fact_id, f]));
+  for (const run of linked.runs.values()) {
+    if (run.corrupt) continue;
+    try {
+      const { summary, leases } = summarizeRun(run, new Date(byId.get(run.fact_id).ts), turns);
+      status.runs.push(summary);
+      status.leases.push(...leases);
+    } catch (error) {
+      if (!(error instanceof QueryError) && error.message !== 'INVALID_STATUS') throw error;
+      status.corrupt_runs++;
     }
   }
-  for (const [id, row] of instances) {
-    const receipt = receipts.get(id);
-    status.branches.push({
-      branch: short(row.target_ref), instance_ref: id, coordinator: row.coordinator ?? 'agy',
-      base_ref: row.contract?.base_ref ?? receipt?.base_ref ?? receipt?.dest_ref ?? 'refs/heads/main',
-      child_wt: row.gate_evidence?.child_wt ?? receipt?.child_wt ?? childPath(workspaces[0], row.target_ref),
-      created_at: row.gate_evidence?.created_at ?? receipt?.created_at ?? null, merged_at: receipt?.merged_at ?? null,
-      delegation_id: row.contract?.delegation_id ?? receipt?.delegation_id ?? null, reviews: reviews(row),
-      merged_children: (row.merged_children ?? []).map(child => child.child_ref),
-    });
-    versions.set(id, row.contract_version);
+  const versions = new Map();
+  for (const row of linked.instances.values()) {
+    const id = row.instance_id;
+    const source = row.facts.map(key => byId.get(key)).find(f => f.kind === 'occ_instance')?.payload;
+    const history = row.merge?.history;
+    const reviews = row.reviews.map(r => ({ ...r, detail_id: id }));
+    const delegation = linked.delegations.find(d => d.child === row);
+    const lead = [...linked.grants.agy].find(([, grant]) => grant.instance_id === id);
+    const branch = ObserverBranch({ branch: short(row.target_ref), instance_ref: id,
+      coordinator: source?.coordinator ?? 'agy', created_at: row.created_at, merged_at: row.merged_at ?? null,
+      base_ref: source?.contract?.base_ref ?? history?.base_ref ?? row.merge?.dest_ref ?? 'refs/heads/main',
+      child_wt: source?.gate_evidence?.child_wt ?? history?.child_wt ?? childPath(workspaces[0], row.target_ref),
+      parent_branch: delegation?.parent_branch ?? null, delegation_id: delegation?.delegation_id ??
+        source?.contract?.delegation_id ?? history?.delegation_id ?? null,
+      merged_children: (source?.merged_children ?? []).map(child => child?.child_ref),
+      agy_lead_session_id: lead?.[0] ?? null, reviews });
+    if (branch) status.branches.push(branch);
+    else status.corrupt_branches++;
+    versions.set(id, source?.contract_version);
+    if (row.merge) status.merges.push({ ...row.merge, ...history, reviews, instance_ref: id,
+      parent_instance_ref: row.parent_instance_id ?? null });
   }
-  for (const { summary, leases, slice } of scannedRuns) {
-    if (deleted.has(summary.instance_ref)) continue;
-    status.runs.push(summary);
-    status.leases.push(...leases);
-    if (slice) detail.slice = slice;
+  for (const d of linked.delegations) {
+    const leases = status.leases.filter(l => l.instance_id === d.child_instance_id ||
+      linked.runs.get(l.run_id)?.instance_id === d.child_instance_id);
+    status.delegations.push({ ...d, child_instance_ref: d.child_instance_id, parent_instance_ref: d.parent_instance_id,
+      open_child_leases: leases.length, unknown_child_leases: leases.filter(l => l.state === 'UNKNOWN').length });
   }
-  await scan('delegations', 'delegations', (row, updated) => {
-    if (row.state !== 'ACTIVE' && (deleted.has(row.child_instance_id) || deleted.has(row.parent_instance_id))) return;
-    const leases = status.leases.filter(l => l.instance_id === row.child_instance_id);
-    const updated_at = row.updated_ts ? iso(row.updated_ts * 1000) : updated.toISOString();
-    const d = ObserverDelegation({ ...row, child_instance_ref: row.child_instance_id, parent_instance_ref: row.parent_instance_id,
-      open_child_leases: leases.length, unknown_child_leases: leases.filter(l => l.state === 'UNKNOWN').length,
-      created_at: row.created_ts ? iso(row.created_ts * 1000) : null,
-      ended_at: row.state === 'ACTIVE' ? null : updated_at, updated_at });
-    if (!d?.delegation_id || !d.child_branch || !d.state) throw new QueryError('INVALID_DELEGATION');
-    status.delegations.push(d);
-    const branch = status.branches.find(b => b.instance_ref === d.child_instance_ref);
-    if (branch) {
-      branch.parent_branch = row.parent_branch;
-      branch.delegation_id = d.delegation_id;
-    }
-  });
-  status.branches = status.branches.map(ObserverBranch).filter(branch => {
-    if (!branch) status.corrupt_branches++;
-    return branch;
-  });
-  // A persisted display path cannot grant access to another repository's journal.
-  const paths = eventPaths(status.branches.map(b => 'refs/heads/' + b.branch));
-  if (detail?.key.startsWith('codex:')) detail.paths = paths;
-  for (let event of events) {
-    if (!paths.has(event.repo) || (event.instance_ref && deleted.has(event.instance_ref))) continue;
-    if (event.action === 'review_gate_failed' && !event.instance_ref && event.branch) {
-      const matches = status.branches.filter(b => b.branch === short(event.branch) &&
-        (!b.created_at || Date.parse(b.created_at) <= Date.parse(event.ts)) &&
-        (!b.merged_at || Date.parse(b.merged_at) >= Date.parse(event.ts)));
-      if (matches.length === 1) event = { ...event, instance_ref: matches[0].instance_ref };
-    }
+  for (const event of events) {
     if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'verify_failed', 'pre_tool_deny'].includes(event.action)) {
       status.events.push(event);
     }
-    if (readPolicies.has(event.policy_id) && ['turn_complete', 'turn_failed'].includes(event.action)) status.read_turns.push(event);
+    if (['turn_complete', 'turn_failed'].includes(event.action) && ObserverReadTurn(event)) status.read_turns.push(event);
   }
   for (const branch of status.branches) {
     const runs = status.runs.filter(run => run.instance_ref === branch.instance_ref);
     const children = status.branches.filter(child => short(child.base_ref) === branch.branch &&
       (!branch.created_at || Date.parse(child.created_at) >= Date.parse(branch.created_at)) &&
       (!branch.merged_at || Date.parse(child.created_at) <= Date.parse(branch.merged_at)));
-    const row = instances.get(branch.instance_ref);
-    branch.phases = phases(branch, runs, children, row);
-    for (const review of row.reviews ?? []) {
-      if (detail?.key === 'review:' + branch.instance_ref + '/' + review.round) detail.review = review;
-    }
+    branch.phases = phases(branch, runs, children, { reviews: linked.instances.get(branch.instance_ref).reviews,
+      contract_version: versions.get(branch.instance_ref) });
   }
-  if (!detail || detail.key.startsWith('agy:')) await bindLeads(checkouts, status, versions, now, journal);
   return projectObserverStatus(status);
 }
 
 export async function readStatus(repo, now = Date.now(), journal) {
-  return collect(repo, now, journal ?? await readJournal(now));
+  return statusView(await build(repo, now, { journal }));
 }
 
-async function liveSession(paths, id) {
-  const pool = await readPool();
-  return pool.running && pool.live_turns.some(turn => turn.session_id === id && paths.has(turn.repo));
+function verifyDetail(v) {
+  if (v == null) return null;
+  if (typeof v !== 'object' || Array.isArray(v)) throw invalid();
+  const { output_tail } = v;
+  if (output_tail != null && (typeof output_tail !== 'string' || Buffer.byteLength(output_tail) > VERIFY_TAIL_MAX_BYTES)) {
+    throw invalid();
+  }
+  return { ok: boolean(v.ok) ?? null, exit_code: signedInt(v.exit_code) ?? null,
+    reason: identifier(v.reason) ?? null, vacuous: boolean(v.vacuous) ?? null,
+    setup_ms: rate(v.setup_ms) ?? null, exec_ms: rate(v.exec_ms) ?? null,
+    postcheck_ms: rate(v.postcheck_ms) ?? null, output_tail: output_tail ?? null };
+}
+
+function joinVerification(run, sid, row, item) {
+  if (row?.join_verify != null) return row.join_verify;
+  if (!row || row !== item.rounds.at(-1)) return null;
+  if (row.lease_id && item.lease && row.lease_id !== item.lease.lease_id) return null;
+  if (row.generation != null && item.lease && row.generation !== item.lease.generation) return null;
+  const publications = run.publications ?? [run.landed ?? run.partial_landed];
+  for (const pub of [...publications].reverse()) {
+    if (!pub) continue;
+    if (pub.first_failure?.slice_id === sid) return pub.first_failure.verify ?? pub.group_verifies?.[sid];
+    const head = pub.slice_heads?.[sid];
+    if (pub.commit_map?.some(c => c.slice_id === sid && c.landed_oid && (!pub.slice_heads || c.landed_oid === head))) {
+      return pub.group_verifies?.[sid];
+    }
+    if (head && head === pub.landed_oid && (!pub.lease_id || pub.lease_id === row.lease_id)) return pub.join_verify ?? pub.verify;
+  }
+  return null;
+}
+
+async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
+  const run = linked.runs.get(run_id);
+  if (!run || run.corrupt || !Object.hasOwn(run.slices, slice_id)) throw invalid();
+  const item = run.slices[slice_id];
+  const round = requested ? Number(requested) : item.rounds.length;
+  const part = run.rounds.find(p => p.slice_id === slice_id && p.round === round);
+  if (round && !part) throw invalid();
+  const row = part?.row;
+  const intent = row?.spec?.intent ?? item.spec?.intent ?? '';
+  const summary = row?.turn?.summary ?? '';
+  const assumptions = row?.turn?.assumptions ?? [];
+  const deliverables = row?.deliverables ?? [];
+  if (!Array.isArray(assumptions) || !Array.isArray(deliverables) ||
+      ![intent, summary, ...assumptions, ...deliverables].every(v => typeof v === 'string')) throw invalid();
+  const pins = row?.dynamic_read_pins ?? {};
+  if (!pins || typeof pins !== 'object' || Array.isArray(pins)) throw invalid();
+  const dynamic_read_pins = Object.fromEntries(Object.entries(pins).map(([path, value]) => {
+    if (typeof value !== 'string') throw invalid();
+    return [path, value];
+  }));
+  const reads = [];
+  for (const { session_id, turn_id } of part?.subturns ?? []) {
+    const grant = linked.grants.codex.get(session_id);
+    if (!grant?.allowedTurnIds.has(turn_id)) continue;
+    try {
+      const trajectory = await sliceCodexTrajectory(session_id, turn_id, grant, cache);
+      for (const range of trajectory.reads) if (Object.hasOwn(dynamic_read_pins, range.path)) reads.push(range);
+    } catch (error) {
+      if (!['TRACE_UNAVAILABLE', 'ENOENT'].includes(error.code)) throw error;
+    }
+  }
+  const detail = { run_id, slice_id, round, intent, summary, assumptions, deliverables, dynamic_read_pins,
+    reads, ranges_unavailable: !reads.length, local_verify: verifyDetail(row?.local_verify ?? row?.verify),
+    join_verify: verifyDetail(joinVerification(run, slice_id, row, item)) };
+  if (Buffer.byteLength(JSON.stringify(detail)) > DETAIL_TEXT_BUDGET_BYTES) throw new QueryError('OUTPUT_LIMIT');
+  return detail;
+}
+
+async function transcriptVersion(id) {
+  const { dev, ino, size, mtimeMs, ctimeMs } = await inspect(join(roots().brain, id, '.system_generated/logs/transcript.jsonl'));
+  return [dev, ino, size, mtimeMs, ctimeMs].join(':');
 }
 
 export async function readDetail(repo, key) {
-  if (!validDetail(key)) throw new QueryError('INVALID_DETAIL');
-  const detail = { key };
-  const now = Date.now();
-  const status = await collect(repo, now, await readJournal(now), detail);
-  const [kind, id] = key.split(':');
-  const [first, second] = id.split('/');
-  if (detail.slice) {
-    const row = detail.slice.rounds.at(-1);
-    const intent = row?.spec?.intent ?? detail.slice.spec?.intent ?? '';
-    const summary = row?.turn?.summary ?? '';
-    const assumptions = row?.turn?.assumptions ?? [];
-    if (!Array.isArray(assumptions) || ![intent, summary, ...assumptions].every(value => typeof value === 'string')) {
-      throw new QueryError('INVALID_DETAIL');
-    }
-    return { run_id: first, slice_id: second, intent, summary, assumptions };
+  if (!validDetail(key)) throw invalid();
+  const [kind, body] = key.split(':');
+  const [id, second, third] = body.split('/');
+  const version = kind === 'agy' ? await transcriptVersion(id).catch(error => {
+    if (optionalSource(error)) throw invalid();
+    throw error;
+  }) : null;
+  const state = await build(repo, Date.now());
+  const { linked, cache } = state;
+  if (kind === 'slice') return sliceDetail(state, id, second, third);
+  if (kind === 'review') {
+    const review = linked.instances.get(id)?.reviews.find(r => r.round === Number(second));
+    if (!review) throw invalid();
+    return reviewDetail(id, review);
   }
-  if (detail.review) return reviewDetail(first, detail.review);
-  if (kind === 'agy' && status.branches.some(b => b.agy_lead_session_id === id)) return traceDetail(kind, id);
-  if (kind === 'codex' && (status.events.some(e => e.session_id === id) ||
-      status.runs.some(run => [...run.slices, ...run.worker_rounds].some(row => row.session_id === id)) ||
-      await liveSession(detail.paths, id))) {
-    return traceDetail(kind, id);
+  if (kind === 'codex') {
+    const grant = linked.grants.codex.get(id);
+    if (!grant) throw invalid();
+    return sliceCodexTrajectory(id, second, grant, cache);
   }
-  throw new QueryError('INVALID_DETAIL');
+  const grant = linked.grants.agy.get(id);
+  if (!grant) throw invalid();
+  const header = state.agy.find(f => f.kind === 'agy_header' && f.payload.conv_id === id);
+  const allowedSteps = new Set(state.agy.filter(f => f.kind === 'agy_step_meta' && f.payload.conv_id === id &&
+    grant.allowedSteps.has(f.payload.step_index)).map(f => f.payload.step_index));
+  const detail = await sliceAgyTrajectory(id, { allowedSteps, full: grant.full && header?.payload.single_repo === true }, cache);
+  if (version !== await transcriptVersion(id)) throw new QueryError('TRACE_UNAVAILABLE');
+  return detail;
 }
