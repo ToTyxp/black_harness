@@ -141,7 +141,7 @@
         "tests/assembly/test_assembly_mcp_snapshot.py",
         "tests/assembly/test_assembly_hooks_and_observer.py",
         "tests/assembly/test_assembly_observer_ledger.py",
-        "tests/assembly/test_observer_subproject.py",
+        "tests/assembly/test_observer_subproject*.py",
         "tests/assembly/test_agy_meter_hooks.py",
         "tests/assembly/test_codex_confirmation.py",
         "tests/assembly/test_codex_hook.py",

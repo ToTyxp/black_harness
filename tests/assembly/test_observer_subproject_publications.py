@@ -1,0 +1,352 @@
+"""Exercise the standalone Node reader against Python runtime facts."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event
+import time
+from unittest.mock import patch
+
+from boxes.codex_runner.daemon import Pool
+from boxes.codex_runner.home import write_private
+from boxes.codex_runner.transport import new_socket_path, remove_socket
+from boxes.codex_runner.wire import STATE, decode, encode
+from contracts.policies.guard_policy import get_guard_policy
+from contracts.ports.runner_contract import ContextRead, PoolBinding, StopConfirmation, TurnResult
+from tests.assembly._assembly_test_base import ISSUES, PASS, REPO_ROOT, RuntimeTestBase, review_for_merge
+from tests.assembly.fixtures import change
+from tests.contracts._occ_test_base import complete
+
+
+from tests.assembly._observer_subproject_base import _ObserverSubprojectBase
+
+
+class ObserverSubprojectPublicationTests(_ObserverSubprojectBase):
+    def test_sequential_absorption_bills_both_publications(self):
+        repo = self.tmp / "repo"
+        common, first, second, _ = self.submit_pair(repo, "sleep 0.02 && echo checked")
+        entered, release = Event(), Event()
+
+        def worker(request, *, request_id):
+            return self.pair_worker(request, request_id=request_id, barrier=(entered, release))
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker), ThreadPoolExecutor(max_workers=1) as pool:
+            self._run_ticket(repo, first)
+            pending = pool.submit(self._run_ticket, repo, second)
+            try:
+                self.assertTrue(entered.wait(10), "second worker did not start")
+                first_tip = self.wait_pair_ticket(common, first)["landed_oid"]
+                self.assertFalse(pending.done())
+            finally:
+                release.set()
+            pending.result()
+        second_tip = self.wait_pair_ticket(common, second)["landed_oid"]
+        self.assertNotEqual(first_tip, second_tip)
+        raw = self.assert_pair_bill(repo, ["absorbed", "absorbed"])
+        landing = raw["landed"] or raw["partial_landed"]
+        self.assertEqual([(c["slice_id"], c["landed_oid"]) for c in landing["commit_map"]],
+                         [("a", first_tip), ("b", second_tip)])
+
+    def test_group_absorption_retains_prefix_and_failure(self):
+        self.check_group_failure("b")
+
+    def test_group_first_failure_without_landing(self):
+        self.check_group_failure("a")
+
+    def test_group_and_isolation_failures_bill_both_execution_trees(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/crossed")
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Check isolated replay", "--gate", "true")
+        commands = {
+            "prior": "test ! -f src/two.txt || test -f src/one.txt",
+            "one": "test -f src/one.txt",
+            "two": "test ! -f src/one.txt",
+        }
+        specs = [{"slice_id": sid, "intent": f"Add {sid}", "scope": {"allowed": [f"src/{sid}.txt"]},
+                  "verify_cmd": command} for sid, command in commands.items()]
+        with patch("assembly.bbx_cli.launch_jobs"):
+            submitted = self._local_bbx(self.runtime, "submit", *common, "--request-id", "crossed",
+                                        "--run-id", "crossed", "--slices", json.dumps(specs))
+        tickets = {ticket["slice_id"]: ticket for ticket in submitted["tickets"]}
+        self.assertEqual(set(tickets), set(commands))
+        entered = {sid: Event() for sid in ("one", "two")}
+        release = Event()
+
+        def worker(request, *, request_id):
+            sid = json.loads(request.prompt)["slice_id"]
+            request.confirm_start(request.budget.attempt_id)
+            if sid in entered:
+                entered[sid].set()
+                self.assertTrue(release.wait(15), "prior publication did not finish")
+            path = f"src/{sid}.txt"
+            return complete(request, path, contents={path: sid + "\n"}, session_id="worker-" + sid)
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker), ThreadPoolExecutor(max_workers=2) as pool:
+            self._run_ticket(repo, tickets["prior"])
+            pending = [pool.submit(self._run_ticket, repo, tickets[sid]) for sid in entered]
+            try:
+                for sid, ready in entered.items():
+                    self.assertTrue(ready.wait(10), sid)
+                prior_tip = self.wait_pair_ticket(common, tickets["prior"])["landed_oid"]
+                self.assertFalse(any(job.done() for job in pending))
+            finally:
+                release.set()
+            for job in pending:
+                job.result()
+        # The group contains one and two. Replaying two alone on prior breaks prior's check.
+        self.wait_pair_ticket(common, tickets["two"], failed=True)
+        raw = json.loads((repo / ".git/bbx/runs/crossed.json").read_text(encoding="utf-8"))
+        landing = raw.get("landed") or raw["partial_landed"]
+        self.assertEqual(set(landing["slice_heads"]), {"prior", "one"})
+        self.assertEqual(landing["slice_heads"]["prior"], prior_tip)
+        self.assertEqual(raw["slices"]["one"]["lease"]["state"], "ABSORBED")
+        rows = {}
+        for sid in commands:
+            rows[sid], = raw["slices"][sid]["rounds"]
+            self.assertIs(rows[sid]["local_verify"]["ok"], True)
+            self.assertIs(rows[sid]["join_verify"]["ok"], sid != "two")
+        attribution = rows["two"]["failure_attribution"]
+        probe = attribution["probe_failure"]
+        group_check, probe_check = rows["two"]["join_verify"], probe["verify"]
+        self.assertIs(probe_check["ok"], False)
+        self.assertTrue(attribution["tree_oid"] and probe["tree_oid"])
+        self.assertNotEqual(attribution["tree_oid"], probe["tree_oid"])
+        self.assertEqual(group_check["command"], commands["two"])
+        self.assertEqual(probe_check["command"], commands["prior"])
+        snapshot, (detail,) = self.trace(repo, "slice:crossed/two/1")
+        graph, = (g for g in snapshot["traces"] if any(n.get("run_id") == "crossed" for n in g["nodes"]))
+        joins = [n for n in graph["nodes"] if n["kind"] == "join_gate"]
+        self.assertEqual([n["status"] for n in joins], ["absorbed", "absorbed", "failed"])
+        for sid, node in zip(commands, joins, strict=True):
+            edge = self.assert_edge(graph, f"local_gate:crossed:{sid}:r1", node["id"], "candidate")
+            self.assertEqual(edge["artifact_id"], rows[sid]["pinned_oid"])
+        failed = joins[-1]
+        self.assertEqual(failed["slice_id"], "two")
+        self.assertEqual(failed["det_metrics"]["failure_class"], attribution["failure_class"])
+        self.assertEqual([a["node_id"] for a in graph["alerts"]["active"] if a["code"] == "HARD_EXEC_FAIL"],
+                         [failed["id"]])
+        checks = [row[key] for row in rows.values() for key in ("local_verify", "join_verify")]
+        checks.append(probe_check)
+        for field in ("setup_ms", "exec_ms", "postcheck_ms"):
+            self.assertEqual(detail["join_verify"][field], group_check[field])
+            self.assertEqual(failed["det_metrics"][field], group_check[field] + probe_check[field], field)
+            self.assertEqual(graph["bill"]["det"][field], sum(check[field] for check in checks), field)
+        self.verify_trace(repo, snapshot, instances=1, runs=1, slice_rounds=3, started_attempts=3)
+
+    def test_manual_handoffs_preserve_each_publication(self):
+        repo = self.tmp / "repo"
+        common, first, second, child = self.submit_pair(repo, "grep -qx delivered ./*.txt", max_attempts=4)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.pair_worker):
+            for ticket in (first, second):
+                self._run_ticket(repo, ticket)
+        for ticket in (first, second):
+            self.wait_pair_ticket(common, ticket, failed=True)
+
+        def repair(request, *, request_id):
+            sid = json.loads(request.prompt)["slice_id"]
+            path = sid + ".txt"
+            request.confirm_start(request.budget.attempt_id)
+            return complete(request, path, contents={path: "delivered\n"}, session_id="worker-" + sid)
+
+        heads = {}
+        candidates = []
+        for seq, sid in enumerate(("a", "b"), 1):
+            with patch.object(self.runtime.runner, "run_turn", side_effect=repair):
+                self._local_bbx(self.runtime, "run", str(repo), "pair", sid, "--continue", "--auto-stage",
+                                "--max-attempts", "4")
+            self._local_bbx(self.runtime, "land-batch", str(repo), "pair", "--handoff")
+            tip = subprocess.check_output(["git", "-C", str(child), "rev-parse", "HEAD"], text=True).strip()
+            self.assertNotIn(tip, heads.values())
+            heads[sid] = tip
+            raw = json.loads((repo / ".git/bbx/runs/pair.json").read_text(encoding="utf-8"))
+            landing = raw.get("landed") or raw["partial_landed"]
+            self.assertEqual(landing["landed_oid"], tip)
+            self.assertEqual(landing["slice_heads"], heads)
+            self.assertEqual([(c["slice_id"], c["landed_oid"]) for c in landing["commit_map"]], list(heads.items()))
+            failed, staged = raw["slices"][sid]["rounds"]
+            self.assertIs(failed["local_verify"]["ok"], False)
+            self.assertIs(staged["local_verify"]["ok"], True)
+            self.assertIsNone(staged.get("join_verify"))
+            self.assertEqual(landing["commit_map"][-1]["source_oid"], staged["pinned_oid"])
+            self.assertIn(staged["pinned_oid"], [pair[1] for pair in landing["staged_checks"]])
+            candidates.append((f"local_gate:pair:{sid}:r2", f"join_gate:pair:pub{seq}", staged["pinned_oid"]))
+            snapshot, (detail,) = self.trace(repo, f"slice:pair/{sid}/2")
+            self.assertIs(detail["local_verify"]["ok"], True)
+            self.assertIsNone(detail["join_verify"])
+            graph, = (g for g in snapshot["traces"] if any(n.get("run_id") == "pair" for n in g["nodes"]))
+            joins = [n for n in graph["nodes"] if n["kind"] == "join_gate"]
+            self.assertEqual([(n["id"], n["status"]) for n in joins],
+                             [(target, "absorbed") for _, target, _ in candidates])
+            self.assertCountEqual([(e["from"], e["to"], e["artifact_id"]) for e in graph["edges"]
+                                   if e["kind"] == "candidate"], candidates)
+            if seq == 2:
+                self.assertIsNone(joins[0]["det_metrics"].get("duration_ms"))
+            self.verify_trace(repo, snapshot, instances=1, runs=1, slice_rounds=2 + seq, started_attempts=2 + seq)
+
+    def test_group_replay_conflict_retains_prefix_and_failed_candidate(self):
+        repo = self.tmp / "repo"
+        common, first, second, child = self.submit_pair(repo, "echo checked")
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.pair_worker):
+            for ticket in (first, second):
+                self._run_ticket(repo, ticket)
+        # The second candidate and the new branch tip independently add the same path.
+        change(child, "b.txt")
+        self.assertNotEqual((child / "b.txt").read_text(encoding="utf-8"), "b\n")
+        prefix = self.wait_pair_ticket(common, first)
+        self.wait_pair_ticket(common, second, failed=True)
+        raw = self.assert_pair_bill(repo, ["absorbed", "failed"], replay_conflict="b")
+        landing = raw.get("landed") or raw["partial_landed"]
+        self.assertEqual(landing["slice_heads"], {"a": prefix["landed_oid"]})
+        self.assertNotIn("first_failure", landing)
+
+    def test_unstarted_host_recovery_preserves_fixed_pins_without_an_origin_round(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        change(repo, "fixed.txt")
+        common = (str(repo), "--branch", "feat/recovery")
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Recover an unstarted job", "--gate", "true",
+                        "--max-attempts", "2")
+        spec = {"slice_id": "result", "intent": "Use the pinned input", "scope": {"allowed": ["result.txt"]},
+                "read_pins": ["fixed.txt"], "context_refs": ["fixed.txt"], "verify_cmd": "test -s result.txt"}
+        # The CLI handles the launch error after OCC hands off the unclaimed ticket.
+        with patch.object(sys, "executable", str(self.tmp / "missing-job-python")):
+            failure = self._local_bbx(self.runtime, "submit", *common, "--request-id", "recovery",
+                                      "--run-id", "recovery", "--max-attempts", "2", "--slices", json.dumps([spec]),
+                                      expected_code=1)
+        self.assertIn("JOB_HOST_START_FAILED", json.dumps(failure))
+        path = repo / ".git/bbx/runs/recovery.json"
+        item = json.loads(path.read_text(encoding="utf-8"))["slices"]["result"]
+        self.assertEqual(item["rounds"], [])
+        lease = item["lease"]
+        self.assertEqual((lease["state"], lease["detail"]), ("ESCALATED", "JOB_HOST_START_FAILED"))
+        self.assertEqual([pin["path"] for pin in lease["read_pins"]], ["fixed.txt"])
+        self.wait_pair_ticket(common, lease, failed=True)
+        before, _ = self.trace(repo)
+        self.assertFalse([n for g in before["traces"] for n in g["nodes"]
+                          if n["kind"] in ("worker_infer", "local_gate")])
+        self.verify_trace(repo, before, instances=1, runs=1, slice_rounds=0, started_attempts=0)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.pair_worker):
+            self._local_bbx(self.runtime, "run", str(repo), "recovery", "result", "--auto-stage",
+                            "--max-attempts", "2")
+        self._local_bbx(self.runtime, "land-batch", str(repo), "recovery")
+        item = json.loads(path.read_text(encoding="utf-8"))["slices"]["result"]
+        self.assertNotIn("lease", item)
+        recovery = item["recovery"]
+        for field in ("lease_id", "generation", "read_pins", "detail"):
+            self.assertEqual(recovery[field], lease[field], field)
+        resumed, = item["rounds"]
+        self.assertNotEqual(resumed["lease_id"], recovery["lease_id"])
+        self.assertGreater(resumed["generation"], recovery["generation"])
+        snapshot, (detail,) = self.trace(repo, "slice:recovery/result/1")
+        gate, = (n for g in snapshot["traces"] for n in g["nodes"] if n["kind"] == "local_gate")
+        self.assertEqual(gate["id"], "local_gate:recovery:result:r1")
+        self.assertEqual(gate["det_metrics"]["read_pins_count"], len(recovery["read_pins"]))
+        self.assertEqual(len(detail["read_pins"]), 1)
+        self.assertIn(json.dumps("fixed.txt"), json.dumps(detail["read_pins"]))
+        self.assertIs(detail["local_verify"]["ok"], True)
+        self.verify_trace(repo, snapshot, instances=1, runs=1, slice_rounds=1, started_attempts=1)
+
+    def test_blocked_worker_alert_closes_after_successful_rework_before_publication(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/blocked")
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Resolve worker block", "--gate", "true",
+                        "--max-attempts", "2")
+        spec = {"slice_id": "result", "intent": "Produce result", "scope": {"allowed": ["result.txt"]},
+                "verify_cmd": "test -s result.txt"}
+
+        def blocked(request, *, request_id):
+            request.confirm_start(request.budget.attempt_id)
+            return TurnResult(True, 0, worker_state="blocked", session_id="worker-result")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=blocked):
+            receipt = self._submit_wait(*common, "--request-id", "blocked", "--run-id", "blocked",
+                                        "--max-attempts", "2", "--slices", json.dumps([spec]), expected_code=1)
+        self.assertEqual(receipt["state"], "ESCALATED")
+        path = repo / ".git/bbx/runs/blocked.json"
+        item = json.loads(path.read_text(encoding="utf-8"))["slices"]["result"]
+        self.assertEqual(item["lease"]["detail"], "WORKER_NOT_COMPLETED")
+        row, = item["rounds"]
+        self.assertEqual(row["state"], "finished")
+        self.assertIs(row["ok"], False)
+        self.assertIs(row["turn"]["ok"], True)
+        self.assertIsNone(row.get("local_verify"))
+        gate_id = "local_gate:blocked:result:r1"
+        infer_id = "worker_infer:blocked:result:r1"
+
+        def check_alert(snapshot, bucket):
+            graph, = (g for g in snapshot["traces"] if any(n["id"] == gate_id for n in g["nodes"]))
+            nodes = {n["id"]: n for n in graph["nodes"]}
+            self.assertEqual((nodes[infer_id]["status"], nodes[gate_id]["status"]), ("blocked", "blocked"))
+            self.assertEqual(nodes[gate_id]["det_metrics"]["failure_class"], "WORKER_NOT_COMPLETED")
+            for view in (graph, snapshot):
+                alerts = [(state, a["code"], a["node_id"]) for state in ("active", "closed")
+                          for a in view["alerts"][state] if a["code"] in ("UNRESOLVED_BLOCK", "HARD_EXEC_FAIL")]
+                self.assertEqual(alerts, [(bucket, "UNRESOLVED_BLOCK", gate_id)])
+            return graph
+
+        initial, _ = self.trace(repo)
+        check_alert(initial, "active")
+        self.verify_trace(repo, initial, instances=1, runs=1, slice_rounds=1, started_attempts=1)
+        with patch.object(self.runtime.runner, "run_turn", side_effect=self.pair_worker):
+            self._local_bbx(self.runtime, "run", str(repo), "blocked", "result", "--continue", "--auto-stage",
+                            "--max-attempts", "2")
+        snapshot, (detail,) = self.trace(repo, "slice:blocked/result/2")
+        self.assertIs(detail["local_verify"]["ok"], True)
+        graph = check_alert(snapshot, "closed")
+        self.assert_edge(graph, gate_id, "worker_infer:blocked:result:r2", "rework_r1")
+        self.assertFalse(any(n["kind"] == "join_gate" for n in graph["nodes"]))
+        self.verify_trace(repo, snapshot, instances=1, runs=1, slice_rounds=2, started_attempts=2)
+
+    def test_fence_audit_closes_once_after_successful_rework(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        common = (str(repo), "--branch", "feat/fence")
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Stay in scope", "--gate", "true",
+                        "--max-attempts", "2")
+        spec = {"slice_id": "write", "intent": "Write inside", "scope": {"allowed": ["inside.txt"]},
+                "verify_cmd": "test -s inside.txt"}
+        with patch("assembly.bbx_cli.launch_jobs"):
+            ticket, = self._local_bbx(self.runtime, "submit", *common, "--request-id", "fence", "--run-id", "fence",
+                                      "--max-attempts", "2", "--slices", json.dumps([spec]))["tickets"]
+        paths = iter(("outside.txt", "inside.txt"))
+
+        def worker(request, *, request_id):
+            request.confirm_start(request.budget.attempt_id)
+            path = next(paths)
+            return complete(request, path, contents={path: "result\n"}, session_id="fence-worker")
+
+        gate_id = "local_gate:fence:write:r1"
+        with patch.object(self.runtime.runner, "run_turn", side_effect=worker):
+            self._run_ticket(repo, ticket)
+            self.wait_pair_ticket(common, ticket, failed=True)
+            audit, = (e for e in self.ledger_events() if e.get("action") == "verify_failed"
+                      and ticket["lease_id"] in json.dumps(e))
+            failed, _ = self.trace(repo)
+            gate, = (n for g in failed["traces"] for n in g["nodes"] if n["id"] == gate_id)
+            self.assertIs(gate["det_metrics"]["fence_ok"], False)
+            self.assertEqual([(a["code"], a["node_id"]) for a in failed["alerts"]["active"]
+                              if a["code"] in ("SECURITY_DENY", "HARD_EXEC_FAIL")], [("SECURITY_DENY", gate_id)])
+            self.assertNotIn(audit["event_id"], json.dumps(failed["orphan_facts"]))
+            self.verify_trace(repo, failed, instances=1, runs=1, slice_rounds=1, started_attempts=1)
+            self._local_bbx(self.runtime, "run", str(repo), "fence", "write", "--continue", "--auto-stage",
+                            "--max-attempts", "2")
+        # Check closure before publication so absorption cannot hide an outstanding audit alert.
+        snapshot, (detail,) = self.trace(repo, "slice:fence/write/2")
+        self.assertIs(detail["local_verify"]["ok"], True)
+        graph, = (g for g in snapshot["traces"] if any(n["id"] == gate_id for n in g["nodes"]))
+        self.assert_edge(graph, gate_id, "worker_infer:fence:write:r2", "rework_r1")
+        for alerts in (graph["alerts"], snapshot["alerts"]):
+            self.assertFalse([a for a in alerts["active"] if a["code"] in ("SECURITY_DENY", "HARD_EXEC_FAIL")])
+            self.assertEqual([(a["code"], a["node_id"]) for a in alerts["closed"]
+                              if a["code"] in ("SECURITY_DENY", "HARD_EXEC_FAIL")], [("SECURITY_DENY", gate_id)])
+        self.assertNotIn(audit["event_id"], json.dumps(snapshot["orphan_facts"]))
+        self.verify_trace(repo, snapshot, instances=1, runs=1, slice_rounds=2, started_attempts=2)
