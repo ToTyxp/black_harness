@@ -179,7 +179,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
         with patch.object(_verify, "verify_at", wraps=_verify.verify_at) as gate:
             denied = self.cli(*merge, expected_code=1)
         self.assertEqual(denied["code"], "CHILD_GATE_FAILED")
+        self.assertEqual(denied["gate_result"]["command"], "python3 compat.py")
         self.assertIn("incompatible client and API", denied["gate_result"]["output_tail"])
+        self.model.assert_not_called()
         gate.assert_called_once()
         landing = gate.call_args.args[2]
         self.assertEqual(git(trunk, "show", "-s", "--format=%P", landing).stdout.split(), [parent, tip])
@@ -252,7 +254,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
     def test_child_review_denied_before_gate_and_new_landing_requires_full_review(self):
         trunk = self.branch()
         change(trunk, "contract.txt")
-        self.semantic_review(TRUNK, "trunk_final")
+        reviewed, _ = self.semantic_review(TRUNK, "trunk_final")
         tip = change(self.branch(LEFT), "child.txt")
         self.model.reset_mock()
         with patch.object(_verify, "_execute", wraps=_verify._execute) as gate:
@@ -263,6 +265,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
             self.assertEqual(self.runtime.occ.active_branch(self.repo, LEFT).reviews, ())
             self.cli("merge-branch", LEFT, tip)
             gate.assert_called_once()
+        [status] = [row for row in self.cli("status")["branches"] if row["branch"] == TRUNK]
+        self.assertEqual(status["review_status"], "HEAD_ADVANCED")
+        self.assertEqual(status["latest_review"]["reviewed_sha"], reviewed["reviewed_sha"])
         _, prompt = self.semantic_review(TRUNK, "trunk_final")
         self.assertEqual(prompt["scope"]["merged_children"][0]["verified_sha"], tip)
         change(trunk, "fix.txt")
