@@ -62,7 +62,7 @@
 
 ## 双向脏态验收
 
-运行 `python3 -B -m unittest tests.assembly.test_assembly_dirty_rollback` [遍历稳定名单](../tests/assembly/test_assembly_dirty_rollback.py)，往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
+运行 `PYTHONPATH=. python3 -B scripts/run_tests_parallel.py --suite dirty-rollback` [遍历稳定名单](../tests/suites.json#dirty-rollback)，往返共用业务仓、`BBX_CONFIG_DIR` 与 `BBX_LOG_DIR`。
 
 - **队长续接**。主工作树规范路径与实例 ID 定键，关联树和大小写别名共用，改名不迁移。跨版续接原会话与队长，同契约版本拒绝重复首发、会话或层级冲突。
 - **HEAD 写入**。保留带 `camp_pid`、`camp_started`、`host_released` 的中断批次、`UNKNOWN` 与 `ESCALATED` 租约、合入回执与历史、`0600` 观测文件、七键停止证明和 `not_started` 凭据。真实入口写 `agy_response`、预约与完成键、五类合成键及 `.keys-v2` 索引。

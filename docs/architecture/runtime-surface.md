@@ -37,5 +37,5 @@
 ## 4. 策略与门禁归因
 
 - `repo-layout.json` 为布局允许清单，`check_repo_layout.py` 报告越界路径。`doc-budgets.json` 按文件给出行数与词数上限，`check_docs_and_notes.py` 报告超限计数。`check_architecture_docs.py` 校验架构路由和模块归属。
-- `check_mcp_schemas.py` 核对工具 Schema，`check_hardcoding_ssot.py` 检查协议与观测诊断。契约测试见 [命令](../../tests/contracts/test_cli_contract.py)、[回执](../../tests/contracts/test_receipt_contract.py)、[账本](../../tests/contracts/test_fact_ledger.py)。快照验收见 [发布冒烟](../../tests/assembly/test_assembly_release.py)。
-- `node --test bbx-observer/tests/*.test.mjs` 验证只读访问、时间轴与告警。`make check` 中的 `tests.assembly.test_observer_subproject` 用 Python 写入临时事实并模拟热池，再由 Node.js 读取并核对字段。
+- `check_mcp_schemas.py` 核对工具 Schema，`check_hardcoding_ssot.py` 检查协议与观测诊断。见[命令、回执与账本契约](../../tests/suites.json#cli-and-protocol)和[发布冒烟](../../tests/suites.json#assembly-release-smoke)。
+- `node --test bbx-observer/tests/*.test.mjs` 验证只读访问、时间轴与告警。`make check` 的[跨语言验收](../../tests/suites.json#assembly-mcp-and-hooks)用 Python 写入临时事实并模拟热池，由 Node.js 读取并核对字段。

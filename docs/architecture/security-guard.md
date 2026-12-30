@@ -58,4 +58,4 @@
 ## 4. 策略与门禁归因
 
 - PAP 为 [guard-policy.json](../../guard-policy.json) 与 [guard_policy.py](../../contracts/policies/guard_policy.py)，本地只可追加 `deny_roots`。PIP 提供身份、锁与 OCC 绑定，PDP 由守卫裁决，PEP 在钩子、Seatbelt 和 RPC 执行。按 `policy_id`、钩子 `rule` 与 RPC `denial_rules` 定位拒绝原因。
-- `check_guard_ssot.py` 核对策略、沙箱、插件清单与 Frontmatter 及确认清单。契约测试见 [安全守卫](../../tests/contracts/test_security_guard.py)、[Codex 守卫](../../tests/contracts/test_codex_guard.py) 与 [编排规则](../../tests/contracts/test_conductor_and_observer.py)。
+- `check_guard_ssot.py` 核对策略、沙箱、插件清单与 Frontmatter 及确认清单。契约测试见[安全与 Codex 守卫](../../tests/suites.json#security-guard)和[编排规则](../../tests/suites.json#conductor-and-observer)。

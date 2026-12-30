@@ -32,4 +32,4 @@
 ## 4. 策略与门禁归因
 
 - PAP 为 [review-policy.json](../../review-policy.json) 与 [review_policy.py](../../contracts/policies/review_policy.py)。PIP 提供快照、门禁和历史报告，PDP 由审查引擎按 `preflight`、`modes` 和 `report_schema` 裁决，PEP 通过 OCC 归档与合入检查执行，按审查回执追溯。
-- `check_review_ssot.py` 核对模式、模板与信封归属。契约测试见 [审查引擎](../../tests/contracts/test_review_engine.py)、[快照与归档](../../tests/contracts/test_occ_branch_reviews.py) 和 [合入](../../tests/contracts/test_occ_delivery_merge.py)。
+- `check_review_ssot.py` 核对模式、模板与信封归属。契约测试见[审查引擎、快照与归档](../../tests/suites.json#review-engine)和[分支合入](../../tests/suites.json#occ-plan-tree)。

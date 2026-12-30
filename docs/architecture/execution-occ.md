@@ -52,4 +52,4 @@
 
 - [模型策略](../../model-policy.json)按角色解析。`F3_MAX_PARALLEL_SLOTS` 限单批，热池按 `max_active_turns`、`max_active_worker_turns` 限总槽和工兵槽。非工兵优先用保留槽。`app_rss_bytes` 超 `soft_max_rss_mb` 水位且有活跃回合时，仅暂停新增工兵。排队取消不扣次数。
 - `detach_sec` 内未确认停止则封存租约，清理占槽。滞留达 `stalled_detach_sec` 或槽满则暂停准入。仅未派发或确认停止才删除 CoW。
-- 静检见 `check_model_policy.py`、`check_handoff_contracts.py`，契约见[租约](../../tests/contracts/test_lease_kernel.py)和[候选](../../tests/contracts/test_occ_candidates.py)。
+- 静检见 `check_model_policy.py`、`check_handoff_contracts.py`，契约见[租约](../../tests/suites.json#lease-kernel)和[候选](../../tests/suites.json#occ-core)。
