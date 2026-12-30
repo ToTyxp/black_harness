@@ -163,7 +163,9 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
         if isinstance(result, _ChildGate):
             started = monotonic()
             checked = _verify.verify_at(result.checkout, result.child.contract.gate,
-                                        result.landing, dest, result.current)
+                                        result.landing, dest, result.current,
+                                        gate_policy=get_review_policy().preflight.gate_execution,
+                                        config_dir=state.config_dir)
             if not checked.ok:
                 raise BbxError("merge", "CHILD_GATE_FAILED", checked.output_tail or checked.reason,
                                details={"gate_result": asdict(checked)})

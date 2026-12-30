@@ -1,7 +1,7 @@
 """Managed checkout retention and local gate cleanup."""
 
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 from io import BytesIO
 import os
@@ -11,10 +11,73 @@ import subprocess
 from threading import Barrier, Event, Lock, current_thread, main_thread
 from unittest.mock import Mock, patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _verify
+from boxes.worktree_occ import WorktreeOccEngine, _gate_runtime, _verify
+from contracts.policies.review_policy import GateExecutionPolicy
+from vocab import GATE_SLOTS_SUBDIR, TURN_TIMEOUT_EXIT_CODE
 from contracts.ports.worktree_contract import CowHandle
 from contracts.primitives import atomic_io
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths
+
+
+class GateAdmissionExam(OccTestBase):
+    def test_single_slot_wait_precedes_checkout_and_preserves_execution_budget(self):
+        config = self.root / "gate-config"
+        engine = WorktreeOccEngine(self.unexpected_worker, config_dir=config)
+        policy = GateExecutionPolicy(1, 1, 5, 1)
+        sandbox = _verify.cow_sandbox_at
+        with ExitStack() as holder, patch.object(_verify, "cow_sandbox_at", wraps=sandbox) as cow, \
+                patch.object(_gate_runtime, "monotonic", return_value=0.0) as clock, \
+                patch.object(_verify, "time") as phases:
+            phases.perf_counter.return_value = 0.0
+            holder.enter_context(_gate_runtime.acquire_gate_slot(config, policy))
+
+            def release(delay):
+                cow.assert_not_called()
+                self.assertGreater(delay, 0)
+                clock.return_value = phases.perf_counter.return_value = 2.0
+                holder.close()
+
+            with patch.object(_gate_runtime, "sleep", side_effect=release) as pause:
+                result = engine.verify_checkout(self.repo, "echo ready", gate_policy=policy)
+            pause.assert_called_once()
+            cow.assert_called_once()
+        self.assertTrue(result.ok, result)
+        self.assertIn("ready", result.output_tail)
+        self.assertEqual(result.queue_wait_ms, 2000)
+        self.assertEqual((result.setup_ms, result.exec_ms, result.postcheck_ms), (0, 0, 0))
+
+    def test_two_slots_allow_overlap_and_queue_timeout_creates_no_checkout(self):
+        config = self.root / "gate-config"
+        policy = GateExecutionPolicy(1, 2, 1, 2)
+        with _gate_runtime.acquire_gate_slot(config, policy), _gate_runtime.acquire_gate_slot(config, policy):
+            with patch.object(_verify, "cow_sandbox_at") as cow:
+                result = _verify.verify_checkout(self.repo, "true", gate_policy=policy, config_dir=config)
+                cow.assert_not_called()
+            self.assertEqual((result.ok, result.exit_code, result.reason), (False, TURN_TIMEOUT_EXIT_CODE, "VERIFY_TIMEOUT"))
+            self.assertIn("Gate queue timeout", result.output_tail)
+            self.assertGreater(result.queue_wait_ms, 0)
+            self.assertEqual((result.setup_ms, result.exec_ms, result.postcheck_ms), (0, 0, 0))
+        with _gate_runtime.acquire_gate_slot(config, policy) as waited:
+            self.assertGreaterEqual(waited, 0)
+
+    def test_reject_symlink_slot_directory(self):
+        target = self.root / "redirect"
+        target.mkdir()
+        (self.root / GATE_SLOTS_SUBDIR).symlink_to(target, target_is_directory=True)
+        with self.assertRaises((ValueError, OSError)):
+            with _gate_runtime.acquire_gate_slot(self.root, GateExecutionPolicy(1, 2, 1, 1)):
+                self.fail("Accepted a symlink slot directory")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_invalid_policy_is_rejected_before_verification(self):
+        for policy in (False, object(), GateExecutionPolicy(True, 2, 1, 1), GateExecutionPolicy(2, 1, 1, 1),
+                       GateExecutionPolicy(1, 2, 0, 1), GateExecutionPolicy(1, 2, 1, -1)):
+            with self.subTest(policy=policy), patch.object(_verify, "cow_sandbox_at") as cow:
+                with self.assertRaises(ValueError):
+                    _verify.verify_checkout(self.repo, "true", gate_policy=policy)
+                with self.assertRaises(ValueError):
+                    _verify.verify_at(self.repo, "true", self.base, _verify.g.MAIN_REF, self.base, gate_policy=policy)
+                cow.assert_not_called()
 
 
 class CowExam(OccTestBase):
@@ -219,6 +282,7 @@ class CowExam(OccTestBase):
         self.assertEqual(len(workers), 1)
         for item in [result, *results.values(), _verify.verify_checkout(self.repo, DEFAULT_VERIFY_CMD)]:
             self.assertTrue(item.ok, item)
+            self.assertEqual(item.queue_wait_ms, 0)
             for value in (item.setup_ms, item.exec_ms, item.postcheck_ms):
                 self.assertIs(type(value), int)
                 self.assertGreaterEqual(value, 0)

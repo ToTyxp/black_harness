@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 from uuid import uuid4
 
+from contracts.policies.review_policy import GateExecutionPolicy
 from contracts.primitives.runtime_env import resolve_config_dir, resolve_primary_worktree
 from contracts.ports.guard_contract import BranchWorktreeStatus
 from contracts.ports.worktree_contract import (
@@ -106,8 +107,9 @@ class WorktreeOccEngine(LeaseKernel, _delegations.Delegations):
         manager = _review.open_branch_review(repo, state, _records.child_ref(branch))
         return clones.configured_sandbox(manager, self._config_dir)
 
-    def verify_checkout(self, checkout: Path, command: str) -> VerifyResult:
-        return _verify.verify_checkout(checkout, command)
+    def verify_checkout(self, checkout: Path, command: str, *,
+                        gate_policy: Optional[GateExecutionPolicy] = None) -> VerifyResult:
+        return _verify.verify_checkout(checkout, command, gate_policy=gate_policy, config_dir=self._config_dir)
 
     def commit_branch_review(self, repo: Path, review, report, *, out=None, agy_session_dir=None,
                              validate_output=None, gate_only_refresh: bool = False,
