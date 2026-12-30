@@ -1291,4 +1291,67 @@ test('ledger-less auditReplay handles confirmed-start disconnect and unused cont
   assert.equal(unusedReplay.snapshot.traces[0].bill.llm.input_tokens, null);
   assert.equal(unusedReplay.snapshot.traces[0].bill.llm.output_tokens, null);
   assert.deepEqual(unusedReplay.linked.grants.codex.get('thread-ctx')?.allowedTurnIds, new Set(['ctx0']));
+
+  // 3. Shared hot-pool exit (pool_exited=true, start_unknown=true) after confirmed start vs unconfirmed start
+  const confirmedPoolExitLease = {
+    instance_id: 'i', run_id: 'pool-exit', slice_id: 'idle', lease_id: 'lease-idle', generation: 1,
+    pool_instance_id: 'pool-shared', thread_id: 'thread-idle', turn_id: 'turn-idle', attempt_id: 'one', state: 'UNKNOWN',
+  };
+  const confirmedPoolExitRow = {
+    round_id: 'r1', lease_id: 'lease-idle', generation: 1, dispatch_kind: 'worker', state: 'finished',
+    ok: false, attempt_state: 'consumed', budget: { attempt_id: 'one' },
+    attempt_states: { one: 'started' },
+    turn: {
+      ok: false, exit_code: 75, reason: 'app_server_error', pool_instance_id: 'pool-shared',
+      session_id: 'thread-idle', turn_id: 'turn-idle', started_attempt_ids: ['one'],
+      pool_exited: true, start_unknown: true,
+      metrics: {
+        authorized_attempt_ids: ['one'], started_attempt_ids: ['one'], unknown_attempt_ids: [],
+        queue_wait_ms: 42.5, input_tokens: 30, output_tokens: 5,
+      },
+    },
+  };
+  const unconfirmedPoolExitLease = {
+    instance_id: 'i', run_id: 'pool-exit', slice_id: 'closed', lease_id: 'lease-closed', generation: 1,
+    pool_instance_id: 'pool-shared', thread_id: 'thread-closed', turn_id: 'turn-closed', attempt_id: 'two', state: 'UNKNOWN',
+  };
+  const unconfirmedPoolExitRow = {
+    round_id: 'r1', lease_id: 'lease-closed', generation: 1, dispatch_kind: 'worker', state: 'finished',
+    ok: false, attempt_state: 'consumed', budget: { attempt_id: 'two' },
+    attempt_states: { two: 'unknown' },
+    turn: {
+      ok: false, exit_code: 75, reason: 'app_server_error', pool_instance_id: 'pool-shared',
+      session_id: 'thread-closed', turn_id: 'turn-closed', started_attempt_ids: [],
+      pool_exited: true, start_unknown: true,
+      metrics: {
+        authorized_attempt_ids: ['two'], started_attempt_ids: [], unknown_attempt_ids: ['two'],
+        queue_wait_ms: 15.25,
+      },
+    },
+  };
+  const poolExitReplay = replayOf([instance(), run('pool-exit', {
+    idle: { generation: 1, lease: confirmedPoolExitLease, rounds: [confirmedPoolExitRow] },
+    closed: { generation: 1, lease: unconfirmedPoolExitLease, rounds: [unconfirmedPoolExitRow] },
+  })], { instances: 1, runs: 1, slice_rounds: 2, started_attempts: 1 });
+  assert.equal(auditReplay(poolExitReplay).dual_bill_ok, true);
+  const [poolGraph] = poolExitReplay.snapshot.traces;
+  const idleWorker = poolGraph.nodes.find(n => n.id === 'worker_infer:pool-exit:idle:r1');
+  assert.ok(idleWorker);
+  assert.equal(idleWorker.status, 'unknown');
+  assert.equal(idleWorker.llm_metrics.queue_wait_ms, 42.5);
+  assert.equal(idleWorker.llm_metrics.input_tokens, 30);
+  assert.equal(idleWorker.llm_metrics.output_tokens, 5);
+  // Counterexample: unconfirmed start emits no worker_infer air node, bills 0, and stays UNKNOWN on local_gate
+  assert.equal(poolGraph.nodes.some(n => n.id === 'worker_infer:pool-exit:closed:r1'), false);
+  assert.equal(poolGraph.nodes.find(n => n.id === 'local_gate:pool-exit:closed:r1').status, 'unknown');
+  assert.equal(poolGraph.bill.llm.queue_wait_ms, 42.5);
+  assert.equal(poolGraph.bill.llm.input_tokens, 30);
+  assert.equal(poolExitReplay.linked.grants.codex.size, 0);
+
+  // CLI audit catches lost queue_wait_ms or token charge on confirmed-start pool_exited round
+  const tamperedQueue = structuredClone(poolExitReplay);
+  const tamperedIdle = tamperedQueue.snapshot.traces[0].nodes.find(n => n.id === 'worker_infer:pool-exit:idle:r1');
+  tamperedIdle.llm_metrics.queue_wait_ms = null;
+  tamperedQueue.snapshot.traces[0].bill.llm.queue_wait_ms = null;
+  assert.throws(() => auditReplay(tamperedQueue), /BILL_MISMATCH/);
 });

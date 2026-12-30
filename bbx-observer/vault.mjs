@@ -451,8 +451,44 @@ export async function checkoutPaths({ primary, common }, repo, events = []) {
   return paths;
 }
 
+async function verifyLegacyRenamedWorkspace(common, wsRoot, wsKey) {
+  let wsCanon;
+  try {
+    wsCanon = await directory(wsRoot);
+  } catch (error) {
+    if (error.code === 'ENOENT') return { ok: false, oldPrimary: null };
+    throw error;
+  }
+  const registry = join(common, 'worktrees');
+  for (const adminName of await names(registry)) {
+    try {
+      const adminDir = await directory(join(registry, adminName));
+      const backlink = resolve(adminDir, await pointer(join(adminDir, 'gitdir')));
+      if (basename(backlink) !== '.git') continue;
+      const child = await directory(dirname(backlink));
+      if (!child.startsWith(wsCanon + '/')) continue;
+      const markerInfo = await inspect(backlink);
+      if (!markerInfo.isFile()) continue;
+      const targetAdmin = resolve(child, await pointer(backlink, 'gitdir: '));
+      const oldCommon = dirname(dirname(targetAdmin));
+      if (basename(dirname(targetAdmin)) !== 'worktrees' || basename(oldCommon) !== '.git' ||
+          dirname(dirname(oldCommon)) !== dirname(wsCanon) ||
+          hash(oldCommon).slice(0, 16) !== wsKey) continue;
+      const oldGone = await lstat(oldCommon).then(() => false, err => err.code === 'ENOENT');
+      if (!oldGone) continue;
+      const oldPrimary = dirname(oldCommon);
+      const primaryGone = await lstat(oldPrimary).then(() => false, err => err.code === 'ENOENT');
+      return { ok: true, oldPrimary: primaryGone ? oldPrimary : null };
+    } catch (error) {
+      if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
+  }
+  return { ok: false, oldPrimary: null };
+}
+
 export async function workspaceRoots({ primary, common, root }, paths) {
-  if (root === null) return [];
+  if (root === null) return { authenticated: [], display: [], relocatedFrom: [], conflict: false };
+  const commonInfo = await inspect(common);
   let id;
   try {
     id = await pointer(join(root, 'workspace_id'));
@@ -464,17 +500,108 @@ export async function workspaceRoots({ primary, common, root }, paths) {
   for (const path of paths) {
     if (path !== primary && pathKey(path) === pathKey(primary) && await directory(path) === primary) aliases.push(path);
   }
-  const canonical = '.bbx-worktrees-' + (id ?? hash(common).slice(0, 16));
-  const result = new Set();
+  const ownKey = hash(common).slice(0, 16);
+  const key = id ?? ownKey;
+  const canonical = '.bbx-worktrees-' + key;
+  const candidates = [];
+  const seenRoots = new Set();
+  const addCandidate = (wsRoot, wsKey) => {
+    if (seenRoots.has(wsRoot)) return;
+    seenRoots.add(wsRoot);
+    candidates.push([wsRoot, wsKey]);
+  };
   for (const path of aliases) {
-    result.add(join(dirname(path), canonical));
+    addCandidate(join(dirname(path), canonical), key);
     if (!id && path !== primary) {
-      const legacy = '.bbx-worktrees-' + hash(join(path, '.git')).slice(0, 16);
-      result.add(join(dirname(primary), legacy));
-      result.add(join(dirname(path), legacy));
+      const legacyKey = hash(join(path, '.git')).slice(0, 16);
+      const legacy = '.bbx-worktrees-' + legacyKey;
+      addCandidate(join(dirname(primary), legacy), legacyKey);
+      addCandidate(join(dirname(path), legacy), legacyKey);
     }
   }
-  return [...result];
+  const display = candidates.map(([wsRoot]) => wsRoot);
+  const authenticated = [], relocatedFrom = [];
+  let conflict = false;
+  for (const [wsRoot, wsKey] of candidates) {
+    const matchesOwnPath = wsKey === ownKey ||
+      aliases.some(alias => wsKey === hash(join(alias, '.git')).slice(0, 16));
+    const bindingPath = join(wsRoot, '.bbx-workspace.json');
+    try {
+      const { bytes } = await read(bindingPath, { limit: 65536 });
+      const record = decode(bytes);
+      const old = record?.common_git;
+      const validShape = Boolean(record && typeof record === 'object' && !Array.isArray(record) &&
+        Object.keys(record).length === 5 && record.version === 1 && record.workspace_id === wsKey &&
+        record.common_dev === commonInfo.dev && record.common_ino === commonInfo.ino &&
+        typeof old === 'string' && resolve(old) === old);
+      if (!validShape) {
+        conflict = true;
+        continue;
+      }
+      if (old !== common) {
+        let sameOld = false;
+        try {
+          const oldInfo = await inspect(old);
+          sameOld = oldInfo.dev === commonInfo.dev && oldInfo.ino === commonInfo.ino;
+        } catch (error) {
+          if (error.code === 'ENOENT') {
+            sameOld = true;
+            const oldPrimary = dirname(old);
+            if (basename(old) === '.git' && await lstat(oldPrimary).then(() => false, err => err.code === 'ENOENT')) {
+              relocatedFrom.push(oldPrimary);
+            }
+          } else sameOld = false;
+        }
+        if (!sameOld) {
+          conflict = true;
+          continue;
+        }
+      }
+      await directory(wsRoot);
+      authenticated.push(wsRoot);
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        conflict = true;
+        continue;
+      }
+      try {
+        await directory(wsRoot);
+      } catch (dirError) {
+        if (dirError.code !== 'ENOENT') {
+          conflict = true;
+          continue;
+        }
+      }
+      if (matchesOwnPath) {
+        authenticated.push(wsRoot);
+        continue;
+      }
+      let renamed = { ok: false, oldPrimary: null };
+      try {
+        renamed = await verifyLegacyRenamedWorkspace(common, wsRoot, wsKey);
+      } catch {
+        conflict = true;
+        continue;
+      }
+      if (renamed.ok) {
+        authenticated.push(wsRoot);
+        if (renamed.oldPrimary) relocatedFrom.push(renamed.oldPrimary);
+        continue;
+      }
+      const occupied = (await names(wsRoot)).length > 0;
+      let liveOriginal = false;
+      for (const sib of await names(dirname(wsRoot))) {
+        const sibCommon = join(dirname(wsRoot), sib, '.git');
+        if (hash(sibCommon).slice(0, 16) === wsKey &&
+            await lstat(sibCommon).then(() => true, () => false)) {
+          liveOriginal = true;
+          break;
+        }
+      }
+      if (occupied || liveOriginal) conflict = true;
+    }
+  }
+  return { authenticated: conflict ? [] : authenticated, display, relocatedFrom: conflict ? [] : relocatedFrom, conflict };
 }
 
 export function childPath(root, target) {

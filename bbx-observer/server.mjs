@@ -29,9 +29,9 @@ function poll(interval, refresh) {
   return setInterval(tick, interval);
 }
 
-async function snapshot(ref, previous, now, journal) {
+async function snapshot(ref, previous, now, journal, poolOverlay) {
   try {
-    return { ref, status: await readStatus(ref.repo, now, journal) };
+    return { ref, status: await readStatus(ref.repo, now, journal, poolOverlay) };
   } catch (error) {
     return { ref, status: previous, stale: !!previous, error: publicError(error) };
   }
@@ -44,6 +44,7 @@ export function startObserver(port = 0) {
   const latest = new Map();
   let repos = new Map();
   let liveTurns = [];
+  let poolOverlay = {};
 
   function publish(name, data) {
     if (closing) return;
@@ -60,10 +61,13 @@ export function startObserver(port = 0) {
     try {
       const pool = await readPool();
       liveTurns = pool.live_turns;
+      poolOverlay = { pool, pool_error: null };
       publish('pool', liveTurns.length ? { pool, at: Date.now() } : { pool });
     } catch (error) {
+      const pubErr = publicError(error);
       liveTurns = [];
-      publish('pool', { error: publicError(error) });
+      poolOverlay = { pool: { running: false, live_turns: [] }, pool_error: pubErr };
+      publish('pool', { error: pubErr });
     }
   }
 
@@ -86,7 +90,8 @@ export function startObserver(port = 0) {
         refs.set(path, ref);
       }
     }
-    const snapshots = await Promise.all([...refs.values()].map(ref => snapshot(ref, repos.get(ref.repo)?.status, now, journal)));
+    const snapshots = await Promise.all([...refs.values()].map(ref =>
+      snapshot(ref, repos.get(ref.repo)?.status, now, journal, poolOverlay)));
     repos = new Map(snapshots.map(row => [row.ref.repo, row]));
     publish('repos', { repos: snapshots });
   }

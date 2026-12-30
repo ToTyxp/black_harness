@@ -312,11 +312,26 @@ function nativeUsageAudit(replay) {
   };
 }
 
+const hasMeasuredUsage = obj => usage.slice(0, 4).some(k => count(obj?.[k]) > 0) ||
+  usage.slice(4).some(k => (rate(obj?.[k]) ?? 0) > 0);
+const rawOccMetricFields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'queue_wait_ms', 'ttft_ms', 'decode_ms'];
+const rawMetricValue = (obj, k) => (k.endsWith('_ms') ? rate(obj?.[k]) : count(obj?.[k])) ?? null;
+
+function confirmedEventStart(source) {
+  if (source.turn_started === false) return false;
+  if (!source.start_unknown) return true;
+  const sIds = source.started_attempt_ids;
+  const uIds = source.unknown_attempt_ids ?? [];
+  if (!Array.isArray(sIds) || !sIds.length) return false;
+  return source.correlation_id
+    ? sIds.includes(source.correlation_id) && !(Array.isArray(uIds) && uIds.includes(source.correlation_id))
+    : (!Array.isArray(uIds) || uIds.length === 0);
+}
+
 function terminalTurnSlot(row) {
   const turn = row?.turn, turnMetrics = turn?.metrics;
   if (!turn || !turnMetrics) return null;
-  if (turn.turn_started === false || turnMetrics.turn_started === false ||
-      turn.start_unknown || turnMetrics.start_unknown) return null;
+  if (turn.turn_started === false || turnMetrics.turn_started === false) return null;
   const states = { ...row.attempt_states, ...row.context_attempt_states };
   const rawStarted = new Set([
     ...(turnMetrics.started_attempt_ids ?? []),
@@ -324,20 +339,26 @@ function terminalTurnSlot(row) {
     ...(row.started_attempt_ids ?? []),
     ...Object.keys(states).filter(id => states[id] === 'started'),
   ]);
+  const unknownIds = new Set([
+    ...(turnMetrics.unknown_attempt_ids ?? []),
+    ...(turn.unknown_attempt_ids ?? []),
+    ...Object.keys(states).filter(id => states[id] === 'unknown'),
+  ]);
   const startedIds = [...rawStarted].filter(id => states[id] !== 'unused');
   const prior = row.prior_turn_ids ?? turn.prior_turn_ids ?? [];
   const executed = id => !Object.hasOwn(states, id) || ['started', 'consumed'].includes(states[id]);
   const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id => executed(id) && Boolean(prior[id]));
   const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
   if (Object.keys(states).length || startedIds.length || priorAttempts.length ||
-      (Array.isArray(prior) && prior.length > 0)) {
+      unknownIds.size || (Array.isArray(prior) && prior.length > 0)) {
     if (Array.isArray(prior) && prior.length > 0 && startedIds.length <= prior.length) return null;
     const priorSet = new Set(priorAttempts);
-    const terminalIds = startedIds.filter(id => !priorSet.has(id));
+    const terminalIds = startedIds.filter(id => !priorSet.has(id) && !unknownIds.has(id));
     if (!terminalIds.length) return null;
     return Math.max(0, ...terminalIds.map(context));
   }
-  return usage.slice(0, 4).some(k => count(turnMetrics[k]) > 0) ? 0 : null;
+  if (turn.start_unknown || turnMetrics.start_unknown) return null;
+  return hasMeasuredUsage(turnMetrics) ? 0 : null;
 }
 
 function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) {
@@ -347,12 +368,12 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
     if (!['ledger_turn', 'ledger_agy_step'].includes(kind) || ignored.has(fact_id)) continue;
     const source = { ...payload.metrics, ...payload };
     if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
-    const nonStart = source.turn_started === false || Boolean(source.start_unknown);
-    const hasTokens = usage.slice(0, 4).some(k => count(source[k]) > 0);
-    const postStartBudgetReject = source.action === 'budget_rejected' && !nonStart &&
+    const confirmedStart = confirmedEventStart(source);
+    const hasMeasured = hasMeasuredUsage(source);
+    const postStartBudgetReject = source.action === 'budget_rejected' && confirmedStart &&
       Array.isArray(source.started_attempt_ids) && source.started_attempt_ids.length > 0;
     if (kind === 'ledger_turn' && source.action !== 'turn_complete' &&
-        !(hasTokens && !nonStart) && !postStartBudgetReject) continue;
+        !(hasMeasured && confirmedStart) && !postStartBudgetReject) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
     if (owner.kind !== 'worker_infer') {
@@ -370,7 +391,7 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
         'MISSING_METERED_TURN');
       const matchesSlot = p => count(p.context_index) === slot;
       check(part.subturns.some(p => matchesSlot(p) &&
-        usage.slice(0, 3).every(k => (count(p.metrics?.[k]) ?? null) === (count(turnMetrics[k]) ?? null))),
+        rawOccMetricFields.every(k => rawMetricValue(p.metrics, k) === rawMetricValue(turnMetrics, k))),
       'MISSING_METERED_TURN');
       const rows = part.subturns.map(p => nativeUsage({
         ...(p.metrics ?? {}),
@@ -535,7 +556,13 @@ export async function verify(path, now = Date.now()) {
   try {
     const paths = path ? [resolve(path)] : (await readRepos(now)).map(ref => ref.repo);
     check(paths.length, 'NO_REPOSITORIES');
-    const pool = await readPool();
+    let pool;
+    try {
+      pool = await readPool();
+    } catch (error) {
+      if (!(error instanceof QueryError)) throw error;
+      pool = { running: false, live_turns: [], error: publicError(error) };
+    }
     for (const repo of paths) repos.push(await verifyRepo(repo, now, pool));
     return { ok: repos.every(r => r.ok), now, repos };
   } catch (error) {

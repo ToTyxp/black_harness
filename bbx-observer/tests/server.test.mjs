@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import { chmodSync } from 'node:fs';
+import fs from 'node:fs/promises';
 import { EventEmitter, once } from 'node:events';
 import { get, Server } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
 import { join } from 'node:path';
+import { Duplex } from 'node:stream';
 import test from 'node:test';
 import { POOL_INTERVAL_MS, REPO_INTERVAL_MS, VERIFY_TAIL_MAX_BYTES } from '../config.mjs';
 import { auditReplay, verify } from '../cli.mjs';
-import { readDetail, readStatus, readTraceReplay, readTraceSnapshot } from '../reader.mjs';
+import { QueryError } from '../projection.mjs';
+import { readDetail, readPool, readStatus, readTraceReplay, readTraceSnapshot } from '../reader.mjs';
 import { hash } from '../vault.mjs';
 import { startObserver } from '../server.mjs';
 import { fixture } from './fixture.mjs';
@@ -211,3 +217,155 @@ test('shutdown closes a live loopback SSE subscription', { timeout: 5000 }, asyn
   server.shutdown();
   await closed;
 });
+
+test('hot-pool QUERY_TIMEOUT surfaces pool error, revokes live grants, and preserves repo status and historical details',
+  { timeout: 15000 }, async t => {
+    const f = fixture(t);
+    const { dir, repo, root, journal, save, ts } = f;
+    const reviewOut = join(dir, 'bbx-reviews/current/r1.json');
+    const reviewReport = { verdict: 'PASS', intent_aligned: true };
+    save(reviewOut, reviewReport);
+    chmodSync(reviewOut, 0o400);
+    save(join(root, 'instances/ui.json'), {
+      ...f.branch,
+      reviews: [{ round: 1, contract_version: 1, reviewed_sha: 'a'.repeat(40), main_base_sha: '0'.repeat(40),
+        verdict: 'PASS', intent_aligned: true, out_path: reviewOut }],
+    });
+    save(join(root, 'runs/r1.json'), {
+      run_id: 'r1', instance_id: 'current', target_ref: 'refs/heads/feat/ui', planned_slices: ['s'],
+      slices: {
+        s: {
+          spec: { intent: 'DISK_SLICE_INTENT' },
+          rounds: [{
+            round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: true, fence_ok: true,
+            attempt_states: { a1: 'started' },
+            turn: { ok: true, exit_code: 0, session_id: 'hist-sess', turn_id: 'hist-turn',
+              metrics: { started_attempt_ids: ['a1'], input_tokens: 12, output_tokens: 4 } },
+            verify: { ok: true, exec_ms: 8, output_tail: 'HIST_VERIFY_OK' },
+          }],
+        },
+      },
+    });
+    const date = ts.slice(0, 10);
+    const makeRollout = (sid, tid, msg) => save(
+      join(dir, 'codex-home/sessions', ...date.split('-'), `rollout-${date}T12-00-00-${sid}.jsonl`), [
+        { timestamp: ts, type: 'session_meta', payload: { id: sid, cwd: repo, source: 'cli' } },
+        { timestamp: ts, type: 'event_msg', payload: { type: 'task_started', turn_id: tid } },
+        { timestamp: ts, type: 'event_msg', payload: { type: 'agent_message', turn_id: tid, message: msg } },
+        { timestamp: ts, type: 'event_msg', payload: { type: 'task_complete', turn_id: tid, last_agent_message: msg } },
+      ].map(r => JSON.stringify(r)).join('\n'));
+    makeRollout('hist-sess', 'hist-turn', 'HISTORICAL_WORKER_MESSAGE');
+    makeRollout('live-sess', 'live-turn', 'LIVE_UNPERSISTED_MESSAGE');
+    save(journal, JSON.stringify({
+      event_id: 'evt-reg', ts, component: 'bbx_cli', action: 'repo_register',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE', local_only: { repo, workspace: repo },
+    }));
+
+    const poolRoot = '/tmp/bbx-runner-observer-' + process.pid;
+    const endpoint = join(poolRoot, 'pool.sock');
+    const { lstat, realpath } = fs;
+    t.mock.method(fs, 'lstat', async path => {
+      const stat = await lstat(path === poolRoot ? dir : path === endpoint ? join(dir, 'pool.sock') : path);
+      if (path === endpoint) stat.isSocket = () => true;
+      return stat;
+    });
+    t.mock.method(fs, 'realpath', async path => path === poolRoot || path === endpoint
+      ? (process.platform === 'darwin' ? '/private' : '') + path : realpath(path));
+    save(join(dir, 'pool.sock'), '');
+    save(join(dir, 'pool-observer.json'), { socket_path: endpoint, token: 'observer' });
+    let poolHealthy = true;
+    t.mock.method(net, 'createConnection', () => new Duplex({
+      read() {},
+      write(_data, _enc, done) {
+        if (!poolHealthy) {
+          done();
+          this.destroy(new QueryError('QUERY_TIMEOUT'));
+          return;
+        }
+        this.push(JSON.stringify({
+          running: true, max_active_turns: 16, max_active_worker_turns: 12,
+          active_worker_turns: 0, active_read_turns: 1, queued_worker_turns: 0, queued_read_turns: 0,
+          live_turns: [{
+            session_id: 'live-sess', turn_id: 'live-turn', role: 'exec', repo, workspace: repo,
+            repo_name: 'repo', started_at: ts,
+          }],
+        }) + '\n');
+        this.push(null);
+        done();
+      },
+    }));
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+
+    // While healthy, live turn is granted
+    const liveBefore = await readDetail(repo, 'codex:live-sess/live-turn');
+    assert.ok(liveBefore.steps.some(s => s.summary === 'LIVE_UNPERSISTED_MESSAGE'));
+
+    // Flip pool to QUERY_TIMEOUT before starting server (simulating first panel open during pool hang)
+    poolHealthy = false;
+    await assert.rejects(readPool(), new QueryError('QUERY_TIMEOUT'));
+
+    const ticks = new Map();
+    t.mock.method(globalThis, 'setInterval', (tick, interval) => {
+      ticks.set(interval, tick);
+      return interval;
+    });
+    t.mock.method(Server.prototype, 'listen', function (_port, _host, ready) {
+      ready();
+      return this;
+    });
+    const server = startObserver();
+    t.after(() => server.emit('close'));
+    function request(url) {
+      const res = Object.assign(new EventEmitter(), {
+        body: '', code: 200, setHeader(name, value) { this[name] = value; },
+        writeHead(code) { this.code = code; return this; },
+        write(text) { this.body += text; this.emit('message'); },
+        end(text = '') { this.body += text; this.emit('end'); },
+      });
+      server.emit('request', { method: 'GET', url, socket: { localPort: 5000 },
+        headers: { host: '127.0.0.1:5000' } }, res);
+      return res;
+    }
+
+    const stream = request('/api/stream');
+    while (!stream.body.includes('event: repos') || !stream.body.includes('event: pool')) await once(stream, 'message');
+    assert.match(stream.body, /event: pool\ndata: \{"error":"QUERY_TIMEOUT"\}/);
+    const reposLine = stream.body.split('\n').find(line => line.startsWith('data: {"repos":'));
+    assert.ok(reposLine);
+    const reposPayload = JSON.parse(reposLine.slice(6));
+    assert.equal(reposPayload.repos.length, 1);
+    assert.equal(reposPayload.repos[0].error, undefined);
+    assert.equal(reposPayload.repos[0].status.branches[0].branch, 'feat/ui');
+    assert.equal(reposPayload.repos[0].status.runs[0].run_id, 'r1');
+
+    // /api/traces succeeds with pool_error and full historical DAG
+    const traceRes = request('/api/traces?repo=' + encodeURIComponent(repo));
+    await once(traceRes, 'end');
+    assert.equal(traceRes.code, 200);
+    const tracePayload = JSON.parse(traceRes.body);
+    assert.equal(tracePayload.pool_error, 'QUERY_TIMEOUT');
+    assert.equal(tracePayload.raw_counts.runs, 1);
+
+    // Historical slice, review and Codex worker turn details all succeed 200 OK
+    const baseDetail = '/api/detail?repo=' + encodeURIComponent(repo) + '&key=';
+    for (const [key, pattern] of [
+      ['slice:r1/s/1', /DISK_SLICE_INTENT/],
+      ['review:current/1', /verdict.*PASS/],
+      ['codex:hist-sess/hist-turn', /HISTORICAL_WORKER_MESSAGE/],
+    ]) {
+      const res = request(baseDetail + key);
+      await once(res, 'end');
+      assert.equal(res.code, 200, key);
+      assert.match(res.body, pattern);
+    }
+
+    // Live-only unpersisted Codex grant is immediately revoked while pool is timing out
+    const revokedRes = request(baseDetail + 'codex:live-sess/live-turn');
+    await once(revokedRes, 'end');
+    assert.equal(revokedRes.code, 502);
+    assert.match(revokedRes.body, /INVALID_DETAIL/);
+  });

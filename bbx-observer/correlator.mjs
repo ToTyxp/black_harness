@@ -1,4 +1,4 @@
-import { CanonicalFact, OrphanFact, QueryError, detailId, identifier, localPath, positiveCount } from './projection.mjs';
+import { CanonicalFact, OrphanFact, QueryError, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
 
 const time = value => Date.parse(value);
 const short = value => value?.replace(/^refs\/heads\//, '');
@@ -13,20 +13,31 @@ const role = p => /^guard:rpc_roles\.(review|exec|consult|worker)(?:\.|$)/.exec(
 const retry = p => p.action === 'tier_retry' || p.reason === 'tier_retry';
 const rejected = p => p?.action === 'budget_rejected' || [p?.reason, p?.anomaly_type, p?.failure_class].some(value =>
   ['SESSION_BUSY', 'POOL_BINDING_MISMATCH', 'BUDGET_REJECTED', 'POOL_UNAVAILABLE', 'PROXY_PREFLIGHT_FAIL'].includes(String(value).toUpperCase()));
-const nonStart = p => p?.turn_started === false || p?.metrics?.turn_started === false ||
-  Boolean(p?.start_unknown || p?.metrics?.start_unknown);
+const explicitNonStart = p => p?.turn_started === false || p?.metrics?.turn_started === false;
+const nonStart = p => explicitNonStart(p) || Boolean(p?.start_unknown || p?.metrics?.start_unknown);
 const hasUsage = p => ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens'].some(k =>
-  positiveCount(p?.[k]) || positiveCount(p?.metrics?.[k]));
+  positiveCount(p?.[k]) || positiveCount(p?.metrics?.[k])) ||
+  ['queue_wait_ms', 'ttft_ms', 'decode_ms'].some(k => (rate(p?.[k]) ?? rate(p?.metrics?.[k]) ?? 0) > 0);
 const hasStartedIds = p => [p?.started_attempt_ids, p?.metrics?.started_attempt_ids].some(ids =>
   Array.isArray(ids) && ids.length > 0);
+const confirmedAttemptStart = p => {
+  if (explicitNonStart(p)) return false;
+  if (!nonStart(p)) return true;
+  const sIds = p?.started_attempt_ids ?? p?.metrics?.started_attempt_ids;
+  const uIds = p?.unknown_attempt_ids ?? p?.metrics?.unknown_attempt_ids ?? [];
+  if (!Array.isArray(sIds) || !sIds.length) return false;
+  return p?.correlation_id
+    ? sIds.includes(p.correlation_id) && !(Array.isArray(uIds) && uIds.includes(p.correlation_id))
+    : (!Array.isArray(uIds) || uIds.length === 0);
+};
 const started = p => !retry(p) && !nonStart(p) && !rejected(p) &&
   (p.action === 'turn_complete' || (p.action === 'turn_failed' && p.turn_started === true));
 const echo = p => p.turn_started === false || (['turn_failed', 'budget_rejected'].includes(p.action) && rejected(p) &&
   !hasStartedIds(p) && !hasUsage(p) && !positiveCount(p.step_count));
 
-// Usage or confirmed post-start budget rejection proves expenditure, without authenticating a rollout locator.
+// Usage or confirmed post-start budget/pool interruption proves expenditure, without authenticating a rollout locator.
 const metered = p => started(p) || (!retry(p) && ['turn_failed', 'budget_rejected'].includes(p.action) &&
-  !nonStart(p) && (hasUsage(p) || (p.action === 'budget_rejected' && hasStartedIds(p))));
+  confirmedAttemptStart(p) && (hasUsage(p) || (p.action === 'budget_rejected' && hasStartedIds(p))));
 
 function append(index, id, row) {
   if (id == null || id === '') return;
@@ -304,13 +315,18 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   const actual = linked.filter(metered);
   const rejectedTurn = Boolean(turn && (rejected(turn) || rejected(metrics) || nonStart(turn)));
   const priorAttemptSet = new Set(priorAttempts);
-  const terminalStartedIds = startedIds.filter(id => !priorAttemptSet.has(id));
+  const unknownIds = new Set([
+    ...(metrics.unknown_attempt_ids ?? []),
+    ...(turn?.unknown_attempt_ids ?? []),
+    ...Object.keys(states).filter(id => states[id] === 'unknown'),
+  ]);
+  const terminalStartedIds = startedIds.filter(id => !priorAttemptSet.has(id) && !unknownIds.has(id));
   const hasAttemptTracking = Boolean(Object.keys(states).length || startedIds.length || priorAttempts.length ||
-    (Array.isArray(prior) && prior.length > 0));
+    unknownIds.size || (Array.isArray(prior) && prior.length > 0));
   const arrayPriorExhausted = Array.isArray(prior) && prior.length > 0 && startedIds.length <= prior.length;
-  const turnMetered = Boolean(turn && !nonStart(turn) && (hasAttemptTracking
+  const turnMetered = Boolean(turn && !explicitNonStart(turn) && (hasAttemptTracking
     ? (!arrayPriorExhausted && terminalStartedIds.length > 0)
-    : hasUsage(turn)));
+    : (!nonStart(turn) && hasUsage(turn))));
   const terminalContext = terminalStartedIds.length > 0 ? Math.max(0, ...terminalStartedIds.map(context)) : nextContext;
   const infer = !deterministic && !!(startedIds.length || actual.length || priorTurns.length || canRecover ||
     (!rejectedTurn && turn && !nonStart(turn) && !hasAttemptTracking && (turn.turn_id || hasUsage(turn))) || turnMetered);

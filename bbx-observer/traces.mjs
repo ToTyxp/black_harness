@@ -822,22 +822,24 @@ function newTranscriptIndex() {
 }
 
 function indexTranscriptLine(index, conv_id, { value: row, error }) {
+  const rejectStep = (step_index, info) => {
+    index.steps.delete(step_index);
+    if (!index.rejected.has(step_index)) index.bytes += Buffer.byteLength(JSON.stringify(info)) + 48;
+    index.rejected.set(step_index, info);
+  };
   if (error) index.valid = false;
   if (row?.type === 'PLANNER_RESPONSE') {
     index.previous = null;
     const step_index = count(row.step_index);
     if (step_index == null || index.steps.has(step_index) || index.rejected.has(step_index)) {
       index.valid = false;
-      if (step_index != null) {
-        index.steps.delete(step_index);
-        index.rejected.set(step_index, { duplicate: true, bbxRepos: [] });
-      }
+      if (step_index != null) rejectStep(step_index, { duplicate: true, bbxRepos: [] });
       return;
     }
     const parsed = tools(row);
     const bbxRepos = parsed ? parsed.bbx.filter(item => Object.hasOwn(item, 'repo')).map(item => item.repo) : [];
     if (!parsed || parsed.unverified) {
-      index.rejected.set(step_index, { malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos });
+      rejectStep(step_index, { malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos });
       return;
     }
     const { items, bbx } = parsed;
@@ -853,18 +855,15 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
         const other = index.calls.get(item.call_id);
         if (index.calls.has(item.call_id)) {
           if (other?.step.bbx_calls) {
-            index.steps.delete(other.step.step_index);
-            index.rejected.set(other.step.step_index, { malformed: true, bbxRepos: other.bbxRepos });
+            rejectStep(other.step.step_index, { malformed: true, bbxRepos: other.bbxRepos });
           }
           if (step.bbx_calls) {
-            index.steps.delete(step_index);
-            index.rejected.set(step_index, { malformed: true, bbxRepos });
+            rejectStep(step_index, { malformed: true, bbxRepos });
           }
           index.calls.set(item.call_id, null);
         } else index.calls.set(item.call_id, binding);
       } else if (step.bbx_calls) {
-        index.steps.delete(step_index);
-        index.rejected.set(step_index, { malformed: true, bbxRepos });
+        rejectStep(step_index, { malformed: true, bbxRepos });
       }
       if (list(row.tool_calls).length === 1 && bbx.length === 1) index.previous = binding;
     }
@@ -876,8 +875,7 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
       const { step, item, bbxRepos } = binding;
       const fields = receipt(row, item.tool_name);
       if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
-        index.steps.delete(step.step_index);
-        index.rejected.set(step.step_index, { malformed: true, bbxRepos });
+        rejectStep(step.step_index, { malformed: true, bbxRepos });
       } else {
         Object.assign(item, fields);
         index.bytes += Buffer.byteLength(JSON.stringify(fields));

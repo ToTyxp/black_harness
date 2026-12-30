@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, symlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, utimesSync } from 'node:fs';
 import { Duplex } from 'node:stream';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
 import { authenticate } from '../lock.mjs';
 import { QueryError, assertTopologicalDag } from '../projection.mjs';
-import { requestStatus, resolveRepository } from '../vault.mjs';
+import { childPath, requestStatus, resolveRepository } from '../vault.mjs';
 import { RETENTION_DAYS, VERIFY_TAIL_MAX_BYTES } from '../config.mjs';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -1800,4 +1800,173 @@ test('supported Python CLI cross-repo status revokes whole-session prose, handof
     assert.doesNotMatch(JSON.stringify(detail),
       /PRIVATE_CROSS_REPO_PROMPT|PRIVATE_STEP_1_PROSE|PRIVATE_FOREIGN_STATUS_PROSE|FOREIGN_STATUS_OUTPUT|PRIVATE_FORGED_DELEGATE_PROSE/);
   }
+});
+
+test('copied repository cannot claim original child worktree AGY prose, while renamed owner preserves attribution', async t => {
+  const f = fixture(t);
+  const { dir, repo, root, journal, save, branch, ts } = f;
+  const commonGit = join(repo, '.git');
+  const commonStat = statSync(commonGit);
+  const wsId = createHash('sha256').update(commonGit).digest('hex').slice(0, 16);
+  const wsRoot = join(dir, '.bbx-worktrees-' + wsId);
+  const childWt = childPath(wsRoot, branch.target_ref);
+  mkdirSync(childWt, { recursive: true });
+  save(join(root, 'workspace_id'), wsId);
+  const bindingPath = join(wsRoot, '.bbx-workspace.json');
+  const bindingRecord = {
+    version: 1, workspace_id: wsId, common_git: commonGit,
+    common_dev: commonStat.dev, common_ino: commonStat.ino,
+  };
+  save(bindingPath, bindingRecord);
+  save(join(root, 'instances/ui.json'), {
+    ...branch,
+    gate_evidence: { instance_id: branch.instance_id, created_at: ts, child_wt: childWt },
+  });
+  save(join(root, 'runs/r1.json'), {
+    run_id: 'r1', instance_id: branch.instance_id, target_ref: branch.target_ref,
+    planned_slices: ['s'], slices: { s: { spec: { intent: 'PRIVATE_SLICE_INTENT' }, rounds: [] } },
+  });
+
+  const coordId = 'c0000000-0000-4000-8000-000000000188';
+  const coordPath = join(dir, `.gemini/antigravity/brain/${coordId}/.system_generated/logs/transcript.jsonl`);
+  save(coordPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'ORIGINAL_COORDINATOR_SECRET_PROSE' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'ORIGINAL_STEP_SECRET_PROSE',
+      tool_calls: [{ id: 'b1', name: 'call_mcp_tool', arguments: JSON.stringify({
+        ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_branch',
+        Arguments: JSON.stringify({ repo, branch: 'feat/ui', gate: 'true', goal: 'g' }) }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'b1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1 }) },
+  ]));
+  // AGY Stop hook runs inside child_wt, recording workspace=childWt, repo=childWt
+  save(journal, jsonl([
+    { event_id: 'evt_child_hook', ts, component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo: childWt, workspace: childWt, conversation_id: coordId, transcript_path: coordPath, raw_diag: '' } },
+    agyResponse(childWt, coordId, 1, ts, 42),
+  ]));
+
+  // Original repo owns childWt and reads full coordinator prose
+  const origSnap = await readTraceSnapshot(repo);
+  assert.equal(origSnap.workspace_conflict, undefined);
+  assert.equal(origSnap.raw_counts.agy_steps, 1);
+  const origDetail = await readDetail(repo, `agy:${coordId}`);
+  assert.match(JSON.stringify(origDetail), /ORIGINAL_COORDINATOR_SECRET_PROSE/);
+
+  // 1. Copy repo in same parent directory (inherits .git/bbx/workspace_id)
+  const copyRepo = join(dir, 'repo-copy');
+  cpSync(repo, copyRepo, { recursive: true });
+  const copySnap = await readTraceSnapshot(copyRepo);
+  assert.equal(copySnap.workspace_conflict, true);
+  assert.equal(copySnap.raw_counts.agy_steps, 0);
+  await assert.rejects(readDetail(copyRepo, `agy:${coordId}`), /INVALID_DETAIL/);
+  await assert.rejects(readDetail(copyRepo, 'slice:r1/s'), /INVALID_DETAIL/);
+
+  // Even if .bbx-workspace.json is temporarily missing while workspace_id belongs to live original repo, copy is still denied
+  unlinkSync(bindingPath);
+  const unboundCopySnap = await readTraceSnapshot(copyRepo);
+  assert.equal(unboundCopySnap.workspace_conflict, true);
+  assert.equal(unboundCopySnap.raw_counts.agy_steps, 0);
+  await assert.rejects(readDetail(copyRepo, `agy:${coordId}`), /INVALID_DETAIL/);
+  save(bindingPath, bindingRecord);
+
+  // 2. Legitimately rename original repo (keeps common .git dev & ino): preserves childWt attribution & prose auth
+  const renamedRepo = join(dir, 'repo-renamed');
+  renameSync(repo, renamedRepo);
+  const renamedSnapBeforeRepair = await readTraceSnapshot(renamedRepo);
+  assert.equal(renamedSnapBeforeRepair.workspace_conflict, undefined);
+  assert.equal(renamedSnapBeforeRepair.raw_counts.agy_steps, 1);
+  const renamedDetail = await readDetail(renamedRepo, `agy:${coordId}`);
+  assert.match(JSON.stringify(renamedDetail), /ORIGINAL_COORDINATOR_SECRET_PROSE/);
+});
+
+test('new-session blocked worker reusing candidate inherits original need_context ranges while completed fresh session stays isolated', async t => {
+  const f = fixture(t);
+  const { repo, root, save, branch } = f;
+  save(join(root, 'instances/ui.json'), branch);
+  rollout(f, 'sess-orig', [
+    ['t-orig-ctx', JSON.stringify({ state: 'need_context', reads: [
+      { path: 'base.txt', start_line: 1, end_line: 10 },
+    ] })],
+    ['t-orig-done', 'exported candidate'],
+  ]);
+  rollout(f, 'sess-blocked', [
+    ['t-blk-ctx', JSON.stringify({ state: 'need_context', reads: [
+      { path: 'src/protected.txt', start_line: 1, end_line: 1 },
+    ] })],
+    ['t-blk-stop', JSON.stringify({ state: 'blocked', summary: 'need upstream clarification' })],
+    ['t-blk-final', 'completed continuation after blocked reuse'],
+  ]);
+  rollout(f, 'sess-isolated', [
+    ['t-iso-done', 'independently completed new session'],
+  ]);
+  save(join(root, 'runs/blocked-reuse.json'), {
+    run_id: 'blocked-reuse', instance_id: branch.instance_id, planned_slices: ['one'],
+    slices: {
+      one: {
+        generation: 4,
+        rounds: [
+          {
+            round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: true, fence_ok: true,
+            session_id: null, worker_state: 'completed', pinned_oid: '1'.repeat(40), candidate_round_id: 'r1',
+            dynamic_read_pins: [{ path: 'base.txt', blob_oid: 'a'.repeat(40) }],
+            attempt_states: { a1: 'started' }, context_attempt_states: { 'a1:ctx1': 'started' },
+            prior_turn_ids: { a1: 't-orig-ctx' },
+            turn: { session_id: 'sess-orig', turn_id: 't-orig-done', worker_state: 'completed', exit_code: 0 },
+            verify: { ok: true, exec_ms: 5 },
+          },
+          {
+            round_id: 'r2', generation: 2, dispatch_kind: 'worker', state: 'finished', ok: false, fence_ok: true,
+            session_id: null, worker_state: 'blocked', pinned_oid: '1'.repeat(40), candidate_round_id: 'r1',
+            dynamic_read_pins: [
+              { path: 'base.txt', blob_oid: 'a'.repeat(40) },
+              { path: 'src/protected.txt', blob_oid: 'b'.repeat(40) },
+            ],
+            attempt_states: { a2: 'started' }, context_attempt_states: { 'a2:ctx1': 'started' },
+            prior_turn_ids: { a2: 't-blk-ctx' },
+            turn: { session_id: 'sess-blocked', turn_id: 't-blk-stop', worker_state: 'blocked', exit_code: 0 },
+          },
+          {
+            round_id: 'r3', generation: 3, dispatch_kind: 'worker', state: 'finished', ok: true, fence_ok: true,
+            session_id: 'sess-blocked', worker_state: 'completed', pinned_oid: '3'.repeat(40), candidate_round_id: 'r3',
+            dynamic_read_pins: [
+              { path: 'base.txt', blob_oid: 'a'.repeat(40) },
+              { path: 'src/protected.txt', blob_oid: 'b'.repeat(40) },
+            ],
+            attempt_states: { a3: 'started' },
+            turn: { session_id: 'sess-blocked', turn_id: 't-blk-final', worker_state: 'completed', exit_code: 0 },
+            verify: { ok: true, exec_ms: 6 },
+          },
+          {
+            round_id: 'r4', generation: 4, dispatch_kind: 'worker', state: 'finished', ok: true, fence_ok: true,
+            session_id: null, worker_state: 'completed', pinned_oid: '4'.repeat(40), candidate_round_id: 'r4',
+            dynamic_read_pins: [{ path: 'base.txt', blob_oid: 'a'.repeat(40) }],
+            attempt_states: { a4: 'started' },
+            turn: { session_id: 'sess-isolated', turn_id: 't-iso-done', worker_state: 'completed', exit_code: 0 },
+            verify: { ok: true, exec_ms: 4 },
+          },
+        ],
+      },
+    },
+  });
+
+  // Positive 1: r2 (new session returning blocked & reusing candidate r1) retains both r1 and r2 need_context ranges
+  const blockedDetail = await readDetail(repo, 'slice:blocked-reuse/one/2');
+  assert.deepEqual(blockedDetail.reads, [
+    { path: 'base.txt', start_line: 1, end_line: 10 },
+    { path: 'src/protected.txt', start_line: 1, end_line: 1 },
+  ]);
+  assert.equal(blockedDetail.ranges_unavailable, false);
+
+  // Positive 2: r3 (same-session continuation of r2) also retains both inherited ranges
+  const continuedDetail = await readDetail(repo, 'slice:blocked-reuse/one/3');
+  assert.deepEqual(continuedDetail.reads, [
+    { path: 'base.txt', start_line: 1, end_line: 10 },
+    { path: 'src/protected.txt', start_line: 1, end_line: 1 },
+  ]);
+
+  // Negative counterexample: r4 (independently completed new session pinning base.txt initially) inherits nothing
+  const isolatedDetail = await readDetail(repo, 'slice:blocked-reuse/one/4');
+  assert.deepEqual(isolatedDetail.reads, []);
+  assert.equal(isolatedDetail.ranges_unavailable, true);
 });

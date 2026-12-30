@@ -1,8 +1,8 @@
 import { basename, join } from 'node:path';
 import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
   DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
-import { CanonicalFact, QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount, rate,
-  signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
+import { CanonicalFact, QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount,
+  publicError, rate, signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
   projectObserverStatus } from './projection.mjs';
 import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, isOid, names, probePid,
   decode, publishedHeads, read, readAncestors, readPool, resolveRepository, roots, systemPath,
@@ -13,7 +13,7 @@ import { joinVerification, reduceTraceGraphs } from './reducer.mjs';
 import { createTraceCaches, headerAt, indexCodexRolloutFiles, ingestAgySteps, reviewDetail,
   sliceAgyTrajectory, sliceCodexTrajectory } from './traces.mjs';
 
-export { publicError } from './projection.mjs';
+export { publicError };
 export { readPool };
 
 export function createReaderCaches() {
@@ -244,6 +244,21 @@ function accounted(traces, occ, local) {
   return counts;
 }
 
+async function readPoolOverlay(options = {}) {
+  if (options.pool) {
+    if (options.pool.error) {
+      return { pool: { running: false, live_turns: [] }, poolError: options.pool.error };
+    }
+    return { pool: options.pool, poolError: options.pool_error ?? null };
+  }
+  try {
+    return { pool: await readPool(), poolError: options.pool_error ?? null };
+  } catch (error) {
+    if (!(error instanceof QueryError) && !optionalSource(error)) throw error;
+    return { pool: { running: false, live_turns: [] }, poolError: publicError(error) };
+  }
+}
+
 async function build(repo, now, options = {}) {
   if (options.cold && !options.caches) shared = createReaderCaches();
   const cache = options.caches ?? shared;
@@ -260,18 +275,26 @@ async function build(repo, now, options = {}) {
   mark('ledger');
   const occ = await ingestOcc(checkout, cache.occ);
   const paths = await checkoutPaths(checkout, repo, ledger.facts);
-  const workspaces = await workspaceRoots(checkout, paths);
+  const { authenticated: authWorkspaces, display: workspaces, relocatedFrom, conflict: workspaceConflict } =
+    await workspaceRoots(checkout, paths);
   const checkouts = [...paths].sort();
-  for (const f of occ.facts) {
-    if (!['occ_instance', 'occ_merge'].includes(f.kind)) continue;
-    for (const workspace of workspaces) paths.add(childPath(workspace, f.payload.target_ref));
+  if (!workspaceConflict) {
+    for (const oldPrimary of relocatedFrom) {
+      paths.add(oldPrimary);
+      if (process.platform === 'darwin') paths.add(oldPrimary.replace(/^\/private\/(tmp|var)\//, '/$1/'));
+    }
+    for (const f of occ.facts) {
+      if (!['occ_instance', 'occ_merge'].includes(f.kind)) continue;
+      for (const workspace of authWorkspaces) paths.add(childPath(workspace, f.payload.target_ref));
+    }
   }
   const pathHashes = new Set([...paths].flatMap(p => [hash(p), hash(systemPath(p))]));
   const hashedDelegations = (ledger.unassigned ?? []).filter(f => f.kind === 'ledger_occ_op' &&
     typeof f.payload.workspace_hash === 'string');
-  const hashedLocal = hashedDelegations.filter(f => pathHashes.has(f.payload.workspace_hash))
+  const hashedLocal = workspaceConflict ? [] : hashedDelegations.filter(f => pathHashes.has(f.payload.workspace_hash))
     .map(f => CanonicalFact({ ...f, repo: checkout.primary, payload: { ...f.payload, workspace: checkout.primary } }));
-  const hashedForeign = hashedDelegations.filter(f => !pathHashes.has(f.payload.workspace_hash));
+  const hashedForeign = workspaceConflict ? hashedDelegations
+    : hashedDelegations.filter(f => !pathHashes.has(f.payload.workspace_hash));
   const local = [...ledger.facts.filter(f => paths.has(f.repo)), ...hashedLocal];
   const corrupt = { ...occ.corrupt, ...ledger.corrupt, agy: 0 };
   mark('occ');
@@ -280,11 +303,15 @@ async function build(repo, now, options = {}) {
   occ.leases = occ.leases.map(lease => projectedLease(lease));
   const { facts: rollouts, files: rolloutFiles } = await indexCodexRolloutFiles(cache);
   mark('rollouts');
-  const agy = await agySources(input, rollouts, paths, cache, corrupt);
+  const agy = workspaceConflict ? [] : await agySources(input, rollouts, paths, cache, corrupt);
   mark('agy');
-  const pool = options.pool ?? await readPool();
+  const { pool, poolError } = await readPoolOverlay(options);
   const linked = correlateFacts({ ...input, facts: [...input.facts, ...agy, ...rollouts],
-    live_turns: pool.running ? pool.live_turns : [] });
+    live_turns: !workspaceConflict && pool.running ? pool.live_turns : [] });
+  if (workspaceConflict) {
+    linked.grants.codex.clear();
+    linked.grants.agy.clear();
+  }
   mark('correlate');
   const represented = [...linked.runs.values()].filter(run => run.corrupt).length;
   const ancestors = options.ancestors ?? await reviewAncestors(checkout.common, linked, cache.ancestry);
@@ -294,10 +321,13 @@ async function build(repo, now, options = {}) {
   const alerts = { active: traces.flatMap(g => g.alerts.active), closed: traces.flatMap(g => g.alerts.closed) };
   const raw_counts = { ...occ.rawCounts, ...ledgerCounts(local) };
   const snapshot = { traces, alerts, raw_counts, accounted_counts: accounted(traces, occ, local),
-    orphan_facts: linked.orphan_facts, corrupt, timing_ms };
+    orphan_facts: linked.orphan_facts, corrupt, timing_ms,
+    ...(poolError ? { pool_error: poolError } : {}),
+    ...(workspaceConflict ? { workspace_conflict: true } : {}) };
   mark('reduce');
   timing_ms.total = last - start;
-  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy, checkout, rollouts, rolloutFiles };
+  return { snapshot, linked, occ, local, checkouts, workspaces, workspaceConflict, poolError,
+    cache, agy, checkout, rollouts, rolloutFiles };
 }
 
 // Keep source evidence local to the verifier. It is never part of the HTTP snapshot.
@@ -639,8 +669,8 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
   }) };
 }
 
-export async function readStatus(repo, now = Date.now(), journal) {
-  const state = await build(repo, now, { journal });
+export async function readStatus(repo, now = Date.now(), journal, options = {}) {
+  const state = await build(repo, now, { ...options, ...(journal ? { journal } : {}) });
   const heads = state.checkout.root ? await publishedHeads(state.checkout.common) : null;
   return statusView(state, heads);
 }
@@ -723,43 +753,61 @@ function detailReadPins(pins, { allowMultiVersion = false } = {}) {
 
 function inheritedAncestors(run, item, slice_id, part) {
   const earlier = run.rounds.filter(p => p.slice_id === slice_id && p.round < part.round);
-  const chain = [], seen = new Set([part]), excluded = new Set();
+  const byRound = new Map(), queue = [{ part, excluded: new Set() }];
   const isReplay = p => Boolean(p?.row && (p.row.dispatch_kind === 'replay_tree' || p.row.replay_tree));
   const isWorker = p => Boolean(p?.row && !isReplay(p) && (p.row.dispatch_kind === 'worker' ||
     (!['reverify', 'edits', 'inline_edits'].includes(p.row.dispatch_kind) && !p.row.spec?.edits?.length)));
   const isCandidate = p => isWorker(p) || isReplay(p);
   const roundSession = p => p?.row?.turn?.session_id || p?.row?.session_id ||
     p?.subturns?.find(s => s.session_id)?.session_id || null;
-  const pushAncestor = node => {
-    if (!node || seen.has(node)) return false;
-    seen.add(node);
-    chain.push({ part: node, excluded: new Set(excluded) });
-    return true;
+  const enqueueAncestor = (node, excludedSet) => {
+    if (!node || node === part) return;
+    const prevEntry = byRound.get(node.round);
+    if (prevEntry) {
+      let widened = false;
+      for (const path of prevEntry.excluded) {
+        if (!excludedSet.has(path)) {
+          prevEntry.excluded.delete(path);
+          widened = true;
+        }
+      }
+      if (widened) queue.push({ part: node, excluded: new Set(prevEntry.excluded) });
+      return;
+    }
+    const copy = new Set(excludedSet);
+    byRound.set(node.round, { part: node, excluded: copy });
+    queue.push({ part: node, excluded: new Set(copy) });
   };
   const rebases = [...(Array.isArray(item?.rebases) ? item.rebases : []), item?.pending_f3_rebase]
     .filter(r => r && typeof r === 'object');
-  let cursor = part;
-  while (cursor?.row) {
-    const row = cursor.row;
+  while (queue.length) {
+    const { part: cursor, excluded: baseExcluded } = queue.shift();
+    const row = cursor?.row;
+    if (!row) continue;
     const before = earlier.filter(p => p.round < cursor.round);
+    const nextExcluded = new Set(baseExcluded);
     for (const conflict of Array.isArray(row.rebase_conflicts) ? row.rebase_conflicts : []) {
-      if (typeof conflict?.path === 'string') excluded.add(conflict.path);
+      if (typeof conflict?.path === 'string') nextExcluded.add(conflict.path);
     }
-    let next = null;
-    if (row.dispatch_kind === 'reverify') {
+    const blockedState = row.worker_state === 'blocked' || row.turn?.worker_state === 'blocked';
+    const reusedCandidate = row.dispatch_kind === 'reverify' ||
+      Boolean(row.candidate_round_id && row.round_id && row.candidate_round_id !== row.round_id) ||
+      Boolean(blockedState && row.pinned_oid);
+    if (reusedCandidate) {
       const pin = row.pinned_oid, base = row.base_sha, cid = row.candidate_round_id;
       const source = before.findLast(p => isCandidate(p) && p.row?.fence_ok !== false &&
         (!pin || p.row?.pinned_oid === pin) && (!base || !p.row?.base_sha || p.row.base_sha === base) &&
         (!cid || !p.row?.candidate_round_id || p.row.candidate_round_id === cid));
       const exporter = cid ? before.find(p => p.row?.round_id === cid && isCandidate(p) &&
         (!pin || p.row?.pinned_oid === pin) && (!base || !p.row?.base_sha || p.row.base_sha === base)) : null;
-      next = source ?? exporter;
-      pushAncestor(next);
-      if (exporter && exporter !== next) pushAncestor(exporter);
-    } else if (typeof row.session_id === 'string' && row.session_id.length > 0) {
-      next = before.findLast(p => isWorker(p) && roundSession(p) === row.session_id);
-      pushAncestor(next);
-    } else if (isReplay(cursor) || row.conflict_tree ||
+      enqueueAncestor(source ?? exporter, baseExcluded);
+      if (exporter && exporter !== source) enqueueAncestor(exporter, baseExcluded);
+    }
+    if (row.dispatch_kind !== 'reverify' && typeof row.session_id === 'string' && row.session_id.length > 0) {
+      const prev = before.findLast(p => isWorker(p) && roundSession(p) === row.session_id);
+      enqueueAncestor(prev, nextExcluded);
+    }
+    if (isReplay(cursor) || row.conflict_tree ||
         (Array.isArray(row.rebase_conflicts) && row.rebase_conflicts.length > 0)) {
       const rb = rebases.findLast(r => (!row.base_sha || r.target_tip === row.base_sha) &&
         (row.generation == null || r.generation == null || r.generation <= row.generation));
@@ -769,15 +817,12 @@ function inheritedAncestors(run, item, slice_id, part) {
           (!rb.old_base_sha || !p.row?.base_sha || p.row.base_sha === rb.old_base_sha));
         const cid = source?.row?.candidate_round_id;
         const exporter = cid ? before.find(p => p.row?.round_id === cid && isCandidate(p)) : null;
-        next = source ?? exporter;
-        pushAncestor(next);
-        if (exporter && exporter !== next) pushAncestor(exporter);
+        enqueueAncestor(source ?? exporter, nextExcluded);
+        if (exporter && exporter !== source) enqueueAncestor(exporter, nextExcluded);
       }
     }
-    if (!next || next.round >= cursor.round) break;
-    cursor = next;
   }
-  return chain;
+  return [...byRound.values()].sort((a, b) => b.part.round - a.part.round);
 }
 
 async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, requested) {
@@ -875,7 +920,7 @@ async function transcriptVersion(id) {
   return [dev, ino, size, mtimeMs, ctimeMs].join(':');
 }
 
-export async function readDetail(repo, key) {
+export async function readDetail(repo, key, options = {}) {
   if (!validDetail(key)) throw invalid();
   const [kind, body] = key.split(':');
   const [id, second, third] = body.split('/');
@@ -883,7 +928,8 @@ export async function readDetail(repo, key) {
     if (optionalSource(error)) throw invalid();
     throw error;
   }) : null;
-  const state = await build(repo, Date.now());
+  const state = await build(repo, Date.now(), options);
+  if (state.workspaceConflict) throw invalid();
   const { linked, cache } = state;
   if (kind === 'slice') return sliceDetail(state, id, second, third);
   if (kind === 'review') {
