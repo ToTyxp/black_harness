@@ -1,7 +1,7 @@
 import { deepStrictEqual } from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { ACTIVE_WINDOW_HOURS } from './config.mjs';
-import { createReaderCaches, readJournal, readPool, readRepos, readStatus,
+import { createReaderCaches, probeRepoActivity, readJournal, readPool, readRepos,
   readTraceReplay, readTraceSnapshot, turnRepository } from './reader.mjs';
 import { assertTopologicalDag, count, FlowNode, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
 
@@ -690,37 +690,25 @@ async function selectDefaultActiveRepos(now, pool) {
   const journal = await readJournal(now);
   const refs = await readRepos(now, journal);
   if (!refs.length) return [];
-  const snapshots = await Promise.all(refs.map(async ref => {
+  const hasLiveTurns = Boolean(pool?.running && (pool.live_turns ?? []).length > 0);
+  const localFacts = journal.facts.filter(f => typeof f.repo === 'string');
+  const probed = await Promise.all(refs.map(async ref => {
+    const isRecent = recent(ref.updated_at);
+    if (isRecent && !hasLiveTurns) return { ref, active: true, status: null };
     try {
-      const status = await readStatus(ref.repo, now, journal, { pool });
-      return { ref, status, broken: false };
+      const info = await probeRepoActivity(ref.repo, localFacts, activeCutoff);
+      return { ref, active: isRecent || info.active, status: info.status };
     } catch (error) {
       if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) {
         throw error;
       }
-      return { ref, status: null, broken: error?.code !== 'ENOENT' };
+      return { ref, active: isRecent || error?.code !== 'ENOENT', status: null };
     }
   }));
-  const liveRepos = new Set(pool?.running
-    ? (pool.live_turns ?? []).map(turn => turnRepository(snapshots, turn)).filter(Boolean)
+  const liveRepos = new Set(hasLiveTurns
+    ? pool.live_turns.map(turn => turnRepository(probed, turn)).filter(Boolean)
     : []);
-  return snapshots.filter(({ ref, status, broken }) => {
-    if (broken || recent(ref.updated_at) || liveRepos.has(ref.repo)) return true;
-    if (!status) return false;
-    if (status.leases?.length > 0) return true;
-    if ([status.corrupt_runs, status.corrupt_branches, status.corrupt_merges, status.corrupt_delegations]
-      .some(c => c > 0)) return true;
-    if (status.delegations?.some(d => d.state === 'ACTIVE' || d.open_child_leases > 0 || d.unknown_child_leases > 0)) {
-      return true;
-    }
-    if (status.runs?.some(r => recent(r.updated_at))) return true;
-    if (status.merges?.some(m => recent(m.merged_at))) return true;
-    if (status.branches?.some(b => recent(b.created_at) || recent(b.merged_at) ||
-        (b.reviews ?? []).some(rv => recent(rv.started_at) || recent(rv.ended_at)))) {
-      return true;
-    }
-    return false;
-  }).map(({ ref }) => ref.repo);
+  return probed.filter(item => item.active || liveRepos.has(item.ref.repo)).map(item => item.ref.repo);
 }
 
 export async function verify(path, now = Date.now(), options = {}) {

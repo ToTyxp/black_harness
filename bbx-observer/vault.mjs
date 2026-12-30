@@ -641,8 +641,8 @@ function realpathWithMemo(target, memo) {
     pending = realpath(target).then(
       resolved => ({ ok: true, path: resolved }),
       error => {
-        if (['ENOENT', 'ENOTDIR'].includes(error?.code)) return { ok: false, missing: true };
-        if (['EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) return { ok: false, denied: true };
+        if (['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(error?.code)) return { ok: false, missing: true };
+        if (['EACCES', 'EPERM', 'ELOOP', 'EINVAL'].includes(error?.code)) return { ok: false, denied: true };
         throw error;
       },
     );
@@ -657,7 +657,7 @@ function lstatInfoWithMemo(target, memo) {
   if (!pending) {
     pending = lstat(target).then(
       info => ({ ok: true, info }),
-      error => ({ ok: false, missing: ['ENOENT', 'ENOTDIR'].includes(error?.code) }),
+      error => ({ ok: false, missing: ['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(error?.code) }),
     );
     memo.set(key, pending);
   }
@@ -676,7 +676,7 @@ function repoCommonWithMemo(dir, memo) {
     pending = resolveRepository(dir).then(
       ({ common }) => ({ ok: true, common }),
       error => {
-        if (error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) {
+        if (error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG'].includes(error?.code)) {
           return { ok: false };
         }
         throw error;

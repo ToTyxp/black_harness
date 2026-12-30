@@ -2023,7 +2023,10 @@ function inspectShellSegments(line) {
     unverified = true;
     for (const arg of args) {
       collectEmbeddedPaths(arg.value, seg.readOps);
-      if (!arg.value.startsWith('-') && arg.literal && !arg.hasGlob) addOperand(arg, false);
+      if (!arg.value.startsWith('-') && arg.literal && !arg.hasGlob &&
+          (isPathLikeArg(arg.value) || (arg.value.length <= 255 && !/[\s{}]/.test(arg.value)))) {
+        addOperand(arg, false);
+      }
     }
     segments.push(seg);
   }

@@ -83,8 +83,67 @@ export async function readRepos(now = Date.now(), journal) {
   return [...refs.values()].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
 }
 
+// Fast OCC-only activity probe for default --verify selection (skips rollouts, AGY transcripts and Git object walks).
+export async function probeRepoActivity(repo, journalFacts = [], activeCutoff = 0) {
+  const recent = ts => Number.isFinite(Date.parse(ts)) && Date.parse(ts) >= activeCutoff;
+  const checkout = await resolveRepository(repo);
+  const paths = await checkoutPaths(checkout, repo, journalFacts);
+  const checkout_paths = [...paths].sort();
+  if (checkout.root === null) {
+    return { active: false, status: { checkout_paths, branches: [], leases: [] } };
+  }
+  const { display: workspaces } = await workspaceRoots(checkout, paths);
+  const occ = await ingestOcc(checkout, shared.occ);
+  const leases = [];
+  for (const lease of occ.leases) {
+    const projected = projectedLease(lease);
+    if (openLease(projected)) leases.push(projected);
+  }
+  const branches = [];
+  let active = Object.values(occ.corrupt).some(c => c > 0) || leases.length > 0;
+  for (const fact of occ.facts) {
+    const p = fact.payload;
+    if (recent(fact.ts)) active = true;
+    if (fact.kind === 'occ_instance' || fact.kind === 'occ_merge') {
+      const history = fact.kind === 'occ_merge' ? p.history : null;
+      const cw = p.gate_evidence?.child_wt ?? history?.child_wt ?? childPath(workspaces[0], p.target_ref);
+      if (cw) branches.push({ child_wt: cw });
+      const reviewTimes = p.gate_evidence?.review_times ?? {};
+      for (const rv of history?.reviews ?? p.reviews ?? []) {
+        const timed = reviewTimes[rv.out_path];
+        if (recent(rv.started_at) || recent(rv.ended_at) || recent(timed?.started_at) || recent(timed?.ended_at)) {
+          active = true;
+        }
+      }
+    } else if (fact.kind === 'occ_delegation') {
+      if (p.state === 'ACTIVE' || p.open_child_leases > 0 || p.unknown_child_leases > 0 || recent(p.updated_at)) {
+        active = true;
+      }
+    } else if (fact.kind === 'occ_run') {
+      const pending = p.pending_f3_landing;
+      const anchor = !p.pending_landing && pending?.mode === 'absorb_group' ? pending.anchor_lease : null;
+      for (const [sid, item] of Object.entries(p.slices ?? {})) {
+        if (!item?.lease) continue;
+        const projected = projectedLease(item.lease, anchor, sid, p.run_id);
+        if (openLease(projected)) {
+          leases.push(projected);
+          active = true;
+        }
+      }
+      for (const pubLease of p.publication_leases ?? []) {
+        const projected = projectedLease(pubLease);
+        if (openLease(projected)) {
+          leases.push(projected);
+          active = true;
+        }
+      }
+    }
+  }
+  return { active, status: { checkout_paths, branches, leases } };
+}
+
 function optionalSource(error) {
-  return error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error.code);
+  return error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG'].includes(error.code);
 }
 
 // A conversation pointer permits inspection. Only independent evidence identifies a tool result.
