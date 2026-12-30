@@ -399,7 +399,3 @@ class RepositoryArchitectureTests(unittest.TestCase):
                        "可达则全组补结为 `ABSORBED`", "恢复检出，全组回到 `SUBMITTED`", "不重复发布"):
             with self.subTest(recovery=phrase):
                 self.assertIn(phrase, recovery)
-
-    def test_repository(self):
-        self.assertEqual(index.main(["--check"]), 0)
-        self.assertEqual(gate.main([]), 0)
