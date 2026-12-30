@@ -240,6 +240,8 @@ class WorktreeOccExam(OccTestBase):
         self.assertEqual(_snapshots.diff_summary(self.repo, self.base, self.base),
                          {"changed_files": [], "diff_stat": ""})
 
+
+class WorktreeOccExecutionExam(OccTestBase):
     def test_failed_verification_returns_evidence_before_explicit_continuation(self):
         calls = []
 
