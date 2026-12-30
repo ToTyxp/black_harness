@@ -8,14 +8,16 @@ import signal
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+import unittest
 from unittest.mock import patch
 
-from boxes.codex_runner import _stops
+from boxes.codex_runner import CodexRunner, _stops
 from boxes.codex_runner._app_hold import publish, released
 from boxes.codex_runner.runner import _StartReport, _TURN_CONTROL_TIMEOUT_SEC, _CANCEL_RECEIPT_TIMEOUT_SEC
 from boxes.codex_runner._defaults import CONTROL_TIMEOUT
 from contracts.policies.model_policy import DETACH_TIMEOUT_SEC
-from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, PoolBinding, TurnRequest
 from tests.contracts._codex_runner_test_base import InProcessAppServer, LiveRunnerTestBase, thread_response
 
 
@@ -91,58 +93,6 @@ class StopTests(LiveRunnerTestBase):
         self.assertEqual((proof.confirmed, proof.reason), (True, "stopped"))
         self.assertTrue(proof.turn_id.startswith("pending-"))
 
-    def test_unstarted_recovery_does_not_replace_conflicting_evidence(self):
-        identity = AttemptIdentity("req", "attempt", "lease", 1)
-        binding = PoolBinding("pool", "thread", "real", "lease", 1)
-        _stops.record_start(self.config, "req", "attempt", binding, os.getpid())
-        with self.assertRaises(OSError):
-            _stops.record_detaching_unstarted(self.config, identity, "pool", os.getpid())
-        with self.assertRaises(OSError):
-            _stops.record_unstarted(self.config, identity, "pool")
-        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
-        _stops.record_stop(self.config, "req", "attempt", binding)
-        with self.assertRaises(OSError):
-            _stops.record_unstarted(self.config, identity, "pool")
-        proof = self.runner.recorded_stop("req", "attempt", "lease", 1, "pool", "thread", "real")
-        self.assertEqual((proof.confirmed, proof.reason), (True, "stopped"))
-
-    def test_detaching_unstarted_requires_exact_evidence_and_original_pool_release(self):
-        identity = AttemptIdentity("req", "attempt", "lease", 1)
-        binding = PoolBinding("pool", lease_id="lease", generation=1)
-        _stops.record_detaching_unstarted(self.config, identity, "pool", 123)
-        path, = (self.config / "turn-starts").glob("*.json")
-        original = json.loads(path.read_bytes())
-
-        def proof(expected=binding, released=True):
-            return _stops.read_stop(self.config, "req", "attempt", expected,
-                                    lambda pool: released and pool == "pool")
-
-        self.assertTrue(_stops.has_record(self.config, identity))
-        self.assertFalse(self.runner.fence_offline_unstarted(identity).confirmed)
-        for alive in (os.getpid(), 123):
-            with patch.object(_stops, "_exited", side_effect=lambda pid: pid != alive):
-                self.assertFalse(proof().confirmed)
-        with patch.object(_stops, "_exited", return_value=True):
-            self.assertFalse(proof(released=False).confirmed)
-            self.assertTrue(proof().proves_unstarted(identity))
-            for bad in (replace(binding, pool_instance_id="other"), replace(binding, thread_id="prior"),
-                        replace(binding, turn_id="real")):
-                self.assertFalse(proof(bad).confirmed)
-            for key, value in (("request_id", "other"), ("attempt_id", "other"), ("lease_id", "other"),
-                               ("generation", True), ("pool_instance_id", "other"), ("not_started", 1),
-                               ("pool_pid", False), ("app_pid", 0), ("turn_id", "pending-1"), ("thread_id", None)):
-                path.write_text(json.dumps({**original, key: value}))
-                self.assertFalse(proof().confirmed, key)
-            path.write_text(json.dumps(original))
-            self.assertFalse(_stops.covered_starts(self.config, apply=True))
-            self.assertTrue(path.exists())
-        _stops.record_unstarted(self.config, identity, "pool")
-        self.assertTrue(proof(released=False).proves_unstarted(identity))
-        stop, = (self.config / "turn-stops").glob("*.json")
-        stop.write_bytes(b"{}")
-        with patch.object(_stops, "_exited", return_value=True):
-            self.assertFalse(proof().confirmed)
-
     def test_failed_provisional_write_withholds_pool_binding_until_settlement(self):
         send = InProcessAppServer.send
         write = _stops.write_private
@@ -215,6 +165,66 @@ class StopTests(LiveRunnerTestBase):
                                               result.session_id, start["turnId"])
             self.assertTrue(proof.confirmed)
         self.assertEqual(self.runner.run_turn(request, request_id="request").reason, "lease_busy")
+
+
+class OfflineStopTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.config = root / "runtime"
+        self.runner = CodexRunner(config_dir=self.config, turn_tmp_root=root / "turns")
+        self.request = TurnRequest(str(root), str(root), "First turn")
+
+    def test_unstarted_recovery_does_not_replace_conflicting_evidence(self):
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        binding = PoolBinding("pool", "thread", "real", "lease", 1)
+        _stops.record_start(self.config, "req", "attempt", binding, os.getpid())
+        with self.assertRaises(OSError):
+            _stops.record_detaching_unstarted(self.config, identity, "pool", os.getpid())
+        with self.assertRaises(OSError):
+            _stops.record_unstarted(self.config, identity, "pool")
+        self.assertFalse(list((self.config / "turn-stops").glob("*.json")))
+        _stops.record_stop(self.config, "req", "attempt", binding)
+        with self.assertRaises(OSError):
+            _stops.record_unstarted(self.config, identity, "pool")
+        proof = self.runner.recorded_stop("req", "attempt", "lease", 1, "pool", "thread", "real")
+        self.assertEqual((proof.confirmed, proof.reason), (True, "stopped"))
+
+    def test_detaching_unstarted_requires_exact_evidence_and_original_pool_release(self):
+        identity = AttemptIdentity("req", "attempt", "lease", 1)
+        binding = PoolBinding("pool", lease_id="lease", generation=1)
+        _stops.record_detaching_unstarted(self.config, identity, "pool", 123)
+        path, = (self.config / "turn-starts").glob("*.json")
+        original = json.loads(path.read_bytes())
+
+        def proof(expected=binding, released=True):
+            return _stops.read_stop(self.config, "req", "attempt", expected,
+                                    lambda pool: released and pool == "pool")
+
+        self.assertTrue(_stops.has_record(self.config, identity))
+        self.assertFalse(self.runner.fence_offline_unstarted(identity).confirmed)
+        for alive in (os.getpid(), 123):
+            with patch.object(_stops, "_exited", side_effect=lambda pid: pid != alive):
+                self.assertFalse(proof().confirmed)
+        with patch.object(_stops, "_exited", return_value=True):
+            self.assertFalse(proof(released=False).confirmed)
+            self.assertTrue(proof().proves_unstarted(identity))
+            for bad in (replace(binding, pool_instance_id="other"), replace(binding, thread_id="prior"),
+                        replace(binding, turn_id="real")):
+                self.assertFalse(proof(bad).confirmed)
+            for key, value in (("request_id", "other"), ("attempt_id", "other"), ("lease_id", "other"),
+                               ("generation", True), ("pool_instance_id", "other"), ("not_started", 1),
+                               ("pool_pid", False), ("app_pid", 0), ("turn_id", "pending-1"), ("thread_id", None)):
+                path.write_text(json.dumps({**original, key: value}))
+                self.assertFalse(proof().confirmed, key)
+            path.write_text(json.dumps(original))
+            self.assertFalse(_stops.covered_starts(self.config, apply=True))
+            self.assertTrue(path.exists())
+        _stops.record_unstarted(self.config, identity, "pool")
+        self.assertTrue(proof(released=False).proves_unstarted(identity))
+        stop, = (self.config / "turn-stops").glob("*.json")
+        stop.write_bytes(b"{}")
+        with patch.object(_stops, "_exited", return_value=True):
+            self.assertFalse(proof().confirmed)
 
     def test_double_absence_rereads_stop_after_atomic_handoff(self):
         for attempt in ("a", "a:2"):

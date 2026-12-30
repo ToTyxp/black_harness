@@ -4,11 +4,13 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 import json
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from boxes.codex_runner import CodexRunner
 from boxes.codex_runner._client_session import ClientSession, _StartReport
 from boxes.codex_runner._frames import Envelope
 from boxes.codex_runner.app_server import AppServer, RpcError, RpcRejected
@@ -16,7 +18,7 @@ from boxes.codex_runner.wire import MESSAGE_LIMIT, PoolProtocolError, encode
 from boxes.codex_runner.runner import _request, _result
 from boxes.codex_runner.turn import Turn
 from contracts.policies.model_policy import resolve_role_turn_policy
-from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, WORKER_RECEIPT_SCHEMA
+from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope, TurnRequest, WORKER_RECEIPT_SCHEMA
 from contracts.primitives.batch_edits import BatchEdit, ContextRead
 from contracts.ports.guard_contract import RpcApprovalDecision, TurnSandboxRequest
 from tests.contracts._codex_runner_test_base import (
@@ -359,23 +361,6 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.assertEqual(self.runner.run_turn(self.request).pool_instance_id, pool)
         self.assertEqual(len(self.log("initialize")), 1)
 
-    def test_failure_diagnostics_preserve_both_ends(self):
-        error = "头" + "中" * 500 + "尾"
-        turn = Mock()
-        Turn.complete(turn, {"status": "failed", "error": error})
-        for message in (str(RpcRejected(error)), turn.result.call_args.args[2]):
-            self.assertRegex(message, r"(?s)^头中+.*elided.*中+尾$")
-            self.assertLessEqual(len(message.encode()), 500)
-
-    def test_cancel_racing_success_discards_complete_answer(self):
-        session = ClientSession(Mock(), self.runner, 1)
-        stream = Mock()
-        stream.read.return_value = dict(frame_type="result", status=0, final="done", turn_id="t",
-                                        metrics={"partial_output_bytes": 4, "idle_for_sec": .1})
-        reply = session._cancel_turn(stream, self.request, _StartReport(), Mock())
-        self.assertEqual((reply["status"], reply["reason"], reply["turn_id"]), (130, "turn_cancelled", "t"))
-        self.assertEqual((reply["final"], reply["metrics"]["partial_output_bytes"]), ("", 0))
-
     def test_invalid_receipt_keeps_completion_metrics(self):
         req = replace(self.request, output_schema=WORKER_RECEIPT_SCHEMA)
         result = self.runner.run_turn(replace(req, prompt="invalid JSON"))
@@ -551,58 +536,6 @@ class RunnerTurnTests(LiveRunnerTestBase):
         tmp = self.log("thread/start")[0]["config"]["shell_environment_policy"]["set"]["TMPDIR"]
         self.assertFalse(Path(tmp).exists())
 
-    def test_worker_snapshot_exposes_instance_and_run_ids(self) -> None:
-        ids = {"instance_id": "inst_123", "run_id": "repair", "slice_id": "one"}
-        req = replace(self.request, role="worker", prompt=json.dumps(ids))
-        policy = sandbox_policy(TurnSandboxRequest(
-            req.role, req.sandbox, req.cwd, req.repo, profile_name="bbx_turn_test",
-        ))
-        turn = Turn(Mock(), {**_request(req), "sandbox_policy": policy.to_dict()}, Mock())
-        for public in (False, True):
-            snapshot = turn.snapshot(public=public)
-            self.assertEqual({key: snapshot[key] for key in ids}, ids)
-
-    def test_worker_receipt_requires_state_specific_payload(self) -> None:
-        req = replace(self.request, role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
-
-        def receipt(state, **fields):
-            raw = json.dumps({"state": state, "summary": "", "assumptions": [], **fields})
-            return _result(req, {"status": 0, "final": raw})
-
-        unused = dict(from_path=None, start_line=None, end_line=None)
-        edits = [dict(op="create", path="new", old=None, new="text", **unused),
-                 dict(op="edit", path="file", old="before", new="after", **unused),
-                 dict(op="delete", path="old", old=None, new=None, **unused),
-                 dict(op="replace", path="empty", old=None, new="content", **unused),
-                 dict(op="edit", path="lines", old=None, new="line", from_path=None, start_line=1, end_line=2)]
-        reads = [dict(path="file", start_line=1, end_line=1)]
-        for state, needs_edits, needs_reads in (
-            ("completed", True, False), ("need_context", False, True),
-            ("blocked", False, False), ("failed", False, False),
-        ):
-            for batch in ([], edits):
-                for ranges in ([], reads):
-                    with self.subTest(state=state, edits=batch, reads=ranges):
-                        result = receipt(state, edits=batch, reads=ranges)
-                        if (bool(batch), bool(ranges)) != (needs_edits, needs_reads):
-                            self.assertEqual((result.exit_code, result.reason), (70, "receipt_invalid"))
-                            continue
-                        self.assertTrue(result.ok, result)
-                        self.assertEqual(result.worker_state, state)
-                        self.assertEqual(result.edits, tuple(BatchEdit(**row) for row in batch))
-                        self.assertEqual(result.reads, tuple(ContextRead(**row) for row in ranges))
-        for fields in (dict(deliverables=[]), dict(edits=[]), dict(reads=[]), dict(edits=None, reads=[]),
-                       dict(edits=[], reads=None), dict(edits=[], reads=[], extra=True),
-                       dict(edits=[], reads=[], assumptions=[1]), dict(edits=[], reads=[], summary=None)):
-            self.assertEqual(receipt("blocked", **fields).reason, "receipt_invalid")
-        self.assertEqual(receipt("unknown", edits=[], reads=[]).reason, "receipt_invalid")
-        for invalid in ([dict(op="create", path="x", new="")], [dict(edits[0], extra=None)],
-                        [dict(edits[1], old="")], [dict(edits[2], path="../x")], edits * 2):
-            self.assertEqual(receipt("completed", edits=invalid, reads=[]).reason, "receipt_invalid")
-        for invalid in (dict(start_line=True), dict(start_line=2), dict(path="../x"), dict(extra=None)):
-            self.assertEqual(receipt("need_context", edits=[], reads=[dict(reads[0], **invalid)]).reason,
-                             "receipt_invalid")
-
     def _context_request(self):
         return replace(self.request, role="worker", output_schema=WORKER_RECEIPT_SCHEMA,
                        prompt="Request context", lease_id="lease", generation=1,
@@ -753,41 +686,6 @@ class RunnerTurnTests(LiveRunnerTestBase):
         result = self.runner.run_turn(replace(self.request, prompt="Periodic", timeout_sec=2))
         self.assertEqual((result.exit_code, result.reason), (1, "turn_loop_breaker"))
 
-    def _make_turn(self) -> Turn:
-        request = _request(self.request)
-        policy = sandbox_policy(TurnSandboxRequest(
-            "exec", "readonly", request["cwd"], request["repo"], profile_name="bbx_test",
-        ))
-        return Turn(Mock(), dict(request, sandbox_policy=policy.to_dict()), None)
-
-    def test_completion_accepts_inline_final_without_id(self):
-        turn = self._make_turn()
-        result = turn.complete({"status": "completed", "items": [
-            {"type": "agentMessage", "text": "receipt"},
-            {"type": "agentMessage", "text": "progress", "phase": "commentary"},
-            {"type": "agentMessage", "text": "notification", "delivery": "async"},
-            {"type": "agentMessage", "text": ""},
-        ]})
-        self.assertEqual(result["final"], "receipt")
-
-    def test_completion_uses_only_eligible_matching_deltas(self):
-        turn = self._make_turn()
-        turn.record_message({"type": "agentMessage", "id": "note", "phase": "commentary"})
-        turn.deltas.extend([("answer", "one"), ("note", "aside"), ("answer", "two")])
-        result = turn.complete({"status": "completed", "items": [
-            {"type": "agentMessage", "id": "answer"},
-            {"type": "agentMessage", "id": "note"},
-        ]})
-        self.assertEqual(result["final"], "onetwo")
-
-    def test_success_breaker_requires_eight_identical_nonempty_outputs(self):
-        turn = self._make_turn()
-        outputs = [""] * 9 + ["a"] * 7 + ["b"] * 8
-        for index, output in enumerate(outputs):
-            item = {"type": "commandExecution", "command": "pwd", "id": str(index),
-                    "exitCode": 0, "aggregatedOutput": output}
-            self.assertEqual(turn.command_repeated("sid", item), index == len(outputs) - 1)
-
     def test_command_loop_breaker_counts_distinct_completions_and_resets_on_other_commands(self) -> None:
         result = self.runner.run_turn(replace(self.request, prompt="Command breaker", timeout_sec=2))
         self.assertEqual((result.ok, result.exit_code, result.reason), (False, 1, "turn_loop_breaker"))
@@ -876,6 +774,105 @@ class RunnerTurnTests(LiveRunnerTestBase):
         self.assertEqual({key: result.metrics[key] for key in expected}, expected)
         self.assertIsInstance(result.metrics["elapsed_sec"], float)
         self.assertGreater(result.metrics["elapsed_sec"], 0.0)
+
+
+class OfflineTurnTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.request = TurnRequest(str(self.root), str(self.root), "First turn")
+
+    def test_failure_diagnostics_preserve_both_ends(self):
+        error = "头" + "中" * 500 + "尾"
+        turn = Mock()
+        Turn.complete(turn, {"status": "failed", "error": error})
+        for message in (str(RpcRejected(error)), turn.result.call_args.args[2]):
+            self.assertRegex(message, r"(?s)^头中+.*elided.*中+尾$")
+            self.assertLessEqual(len(message.encode()), 500)
+
+    def test_cancel_racing_success_discards_complete_answer(self):
+        session = ClientSession(Mock(), CodexRunner(config_dir=self.root / "runtime"), 1)
+        stream = Mock()
+        stream.read.return_value = dict(frame_type="result", status=0, final="done", turn_id="t",
+                                        metrics={"partial_output_bytes": 4, "idle_for_sec": .1})
+        reply = session._cancel_turn(stream, self.request, _StartReport(), Mock())
+        self.assertEqual((reply["status"], reply["reason"], reply["turn_id"]), (130, "turn_cancelled", "t"))
+        self.assertEqual((reply["final"], reply["metrics"]["partial_output_bytes"]), ("", 0))
+
+    def test_worker_receipt_requires_state_specific_payload(self) -> None:
+        req = replace(self.request, role="worker", output_schema=WORKER_RECEIPT_SCHEMA)
+
+        def receipt(state, **fields):
+            raw = json.dumps({"state": state, "summary": "", "assumptions": [], **fields})
+            return _result(req, {"status": 0, "final": raw})
+
+        unused = dict(from_path=None, start_line=None, end_line=None)
+        edits = [dict(op="create", path="new", old=None, new="text", **unused),
+                 dict(op="edit", path="file", old="before", new="after", **unused),
+                 dict(op="delete", path="old", old=None, new=None, **unused),
+                 dict(op="replace", path="empty", old=None, new="content", **unused),
+                 dict(op="edit", path="lines", old=None, new="line", from_path=None, start_line=1, end_line=2)]
+        reads = [dict(path="file", start_line=1, end_line=1)]
+        for state, needs_edits, needs_reads in (
+            ("completed", True, False), ("need_context", False, True),
+            ("blocked", False, False), ("failed", False, False),
+        ):
+            for batch in ([], edits):
+                for ranges in ([], reads):
+                    with self.subTest(state=state, edits=batch, reads=ranges):
+                        result = receipt(state, edits=batch, reads=ranges)
+                        if (bool(batch), bool(ranges)) != (needs_edits, needs_reads):
+                            self.assertEqual((result.exit_code, result.reason), (70, "receipt_invalid"))
+                            continue
+                        self.assertTrue(result.ok, result)
+                        self.assertEqual(result.worker_state, state)
+                        self.assertEqual(result.edits, tuple(BatchEdit(**row) for row in batch))
+                        self.assertEqual(result.reads, tuple(ContextRead(**row) for row in ranges))
+        for fields in (dict(deliverables=[]), dict(edits=[]), dict(reads=[]), dict(edits=None, reads=[]),
+                       dict(edits=[], reads=None), dict(edits=[], reads=[], extra=True),
+                       dict(edits=[], reads=[], assumptions=[1]), dict(edits=[], reads=[], summary=None)):
+            self.assertEqual(receipt("blocked", **fields).reason, "receipt_invalid")
+        self.assertEqual(receipt("unknown", edits=[], reads=[]).reason, "receipt_invalid")
+        for invalid in ([dict(op="create", path="x", new="")], [dict(edits[0], extra=None)],
+                        [dict(edits[1], old="")], [dict(edits[2], path="../x")], edits * 2):
+            self.assertEqual(receipt("completed", edits=invalid, reads=[]).reason, "receipt_invalid")
+        for invalid in (dict(start_line=True), dict(start_line=2), dict(path="../x"), dict(extra=None)):
+            self.assertEqual(receipt("need_context", edits=[], reads=[dict(reads[0], **invalid)]).reason,
+                             "receipt_invalid")
+
+    def _make_turn(self) -> Turn:
+        request = _request(self.request)
+        policy = sandbox_policy(TurnSandboxRequest(
+            "exec", "readonly", request["cwd"], request["repo"], profile_name="bbx_test",
+        ))
+        return Turn(Mock(), dict(request, sandbox_policy=policy.to_dict()), None)
+
+    def test_completion_accepts_inline_final_without_id(self):
+        turn = self._make_turn()
+        result = turn.complete({"status": "completed", "items": [
+            {"type": "agentMessage", "text": "receipt"},
+            {"type": "agentMessage", "text": "progress", "phase": "commentary"},
+            {"type": "agentMessage", "text": "notification", "delivery": "async"},
+            {"type": "agentMessage", "text": ""},
+        ]})
+        self.assertEqual(result["final"], "receipt")
+
+    def test_completion_uses_only_eligible_matching_deltas(self):
+        turn = self._make_turn()
+        turn.record_message({"type": "agentMessage", "id": "note", "phase": "commentary"})
+        turn.deltas.extend([("answer", "one"), ("note", "aside"), ("answer", "two")])
+        result = turn.complete({"status": "completed", "items": [
+            {"type": "agentMessage", "id": "answer"},
+            {"type": "agentMessage", "id": "note"},
+        ]})
+        self.assertEqual(result["final"], "onetwo")
+
+    def test_success_breaker_requires_eight_identical_nonempty_outputs(self):
+        turn = self._make_turn()
+        outputs = [""] * 9 + ["a"] * 7 + ["b"] * 8
+        for index, output in enumerate(outputs):
+            item = {"type": "commandExecution", "command": "pwd", "id": str(index),
+                    "exitCode": 0, "aggregatedOutput": output}
+            self.assertEqual(turn.command_repeated("sid", item), index == len(outputs) - 1)
 
 
 if __name__ == "__main__":

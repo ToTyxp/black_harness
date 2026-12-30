@@ -6,6 +6,7 @@ from dataclasses import replace
 from random import Random
 from threading import Event
 import time
+import unittest
 from unittest.mock import patch
 
 from boxes.codex_runner import _stops, wire
@@ -20,9 +21,7 @@ from contracts.primitives.runtime_env import sandbox_prefix
 from tests.contracts._codex_runner_test_base import ContractFakeCodex, LiveRunnerTestBase
 
 
-class SupervisorTests(LiveRunnerTestBase):
-    subprocess_app_server = False
-
+class OfflinePoolTests(unittest.TestCase):
     def test_result_budget_counts_utf8_escapes_and_newline(self):
         result = dict(status=0, final='你"\\\n\x00' * 100, metrics={}, stop_unconfirmed=True)
         frame = {"frame_type": "result", **result}
@@ -34,6 +33,49 @@ class SupervisorTests(LiveRunnerTestBase):
         self.assertEqual(failure["reason"], "result_too_large")
         self.assertTrue(failure["stop_unconfirmed"])
         self.assertEqual(failure["final"], "")
+
+    def test_queued_inputs_cannot_share_one_new_terminal_or_reuse_known_turns(self):
+        route = TurnRoute()
+        route.dispatched("child", "parent", dict(id="spawn", tool="spawnAgent"))
+        route.finished("child", "old")
+        route.started("child", "running")
+        for item_id in ("one", "two"):
+            route.dispatched("child", "parent", dict(id=item_id, tool="sendInput"))
+        for tid in ("new", "running", "old", "new"):
+            route.finished("child", tid)
+        self.assertIn("child", route.pending)
+        route.finished("child", "another")
+        self.assertFalse(route.pending)
+
+    def test_early_child_terminal_counts_only_for_spawn(self):
+        app = AppServer()
+        route = app.routes["parent"] = TurnRoute()
+        app.dispatch({"method": "turn/started", "params": {"threadId": "parent", "turn": {"id": "root"}}})
+        child = dict(threadId="child", turn=dict(id="first", rootTurnId="root", status="completed"))
+        app.dispatch({"method": "turn/completed", "params": child})
+        for tool in ("spawnAgent", "sendInput"):
+            item = dict(type="collabAgentToolCall", id=tool, tool=tool, receiverThreadIds=["child"])
+            app.dispatch({"method": "item/completed", "params": dict(threadId="parent", item=item)})
+        app.dispatch({"method": "turn/completed", "params": child})
+        self.assertIn("child", route.pending)
+        child["turn"] = dict(child["turn"], id="second")
+        app.dispatch({"method": "turn/completed", "params": child})
+        self.assertFalse(route.pending)
+
+    def test_root_turn_routes_child_before_collaboration_item_and_filters_nonterminal(self):
+        app = AppServer()
+        route = app.routes["parent"] = TurnRoute()
+        app.dispatch({"method": "turn/started", "params": {"threadId": "parent", "turn": {"id": "root"}}})
+        child = {"threadId": "child", "turn": {"id": "nested", "rootTurnId": "root", "status": "inProgress"}}
+        app.dispatch({"method": "turn/started", "params": child})
+        app.dispatch({"method": "turn/completed", "params": child})
+        self.assertEqual(route.children, {"child"})
+        self.assertIn(("child", "nested"), route.active)
+        self.assertFalse(route.completed)
+
+
+class SupervisorTests(LiveRunnerTestBase):
+    subprocess_app_server = False
 
     def test_aggregate_result_limit_preserves_receipts_and_live_pool(self):
         start = ContractFakeCodex.start_turn
@@ -274,34 +316,6 @@ class SupervisorTests(LiveRunnerTestBase):
                          {"child", result.session_id})
         self.assertEqual(self.runner.read_pool_live_status().active_turns, 0)
 
-    def test_queued_inputs_cannot_share_one_new_terminal_or_reuse_known_turns(self):
-        route = TurnRoute()
-        route.dispatched("child", "parent", dict(id="spawn", tool="spawnAgent"))
-        route.finished("child", "old")
-        route.started("child", "running")
-        for item_id in ("one", "two"):
-            route.dispatched("child", "parent", dict(id=item_id, tool="sendInput"))
-        for tid in ("new", "running", "old", "new"):
-            route.finished("child", tid)
-        self.assertIn("child", route.pending)
-        route.finished("child", "another")
-        self.assertFalse(route.pending)
-
-    def test_early_child_terminal_counts_only_for_spawn(self):
-        app = AppServer()
-        route = app.routes["parent"] = TurnRoute()
-        app.dispatch({"method": "turn/started", "params": {"threadId": "parent", "turn": {"id": "root"}}})
-        child = dict(threadId="child", turn=dict(id="first", rootTurnId="root", status="completed"))
-        app.dispatch({"method": "turn/completed", "params": child})
-        for tool in ("spawnAgent", "sendInput"):
-            item = dict(type="collabAgentToolCall", id=tool, tool=tool, receiverThreadIds=["child"])
-            app.dispatch({"method": "item/completed", "params": dict(threadId="parent", item=item)})
-        app.dispatch({"method": "turn/completed", "params": child})
-        self.assertIn("child", route.pending)
-        child["turn"] = dict(child["turn"], id="second")
-        app.dispatch({"method": "turn/completed", "params": child})
-        self.assertFalse(route.pending)
-
     def _check_send_input(self, *, list_only):
         start = ContractFakeCodex.start_turn
         release = Event()
@@ -411,17 +425,6 @@ class SupervisorTests(LiveRunnerTestBase):
             self.assertFalse(active.result(2).pool_exited)
             self.assertTrue(waiting.result(2).ok)
         self.assertEqual([entry["serviceTier"] for entry in self.log("turn/start")], ["ultrafast", "fast"])
-
-    def test_root_turn_routes_child_before_collaboration_item_and_filters_nonterminal(self):
-        app = AppServer()
-        route = app.routes["parent"] = TurnRoute()
-        app.dispatch({"method": "turn/started", "params": {"threadId": "parent", "turn": {"id": "root"}}})
-        child = {"threadId": "child", "turn": {"id": "nested", "rootTurnId": "root", "status": "inProgress"}}
-        app.dispatch({"method": "turn/started", "params": child})
-        app.dispatch({"method": "turn/completed", "params": child})
-        self.assertEqual(route.children, {"child"})
-        self.assertIn(("child", "nested"), route.active)
-        self.assertFalse(route.completed)
 
     def test_pending_child_is_discovered_and_confirmed_by_exact_list_entry(self):
         attempts = []

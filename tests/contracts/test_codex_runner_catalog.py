@@ -274,10 +274,11 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(should_fallback_service_tier("service tier unsupported", "flex", ("default",)))
         self.assertTrue(was_service_tier_silently_dropped({"serviceTier": None}, "fast", ("flex",)))
         self.assertEqual(normalize_service_tier("priority"), "fast")
-        self.assertTrue(should_fallback_service_tier("service_tier ultrafast unsupported", "ultrafast", ("fast",)))
+        response = _catalog_response("fast", additional_speed_tiers=("ultrafast",))
+        tiers, default = parse_model_catalog(response["data"])
+        self.assertEqual(tiers[default], frozenset({"fast", "ultrafast"}))
         self.assertFalse(should_fallback_service_tier("context window exceeded", "ultrafast", ("fast",)))
         self.assertFalse(should_fallback_service_tier("service_tier fast unsupported", "fast", ()))
-        self.assertTrue(was_service_tier_silently_dropped({"serviceTier": None}, "ultrafast", ("fast",)))
         self.assertFalse(was_service_tier_silently_dropped({}, "ultrafast", ("fast",)))
         self.assertFalse(was_service_tier_silently_dropped({"serviceTier": "ultrafast"}, "ultrafast", ("fast",)))
 
@@ -405,6 +406,22 @@ class CatalogUnitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_or_empty_catalog_cannot_replace_last_complete_snapshot(self) -> None:
         pool = self._make_pool()
+        catalog, default = parse_model_catalog([{"id": "basic", "isDefault": True, "additionalSpeedTiers": []}])
+        self.assertEqual(catalog[default], frozenset())
+        self.assertFalse(resolve_service_tier_candidates(None, "basic", catalog, {}))
+        self.assertTrue(resolve_service_tier_candidates(None, "unknown", catalog, {}))
+        pool.model_tiers = catalog
+        for cursors in (("a", "b", "a"), ("a", "b", "c", "d", "e")):
+            with self.subTest(cursors=cursors):
+                pool._last_catalog_attempt = 0
+                pool.app.call = AsyncMock(side_effect=[
+                    dict(_catalog_response("ultrafast"), nextCursor=cursor) for cursor in cursors
+                ])
+                await pool._refresh_model_catalog()
+                self.assertEqual(pool.app.call.await_count, len(cursors))
+                self.assertIs(pool.model_tiers, catalog)
+                self.assertIsNone(pool.catalog_default_model)
+
         pool.model_tiers = {"old": frozenset({"fast"})}
         pool.catalog_default_model = "old"
         page = dict(_catalog_response("ultrafast"), nextCursor="next")

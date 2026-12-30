@@ -17,6 +17,15 @@ from contracts.ports.runner_contract import AttemptIdentity, BudgetEnvelope
 from tests.contracts._codex_runner_test_base import LiveRunnerTestBase
 
 
+class OfflineDeadlineTests(unittest.TestCase):
+    def test_deadline_boundary_and_invalid_values(self):
+        self.assertFalse(budget_deadline_expired(None))
+        self.assertFalse(budget_deadline_expired(BudgetEnvelope()))
+        self.assertFalse(budget_deadline_expired(BudgetEnvelope(deadline_ts=2), now=1))
+        for value in (1, False, "2", float("nan"), float("inf")):
+            self.assertTrue(budget_deadline_expired(BudgetEnvelope(deadline_ts=value), now=1))
+
+
 class RunnerDeadlineTests(LiveRunnerTestBase):
     def test_partial_output_and_effort_deadlines(self):
         with (patch("boxes.codex_runner.turn.resolve_turn_timeouts", return_value=EffortTurnTimeout(.2, .6)) as limits,
@@ -53,13 +62,6 @@ class RunnerDeadlineTests(LiveRunnerTestBase):
             self.assertLess(idle.metrics["elapsed_sec"], .3)
             fixed = self.runner.run_turn(replace(self.request, prompt="Idle turn", timeout_sec=.3))
             self.assertGreaterEqual(fixed.metrics["elapsed_sec"], .29)
-
-    def test_deadline_boundary_and_invalid_values(self):
-        self.assertFalse(budget_deadline_expired(None))
-        self.assertFalse(budget_deadline_expired(BudgetEnvelope()))
-        self.assertFalse(budget_deadline_expired(BudgetEnvelope(deadline_ts=2), now=1))
-        for value in (1, False, "2", float("nan"), float("inf")):
-            self.assertTrue(budget_deadline_expired(BudgetEnvelope(deadline_ts=value), now=1))
 
     def test_queued_expiry_skips_stalled_open_and_releases_worker_slot(self):
         limits = replace(get_pool_policy(), max_active_worker_turns=1)
