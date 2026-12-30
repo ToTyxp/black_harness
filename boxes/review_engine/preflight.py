@@ -57,7 +57,7 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         return ReviewPreflightResult(False, whitespace, exit_code=1, reason="REVIEW_WHITESPACE_ISSUES")
 
     gate_started = time.monotonic()
-    result = occ.verify_checkout(review.sandbox_cwd, gate)
+    result = occ.verify_checkout(review.sandbox_cwd, gate, gate_policy=rules.gate_execution)
     preflight_gate_ms = max(0, int((time.monotonic() - gate_started) * 1000))
     if not result.ok or result.exit_code != 0:
         attribution = _attribution(review, set(result.matched_repo_paths))
@@ -77,6 +77,6 @@ def preflight(occ: WorktreeOccPort, review: BranchReviewSnapshot, gate: str,
         "diff_check": {"ok": not diff.conflict_markers, "conflict_markers": list(diff.conflict_markers),
                        **whitespace},
         "gate_verified": {"ok": True, "command": gate, "exit_code": 0, "full_suite_verified": full,
-                          "duration_ms": preflight_gate_ms,
+                          "duration_ms": preflight_gate_ms, "queue_wait_ms": result.queue_wait_ms,
                           "forbid_redundant_tests": full and rules.forbid_redundant_tests_when_full_suite},
     })
