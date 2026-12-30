@@ -1,10 +1,10 @@
 import { join, relative, resolve } from 'node:path';
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   MAX_JSONL_LINE_BYTES, ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
-import { authenticate, isLock, transcriptLines } from './lock.mjs';
+import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
-import { ByteBudgetLru, JsonlTailCursor, decode, hash, inspect, names, read, roots,
+import { ByteBudgetLru, JsonlTailCursor, decode, hash, inspect, names, pathKey, read, roots,
   systemPath, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
@@ -606,21 +606,94 @@ const bbxServer = name => typeof name === 'string' && (name === 'bbx' || name.en
 const rawBbx = line => /(?:^|[^A-Za-z0-9_.-])(?:bbx|bbx\.py|bbx_cli(?:\.py)?)(?:$|[^A-Za-z0-9_.-])|assembly[/.]bbx_cli|bbx[-_]runtime/i.test(line);
 const mentionsBbx = line => rawBbx(line) || rawBbx(line.replace(/\\\n|['"\\]/g, ''));
 const isPythonBin = token => /(?:^|\/)python(?:\d+(?:\.\d+)*)?$/i.test(token ?? '');
+const bbxSubagents = new Set(['bbx-squad-lead', 'bbx-deputy-lead', 'bbx-codex-relay']);
+
+function extractExplicitCwd(args) {
+  const raw = operand(args, ['Cwd', 'cwd', 'WorkingDirectory', 'working_directory'], undefined);
+  if (raw === null) return { malformed: true };
+  if (raw === undefined) return {};
+  const path = unquote(raw);
+  if (typeof path !== 'string') return { malformed: true };
+  if (!path.trim()) return {};
+  if (!localPath(path) || resolve(path) !== path) return { unverified: true };
+  return { cwd: path };
+}
+
+function invokeSubagentEvidence(args) {
+  const rawSubagents = operand(args, ['Subagents', 'subagents'], undefined);
+  if (rawSubagents === null) return null;
+  let specs = [args];
+  if (rawSubagents !== undefined) {
+    if (!Array.isArray(rawSubagents) || !rawSubagents.length) return null;
+    if (['TypeName', 'typeName', 'type_name', 'Prompt', 'prompt'].some(k => Object.hasOwn(args, k))) return null;
+    specs = rawSubagents;
+  }
+  const repos = [], cwds = [];
+  let unverified = false;
+  for (const entry of specs) {
+    const spec = argumentObject(entry);
+    if (!spec) return null;
+    const rawType = operand(spec, ['TypeName', 'typeName', 'type_name'], undefined);
+    const rawPrompt = operand(spec, ['Prompt', 'prompt'], undefined);
+    const rawWs = operand(spec, ['Workspace', 'workspace'], undefined);
+    if (rawType === null || rawPrompt === null || rawWs === null) return null;
+    const agent = rawType === undefined ? '' : unquote(rawType);
+    const prompt = rawPrompt === undefined ? undefined : unquote(rawPrompt);
+    const ws = rawWs === undefined ? undefined : unquote(rawWs);
+    if (typeof agent !== 'string' || (prompt !== undefined && typeof prompt !== 'string') ||
+        (ws !== undefined && typeof ws !== 'string')) return null;
+    if (ws && ws.trim() && !['inherit', 'branch', 'share'].includes(ws.trim())) {
+      if (localPath(ws) && resolve(ws) === ws) cwds.push(ws);
+      else unverified = true;
+    }
+    const role = agent.trim().toLowerCase();
+    const trimmed = typeof prompt === 'string' ? prompt.trimStart() : '';
+    const firstLine = trimmed ? (trimmed.split(/\r?\n/, 1)[0] ?? '') : '';
+    const hasLockToken = typeof prompt === 'string' &&
+      (firstLine.startsWith('[SUBAGENT_LOCK') || prompt.includes('[SUBAGENT_LOCK') || prompt.includes('"bbx_relay"'));
+    if (bbxSubagents.has(role) || hasLockToken) {
+      let lock = parseSubagentLock(firstLine);
+      if (!lock && trimmed.startsWith('{')) {
+        const relay = argumentObject(trimmed);
+        const relayLine = typeof relay?.prompt === 'string' ? (relay.prompt.trimStart().split(/\r?\n/, 1)[0] ?? '') : '';
+        lock = parseSubagentLock(relayLine);
+      }
+      if (!lock || !localPath(lock.repo) || resolve(lock.repo) !== lock.repo) unverified = true;
+      else repos.push(lock.repo);
+    }
+  }
+  return { repos, cwds, unverified };
+}
 
 // Only a single literal argv can establish a CLI target. Ordinary host commands
 // without a BBX token stay neutral; unparseable BBX shell lines withhold body auth.
 function cliTool(args) {
+  const cwdInfo = extractExplicitCwd(args);
+  if (cwdInfo.malformed) return null;
+  const cwds = cwdInfo.cwd ? [cwdInfo.cwd] : [];
+  let cwdUnverified = Boolean(cwdInfo.unverified);
+  const attachCwds = obj => (cwds.length ? { ...obj, cwds } : obj);
   const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
   if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
-  if (!mentionsBbx(line)) return Object.hasOwn(args, 'repo') ? null : {};
-  if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return { unverified: true };
+  if (!mentionsBbx(line)) {
+    if (Object.hasOwn(args, 'repo')) return null;
+    const gitC = /(?:^|[;&|()\s])git[ \t]+-C[ \t]+(?:"([^"\n`$\\]+)"|'([^'\n]+)'|([^\s;&|<>()"'`$\\]+))/g;
+    for (let m; (m = gitC.exec(line));) {
+      const target = m[1] ?? m[2] ?? m[3];
+      if (localPath(target) && resolve(target) === target) cwds.push(target);
+      else if (target.startsWith('/') || target.startsWith('~') || target.includes('..')) cwdUnverified = true;
+    }
+    if (/(?:^|[;&|()\s])git[ \t]+-C(?:[ \t]+["']?[$`\\]|$)/.test(line)) cwdUnverified = true;
+    return cwdUnverified ? attachCwds({ unverified: true }) : attachCwds({});
+  }
+  if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return attachCwds({ unverified: true });
   const source = line.trim(), rawArgv = [];
   const word = /[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t"']+))(?=[ \t]|$)/y;
   while (word.lastIndex < source.length) {
     const match = word.exec(source);
-    if (!match) return { unverified: true };
-    if (match[1] !== undefined && match[1].includes('!')) return { unverified: true };
-    if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return { unverified: true };
+    if (!match) return attachCwds({ unverified: true });
+    if (match[1] !== undefined && match[1].includes('!')) return attachCwds({ unverified: true });
+    if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return attachCwds({ unverified: true });
     rawArgv.push(match[1] ?? match[2] ?? match[3]);
   }
   let argv = rawArgv;
@@ -635,55 +708,77 @@ function cliTool(args) {
   const validEntry = viaPython
     ? /(?:^|\/)(?:assembly\/bbx_cli\.py|bin\/bbx|bbx(?:\.py|_cli\.py)?)$/.test(program ?? '')
     : /(?:^|\/)(?:bbx|bbx\.py|bbx_cli\.py)$/.test(program ?? '');
-  if (!validEntry || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return { unverified: true };
+  if (!validEntry || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return attachCwds({ unverified: true });
   if (verb === 'status') {
     const pos = [];
     for (let i = 2; i < argv.length; i++) {
       const arg = argv[i];
       if (['--pool', '--probe', '--stats'].includes(arg)) continue;
-      if (arg.startsWith('-')) return { unverified: true };
+      if (arg.startsWith('-')) return attachCwds({ unverified: true });
       pos.push(arg);
     }
     const [repo, runId, sliceId, ...extra] = pos;
-    if (!repo || !localPath(repo) || resolve(repo) !== repo) return { unverified: true };
+    if (!repo || !localPath(repo) || resolve(repo) !== repo) return attachCwds({ unverified: true });
     if (extra.length || (runId !== undefined && !identifier(runId)) ||
         (sliceId !== undefined && !identifier(sliceId))) {
-      return { unverified: true, repo };
+      return attachCwds({ unverified: true, repo });
     }
-    return { tool: 'bbx_status', params: { repo } };
+    if (cwdUnverified) return attachCwds({ unverified: true, repo });
+    return attachCwds({ tool: 'bbx_status', params: { repo } });
   }
   let next = 2;
   if (argv[next] === '--repo') next++;
   const repo = argv[next++]?.replace(/^--repo=/, '');
-  if (!localPath(repo) || resolve(repo) !== repo) return { unverified: true };
+  if (!localPath(repo) || resolve(repo) !== repo) return attachCwds({ unverified: true });
   const params = { repo };
   while (next < argv.length) {
     const option = argv[next++];
-    if (/^--repo(?:=|$)/.test(option)) return { unverified: true };
-    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option)) return { unverified: true, repo };
+    if (/^--repo(?:=|$)/.test(option)) return attachCwds({ unverified: true });
+    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option)) return attachCwds({ unverified: true, repo });
     const equal = option.indexOf('=');
     const value = equal >= 0 ? option.slice(equal + 1)
       : next < argv.length && !argv[next].startsWith('-') ? argv[next++] : null;
     if (option.split('=', 1)[0] === '--plan') {
       if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) {
-        return { unverified: true, repo };
+        return attachCwds({ unverified: true, repo });
       }
       params.plan = value;
     }
   }
-  return { tool: 'bbx_' + verb.replaceAll('-', '_'), params };
+  if (cwdUnverified) return attachCwds({ unverified: true, repo });
+  return attachCwds({ tool: 'bbx_' + verb.replaceAll('-', '_'), params });
 }
 
 // CLI and MCP calls share target validation. A null result invalidates the
 // whole step, including any otherwise local sibling call.
 function tools(row) {
   if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
-  const items = [], bbx = [];
+  const items = [], bbx = [], hostRepos = [], hostCwds = [];
   let unverified = false;
   for (const call of list(row.tool_calls)) {
     const raw = unquote(call?.name);
     if (typeof raw !== 'string' || !raw.trim()) return null;
-    const name = raw.trim(), lazy = name === 'call_mcp_tool', cli = name === 'run_command';
+    const name = raw.trim(), lower = name.toLowerCase();
+    const lazy = name === 'call_mcp_tool', cli = name === 'run_command';
+    if (lower === 'invoke_subagent') {
+      const args = argumentObject(operand(call, ['arguments', 'args'], {}));
+      if (!args) return null;
+      const sub = invokeSubagentEvidence(args);
+      if (!sub) return null;
+      hostRepos.push(...sub.repos);
+      hostCwds.push(...sub.cwds);
+      if (sub.unverified) unverified = true;
+      continue;
+    }
+    if (lower === 'run_workflow') {
+      const args = argumentObject(operand(call, ['arguments', 'args'], {}));
+      if (!args) return null;
+      const wfCwd = extractExplicitCwd(args);
+      if (wfCwd.malformed) return null;
+      if (wfCwd.cwd) hostCwds.push(wfCwd.cwd);
+      if (wfCwd.unverified) unverified = true;
+      continue;
+    }
     let server = 'bbx', tool = name;
     if (!lazy && !cli) {
       const split = name.lastIndexOf('_bbx_');
@@ -695,6 +790,7 @@ function tools(row) {
     if (cli) {
       const parsed = cliTool(args);
       if (!parsed) return null;
+      if (parsed.cwds?.length) hostCwds.push(...parsed.cwds);
       if (parsed.unverified) {
         unverified = true;
         if (parsed.repo) bbx.push({ server_name: 'bbx', repo: parsed.repo });
@@ -725,7 +821,7 @@ function tools(row) {
     }
     items.push(item);
   }
-  return unverified ? { unverified: true, items, bbx } : { items, bbx };
+  return unverified ? { unverified: true, items, bbx, hostRepos, hostCwds } : { items, bbx, hostRepos, hostCwds };
 }
 
 function receipt(row, tool) {
@@ -838,32 +934,40 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     }
     const parsed = tools(row);
     const bbxRepos = parsed ? parsed.bbx.filter(item => Object.hasOwn(item, 'repo')).map(item => item.repo) : [];
+    const hostRepos = parsed?.hostRepos ?? [];
+    const hostCwds = parsed?.hostCwds ?? [];
     if (!parsed || parsed.unverified) {
-      rejectStep(step_index, { malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos });
+      rejectStep(step_index, {
+        malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos, hostRepos, hostCwds,
+      });
       return;
     }
     const { items, bbx } = parsed;
     const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
-      ...tokens(row.token_usage ?? row), tools: items.map(item => ({ ...item })) };
+      ...tokens(row.token_usage ?? row), tools: items.map(item => ({ ...item })),
+      ...(hostRepos.length ? { host_repos: [...hostRepos] } : {}),
+      ...(hostCwds.length ? { host_cwds: [...hostCwds] } : {}) };
     if (bbx.length === 1) Object.assign(step, bbx[0]);
     if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
     index.steps.set(step_index, step);
     index.bytes += Buffer.byteLength(JSON.stringify(step)) + 64;
     for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
-      const binding = { step, item, bbxRepos };
+      const binding = { step, item, bbxRepos, hostRepos, hostCwds };
       if (item.call_id) {
         const other = index.calls.get(item.call_id);
         if (index.calls.has(item.call_id)) {
           if (other?.step.bbx_calls) {
-            rejectStep(other.step.step_index, { malformed: true, bbxRepos: other.bbxRepos });
+            rejectStep(other.step.step_index, {
+              malformed: true, bbxRepos: other.bbxRepos, hostRepos: other.hostRepos, hostCwds: other.hostCwds,
+            });
           }
           if (step.bbx_calls) {
-            rejectStep(step_index, { malformed: true, bbxRepos });
+            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds });
           }
           index.calls.set(item.call_id, null);
         } else index.calls.set(item.call_id, binding);
       } else if (step.bbx_calls) {
-        rejectStep(step_index, { malformed: true, bbxRepos });
+        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds });
       }
       if (list(row.tool_calls).length === 1 && bbx.length === 1) index.previous = binding;
     }
@@ -872,10 +976,10 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
   if (row?.type === 'GENERIC') {
     const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
     if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
-      const { step, item, bbxRepos } = binding;
+      const { step, item, bbxRepos, hostRepos, hostCwds } = binding;
       const fields = receipt(row, item.tool_name);
       if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
-        rejectStep(step.step_index, { malformed: true, bbxRepos });
+        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds });
       } else {
         Object.assign(item, fields);
         index.bytes += Buffer.byteLength(JSON.stringify(fields));
@@ -908,6 +1012,15 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
   const indexed = await indexTranscript(conv_id, caches.transcripts);
   const boundaries = new Set(), conflicts = new Set();
+  const norm = p => process.platform === 'darwin' ? pathKey(p) : p;
+  const normPaths = [...paths].map(norm);
+  const normRepoSet = new Set(normPaths);
+  const hasRepoPath = target => paths.has(target) || normRepoSet.has(norm(target));
+  const isWithinPaths = target => {
+    if (paths.has(target)) return true;
+    const key = norm(target);
+    return normPaths.some(base => key === base || key.startsWith(base + '/'));
+  };
   let complete = indexed.valid;
   function reject(index, conflict = false) {
     complete = false;
@@ -919,18 +1032,29 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       complete = false;
       continue;
     }
-    const foreignCall = info.bbxRepos.some(target => !paths.has(target));
+    const foreignCall = info.bbxRepos.some(target => !hasRepoPath(target)) ||
+      (info.hostRepos ?? []).some(target => !hasRepoPath(target)) ||
+      (info.hostCwds ?? []).some(target => !isWithinPaths(target));
     reject(step_index, foreignCall);
   }
   const facts = [];
   for (const rawStep of indexed.steps.values()) {
+    const stepHostRepos = rawStep.host_repos ?? [];
+    const stepHostCwds = rawStep.host_cwds ?? [];
     const step = { ...rawStep, tools: rawStep.tools.map(item => ({ ...item })),
       ...(rawStep.bbx_calls ? { bbx_calls: rawStep.bbx_calls.map(item => ({ ...item })) } : {}),
       ...(rawStep.pending ? { pending: [...rawStep.pending] } : {}) };
+    delete step.host_repos;
+    delete step.host_cwds;
     const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
     if (owner !== repo) complete = false;
+    if (stepHostRepos.some(target => !hasRepoPath(target)) ||
+        stepHostCwds.some(target => !isWithinPaths(target))) {
+      reject(step.step_index, true);
+      continue;
+    }
     const bbxCalls = step.bbx_calls ?? (step.tool_name ? [step] : []);
-    if (bbxCalls.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) {
+    if (bbxCalls.some(item => Object.hasOwn(item, 'repo') && !hasRepoPath(item.repo))) {
       reject(step.step_index, true);
       continue;
     }

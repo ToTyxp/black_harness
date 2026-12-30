@@ -1,5 +1,5 @@
 import { basename, join } from 'node:path';
-import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
+import { ACTIVE_WINDOW_HOURS, LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
   DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
 import { CanonicalFact, QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount,
   publicError, rate, signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
@@ -363,7 +363,8 @@ export async function reviewAncestors(common, { instances, runs, delegations }, 
   }
   for (const row of instances.values()) {
     const { wanted, stops } = scope(row.instance_id);
-    add(stops, row.main_base_sha, row.merge?.history?.main_base_sha);
+    add(stops, row.main_base_sha, row.base_sha, row.merge?.history?.main_base_sha, row.merge?.history?.base_sha);
+    for (const r of row.reviews ?? []) add(stops, r.main_base_sha, r.base_sha);
     add(wanted, row.merge?.verified_sha, row.merge?.main_after);
     if (row.parent_instance_id) {
       add(scope(row.parent_instance_id).wanted, row.merge?.verified_sha, row.merge?.main_after);
@@ -566,8 +567,13 @@ async function displayLead(primary, instance) {
   }
 }
 
-async function statusView({ snapshot, linked, occ, local, checkouts, workspaces, checkout }, heads) {
+async function statusView({ snapshot, linked, occ, local, checkouts, workspaces, checkout }, heads, now = Date.now()) {
   const { corrupt } = snapshot;
+  const activeCutoff = now - ACTIVE_WINDOW_HOURS * 3600 * 1000;
+  const withinActiveWindow = ts => {
+    const at = Date.parse(ts);
+    return Number.isFinite(at) && at >= activeCutoff;
+  };
   const status = { checkout_paths: checkouts, branches: [], merges: [], runs: [], leases: [...occ.leases],
     delegations: [], events: [], read_turns: [], corrupt_branches: corrupt.branches, corrupt_merges: corrupt.merges,
     corrupt_runs: corrupt.runs, corrupt_delegations: corrupt.delegations, corrupt_events: corrupt.events };
@@ -647,6 +653,7 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
       open_child_leases: leases.length, unknown_child_leases: leases.filter(l => l.state === 'UNKNOWN').length });
   }
   for (const event of events) {
+    if (!withinActiveWindow(event.ts)) continue;
     if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'tier_retry',
       'verify_failed', 'pre_tool_deny'].includes(event.action)) {
       status.events.push(event);
@@ -672,7 +679,7 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
 export async function readStatus(repo, now = Date.now(), journal, options = {}) {
   const state = await build(repo, now, { ...options, ...(journal ? { journal } : {}) });
   const heads = state.checkout.root ? await publishedHeads(state.checkout.common) : null;
-  return statusView(state, heads);
+  return statusView(state, heads, now);
 }
 
 function boundedTail(text) {

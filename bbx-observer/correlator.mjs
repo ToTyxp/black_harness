@@ -17,12 +17,11 @@ const explicitNonStart = p => p?.turn_started === false || p?.metrics?.turn_star
 const nonStart = p => explicitNonStart(p) || Boolean(p?.start_unknown || p?.metrics?.start_unknown);
 const hasUsage = p => ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens'].some(k =>
   positiveCount(p?.[k]) || positiveCount(p?.metrics?.[k])) ||
-  ['queue_wait_ms', 'ttft_ms', 'decode_ms'].some(k => (rate(p?.[k]) ?? rate(p?.metrics?.[k]) ?? 0) > 0);
+  ['ttft_ms', 'decode_ms'].some(k => (rate(p?.[k]) ?? rate(p?.metrics?.[k]) ?? 0) > 0);
 const hasStartedIds = p => [p?.started_attempt_ids, p?.metrics?.started_attempt_ids].some(ids =>
   Array.isArray(ids) && ids.length > 0);
-const confirmedAttemptStart = p => {
+const confirmedAttemptStartOnEvent = p => {
   if (explicitNonStart(p)) return false;
-  if (!nonStart(p)) return true;
   const sIds = p?.started_attempt_ids ?? p?.metrics?.started_attempt_ids;
   const uIds = p?.unknown_attempt_ids ?? p?.metrics?.unknown_attempt_ids ?? [];
   if (!Array.isArray(sIds) || !sIds.length) return false;
@@ -35,9 +34,9 @@ const started = p => !retry(p) && !nonStart(p) && !rejected(p) &&
 const echo = p => p.turn_started === false || (['turn_failed', 'budget_rejected'].includes(p.action) && rejected(p) &&
   !hasStartedIds(p) && !hasUsage(p) && !positiveCount(p.step_count));
 
-// Usage or confirmed post-start budget/pool interruption proves expenditure, without authenticating a rollout locator.
+// Admission queue_wait_ms alone never proves start. Only confirmed execution or post-start expenditure meters an LLM turn.
 const metered = p => started(p) || (!retry(p) && ['turn_failed', 'budget_rejected'].includes(p.action) &&
-  confirmedAttemptStart(p) && (hasUsage(p) || (p.action === 'budget_rejected' && hasStartedIds(p))));
+  !explicitNonStart(p) && (confirmedAttemptStartOnEvent(p) || (!nonStart(p) && hasUsage(p))));
 
 function append(index, id, row) {
   if (id == null || id === '') return;
@@ -308,8 +307,11 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     for (const event of byAttempt.get(id) ?? []) events.add(event);
   }
   const terminal = only(byEvent.get(turn?.preflight_event_id));
-  if (terminal) events.add(terminal);
+  if (terminal && !(terminal.correlation_id && states[terminal.correlation_id] === 'unused')) {
+    events.add(terminal);
+  }
   const linked = [...events].filter(e => !used.has(e) && !['review', 'exec', 'consult'].includes(role(e)) &&
+    !(e.correlation_id && states[e.correlation_id] === 'unused') &&
     (!e.instance_id || e.instance_id === run.instance_id) && (!e.run_id || e.run_id === run.run_id) &&
     (!e.slice_id || e.slice_id === slice_id));
   const actual = linked.filter(metered);
@@ -378,15 +380,16 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
       add(terminalContext, null, null);
       if (!subturns.get(terminalContext).event) subturns.get(terminalContext).metrics = metrics;
     }
+    const attachedEvents = linked.filter(e => metered(e) || retry(e));
     for (const part of subturns.values()) grant(part.session_id, part.turn_id);
-    for (const event of linked) used.add(event);
+    for (const event of attachedEvents) used.add(event);
   }
   const superseded = index < item.rounds.length - 1 ||
     (positiveCount(item.generation) && positiveCount(round.generation) && round.generation < item.generation);
   return { row: round, slice_id, round: index + 1, infer, unknown: !!unknown, superseded, startedIds,
     lease, recovery: recovery?.origin === round ? recovery.ticket : null,
     read_pins: fixedPins(item, round, index, lease, recovery), audit_event_ids: [],
-    events: infer ? linked : [], subturns: [...subturns.values()].sort((a, b) => a.context_index - b.context_index),
+    events: infer ? linked.filter(e => metered(e) || retry(e)) : [], subturns: [...subturns.values()].sort((a, b) => a.context_index - b.context_index),
     tier_retries: Math.max(0, tiers.length - 1 + (pendingTier ? 1 : 0), linked.filter(retry).length) };
 }
 
@@ -459,6 +462,7 @@ function originalTool(original) {
   if (kind === 'ledger_occ_op' && gateFailure(event)) return 'bbx_review';
   const command = role(event);
   if (kind === 'ledger_turn' && event.provider === 'codex' && ['exec', 'consult', 'review'].includes(command)) {
+    if (command === 'exec' && event.branch === 'consult') return 'bbx_consult';
     return `bbx_${command}`;
   }
   return null;

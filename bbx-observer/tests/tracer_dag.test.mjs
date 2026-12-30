@@ -1355,3 +1355,134 @@ test('ledger-less auditReplay handles confirmed-start disconnect and unused cont
   tamperedQueue.snapshot.traces[0].bill.llm.queue_wait_ms = null;
   assert.throws(() => auditReplay(tamperedQueue), /BILL_MISMATCH/);
 });
+
+test('positive queue_wait_ms on withdrawn queue requests, unused tail tickets and session_busy never creates LLM nodes', () => {
+  // 1. Withdrawn queued worker request (unused ticket + positive queue_wait_ms + terminal preflight_event_id)
+  // 2. Unstarted context tail ticket (ctx0 completed + ctx1 unused with positive queue_wait_ms)
+  // 3. session_busy on exec with positive queue_wait_ms
+  const evtQueueCancel = fact('ledger_turn', 'evt-q-cancel', {
+    event_id: 'evt-q-cancel', provider: 'codex', component: 'codex_runner', action: 'turn_failed',
+    correlation_id: 'att-q', exit_code: 130, reason: 'turn_cancelled', start_unknown: false,
+    started_attempt_ids: [],
+    metrics: { policy_id: 'guard:rpc_roles.worker.readonly', authorized_attempt_ids: ['att-q'],
+      started_attempt_ids: [], unknown_attempt_ids: [], queue_wait_ms: 28.5 },
+  }, 2);
+  const evtCtx0Ok = turn('evt-ctx0-ok', {
+    policy_id: 'guard:rpc_roles.worker.readonly', correlation_id: 'att-base',
+    session_id: 'sess-tail', turn_id: 't-ctx0', input_tokens: 22, output_tokens: 6, reasoning_tokens: 2,
+  }, 2);
+  const evtCtx1Cancel = fact('ledger_turn', 'evt-ctx1-cancel', {
+    event_id: 'evt-ctx1-cancel', provider: 'codex', component: 'codex_runner', action: 'turn_failed',
+    correlation_id: 'att-base:ctx1', exit_code: 75, reason: 'pool_draining', start_unknown: false,
+    started_attempt_ids: [],
+    metrics: { policy_id: 'guard:rpc_roles.worker.readonly', authorized_attempt_ids: ['att-base:ctx1'],
+      started_attempt_ids: [], unknown_attempt_ids: [], queue_wait_ms: 19.25 },
+  }, 3);
+  const evtSessionBusy = fact('ledger_turn', 'evt-busy', {
+    event_id: 'evt-busy', provider: 'codex', component: 'codex_runner', action: 'turn_failed',
+    exit_code: 74, reason: 'session_busy', anomaly_type: 'SESSION_BUSY', is_anomaly: true, start_unknown: false,
+    metrics: { policy_id: 'guard:rpc_roles.exec.readonly', session_id: 'sess-busy', queue_wait_ms: 14.0 },
+  }, 4);
+
+  const rawRun = run('q-run', {
+    withdrawn: {
+      generation: 1,
+      rounds: [{
+        round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
+        attempt_state: 'rejected', budget: { attempt_id: 'att-q' }, attempt_states: { 'att-q': 'unused' },
+        turn: { ok: false, exit_code: 130, reason: 'turn_cancelled', start_unknown: false,
+          started_attempt_ids: [], preflight_event_id: 'evt-q-cancel',
+          metrics: { authorized_attempt_ids: ['att-q'], started_attempt_ids: [], unknown_attempt_ids: [], queue_wait_ms: 28.5 } },
+      }],
+    },
+    tail_unused: {
+      generation: 1,
+      rounds: [{
+        round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
+        attempt_state: 'consumed', budget: { attempt_id: 'att-base' }, context_rounds: 1,
+        attempt_states: { 'att-base': 'started' }, context_attempt_states: { 'att-base:ctx1': 'unused' },
+        prior_turn_ids: { 'att-base': 't-ctx0' },
+        turn: { ok: false, exit_code: 75, reason: 'pool_draining', start_unknown: false,
+          started_attempt_ids: ['att-base'], preflight_event_id: 'evt-ctx1-cancel',
+          metrics: { authorized_attempt_ids: ['att-base', 'att-base:ctx1'], started_attempt_ids: ['att-base'],
+            unknown_attempt_ids: [], queue_wait_ms: 19.25 } },
+      }],
+    },
+  });
+
+  const replay = replayOf([instance(), rawRun, evtQueueCancel, evtCtx0Ok, evtCtx1Cancel, evtSessionBusy], {
+    instances: 1, runs: 1, slice_rounds: 2, started_attempts: 1, ledger_events: 4, ledger_turns: 4,
+  });
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+  const allNodes = replay.snapshot.traces.flatMap(g => g.nodes);
+  assert.equal(allNodes.some(n => n.id === 'worker_infer:q-run:withdrawn:r1'), false);
+  const tailWorker = allNodes.find(n => n.id === 'worker_infer:q-run:tail_unused:r1');
+  assert.ok(tailWorker);
+  assert.equal(tailWorker.llm_metrics.input_tokens, 22);
+  assert.equal(tailWorker.llm_metrics.queue_wait_ms, null);
+  for (const detId of ['event:evt-q-cancel', 'event:evt-ctx1-cancel', 'event:evt-busy']) {
+    const detNode = allNodes.find(n => n.id === detId);
+    assert.ok(detNode, detId);
+    assert.equal(detNode.exec_kind, 'det');
+  }
+  assert.equal(allNodes.some(n => n.kind === 'exec_infer'), false);
+
+  // Independent CLI air-node check rejects unstarted session_busy if forged into exec_infer
+  const forgedAir = structuredClone(replay);
+  const unbound = forgedAir.snapshot.traces.find(g => g.trace_id === 'unbound_stream');
+  const idx = unbound.nodes.findIndex(n => n.id === 'event:evt-busy');
+  const { det_metrics: _removedDet, ...baseNode } = unbound.nodes[idx];
+  unbound.nodes[idx] = {
+    ...baseNode,
+    kind: 'exec_infer', exec_kind: 'llm',
+    llm_metrics: {
+      ...tailWorker.llm_metrics,
+      input_tokens: null, cached_input_tokens: null, output_tokens: null, reasoning_tokens: null,
+      queue_wait_ms: 14.0, subturns: [], child_turns: [],
+    },
+  };
+  unbound.bill.llm.queue_wait_ms = (unbound.bill.llm.queue_wait_ms ?? 0) + 14.0;
+  assert.throws(() => auditReplay(forgedAir), /AIR_LLM_NODE/);
+});
+
+test('real production bbx_consult receipt with exec.readonly policy and branch=consult binds uniquely to bbx_consult', () => {
+  const conv_id = 'shared-consult';
+  const header = fact('agy_header', 'hdr', { conv_id, kind: 'coordinator', single_repo: false });
+  const localPointer = fact('ledger_hook', 'ptr-local', {
+    event_id: 'ptr-local', component: 'runtime_hook', provider: 'agy',
+    action: 'post_tool_bbx', conv_id, workspace: repo, session_pointer: true, target_known: true, exit_code: 0,
+  }, 1);
+  const foreignPointer = fact('ledger_hook', 'ptr-foreign', {
+    event_id: 'ptr-foreign', component: 'runtime_hook', provider: 'agy',
+    action: 'post_tool_bbx', conv_id, workspace: '/other', session_pointer: true, target_known: true, exit_code: 0,
+  }, 1, '/other');
+  const consultLedger = turn('evt-consult', {
+    policy_id: 'guard:rpc_roles.exec.readonly', branch: 'consult',
+    session_id: 'consult-sess', turn_id: 'consult-turn', input_tokens: 40, output_tokens: 10,
+  }, 2);
+  const call = (step_index, tool_name, extra = {}) => fact('agy_step_meta', `c${step_index}`, {
+    conv_id, step_index, created_at: ts(step_index), tool_name, ...extra,
+  }, step_index);
+
+  // Positive: bbx_consult step matches real production policy_id=guard:rpc_roles.exec.readonly + branch='consult'
+  const okGrant = link([
+    header, localPointer, foreignPointer, consultLedger,
+    call(1, 'bbx_consult', { preflight_event_id: 'evt-consult', session_id: 'consult-sess' }),
+  ]).grants.agy.get(conv_id);
+  assert.equal(okGrant.full, false);
+  assert.deepEqual(okGrant.allowedSteps, new Set([1]));
+
+  // Negative 1: wrong tool_name bbx_exec claiming a branch='consult' receipt is rejected
+  const wrongToolGrant = link([
+    header, localPointer, foreignPointer, consultLedger,
+    call(1, 'bbx_exec', { preflight_event_id: 'evt-consult', session_id: 'consult-sess' }),
+  ]).grants.agy.get(conv_id);
+  assert.deepEqual(wrongToolGrant.allowedSteps, new Set());
+
+  // Negative 2: mismatched session_id is rejected
+  const wrongSessGrant = link([
+    header, localPointer, foreignPointer, consultLedger,
+    call(1, 'bbx_consult', { preflight_event_id: 'evt-consult', session_id: 'other-sess' }),
+  ]).grants.agy.get(conv_id);
+  assert.deepEqual(wrongSessGrant.allowedSteps, new Set());
+});

@@ -156,3 +156,10 @@ export function authenticate(records) {
 export function isLock(row) {
   return identity(row)?.kind === 'locked';
 }
+
+export function parseSubagentLock(text) {
+  if (typeof text !== 'string') return null;
+  const body = text.trimStart();
+  if (!body.startsWith('[SUBAGENT_LOCK')) return null;
+  return parseLock(body) ?? null;
+}

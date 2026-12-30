@@ -1970,3 +1970,90 @@ test('new-session blocked worker reusing candidate inherits original need_contex
   assert.deepEqual(isolatedDetail.reads, []);
   assert.equal(isolatedDetail.ranges_unavailable, true);
 });
+
+test('multi-repo coordinator foreign squad-lead dispatch and foreign Cwd withhold prose, and 6h status window suppresses stale cross-day gate alerts', async t => {
+  const f = fixture(t);
+  const { dir, repo, root, save, branch, ts } = f;
+  const now = Date.parse(ts);
+  const foreignRepo = join(dir, 'repo-b');
+  save(join(root, 'instances/ui.json'), branch);
+
+  // 1. Multi-workspace Stop meters repo A while step 2 dispatches squad lead to repo B (and step 3 runs foreign Cwd)
+  const coordId = 'c0000000-0000-4000-8000-000000000277';
+  const coordPath = join(dir, `.gemini/antigravity/brain/${coordId}/.system_generated/logs/transcript.jsonl`);
+  save(coordPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'MULTI_REPO_PRIVATE_USER_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'MULTI_REPO_STEP1_PROSE',
+      tool_calls: [{ id: 'b1', name: 'call_mcp_tool', arguments: JSON.stringify({
+        ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_branch',
+        Arguments: JSON.stringify({ repo, branch: 'feat/ui', gate: 'true', goal: 'g' }) }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'b1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1 }) },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'FOREIGN_SQUAD_DISPATCH_SECRET',
+      tool_calls: [{ id: 's2', name: 'invoke_subagent', arguments: JSON.stringify({
+        TypeName: 'bbx-squad-lead', Role: 'Repo B Squad Lead',
+        Prompt: `[SUBAGENT_LOCK role=squad_lead branch=feat/b-work repo=${foreignRepo} protect=AGENTS.md]`,
+      }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 's2', content: JSON.stringify({ conversationId: 'sub-b' }) },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 3, content: 'FOREIGN_CWD_COMMAND_SECRET',
+      tool_calls: [{ id: 'c3', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'make test', Cwd: foreignRepo,
+      }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'c3', content: 'FOREIGN_TEST_STDOUT' },
+  ]));
+
+  // 2. Cross-day two-branch scenario: yesterday's branch failed gate then passed & merged; today's branch is active
+  const yesterdayMs = now - 24 * 3600 * 1000;
+  const yesterdayFailTs = new Date(yesterdayMs).toISOString();
+  const yesterdayPassTs = new Date(yesterdayMs + 60_000).toISOString();
+  const yesterdayMergeTs = new Date(yesterdayMs + 120_000).toISOString();
+  const yesterdayJournal = join(dir, 'logs/events', yesterdayFailTs.slice(0, 10) + '.jsonl');
+  const todayJournal = join(dir, 'logs/events', ts.slice(0, 10) + '.jsonl');
+
+  const oldMergeReceipt = {
+    instance_id: 'inst-yesterday', target_ref: 'refs/heads/feat/yesterday',
+    dest_ref: 'refs/heads/main', verified_sha: 'a'.repeat(40), main_after: 'a'.repeat(40),
+  };
+  save(join(root, 'merges/inst-yesterday.json'), oldMergeReceipt);
+  save(join(root, 'merges/inst-yesterday.history'), {
+    ...oldMergeReceipt, contract_version: 1,
+    created_at: new Date(yesterdayMs - 300_000).toISOString(),
+    merged_at: yesterdayMergeTs,
+    reviews: [{
+      round: 1, contract_version: 1, reviewed_sha: 'a'.repeat(40), main_base_sha: '0'.repeat(40),
+      verdict: 'PASS', intent_aligned: true, ended_at: yesterdayPassTs,
+    }],
+  });
+  save(yesterdayJournal, jsonl([
+    { event_id: 'evt_yesterday_gate', ts: yesterdayFailTs, component: 'bbx_cli', action: 'review_gate_failed',
+      exit_code: 1, is_anomaly: true, anomaly_type: 'VERIFY_CMD_FAILED',
+      local_only: { repo, workspace: repo, raw_diag: 'REVIEW_GATE_FAILED' },
+      metrics: { instance_id: 'inst-yesterday', branch: 'feat/yesterday' } },
+  ]));
+  save(todayJournal, jsonl([
+    { event_id: 'evt_today_hook', ts, component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: coordId, transcript_path: coordPath, raw_diag: '' } },
+    agyResponse(repo, coordId, 1, ts, 15),
+    agyResponse(repo, coordId, 2, ts, 18),
+    agyResponse(repo, coordId, 3, ts, 12),
+  ]));
+
+  // Status view enforces 6h ACTIVE_WINDOW_HOURS so hidden merged yesterday branch never reactivates HARD_EXEC_FAIL
+  const status = await readStatus(repo, now);
+  assert.equal(status.events.some(e => e.event_id === 'evt_yesterday_gate'), false);
+  const diag = diagnostics(status, repo, now);
+  assert.deepEqual(diag.active, []);
+
+  // 14-day trace snapshot & replay still retain and close yesterday's gate failure with 100% DualBill conservation
+  const replay = await readTraceReplay(repo, now);
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+  assert.ok(replay.snapshot.raw_counts.occ_ops >= 1);
+  assert.equal(replay.snapshot.alerts.active.some(a => a.code === 'HARD_EXEC_FAIL'), false);
+
+  // Coordinator detail withholds cross-repo prose and retains only verified local step 1 tool summary
+  const detail = await readDetail(repo, `agy:${coordId}`);
+  assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(detail),
+    /MULTI_REPO_PRIVATE_USER_PROMPT|MULTI_REPO_STEP1_PROSE|FOREIGN_SQUAD_DISPATCH_SECRET|FOREIGN_CWD_COMMAND_SECRET|FOREIGN_TEST_STDOUT/);
+});

@@ -312,20 +312,30 @@ function nativeUsageAudit(replay) {
   };
 }
 
-const hasMeasuredUsage = obj => usage.slice(0, 4).some(k => count(obj?.[k]) > 0) ||
-  usage.slice(4).some(k => (rate(obj?.[k]) ?? 0) > 0);
+const hasInferUsage = obj => usage.slice(0, 4).some(k => count(obj?.[k]) > 0) ||
+  ['ttft_ms', 'decode_ms'].some(k => (rate(obj?.[k]) ?? 0) > 0);
 const rawOccMetricFields = ['input_tokens', 'cached_input_tokens', 'output_tokens', 'queue_wait_ms', 'ttft_ms', 'decode_ms'];
 const rawMetricValue = (obj, k) => (k.endsWith('_ms') ? rate(obj?.[k]) : count(obj?.[k])) ?? null;
+const isRejectedSource = p => p?.action === 'budget_rejected' || [p?.reason, p?.anomaly_type, p?.failure_class].some(v =>
+  ['SESSION_BUSY', 'POOL_BINDING_MISMATCH', 'BUDGET_REJECTED', 'POOL_UNAVAILABLE', 'PROXY_PREFLIGHT_FAIL']
+    .includes(String(v).toUpperCase()));
 
-function confirmedEventStart(source) {
-  if (source.turn_started === false) return false;
-  if (!source.start_unknown) return true;
+function rawEventProvenStart(rawPayload, roundStates = null) {
+  if (!rawPayload) return false;
+  const source = { ...rawPayload.metrics, ...rawPayload };
+  if (source.action === 'tier_retry' || source.reason === 'tier_retry' || source.turn_started === false) return false;
+  if (source.correlation_id && roundStates?.[source.correlation_id] === 'unused') return false;
+  const nonStart = Boolean(source.start_unknown);
+  const normalStarted = !nonStart && !isRejectedSource(source) &&
+    (source.action === 'turn_complete' || (source.action === 'turn_failed' && source.turn_started === true));
+  if (normalStarted) return true;
+  if (!['turn_failed', 'budget_rejected'].includes(source.action)) return false;
   const sIds = source.started_attempt_ids;
   const uIds = source.unknown_attempt_ids ?? [];
-  if (!Array.isArray(sIds) || !sIds.length) return false;
-  return source.correlation_id
+  const confirmedAttempt = Array.isArray(sIds) && sIds.length > 0 && (source.correlation_id
     ? sIds.includes(source.correlation_id) && !(Array.isArray(uIds) && uIds.includes(source.correlation_id))
-    : (!Array.isArray(uIds) || uIds.length === 0);
+    : (!Array.isArray(uIds) || uIds.length === 0));
+  return confirmedAttempt || (!nonStart && hasInferUsage(source));
 }
 
 function terminalTurnSlot(row) {
@@ -358,22 +368,22 @@ function terminalTurnSlot(row) {
     return Math.max(0, ...terminalIds.map(context));
   }
   if (turn.start_unknown || turnMetrics.start_unknown) return null;
-  return hasMeasuredUsage(turnMetrics) ? 0 : null;
+  return hasInferUsage(turnMetrics) ? 0 : null;
 }
 
 function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) {
   const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
   const ignored = new Set(orphans.map(o => o.fact_id));
+  const roundStatesByFact = new Map();
+  for (const part of workers.values()) {
+    const states = { ...part.row?.attempt_states, ...part.row?.context_attempt_states };
+    for (const e of part.events ?? []) roundStatesByFact.set(e.fact_id, states);
+  }
   for (const { kind, fact_id, payload } of facts) {
     if (!['ledger_turn', 'ledger_agy_step'].includes(kind) || ignored.has(fact_id)) continue;
     const source = { ...payload.metrics, ...payload };
     if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
-    const confirmedStart = confirmedEventStart(source);
-    const hasMeasured = hasMeasuredUsage(source);
-    const postStartBudgetReject = source.action === 'budget_rejected' && confirmedStart &&
-      Array.isArray(source.started_attempt_ids) && source.started_attempt_ids.length > 0;
-    if (kind === 'ledger_turn' && source.action !== 'turn_complete' &&
-        !(hasMeasured && confirmedStart) && !postStartBudgetReject) continue;
+    if (kind === 'ledger_turn' && !rawEventProvenStart(payload, roundStatesByFact.get(fact_id))) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
     if (owner.kind !== 'worker_infer') {
@@ -471,6 +481,20 @@ export function auditReplay(replay) {
       if (node.kind === 'worker_infer') {
         const part = workers.get(node.id);
         check(part?.infer && part.subturns.length, 'AIR_LLM_NODE');
+        const roundStates = { ...part.row?.attempt_states, ...part.row?.context_attempt_states };
+        for (const p of part.subturns) {
+          if (p.event) check(rawEventProvenStart(ledger.get(p.event.fact_id), roundStates), 'AIR_LLM_NODE');
+        }
+        const rawPrior = part.row?.prior_turn_ids ?? part.row?.turn?.prior_turn_ids ?? [];
+        const hasRawPrior = Array.isArray(rawPrior) ? rawPrior.length > 0
+          : Object.keys(rawPrior).some(k => (!Object.hasOwn(roundStates, k) || ['started', 'consumed'].includes(roundStates[k])) && Boolean(rawPrior[k]));
+        const hasRawStarted = (part.startedIds?.length ?? 0) > 0 || terminalTurnSlot(part.row) !== null ||
+          Boolean(!part.row?.turn && part.lease && ['ACTIVE', 'UNKNOWN'].includes(part.lease.state) && part.lease.turn_id) ||
+          Boolean(!Object.keys(roundStates).length && part.row?.turn && !isRejectedSource(part.row.turn) &&
+            part.row.turn.turn_started !== false && !part.row.turn.start_unknown &&
+            (part.row.turn.turn_id || hasInferUsage(part.row.turn.metrics ?? part.row.turn)));
+        const hasRawLedger = part.subturns.some(p => p.event && rawEventProvenStart(ledger.get(p.event.fact_id), roundStates));
+        check(hasRawStarted || hasRawPrior || hasRawLedger, 'AIR_LLM_NODE');
         sources = part.subturns.map(p => p.event ?? p.metrics ?? p);
         check(metrics.tier_retries === part.tier_retries, 'RETRY_MISMATCH');
       } else if (node.kind === 'review_infer') {
@@ -479,7 +503,8 @@ export function auditReplay(replay) {
         sources = review.event ? [review.event] : [];
       } else {
         const event = events.get(node.fact_ids?.[0]);
-        check(event && (event.inference || event.action === 'agy_response'), 'AIR_LLM_NODE');
+        const rawTurn = ledger.get(node.fact_ids?.[0]);
+        check(event && (event.action === 'agy_response' || (rawTurn && rawEventProvenStart(rawTurn))), 'AIR_LLM_NODE');
         if (event.action === 'agy_response') claim(steps, JSON.stringify([event.conv_id, event.step_index]));
         sources = [event];
       }

@@ -924,3 +924,73 @@ test('detail buffer preserves chronological step order across head-to-tail bound
   assert.equal(cliFacts[0].payload.boundary_steps, undefined);
   assert.deepEqual(cliFacts.slice(1).map(f => f.payload.tool_name), ['bbx_submit', 'bbx_wait']);
 });
+
+test('AGY invoke_subagent locks and explicit command Cwd/git -C targets enforce cross-repo prose revocation', async t => {
+  const { dir, repo, save, ts } = fixture(t), caches = createTraceCaches();
+  const foreign = join(dir, 'foreign-repo');
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const transcriptPath = join(dir, '.gemini/antigravity/brain/multi-ws/.system_generated/logs/transcript.jsonl');
+  const localBranchStep = {
+    type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), content: 'PRIVATE_LOCAL_PROSE',
+    tool_calls: [{ id: 'br1', name: 'bbx_branch', arguments: { repo, branch: 'feat/ui', gate: 'true', goal: 'g' } }],
+  };
+  const localBranchReceipt = {
+    type: 'GENERIC', tool_call_id: 'br1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: 'refs/heads/feat/ui', instance_id: 'inst-local', contract_version: 1,
+    }),
+  };
+
+  // 1. Local invoke_subagent squad_lead + local subdirectory Cwd preserves single_repo and leaks no host paths
+  save(transcriptPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'PRIVATE_USER_GOAL' },
+    localBranchStep, localBranchReceipt,
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'PRIVATE_SPAWN_LOCAL',
+      tool_calls: [{ id: 'sub2', name: 'invoke_subagent', arguments: {
+        TypeName: 'bbx-squad-lead', Role: 'Squad Lead',
+        Prompt: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo=${repo} protect=AGENTS.md]`,
+      } }] },
+    { type: 'PLANNER_RESPONSE', step_index: 3, created_at: at(3), content: 'PRIVATE_CMD_LOCAL',
+      tool_calls: [{ id: 'cmd3', name: 'run_command', arguments: {
+        CommandLine: `git -C "${join(repo, 'sub')}" status`, Cwd: join(repo, 'sub'),
+      } }] },
+  ]));
+  const localFacts = await ingestAgySteps('multi-ws', {
+    repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo], [3, repo]]),
+    localIds: { instances: new Set(['inst-local']) },
+  }, caches);
+  assert.equal(localFacts[0].payload.single_repo, true);
+  assert.equal(localFacts[0].payload.boundary_steps, undefined);
+  assert.equal(localFacts[0].payload.conflict_steps, undefined);
+  assert.doesNotMatch(JSON.stringify(localFacts.slice(1)), /host_repos|host_cwds|\/sub/);
+
+  // 2. Foreign invoke_subagent SUBAGENT_LOCK, batch Subagents, malformed lock, foreign Cwd, and foreign git -C revoke single_repo
+  for (const [foreignCall, expectConflict] of [
+    [{ name: 'invoke_subagent', arguments: {
+      TypeName: 'bbx-squad-lead', Role: 'Foreign Lead',
+      Prompt: `[SUBAGENT_LOCK role=squad_lead branch=feat/other repo=${foreign} protect=AGENTS.md]`,
+    } }, true],
+    [{ name: 'invoke_subagent', arguments: {
+      Subagents: [{ TypeName: 'bbx-squad-lead', Role: 'Batch Foreign',
+        Prompt: `[SUBAGENT_LOCK role=squad_lead branch=feat/other repo=${foreign} protect=AGENTS.md]` }],
+    } }, true],
+    [{ name: 'invoke_subagent', arguments: {
+      TypeName: 'bbx-squad-lead', Role: 'Malformed Lead', Prompt: 'no lock header here',
+    } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'npm test', Cwd: foreign } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `git -C "${foreign}" status` } }, true],
+  ]) {
+    save(transcriptPath, jsonl([
+      { type: 'USER_INPUT', created_at: ts, content: 'PRIVATE_USER_GOAL' },
+      localBranchStep, localBranchReceipt,
+      { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'PRIVATE_FOREIGN_PROSE',
+        tool_calls: [{ id: 'f2', ...foreignCall }] },
+    ]));
+    const mixedFacts = await ingestAgySteps('multi-ws', {
+      repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo]]),
+      localIds: { instances: new Set(['inst-local']) },
+    }, createTraceCaches());
+    assert.equal(mixedFacts[0].payload.single_repo, false);
+    assert.deepEqual(mixedFacts[0].payload.boundary_steps, [2]);
+    assert.deepEqual(mixedFacts[0].payload.conflict_steps, expectConflict ? [2] : undefined);
+  }
+});
