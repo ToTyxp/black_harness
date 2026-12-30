@@ -372,10 +372,15 @@ class DispatchTests(unittest.TestCase):
 
 class RelayTests(unittest.TestCase):
     def test_indented_final_report_after_progress(self):
-        response = 'Working...\n{"progress": 1}\n```json\n  {\n    "result": {"ok": true}\n  }\n```'
-        self.assertEqual(json.loads(_report(response)), {"result": {"ok": True}})
-        with self.assertRaises(BbxError):
-            _report(response + "\ntrailing text")
+        with self.subTest(format="fenced"):
+            response = 'Working...\n{"progress": 1}\n```json\n  {\n    "result": {"ok": true}\n  }\n```'
+            self.assertEqual(json.loads(_report(response)), {"result": {"ok": True}})
+            with self.assertRaises(BbxError):
+                _report(response + "\ntrailing text")
+        with self.subTest(format="bare"):
+            report = {"state": "completed", "verified_sha": "a" * 40, "assumptions": ["文档由另一支负责"]}
+            response = 'Checking gate\n{"progress": 1}\n  ' + json.dumps(report, indent=2).replace("\n", "\n  ")
+            self.assertEqual(json.loads(_report(response)), report)
 
     def test_agent_declares_communication_only(self):
         path = Path(__file__).resolve().parents[2] / "boxes/conductor/agents" / (RELAY_AGENT + ".md")

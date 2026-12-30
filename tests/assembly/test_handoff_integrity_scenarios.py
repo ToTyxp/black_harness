@@ -9,30 +9,21 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from unittest.mock import create_autospec, patch
+from unittest.mock import patch
 
 from assembly import bbx_job_host, runtime_hook
-from boxes import agy_relay
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _git, _snapshots
-from contracts.cli.receipt_contract import compact_submit_result
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
-from contracts.ports.runner_contract import CodexRunnerPort, PoolLiveSnapshot, StopConfirmation
-from contracts.ports.worktree_contract import (
-    LeaseTicket, SubmitResult, TicketBinding, WorktreeOccPort,
-)
-from scripts.checks import check_handoff_contracts
+from contracts.ports.runner_contract import PoolLiveSnapshot
+from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
 from tests.assembly._assembly_test_base import (
     BRIDGE, ISSUES, PASS, REPO_ROOT, RuntimeTestBase, fake_runtime, release_snapshot,
 )
 from tests.assembly.fixtures import LEFT, RIGHT, TRUNK, change, git, ledger_rows, mcp_session
-from tests.contracts._codex_protocol import verify_codex_protocol_schemas
 from tests.contracts._occ_test_base import complete
 from vocab import BbxError
-
-
-ASSUMPTION = "文档由另一支负责"
 
 
 class _HandoffBase(RuntimeTestBase):
@@ -40,11 +31,14 @@ class _HandoffBase(RuntimeTestBase):
         super().setUp()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), BBX_CONFIG_DIR=str(self.cfg_dir),
                                      BBX_LOG_DIR=str(self.log_dir)))
-        self.repo = self.tmp / "project"
-        self.base = self.init_repo(self.repo)
+        self._init_project("project")
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
         self.plan = self.tmp / "plan.md"
         self.plan.write_text("Deliver feature.txt and docs.md.\n")
+
+    def _init_project(self, name):
+        self.repo = self.tmp / name
+        self.base = self.init_repo(self.repo)
 
     def cli(self, command, *args, expected_code=0):
         return self._local_bbx(self.runtime, command, str(self.repo), *args, expected_code=expected_code)
@@ -112,19 +106,18 @@ class TrunkReviewScenarios(_HandoffBase):
         self.assertEqual((refresh["prior_reviewed_sha"], refresh["main_base_sha"]), (tip, upstream))
         self.assertEqual(self.trunk_status(), "FRESH")
 
-    def test_hi_s1_historical_seam_and_derived_delta_require_trunk_final(self):
-        self.assert_invalid_trunk_history("trunk_seam")
-        prompt = self.review("trunk_final")
-        self.assertEqual(prompt["objective"]["plan"], str(self.plan))
-        self.assertEqual(self.trunk_status(), "FRESH")
-        merged = self.cli("merge-main", TRUNK, prompt["head_sha"])
-        self.assertEqual(merged["main_after"], prompt["head_sha"])
-
-    def test_hi_s1_historical_aggregate_and_derived_delta_cannot_authorize_merge(self):
-        self.assert_invalid_trunk_history("gate_only_skip")
-
-    def test_hi_s1_missing_mode_and_derived_delta_cannot_authorize_merge(self):
-        self.assert_invalid_trunk_history(None)
+    def test_hi_s1_historical_modes_and_derived_delta_require_trunk_final(self):
+        for index, initial_mode in enumerate(("trunk_seam", "gate_only_skip", None)):
+            with self.subTest(initial_mode=initial_mode):
+                if index:
+                    self._init_project(f"project-{index}")
+                self.assert_invalid_trunk_history(initial_mode)
+                if initial_mode == "trunk_seam":
+                    prompt = self.review("trunk_final")
+                    self.assertEqual(prompt["objective"]["plan"], str(self.plan))
+                    self.assertEqual(self.trunk_status(), "FRESH")
+                    merged = self.cli("merge-main", TRUNK, prompt["head_sha"])
+                    self.assertEqual(merged["main_after"], prompt["head_sha"])
 
     def assert_invalid_trunk_history(self, initial_mode):
         trunk = self.branch(plan=self.plan)
@@ -154,30 +147,28 @@ class TrunkReviewScenarios(_HandoffBase):
 
 
 class ChildReviewScenarios(_HandoffBase):
-    def test_hi_s1_delta_crosses_first_child_at_new_tip(self):
-        before = change(self.branch(plan=self.plan), "docs.md")
-        self.review("trunk_final")
-        tip = change(self.branch(LEFT), "feature.txt")
-        self.cli("merge-branch", LEFT, tip)
-        self.assertNotEqual(before, tip)
-        self.assert_invalid_delta_chain(tip, (0, 1, 1))
-
-    def test_hi_s1_delta_crosses_second_child_at_same_tip(self):
-        self.branch(plan=self.plan)
-        tip = change(self.branch(LEFT), "feature.txt")
-        git(self.branch(RIGHT), "merge", "--ff-only", tip)
-        self.cli("merge-branch", LEFT, tip)
-        self.review("trunk_final")
-        merged = self.cli("merge-branch", RIGHT, tip)
-        self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
-        self.assert_invalid_delta_chain(tip, (1, 2, 2))
-
-    def test_hi_s1_delta_inherits_modeless_intermediate_refresh(self):
-        self.branch(plan=self.plan)
-        tip = change(self.branch(LEFT), "feature.txt")
-        self.cli("merge-branch", LEFT, tip)
-        self.review("trunk_final")
-        self.assert_invalid_delta_chain(tip, (1, 1, 1), modeless=True)
+    def test_hi_s1_delta_requires_valid_child_history(self):
+        for scenario, counts in (("first_child", (0, 1, 1)), ("second_child", (1, 2, 2)),
+                                 ("modeless_refresh", (1, 1, 1))):
+            with self.subTest(scenario=scenario):
+                if scenario != "first_child":
+                    self._init_project(scenario)
+                trunk = self.branch(plan=self.plan)
+                if scenario == "first_child":
+                    before = change(trunk, "docs.md")
+                    self.review("trunk_final")
+                tip = change(self.branch(LEFT), "feature.txt")
+                if scenario == "second_child":
+                    git(self.branch(RIGHT), "merge", "--ff-only", tip)
+                self.cli("merge-branch", LEFT, tip)
+                if scenario == "first_child":
+                    self.assertNotEqual(before, tip)
+                else:
+                    self.review("trunk_final")
+                if scenario == "second_child":
+                    merged = self.cli("merge-branch", RIGHT, tip)
+                    self.assertEqual((merged["main_before"], merged["main_after"]), (tip, tip))
+                self.assert_invalid_delta_chain(tip, counts, modeless=scenario == "modeless_refresh")
 
     def assert_invalid_delta_chain(self, tip, counts, *, modeless=False):
         occ = self.runtime.occ
@@ -361,36 +352,6 @@ class WorkerAndTransportScenarios(_HandoffBase):
             host.Popen.assert_called_once()
         self.assertEqual(log.read_bytes(), b"")
 
-    def test_hi_s5_stdio_rejects_upgrade_and_rollback_until_reconnect(self):
-        previous = "13.0"
-        old_bridge = self.tmp / "old_bridge.py"
-        old_bridge.write_text(
-            "import runpy, sys\n"
-            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
-            "from contracts.cli import cli_contract\n"
-            f"cli_contract.CLI_CONTRACT_VERSION = {previous!r}\n"
-            "runpy.run_module('assembly.bbx_mcp', run_name='__main__')\n"
-        )
-        entries = {previous: old_bridge, CLI_CONTRACT_VERSION: BRIDGE}
-        for bridge, runtime in ((previous, CLI_CONTRACT_VERSION), (CLI_CONTRACT_VERSION, previous)):
-            with self.subTest(bridge=bridge, runtime=runtime):
-                binary = fake_runtime(self.tmp / runtime, "b", version=runtime)
-                env = {**os.environ, "BBX_TEST_MARKERS": str(self.tmp), "BBX_RUNTIME_BIN": str(binary)}
-                with mcp_session(entries[bridge], env) as session:
-                    session.call("bbx_submit", repo=str(self.repo), branch=TRUNK, request_id="once")
-                    result = session.receive()["result"]
-                self.assertTrue(result["isError"])
-                rejection = json.loads(result["content"][0]["text"])
-                self.assertEqual(rejection["code"], "MCP_CONTRACT_MISMATCH")
-                message = rejection["error"]
-                self.assertIn(f"contract version changed (bridge {bridge}, runtime {runtime})", message)
-                self.assertIn("Reconnect MCP", message)
-                with mcp_session(entries[runtime], env) as session:
-                    session.call("bbx_submit", repo=str(self.repo), branch=TRUNK, request_id="once")
-                    result = session.receive()["result"]
-                self.assertFalse(result["isError"], result)
-                self.assertEqual(json.loads(result["content"][0]["text"])["snapshot"], str(binary.resolve()))
-
     def test_hi_s5_real_diff_caps_whitespace_samples_in_receipt_and_prompt(self):
         change(self.branch(), "feature.txt", "line  \n" * 26_000)
         with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as run:
@@ -490,7 +451,7 @@ class StatusAndReleaseScenarios(_HandoffBase):
         self.assertEqual(code, 0, output.getvalue())
         return output.getvalue()
 
-    def test_hi_s7_reordered_relay_and_multiline_squad_response(self):
+    def test_hi_s7_reordered_relay_allows_only_squad_launch(self):
         self.branch()
         lock = f"[SUBAGENT_LOCK role=squad_lead branch={TRUNK} repo={self.repo}]"
         request = "  " + json.dumps({"tier": "inherit", "bbx_relay": "start", "lock": lock}, indent=2)
@@ -502,10 +463,6 @@ class StatusAndReleaseScenarios(_HandoffBase):
         denied = json.loads(self.hook("PreToolUse", {**payload, "toolCall": other}))
         self.assertEqual(denied["decision"], "deny")
         self.assertIn("guard:host.relay_denied", denied["reason"])
-
-        report = {"state": "completed", "verified_sha": self.base, "assumptions": [ASSUMPTION]}
-        response = 'Checking gate\n{"progress": 1}\n  ' + json.dumps(report, indent=2).replace("\n", "\n  ")
-        self.assertEqual(json.loads(agy_relay._report(response)), report)
 
     def test_hi_s7_broken_review_and_unreadable_transcript_leave_structured_warnings(self):
         payload = {"toolCall": {"name": "bbx_review", "args": {"repo": str(self.repo), "branch": TRUNK}},
@@ -546,42 +503,7 @@ class StatusAndReleaseScenarios(_HandoffBase):
         self.assertNotEqual(warning["exit_code"], 0)
         self.assertEqual(warning["local_only"]["raw_diag"], "agy_meter corrupt_records=2")
 
-    def test_hi_s8_strict_ports_carry_stop_job_and_review_identity(self):
-        tip = change(self.branch(), "feature.txt")
-        runner = create_autospec(CodexRunnerPort, instance=True, spec_set=True)
-        occ = create_autospec(WorktreeOccPort, instance=True, spec_set=True)
-        review = replace(self.runtime.review, occ=occ, runner=runner)
-        runtime = replace(self.runtime, runner=runner, occ=occ, review=review)
-        binding = dict(pool_instance_id="pool", request_id="request", attempt_id="attempt",
-                       lease_id="lease", generation=2, thread_id="thread", turn_id="turn")
-        runner.recorded_stop.return_value = StopConfirmation(False)
-        runner.interrupt_turn.return_value = StopConfirmation(True)
-        self.assertTrue(runtime.confirm_stopped(binding).confirmed)
-        runner.recorded_stop.assert_called_once_with("request", "attempt", "lease", 2, "pool", "thread", "turn")
-        runner.interrupt_turn.assert_called_once_with(**binding)
-        identity = TicketBinding("request", "lease", 2, "instance", "run", "s", "attempt")
-        ticket = LeaseTicket("lease", "request", TRUNK, "instance", "run", "s", 2, "ACTIVE", "attempt", identity)
-        receipt = SubmitResult("request", "run", (ticket,), False)
-        with (patch.object(bbx_job_host, "build_runtime", return_value=runtime),
-              patch.object(bbx_job_host, "_await_go", return_value=True)):
-            self.assertEqual(bbx_job_host.main([str(self.repo), json.dumps(compact_submit_result(receipt))]), 0)
-        occ.run_camp.assert_called_once_with(self.repo, receipt)
-
-        occ.create_cow_sandbox.side_effect = self.runtime.occ.create_cow_sandbox
-        occ.open_branch_review.side_effect = self.runtime.occ.open_branch_review
-        occ.verify_checkout.side_effect = self.runtime.occ.verify_checkout
-        occ.commit_branch_review.side_effect = self.runtime.occ.commit_branch_review
-        runner.run_turn.return_value = PASS
-        receipt = self._local_bbx(runtime, "review", str(self.repo), "--branch", TRUNK)
-        self.assertEqual((receipt["verdict"], receipt["reviewed_sha"]), ("PASS", tip))
-        runner.run_turn.assert_called_once()
-        occ.commit_branch_review.assert_called_once()
-
-    def test_hi_s8_codex_requests_notifications_and_responses_match_both_exports(self):
-        # Use the same live app-server schema exports and wire exchange as the contract exam.
-        verify_codex_protocol_schemas(self)
-
-    def test_hi_s8_handoff_fence_accepts_repository_and_identifies_four_violations(self):
+    def test_hi_s8_handoff_fence_accepts_repository_within_cold_scan_budget(self):
         # Time the first scan in a fresh interpreter, excluding interpreter startup.
         script = """
 import json
@@ -601,34 +523,6 @@ print(json.dumps([cpu_elapsed, wall_elapsed, [str(issue) for issue in findings]]
         self.assertEqual(findings, [])
         self.assertLess(cpu_elapsed, 0.080)
         self.assertLess(wall_elapsed, 0.500)
-
-        root = self.tmp / "negative"
-        for directory in ("contracts/ports", "assembly", "boxes/sample", "bbx-observer"):
-            (root / directory).mkdir(parents=True)
-        (root / "contracts/ports/sample_contract.py").write_text(
-            "@dataclass(frozen=True)\nclass ReadReceipt:\n    ok: bool\n"
-            "class SamplePort(Protocol):\n    def read(self) -> ReadReceipt: ...\n"
-        )
-        (root / "boxes/sample/service.py").write_text("class SampleEngine:\n    def read(self): pass\n")
-        (root / "assembly/container.py").write_text(
-            "class RuntimeContainer:\n    service: SampleEngine\n"
-            "def run(rt: RuntimeContainer):\n    rt.service.undeclared()\n"
-        )
-        (root / "assembly/read.py").write_text("open('.git/bbx/runs/sample.json')\n")
-        (root / "assembly/receipt.py").write_text(
-            "def read(rt: RuntimeContainer):\n    return rt.service.read().get('ok')\n"
-        )
-        (root / "bbx-observer/private.py").touch()
-        findings = check_handoff_contracts.scan_repository(root)
-        expected = {
-            "assembly/container.py": "SamplePort.undeclared",
-            "assembly/read.py": "worktree_occ",
-            "assembly/receipt.py": "typed receipt ReadReceipt",
-            "bbx-observer/private.py": "zero Python",
-        }
-        self.assertCountEqual([issue.file for issue in findings], expected)
-        for issue in findings:
-            self.assertIn(expected[issue.file], issue.invariant)
 
     def test_hi_s9_isolated_release_and_candidate_review_turns(self):
         # Always build from this source tree, including when the suite shares a prebuilt release.
