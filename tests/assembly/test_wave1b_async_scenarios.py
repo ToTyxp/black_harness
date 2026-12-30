@@ -324,11 +324,11 @@ raise SystemExit(bbx_cli.main())
         finally:
             state.write_bytes(saved)
 
-    def assert_first_abort_parked(self, ticket):
+    def assert_first_abort_parked(self, ticket, target="result"):
         key = ticket["lease_id"]
         code, result = self._run_bbx("abort", str(self.repo), *self.options, "--lease-id", key)
         self.assertEqual((code, result.get("state")), (1, "UNKNOWN"), result)
-        self.submit("result", request="replacement", error="SCOPE_CONFLICT")
+        self.submit(target, request=f"replacement-{target}", error="SCOPE_CONFLICT")
 
     def assert_parked(self, ticket):
         self.assert_first_abort_parked(ticket)
@@ -395,17 +395,14 @@ raise SystemExit(bbx_cli.main())
         self.assertEqual(result["state"], "ABORTED")
         self.assertFalse(self.leases())
 
-    def test_s3_interrupt_rejection_preserves_scope(self):
+    def test_s3_interrupt_rejection_and_timeout_preserve_scope(self):
         self.configure()
-        ticket, = self.submit("result", extra="REJECT_INTERRUPT")["tickets"]
-        self.ready(1)
-        self.assert_first_abort_parked(ticket)
-
-    def test_s3_interrupt_timeout_preserves_scope(self):
-        self.configure()
-        ticket, = self.submit("result", extra="TIMEOUT_INTERRUPT")["tickets"]
-        self.ready(1)
-        self.assert_first_abort_parked(ticket)
+        cases = (("reject", "REJECT_INTERRUPT"), ("timeout", "TIMEOUT_INTERRUPT"))
+        for count, (target, extra) in enumerate(cases, start=1):
+            with self.subTest(target=target):
+                ticket, = self.submit(target, extra=extra)["tickets"]
+                self.ready(count)
+                self.assert_first_abort_parked(ticket, target)
 
     def test_s3_shared_server_crash_parks_all_jobs(self):
         self.configure()
