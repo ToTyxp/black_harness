@@ -8,7 +8,7 @@ BBX 将只读观测前端彻底迁出四层 Python 底座，在仓库顶层设�
 
 四层底座同步彻底退役旧观测盒（observer_ui）、旧观测端口契约模块（observer_contract）、旧投影生成脚本（gen_observer_projection）以及 `bbx status` 上的全部 `--observer*` 参数与 Python 侧 `Observer*` DTO，根除受限分支队长或副队长借道 `bin/bbx` 读取受保护会话日志的 Confused Deputy 边界漏洞。[发版装配](../../../../assembly/build_release.py) 与 [publish-release.sh](../../../../scripts/publish-release.sh) 将事前快照收敛为两件套（`bbx-runtime` 与 `bbx-conductor`），同时在 `validate_release_snapshot(rollback=True)` 中保留对历史三件套（含旧版插件侧车目录）快照的回滚校验兼容。
 
-跨语言一致性由两条确定性门禁共同锁死：[check_handoff_contracts.py](../../../../scripts/checks/check_handoff_contracts.py) 硬拒 `bbx-observer/` 中出现 `.py` 文件与外部命令执行调用，`check_hardcoding_ssot.py` 延续对观测端空 `catch` 与裸诊断透传的静态扫描；[test_observer_subproject.py](../../../../tests/assembly/test_observer_subproject.py) 在 `make check` 内由 Python 写入真实 `.git/bbx/`、事件文件与模拟热池套接字，再交由 Node `reader.mjs` 直读校验，防止跨语言字段漂移。[运行面契约](../../../../docs/architecture/runtime-surface.md)
+跨语言一致性由两条确定性门禁共同锁死：[check_handoff_contracts.py](../../../../scripts/checks/check_handoff_contracts.py) 硬拒 `bbx-observer/` 中出现 `.py` 文件与外部命令执行调用，`check_hardcoding_ssot.py` 延续对观测端空 `catch` 与裸诊断透传的静态扫描；[观测子项目总装测试](../../../../tests/suites.json#assembly-mcp-and-hooks) 在 `make check` 内由 Python 写入真实 `.git/bbx/`、事件文件与模拟热池套接字，再交由 Node `reader.mjs` 直读校验，防止跨语言字段漂移。[运行面契约](../../../../docs/architecture/runtime-surface.md)
 
 ## Alternatives considered
 
