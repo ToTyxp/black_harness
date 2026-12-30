@@ -994,3 +994,153 @@ test('AGY invoke_subagent locks and explicit command Cwd/git -C targets enforce 
     assert.deepEqual(mixedFacts[0].payload.conflict_steps, expectConflict ? [2] : undefined);
   }
 });
+
+test('AGY host file read/edit tools verify target paths, symlinks and relative Cwd while revoking cross-repo prose', async t => {
+  const { dir, repo, save, ts } = fixture(t);
+  const foreign = join(dir, 'foreign-repo');
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const convId = 'file-auth';
+  const transcriptPath = join(dir, `.gemini/antigravity/brain/${convId}/.system_generated/logs/transcript.jsonl`);
+  const ownPlan = join(dir, `.gemini/antigravity/brain/${convId}/implementation_plan.md`);
+  const guidanceDoc = join(dir, '.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md');
+  const sharedCoordPlan = join(dir, '.gemini/antigravity/brain/coord-owner/implementation_plan.md');
+  const foreignPlan = join(dir, '.gemini/antigravity/brain/coord-owner/foreign_plan.md');
+  save(join(repo, 'README.md'), '# local');
+  save(join(repo, 'src/app.mjs'), 'export default 1;');
+  save(ownPlan, '# plan');
+  save(guidanceDoc, '# workflows');
+  save(sharedCoordPlan, '# frozen local plan');
+  save(foreignPlan, '# foreign plan');
+  save(join(foreign, 'secret.txt'), 'TOP_SECRET_B');
+  symlinkSync(join(foreign, 'secret.txt'), join(repo, 'escape-link.txt'));
+  symlinkSync(join(foreign, 'missing-subdir'), join(repo, 'dangling-escape'));
+
+  const localBranchStep = {
+    type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), content: 'LOCAL_BRANCH_PROSE',
+    tool_calls: [{ id: 'br1', name: 'bbx_branch', arguments: { repo, branch: 'feat/ui', gate: 'true', goal: 'g' } }],
+  };
+  const localBranchReceipt = {
+    type: 'GENERIC', tool_call_id: 'br1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: 'refs/heads/feat/ui', instance_id: 'inst-local', contract_version: 1,
+    }),
+  };
+
+  // Positive: local repo read/edit, own brain plan, read-only guidance root, frozen localReadFiles, and Cwd+relative search
+  save(transcriptPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'LOCAL_GOAL' },
+    localBranchStep, localBranchReceipt,
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'READ_LOCAL_FILES',
+      tool_calls: [
+        { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'README.md') } },
+        { id: 'r2', name: 'view_file', arguments: { TargetFile: ownPlan } },
+        { id: 'r3', name: 'read_file', arguments: { Path: guidanceDoc } },
+        { id: 'r4', name: 'read_file', arguments: { Path: sharedCoordPlan } },
+        { id: 'r5', name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'src' } },
+        { id: 'w1', name: 'edit_file', arguments: { Path: join(repo, 'src/app.mjs') } },
+      ] },
+  ]));
+  const okFacts = await ingestAgySteps(convId, {
+    repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo]]),
+    localIds: { instances: new Set(['inst-local']) },
+    localReadFiles: [sharedCoordPlan],
+  }, createTraceCaches());
+  assert.equal(okFacts[0].payload.single_repo, true);
+  assert.equal(okFacts[0].payload.boundary_steps, undefined);
+  assert.equal(okFacts[0].payload.conflict_steps, undefined);
+  assert.doesNotMatch(JSON.stringify(okFacts.slice(1)), /host_reads|host_writes|README|app\.mjs/);
+
+  // Negative: foreign read, symlink escape, dangling symlink escape, .. traversal, write to guidance root, unanchored relative path
+  for (const [badCall, expectConflict] of [
+    [{ name: 'read_file', arguments: { Path: join(foreign, 'secret.txt') } }, true],
+    [{ name: 'view_file', arguments: { AbsolutePath: join(repo, 'escape-link.txt') } }, true],
+    [{ name: 'read_file', arguments: { Path: join(repo, 'dangling-escape/secret.txt') } }, true],
+    [{ name: 'read_file', arguments: { Path: `${repo}/../foreign-repo/secret.txt` } }, true],
+    [{ name: 'read_file', arguments: { Path: foreignPlan } }, true],
+    [{ name: 'grep_search', arguments: { Cwd: repo, SearchPath: '../foreign-repo' } }, true],
+    [{ name: 'write_file', arguments: { Path: guidanceDoc } }, true],
+    [{ name: 'read_file', arguments: { Path: 'src/app.mjs' } }, false],
+  ]) {
+    save(transcriptPath, jsonl([
+      { type: 'USER_INPUT', created_at: ts, content: 'LOCAL_GOAL' },
+      localBranchStep, localBranchReceipt,
+      { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'FOREIGN_FILE_PROSE',
+        tool_calls: [{ id: 'bad2', ...badCall }] },
+    ]));
+    const rejectedFacts = await ingestAgySteps(convId, {
+      repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo]]),
+      localIds: { instances: new Set(['inst-local']) },
+      localReadFiles: [sharedCoordPlan],
+    }, createTraceCaches());
+    assert.equal(rejectedFacts[0].payload.single_repo, false, JSON.stringify(badCall));
+    assert.deepEqual(rejectedFacts[0].payload.boundary_steps, [2]);
+    assert.deepEqual(rejectedFacts[0].payload.conflict_steps, expectConflict ? [2] : undefined);
+  }
+});
+
+test('repository named bbx distinguishes git -C path arguments from wrapped or unverified BBX CLI executables', async t => {
+  const { dir, save, ts } = fixture(t);
+  const bbxRepo = join(dir, 'bbx');
+  const otherRepo = join(dir, 'other');
+  mkdirSync(bbxRepo, { recursive: true });
+  mkdirSync(otherRepo, { recursive: true });
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const convId = 'bbx-named-repo';
+  const transcriptPath = join(dir, `.gemini/antigravity/brain/${convId}/.system_generated/logs/transcript.jsonl`);
+  const branchStep = targetRepo => ({
+    type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), content: 'OPEN_BRANCH',
+    tool_calls: [{ id: 'br1', name: 'bbx_branch', arguments: { repo: targetRepo, branch: 'feat/ui', gate: 'true', goal: 'g' } }],
+  });
+  const branchReceipt = {
+    type: 'GENERIC', tool_call_id: 'br1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: 'refs/heads/feat/ui', instance_id: 'inst-bbx', contract_version: 1,
+    }),
+  };
+
+  // 1. Local git -C /.../bbx status (including env wrapper) stays verified & single_repo=true
+  save(transcriptPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'CHECK_BBX_REPO' },
+    branchStep(bbxRepo), branchReceipt,
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'GIT_STATUS_LOCAL',
+      tool_calls: [{ id: 'g2', name: 'run_command', arguments: {
+        CommandLine: `git -C "${bbxRepo}" status --short && env GIT_OPTIONAL_LOCKS=0 git -C ${bbxRepo} rev-parse HEAD`,
+      } }] },
+  ]));
+  const localBbx = await ingestAgySteps(convId, {
+    repo: bbxRepo, singleRepo: true, stepRepos: new Map([[1, bbxRepo], [2, bbxRepo]]),
+    localIds: { instances: new Set(['inst-bbx']) },
+  }, createTraceCaches());
+  assert.equal(localBbx[0].payload.single_repo, true);
+  assert.equal(localBbx[0].payload.boundary_steps, undefined);
+  assert.equal(localBbx[0].payload.conflict_steps, undefined);
+
+  // 2. Foreign git -C /.../bbx from otherRepo (and git -C /.../other from bbxRepo) records conflict_steps & revokes prose
+  save(transcriptPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'CHECK_OTHER_REPO' },
+    branchStep(otherRepo), branchReceipt,
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'FOREIGN_BBX_GIT_C',
+      tool_calls: [{ id: 'g2', name: 'run_command', arguments: { CommandLine: `git -C "${bbxRepo}" status` } }] },
+  ]));
+  const foreignGitC = await ingestAgySteps(convId, {
+    repo: otherRepo, singleRepo: true, stepRepos: new Map([[1, otherRepo], [2, otherRepo]]),
+    localIds: { instances: new Set(['inst-bbx']) },
+  }, createTraceCaches());
+  assert.equal(foreignGitC[0].payload.single_repo, false);
+  assert.deepEqual(foreignGitC[0].payload.boundary_steps, [2]);
+  assert.deepEqual(foreignGitC[0].payload.conflict_steps, [2]);
+
+  // 3. Wrapped / subshell BBX CLI commands remain conservatively unverified
+  for (const cmd of [`env FOO=1 bbx status "${bbxRepo}"`, `sh -c 'bbx status ${bbxRepo}'`]) {
+    save(transcriptPath, jsonl([
+      { type: 'USER_INPUT', created_at: ts, content: 'WRAPPED_BBX' },
+      branchStep(bbxRepo), branchReceipt,
+      { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'WRAPPED_CALL',
+        tool_calls: [{ id: 'w2', name: 'run_command', arguments: { CommandLine: cmd } }] },
+    ]));
+    const wrapped = await ingestAgySteps(convId, {
+      repo: bbxRepo, singleRepo: true, stepRepos: new Map([[1, bbxRepo], [2, bbxRepo]]),
+      localIds: { instances: new Set(['inst-bbx']) },
+    }, createTraceCaches());
+    assert.equal(wrapped[0].payload.single_repo, false, cmd);
+    assert.deepEqual(wrapped[0].payload.boundary_steps, [2]);
+  }
+});

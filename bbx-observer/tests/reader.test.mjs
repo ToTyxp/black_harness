@@ -2057,3 +2057,137 @@ test('multi-repo coordinator foreign squad-lead dispatch and foreign Cwd withhol
   assert.doesNotMatch(JSON.stringify(detail),
     /MULTI_REPO_PRIVATE_USER_PROMPT|MULTI_REPO_STEP1_PROSE|FOREIGN_SQUAD_DISPATCH_SECRET|FOREIGN_CWD_COMMAND_SECRET|FOREIGN_TEST_STDOUT/);
 });
+
+test('repo named bbx preserves squad lead and single-repo prose across git -C and plan reads while multi-repo read_file revokes prose', async t => {
+  const f = fixture(t);
+  const { dir, journal, save, ts } = f;
+  const bbxRepo = join(dir, 'bbx');
+  const bbxRoot = join(bbxRepo, '.git/bbx');
+  const foreignRepo = join(dir, 'repo-b');
+  mkdirSync(bbxRoot, { recursive: true });
+  mkdirSync(join(bbxRepo, '.git/objects'));
+  mkdirSync(join(bbxRepo, '.git/refs'));
+  save(join(bbxRepo, '.git/HEAD'), 'ref: refs/heads/main');
+  save(join(bbxRepo, 'README.md'), '# bbx local readme');
+  save(join(foreignRepo, 'secret.env'), 'REPO_B_SECRET_KEY=hunter2');
+
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const singleCoordId = 'c0000000-0000-4000-8000-000000000311';
+  const leadId = 'c0000000-0000-4000-8000-000000000312';
+  const mixedCoordId = 'c0000000-0000-4000-8000-000000000313';
+  const planPath = join(dir, `.gemini/antigravity/brain/${singleCoordId}/implementation_plan.md`);
+  save(planPath, '# Approved Plan for feat/bbx-trace');
+
+  const bbxBranch = {
+    target_ref: 'refs/heads/feat/bbx-trace', instance_id: 'inst-bbx-1', contract_version: 1,
+    gate_evidence: { instance_id: 'inst-bbx-1', created_at: at(0) },
+    contract: { base_ref: 'refs/heads/main', plan: planPath, protect: ['AGENTS.md'] },
+  };
+  save(join(bbxRoot, 'instances/bbx-trace.json'), bbxBranch);
+  save(join(bbxRoot, 'runs/run-bbx-1.json'), {
+    run_id: 'run-bbx-1', instance_id: bbxBranch.instance_id, target_ref: bbxBranch.target_ref,
+    planned_slices: ['s1'], slices: { s1: { rounds: [] } },
+  });
+
+  // 1. Single-repo coordinator on /.../bbx reading local README + running git -C /.../bbx status
+  const singleCoordPath = join(dir, `.gemini/antigravity/brain/${singleCoordId}/.system_generated/logs/transcript.jsonl`);
+  save(singleCoordPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'SINGLE_REPO_BBX_COORDINATOR_GOAL' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'SINGLE_COORD_OPEN_BRANCH',
+      tool_calls: [{ id: 'cb1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo: bbxRepo, branch: 'feat/bbx-trace', plan: planPath, gate: 'true',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'cb1', content: JSON.stringify({
+      ok: true, branch: 'feat/bbx-trace', target_ref: bbxBranch.target_ref, instance_id: bbxBranch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'SINGLE_COORD_LOCAL_INSPECT_PROSE',
+      tool_calls: [
+        { id: 'cr2', name: 'read_file', arguments: JSON.stringify({ Path: join(bbxRepo, 'README.md') }) },
+        { id: 'cg2', name: 'run_command', arguments: JSON.stringify({ CommandLine: `git -C "${bbxRepo}" status --short` }) },
+      ] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'cr2', content: '# bbx local readme' },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'cg2', content: '' },
+  ]));
+
+  // 2. Squad lead locked to /.../bbx reading coordinator planPath + running git -C /.../bbx status + bbx_submit
+  const leadPath = join(dir, `.gemini/antigravity/brain/${leadId}/.system_generated/logs/transcript.jsonl`);
+  save(leadPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(2),
+      content: `[SUBAGENT_LOCK role=squad_lead branch=feat/bbx-trace repo=${bbxRepo} protect=AGENTS.md]` },
+    { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 1, content: 'SQUAD_LEAD_READ_PLAN_PROSE',
+      tool_calls: [{ id: 'lp1', name: 'read_file', arguments: JSON.stringify({ Path: planPath }) }] },
+    { type: 'GENERIC', created_at: at(3), tool_call_id: 'lp1', content: '# Approved Plan for feat/bbx-trace' },
+    { type: 'PLANNER_RESPONSE', created_at: at(4), step_index: 2, content: 'SQUAD_LEAD_GIT_C_BBX_PROSE',
+      tool_calls: [{ id: 'lg2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: `git -C "${bbxRepo}" status --short`,
+      }) }] },
+    { type: 'GENERIC', created_at: at(4), tool_call_id: 'lg2', content: '' },
+    { type: 'PLANNER_RESPONSE', created_at: at(5), step_index: 3, content: 'SQUAD_LEAD_SUBMIT_PROSE',
+      tool_calls: [{ id: 'ls3', name: 'bbx_submit', arguments: JSON.stringify({
+        repo: bbxRepo, branch: 'feat/bbx-trace', request_id: 'req-1', verify_cmd: 'true', allow: ['README.md'],
+      }) }] },
+    { type: 'GENERIC', created_at: at(5), tool_call_id: 'ls3', content: JSON.stringify({
+      ok: true, instance_id: bbxBranch.instance_id, run_id: 'run-bbx-1', preflight_event_id: 'evt_sub_bbx_1',
+    }) },
+  ]));
+
+  // 3. Multi-repo coordinator metered by Stop on /.../bbx that reads repo-b/secret.env via read_file
+  const mixedCoordPath = join(dir, `.gemini/antigravity/brain/${mixedCoordId}/.system_generated/logs/transcript.jsonl`);
+  save(mixedCoordPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(1), content: 'MULTI_WS_USER_PROMPT_WITH_B_CONTEXT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 1, content: 'MIXED_STEP1_BRANCH_PROSE',
+      tool_calls: [{ id: 'mb1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo: bbxRepo, branch: 'feat/bbx-trace', plan: planPath, gate: 'true',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'mb1', content: JSON.stringify({
+      ok: true, branch: 'feat/bbx-trace', target_ref: bbxBranch.target_ref, instance_id: bbxBranch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 2, content: 'MIXED_STEP2_FOREIGN_READ_PROSE',
+      tool_calls: [{ id: 'mr2', name: 'read_file', arguments: JSON.stringify({
+        Path: join(foreignRepo, 'secret.env'),
+      }) }] },
+    { type: 'GENERIC', created_at: at(3), tool_call_id: 'mr2', content: 'REPO_B_SECRET_KEY=hunter2' },
+    { type: 'PLANNER_RESPONSE', created_at: at(4), step_index: 3, content: 'SUMMARIZED_HUNTER2_FROM_REPO_B', tool_calls: [] },
+  ]));
+
+  save(journal, jsonl([
+    { event_id: 'evt_hook_single', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo: bbxRepo, workspace: bbxRepo, conversation_id: singleCoordId, transcript_path: singleCoordPath, raw_diag: '' } },
+    { event_id: 'evt_sub_bbx_1', ts: at(5), component: 'worktree_occ', action: 'submit',
+      exit_code: 0, duration_ms: 9, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo: bbxRepo, workspace: bbxRepo },
+      metrics: { instance_id: bbxBranch.instance_id, run_id: 'run-bbx-1', branch: 'feat/bbx-trace' } },
+    { event_id: 'evt_hook_mixed', ts: at(2), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo: bbxRepo, workspace: bbxRepo, conversation_id: mixedCoordId, transcript_path: mixedCoordPath, raw_diag: '' } },
+    agyResponse(bbxRepo, singleCoordId, 1, at(1), 10),
+    agyResponse(bbxRepo, singleCoordId, 2, at(2), 12),
+    agyResponse(bbxRepo, leadId, 1, at(3), 14),
+    agyResponse(bbxRepo, leadId, 2, at(4), 16),
+    agyResponse(bbxRepo, leadId, 3, at(5), 18),
+    agyResponse(bbxRepo, mixedCoordId, 1, at(2), 20),
+    agyResponse(bbxRepo, mixedCoordId, 2, at(3), 22),
+    agyResponse(bbxRepo, mixedCoordId, 3, at(4), 24),
+  ]));
+
+  const replay = await readTraceReplay(bbxRepo, Date.parse(at(10)));
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+
+  // Squad lead step 2 (git -C /.../bbx status) retains squad lead attribution on tree:inst-bbx-1
+  const leadSteps = replay.linked.steps.filter(s => s.conv_id === leadId).sort((a, b) => a.step_index - b.step_index);
+  assert.equal(leadSteps.length, 3);
+  assert.ok(leadSteps.every(s => s.trace_id === `tree:${bbxBranch.instance_id}` && s.lead === true && !s.boundary));
+
+  const singleDetail = await readDetail(bbxRepo, `agy:${singleCoordId}`);
+  assert.match(JSON.stringify(singleDetail), /SINGLE_COORD_LOCAL_INSPECT_PROSE/);
+
+  const leadDetail = await readDetail(bbxRepo, `agy:${leadId}`);
+  assert.match(JSON.stringify(leadDetail), /SQUAD_LEAD_GIT_C_BBX_PROSE/);
+
+  // Multi-repo coordinator prose is completely revoked after reading repo-b/secret.env
+  const mixedDetail = await readDetail(bbxRepo, `agy:${mixedCoordId}`);
+  assert.deepEqual(mixedDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(mixedDetail),
+    /MULTI_WS_USER_PROMPT_WITH_B_CONTEXT|MIXED_STEP1_BRANCH_PROSE|MIXED_STEP2_FOREIGN_READ_PROSE|REPO_B_SECRET_KEY|hunter2|SUMMARIZED_HUNTER2/);
+});

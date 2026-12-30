@@ -187,6 +187,14 @@ async function agySources(input, rollouts, paths, cache, corrupt) {
   const preliminary = correlateFacts({ ...input,
     facts: [...input.facts, ...rollouts, ...headers] });
   const localIds = localReceiptIds(preliminary, input.facts, paths);
+  const localReadFiles = [];
+  for (const row of preliminary.instances.values()) {
+    if (typeof row.plan === 'string' && row.plan.startsWith('/')) localReadFiles.push(row.plan);
+    for (const r of row.reviews ?? []) {
+      if (typeof r.out_path === 'string' && r.out_path.startsWith('/')) localReadFiles.push(r.out_path);
+    }
+  }
+  const pathMemo = new Map();
   const result = [];
   for (const header of headers) {
     const { conv_id, lock } = header.payload;
@@ -200,6 +208,7 @@ async function agySources(input, rollouts, paths, cache, corrupt) {
     for (const [index, path] of owner?.stepRepos ?? []) stepRepos.set(index, path === input.repo ? repo : path);
     try {
       const rows = await ingestAgySteps(conv_id, { repo, stepRepos, paths, anchoredHint, localIds,
+        localReadFiles, pathMemo,
         receipts: conversationReceipts(receipts, owner?.pointers),
         singleRepo: !owner || (owner.repos.size === 1 && owner.repos.has(input.repo)) }, cache);
       result.push(...rows);

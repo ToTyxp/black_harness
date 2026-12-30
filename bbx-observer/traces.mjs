@@ -1,10 +1,10 @@
-import { join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   MAX_JSONL_LINE_BYTES, ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
 import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
-import { ByteBudgetLru, JsonlTailCursor, decode, hash, inspect, names, pathKey, read, roots,
+import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, hash, inspect, names, pathKey, read, roots,
   systemPath, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
@@ -604,9 +604,22 @@ function operand(input, keys, absent) {
 
 const bbxServer = name => typeof name === 'string' && (name === 'bbx' || name.endsWith('_bbx'));
 const rawBbx = line => /(?:^|[^A-Za-z0-9_.-])(?:bbx|bbx\.py|bbx_cli(?:\.py)?)(?:$|[^A-Za-z0-9_.-])|assembly[/.]bbx_cli|bbx[-_]runtime/i.test(line);
-const mentionsBbx = line => rawBbx(line) || rawBbx(line.replace(/\\\n|['"\\]/g, ''));
 const isPythonBin = token => /(?:^|\/)python(?:\d+(?:\.\d+)*)?$/i.test(token ?? '');
 const bbxSubagents = new Set(['bbx-squad-lead', 'bbx-deputy-lead', 'bbx-codex-relay']);
+const shellWrappers = new Set(['env', 'command', 'exec', 'time', 'nohup']);
+const hostFileReads = new Set([
+  'find_by_name', 'grep_search', 'list_dir', 'read_file', 'view_code_item', 'view_file', 'view_file_outline',
+]);
+const hostFileEdits = new Set([
+  'move_file', 'rename_file', 'move_directory', 'rename_directory', 'delete_directory', 'delete_file',
+  'remove_directory', 'remove_file', 'apply_patch', 'applypatch', 'copy_file', 'create_directory', 'create_file',
+  'edit_file', 'multi_replace_file_content', 'replace_file_content', 'write_file', 'write_to_file',
+]);
+const hostPathKeys = new Set([
+  'absolutepath', 'directorypath', 'file', 'filepath', 'filepaths', 'path', 'paths', 'searchdirectory',
+  'searchpath', 'searchpaths', 'targetfile', 'sourcepath', 'destinationpath', 'targetpath', 'oldpath', 'newpath',
+  'source', 'destination',
+]);
 
 function extractExplicitCwd(args) {
   const raw = operand(args, ['Cwd', 'cwd', 'WorkingDirectory', 'working_directory'], undefined);
@@ -617,6 +630,170 @@ function extractExplicitCwd(args) {
   if (!path.trim()) return {};
   if (!localPath(path) || resolve(path) !== path) return { unverified: true };
   return { cwd: path };
+}
+
+function hostFileEvidence(toolLower, args) {
+  const cwdInfo = extractExplicitCwd(args);
+  if (cwdInfo.malformed) return null;
+  const cwds = cwdInfo.cwd ? [cwdInfo.cwd] : [];
+  const readTargets = [], writeTargets = [];
+  let unverified = Boolean(cwdInfo.unverified);
+  const bucket = hostFileReads.has(toolLower) ? readTargets : writeTargets;
+  let sawPathField = false;
+  for (const [k, rawVal] of Object.entries(args)) {
+    const normKey = k.toLowerCase().replaceAll('_', '');
+    if (!hostPathKeys.has(normKey)) continue;
+    sawPathField = true;
+    const values = Array.isArray(rawVal) ? rawVal : [rawVal];
+    if (!values.length) {
+      unverified = true;
+      continue;
+    }
+    for (const item of values) {
+      const p = unquote(item);
+      if (typeof p !== 'string' || !p.trim() || /[\x00-\x1f\x7f]/.test(p)) return null;
+      if (p.startsWith('~')) {
+        unverified = true;
+        continue;
+      }
+      if (p.startsWith('/')) {
+        const resolved = resolve(p);
+        if (localPath(resolved)) bucket.push(resolved);
+        if (!localPath(p) || resolved !== p) unverified = true;
+      } else if (cwdInfo.cwd) {
+        const resolved = resolve(cwdInfo.cwd, p);
+        if (localPath(resolved)) bucket.push(resolved);
+        else unverified = true;
+      } else {
+        unverified = true;
+      }
+    }
+  }
+  if (!sawPathField && !cwds.length) unverified = true;
+  return { cwds, readTargets, writeTargets, unverified };
+}
+
+function decodeSimpleShellPath(rawToken) {
+  if (!rawToken || /[$`*?~]/.test(rawToken)) return { unverified: true };
+  if ((rawToken.startsWith('"') && rawToken.endsWith('"')) ||
+      (rawToken.startsWith("'") && rawToken.endsWith("'"))) {
+    if (rawToken.startsWith('"') && /[$`\\!]/.test(rawToken.slice(1, -1))) return { unverified: true };
+    return { path: rawToken.slice(1, -1) };
+  }
+  if (/['"\\]/.test(rawToken)) return { unverified: true };
+  return { path: rawToken };
+}
+
+function inspectShellSegments(line) {
+  const cwds = [];
+  let hasBbx = false, cwdUnverified = false;
+  const segments = line.split(/\r?\n|&&|\|\||[;|]/);
+  for (const rawSeg of segments) {
+    const seg = rawSeg.replace(/^[\s(]+/, '').trim();
+    if (!seg) continue;
+    const tokens = seg.match(/(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s()<>'"])+/g) ?? [];
+    if (!tokens.length) continue;
+    let k = 0;
+    while (k < tokens.length) {
+      const clean = tokens[k].replace(/\\\n|['"\\]/g, '');
+      const eq = clean.indexOf('=');
+      if (eq <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(clean.slice(0, eq))) break;
+      if (clean.slice(0, eq).toUpperCase() === 'BBX_RUNTIME_BIN') hasBbx = true;
+      k++;
+    }
+    while (k < tokens.length) {
+      const clean = tokens[k].replace(/\\\n|['"\\]/g, '').split('/').at(-1).toLowerCase();
+      if (!shellWrappers.has(clean)) break;
+      const isEnv = clean === 'env';
+      k++;
+      while (k < tokens.length) {
+        const opt = tokens[k].replace(/\\\n|['"\\]/g, '');
+        if (opt === '--') { k++; break; }
+        if (opt.startsWith('-')) { k++; continue; }
+        if (isEnv && /^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+          if (opt.toUpperCase().startsWith('BBX_RUNTIME_BIN=')) hasBbx = true;
+          k++;
+          continue;
+        }
+        break;
+      }
+    }
+    const rawExec = tokens[k];
+    if (!rawExec) continue;
+    if (/[$`]/.test(rawExec)) {
+      hasBbx = true;
+      continue;
+    }
+    const cleanExec = rawExec.replace(/\\\n|['"\\]/g, '');
+    const execBase = cleanExec.split('/').at(-1).toLowerCase();
+    if (execBase === 'git') {
+      for (let m = k + 1; m < tokens.length; m++) {
+        const tok = tokens[m], cleanTok = tok.replace(/\\\n|['"\\]/g, '');
+        if (cleanTok === '--') break;
+        if (cleanTok === '-C') {
+          const nextTok = tokens[++m];
+          const decoded = decodeSimpleShellPath(nextTok);
+          if (decoded.unverified) cwdUnverified = true;
+          else if (localPath(decoded.path) && resolve(decoded.path) === decoded.path) cwds.push(decoded.path);
+          else if (decoded.path.startsWith('/') || decoded.path.startsWith('~') || decoded.path.includes('..')) {
+            cwdUnverified = true;
+          }
+          continue;
+        }
+        if (cleanTok.startsWith('-C') && cleanTok.length > 2) {
+          const decoded = decodeSimpleShellPath(tok.replace(/^-C/, ''));
+          if (decoded.unverified) cwdUnverified = true;
+          else if (localPath(decoded.path) && resolve(decoded.path) === decoded.path) cwds.push(decoded.path);
+          else if (decoded.path.startsWith('/') || decoded.path.startsWith('~') || decoded.path.includes('..')) {
+            cwdUnverified = true;
+          }
+          continue;
+        }
+        if (!cleanTok.startsWith('-')) break;
+      }
+      continue;
+    }
+    if (execBase === 'cd') {
+      const targetTok = tokens[k + 1];
+      if (targetTok && targetTok !== '-') {
+        const decoded = decodeSimpleShellPath(targetTok);
+        if (decoded.unverified) {
+          if (targetTok.startsWith('~') || targetTok.includes('/')) cwdUnverified = true;
+        } else if (localPath(decoded.path) && resolve(decoded.path) === decoded.path) {
+          cwds.push(decoded.path);
+        } else if (decoded.path.startsWith('/') || decoded.path.startsWith('~')) {
+          cwdUnverified = true;
+        }
+      }
+      continue;
+    }
+    if (['sh', 'bash', 'zsh'].includes(execBase)) {
+      const hasDashC = tokens.slice(k + 1).some(t => /^-[A-Za-z]*c$/.test(t.replace(/\\\n|['"\\]/g, '')));
+      if (hasDashC && (rawBbx(seg) || rawBbx(seg.replace(/\\\n|['"\\]/g, '')))) hasBbx = true;
+      continue;
+    }
+    if (isPythonBin(cleanExec)) {
+      let m = k + 1;
+      while (m < tokens.length && /^-[BEISs]+$/.test(tokens[m].replace(/\\\n|['"\\]/g, ''))) m++;
+      if (tokens[m]?.replace(/\\\n|['"\\]/g, '') === '--') m++;
+      const scriptRaw = tokens[m] ?? '';
+      const scriptClean = scriptRaw.replace(/\\\n|['"\\]/g, '');
+      if (scriptClean === '-m') {
+        const modClean = (tokens[m + 1] ?? '').replace(/\\\n|['"\\]/g, '');
+        if (/bbx/i.test(modClean)) hasBbx = true;
+      } else if (/[$`]/.test(scriptRaw) ||
+          /(?:^|\/)(?:bbx|bbx\.py|bbx_cli\.py)$/i.test(scriptClean) ||
+          /assembly\/bbx_cli|bbx[-_]runtime\/(?:bin|assembly)\//i.test(scriptClean)) {
+        hasBbx = true;
+      }
+      continue;
+    }
+    if (['bbx', 'bbx.py', 'bbx_cli.py'].includes(execBase) ||
+        /(?:^|\/)bbx[-_]runtime\/bin\//i.test(cleanExec)) {
+      hasBbx = true;
+    }
+  }
+  return { hasBbx, cwds, cwdUnverified };
 }
 
 function invokeSubagentEvidence(args) {
@@ -675,15 +852,11 @@ function cliTool(args) {
   const attachCwds = obj => (cwds.length ? { ...obj, cwds } : obj);
   const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
   if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
-  if (!mentionsBbx(line)) {
+  const shellInfo = inspectShellSegments(line);
+  if (shellInfo.cwds.length) cwds.push(...shellInfo.cwds);
+  if (shellInfo.cwdUnverified) cwdUnverified = true;
+  if (!shellInfo.hasBbx) {
     if (Object.hasOwn(args, 'repo')) return null;
-    const gitC = /(?:^|[;&|()\s])git[ \t]+-C[ \t]+(?:"([^"\n`$\\]+)"|'([^'\n]+)'|([^\s;&|<>()"'`$\\]+))/g;
-    for (let m; (m = gitC.exec(line));) {
-      const target = m[1] ?? m[2] ?? m[3];
-      if (localPath(target) && resolve(target) === target) cwds.push(target);
-      else if (target.startsWith('/') || target.startsWith('~') || target.includes('..')) cwdUnverified = true;
-    }
-    if (/(?:^|[;&|()\s])git[ \t]+-C(?:[ \t]+["']?[$`\\]|$)/.test(line)) cwdUnverified = true;
     return cwdUnverified ? attachCwds({ unverified: true }) : attachCwds({});
   }
   if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return attachCwds({ unverified: true });
@@ -753,7 +926,7 @@ function cliTool(args) {
 // whole step, including any otherwise local sibling call.
 function tools(row) {
   if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
-  const items = [], bbx = [], hostRepos = [], hostCwds = [];
+  const items = [], bbx = [], hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [];
   let unverified = false;
   for (const call of list(row.tool_calls)) {
     const raw = unquote(call?.name);
@@ -777,6 +950,17 @@ function tools(row) {
       if (wfCwd.malformed) return null;
       if (wfCwd.cwd) hostCwds.push(wfCwd.cwd);
       if (wfCwd.unverified) unverified = true;
+      continue;
+    }
+    if (hostFileReads.has(lower) || hostFileEdits.has(lower)) {
+      const args = argumentObject(operand(call, ['arguments', 'args'], {}));
+      if (!args) return null;
+      const fileEv = hostFileEvidence(lower, args);
+      if (!fileEv) return null;
+      hostCwds.push(...fileEv.cwds);
+      hostReads.push(...fileEv.readTargets);
+      hostWrites.push(...fileEv.writeTargets);
+      if (fileEv.unverified) unverified = true;
       continue;
     }
     let server = 'bbx', tool = name;
@@ -821,7 +1005,9 @@ function tools(row) {
     }
     items.push(item);
   }
-  return unverified ? { unverified: true, items, bbx, hostRepos, hostCwds } : { items, bbx, hostRepos, hostCwds };
+  return unverified
+    ? { unverified: true, items, bbx, hostRepos, hostCwds, hostReads, hostWrites }
+    : { items, bbx, hostRepos, hostCwds, hostReads, hostWrites };
 }
 
 function receipt(row, tool) {
@@ -936,9 +1122,11 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     const bbxRepos = parsed ? parsed.bbx.filter(item => Object.hasOwn(item, 'repo')).map(item => item.repo) : [];
     const hostRepos = parsed?.hostRepos ?? [];
     const hostCwds = parsed?.hostCwds ?? [];
+    const hostReads = parsed?.hostReads ?? [];
+    const hostWrites = parsed?.hostWrites ?? [];
     if (!parsed || parsed.unverified) {
       rejectStep(step_index, {
-        malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos, hostRepos, hostCwds,
+        malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos, hostRepos, hostCwds, hostReads, hostWrites,
       });
       return;
     }
@@ -946,28 +1134,31 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
       ...tokens(row.token_usage ?? row), tools: items.map(item => ({ ...item })),
       ...(hostRepos.length ? { host_repos: [...hostRepos] } : {}),
-      ...(hostCwds.length ? { host_cwds: [...hostCwds] } : {}) };
+      ...(hostCwds.length ? { host_cwds: [...hostCwds] } : {}),
+      ...(hostReads.length ? { host_reads: [...hostReads] } : {}),
+      ...(hostWrites.length ? { host_writes: [...hostWrites] } : {}) };
     if (bbx.length === 1) Object.assign(step, bbx[0]);
     if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
     index.steps.set(step_index, step);
     index.bytes += Buffer.byteLength(JSON.stringify(step)) + 64;
     for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
-      const binding = { step, item, bbxRepos, hostRepos, hostCwds };
+      const binding = { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites };
       if (item.call_id) {
         const other = index.calls.get(item.call_id);
         if (index.calls.has(item.call_id)) {
           if (other?.step.bbx_calls) {
             rejectStep(other.step.step_index, {
-              malformed: true, bbxRepos: other.bbxRepos, hostRepos: other.hostRepos, hostCwds: other.hostCwds,
+              malformed: true, bbxRepos: other.bbxRepos, hostRepos: other.hostRepos,
+              hostCwds: other.hostCwds, hostReads: other.hostReads, hostWrites: other.hostWrites,
             });
           }
           if (step.bbx_calls) {
-            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds });
+            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites });
           }
           index.calls.set(item.call_id, null);
         } else index.calls.set(item.call_id, binding);
       } else if (step.bbx_calls) {
-        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds });
+        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites });
       }
       if (list(row.tool_calls).length === 1 && bbx.length === 1) index.previous = binding;
     }
@@ -976,10 +1167,10 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
   if (row?.type === 'GENERIC') {
     const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
     if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
-      const { step, item, bbxRepos, hostRepos, hostCwds } = binding;
+      const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites } = binding;
       const fields = receipt(row, item.tool_name);
       if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
-        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds });
+        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites });
       } else {
         Object.assign(item, fields);
         index.bytes += Buffer.byteLength(JSON.stringify(fields));
@@ -1003,7 +1194,8 @@ async function indexTranscript(conv_id, cache) {
 // The caller supplies independently established ledger ownership by physical step. Never
 // promote an entire conversation to the repo of the first matching receipt.
 export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = false,
-  paths = new Set([repo]), receipts = new Map(), anchoredHint = false, localIds = null }, caches = createTraceCaches()) {
+  paths = new Set([repo]), receipts = new Map(), anchoredHint = false, localIds = null,
+  localReadFiles = [], pathMemo = new Map() }, caches = createTraceCaches()) {
   if (!localPath(repo) || !(stepRepos instanceof Map)) throw invalid();
   const header = await headerAt(conv_id, caches);
   const auth = header?.payload;
@@ -1016,10 +1208,41 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   const normPaths = [...paths].map(norm);
   const normRepoSet = new Set(normPaths);
   const hasRepoPath = target => paths.has(target) || normRepoSet.has(norm(target));
-  const isWithinPaths = target => {
-    if (paths.has(target)) return true;
-    const key = norm(target);
-    return normPaths.some(base => key === base || key.startsWith(base + '/'));
+  const runtimeRoots = roots();
+  const ownBrainRoot = join(runtimeRoots.brain, conv_id);
+  const agyRoot = dirname(runtimeRoots.brain);
+  const homeRoot = dirname(dirname(agyRoot));
+  const writeAllowedRoots = [...paths, ownBrainRoot];
+  const readAllowedRoots = [
+    ...writeAllowedRoots,
+    join(homeRoot, '.gemini/config'),
+    join(agyRoot, 'builtin'),
+    join(agyRoot, 'mcp'),
+    join(homeRoot, '.agents/skills'),
+  ];
+  let writeChecker = null, readChecker = null;
+  const checkCache = new Map();
+  const ownsTarget = async (target, allowReadGuidance = false) => {
+    const cacheKey = `${allowReadGuidance ? 'r' : 'w'}:${target}`;
+    if (checkCache.has(cacheKey)) return checkCache.get(cacheKey);
+    if (allowReadGuidance) {
+      readChecker ??= await compileHostPathChecker({ roots: readAllowedRoots, exactFiles: localReadFiles }, pathMemo);
+    } else {
+      writeChecker ??= await compileHostPathChecker({ roots: writeAllowedRoots }, pathMemo);
+    }
+    const ok = await (allowReadGuidance ? readChecker : writeChecker)(target);
+    checkCache.set(cacheKey, ok);
+    return ok;
+  };
+  const hasForeignHostEvidence = async ({ hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [] }) => {
+    if (hostRepos.some(target => !hasRepoPath(target))) return true;
+    for (const target of [...hostCwds, ...hostWrites]) {
+      if (!(await ownsTarget(target, false))) return true;
+    }
+    for (const target of hostReads) {
+      if (!(await ownsTarget(target, true))) return true;
+    }
+    return false;
   };
   let complete = indexed.valid;
   function reject(index, conflict = false) {
@@ -1033,23 +1256,27 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       continue;
     }
     const foreignCall = info.bbxRepos.some(target => !hasRepoPath(target)) ||
-      (info.hostRepos ?? []).some(target => !hasRepoPath(target)) ||
-      (info.hostCwds ?? []).some(target => !isWithinPaths(target));
+      await hasForeignHostEvidence(info);
     reject(step_index, foreignCall);
   }
   const facts = [];
   for (const rawStep of indexed.steps.values()) {
-    const stepHostRepos = rawStep.host_repos ?? [];
-    const stepHostCwds = rawStep.host_cwds ?? [];
+    const stepHostEvidence = {
+      hostRepos: rawStep.host_repos ?? [],
+      hostCwds: rawStep.host_cwds ?? [],
+      hostReads: rawStep.host_reads ?? [],
+      hostWrites: rawStep.host_writes ?? [],
+    };
     const step = { ...rawStep, tools: rawStep.tools.map(item => ({ ...item })),
       ...(rawStep.bbx_calls ? { bbx_calls: rawStep.bbx_calls.map(item => ({ ...item })) } : {}),
       ...(rawStep.pending ? { pending: [...rawStep.pending] } : {}) };
     delete step.host_repos;
     delete step.host_cwds;
+    delete step.host_reads;
+    delete step.host_writes;
     const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
     if (owner !== repo) complete = false;
-    if (stepHostRepos.some(target => !hasRepoPath(target)) ||
-        stepHostCwds.some(target => !isWithinPaths(target))) {
+    if (await hasForeignHostEvidence(stepHostEvidence)) {
       reject(step.step_index, true);
       continue;
     }

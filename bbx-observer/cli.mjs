@@ -320,22 +320,27 @@ const isRejectedSource = p => p?.action === 'budget_rejected' || [p?.reason, p?.
   ['SESSION_BUSY', 'POOL_BINDING_MISMATCH', 'BUDGET_REJECTED', 'POOL_UNAVAILABLE', 'PROXY_PREFLIGHT_FAIL']
     .includes(String(v).toUpperCase()));
 
+const attemptContext = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
+
 function rawEventProvenStart(rawPayload, roundStates = null) {
   if (!rawPayload) return false;
   const source = { ...rawPayload.metrics, ...rawPayload };
   if (source.action === 'tier_retry' || source.reason === 'tier_retry' || source.turn_started === false) return false;
-  if (source.correlation_id && roundStates?.[source.correlation_id] === 'unused') return false;
   const nonStart = Boolean(source.start_unknown);
+  const sIds = source.started_attempt_ids;
+  const uIds = source.unknown_attempt_ids ?? [];
+  const sameSlotConfirmed = Array.isArray(sIds) && sIds.length > 0 && (source.correlation_id
+    ? (sIds.includes(source.correlation_id)
+      ? !(Array.isArray(uIds) && uIds.includes(source.correlation_id)) && roundStates?.[source.correlation_id] !== 'unused'
+      : sIds.some(id => attemptContext(id) === attemptContext(source.correlation_id) &&
+          !(Array.isArray(uIds) && uIds.includes(id)) && roundStates?.[id] !== 'unused'))
+    : (!Array.isArray(uIds) || uIds.length === 0) && sIds.some(id => roundStates?.[id] !== 'unused'));
+  if (source.correlation_id && roundStates?.[source.correlation_id] === 'unused' && !sameSlotConfirmed) return false;
   const normalStarted = !nonStart && !isRejectedSource(source) &&
     (source.action === 'turn_complete' || (source.action === 'turn_failed' && source.turn_started === true));
   if (normalStarted) return true;
   if (!['turn_failed', 'budget_rejected'].includes(source.action)) return false;
-  const sIds = source.started_attempt_ids;
-  const uIds = source.unknown_attempt_ids ?? [];
-  const confirmedAttempt = Array.isArray(sIds) && sIds.length > 0 && (source.correlation_id
-    ? sIds.includes(source.correlation_id) && !(Array.isArray(uIds) && uIds.includes(source.correlation_id))
-    : (!Array.isArray(uIds) || uIds.length === 0));
-  return confirmedAttempt || (!nonStart && hasInferUsage(source));
+  return sameSlotConfirmed || (!nonStart && hasInferUsage(source));
 }
 
 function terminalTurnSlot(row) {
@@ -358,14 +363,21 @@ function terminalTurnSlot(row) {
   const prior = row.prior_turn_ids ?? turn.prior_turn_ids ?? [];
   const executed = id => !Object.hasOwn(states, id) || ['started', 'consumed'].includes(states[id]);
   const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id => executed(id) && Boolean(prior[id]));
-  const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
+  const startedSlots = new Set(startedIds.filter(id => !unknownIds.has(id)).map(attemptContext));
+  const allAuthIds = new Set([
+    ...Object.keys(states),
+    ...startedIds,
+    ...(turnMetrics.authorized_attempt_ids ?? []),
+    ...(turn.authorized_attempt_ids ?? []),
+  ]);
+  const lastAuthorizedSlot = allAuthIds.size ? Math.max(0, ...[...allAuthIds].map(attemptContext)) : 0;
   if (Object.keys(states).length || startedIds.length || priorAttempts.length ||
       unknownIds.size || (Array.isArray(prior) && prior.length > 0)) {
     if (Array.isArray(prior) && prior.length > 0 && startedIds.length <= prior.length) return null;
     const priorSet = new Set(priorAttempts);
     const terminalIds = startedIds.filter(id => !priorSet.has(id) && !unknownIds.has(id));
-    if (!terminalIds.length) return null;
-    return Math.max(0, ...terminalIds.map(context));
+    if (terminalIds.length) return Math.max(0, ...terminalIds.map(attemptContext));
+    return startedSlots.has(lastAuthorizedSlot) ? lastAuthorizedSlot : null;
   }
   if (turn.start_unknown || turnMetrics.start_unknown) return null;
   return hasInferUsage(turnMetrics) ? 0 : null;
@@ -374,16 +386,56 @@ function terminalTurnSlot(row) {
 function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) {
   const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
   const ignored = new Set(orphans.map(o => o.fact_id));
-  const roundStatesByFact = new Map();
+  const roundStatesByFact = new Map(), roundStatesByEventId = new Map();
+  const roundStatesByAttempt = new Map(), rawWorkerRounds = new Map();
+  const putUnique = (map, k, v) => {
+    if (!k) return;
+    map.set(k, map.has(k) && map.get(k) !== v ? null : v);
+  };
+  for (const { kind, fact_id, payload: run } of facts) {
+    if (kind !== 'occ_run' || ignored.has(fact_id)) continue;
+    for (const [sliceId, item] of Object.entries(run.slices ?? {})) {
+      for (const [idx, rawRound] of (item.rounds ?? []).entries()) {
+        const workerId = `worker_infer:${run.run_id}:${sliceId}:r${idx + 1}`;
+        rawWorkerRounds.set(workerId, rawRound);
+        const states = { ...rawRound.attempt_states, ...rawRound.context_attempt_states };
+        const pfId = rawRound.turn?.preflight_event_id;
+        if (pfId) putUnique(roundStatesByEventId, pfId, states);
+        const attemptIds = new Set([
+          ...Object.keys(states),
+          ...(rawRound.started_attempt_ids ?? []),
+          ...(rawRound.turn?.started_attempt_ids ?? []),
+          ...(rawRound.turn?.authorized_attempt_ids ?? []),
+          ...(rawRound.turn?.metrics?.authorized_attempt_ids ?? []),
+          ...(rawRound.turn?.metrics?.started_attempt_ids ?? []),
+        ]);
+        for (const aid of attemptIds) {
+          putUnique(roundStatesByAttempt, aid, states);
+          if (run.run_id && sliceId) putUnique(roundStatesByAttempt, `${run.run_id}\0${sliceId}\0${aid}`, states);
+        }
+      }
+    }
+  }
   for (const part of workers.values()) {
     const states = { ...part.row?.attempt_states, ...part.row?.context_attempt_states };
     for (const e of part.events ?? []) roundStatesByFact.set(e.fact_id, states);
   }
+  const resolveRoundStates = (factId, payload) => {
+    const source = { ...payload.metrics, ...payload };
+    return roundStatesByFact.get(factId) ??
+      roundStatesByEventId.get(source.event_id) ??
+      roundStatesByEventId.get(source.preflight_event_id) ??
+      (source.run_id && source.slice_id && source.correlation_id
+        ? roundStatesByAttempt.get(`${source.run_id}\0${source.slice_id}\0${source.correlation_id}`)
+        : null) ??
+      (source.correlation_id ? roundStatesByAttempt.get(source.correlation_id) : null) ??
+      null;
+  };
   for (const { kind, fact_id, payload } of facts) {
     if (!['ledger_turn', 'ledger_agy_step'].includes(kind) || ignored.has(fact_id)) continue;
     const source = { ...payload.metrics, ...payload };
     if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
-    if (kind === 'ledger_turn' && !rawEventProvenStart(payload, roundStatesByFact.get(fact_id))) continue;
+    if (kind === 'ledger_turn' && !rawEventProvenStart(payload, resolveRoundStates(fact_id, payload))) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
     if (owner.kind !== 'worker_infer') {
@@ -392,10 +444,27 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
     }
     else check(workers.get(owner.id)?.subturns.some(p => p.event?.fact_id === fact_id), 'MISSING_METERED_TURN');
   }
+  for (const [id, rawRound] of rawWorkerRounds) {
+    const slot = terminalTurnSlot(rawRound);
+    if (slot === null) continue;
+    const part = workers.get(id);
+    const node = nodesById.get(id);
+    check(part?.infer && node?.exec_kind === 'llm' && Array.isArray(part.subturns) && part.subturns.length > 0,
+      'MISSING_METERED_TURN');
+    const slotSubturn = part.subturns.find(p => count(p.context_index) === slot);
+    check(slotSubturn, 'MISSING_METERED_TURN');
+    if (!slotSubturn.event) {
+      const turnMetrics = rawRound.turn?.metrics ?? {};
+      check(rawOccMetricFields.every(k => rawMetricValue(slotSubturn.metrics, k) === rawMetricValue(turnMetrics, k)),
+        'MISSING_METERED_TURN');
+    }
+  }
   for (const [id, part] of workers) {
-    const turn = part.row?.turn, turnMetrics = turn?.metrics;
-    const slot = terminalTurnSlot(part.row);
-    if (!part.events?.length && slot !== null) {
+    const rawRound = rawWorkerRounds.get(id) ?? part.row;
+    const turn = rawRound?.turn, turnMetrics = turn?.metrics;
+    const slot = terminalTurnSlot(rawRound);
+    const meteredEvents = (part.events ?? []).filter(e => !(e.action === 'tier_retry' || e.reason === 'tier_retry'));
+    if (!meteredEvents.length && slot !== null) {
       const node = nodesById.get(id);
       check(part.infer && node?.exec_kind === 'llm' && Array.isArray(part.subturns) && part.subturns.length > 0,
         'MISSING_METERED_TURN');
@@ -403,20 +472,21 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
       check(part.subturns.some(p => matchesSlot(p) &&
         rawOccMetricFields.every(k => rawMetricValue(p.metrics, k) === rawMetricValue(turnMetrics, k))),
       'MISSING_METERED_TURN');
-      const rows = part.subturns.map(p => nativeUsage({
-        ...(p.metrics ?? {}),
-        reasoning_tokens: matchesSlot(p) ? turnMetrics.reasoning_tokens ?? null : p.metrics?.reasoning_tokens ?? null,
-      }, p));
+      const rows = part.subturns.map(p => nativeUsage(matchesSlot(p)
+        ? { ...turnMetrics, reasoning_tokens: turnMetrics?.reasoning_tokens ?? null }
+        : { ...(p.metrics ?? {}), reasoning_tokens: p.metrics?.reasoning_tokens ?? null }, p));
       checkTotals(node.llm_metrics, rows, usage);
     }
-    if (!part.infer || !part.events?.length) continue;
-    const node = owners.get(part.events[0].fact_id);
+    if (!part.infer || !meteredEvents.length) continue;
+    const node = owners.get(meteredEvents[0].fact_id);
     check(node?.id === id, 'MISSING_METERED_TURN');
     const rows = part.subturns.map(p => {
       if (!p.event) {
         const matchesTurn = slot !== null && count(p.context_index) === slot;
         const original = matchesTurn ? turnMetrics : null;
-        return nativeUsage({ ...p.metrics, reasoning_tokens: original?.reasoning_tokens ?? null }, p);
+        return nativeUsage(matchesTurn
+          ? { ...original, reasoning_tokens: original?.reasoning_tokens ?? null }
+          : { ...p.metrics, reasoning_tokens: null }, p);
       }
       const source = raw.get(p.event.fact_id);
       check(source, 'MISSING_METERED_TURN');
@@ -447,6 +517,21 @@ export function auditReplay(replay) {
     for (const r of row.reviews) reviews.set(`review_infer:${row.instance_id}:r${r.round}`, r);
   }
   const events = new Map([...linked.events, ...linked.steps].map(e => [e.fact_id, e]));
+  const rawRunsById = new Map(replay.facts.filter(f => f.kind === 'occ_run' && !orphanIds.has(f.fact_id))
+    .map(f => [f.payload.run_id, f.payload]));
+  const rawReviewPreflightMs = new Map();
+  for (const { kind, fact_id, payload: p } of replay.facts) {
+    if (!['occ_instance', 'occ_merge'].includes(kind) || orphanIds.has(fact_id)) continue;
+    const history = kind === 'occ_merge' ? p.history : null;
+    const evidence = p.gate_evidence?.instance_id === p.instance_id ? p.gate_evidence : null;
+    for (const r of history?.reviews ?? p.reviews ?? []) {
+      const rKey = `${p.instance_id}:${r.round}`;
+      const val = rate(evidence?.review_times?.[r.out_path]?.preflight_gate_ms ?? r.preflight_gate_ms) ?? null;
+      if (!rawReviewPreflightMs.has(rKey) || rawReviewPreflightMs.get(rKey) == null) {
+        rawReviewPreflightMs.set(rKey, val);
+      }
+    }
+  }
   for (const graph of snapshot.traces) {
     assertTopologicalDag(graph);
     const llm = [], det = [], candidates = new Map();
@@ -469,6 +554,18 @@ export function auditReplay(replay) {
           claim(billedMerges, node.instance_id);
           check(node.det_metrics.child_gate_ms === (rate(receipt.timing?.child_gate_ms) ?? null), 'CHILD_GATE_MISMATCH');
         } else check(node.det_metrics.child_gate_ms == null, 'CHILD_GATE_DOUBLE_BILLED');
+        if (node.kind === 'local_gate') {
+          const rawRound = rawRunsById.get(node.run_id)?.slices?.[node.slice_id]?.rounds?.[node.round - 1];
+          const rawVerify = rawRound?.local_verify ?? rawRound?.verify;
+          for (const k of times) {
+            check(node.det_metrics[k] === (rate(rawVerify?.[k]) ?? null), 'LOCAL_GATE_TIMING_MISMATCH');
+          }
+        }
+        if (node.kind === 'review_preflight' && node.round != null) {
+          const expectedMs = rawReviewPreflightMs.get(`${node.instance_id}:${node.round}`) ?? null;
+          check(node.det_metrics.exec_ms === expectedMs && node.det_metrics.setup_ms === null &&
+            node.det_metrics.postcheck_ms === null, 'REVIEW_PREFLIGHT_TIMING_MISMATCH');
+        }
         if (node.kind === 'join_gate' && node.run_id) {
           check(joins.has(node.run_id), 'UNKNOWN_JOIN_RUN');
           joins.get(node.run_id).push({ node, edges: candidates.get(node.id) ?? [], alerts: graph.alerts });

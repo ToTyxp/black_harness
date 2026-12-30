@@ -1486,3 +1486,293 @@ test('real production bbx_consult receipt with exec.readonly policy and branch=c
   ]).grants.agy.get(conv_id);
   assert.deepEqual(wrongSessGrant.allowedSteps, new Set());
 });
+
+test('ordinary plan sub-branches join trunk tree before and after bbx_merge_branch while guarding reset ambiguity', () => {
+  const replayFor = (allFacts, rawCounts, extraOpts = {}) => {
+    const linked = link(allFacts);
+    const traces = reduceTraceGraphs(linked, extraOpts);
+    const facts = allFacts.filter(f => f.kind.startsWith('occ_') || f.kind.startsWith('ledger_'));
+    return {
+      snapshot: { traces, raw_counts: rawCounts, accounted_counts: { ...rawCounts }, orphan_facts: linked.orphan_facts },
+      linked, facts, rollouts: [],
+    };
+  };
+  const trunk = instance('inst-trunk', {
+    target_ref: 'refs/heads/feat/tree', created_at: ts(1),
+    contract: { base_ref: 'refs/heads/main' },
+  });
+  const left = instance('inst-left', {
+    target_ref: 'refs/heads/feat/tree--left', created_at: ts(3),
+    contract: { base_ref: 'refs/heads/feat/tree' },
+  });
+  const right = instance('inst-right', {
+    target_ref: 'refs/heads/feat/tree--right', created_at: ts(3),
+    contract: { base_ref: 'refs/heads/feat/tree' },
+  });
+  const leftRun = fact('occ_run', 'run-left', {
+    run_id: 'run-left', instance_id: 'inst-left', slices: { sl: local },
+    landed: { landed_oid: 'sha-left', landed_at: ts(9), slice_heads: { sl: 'sha-left' } },
+  }, 9);
+  const rightRun = fact('occ_run', 'run-right', {
+    run_id: 'run-right', instance_id: 'inst-right', slices: { sr: local },
+    landed: { landed_oid: 'sha-right', landed_at: ts(11), slice_heads: { sr: 'sha-right' } },
+  }, 11);
+
+  const coord = 'coord-tree';
+  const hdr = fact('agy_header', 'hdr-tree', { conv_id: coord, kind: 'coordinator', single_repo: true }, 0);
+  const hook = (id, n) => fact('ledger_hook', id, {
+    event_id: id, component: 'runtime_hook', provider: 'agy', action: 'post_tool_bbx',
+    conv_id: coord, workspace: repo, exit_code: 0,
+  }, n);
+  const meter = (step_index, n, tok = 10) => fact('ledger_agy_step', `m${step_index}`, {
+    event_id: `m${step_index}`, action: 'agy_response', provider: 'agy',
+    conv_id: coord, step_index, step_ts: ts(n),
+    metrics: { input_tokens: tok, cached_input_tokens: 0, output_tokens: 5 },
+  }, n);
+  const meta = (step_index, n, payload) => fact('agy_step_meta', `s${step_index}`, {
+    conv_id: coord, step_index, created_at: ts(n), ...payload,
+  }, n);
+
+  // 1. Pre-merge: no occ_merge or parent_instance_id yet; same-step dual sub-branch creation + reasoning between sub-branches
+  const preMergeFacts = [
+    trunk, left, right, leftRun, rightRun, hdr,
+    meta(1, 1, { tool_name: 'bbx_branch', instance_id: 'inst-trunk', branch: 'feat/tree', target_ref: 'refs/heads/feat/tree' }),
+    hook('hk-trunk', 2),
+    meta(2, 3, {
+      bbx_calls: [
+        { server_name: 'bbx', tool_name: 'bbx_branch', instance_id: 'inst-left', branch: 'feat/tree--left', target_ref: 'refs/heads/feat/tree--left' },
+        { server_name: 'bbx', tool_name: 'bbx_branch', instance_id: 'inst-right', branch: 'feat/tree--right', target_ref: 'refs/heads/feat/tree--right' },
+      ],
+    }),
+    hook('hk-left', 4),
+    hook('hk-right', 4),
+    meta(3, 5, { tools: [] }),
+    meta(4, 6, { tool_name: 'bbx_submit', instance_id: 'inst-left', run_id: 'run-left' }),
+    meta(5, 7, { tools: [] }),
+    meta(6, 8, { tool_name: 'bbx_submit', instance_id: 'inst-right', run_id: 'run-right' }),
+    meter(1, 1, 11), meter(2, 3, 12), meter(3, 5, 13), meter(4, 6, 14), meter(5, 7, 15), meter(6, 8, 16),
+  ];
+  const preReplay = replayFor(preMergeFacts, {
+    instances: 3, runs: 2, slice_rounds: 2, started_attempts: 0, ledger_events: 9, hooks: 3, agy_steps: 6,
+  });
+  assert.equal(auditReplay(preReplay).dual_bill_ok, true);
+  assert.deepEqual(preReplay.snapshot.traces.filter(g => g.trace_id !== 'unbound_stream').map(g => g.trace_id), ['tree:inst-trunk']);
+  const [preTree] = preReplay.snapshot.traces.filter(g => g.trace_id === 'tree:inst-trunk');
+  const preUnbound = preReplay.snapshot.traces.find(g => g.trace_id === 'unbound_stream');
+  assert.deepEqual(preUnbound?.nodes.filter(n => n.kind === 'agy_step') ?? [], []);
+  assert.ok(preTree.edges.some(e => e.from === 'branch_open:inst-trunk' && e.to === 'branch_open:inst-left' && e.kind === 'subbranch'));
+  assert.ok(preTree.edges.some(e => e.from === 'branch_open:inst-trunk' && e.to === 'branch_open:inst-right' && e.kind === 'subbranch'));
+  assert.equal(preReplay.linked.steps.length, 6);
+  assert.ok(preReplay.linked.steps.every(s => s.trace_id === 'tree:inst-trunk' && !s.boundary));
+
+  // 2. Post-merge: left merges via bbx_merge_branch, coordinator reasons at step 8 before right merges, then trunk reviews PASS
+  const leftMerge = fact('occ_merge', 'm-left', {
+    instance_id: 'inst-left', parent_instance_id: 'inst-trunk', target_ref: 'refs/heads/feat/tree--left',
+    dest_ref: 'refs/heads/feat/tree', verified_sha: 'sha-left', main_after: 'sha-tree-1',
+    run_ids: ['run-left'], timing: { child_gate_ms: 41 },
+    history: {
+      instance_id: 'inst-left', target_ref: 'refs/heads/feat/tree--left', verified_sha: 'sha-left',
+      base_ref: 'refs/heads/feat/tree', created_at: ts(3), merged_at: ts(12), reviews: [],
+    },
+  }, 12);
+  const rightMerge = fact('occ_merge', 'm-right', {
+    instance_id: 'inst-right', parent_instance_id: 'inst-trunk', target_ref: 'refs/heads/feat/tree--right',
+    dest_ref: 'refs/heads/feat/tree', verified_sha: 'sha-right', main_after: 'sha-tree-2',
+    run_ids: ['run-right'], timing: { child_gate_ms: 53 },
+    history: {
+      instance_id: 'inst-right', target_ref: 'refs/heads/feat/tree--right', verified_sha: 'sha-right',
+      base_ref: 'refs/heads/feat/tree', created_at: ts(3), merged_at: ts(16), reviews: [],
+    },
+  }, 16);
+  const reviewedTrunk = instance('inst-trunk', {
+    target_ref: 'refs/heads/feat/tree', created_at: ts(1),
+    contract: { base_ref: 'refs/heads/main' },
+    reviews: [{ ...review(1, 20, 'sha-tree-2', 'PASS'), preflight_gate_ms: 77 }],
+  });
+  const postMergeFacts = [
+    reviewedTrunk, left, right, leftRun, rightRun, leftMerge, rightMerge,
+    ...preMergeFacts.slice(5),
+    meta(7, 12, { tool_name: 'bbx_merge_branch', instance_id: 'inst-left' }),
+    hook('hk-merge-left', 13),
+    meta(8, 14, { tools: [] }),
+    meta(9, 16, { tool_name: 'bbx_merge_branch', instance_id: 'inst-right' }),
+    hook('hk-merge-right', 17),
+    meter(7, 12, 17), meter(8, 14, 18), meter(9, 16, 19),
+  ];
+  const ancestors = new Map([['sha-tree-2', new Set(['sha-tree-1', 'sha-tree-2'])]]);
+  const postCounts = {
+    instances: 3, merges: 2, reviews: 1, runs: 2, slice_rounds: 2, started_attempts: 0,
+    ledger_events: 14, hooks: 5, agy_steps: 9,
+  };
+  const postReplay = replayFor(postMergeFacts, postCounts, { ancestors });
+  const postTraces = postReplay.snapshot.traces;
+  const postLinked = postReplay.linked;
+  assert.equal(auditReplay(postReplay).dual_bill_ok, true);
+  assert.deepEqual(postTraces.filter(g => g.trace_id !== 'unbound_stream').map(g => g.trace_id), ['tree:inst-trunk']);
+  const [postTree] = postTraces.filter(g => g.trace_id === 'tree:inst-trunk');
+  const postUnbound = postTraces.find(g => g.trace_id === 'unbound_stream');
+  assert.deepEqual(postUnbound?.nodes.filter(n => n.kind === 'agy_step') ?? [], []);
+  assert.equal(postTree.bill.det.child_gate_ms, 94);
+  assert.ok(postTree.edges.some(e => e.from === 'merge_commit:inst-left' && e.to === 'review_preflight:inst-trunk:r1' && e.kind === 'reduce_join'));
+  assert.ok(postTree.edges.some(e => e.from === 'merge_commit:inst-right' && e.to === 'review_preflight:inst-trunk:r1' && e.kind === 'reduce_join'));
+  assert.equal(postLinked.steps.length, 9);
+  assert.ok(postLinked.steps.every(s => s.trace_id === 'tree:inst-trunk' && !s.boundary));
+
+  // 3. Reset ambiguity protection: two overlapping/undated reset parents never guess a parent
+  const ambigA = fact('occ_instance', 'trunk-a', { instance_id: 'trunk-a', target_ref: 'refs/heads/feat/tree', created_at: null });
+  const ambigB = fact('occ_instance', 'trunk-b', { instance_id: 'trunk-b', target_ref: 'refs/heads/feat/tree', created_at: ts(1) });
+  const ambigLinked = link([ambigA, ambigB, left]);
+  assert.equal(ambigLinked.instances.get('inst-left').parent_instance_id, undefined);
+  assert.equal(ambigLinked.instances.get('inst-left').trace_id, 'tree:inst-left');
+});
+
+test('started tier #1 with unused tier-retry tail ticket preserves shared queue_wait_ms while unused ctx1 tail stays unbilled and gate timings audit raw OCC', () => {
+  const replayOf = (allFacts, rawCounts) => {
+    const linked = link(allFacts);
+    const traces = reduceTraceGraphs(linked);
+    const facts = allFacts.filter(f => f.kind.startsWith('occ_') || f.kind.startsWith('ledger_'));
+    const rollouts = allFacts.filter(f => f.kind.startsWith('codex_'));
+    return {
+      snapshot: { traces, raw_counts: rawCounts, accounted_counts: { ...rawCounts }, orphan_facts: linked.orphan_facts },
+      linked, facts, rollouts,
+    };
+  };
+  const tier1Span = fact('codex_turn_span', 'sess-tier:tier1-turn', {
+    session_id: 'sess-tier', turn_id: 'tier1-turn', start_ordinal: 2, end_ordinal: 5,
+    started_at: ts(2), ended_at: ts(3), reasoning_tokens: null, child_turns: [],
+  }, 2);
+  const tier2Span = fact('codex_turn_span', 'sess-tier:tier2-ungranted', {
+    session_id: 'sess-tier', turn_id: 'tier2-ungranted', start_ordinal: 6, end_ordinal: 8,
+    started_at: ts(4), ended_at: ts(5), reasoning_tokens: null, child_turns: [],
+  }, 4);
+  const tierRetryEvt = fact('ledger_turn', 'evt-att1-retry', {
+    event_id: 'evt-att1-retry', action: 'tier_retry', reason: 'tier_retry', provider: 'codex',
+    policy_id: 'guard:rpc_roles.worker', instance_id: 'i', run_id: 'tier-run', slice_id: 'budget_tail',
+    correlation_id: 'att1', session_id: 'sess-tier', exit_code: 1, metrics: {},
+  }, 3);
+  const tierTailEvt = fact('ledger_turn', 'evt-att1-tail', {
+    event_id: 'evt-att1-tail', preflight_event_id: 'evt-att1-tail', action: 'budget_rejected', reason: 'budget_rejected',
+    provider: 'codex', policy_id: 'guard:rpc_roles.worker', instance_id: 'i', run_id: 'tier-run', slice_id: 'budget_tail',
+    correlation_id: 'att1:2', session_id: 'sess-tier', turn_id: 'tier1-turn', exit_code: 64,
+    start_unknown: false, started_attempt_ids: ['att1'],
+    metrics: {
+      queue_wait_ms: 33.5, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+      authorized_attempt_ids: ['att1', 'att1:2'], started_attempt_ids: ['att1'], unknown_attempt_ids: [],
+    },
+  }, 4);
+  const ctx0OkEvt = fact('ledger_turn', 'evt-ctx0-started', {
+    event_id: 'evt-ctx0-started', action: 'turn_complete', provider: 'codex',
+    policy_id: 'guard:rpc_roles.worker', instance_id: 'i', run_id: 'tier-run', slice_id: 'ctx_tail',
+    correlation_id: 'att-ctx', session_id: 'sess-ctx', turn_id: 'ctx0-turn', turn_started: true, exit_code: 0,
+    metrics: { input_tokens: 18, cached_input_tokens: 0, output_tokens: 6 },
+  }, 3);
+  const ctx1UnusedEvt = fact('ledger_turn', 'evt-ctx1-unused', {
+    event_id: 'evt-ctx1-unused', preflight_event_id: 'evt-ctx1-unused', action: 'turn_failed', provider: 'codex',
+    policy_id: 'guard:rpc_roles.worker', instance_id: 'i', run_id: 'tier-run', slice_id: 'ctx_tail',
+    correlation_id: 'att-ctx:ctx1', session_id: 'sess-ctx', exit_code: 75,
+    start_unknown: false, started_attempt_ids: ['att-ctx'],
+    metrics: {
+      queue_wait_ms: 21.75, authorized_attempt_ids: ['att-ctx', 'att-ctx:ctx1'],
+      started_attempt_ids: ['att-ctx'], unknown_attempt_ids: [],
+    },
+  }, 5);
+
+  const rawRun = run('tier-run', {
+    budget_tail: {
+      rounds: [{
+        round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
+        budget: { attempt_id: 'att1' }, attempt_states: { att1: 'started', 'att1:2': 'unused' },
+        prior_turn_ids: { att1: 'tier1-turn' },
+        turn: {
+          ok: false, exit_code: 64, reason: 'budget_rejected', session_id: 'sess-tier', turn_id: 'tier1-turn',
+          start_unknown: false, started_attempt_ids: ['att1'], preflight_event_id: 'evt-att1-tail',
+          metrics: {
+            queue_wait_ms: 33.5, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+            authorized_attempt_ids: ['att1', 'att1:2'], started_attempt_ids: ['att1'], unknown_attempt_ids: [],
+          },
+        },
+        verify: { ok: false, setup_ms: 3, exec_ms: 9, postcheck_ms: 2 },
+      }],
+    },
+    timeout_occ_only: {
+      rounds: [{
+        round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
+        budget: { attempt_id: 'att-to' }, attempt_states: { 'att-to': 'started', 'att-to:2': 'unused' },
+        prior_turn_ids: { 'att-to': 'tier1-to-turn' },
+        turn: {
+          ok: false, exit_code: 124, reason: 'turn_timeout', session_id: 'sess-tier-to', turn_id: 'tier1-to-turn',
+          start_unknown: false, started_attempt_ids: ['att-to'], preflight_event_id: 'evt-aged-out',
+          metrics: {
+            queue_wait_ms: 48.25, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+            authorized_attempt_ids: ['att-to', 'att-to:2'], started_attempt_ids: ['att-to'], unknown_attempt_ids: [],
+          },
+        },
+        verify: { ok: true, setup_ms: 1, exec_ms: 5, postcheck_ms: 1 },
+      }],
+    },
+    ctx_tail: {
+      rounds: [{
+        round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
+        budget: { attempt_id: 'att-ctx' }, context_rounds: 1,
+        attempt_states: { 'att-ctx': 'started' }, context_attempt_states: { 'att-ctx:ctx1': 'unused' },
+        prior_turn_ids: { 'att-ctx': 'ctx0-turn' },
+        turn: {
+          ok: false, exit_code: 75, reason: 'pool_draining', session_id: 'sess-ctx',
+          start_unknown: false, started_attempt_ids: ['att-ctx'], preflight_event_id: 'evt-ctx1-unused',
+          metrics: {
+            queue_wait_ms: 21.75, authorized_attempt_ids: ['att-ctx', 'att-ctx:ctx1'],
+            started_attempt_ids: ['att-ctx'], unknown_attempt_ids: [],
+          },
+        },
+      }],
+    },
+  });
+  const instWithReview = instance('i', {
+    reviews: [{ ...review(1, 10, 'pin', 'ISSUES_FOUND'), preflight_gate_ms: 65 }],
+  });
+
+  const replay = replayOf([instWithReview, rawRun, tier1Span, tier2Span, tierRetryEvt, tierTailEvt, ctx0OkEvt, ctx1UnusedEvt], {
+    instances: 1, reviews: 1, runs: 1, slice_rounds: 3, started_attempts: 3, ledger_events: 4, ledger_turns: 4,
+  });
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+
+  const nodes = replay.snapshot.traces.flatMap(g => g.nodes);
+  const budgetWorker = nodes.find(n => n.id === 'worker_infer:tier-run:budget_tail:r1');
+  const timeoutWorker = nodes.find(n => n.id === 'worker_infer:tier-run:timeout_occ_only:r1');
+  const ctxWorker = nodes.find(n => n.id === 'worker_infer:tier-run:ctx_tail:r1');
+  assert.equal(budgetWorker.llm_metrics.queue_wait_ms, 33.5);
+  assert.equal(budgetWorker.llm_metrics.subturns.length, 1);
+  assert.equal(timeoutWorker.llm_metrics.queue_wait_ms, 48.25);
+  assert.equal(timeoutWorker.llm_metrics.subturns.length, 1);
+  assert.equal(ctxWorker.llm_metrics.queue_wait_ms, null);
+  assert.equal(ctxWorker.llm_metrics.subturns.length, 1);
+  assert.deepEqual(replay.linked.grants.codex.get('sess-tier').allowedTurnIds, new Set(['tier1-turn']));
+
+  // Independent CLI audit catches missing tier-retry queue_wait_ms even when node & graph bill are reduced together
+  for (const [workerId, lostWait] of [
+    ['worker_infer:tier-run:budget_tail:r1', 33.5],
+    ['worker_infer:tier-run:timeout_occ_only:r1', 48.25],
+  ]) {
+    const missingWait = structuredClone(replay);
+    const g = missingWait.snapshot.traces.find(tr => tr.trace_id === 'tree:i');
+    const w = g.nodes.find(n => n.id === workerId);
+    w.llm_metrics.queue_wait_ms = null;
+    g.bill.llm.queue_wait_ms = Number((g.bill.llm.queue_wait_ms - lostWait).toFixed(3));
+    assert.throws(() => auditReplay(missingWait), /BILL_MISMATCH|MISSING_METERED_TURN/);
+  }
+
+  // Raw OCC timing audit catches local_gate and review_preflight tampering even when graph.bill.det is adjusted in lockstep
+  const tamperedLocalGate = structuredClone(replay);
+  const g1 = tamperedLocalGate.snapshot.traces.find(tr => tr.trace_id === 'tree:i');
+  const lg = g1.nodes.find(n => n.id === 'local_gate:tier-run:budget_tail:r1');
+  lg.det_metrics.exec_ms += 10;
+  g1.bill.det.exec_ms += 10;
+  assert.throws(() => auditReplay(tamperedLocalGate), /LOCAL_GATE_TIMING_MISMATCH/);
+
+  const tamperedReviewGate = structuredClone(replay);
+  const g2 = tamperedReviewGate.snapshot.traces.find(tr => tr.trace_id === 'tree:i');
+  const rg = g2.nodes.find(n => n.id === 'review_preflight:i:r1');
+  rg.det_metrics.exec_ms += 10;
+  g2.bill.det.exec_ms += 10;
+  assert.throws(() => auditReplay(tamperedReviewGate), /REVIEW_PREFLIGHT_TIMING_MISMATCH/);
+});

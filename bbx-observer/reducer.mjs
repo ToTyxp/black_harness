@@ -492,10 +492,13 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
   // Register child receipts before consuming any parent's inputs. An intermediate
   // branch can merge without a review of its own, regardless of iteration order.
   const delegated = new Set(delegations.map(d => d.child.instance_id));
-  for (const { row, merge } of branches.values()) {
+  for (const { row, open, merge } of branches.values()) {
     const parent = branches.get(row.parent_instance_id);
-    if (merge && parent && !delegated.has(row.instance_id) && identifier(row.merge.main_after)) {
-      parent.outputs.push({ node: merge, oid: row.merge.main_after, landed_at: row.merged_at ?? null });
+    if (parent && !delegated.has(row.instance_id)) {
+      parent.g.edge(parent.open, open, 'subbranch');
+      if (merge && identifier(row.merge.main_after)) {
+        parent.outputs.push({ node: merge, oid: row.merge.main_after, landed_at: row.merged_at ?? null });
+      }
     }
   }
   for (const d of delegations) {

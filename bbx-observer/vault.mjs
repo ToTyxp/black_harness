@@ -609,6 +609,88 @@ export function childPath(root, target) {
     basename(target).slice(0, 48) + '-' + hash(target).slice(0, 16));
 }
 
+function realpathWithMemo(target, memo) {
+  const key = 'r:' + target;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = realpath(target).then(
+      resolved => ({ ok: true, path: resolved }),
+      error => {
+        if (['ENOENT', 'ENOTDIR'].includes(error?.code)) return { ok: false, missing: true };
+        if (['EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) return { ok: false, denied: true };
+        throw error;
+      },
+    );
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
+function lstatExistsWithMemo(target, memo) {
+  const key = 'l:' + target;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = lstat(target).then(
+      () => true,
+      error => !['ENOENT', 'ENOTDIR'].includes(error?.code),
+    );
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
+export async function compileHostPathChecker({ roots: allowedRoots = [], exactFiles = [] } = {}, memo = new Map()) {
+  const norm = p => process.platform === 'darwin' ? pathKey(p) : p;
+  const within = (candidate, rootKey) => candidate === rootKey || candidate.startsWith(rootKey + '/');
+  const rootKeys = new Set();
+  for (const root of allowedRoots) {
+    if (typeof root !== 'string' || root.includes('\0') || !root.startsWith('/')) continue;
+    rootKeys.add(norm(root));
+    const resolved = await realpathWithMemo(root, memo);
+    if (resolved.ok) rootKeys.add(norm(resolved.path));
+  }
+  const exactKeys = new Set();
+  for (const file of exactFiles) {
+    if (typeof file !== 'string' || file.includes('\0') || !file.startsWith('/')) continue;
+    exactKeys.add(norm(file));
+    const resolved = await realpathWithMemo(file, memo);
+    if (resolved.ok) exactKeys.add(norm(resolved.path));
+  }
+  const matchesAny = candidate => {
+    const key = norm(candidate);
+    if (exactKeys.has(key)) return true;
+    for (const rootKey of rootKeys) {
+      if (within(key, rootKey)) return true;
+    }
+    return false;
+  };
+  return async target => {
+    if ((!rootKeys.size && !exactKeys.size) || typeof target !== 'string' ||
+        target.includes('\0') || !target.startsWith('/') || resolve(target) !== target) {
+      return false;
+    }
+    if (!matchesAny(target)) return false;
+    let anc = target;
+    for (;;) {
+      const resolved = await realpathWithMemo(anc, memo);
+      if (resolved.ok) {
+        const suffix = target.slice(anc.length);
+        const resolvedTarget = suffix ? join(resolved.path, suffix) : resolved.path;
+        return matchesAny(resolvedTarget);
+      }
+      if (!resolved.missing || await lstatExistsWithMemo(anc, memo)) return false;
+      const parent = dirname(anc);
+      if (parent === anc) return false;
+      anc = parent;
+    }
+  };
+}
+
+export async function verifyHostPathOwnership(target, allowedRoots, memo = new Map()) {
+  const check = await compileHostPathChecker({ roots: allowedRoots }, memo);
+  return check(target);
+}
+
 export class ByteBudgetLru {
   #entries = new Map();
   #bytes = 0;
