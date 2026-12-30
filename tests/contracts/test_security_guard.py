@@ -1674,7 +1674,7 @@ class DelegationGuardTests(_SecurityGuardTestCase):
         self.assertEqual((verdict.action, verdict.rule), ("deny", "guard:deputy.outside_allow"))
 
     def test_squad_launch_requires_live_owned_deputies_in_every_prompt(self):
-        for args in (self.launch, {"Subagents": [self.launch]}, self.launch):
+        for args in (self.launch, {"Subagents": [self.launch]}):
             self.assertEqual(self.host("invoke_subagent", login=self.lock, args=args).action, "allow")
         for args in (
             {**self.launch, "TypeName": "self"}, {**self.launch, "TypeName": "bbx-squad-lead"},
@@ -3086,15 +3086,29 @@ class TurnSandboxTests(_SecurityGuardTestCase):
         binary.symlink_to(source / "packages/codex")
         private = self.wt / "private"
         settings = config / "approval_policy.json"
+        req = replace(self.request("exec", "cow"), config_dir=str(config),
+                      codex_home=str(source), codex_bin=str(self.entry))
+        before = self.guard.resolve_turn_sandbox(req)
+
+        def check_private_access(profile, allowed):
+            rule = profile.policy_id if allowed else "guard:rpc.outside_turn_sandbox"
+            for access in ("read", "write"):
+                with self.subTest(access=access, allowed=allowed):
+                    entry = {"path": {"type": "path", "path": str(private)}, "access": access}
+                    decision = self.rpc(RPC_PERMISSIONS_APPROVAL, policy=profile,
+                                        permissions={"fileSystem": {"entries": [entry]}})
+                    self.assertEqual((decision.accept, decision.rule), (allowed, rule))
+
+        check_private_access(before, True)
         settings.write_text(json.dumps({"deny_roots": [
             str(source), str(binary.parent), str(config / "codex-home"), str(private),
         ]}))
-        req = replace(self.request("exec", "cow"), config_dir=str(config),
-                      codex_home=str(source), codex_bin=str(binary))
         with self.assertRaisesRegex(ValueError, "codex_bin"):
-            self.guard.resolve_turn_sandbox(req)
-        req = replace(req, codex_bin=str(self.entry))
+            self.guard.resolve_turn_sandbox(replace(req, codex_bin=str(binary)))
         policy = self.guard.resolve_turn_sandbox(req)
+        self.assertNotIn(str(private), before.filesystem)
+        check_private_access(before, True)
+        check_private_access(policy, False)
         for root in (source, binary.parent, config / "codex-home"):
             self.assertIn(str(root), policy.denied_roots)
         for root in (private, config, *(source / p for p in get_guard_policy().paths.codex_home_sensitive_entries)):
@@ -3196,11 +3210,22 @@ class TurnSandboxTests(_SecurityGuardTestCase):
                 self.assertEqual(self.rpc(policy=policy, command=cmd).rule, "guard:rpc.outside_turn_sandbox")
 
     def test_rpc_git_and_jj_depend_on_role_even_in_nested_shells(self):
+        local_writes = (
+            "git reset --soft HEAD~1", "git restore local.txt", "git checkout -- local.txt",
+            "git commit --amend", "git read-tree HEAD",
+        )
+        for cmd in local_writes:
+            with self.subTest(command=cmd):
+                self.assertTrue(self.rpc(command=cmd, readonly=False).accept)
+                self.assertFalse(self.rpc(command=cmd, readonly=True).accept)
+                self.assertEqual(self.host(command=cmd, login="").action, "deny")
+        for readonly in (False, True):
+            self.assertFalse(self.rpc(command="git push", readonly=readonly).accept)
         for role, mode in (("review", "cow"), ("exec", "cow"), ("exec", "readonly")):
             policy = self.guard.resolve_turn_sandbox(self.request(role, mode))
             with self.subTest(policy=policy.policy_id):
                 self.assertTrue(self.rpc(policy=policy, command="git status && git diff && git log").accept)
-                for cmd in ("git add file", "git checkout -- file", "git commit -m test", "git bisect start",
+                for cmd in (*local_writes, "git add file", "git commit -m test", "git bisect start",
                             "git switch topic", "git merge main", "git reset --hard", "git update-ref HEAD x"):
                     result = self.rpc(policy=policy, command=shlex.join(["sh", "-c", cmd]))
                     self.assertEqual(result.accept, policy.allow_git_write, cmd)
@@ -3312,18 +3337,6 @@ class RpcApprovalTests(_SecurityGuardTestCase):
                         "sh -c 'cat ~/.netrc'", "rm -rf /", f"touch {self.brain}/artifact", self.bbx("status")):
             with self.subTest(command=command):
                 self.assertIsInstance(validate(command, str(self.wt)), str)
-
-    def test_exec_cow_local_git_and_untrusted_boundaries(self):
-        for command in (
-            "git reset --soft HEAD~1", "git restore local.txt", "git checkout -- local.txt",
-            "git commit --amend", "git read-tree HEAD",
-        ):
-            with self.subTest(command=command):
-                self.assertTrue(self.rpc(command=command, readonly=False).accept)
-                self.assertFalse(self.rpc(command=command, readonly=True).accept)
-                self.assertEqual(self.host(command=command, login="").action, "deny")
-        for readonly in (False, True):
-            self.assertFalse(self.rpc(command="git push", readonly=readonly).accept)
 
     def test_nested_shell_depth_and_verdict_precedence(self):
         max_depth = get_guard_policy().limits.nested_shell_max_depth

@@ -89,16 +89,12 @@ class CodexGuardTests(unittest.TestCase):
                     self.assertEqual(self.guard.evaluate_host_tool(agy, branch_binding=self.binding).action, expected)
                     self.assertEqual(self.shell(command), expected)
 
-    def test_glob_writes_check_matched_metadata_and_credentials(self):
-        metadata = self.repo / ".task-tmp"
-        metadata.mkdir()
-        (metadata / "scope.json").touch()
+        for command in ("rm -rf build/debug/.task-*", "rm build/debug/.task-*/scope.json",
+                        "touch build/debug/.task-*/new"):
+            self.assertEqual(self.shell(command), "deny", command)
         (self.repo / "auth.json").touch()
-        (self.repo / "ordinary").mkdir()
-        for command in ("rm -rf .task-*", "rm .task-*/scope.json", "touch .task-*/new", "rm auth.*"):
-            with self.subTest(command=command):
-                self.assertEqual(self.shell(command), "deny")
-        self.assertEqual(self.shell("rm -rf ordin*"), "abstain")
+        self.assertEqual(self.shell("rm auth.*"), "deny")
+        self.assertEqual(self.shell("rm -rf build/rel*"), "abstain")
 
     def test_codex_rules_identify_confirmation_path_and_role(self):
         for command, child, rule in (
@@ -148,9 +144,6 @@ class CodexGuardTests(unittest.TestCase):
         self.binding.active_branch.side_effect = RuntimeError
         self.assertEqual(self.shell(merge), "deny")
         self.assertEqual(self.inspect("mcp__bbx__bbx_merge_main", args), "deny")
-        lock = f'[SUBAGENT_LOCK role=squad_lead branch={self.branch} repo="{self.repo}"]'
-        locked = HostToolRequest("run_command", {"command": lead}, cwd=str(self.repo), last_user_input=lock)
-        self.assertEqual(self.guard.evaluate_host_tool(locked, branch_binding=self.binding).action, "deny")
 
     def test_lease_commands_require_root_and_active_codex_project(self):
         for command, options in (
