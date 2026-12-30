@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run unittest methods, classes or modules from test directories, files, and module names."""
+"""Run unittest methods, classes or modules from test suites, directories, files, and module names."""
 
 import argparse
 import ast
@@ -264,6 +264,27 @@ def _run_tasks(tasks, suite_scratch, extra_env, granularity, max_workers):
     return int(bool(failures))
 
 
+def _suite_targets(selections, parser):
+    from scripts.checks.test_suites import load_suites
+
+    try:
+        config = load_suites(ROOT)
+    except (OSError, ValueError) as exc:
+        parser.error(f"--suite: {exc}")
+    for csv in selections:
+        for raw in csv.split(","):
+            suite_id = raw.strip()
+            if not suite_id:
+                parser.error("--suite requires a nonempty suite ID")
+            if suite_id not in config.suites:
+                parser.error(f"unknown suite: {suite_id!r}")
+            suite = config.suites[suite_id]
+            if suite.runtime == "node":
+                parser.error(f"--suite {suite_id!r} contains Node tests; use scripts/run_node_tests.mjs")
+            for relative in suite.files:
+                yield str(ROOT / relative)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--granularity", choices=("class", "module"), default="class")
@@ -272,10 +293,16 @@ def main():
                              "(comma-separated; repeat for successive priority tiers)")
     parser.add_argument("--max-workers", type=int, default=os.cpu_count() or 1,
                         help="maximum concurrent test tasks (default: CPU count or 1)")
-    parser.add_argument("targets", nargs="+")
+    parser.add_argument("--suite", action="append", default=[], metavar="CSV",
+                        help="include Python suites from tests/suites.json (comma-separated, repeatable)")
+    parser.add_argument("targets", nargs="*")
     args = parser.parse_intermixed_args()
     if args.max_workers < 1:
         parser.error("--max-workers must be a positive integer")
+    if not args.targets and not args.suite:
+        parser.error("provide at least one target or --suite")
+    if args.suite:
+        args.targets.extend(_suite_targets(args.suite, parser))
 
     modules = {}
     for target in args.targets:

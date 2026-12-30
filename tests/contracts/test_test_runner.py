@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import contextmanager, redirect_stdout, suppress
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import shutil
@@ -192,9 +193,11 @@ class ParallelRunnerTests(unittest.TestCase):
         (self.package / f"test_{name}.py").write_text("import unittest\n" + cases)
 
     def run_cli(self, *args, expected=0):
+        return self.run_targets("tests/sample", *args, expected=expected)
+
+    def run_targets(self, *args, expected=0):
         result = subprocess.run(
-            [sys.executable, "-B", "scripts/run_tests_parallel.py", "--max-workers", "1",
-             "tests/sample", *args],
+            [sys.executable, "-B", "scripts/run_tests_parallel.py", "--max-workers", "1", *args],
             cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
         self.assertEqual(result.returncode, expected, result.stdout)
@@ -204,6 +207,63 @@ class ParallelRunnerTests(unittest.TestCase):
         output = self.run_cli(*args)
         self.assertNotIn("FAILED SUMMARY", output)
         return [line.split()[1] for line in output.splitlines() if line.startswith("PASS ")]
+
+    def write_suite_index(self):
+        checks = self.root / "scripts/checks"
+        checks.mkdir()
+        (checks.parent / "__init__.py").touch()
+        (checks / "__init__.py").touch()
+        shutil.copyfile(runner.ROOT / "scripts/checks/test_suites.py", checks / "test_suites.py")
+        shutil.copytree(self.package, self.root / "tests/contracts")
+        (self.root / "tests/assembly").mkdir()
+        node = self.root / "bbx-observer/tests"
+        node.mkdir(parents=True)
+        (node / "sample.test.mjs").touch()
+        patterns = {"alpha": "tests/contracts/test_a.py", "beta": "tests/contracts/test_b.py",
+                    "gamma": "tests/contracts/test_c.py", "observer-node": "bbx-observer/tests/*.test.mjs"}
+        index = {
+            "schema_version": 1,
+            "limits": {"max_file_bytes": 46080, "max_occ_class_tests": 20},
+            "suites": {name: {"domain": "sample", "summary": name, "patterns": [pattern]}
+                       for name, pattern in patterns.items()},
+        }
+        (self.root / "tests/suites.json").write_text(json.dumps(index))
+
+    def test_suite_only_selects_requested_classes_and_honors_first(self):
+        self.write_suite_index()
+        output = self.run_targets("--suite", "alpha", "--first", "tests.contracts.test_a.Small")
+        self.assertEqual([line.split()[1] for line in output.splitlines() if line.startswith("PASS ")],
+                         ["tests.contracts.test_a.Small", "tests.contracts.test_a.Large"])
+
+    def test_repeated_csv_suites_and_positional_targets_share_module_deduplication(self):
+        self.write_suite_index()
+        output = self.run_targets("tests.contracts.test_a", "--suite", "alpha, beta",
+                                  "tests/sample/test_c.py", "--suite", "beta,gamma",
+                                  "--granularity", "module")
+        self.assertCountEqual([line.split()[1] for line in output.splitlines() if line.startswith("PASS ")],
+                              ["tests.contracts.test_a", "tests.contracts.test_b",
+                               "tests.contracts.test_c", "tests.sample.test_c"])
+
+    def test_suite_rejects_unknown_empty_and_node_selections_before_scheduling(self):
+        self.write_suite_index()
+        for selection, diagnostic in (("alpha,missing", "unknown suite: 'missing'"),
+                                      ("alpha,", "nonempty suite ID"),
+                                      ("observer-node", "Node tests")):
+            with self.subTest(selection=selection):
+                output = self.run_cli("--suite", selection, expected=2)
+                self.assertIn(diagnostic, output)
+                self.assertNotIn("PASS ", output)
+
+    def test_requires_target_or_suite_without_loading_index(self):
+        self.assertIn("at least one target or --suite", self.run_targets(expected=2))
+
+    def test_invalid_suite_index_is_a_cli_error(self):
+        self.write_suite_index()
+        (self.root / "tests/suites.json").write_text("{")
+        output = self.run_targets("--suite", "alpha", expected=2)
+        self.assertIn("error: --suite:", output)
+        self.assertIn("tests/suites.json", output)
+        self.assertNotIn("Traceback", output)
 
     def test_parent_reaps_detached_pools_when_task_is_killed(self):
         marker = self.root / "sessions"
