@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from scripts.checks import check_test_suites, test_suites
+from scripts.checks import check_docs_and_notes, check_test_suites, test_suites
 
 
 _INDEX = "tests/suites.json"
@@ -254,6 +254,142 @@ class SuiteOwnershipTests(_SuiteFixture):
                       "tests.contracts._base", "tests._support.test_alpha", "tests.assembly.test_a.",
                       "tests.contracts.test_a.invalid-name", "other.contracts.test_alpha"):
             self.assertFalse(test_suites.is_test_module_name(token), token)
+
+
+class SuiteDocumentationTests(_SuiteFixture):
+    guide = "docs/guide.md"
+    postmortem = "docs/postmortem/0001-example.md"
+
+    def setUp(self):
+        super().setUp()
+        self.write("doc-budgets.json", "{}")
+        self.write(_ASSEMBLY)
+        self.write(_NODE)
+        self.write("tests/_support/nested/helper.py")
+        self.data["suites"]["assembly"] = _suite(_ASSEMBLY)
+        self.data["suites"]["observer-node"] = _suite(_NODE)
+        self.save()
+
+    def assert_findings(self, *expected):
+        findings = list(check_docs_and_notes._fast_findings(self.root))
+        actual = [(gate, issue.file, issue.line) for gate, issue in findings]
+        self.assertCountEqual(actual, expected, findings)
+
+    def write_postmortem(self, guards):
+        self.write(self.postmortem, "## Executive summary\n\nExample incident.\n\n"
+                   "## Guardrails\n\n" + guards + "\n")
+
+    def test_concrete_python_and_node_links_are_rejected_at_use(self):
+        for target in (_CONTRACT, _ASSEMBLY, _NODE, "tests/_support/nested/helper.py"):
+            for link in (f"[source](../{target}#L1)", f"[source][ref]\n\n[ref]: ../{target}"):
+                with self.subTest(link=link):
+                    self.write(self.guide, f"# Guide\n\n{link}\n")
+                    self.assert_findings(("test-doc-link", self.guide, 3))
+
+    def test_concrete_paths_and_modules_in_prose_and_commands(self):
+        for content, line in ((f"`{_CONTRACT}:12`", 1),
+                              (f"`../{_ASSEMBLY}`", 1),
+                              (f"`node --test {_NODE}`", 1),
+                              ("`tests.contracts.test_alpha`", 1),
+                              ("Run tests.assembly.test_beta.Exam.test_one", 1),
+                              ("`python3 -m unittest tests.contracts.test_alpha`", 1),
+                              (f"```sh\npython3 {_ASSEMBLY}\n```", 2),
+                              ("```sh\npython3 -m unittest tests.assembly.test_beta\n```", 2)):
+            with self.subTest(content=content):
+                self.write(self.guide, content + "\n")
+                self.assert_findings(("test-doc-link", self.guide, line))
+
+    def test_root_documents_and_active_notes_enforce_both_rules(self):
+        expected = []
+        for file in ("README.md", "AGENTS.md"):
+            self.write(file, f"`{_CONTRACT}`\n\n[suite]({_INDEX}#absent)\n")
+            expected.extend((("test-doc-link", file, 1), ("test-suite-anchor", file, 3)))
+        for state in ("implemented", "rejected"):
+            file = f".agents/notes/{state}/architecture/2026-12-01-example.md"
+            self.write(file, f"Status: {state}\n\n## Alternatives considered\n\n## Decision\n\n"
+                       f"`{_CONTRACT}`\n\n[suite](../../../../{_INDEX}#absent)\n")
+            expected.extend((("test-doc-link", file, 7), ("test-suite-anchor", file, 9)))
+        self.assert_findings(*expected)
+
+    def test_directories_globs_and_suite_commands_are_allowed(self):
+        self.write(self.guide, "[contracts](../tests/contracts/) and `tests/assembly/`\n\n"
+                   "`tests/contracts/test_*.py` and `tests.contracts.test_*`\n\n"
+                   "```sh\nnode --test bbx-observer/tests/*.test.mjs\n"
+                   "python3 scripts/run_tests_parallel.py --suite sample-1\n```\n")
+        self.assert_findings()
+
+    def test_archived_notes_and_conductor_examples_are_exempt(self):
+        self.write(".agents/notes/archived/architecture/2026-12-01-example.md",
+                   "Status: archived\n\n## Alternatives considered\n\n"
+                   f"[source](../../../../{_CONTRACT}) and [suite](../../../../{_INDEX}#absent)\n")
+        self.write("boxes/conductor/README.md", f"`{_CONTRACT}` and `tests.assembly.test_beta`\n")
+        self.assert_findings()
+
+    def test_suite_links_require_known_fragments_at_the_use_line(self):
+        for fragment in ("", "#", "#absent", "#Sample-1"):
+            target = f"../{_INDEX}{fragment}"
+            for link in (f"[suite]({target})", f"[suite][ref]\n\n[ref]: {target}"):
+                with self.subTest(link=link):
+                    self.write(self.guide, f"# Guide\n\n{link}\n")
+                    self.assert_findings(("test-suite-anchor", self.guide, 3))
+
+    def test_populated_python_and_node_suite_links_are_allowed(self):
+        self.write(self.guide, f"[Python](../{_INDEX}#sample-1) and [Node][observer]\n\n"
+                   f"[observer]: ../{_INDEX}#observer-node\n")
+        self.assert_findings()
+
+    def test_postmortem_accepts_direct_and_used_reference_suite_links(self):
+        target = f"../../{_INDEX}#sample-1"
+        for guards in (f"[suite]({target})",
+                       f"[suite][ref]\n\n[ref]: {target}",
+                       f"[suite][]\n\n[suite]: {target}",
+                       f"[suite]\n\n## Details\n\n[suite]: {target}"):
+            with self.subTest(guards=guards):
+                self.write_postmortem(guards)
+                self.assert_findings()
+
+    def test_postmortem_rejects_images_unused_definitions_and_outside_links(self):
+        target = f"../../{_INDEX}#sample-1"
+        for guards in (f"![image]({target})",
+                       f"![image][ref]\n\n[ref]: {target}",
+                       f"[unused]: {target}",
+                       f"`[suite]({target})`",
+                       f"## Details\n\n[suite]({target})",
+                       f"[ref]: {target}\n\n## Details\n\n[suite][ref]"):
+            with self.subTest(guards=guards):
+                self.write_postmortem(guards)
+                self.assert_findings(("postmortem", self.postmortem, 5))
+
+    def test_postmortem_invalid_anchors_fail_both_checks(self):
+        for fragment in ("", "#absent"):
+            target = f"../../{_INDEX}{fragment}"
+            for guards in (f"[suite]({target})", f"[suite][ref]\n\n[ref]: {target}"):
+                with self.subTest(guards=guards):
+                    self.write_postmortem(guards)
+                    self.assert_findings(("test-suite-anchor", self.postmortem, 7),
+                                         ("postmortem", self.postmortem, 5))
+
+    def test_postmortem_suite_must_match_a_real_test_file(self):
+        self.write_postmortem(f"[suite](../../{_INDEX}#sample-1)")
+        (self.root / _CONTRACT).unlink()
+        self.assert_findings(("test-suite-anchor", self.postmortem, 7),
+                             ("postmortem", self.postmortem, 5))
+
+    def test_postmortem_test_source_is_not_a_guard(self):
+        self.write_postmortem(f"[source](../../{_CONTRACT})")
+        self.assert_findings(("test-doc-link", self.postmortem, 7),
+                             ("postmortem", self.postmortem, 5))
+
+    def test_documents_and_static_guards_without_suite_index(self):
+        self.index.unlink()
+        self.write(self.guide, "See `tests/contracts/`.\n")
+        with patch.object(test_suites, "load_suites") as load:
+            for guard in ("scripts/checks/check_example.py", "hooks/pre-commit"):
+                with self.subTest(guard=guard):
+                    self.write(guard)
+                    self.write_postmortem(f"[guard](../../{guard})")
+                    self.assert_findings()
+            load.assert_not_called()
 
 
 class SuiteFenceTests(_SuiteFixture):
