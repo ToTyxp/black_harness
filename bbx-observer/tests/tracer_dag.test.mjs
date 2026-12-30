@@ -1894,3 +1894,105 @@ test('production ledger_turn top-level duration_ms and ts populate subturn inter
   assert.equal(execNode.llm_metrics.subturns[0].started_at, expectedStart);
   assert.equal(execNode.llm_metrics.subturns[0].ended_at, endTs);
 });
+
+test('metered timed-out review turn keeps billing and HARD_EXEC_FAIL without colliding with an immediate <2s retry review', () => {
+  const replayFor = (allFacts, rawCounts) => {
+    const linked = link(allFacts);
+    const traces = reduceTraceGraphs(linked);
+    const alerts = { active: traces.flatMap(g => g.alerts.active), closed: traces.flatMap(g => g.alerts.closed) };
+    const facts = allFacts.filter(f => f.kind.startsWith('occ_') || f.kind.startsWith('ledger_'));
+    const rollouts = allFacts.filter(f => f.kind.startsWith('codex_'));
+    return {
+      snapshot: { traces, alerts, raw_counts: rawCounts, accounted_counts: { ...rawCounts }, orphan_facts: linked.orphan_facts },
+      linked, facts, rollouts,
+    };
+  };
+  const rawCounts = {
+    files: 1, instances: 1, reviews: 1, merges: 0, history_files: 0, history_reviews: 0,
+    runs: 0, slice_rounds: 0, started_attempts: 0, delegations: 0, leases: 0,
+    ledger_events: 2, ledger_turns: 2, agy_steps: 0, hooks: 0, occ_ops: 0,
+  };
+  const timeoutTurn = fact('ledger_turn', 'evt-rev-timeout', {
+    event_id: 'evt-rev-timeout', action: 'turn_failed', provider: 'codex',
+    exit_code: 124, is_anomaly: true, anomaly_type: 'TURN_TIMEOUT', turn_started: true,
+    duration_ms: 4000,
+    metrics: {
+      policy_id: 'guard:rpc_roles.review.cow', branch: 'feat/rev',
+      session_id: 'sess-rev-timeout', turn_id: 'turn-rev-timeout',
+      input_tokens: 300, cached_input_tokens: 100, output_tokens: 40, reasoning_tokens: 20,
+      model: 'gpt-6.3-astra', effort: 'high',
+    },
+  }, 5);
+
+  // 1. Standalone timed-out review without any archived review record
+  const unreviewedInst = instance('inst-rev', {
+    target_ref: 'refs/heads/feat/rev', created_at: ts(0), reviews: [],
+  });
+  const soloCounts = { ...rawCounts, reviews: 0, ledger_events: 1, ledger_turns: 1 };
+  const soloReplay = replayFor([unreviewedInst, timeoutTurn], soloCounts);
+  assert.equal(soloReplay.snapshot.orphan_facts.length, 0);
+  const soloAudit = auditReplay(soloReplay);
+  assert.equal(soloAudit.dual_bill_ok, true);
+  assert.equal(soloAudit.codex_root_turns, 1);
+  const soloTree = soloReplay.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev');
+  assert.equal(soloTree.bill.llm.input_tokens, 300);
+  const soloFailNode = soloTree.nodes.find(n => n.id === 'event:evt-rev-timeout');
+  assert.equal(soloFailNode.kind, 'review_infer');
+  assert.equal(soloFailNode.status, 'failed');
+  assert.equal(soloFailNode.detail_key, 'codex:sess-rev-timeout/turn-rev-timeout');
+  assert.ok(soloTree.alerts.active.some(a => a.code === 'HARD_EXEC_FAIL' && a.node_id === 'event:evt-rev-timeout'));
+
+  // 2. Immediate retry 1s later (within the 2s started_at tolerance window) succeeds and archives r1
+  const archivedInst = instance('inst-rev', {
+    target_ref: 'refs/heads/feat/rev', created_at: ts(0),
+    gate_evidence: {
+      instance_id: 'inst-rev', created_at: ts(0),
+      review_times: { '/r1.json': { started_at: ts(6), ended_at: ts(9), preflight_gate_ms: 80, review_llm_ms: 2500 } },
+    },
+    reviews: [{
+      round: 1, contract_version: 1, out_path: '/r1.json',
+      reviewed_sha: 'a'.repeat(40), main_base_sha: 'b'.repeat(40),
+      verdict: 'PASS', intent_aligned: true,
+    }],
+  });
+  const okTurn = fact('ledger_turn', 'evt-rev-ok', {
+    event_id: 'evt-rev-ok', action: 'turn_complete', provider: 'codex',
+    exit_code: 0, is_anomaly: false, turn_started: true, duration_ms: 2500,
+    metrics: {
+      policy_id: 'guard:rpc_roles.review.cow', branch: 'feat/rev',
+      session_id: 'sess-rev-ok', turn_id: 'turn-rev-ok',
+      input_tokens: 450, cached_input_tokens: 200, output_tokens: 60, reasoning_tokens: 30,
+      model: 'gpt-6.3-astra', effort: 'high',
+    },
+  }, 9);
+  const retryReplay = replayFor([archivedInst, timeoutTurn, okTurn], rawCounts);
+  assert.equal(retryReplay.snapshot.orphan_facts.length, 0);
+  const retryAudit = auditReplay(retryReplay);
+  assert.equal(retryAudit.dual_bill_ok, true);
+  assert.equal(retryAudit.codex_root_turns, 2);
+  const retryTree = retryReplay.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev');
+  assert.equal(retryTree.bill.llm.input_tokens, 750);
+  assert.equal(retryTree.bill.llm.output_tokens, 100);
+  assert.ok(retryTree.alerts.active.some(a => a.code === 'HARD_EXEC_FAIL' && a.node_id === 'event:evt-rev-timeout'));
+  const archivedNode = retryTree.nodes.find(n => n.id === 'review_infer:inst-rev:r1');
+  assert.equal(archivedNode.status, 'passed');
+  assert.equal(archivedNode.llm_metrics.input_tokens, 450);
+
+  // 3. Independent auditMetering rejects forged orphaning of a metered failed review turn
+  const tampered = structuredClone(soloReplay);
+  tampered.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev').nodes =
+    tampered.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev').nodes.filter(n => n.id !== 'event:evt-rev-timeout');
+  tampered.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev').edges = [];
+  tampered.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev').alerts.active = [];
+  tampered.snapshot.traces.find(g => g.trace_id === 'tree:inst-rev').bill.llm = {
+    input_tokens: null, cached_input_tokens: null, output_tokens: null, reasoning_tokens: null,
+    queue_wait_ms: null, ttft_ms: null, decode_ms: null,
+    step_count: 0, compaction_count: 0, subagent_spawns: 0, approval_green: 0, approval_red: 0, tier_retries: 0,
+  };
+  tampered.snapshot.accounted_counts.ledger_events = 0;
+  tampered.snapshot.accounted_counts.ledger_turns = 0;
+  tampered.snapshot.orphan_facts.push({
+    fact_id: timeoutTurn.fact_id, source: timeoutTurn.source, reason_code: 'REVIEW_NOT_FOUND', candidate_count: 0,
+  });
+  assert.throws(() => auditReplay(tampered), /ORPHANED_METERED_TURN/);
+});

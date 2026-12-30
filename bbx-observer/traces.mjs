@@ -5,7 +5,8 @@ import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
-  hash, inspect, names, pathKey, read, resolveTrustedGuidanceRoots, roots, systemPath, withFile } from './vault.mjs';
+  hash, inspect, names, pathKey, read, resolveTrustedGuidanceRoots, roots, systemPath,
+  verifyRecursiveDirectoryScope, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
 const unavailable = () => new QueryError('TRACE_UNAVAILABLE');
@@ -610,6 +611,7 @@ const shellWrappers = new Set(['env', 'command', 'exec', 'time', 'nohup']);
 const hostFileReads = new Set([
   'find_by_name', 'grep_search', 'list_dir', 'read_file', 'view_code_item', 'view_file', 'view_file_outline',
 ]);
+const hostRecursiveReadTools = new Set(['find_by_name', 'grep_search']);
 const hostFileEdits = new Set([
   'move_file', 'rename_file', 'move_directory', 'rename_directory', 'delete_directory', 'delete_file',
   'remove_directory', 'remove_file', 'apply_patch', 'applypatch', 'copy_file', 'create_directory', 'create_file',
@@ -636,9 +638,12 @@ function hostFileEvidence(toolLower, args) {
   const cwdInfo = extractExplicitCwd(args);
   if (cwdInfo.malformed) return null;
   const cwds = cwdInfo.cwd ? [cwdInfo.cwd] : [];
-  const readTargets = [], writeTargets = [];
+  const readTargets = [], recursiveReadTargets = [], writeTargets = [];
   let unverified = Boolean(cwdInfo.unverified);
-  const bucket = hostFileReads.has(toolLower) ? readTargets : writeTargets;
+  const isRead = hostFileReads.has(toolLower);
+  const isRecursiveRead = hostRecursiveReadTools.has(toolLower) ||
+    (toolLower === 'list_dir' && Boolean(args.Recursive ?? args.recursive));
+  const bucket = isRead ? (isRecursiveRead ? recursiveReadTargets : readTargets) : writeTargets;
   let sawPathField = false;
   for (const [k, rawVal] of Object.entries(args)) {
     const normKey = k.toLowerCase().replaceAll('_', '');
@@ -669,8 +674,9 @@ function hostFileEvidence(toolLower, args) {
       }
     }
   }
+  if (!sawPathField && isRecursiveRead && cwdInfo.cwd) recursiveReadTargets.push(cwdInfo.cwd);
   if (!sawPathField && !cwds.length) unverified = true;
-  return { cwds, readTargets, writeTargets, unverified };
+  return { cwds, readTargets, recursiveReadTargets, writeTargets, unverified };
 }
 
 const shellTokenRe = /(?<![^\s;&|()\n])#[^\n]*|(&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>]))|(&&|\|\||[;&|()\n])|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|`[^`]*`|\\[\s\S]|[^\s;|&<>()'"`\\])+)|([^\t ]|\r)/y;
@@ -683,6 +689,8 @@ const pureNoFileCommands = new Set([
   'true', 'false', 'pwd', 'uptime', 'uname', 'whoami', 'id', 'date', 'echo', 'printf', 'sleep', 'tr',
 ]);
 const searchFileCommands = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
+const vListSearchesCwd = (noPatternPositional, args) =>
+  !args.some(a => a.literal && a.value === '--type-list') || noPatternPositional === false;
 const colorValues = new Set(['never', 'auto', 'always', 'ansi']);
 const nlStyleRe = /^(?:[atn]|p.+)$/;
 const nlFormatRe = /^(?:ln|rn|rz)$/;
@@ -1083,8 +1091,10 @@ function inspectShellSegments(line) {
   let prevPiped = false;
   for (const cmd of rawCommands) {
     if (!cmd.syntaxOk) unverified = true;
+    const pipedIn = prevPiped || cmd.heredocBodies.length > 0;
     const piped = prevPiped || cmd.separator === '|';
     prevPiped = cmd.separator === '|';
+    let hasStdinRedirect = false;
     const seg = {
       openParens: cmd.openParens,
       closeParens: cmd.closeParens,
@@ -1095,6 +1105,7 @@ function inspectShellSegments(line) {
       segChdirs: [],
       gitDirs: [],
       readOps: [],
+      recursiveReadOps: [],
       writeOps: [],
       globDirs: [],
       needsCwd: false,
@@ -1103,7 +1114,7 @@ function inspectShellSegments(line) {
       if (!body.quoted && /[$`]/.test(body.text)) unverified = true;
       collectEmbeddedPaths(body.text, seg.readOps);
     }
-    const addOperand = (wordInfo, write = false) => {
+    const addOperand = (wordInfo, write = false, recursive = false) => {
       const val = wordInfo.value;
       if (!val || val === '-' || safePseudoDevices.has(val)) return;
       if (!wordInfo.literal) {
@@ -1112,12 +1123,14 @@ function inspectShellSegments(line) {
         return;
       }
       if (wordInfo.hasGlob) {
-        if (wordInfo.globDir) seg.globDirs.push(wordInfo.globDir);
-        else unverified = true;
+        if (wordInfo.globDir) {
+          if (recursive || val.includes('**')) seg.recursiveReadOps.push(wordInfo.globDir);
+          else seg.globDirs.push(wordInfo.globDir);
+        } else unverified = true;
         return;
       }
       if (/^https?:\/\//i.test(val)) return;
-      (write ? seg.writeOps : seg.readOps).push(val);
+      (write ? seg.writeOps : (recursive ? seg.recursiveReadOps : seg.readOps)).push(val);
     };
     const words = [];
     for (const tok of cmd.tokens) {
@@ -1126,11 +1139,14 @@ function inspectShellSegments(line) {
         if (tok.isHeredoc) continue;
         const op = tok.redirect.replace(/^\d+/, '');
         if (op === '<<<') {
+          hasStdinRedirect = true;
           if (!decoded.literal) unverified = true;
           collectEmbeddedPaths(decoded.value, seg.readOps);
         } else if (op === '<&' || op === '>&') {
+          if (op === '<&') hasStdinRedirect = true;
           if (!/^(?:\d+|-)$/.test(decoded.value) || !decoded.literal) unverified = true;
         } else if (op === '<') {
+          hasStdinRedirect = true;
           addOperand(decoded, false);
         } else {
           addOperand(decoded, true);
@@ -1140,7 +1156,8 @@ function inspectShellSegments(line) {
       }
     }
     if (!words.length) {
-      if (seg.openParens || seg.closeParens || seg.readOps.length || seg.writeOps.length || seg.globDirs.length) {
+      if (seg.openParens || seg.closeParens || seg.readOps.length ||
+          seg.recursiveReadOps.length || seg.writeOps.length || seg.globDirs.length) {
         segments.push(seg);
       }
       continue;
@@ -1295,6 +1312,7 @@ function inspectShellSegments(line) {
           continue;
         }
         if (val === '--no-index') { noIndex = true; continue; }
+        if (subcmd === 'grep' && val === '--untracked') { noIndex = true; continue; }
         if (subcmd === 'config') {
           if (val === '--global' || val === '--system' || val === '--blob') { unverified = true; continue; }
           if (val === '-f' || val === '--file') {
@@ -1308,7 +1326,7 @@ function inspectShellSegments(line) {
           }
         }
         if (!val.startsWith('-') && (noIndex || ['apply', 'hash-object', 'mailinfo', 'stripspace', 'check-ignore'].includes(subcmd))) {
-          addOperand(arg, false);
+          addOperand(arg, false, subcmd === 'grep' && noIndex);
           continue;
         }
         if (isPathLikeArg(val)) addOperand(arg, false);
@@ -1497,6 +1515,7 @@ function inspectShellSegments(line) {
           ? []
           : ['-f', '--file', '--exclude-from']);
       let explicitPattern = false, noPatternPositional = false, afterDashDash = false;
+      let isRecursive = isRg || isAgAck;
       const positionals = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
@@ -1504,8 +1523,10 @@ function inspectShellSegments(line) {
         const v = arg.value;
         if (afterDashDash) { positionals.push(arg); continue; }
         if (v === '--') { afterDashDash = true; continue; }
+        if (v === '--recursive') { isRecursive = true; continue; }
         if (v === '--files' || v === '--type-list') { noPatternPositional = true; continue; }
         if (v === '--follow' || v === '--dereference-recursive' || v === '--pre' || v.startsWith('--pre=')) {
+          if (v === '--dereference-recursive') isRecursive = true;
           unverified = true;
           if (v === '--pre' && args[m + 1] && !args[m + 1].value.startsWith('-')) m++;
           continue;
@@ -1537,8 +1558,11 @@ function inspectShellSegments(line) {
           continue;
         }
         if (nonFileOpts.has(v)) {
-          if (args[m + 1]) m++;
-          else unverified = true;
+          const next = args[m + 1];
+          if (next) {
+            if (!isRg && !isAgAck && (v === '-d' || v === '--directories') && next.value === 'recurse') isRecursive = true;
+            m++;
+          } else unverified = true;
           continue;
         }
         if (v.startsWith('--')) {
@@ -1550,7 +1574,9 @@ function inspectShellSegments(line) {
               addOperand({ ...arg, value: rhs }, false);
             } else if (numericOpts.has(flagKey)) {
               if (!/^\d+$/.test(rhs)) unverified = true;
-            } else if (!nonFileOpts.has(flagKey)) {
+            } else if (nonFileOpts.has(flagKey)) {
+              if (!isRg && !isAgAck && flagKey === '--directories' && rhs === 'recurse') isRecursive = true;
+            } else {
               unverified = true;
               if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
             }
@@ -1570,6 +1596,7 @@ function inspectShellSegments(line) {
             continue;
           }
           for (const ch of v.slice(1)) {
+            if (!isRg && !isAgAck && (ch === 'r' || ch === 'R')) isRecursive = true;
             if (ch === symlinkFollowShort) unverified = true;
             else if (!boolShort.includes(ch)) unverified = true;
           }
@@ -1578,7 +1605,10 @@ function inspectShellSegments(line) {
         positionals.push(arg);
       }
       const fileArgs = (explicitPattern || noPatternPositional) ? positionals : positionals.slice(1);
-      for (const fArg of fileArgs) addOperand(fArg, false);
+      if (isRecursive && !fileArgs.length && !pipedIn && !hasStdinRedirect && vListSearchesCwd(noPatternPositional, args)) {
+        seg.recursiveReadOps.push('.');
+      }
+      for (const fArg of fileArgs) addOperand(fArg, false, isRecursive);
       segments.push(seg);
       continue;
     }
@@ -1708,7 +1738,7 @@ function inspectShellSegments(line) {
     }
     if (execBase === 'find') {
       seg.needsCwd = true;
-      let inExpr = false;
+      let inExpr = false, sawStartRoot = false;
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
         if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
@@ -1718,7 +1748,8 @@ function inspectShellSegments(line) {
           continue;
         }
         if (!inExpr && !v.startsWith('-') && v !== '!' && v !== '(') {
-          addOperand(arg, false);
+          sawStartRoot = true;
+          addOperand(arg, false, true);
           continue;
         }
         inExpr = true;
@@ -1727,6 +1758,7 @@ function inspectShellSegments(line) {
         }
         if (isPathLikeArg(v)) addOperand(arg, false);
       }
+      if (!sawStartRoot) seg.recursiveReadOps.push('.');
       segments.push(seg);
       continue;
     }
@@ -1739,7 +1771,7 @@ function inspectShellSegments(line) {
       const readFileOpts = spec.readFileOpts ?? new Set();
       const writeFileOpts = spec.writeFileOpts ?? new Set();
       const matchesVal = (rule, val) => (typeof rule === 'function' ? rule(val) : rule.test(val));
-      let afterDashDash = false;
+      let afterDashDash = false, recursiveRead = false;
       const positionals = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
@@ -1750,6 +1782,7 @@ function inspectShellSegments(line) {
           continue;
         }
         if (v === '--') { afterDashDash = true; continue; }
+        if ((execBase === 'ls' || execBase === 'diff') && v === '--recursive') recursiveRead = true;
         if (spec.legacyCount && /^-[+-]?\d+[bkmGTPEZY0-9]*$/i.test(v)) continue;
         if (spec.optionalColor && (v === '--color' || v === '--colour')) {
           if (args[m + 1]?.literal && colorValues.has(args[m + 1].value)) m++;
@@ -1798,11 +1831,15 @@ function inspectShellSegments(line) {
           continue;
         }
         for (const ch of v.slice(1)) {
+          if (execBase === 'ls' && ch === 'R') recursiveRead = true;
+          if (execBase === 'diff' && ch === 'r') recursiveRead = true;
           if (!boolShort.includes(ch)) unverified = true;
         }
       }
+      if (recursiveRead && execBase === 'ls' && !positionals.length) seg.recursiveReadOps.push('.');
       positionals.forEach((pArg, idx) => {
-        addOperand(pArg, Boolean(spec.secondPositionalIsWrite && idx === 1));
+        const isWrite = Boolean(spec.secondPositionalIsWrite && idx === 1);
+        addOperand(pArg, isWrite, !isWrite && recursiveRead);
       });
       segments.push(seg);
       continue;
@@ -1810,7 +1847,7 @@ function inspectShellSegments(line) {
     if (writeOnlyCommands.has(execBase) || copyMoveCommands.has(execBase)) {
       seg.needsCwd = true;
       const isCopyMove = copyMoveCommands.has(execBase);
-      let afterDashDash = false;
+      let afterDashDash = false, recursiveCopy = false;
       const pos = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
@@ -1818,6 +1855,9 @@ function inspectShellSegments(line) {
         const v = arg.value;
         if (afterDashDash || !v.startsWith('-') || v === '-') { pos.push(arg); continue; }
         if (v === '--') { afterDashDash = true; continue; }
+        if (execBase === 'cp' && (v === '--recursive' || v === '--archive' || /^-[A-Za-z]*[rRa]/.test(v))) {
+          recursiveCopy = true;
+        }
         if (isCopyMove && (v === '-t' || v === '--target-directory')) {
           if (args[m + 1]) addOperand(args[++m], true);
           else unverified = true;
@@ -1850,7 +1890,7 @@ function inspectShellSegments(line) {
         }
       }
       if (isCopyMove) {
-        for (const pArg of pos) addOperand(pArg, false);
+        for (const pArg of pos) addOperand(pArg, false, recursiveCopy);
         if (pos.length) addOperand(pos.at(-1), true);
       } else {
         for (const pArg of pos) addOperand(pArg, true);
@@ -2140,7 +2180,7 @@ function cliTool(args) {
 // whole step, including any otherwise local sibling call.
 function tools(row) {
   if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
-  const items = [], bbx = [], hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [], hostShells = [];
+  const items = [], bbx = [], hostRepos = [], hostCwds = [], hostReads = [], hostRecursiveReads = [], hostWrites = [], hostShells = [];
   let unverified = false;
   for (const call of list(row.tool_calls)) {
     const raw = unquote(call?.name);
@@ -2173,6 +2213,7 @@ function tools(row) {
       if (!fileEv) return null;
       hostCwds.push(...fileEv.cwds);
       hostReads.push(...fileEv.readTargets);
+      hostRecursiveReads.push(...fileEv.recursiveReadTargets);
       hostWrites.push(...fileEv.writeTargets);
       if (fileEv.unverified) unverified = true;
       continue;
@@ -2235,8 +2276,8 @@ function tools(row) {
     items.push(item);
   }
   return unverified
-    ? { unverified: true, items, bbx, hostRepos, hostCwds, hostReads, hostWrites, hostShells }
-    : { items, bbx, hostRepos, hostCwds, hostReads, hostWrites, hostShells };
+    ? { unverified: true, items, bbx, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells }
+    : { items, bbx, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells };
 }
 
 function receipt(row, tool) {
@@ -2410,12 +2451,13 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     const hostRepos = parsed?.hostRepos ?? [];
     const hostCwds = parsed?.hostCwds ?? [];
     const hostReads = parsed?.hostReads ?? [];
+    const hostRecursiveReads = parsed?.hostRecursiveReads ?? [];
     const hostWrites = parsed?.hostWrites ?? [];
     const hostShells = parsed?.hostShells ?? [];
     if (!parsed || parsed.unverified) {
       rejectStep(step_index, {
         malformed: !parsed, unverified: Boolean(parsed?.unverified),
-        bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells,
+        bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells,
       });
       return;
     }
@@ -2425,6 +2467,7 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
       ...(hostRepos.length ? { host_repos: [...hostRepos] } : {}),
       ...(hostCwds.length ? { host_cwds: [...hostCwds] } : {}),
       ...(hostReads.length ? { host_reads: [...hostReads] } : {}),
+      ...(hostRecursiveReads.length ? { host_recursive_reads: [...hostRecursiveReads] } : {}),
       ...(hostWrites.length ? { host_writes: [...hostWrites] } : {}),
       ...(hostShells.length ? { host_shells: [...hostShells] } : {}) };
     if (bbx.length === 1) Object.assign(step, bbx[0]);
@@ -2432,7 +2475,7 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     index.steps.set(step_index, step);
     index.bytes += Buffer.byteLength(JSON.stringify(step)) + 64;
     for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
-      const binding = { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells };
+      const binding = { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells };
       if (item.call_id) {
         const other = index.calls.get(item.call_id);
         if (index.calls.has(item.call_id)) {
@@ -2440,16 +2483,17 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
             rejectStep(other.step.step_index, {
               malformed: true, bbxRepos: other.bbxRepos, hostRepos: other.hostRepos,
               hostCwds: other.hostCwds, hostReads: other.hostReads,
+              hostRecursiveReads: other.hostRecursiveReads,
               hostWrites: other.hostWrites, hostShells: other.hostShells,
             });
           }
           if (step.bbx_calls) {
-            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells });
+            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells });
           }
           index.calls.set(item.call_id, null);
         } else index.calls.set(item.call_id, binding);
       } else if (step.bbx_calls) {
-        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells });
+        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells });
       }
       if (list(row.tool_calls).length === 1 && bbx.length === 1) index.previous = binding;
     }
@@ -2458,10 +2502,10 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
   if (row?.type === 'GENERIC') {
     const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
     if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
-      const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells } = binding;
+      const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells } = binding;
       const fields = receipt(row, item.tool_name);
       if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
-        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells });
+        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells });
       } else {
         Object.assign(item, fields);
         index.bytes += Buffer.byteLength(JSON.stringify(fields));
@@ -2611,6 +2655,18 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
             if (r.unverified) unverified = true;
             else if (!r.skip && !(await ownsTarget(r.path, true))) conflict = true;
           }
+          for (const op of seg.recursiveReadOps ?? []) {
+            const r = resolveShellOperand(op, cmdCwd);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) {
+              const cachePrefix = r.path.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);
+              const scopeOutcome = await verifyRecursiveDirectoryScope(
+                r.path, t => ownsTarget(t, true), t => ownsTarget(t, false), pathMemo, { cachePrefix },
+              );
+              if (scopeOutcome.conflict) conflict = true;
+              else if (!scopeOutcome.ok) unverified = true;
+            }
+          }
           for (const op of seg.writeOps ?? []) {
             const r = resolveShellOperand(op, cmdCwd);
             if (r.unverified) unverified = true;
@@ -2634,7 +2690,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     return { unverified, conflict };
   };
   const evaluateHostEvidence = async (stepIndex, {
-    hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [], hostShells = [],
+    hostRepos = [], hostCwds = [], hostReads = [], hostRecursiveReads = [], hostWrites = [], hostShells = [],
   }) => {
     let conflict = false, unverified = false;
     if (hostRepos.some(target => !hasRepoPath(target))) conflict = true;
@@ -2643,6 +2699,14 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     }
     for (const target of hostReads) {
       if (!(await ownsTarget(target, true))) conflict = true;
+    }
+    for (const target of hostRecursiveReads) {
+      const cachePrefix = target.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);
+      const scopeOutcome = await verifyRecursiveDirectoryScope(
+        target, t => ownsTarget(t, true), t => ownsTarget(t, false), pathMemo, { cachePrefix },
+      );
+      if (scopeOutcome.conflict) conflict = true;
+      else if (!scopeOutcome.ok) unverified = true;
     }
     if (hostShells.length) {
       const stepWs = stepWorkspaces?.get(stepIndex);
@@ -2677,6 +2741,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       hostRepos: rawStep.host_repos ?? [],
       hostCwds: rawStep.host_cwds ?? [],
       hostReads: rawStep.host_reads ?? [],
+      hostRecursiveReads: rawStep.host_recursive_reads ?? [],
       hostWrites: rawStep.host_writes ?? [],
       hostShells: rawStep.host_shells ?? [],
     };
@@ -2686,6 +2751,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     delete step.host_repos;
     delete step.host_cwds;
     delete step.host_reads;
+    delete step.host_recursive_reads;
     delete step.host_writes;
     delete step.host_shells;
     const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);

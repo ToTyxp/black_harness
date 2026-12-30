@@ -1,6 +1,8 @@
 import { deepStrictEqual } from 'node:assert/strict';
 import { resolve } from 'node:path';
-import { createReaderCaches, readPool, readRepos, readTraceReplay, readTraceSnapshot } from './reader.mjs';
+import { ACTIVE_WINDOW_HOURS } from './config.mjs';
+import { createReaderCaches, readJournal, readPool, readRepos, readStatus,
+  readTraceReplay, readTraceSnapshot, turnRepository } from './reader.mjs';
 import { assertTopologicalDag, count, FlowNode, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
 
 const categories = { occ_instance: 'instances', occ_merge: 'merges', occ_run: 'runs',
@@ -385,7 +387,8 @@ function terminalTurnSlot(row) {
 
 function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) {
   const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
-  const ignored = new Set(orphans.map(o => o.fact_id));
+  const orphanReasonById = new Map(orphans.map(o => [o.fact_id, o.reason_code]));
+  const ignored = new Set(orphanReasonById.keys());
   const roundStatesByFact = new Map(), roundStatesByEventId = new Map();
   const roundStatesByAttempt = new Map(), rawWorkerRounds = new Map();
   const putUnique = (map, k, v) => {
@@ -432,10 +435,18 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
       null;
   };
   for (const { kind, fact_id, payload } of facts) {
-    if (!['ledger_turn', 'ledger_agy_step'].includes(kind) || ignored.has(fact_id)) continue;
+    if (!['ledger_turn', 'ledger_agy_step'].includes(kind)) continue;
     const source = { ...payload.metrics, ...payload };
     if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
-    if (kind === 'ledger_turn' && !rawEventProvenStart(payload, resolveRoundStates(fact_id, payload))) continue;
+    const provenTurn = kind === 'ledger_turn' && rawEventProvenStart(payload, resolveRoundStates(fact_id, payload));
+    const turnRole = /^guard:rpc_roles\.(review|exec|consult|worker)(?:\.|$)/.exec(source.policy_id)?.[1];
+    const standaloneMeteredTurn = provenTurn && (['exec', 'consult'].includes(turnRole) ||
+      (turnRole === 'review' && (source.action !== 'turn_complete' || (source.exit_code != null && source.exit_code !== 0))));
+    if (ignored.has(fact_id)) {
+      check(!(standaloneMeteredTurn && orphanReasonById.get(fact_id) !== 'DUPLICATE_EVENT'), 'ORPHANED_METERED_TURN');
+      continue;
+    }
+    if (kind === 'ledger_turn' && !provenTurn) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
     if (owner.kind !== 'worker_infer') {
@@ -594,7 +605,7 @@ export function auditReplay(replay) {
         check(hasRawStarted || hasRawPrior || hasRawLedger, 'AIR_LLM_NODE');
         sources = part.subturns.map(p => p.event ?? p.metrics ?? p);
         check(metrics.tier_retries === part.tier_retries, 'RETRY_MISMATCH');
-      } else if (node.kind === 'review_infer') {
+      } else if (node.kind === 'review_infer' && reviews.has(node.id)) {
         const review = reviews.get(node.id);
         check(review && review.mode !== 'gate_only_skip', 'AIR_LLM_NODE');
         sources = review.event ? [review.event] : [];
@@ -673,18 +684,59 @@ async function verifyRepo(repo, now, pool) {
   return result;
 }
 
-export async function verify(path, now = Date.now()) {
+async function selectDefaultActiveRepos(now, pool) {
+  const activeCutoff = now - ACTIVE_WINDOW_HOURS * 3600 * 1000;
+  const recent = ts => Number.isFinite(Date.parse(ts)) && Date.parse(ts) >= activeCutoff;
+  const journal = await readJournal(now);
+  const refs = await readRepos(now, journal);
+  if (!refs.length) return [];
+  const snapshots = await Promise.all(refs.map(async ref => {
+    try {
+      const status = await readStatus(ref.repo, now, journal, { pool });
+      return { ref, status, broken: false };
+    } catch (error) {
+      if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) {
+        throw error;
+      }
+      return { ref, status: null, broken: error?.code !== 'ENOENT' };
+    }
+  }));
+  const liveRepos = new Set(pool?.running
+    ? (pool.live_turns ?? []).map(turn => turnRepository(snapshots, turn)).filter(Boolean)
+    : []);
+  return snapshots.filter(({ ref, status, broken }) => {
+    if (broken || recent(ref.updated_at) || liveRepos.has(ref.repo)) return true;
+    if (!status) return false;
+    if (status.leases?.length > 0) return true;
+    if ([status.corrupt_runs, status.corrupt_branches, status.corrupt_merges, status.corrupt_delegations]
+      .some(c => c > 0)) return true;
+    if (status.delegations?.some(d => d.state === 'ACTIVE' || d.open_child_leases > 0 || d.unknown_child_leases > 0)) {
+      return true;
+    }
+    if (status.runs?.some(r => recent(r.updated_at))) return true;
+    if (status.merges?.some(m => recent(m.merged_at))) return true;
+    if (status.branches?.some(b => recent(b.created_at) || recent(b.merged_at) ||
+        (b.reviews ?? []).some(rv => recent(rv.started_at) || recent(rv.ended_at)))) {
+      return true;
+    }
+    return false;
+  }).map(({ ref }) => ref.repo);
+}
+
+export async function verify(path, now = Date.now(), options = {}) {
   const repos = [];
   try {
-    const paths = path ? [resolve(path)] : (await readRepos(now)).map(ref => ref.repo);
-    check(paths.length, 'NO_REPOSITORIES');
-    let pool;
-    try {
-      pool = await readPool();
-    } catch (error) {
-      if (!(error instanceof QueryError)) throw error;
-      pool = { running: false, live_turns: [], error: publicError(error) };
+    let pool = options.pool;
+    if (!pool) {
+      try {
+        pool = await readPool();
+      } catch (error) {
+        if (!(error instanceof QueryError)) throw error;
+        pool = { running: false, live_turns: [], error: publicError(error) };
+      }
     }
+    const paths = path ? [resolve(path)] : await selectDefaultActiveRepos(now, pool);
+    check(paths.length, 'NO_REPOSITORIES');
     for (const repo of paths) repos.push(await verifyRepo(repo, now, pool));
     return { ok: repos.every(r => r.ok), now, repos };
   } catch (error) {

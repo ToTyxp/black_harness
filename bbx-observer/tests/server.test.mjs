@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync } from 'node:fs';
+import { chmodSync, mkdirSync, utimesSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { EventEmitter, once } from 'node:events';
 import { get, Server } from 'node:http';
@@ -195,6 +195,64 @@ test('replay checks nested orphan counts, unique billing and cold/warm parity', 
   graph.bill = { ...graph.bill, llm: { ...graph.bill.llm, input_tokens: 24 } };
   assert.throws(() => auditReplay(replay), /BILL_MISMATCH/);
   assert.equal((await verify(join(repo, 'missing'), now)).ok, false);
+
+  // Default verify(undefined, now) targets active (<6h) repos plus >6h repos with open leases, skipping idle >6h repos
+  const { dir } = { dir: join(repo, '..') };
+  const idleRepo = join(dir, 'idle-old');
+  const openLeaseRepo = join(dir, 'open-old');
+  for (const r of [idleRepo, openLeaseRepo]) {
+    mkdirSync(join(r, '.git/objects'), { recursive: true });
+    mkdirSync(join(r, '.git/refs'), { recursive: true });
+    mkdirSync(join(r, '.git/bbx/instances'), { recursive: true });
+    mkdirSync(join(r, '.git/bbx/runs'), { recursive: true });
+    save(join(r, '.git/HEAD'), 'ref: refs/heads/main');
+  }
+  const tenHoursAgo = new Date(now - 10 * 3600 * 1000).toISOString();
+  save(join(openLeaseRepo, '.git/bbx/instances/ui.json'), {
+    target_ref: 'refs/heads/feat/ui', instance_id: 'inst-open', contract_version: 1,
+    gate_evidence: { instance_id: 'inst-open', created_at: tenHoursAgo },
+    contract: { base_ref: 'refs/heads/main' },
+  });
+  save(join(openLeaseRepo, '.git/bbx/runs/r-open.json'), {
+    run_id: 'r-open', instance_id: 'inst-open', target_ref: 'refs/heads/feat/ui',
+    created_at: tenHoursAgo, planned_slices: ['s1'],
+    slices: {
+      s1: {
+        lease: { state: 'UNKNOWN', lease_id: 'l-open', generation: 1, branch: 'feat/ui', run_id: 'r-open', slice_id: 's1' },
+        rounds: [],
+      },
+    },
+  });
+  const oldDate = new Date(tenHoursAgo);
+  utimesSync(join(openLeaseRepo, '.git/bbx/runs/r-open.json'), oldDate, oldDate);
+  const oldJournal = join(dir, 'logs/events', tenHoursAgo.slice(0, 10) + '.jsonl');
+  const activeEvent = { ...event, ts: new Date(now - 60000).toISOString(),
+    metrics: { ...event.metrics, input_tokens: 12, turn_id: 'turn' } };
+  const idleEvent = { ...event, event_id: 'e-idle', ts: tenHoursAgo,
+    local_only: { repo: idleRepo, workspace: idleRepo },
+    metrics: { ...event.metrics, input_tokens: 5, turn_id: 't-idle' } };
+  const openEvent = { ...event, event_id: 'e-open', ts: tenHoursAgo,
+    local_only: { repo: openLeaseRepo, workspace: openLeaseRepo },
+    metrics: { ...event.metrics, input_tokens: 7, turn_id: 't-open' } };
+  if (oldJournal === journal) {
+    save(journal, [activeEvent, idleEvent, openEvent].map(r => JSON.stringify(r)).join('\n'));
+  } else {
+    save(journal, activeEvent);
+    save(oldJournal, [idleEvent, openEvent].map(r => JSON.stringify(r)).join('\n'));
+  }
+  const defaultReport = await verify(undefined, now);
+  assert.equal(defaultReport.ok, true, JSON.stringify(defaultReport));
+  assert.deepEqual(defaultReport.repos.map(r => r.repo).sort(), [openLeaseRepo, repo].sort());
+
+  // Live in-flight turn on an otherwise >6h idle repository also retains it in default verify
+  const livePool = {
+    running: true,
+    live_turns: [{ role: 'exec', sandbox: 'readonly', is_worker: false, repo: idleRepo,
+      session_id: 's-live-idle', turn_id: 't-live-idle', elapsed_sec: 12 }],
+  };
+  const liveReport = await verify(undefined, now, { pool: livePool });
+  assert.equal(liveReport.ok, true, JSON.stringify(liveReport));
+  assert.deepEqual(liveReport.repos.map(r => r.repo).sort(), [idleRepo, openLeaseRepo, repo].sort());
 });
 
 test('shutdown closes a live loopback SSE subscription', { timeout: 5000 }, async t => {

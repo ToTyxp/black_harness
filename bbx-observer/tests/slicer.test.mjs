@@ -1166,12 +1166,15 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   save(join(sameRepoWt, '.git'), `gitdir: ${wtAdmin}`);
   save(join(sameRepoWt, 'child-file.mjs'), 'export const child = true;');
 
-  // 3. Independent nested Git repository A/vendor/B with its own .git
+  // 3. Independent nested Git repository A/vendor/B with its own .git alongside an ordinary sibling vendor/clean-lib
+  save(join(repo, 'vendor/clean-lib/helper.mjs'), 'export const helper = 2;');
   const nestedForeign = join(repo, 'vendor/subrepo');
   mkdirSync(join(nestedForeign, '.git/objects'), { recursive: true });
   mkdirSync(join(nestedForeign, '.git/refs'), { recursive: true });
   save(join(nestedForeign, '.git/HEAD'), 'ref: refs/heads/main');
   save(join(nestedForeign, 'nested-secret.txt'), 'NESTED_SUBREPO_SECRET');
+  const oversizedDir = join(repo, 'oversized-tree');
+  for (let idx = 0; idx < 265; idx++) save(join(oversizedDir, `f-${idx}.txt`), 'line');
 
   // 4. Sibling foreign repo + symlink inside repo pointing to sibling foreign repo
   save(join(repo, 'filter.jq'), '.ok');
@@ -1212,11 +1215,12 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'LOCAL_CHECKS',
       tool_calls: [
         { id: 'c1', name: 'run_command', arguments: {
-          CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n -C 2 export packages/sub/index.mjs && jq -rf filter.jq data.json && sed -n -e "1p" README.md && test -f README.md && echo EXISTS',
+          CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n export vendor/clean-lib && rg -n export worktrees-nested && rg -n -C 2 export packages/sub/index.mjs && jq -rf filter.jq data.json && sed -n -e "1p" README.md && test -f README.md && echo EXISTS',
         } },
         { id: 'c2', name: 'run_command', arguments: {
           CommandLine: `git -C "${sameRepoWt}" status --short && cat -nb "${pluginWorkflowsLink}"`,
         } },
+        { id: 'r0', name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'vendor/clean-lib', Query: 'helper' } },
         { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'packages/sub/index.mjs') } },
         { id: 'r2', name: 'read_file', arguments: { Path: join(sameRepoWt, 'child-file.mjs') } },
         { id: 'r3', name: 'read_file', arguments: { Path: pluginWorkflowsLink } },
@@ -1258,6 +1262,14 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'read_file', arguments: { Path: join(nestedForeign, 'nested-secret.txt') } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `git -C "${nestedForeign}" status` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat vendor/subrepo/nested-secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'rg SECRET vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'grep -rn SECRET vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'rg --files vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'find vendor -type f' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'rg SECRET' } }, true],
+    [{ name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'vendor', Query: 'SECRET' } }, true],
+    [{ name: 'find_by_name', arguments: { Cwd: repo, SearchDirectory: 'vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'rg line oversized-tree' } }, false],
     [{ name: 'read_file', arguments: { Path: retiredWorkflows } }, true],
     [{ name: 'read_file', arguments: { Path: roguePluginLink } }, true],
   ]) {

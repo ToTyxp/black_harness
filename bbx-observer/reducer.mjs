@@ -541,25 +541,37 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
   }
   for (const e of events) {
     const g = graph(e.trace_id), state = branches.get(e.instance_id);
-    const kind = e.gate_failure ? 'review_preflight' : e.inference ? 'exec_infer' : 'control_event';
+    const kind = e.gate_failure ? 'review_preflight'
+      : e.inference ? (e.failed_review ? 'review_infer' : 'exec_infer') : 'control_event';
     const id = e.gate_failure ? `rev_gate_fail:${e.instance_id}:${e.event_id}` : 'event:' + e.event_id;
     const inf = e.inference ? inference([e], children) : null;
+    const codexDetail = e.inference && identifier(e.session_id) && identifier(e.turn_id) &&
+      linked.grants.codex.get(e.session_id)?.allowedTurnIds.has(e.turn_id)
+      ? `codex:${e.session_id}/${e.turn_id}` : undefined;
     const node = g.add(kind, id, { fact_ids: [e.fact_id],
       ...(inf?.subturns[0]?.started_at ? { started_at: inf.subturns[0].started_at } : {}),
       ended_at: at(e.ts),
+      ...(e.failed_review ? { status: 'failed' } : {}),
+      ...(codexDetail ? { detail_key: codexDetail } : {}),
       instance_id: e.trace_id === 'unbound_stream' ? undefined : identifier(e.instance_id),
       session_id: e.inference ? identifier(e.session_id) : undefined, turn_id: e.inference ? identifier(e.turn_id) : undefined },
     inf ?? gate(kind, { exit_code: e.exit_code }));
     if (e.gate_failure) {
       g.edge(state.open, node, 'contract');
       g.alert('HARD_EXEC_FAIL', node, state.merge || state.reviews.some(r => time(r.r.ended_at) > time(e.ts)));
-    } else if (e.action === 'pre_tool_deny' || e.anomaly_type === 'SUBAGENT_GUARD_DENY') {
-      if (!identifier(e.session_ref)) continue;
-      const session = 'host:' + e.session_ref;
-      if (!hostDenials.has(session)) hostDenials.set(session, []);
-      hostDenials.get(session).push({ g, node });
-    } else if (e.anomaly_type === 'GIT_FENCE_DENY' && !e.bound_round) g.alert('SECURITY_DENY', node);
-    else if (e.action === 'turn_failed' && e.exit_code !== 130 && e.is_anomaly !== false) g.alert('HARD_EXEC_FAIL', node);
+    } else {
+      if (e.failed_review && state && e.trace_id === state.g.graph.trace_id) g.edge(state.open, node, 'contract');
+      if (e.action === 'pre_tool_deny' || e.anomaly_type === 'SUBAGENT_GUARD_DENY') {
+        if (!identifier(e.session_ref)) continue;
+        const session = 'host:' + e.session_ref;
+        if (!hostDenials.has(session)) hostDenials.set(session, []);
+        hostDenials.get(session).push({ g, node });
+      } else if (e.anomaly_type === 'GIT_FENCE_DENY' && !e.bound_round) g.alert('SECURITY_DENY', node);
+      else if ((e.action === 'turn_failed' && e.exit_code !== 130 && e.is_anomaly !== false) ||
+               (e.failed_review && e.action === 'budget_rejected')) {
+        g.alert('HARD_EXEC_FAIL', node);
+      }
+    }
   }
   // Correlation has already deduplicated physical event IDs across the repo.
   for (const strikes of hostDenials.values()) {

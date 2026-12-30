@@ -2259,6 +2259,7 @@ test('end-to-end squad lead preserves prose across published release symlink and
   save(join(sameRepoWt, 'wt-local.txt'), 'WT_LOCAL_CONTENT');
 
   const nestedForeign = join(repo, 'vendor/nested-b');
+  save(join(repo, 'vendor/local-notes/guide.txt'), 'LOCAL_VENDOR_GUIDE');
   mkdirSync(join(nestedForeign, '.git/objects'), { recursive: true });
   mkdirSync(join(nestedForeign, '.git/refs'), { recursive: true });
   save(join(nestedForeign, '.git/HEAD'), 'ref: refs/heads/main');
@@ -2316,7 +2317,7 @@ test('end-to-end squad lead preserves prose across published release symlink and
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 3, content: 'LEAD_POST_DELEGATE_LOCAL_SHELL_PROSE',
       tool_calls: [{ id: 'ls3', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n repo README.md && jq -f sub/filter.jq data.json',
+        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n LOCAL_VENDOR_GUIDE vendor/local-notes && jq -f sub/filter.jq data.json',
       }) }] },
     { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: '1\tlocal note\n1:# repo A\ntrue' },
   ]));
@@ -2340,7 +2341,7 @@ test('end-to-end squad lead preserves prose across published release symlink and
     { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2a', content: '"SIBLING_SHELL_SECRET_BODY"' },
   ]));
 
-  // 3. Coordinator reading independent nested Git repo A/vendor/nested-b
+  // 3. Coordinator recursively searching parent vendor/ directory containing both vendor/local-notes and independent nested Git repo vendor/nested-b
   const nestedCoordId = 'c0000000-0000-4000-8000-000000000403';
   const nestedCoordPath = join(dir, `.gemini/antigravity/brain/${nestedCoordId}/.system_generated/logs/transcript.jsonl`);
   save(nestedCoordPath, jsonl([
@@ -2353,10 +2354,10 @@ test('end-to-end squad lead preserves prose across published release symlink and
       ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'NESTED_COORD_READ_VENDOR_PROSE',
-      tool_calls: [{ id: 'nr2', name: 'read_file', arguments: JSON.stringify({
-        Path: join(nestedForeign, 'vendor-secret.txt'),
+      tool_calls: [{ id: 'nr2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'rg -n SECRET vendor',
       }) }] },
-    { type: 'GENERIC', created_at: at(2), tool_call_id: 'nr2', content: 'NESTED_GIT_VENDOR_SECRET' },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'nr2', content: 'vendor/nested-b/vendor-secret.txt:1:NESTED_GIT_VENDOR_SECRET' },
   ]));
 
   const workspaceHash = createHash('sha256').update(repo).digest('hex');

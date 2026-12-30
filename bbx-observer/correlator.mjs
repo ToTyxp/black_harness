@@ -181,10 +181,15 @@ function connectTrees(instances, delegations, orphan) {
   return links;
 }
 
+// Production review_engine writes an archived review record only on turn_complete (exit_code === 0).
+// Metered failed review turns stand alone as billed execution failures and never compete for archive slots.
+const archiveEligibleReview = event => role(event) === 'review' && metered(event) &&
+  event.action === 'turn_complete' && (event.exit_code == null || event.exit_code === 0);
+
 function bindReviews(instances, turns, used, orphan) {
   const candidates = new Map(), reverse = new Map();
   for (const event of turns) {
-    if (role(event) !== 'review' || !metered(event)) continue;
+    if (!archiveEligibleReview(event)) continue;
     for (const row of instances.values()) {
       if (!active(row, event.ts) || (event.instance_id && event.instance_id !== row.instance_id) ||
           (event.branch && reviewBranch(event.branch) !== short(row.target_ref)) || (!event.instance_id && !event.branch)) continue;
@@ -1081,7 +1086,7 @@ function bindRollouts(all, paths, turns, live, grant) {
 
 // Enrichment follows authorization and never creates a grant. Both the root
 // span and its billing owner must be unique.
-function bindRootUsage(all, paths, codex, runs, instances, turns) {
+function bindRootUsage(all, paths, codex, runs, instances, turns, used) {
   const sessions = new Map(), spans = new Map(), owners = new Map();
   for (const f of all) {
     if (f.repo && !paths.has(f.repo)) continue;
@@ -1100,7 +1105,8 @@ function bindRootUsage(all, paths, codex, runs, instances, turns) {
   }
   for (const row of instances.values()) for (const review of row.reviews) register(review.event);
   for (const event of turns) {
-    if (event.provider === 'codex' && started(event) && metered(event) && ['exec', 'consult'].includes(role(event))) register(event);
+    if (!used.has(event) && event.provider === 'codex' && started(event) && metered(event) &&
+        ['review', 'exec', 'consult'].includes(role(event))) register(event);
   }
   for (const [id, list] of owners) {
     const owner = only(list), span = only(spans.get(id));
@@ -1201,12 +1207,17 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
       if (unknownLease(run, lease)) run.unknown_leases.push(lease);
     }
   }
-  bindRootUsage(all, paths, codex, runs, instances, turns);
+  bindRootUsage(all, paths, codex, runs, instances, turns, used);
   for (const event of turns) {
     if (used.has(event)) continue;
-    if (metered(event) && !['exec', 'consult'].includes(role(event))) { orphan(event, 'TURN_OWNER_MISSING'); continue; }
+    const turnRole = role(event);
+    const failedReview = turnRole === 'review' && !archiveEligibleReview(event);
+    if (metered(event) && !['exec', 'consult'].includes(turnRole) && !failedReview) {
+      orphan(event, 'TURN_OWNER_MISSING');
+      continue;
+    }
     if (retry(event)) { orphan(event, 'RETRY_OWNER_MISSING'); continue; }
-    events.push({ ...event, inference: metered(event) });
+    events.push({ ...event, inference: metered(event), ...(failedReview ? { failed_review: true } : {}) });
   }
   bindFenceAudits(events, runs);
   for (const event of events) {
@@ -1218,6 +1229,11 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
         event.instance_id = event.action === 'delegate_open' || event.action === 'delegate_takeover'
           ? matchedDel.parent.instance_id : matchedDel.child.instance_id;
       }
+    }
+    if (!event.instance_id && event.failed_review && event.branch) {
+      const matchedInst = only([...instances.values()].filter(r =>
+        active(r, event.ts) && reviewBranch(event.branch) === short(r.target_ref)));
+      if (matchedInst) event.instance_id = matchedInst.instance_id;
     }
     event.instance_id ??= runs.get(event.run_id)?.instance_id;
     const row = instances.get(event.instance_id);

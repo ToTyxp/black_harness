@@ -870,6 +870,67 @@ export async function directoryHasEscapingSymlink(dirPath, ownsTarget, memo = ne
   return false;
 }
 
+export async function verifyRecursiveDirectoryScope(targetPath, ownsRead, ownsWrite, memo = new Map(), {
+  maxEntries = 256,
+  cachePrefix = '',
+} = {}) {
+  if (!(await ownsRead(targetPath))) return { ok: false, conflict: true };
+  const resolved = await realpathWithMemo(targetPath, memo);
+  if (!resolved.ok) return resolved.missing ? { ok: true } : { ok: false, unverified: true };
+  const info = await lstatInfoWithMemo(resolved.path, memo);
+  if (!info.ok) return { ok: false, unverified: true };
+  if (!info.info.isDirectory()) return { ok: true };
+  const rootDir = resolved.path;
+  const memoKey = cachePrefix ? `recScope:${cachePrefix}:${rootDir}` : null;
+  if (memoKey && memo.has(memoKey)) return memo.get(memoKey);
+  const remember = outcome => {
+    if (memoKey) memo.set(memoKey, outcome);
+    return outcome;
+  };
+  const visitedDirs = new Set([rootDir]);
+  const queue = [{ realDir: rootDir, logicalDir: targetPath }];
+  let scanned = 0;
+  while (queue.length) {
+    const { realDir, logicalDir } = queue.shift();
+    let entries;
+    try {
+      entries = await readdir(realDir, { withFileTypes: true });
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR'].includes(error?.code)) continue;
+      return remember({ ok: false, unverified: true });
+    }
+    if (realDir !== rootDir && entries.some(e => e.name === '.git')) {
+      if (!(await ownsWrite(logicalDir))) return remember({ ok: false, conflict: true });
+    }
+    for (const dirent of entries) {
+      if (dirent.name === '.git') continue;
+      if (dirent.isSymbolicLink()) {
+        const childLogical = join(logicalDir, dirent.name);
+        if (!(await ownsRead(childLogical))) return remember({ ok: false, conflict: true });
+        const symReal = await realpathWithMemo(join(realDir, dirent.name), memo);
+        if (!symReal.ok) return remember({ ok: false, conflict: true });
+        const symInfo = await lstatInfoWithMemo(symReal.path, memo);
+        if (!symInfo.ok) return remember({ ok: false, unverified: true });
+        if (symInfo.info.isDirectory() && !visitedDirs.has(symReal.path)) {
+          visitedDirs.add(symReal.path);
+          queue.push({ realDir: symReal.path, logicalDir: childLogical });
+        }
+      }
+    }
+    scanned += entries.length;
+    if (scanned > maxEntries) return remember({ ok: false, unverified: true });
+    for (const dirent of entries) {
+      if (dirent.name === '.git' || !dirent.isDirectory()) continue;
+      const subReal = join(realDir, dirent.name);
+      if (!visitedDirs.has(subReal)) {
+        visitedDirs.add(subReal);
+        queue.push({ realDir: subReal, logicalDir: join(logicalDir, dirent.name) });
+      }
+    }
+  }
+  return remember({ ok: true });
+}
+
 export async function verifyHostPathOwnership(target, allowedRoots, memo = new Map()) {
   const check = await compileHostPathChecker({ roots: allowedRoots }, memo);
   return check(target);
