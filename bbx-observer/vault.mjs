@@ -634,7 +634,7 @@ export function childPath(root, target) {
     basename(target).slice(0, 48) + '-' + hash(target).slice(0, 16));
 }
 
-function realpathWithMemo(target, memo) {
+export function realpathWithMemo(target, memo) {
   const key = 'r:' + target;
   let pending = memo.get(key);
   if (!pending) {

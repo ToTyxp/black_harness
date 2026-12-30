@@ -1218,7 +1218,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
           CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n export vendor/clean-lib && rg -n export worktrees-nested && rg -n -C 2 export packages/sub/index.mjs && jq -rf filter.jq data.json && sed -n -e "1p" README.md && test -f README.md && echo EXISTS',
         } },
         { id: 'c2', name: 'run_command', arguments: {
-          CommandLine: `git -C "${sameRepoWt}" status --short && cat -nb "${pluginWorkflowsLink}"`,
+          CommandLine: `git -C "${sameRepoWt}" status --short && git -C packages -C sub status --short && git -C worktrees-nested -C child status --short && git -C packages/sub -C ../../vendor/clean-lib status --short && cat -nb "${pluginWorkflowsLink}"`,
         } },
         { id: 'r0', name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'vendor/clean-lib', Query: 'helper' } },
         { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'packages/sub/index.mjs') } },
@@ -1261,6 +1261,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: 'cd - && cat secret.txt' } }, false],
     [{ name: 'read_file', arguments: { Path: join(nestedForeign, 'nested-secret.txt') } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `git -C "${nestedForeign}" status` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C vendor -C subrepo status' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C vendor -C subrepo -C missing-leaf status' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../../vendor/subrepo status' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C "$UNKNOWN_DIR" -C packages/sub status' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'cat vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'rg SECRET vendor' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'grep -rn SECRET vendor' } }, true],
@@ -1320,4 +1324,73 @@ test('readAncestors halts diverged stop walks at the fork base without traversin
   assert.deepEqual(res.get(c2), new Set([c1]));
   // Interleaved stop overtake stops near forkBase rather than opening all 40 pre-fork commits
   assert.ok(cache.size <= 10, `expected bounded traversal <= 10 commits, got ${cache.size}`);
+});
+
+test('same-step dual-tree verified BBX calls preserve metadata and refs while redacting shared-repo prose', async t => {
+  const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const convId = 'dual-tree-step';
+  const path = join(dir, `.gemini/antigravity/brain/${convId}/.system_generated/logs/transcript.jsonl`);
+  const call = (id, tool) => ({ id, name: 'call_mcp_tool', arguments: {
+    ServerName: '"bbx"', ToolName: JSON.stringify(tool), Arguments: JSON.stringify({ repo }) } });
+  const ticketA = { instance_id: 'inst-a', run_id: 'run-a', slice_id: 'sa', lease_id: 'la', generation: 1 };
+  const ticketB = { instance_id: 'inst-b', run_id: 'run-b', slice_id: 'sb', lease_id: 'lb', generation: 1 };
+  save(path, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'SHARED_COORD_USER_SECRET' },
+    { type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), content: 'DUAL_WAIT_PRIVATE_PROSE',
+      tool_calls: [call('wa', 'bbx_wait'), call('wb', 'bbx_wait')] },
+    { type: 'GENERIC', tool_call_id: 'wa', content: JSON.stringify({ ok: true, ...ticketA, preflight_event_id: 'wait-a', timed_out: false }) },
+    { type: 'GENERIC', tool_call_id: 'wb', content: JSON.stringify({ ok: true, ...ticketB, preflight_event_id: 'wait-b', timed_out: false }) },
+  ]));
+  const localIds = {
+    instances: new Set(['inst-a', 'inst-b']),
+    runs: new Set(['run-a', 'run-b']),
+    leases: new Set(['la', 'lb']),
+    traceByInstance: new Map([['inst-a', 'tree:inst-a'], ['inst-b', 'tree:inst-b']]),
+    traceByRun: new Map([['run-a', 'tree:inst-a'], ['run-b', 'tree:inst-b']]),
+    traceByLease: new Map([['la', 'tree:inst-a'], ['lb', 'tree:inst-b']]),
+  };
+  const receipts = new Map([['wait-a', true], ['wait-b', true]]);
+  // Shared coordinator also metered step 2 in /other-repo
+  const facts = await ingestAgySteps(convId, {
+    repo, singleRepo: false, stepRepos: new Map([[1, repo], [2, '/other-repo']]),
+    receipts, localIds,
+  }, caches);
+  assert.equal(facts.length, 2);
+  assert.equal(facts[0].payload.single_repo, false);
+  assert.equal(facts[0].payload.boundary_steps, undefined);
+  assert.equal(facts[1].payload.bbx_calls.length, 2);
+
+  const fullFacts = [
+    ...facts,
+    { kind: 'occ_instance', source: 'fixture', fact_id: 'ia', repo, ts,
+      payload: { instance_id: 'inst-a', created_at: ts, target_ref: 'refs/heads/feat/alpha', reviews: [] } },
+    { kind: 'occ_instance', source: 'fixture', fact_id: 'ib', repo, ts,
+      payload: { instance_id: 'inst-b', created_at: ts, target_ref: 'refs/heads/feat/beta', reviews: [] } },
+    { kind: 'occ_run', source: 'fixture', fact_id: 'ra', repo, ts,
+      payload: { run_id: 'run-a', instance_id: 'inst-a', created_at: ts,
+        slices: { sa: { generation: 1, lease: { ...ticketA, state: 'ACTIVE' }, rounds: [] } } } },
+    { kind: 'occ_run', source: 'fixture', fact_id: 'rb', repo, ts,
+      payload: { run_id: 'run-b', instance_id: 'inst-b', created_at: ts,
+        slices: { sb: { generation: 1, lease: { ...ticketB, state: 'ACTIVE' }, rounds: [] } } } },
+    { kind: 'ledger_occ_op', source: 'fixture', fact_id: 'owa', repo, ts: at(1),
+      payload: { component: 'worktree_occ', action: 'wait', event_id: 'wait-a' } },
+    { kind: 'ledger_occ_op', source: 'fixture', fact_id: 'owb', repo, ts: at(1),
+      payload: { component: 'worktree_occ', action: 'wait', event_id: 'wait-b' } },
+    { kind: 'ledger_agy_step', source: 'fixture', fact_id: 's1', repo, ts: at(1),
+      payload: { event_id: 's1', provider: 'agy', action: 'agy_response', conv_id: convId, step_index: 1,
+        step_ts: at(1), metrics: { input_tokens: 17 } } },
+    { kind: 'ledger_agy_step', source: 'fixture', fact_id: 's2', repo: '/other-repo', ts: at(2),
+      payload: { event_id: 's2', provider: 'agy', action: 'agy_response', conv_id: convId, step_index: 2,
+        step_ts: at(2), metrics: { input_tokens: 9 } } },
+  ];
+  const linked = correlateFacts({ repo, facts: fullFacts });
+  const grant = linked.grants.agy.get(convId);
+  assert.deepEqual(grant, { full: false, allowedSteps: new Set([1]) });
+  const step1 = linked.steps.find(s => s.step_index === 1);
+  assert.equal(step1.trace_id, 'unbound_stream');
+  assert.deepEqual(step1.refs.map(r => r.instance_id).sort(), ['inst-a', 'inst-b']);
+  const detail = await sliceAgyTrajectory(convId, grant, caches);
+  assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_wait'], [1, 'bbx_wait']]);
+  assert.doesNotMatch(JSON.stringify(detail), /SHARED_COORD_USER_SECRET|DUAL_WAIT_PRIVATE_PROSE/);
 });

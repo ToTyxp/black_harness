@@ -1996,3 +1996,97 @@ test('metered timed-out review turn keeps billing and HARD_EXEC_FAIL without col
   });
   assert.throws(() => auditReplay(tampered), /ORPHANED_METERED_TURN/);
 });
+
+test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_billing_ref in both trees, and break neighbor adjacency', () => {
+  const replayFor = (allFacts, counts) => {
+    const rawCounts = {
+      files: 0, instances: 0, reviews: 0, merges: 0, history_files: 0, history_reviews: 0,
+      runs: 0, slice_rounds: 0, started_attempts: 0, delegations: 0, leases: 0,
+      ledger_events: 0, ledger_turns: 0, agy_steps: 0, hooks: 0, occ_ops: 0,
+      ...counts,
+    };
+    const linked = link(allFacts);
+    const traces = reduceTraceGraphs(linked);
+    const alerts = { active: traces.flatMap(g => g.alerts.active), closed: traces.flatMap(g => g.alerts.closed) };
+    const facts = allFacts.filter(f => f.kind.startsWith('occ_') || f.kind.startsWith('ledger_'));
+    const rollouts = allFacts.filter(f => f.kind.startsWith('codex_'));
+    return {
+      snapshot: { traces, alerts, raw_counts: rawCounts, accounted_counts: { ...rawCounts }, orphan_facts: linked.orphan_facts },
+      linked, facts, rollouts,
+    };
+  };
+  const treeA = instance('inst-alpha', { target_ref: 'refs/heads/feat/alpha', created_at: ts(0), contract: { base_ref: 'refs/heads/main' } });
+  const treeB = instance('inst-beta', { target_ref: 'refs/heads/feat/beta', created_at: ts(0), contract: { base_ref: 'refs/heads/main' } });
+  const ticketA = { instance_id: 'inst-alpha', run_id: 'run-alpha', slice_id: 'sa', lease_id: 'lease-alpha', generation: 1, state: 'ACTIVE' };
+  const ticketB = { instance_id: 'inst-beta', run_id: 'run-beta', slice_id: 'sb', lease_id: 'lease-beta', generation: 1, state: 'ACTIVE' };
+  const runA = fact('occ_run', 'run-alpha', {
+    run_id: 'run-alpha', instance_id: 'inst-alpha', created_at: ts(1),
+    slices: { sa: { generation: 1, lease: ticketA, rounds: [] } },
+  }, 1);
+  const runB = fact('occ_run', 'run-beta', {
+    run_id: 'run-beta', instance_id: 'inst-beta', created_at: ts(1),
+    slices: { sb: { generation: 1, lease: ticketB, rounds: [] } },
+  }, 1);
+  const coord = 'coord-dual-trees';
+  const hdr = fact('agy_header', 'hdr-dual', { conv_id: coord, kind: 'coordinator', single_repo: true }, 0);
+  const waitOp = (id, n) => fact('ledger_occ_op', id, { event_id: id, component: 'worktree_occ', action: 'wait' }, n);
+  const meter = (step_index, n, tok) => fact('ledger_agy_step', `dm${step_index}`, {
+    event_id: `dm${step_index}`, action: 'agy_response', provider: 'agy',
+    conv_id: coord, step_index, step_ts: ts(n),
+    metrics: { input_tokens: tok, cached_input_tokens: 0, output_tokens: 3 },
+  }, n);
+  const meta = (step_index, n, payload) => fact('agy_step_meta', `ds${step_index}`, {
+    conv_id: coord, step_index, created_at: ts(n), ...payload,
+  }, n);
+
+  // Step 1: pure reasoning before parallel dual-tree wait
+  // Step 2: parallel bbx_wait on both active trees (beta first, alpha second to catch order-dependent bugs!)
+  // Step 3: pure reasoning between dual-tree wait and single-tree wait on alpha
+  // Step 4: direct single-tree bbx_wait on alpha
+  const facts = [
+    treeA, treeB, runA, runB, hdr,
+    waitOp('wait-beta', 2), waitOp('wait-alpha', 2), waitOp('wait-alpha-2', 4),
+    meta(1, 1, { tools: [] }),
+    meta(2, 2, {
+      bbx_calls: [
+        { server_name: 'bbx', tool_name: 'bbx_wait', ...ticketB, preflight_event_id: 'wait-beta', timed_out: false },
+        { server_name: 'bbx', tool_name: 'bbx_wait', ...ticketA, preflight_event_id: 'wait-alpha', timed_out: false },
+      ],
+    }),
+    meta(3, 3, { tools: [] }),
+    meta(4, 4, { tool_name: 'bbx_wait', ...ticketA, preflight_event_id: 'wait-alpha-2', timed_out: false }),
+    meter(1, 1, 10),
+    meter(2, 2, 20),
+    meter(3, 3, 30),
+    meter(4, 4, 40),
+  ];
+
+  const replay = replayFor(facts, {
+    instances: 2, runs: 2, slice_rounds: 0, started_attempts: 0,
+    ledger_events: 7, occ_ops: 3, agy_steps: 4,
+  });
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+  assert.deepEqual(replay.linked.steps.map(s => [s.step_index, s.trace_id]), [
+    [1, 'unbound_stream'],
+    [2, 'unbound_stream'],
+    [3, 'unbound_stream'],
+    [4, 'tree:inst-alpha'],
+  ]);
+
+  const unbound = replay.snapshot.traces.find(g => g.trace_id === 'unbound_stream');
+  const alphaGraph = replay.snapshot.traces.find(g => g.trace_id === 'tree:inst-alpha');
+  const betaGraph = replay.snapshot.traces.find(g => g.trace_id === 'tree:inst-beta');
+  assert.equal(unbound.bill.llm.input_tokens, 60);
+  assert.equal(alphaGraph.bill.llm.input_tokens, 40);
+  assert.equal(betaGraph.bill.llm.input_tokens, null);
+  assert.equal(replay.snapshot.traces.reduce((sum, g) => sum + (g.bill.llm.input_tokens ?? 0), 0), 100);
+
+  // Step 2 produces a non_billing_ref node + contract edge in BOTH delivery trees
+  const step2FactId = 'dm2';
+  const alphaRefs = alphaGraph.nodes.filter(n => n.non_billing_ref && n.fact_ids?.includes(step2FactId));
+  const betaRefs = betaGraph.nodes.filter(n => n.non_billing_ref && n.fact_ids?.includes(step2FactId));
+  assert.equal(alphaRefs.length, 1);
+  assert.equal(betaRefs.length, 1);
+  assert.ok(alphaGraph.edges.some(e => e.from === alphaRefs[0].id && e.to === 'branch_open:inst-alpha' && e.non_billing_ref));
+  assert.ok(betaGraph.edges.some(e => e.from === betaRefs[0].id && e.to === 'branch_open:inst-beta' && e.non_billing_ref));
+});

@@ -517,11 +517,13 @@ function recoverPlans(instances, runs, calls) {
 }
 
 // An anonymous successful branch or subbranch-merge hook follows the planner call.
-// Pair hooks only within a single verified step group on one tree when count <= group size.
+// Pair hooks only within a single verified step group when count <= group size.
 function physicalCalls(list) {
   const bound = new Set(list.filter(c => c.transcript && c.row && c.receipt_id).map(c => c.receipt_id));
   const ordered = list.filter(c => !c.hook || c.row || !bound.has(c.receipt_id))
-    .sort((a, b) => time(a.ts) - time(b.ts) || Number(b.transcript) - Number(a.transcript));
+    .sort((a, b) => time(a.ts) - time(b.ts) ||
+      ((a.step_index ?? Infinity) - (b.step_index ?? Infinity)) ||
+      Number(b.transcript) - Number(a.transcript));
   const groups = [];
   let current = null, lastTranscriptTs = null;
   for (const call of ordered) {
@@ -529,8 +531,7 @@ function physicalCalls(list) {
       const eligible = Boolean((call.opening || call.merging) && call.verified &&
         !call.preflight_event_id && call.row?.trace_id);
       const sameStepGroup = current && !current.hooks.length && eligible &&
-        call.step_index != null && current.step_index === call.step_index &&
-        current.trace_id === call.row.trace_id;
+        call.step_index != null && current.step_index === call.step_index;
       if (sameStepGroup) {
         current.calls.push(call);
       } else if (!eligible) {
@@ -925,9 +926,12 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
   }
   for (const [physical, requests] of expected) {
     const matches = verifiedCalls.get(physical) ?? [];
-    if (matches.length !== requests.length || (requests.length > 1 && (!matches[0]?.row ||
-        matches.some(m => !m.row || m.row.trace_id !== matches[0].row.trace_id)))) {
-      const p = requests[0];
+    const p = requests[0];
+    const isLocked = Boolean(only(headers.get(p.conv_id))?.lock);
+    const missingTarget = matches.length !== requests.length || (requests.length > 1 && matches.some(m => !m.row));
+    const lockedCrossTree = isLocked && requests.length > 1 &&
+      matches.some(m => !m.row || m.row.trace_id !== matches[0]?.row?.trace_id);
+    if (missingTarget || lockedCrossTree) {
       markBoundary(p.conv_id, p.step_index, p.created_at);
     }
   }
@@ -987,9 +991,16 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     const lockRevoked = lockConflicts && [...lockConflicts].some(index => index <= p.step_index);
     const lead = boundary || lockRevoked ? null : instances.get(auth?.instance_id);
     const list = (calls.get(id) ?? []).filter(c => !crosses(c));
-    const before = list.findLast(c => c.tsMs <= tsMs);
-    const after = list.find(c => c.tsMs >= tsMs);
-    const near = [...new Set([before, after].filter(Boolean))];
+    const direct = Number.isSafeInteger(p.step_index) ? list.filter(c => c.step_index === p.step_index) : [];
+    const sameCallStep = (a, b) => (Number.isSafeInteger(a.step_index) || Number.isSafeInteger(b.step_index))
+      ? a.step_index === b.step_index : a.tsMs === b.tsMs;
+    const beforeAnchor = list.findLast(c => c.tsMs < tsMs || (c.tsMs === tsMs &&
+      (!Number.isSafeInteger(c.step_index) || !Number.isSafeInteger(p.step_index) || c.step_index <= p.step_index)));
+    const afterAnchor = list.find(c => c.tsMs > tsMs || (c.tsMs === tsMs &&
+      (!Number.isSafeInteger(c.step_index) || !Number.isSafeInteger(p.step_index) || c.step_index >= p.step_index)));
+    const beforeGroup = beforeAnchor ? list.filter(c => sameCallStep(c, beforeAnchor)) : [];
+    const afterGroup = afterAnchor ? list.filter(c => sameCallStep(c, afterAnchor)) : [];
+    const near = direct.length ? direct : [...new Set([...beforeGroup, ...afterGroup])];
     const targets = new Set(near.map(c => c.row?.trace_id));
     // Frozen stop_check plan pointers remain independent non-billing evidence.
     const refs = new Set(near.flatMap(c => c.row ? [c.row] : []));

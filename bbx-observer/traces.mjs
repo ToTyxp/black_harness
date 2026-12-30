@@ -5,7 +5,7 @@ import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
-  hash, inspect, names, pathKey, read, resolveTrustedGuidanceRoots, roots, systemPath,
+  hash, inspect, names, pathKey, read, realpathWithMemo, resolveTrustedGuidanceRoots, roots, systemPath,
   verifyRecursiveDirectoryScope, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
@@ -1162,6 +1162,28 @@ function inspectShellSegments(line) {
       }
       continue;
     }
+    const recordEnvAssignment = (varName, rhs, isLiteral) => {
+      const upper = varName.toUpperCase();
+      if (upper === 'BBX_RUNTIME_BIN') hasBbx = true;
+      if (!isLiteral) unverified = true;
+      if (['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE',
+          'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'].includes(upper)) {
+        if (!isLiteral || !rhs) unverified = true;
+        else {
+          seg.writeOps.push(rhs);
+          if (upper === 'GIT_DIR' || upper === 'GIT_WORK_TREE') {
+            (seg.gitEnvDirs ??= []).push({ flag: upper === 'GIT_DIR' ? '--git-dir' : '--work-tree', path: rhs });
+          }
+        }
+        return;
+      }
+      if (upper === 'GIT_ALTERNATE_OBJECT_DIRECTORIES') {
+        if (!isLiteral || !rhs) unverified = true;
+        else for (const part of rhs.split(':')) if (part) seg.readOps.push(part);
+        return;
+      }
+      if (upper !== 'PATH' && isPathLikeArg(rhs)) seg.readOps.push(rhs);
+    };
     let k = 0;
     while (k < words.length) {
       const cleanRaw = words[k].raw.replace(/\\\n/g, '');
@@ -1169,9 +1191,7 @@ function inspectShellSegments(line) {
       if (eq <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(cleanRaw)) break;
       const varName = words[k].value.slice(0, eq);
       const rhs = words[k].value.slice(eq + 1);
-      if (varName.toUpperCase() === 'BBX_RUNTIME_BIN') hasBbx = true;
-      if (!words[k].literal) unverified = true;
-      if (varName.toUpperCase() !== 'PATH' && isPathLikeArg(rhs)) seg.readOps.push(rhs);
+      recordEnvAssignment(varName, rhs, words[k].literal);
       k++;
     }
     let commandLookupOnly = false;
@@ -1204,9 +1224,7 @@ function inspectShellSegments(line) {
           const eq = words[k].value.indexOf('=');
           const varName = words[k].value.slice(0, eq);
           const rhs = words[k].value.slice(eq + 1);
-          if (varName.toUpperCase() === 'BBX_RUNTIME_BIN') hasBbx = true;
-          if (!words[k].literal) unverified = true;
-          if (varName.toUpperCase() !== 'PATH' && isPathLikeArg(rhs)) seg.readOps.push(rhs);
+          recordEnvAssignment(varName, rhs, words[k].literal);
           k++;
         }
       }
@@ -1241,7 +1259,10 @@ function inspectShellSegments(line) {
       for (const arg of args) {
         if (!arg.literal || arg.hasGlob) { seg.cdUnknown = true; break; }
         if (!endOpts && arg.value === '--') { endOpts = true; continue; }
-        if (!endOpts && /^-[LP]+$/.test(arg.value)) continue;
+        if (!endOpts && /^-[LP]+$/.test(arg.value)) {
+          seg.cdPhysical = arg.value.at(-1) === 'P';
+          continue;
+        }
         if (!endOpts && arg.value.startsWith('-') && arg.value !== '-') { seg.cdUnknown = true; break; }
         pos.push(arg.value);
       }
@@ -1259,13 +1280,14 @@ function inspectShellSegments(line) {
       continue;
     }
     if (execBase === 'git') {
-      seg.needsCwd = true;
+      seg.isGit = true;
       let m = 0, afterDashDash = false, sawSubcmd = false, subcmd = '', noIndex = false;
       while (m < args.length) {
         const arg = args[m++];
         if (!arg.literal) {
           unverified = true;
           collectEmbeddedPaths(arg.value, seg.readOps);
+          if (!sawSubcmd) seg.gitDirs.push({ flag: '-C', unverified: true });
           continue;
         }
         const val = arg.value;
@@ -1280,21 +1302,34 @@ function inspectShellSegments(line) {
         if (!sawSubcmd) {
           if (val === '-C' || val === '--git-dir' || val === '--work-tree') {
             const next = args[m++];
-            if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
-            else seg.gitDirs.push({ flag: val, path: next.value });
+            if (!next || !next.literal || next.hasGlob || !next.value) {
+              unverified = true;
+              if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
+              seg.gitDirs.push({ flag: val, unverified: true });
+            } else {
+              seg.gitDirs.push({ flag: val, path: next.value });
+            }
             continue;
           }
           if (val.startsWith('-C') && val.length > 2) {
-            if (arg.hasGlob) unverified = true;
-            else seg.gitDirs.push({ flag: '-C', path: val.slice(2) });
+            if (arg.hasGlob) {
+              unverified = true;
+              seg.gitDirs.push({ flag: '-C', unverified: true });
+            } else {
+              seg.gitDirs.push({ flag: '-C', path: val.slice(2) });
+            }
             continue;
           }
           if (val.startsWith('--git-dir=') || val.startsWith('--work-tree=')) {
             const eqIdx = val.indexOf('=');
             const flagName = val.slice(0, eqIdx);
             const pVal = val.slice(eqIdx + 1);
-            if (arg.hasGlob || !pVal) unverified = true;
-            else seg.gitDirs.push({ flag: flagName, path: pVal });
+            if (arg.hasGlob || !pVal) {
+              unverified = true;
+              seg.gitDirs.push({ flag: flagName, unverified: true });
+            } else {
+              seg.gitDirs.push({ flag: flagName, path: pVal });
+            }
             continue;
           }
           if (val === '-c' || val === '--config-env' || val === '--namespace' || val === '--super-prefix') {
@@ -1334,10 +1369,6 @@ function inspectShellSegments(line) {
           const rhs = val.slice(val.indexOf('=') + 1);
           if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
         }
-      }
-      if (seg.gitDirs.some(d => d.flag === '-C' || d.flag === '--work-tree')) {
-        // Explicit worktree override handles CWD when resolved in ingestAgySteps
-        seg.needsCwd = seg.gitDirs.some(d => !d.path.startsWith('/') && !d.path.startsWith('~/') && d.path !== '~');
       }
       segments.push(seg);
       continue;
@@ -2606,6 +2637,79 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
   };
   const evaluateShellCalls = async (shellCalls, defaultBaseCwd) => {
     let unverified = false, conflict = false;
+    const advancePhysicalDir = async (rawDir, baseDir, { allowPseudoSkip = false } = {}) => {
+      const r = resolveShellOperand(rawDir, baseDir);
+      if (r.unverified || (r.skip && !allowPseudoSkip)) {
+        unverified = true;
+        return null;
+      }
+      if (r.skip) return baseDir;
+      if (!(await ownsTarget(r.path, false))) conflict = true;
+      const real = await realpathWithMemo(r.path, pathMemo);
+      if (real.ok) {
+        if (real.path !== r.path && !(await ownsTarget(real.path, false))) conflict = true;
+        return real.path;
+      }
+      if (real.missing) return r.path;
+      unverified = true;
+      return null;
+    };
+    const resolveGitExecutionContext = async (seg, segCwd) => {
+      let gitCwd = segCwd, sawC = false;
+      const gitDirEntries = [], workTreeEntries = [];
+      for (const envDir of seg.gitEnvDirs ?? []) {
+        const list = envDir.flag === '--git-dir' ? gitDirEntries : workTreeEntries;
+        list.push({ raw: envDir.path, atCwd: segCwd });
+      }
+      for (const gDir of seg.gitDirs ?? []) {
+        if (gDir.flag === '-C') {
+          sawC = true;
+          if (gDir.unverified) { unverified = true; gitCwd = null; }
+          else gitCwd = await advancePhysicalDir(gDir.path, gitCwd);
+        } else if (gDir.flag === '--git-dir') {
+          gitDirEntries.push(gDir.unverified ? null : { raw: gDir.path, atCwd: gitCwd });
+        } else if (gDir.flag === '--work-tree') {
+          workTreeEntries.push(gDir.unverified ? null : { raw: gDir.path, atCwd: gitCwd });
+        }
+      }
+      if (!sawC && !(gitDirEntries.length > 0 && workTreeEntries.length > 0)) {
+        if (!gitCwd) unverified = true;
+        else if (!(await ownsTarget(gitCwd, false))) conflict = true;
+      }
+      const verifyOverrideList = async entries => {
+        let lastResolved = null;
+        for (const entry of entries) {
+          if (!entry) { unverified = true; lastResolved = null; continue; }
+          const rFinal = resolveShellOperand(entry.raw, gitCwd);
+          if (rFinal.unverified || rFinal.skip) {
+            unverified = true;
+            lastResolved = null;
+          } else {
+            if (!(await ownsTarget(rFinal.path, false))) conflict = true;
+            const real = await realpathWithMemo(rFinal.path, pathMemo);
+            if (real.ok) {
+              if (real.path !== rFinal.path && !(await ownsTarget(real.path, false))) conflict = true;
+              lastResolved = real.path;
+            } else if (real.missing) {
+              lastResolved = rFinal.path;
+            } else {
+              unverified = true;
+              lastResolved = null;
+            }
+          }
+          if (entry.atCwd && entry.atCwd !== gitCwd) {
+            const rAt = resolveShellOperand(entry.raw, entry.atCwd);
+            if (!rAt.unverified && !rAt.skip && !(await ownsTarget(rAt.path, false))) conflict = true;
+          }
+        }
+        return lastResolved;
+      };
+      await verifyOverrideList(gitDirEntries);
+      const resolvedWorkTree = await verifyOverrideList(workTreeEntries);
+      const cmdCwd = gitCwd ?? resolvedWorkTree;
+      const altCwd = resolvedWorkTree && gitCwd && resolvedWorkTree !== gitCwd ? resolvedWorkTree : null;
+      return { cmdCwd, altCwd };
+    };
     for (const call of shellCalls) {
       if (call.unverified || call.explicitCwdUnverified) unverified = true;
       let currentCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
@@ -2619,68 +2723,70 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
         for (let p = 0; p < (seg.openParens ?? 0); p++) cwdStack.push(currentCwd);
         let segCwd = currentCwd;
         for (const chdirRaw of seg.segChdirs ?? []) {
-          const r = resolveShellOperand(chdirRaw, segCwd);
-          if (r.unverified) { unverified = true; segCwd = null; }
-          else if (!r.skip) {
-            segCwd = r.path;
-            if (!(await ownsTarget(segCwd, false))) conflict = true;
-          }
+          segCwd = await advancePhysicalDir(chdirRaw, segCwd);
         }
         if (seg.cdUnknown) {
           unverified = true;
           if (!seg.piped) currentCwd = null;
         } else if (seg.isCd) {
-          const r = resolveShellOperand(seg.cdTarget, segCwd);
-          if (r.unverified || r.skip) {
-            unverified = true;
-            if (!seg.piped) currentCwd = null;
+          if (seg.cdPhysical) {
+            const nextCwd = await advancePhysicalDir(seg.cdTarget, segCwd);
+            if (!seg.piped) currentCwd = nextCwd;
           } else {
-            if (!(await ownsTarget(r.path, false))) conflict = true;
-            if (!seg.piped) currentCwd = r.path;
-          }
-        } else {
-          let cmdCwd = segCwd;
-          for (const gDir of seg.gitDirs ?? []) {
-            const r = resolveShellOperand(gDir.path, segCwd);
+            const r = resolveShellOperand(seg.cdTarget, segCwd);
             if (r.unverified || r.skip) {
               unverified = true;
+              if (!seg.piped) currentCwd = null;
             } else {
               if (!(await ownsTarget(r.path, false))) conflict = true;
-              if (gDir.flag === '-C' || gDir.flag === '--work-tree') cmdCwd = r.path;
+              if (!seg.piped) currentCwd = r.path;
             }
           }
-          if (seg.needsCwd) {
+        } else {
+          let cmdCwd = segCwd, altCwd = null;
+          if (seg.isGit) {
+            ({ cmdCwd, altCwd } = await resolveGitExecutionContext(seg, segCwd));
+          } else if (seg.needsCwd) {
             if (!cmdCwd) unverified = true;
             else if (!(await ownsTarget(cmdCwd, false))) conflict = true;
           }
+          const basesForOp = () => altCwd ? [cmdCwd, altCwd] : [cmdCwd];
           for (const op of seg.readOps ?? []) {
-            const r = resolveShellOperand(op, cmdCwd);
-            if (r.unverified) unverified = true;
-            else if (!r.skip && !(await ownsTarget(r.path, true))) conflict = true;
+            for (const base of basesForOp()) {
+              const r = resolveShellOperand(op, base);
+              if (r.unverified) unverified = true;
+              else if (!r.skip && !(await ownsTarget(r.path, true))) conflict = true;
+            }
           }
           for (const op of seg.recursiveReadOps ?? []) {
-            const r = resolveShellOperand(op, cmdCwd);
-            if (r.unverified) unverified = true;
-            else if (!r.skip) {
-              const cachePrefix = r.path.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);
-              const scopeOutcome = await verifyRecursiveDirectoryScope(
-                r.path, t => ownsTarget(t, true), t => ownsTarget(t, false), pathMemo, { cachePrefix },
-              );
-              if (scopeOutcome.conflict) conflict = true;
-              else if (!scopeOutcome.ok) unverified = true;
+            for (const base of basesForOp()) {
+              const r = resolveShellOperand(op, base);
+              if (r.unverified) unverified = true;
+              else if (!r.skip) {
+                const cachePrefix = r.path.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);
+                const scopeOutcome = await verifyRecursiveDirectoryScope(
+                  r.path, t => ownsTarget(t, true), t => ownsTarget(t, false), pathMemo, { cachePrefix },
+                );
+                if (scopeOutcome.conflict) conflict = true;
+                else if (!scopeOutcome.ok) unverified = true;
+              }
             }
           }
           for (const op of seg.writeOps ?? []) {
-            const r = resolveShellOperand(op, cmdCwd);
-            if (r.unverified) unverified = true;
-            else if (!r.skip && !(await ownsTarget(r.path, false))) conflict = true;
+            for (const base of basesForOp()) {
+              const r = resolveShellOperand(op, base);
+              if (r.unverified) unverified = true;
+              else if (!r.skip && !(await ownsTarget(r.path, false))) conflict = true;
+            }
           }
           for (const gDirRaw of seg.globDirs ?? []) {
-            const r = resolveShellOperand(gDirRaw, cmdCwd);
-            if (r.unverified) unverified = true;
-            else if (!r.skip) {
-              if (!(await ownsTarget(r.path, true))) conflict = true;
-              else if (await directoryHasEscapingSymlink(r.path, t => ownsTarget(t, true), pathMemo)) conflict = true;
+            for (const base of basesForOp()) {
+              const r = resolveShellOperand(gDirRaw, base);
+              if (r.unverified) unverified = true;
+              else if (!r.skip) {
+                if (!(await ownsTarget(r.path, true))) conflict = true;
+                else if (await directoryHasEscapingSymlink(r.path, t => ownsTarget(t, true), pathMemo)) conflict = true;
+              }
             }
           }
         }
@@ -2784,14 +2890,50 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
         }
         return null;
       };
+      const verifiedLocalTreeOf = call => {
+        if (!localIds) return null;
+        const trees = [];
+        if (call.delegation_id != null) {
+          const d = localIds.delegations?.get(call.delegation_id);
+          if (!d?.trace_id) return null;
+          trees.push(d.trace_id);
+        }
+        if (call.instance_id != null) {
+          if (!localIds.instances?.has(call.instance_id)) return null;
+          const tid = localIds.traceByInstance?.get(call.instance_id);
+          if (!tid) return null;
+          trees.push(tid);
+        }
+        if (call.run_id != null) {
+          if (!localIds.runs?.has(call.run_id)) return null;
+          const tid = localIds.traceByRun?.get(call.run_id);
+          if (!tid) return null;
+          trees.push(tid);
+        }
+        if (call.lease_id != null) {
+          if (!localIds.leases?.has(call.lease_id)) return null;
+          const tid = localIds.traceByLease?.get(call.lease_id);
+          if (!tid) return null;
+          trees.push(tid);
+        }
+        if (Array.isArray(call.pending) && call.pending.length > 0) {
+          if (!(localIds.leases instanceof Set) || !call.pending.every(id => localIds.leases.has(id))) return null;
+          const pTrees = new Set(call.pending.map(id => localIds.traceByLease?.get(id)));
+          if (pTrees.size !== 1 || pTrees.has(undefined)) return null;
+          trees.push([...pTrees][0]);
+        }
+        const unique = new Set(trees);
+        return unique.size === 1 ? [...unique][0] : null;
+      };
       const matches = group.map(call => receiptMatch(call, receipts, localIds, delegateAuth));
       const foreignReceipt = matches.includes(false);
       const explicitTargets = new Set(group.map(targetOf).filter(Boolean));
+      const allVerifiedLocalTrees = !locked && group.every(call => Boolean(verifiedLocalTreeOf(call)));
       const hasCarrier = group.every(call => Boolean(call.instance_id || call.run_id || call.lease_id ||
         call.delegation_id || call.pending?.length || call.preflight_event_id));
-      const sameRepo = group.every((call, i) => (call.repo ?? repo) === (group[0].repo ?? repo) && matches[i] === true);
+      const sameRepo = group.every((call, i) => (!Object.hasOwn(call, 'repo') || hasRepoPath(call.repo)) && matches[i] === true);
       const ids = group.map(call => call.preflight_event_id).filter(Boolean);
-      if (!hasCarrier || !sameRepo || explicitTargets.size > 1 || new Set(ids).size !== ids.length) {
+      if (!hasCarrier || !sameRepo || (explicitTargets.size > 1 && !allVerifiedLocalTrees) || new Set(ids).size !== ids.length) {
         reject(step.step_index, foreignReceipt);
         continue;
       }

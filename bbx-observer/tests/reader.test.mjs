@@ -2463,3 +2463,164 @@ test('delayed land-batch more than 6h after batch creation preserves active bran
   const replay = await readTraceReplay(repo, nowMs);
   assert.equal(auditReplay(replay).dual_bill_ok, true);
 });
+
+test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel bbx_wait bills once with both tree refs', async t => {
+  const f = fixture(t);
+  const { dir, repo, root, journal, save, ts, branch } = f;
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const foreignRepo = join(dir, 'repo-foreign');
+  mkdirSync(foreignRepo, { recursive: true });
+
+  // Local nested subdirectory vs vendor/nested-b independent Git repo (with NO top-level repo/nested-b!)
+  save(join(repo, 'sub/inner/local.txt'), 'local file');
+  const nestedRepo = join(repo, 'vendor/nested-b');
+  mkdirSync(join(nestedRepo, '.git/objects'), { recursive: true });
+  mkdirSync(join(nestedRepo, '.git/refs'), { recursive: true });
+  save(join(nestedRepo, '.git/HEAD'), 'ref: refs/heads/main');
+  save(join(nestedRepo, 'secret.txt'), 'NESTED_B_SECRET');
+
+  // Active delivery tree 1 (feat/ui, instance_id: branch.instance_id = 'current') + tree 2 (feat/api, instance_id: 'inst-api')
+  save(join(repo, '.git/refs/heads/feat/ui'), 'a'.repeat(40));
+  save(join(repo, '.git/refs/heads/feat/api'), 'b'.repeat(40));
+  save(join(root, 'instances/api.json'), {
+    instance_id: 'inst-api', target_ref: 'refs/heads/feat/api', contract_version: 1,
+    contract: { base_ref: 'refs/heads/main', goal: 'api tree' },
+    gate_evidence: { instance_id: 'inst-api', created_at: at(0) },
+    reviews: [],
+  });
+  const ticketUi = { instance_id: branch.instance_id, run_id: 'run-ui', slice_id: 's-ui', lease_id: 'lease-ui', generation: 1 };
+  const ticketApi = { instance_id: 'inst-api', run_id: 'run-api', slice_id: 's-api', lease_id: 'lease-api', generation: 1 };
+  save(join(root, 'runs/run-ui.json'), {
+    run_id: 'run-ui', instance_id: branch.instance_id, target_ref: branch.target_ref, created_at: at(1),
+    planned_slices: ['s-ui'], slices: { 's-ui': { generation: 1, lease: { ...ticketUi, state: 'ACTIVE' }, rounds: [] } },
+  });
+  save(join(root, 'runs/run-api.json'), {
+    run_id: 'run-api', instance_id: 'inst-api', target_ref: 'refs/heads/feat/api', created_at: at(1),
+    planned_slices: ['s-api'], slices: { 's-api': { generation: 1, lease: { ...ticketApi, state: 'ACTIVE' }, rounds: [] } },
+  });
+
+  // 1. Coordinator running sequential git -C sub -C inner status (same repo -> full prose retained)
+  const localGitId = 'c0000000-0000-4000-8000-000000000501';
+  const localGitPath = join(dir, `.gemini/antigravity/brain/${localGitId}/.system_generated/logs/transcript.jsonl`);
+  save(localGitPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'LOCAL_SEQ_GIT_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'LOCAL_SEQ_GIT_STEP1',
+      tool_calls: [{ id: 'lg1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'lg1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'LOCAL_SEQ_GIT_STEP2_PROSE',
+      tool_calls: [{ id: 'lg2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'git -C sub -C inner status --short',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'lg2', content: 'LOCAL_SEQ_GIT_OUTPUT_OK' },
+  ]));
+
+  // 2. Coordinator running sequential git -C vendor -C nested-b status (nested independent repo -> prose & GENERIC revoked)
+  const nestedGitId = 'c0000000-0000-4000-8000-000000000502';
+  const nestedGitPath = join(dir, `.gemini/antigravity/brain/${nestedGitId}/.system_generated/logs/transcript.jsonl`);
+  save(nestedGitPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'NESTED_SEQ_GIT_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'NESTED_SEQ_GIT_STEP1_PROSE',
+      tool_calls: [{ id: 'ng1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'ng1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'NESTED_SEQ_GIT_STEP2_PROSE',
+      tool_calls: [{ id: 'ng2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'git -C vendor -C nested-b status --short',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'ng2', content: '?? NESTED_B_GENERIC_LEAK_BODY' },
+  ]));
+
+  // 3. Shared cross-repo Coordinator issuing parallel bbx_wait on feat/ui and feat/api in step 2, then reasoning in step 3, plus foreign step 4
+  const dualCoordId = 'c0000000-0000-4000-8000-000000000503';
+  const dualCoordPath = join(dir, `.gemini/antigravity/brain/${dualCoordId}/.system_generated/logs/transcript.jsonl`);
+  save(dualCoordPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'DUAL_COORD_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'DUAL_COORD_PARALLEL_WAIT_PROSE',
+      tool_calls: [
+        { id: 'dw_api', name: 'call_mcp_tool', arguments: JSON.stringify({
+          ServerName: 'bbx', ToolName: 'bbx_wait', Arguments: JSON.stringify({ repo, branch: 'feat/api' }),
+        }) },
+        { id: 'dw_ui', name: 'call_mcp_tool', arguments: JSON.stringify({
+          ServerName: 'bbx', ToolName: 'bbx_wait', Arguments: JSON.stringify({ repo, branch: 'feat/ui' }),
+        }) },
+      ] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'dw_api', content: JSON.stringify({
+      ok: true, ...ticketApi, preflight_event_id: 'evt_wait_api', timed_out: false,
+    }) },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'dw_ui', content: JSON.stringify({
+      ok: true, ...ticketUi, preflight_event_id: 'evt_wait_ui', timed_out: false,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 3, content: 'DUAL_COORD_POST_WAIT_PROSE', tool_calls: [] },
+    { type: 'PLANNER_RESPONSE', created_at: at(4), step_index: 4, content: 'DUAL_COORD_SINGLE_UI_WAIT_PROSE',
+      tool_calls: [{ id: 'dw_ui2', name: 'call_mcp_tool', arguments: JSON.stringify({
+        ServerName: 'bbx', ToolName: 'bbx_wait', Arguments: JSON.stringify({ repo, branch: 'feat/ui' }),
+      }) }] },
+    { type: 'GENERIC', created_at: at(4), tool_call_id: 'dw_ui2', content: JSON.stringify({
+      ok: true, ...ticketUi, preflight_event_id: 'evt_wait_ui2', timed_out: false,
+    }) },
+  ]));
+
+  save(journal, jsonl([
+    { event_id: 'evt_lg_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: localGitId, transcript_path: localGitPath, raw_diag: '' } },
+    { event_id: 'evt_ng_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: nestedGitId, transcript_path: nestedGitPath, raw_diag: '' } },
+    { event_id: 'evt_wait_api', ts: at(2), component: 'worktree_occ', action: 'wait',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE', local_only: { repo, workspace: repo } },
+    { event_id: 'evt_wait_ui', ts: at(2), component: 'worktree_occ', action: 'wait',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE', local_only: { repo, workspace: repo } },
+    { event_id: 'evt_wait_ui2', ts: at(4), component: 'worktree_occ', action: 'wait',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE', local_only: { repo, workspace: repo } },
+    agyResponse(repo, localGitId, 1, at(1), 11),
+    agyResponse(repo, localGitId, 2, at(2), 12),
+    agyResponse(repo, nestedGitId, 1, at(1), 13),
+    agyResponse(repo, nestedGitId, 2, at(2), 14),
+    agyResponse(repo, dualCoordId, 2, at(2), 21),
+    agyResponse(repo, dualCoordId, 3, at(3), 22),
+    agyResponse(repo, dualCoordId, 4, at(4), 23),
+    agyResponse(foreignRepo, dualCoordId, 5, at(5), 24),
+  ]));
+
+  const replay = await readTraceReplay(repo, Date.parse(at(10)));
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+
+  // 1. Sequential git -C inside same repo retains full prose + GENERIC output
+  const localGitDetail = await readDetail(repo, `agy:${localGitId}`);
+  assert.match(JSON.stringify(localGitDetail), /LOCAL_SEQ_GIT_PROMPT/);
+  assert.match(JSON.stringify(localGitDetail), /LOCAL_SEQ_GIT_OUTPUT_OK/);
+
+  // 2. Sequential git -C vendor -C nested-b revokes prose and blocks GENERIC output
+  const nestedGitDetail = await readDetail(repo, `agy:${nestedGitId}`);
+  assert.deepEqual(nestedGitDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(nestedGitDetail), /NESTED_SEQ_GIT_PRIVATE_PROMPT|NESTED_SEQ_GIT_STEP2_PROSE|NESTED_B_GENERIC_LEAK_BODY/);
+
+  // 3. Dual-tree parallel bbx_wait: step 2 billed once in unbound_stream, non_billing_ref in both trees, step 3 adjacency broken, step 4 billed to feat/ui, and shared-repo prose redacted
+  const dualSteps = replay.linked.steps.filter(s => s.conv_id === dualCoordId).sort((a, b) => a.step_index - b.step_index);
+  assert.deepEqual(dualSteps.map(s => [s.step_index, s.trace_id]), [
+    [2, 'unbound_stream'],
+    [3, 'unbound_stream'],
+    [4, `tree:${branch.instance_id}`],
+  ]);
+  const uiTree = replay.snapshot.traces.find(g => g.trace_id === `tree:${branch.instance_id}`);
+  const apiTree = replay.snapshot.traces.find(g => g.trace_id === 'tree:inst-api');
+  const unbound = replay.snapshot.traces.find(g => g.trace_id === 'unbound_stream');
+  const step2Fact = dualSteps.find(s => s.step_index === 2).fact_id;
+  assert.equal(unbound.nodes.filter(n => !n.non_billing_ref && n.fact_ids?.includes(step2Fact)).length, 1);
+  assert.equal(uiTree.nodes.filter(n => n.non_billing_ref && n.fact_ids?.includes(step2Fact)).length, 1);
+  assert.equal(apiTree.nodes.filter(n => n.non_billing_ref && n.fact_ids?.includes(step2Fact)).length, 1);
+
+  const dualDetail = await readDetail(repo, `agy:${dualCoordId}`);
+  assert.deepEqual(dualDetail.steps.map(s => [s.step_index, s.summary]), [
+    [2, 'bbx_wait'], [2, 'bbx_wait'], [4, 'bbx_wait'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(dualDetail), /DUAL_COORD_PRIVATE_PROMPT|DUAL_COORD_PARALLEL_WAIT_PROSE|DUAL_COORD_POST_WAIT_PROSE/);
+});
