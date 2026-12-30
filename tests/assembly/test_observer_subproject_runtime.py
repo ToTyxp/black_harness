@@ -458,3 +458,154 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             console.log(JSON.stringify([validDetail('agy:{cid_128}'), validDetail('agy:{cid_129}')]));
         """)
         self.assertEqual(valid_check, [True, False])
+
+    def test_128_char_locked_branch_denials_and_cli_merge_commands_e2e(self):
+        from datetime import datetime, timezone
+        from assembly.container import record_hook_verdict
+        from assembly.runtime_hook import handle_stop
+        from contracts.ports.guard_contract import GuardVerdict, HostToolRequest
+
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+
+        # 1. Open trunk and plan sub-branch, commit on sub-branch, merge-branch via real CLI, review PASS, merge-main via real CLI
+        trunk = "feat/cli-merge-e2e"
+        sub = "feat/cli-merge-e2e--sub"
+        trunk_open = self._local_bbx(self.runtime, "branch", str(repo), "--branch", trunk, "--goal", "CLI merge E2E",
+                                     "--gate", "true", "--max-attempts", "2")
+        sub_open = self._local_bbx(self.runtime, "branch", str(repo), "--branch", sub, "--base", trunk,
+                                   "--goal", "Subbranch", "--gate", "true", "--max-attempts", "2")
+        sub_wt = Path(sub_open["child_wt"])
+        (sub_wt / "sub_cli.txt").write_text("sub-cli\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sub_wt), "add", "sub_cli.txt"], check=True)
+        subprocess.run(["git", "-C", str(sub_wt), "-c", "user.name=Test", "-c", "user.email=t@e.org",
+                        "-c", "commit.gpgsign=false", "commit", "-q", "-m", "feat:sub cli"], check=True)
+        sub_sha = subprocess.check_output(["git", "-C", str(sub_wt), "rev-parse", "HEAD"], text=True).strip()
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+        # 125-char locked squad lead session + 3 pre_tool_deny strikes on that 125-char session
+        long_lead_cid = "lead_" + ("x" * 120)
+        self.assertEqual(len(long_lead_cid), 125)
+        lead_transcript = self.home / ".gemini/antigravity/brain" / long_lead_cid / ".system_generated/logs/transcript.jsonl"
+        lead_transcript.parent.mkdir(parents=True, exist_ok=True)
+        lead_transcript.write_text(
+            "\n".join(json.dumps(r) for r in [
+                {"type": "USER_INPUT", "created_at": now_iso,
+                 "content": f"[SUBAGENT_LOCK role=squad_lead branch={trunk} repo={repo}]"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
+                 "input_tokens": 77, "output_tokens": 8, "content": "LONG_LEAD_BODY"},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        handle_stop(json.dumps({
+            "conversationId": long_lead_cid, "transcriptPath": str(lead_transcript), "cwd": str(repo),
+        }), self.runtime)
+        for strike in range(3):
+            record_hook_verdict(
+                self.runtime.ledger,
+                HostToolRequest(
+                    tool_name="run_command", workspace=str(repo),
+                    conversation_id=long_lead_cid, transcript_path=str(lead_transcript),
+                    args={"CommandLine": f"denied-{strike}"},
+                ),
+                GuardVerdict(action="deny", rule="guard:test_deny", reason="blocked"),
+                provider="agy", fallback="denied",
+            )
+
+        # Before merging trunk: readStatus must retain the branch (corrupt_branches == 0) with 125-char agy_lead_session_id
+        pre_merge_status = self.node("""
+            import { readStatus } from './bbx-observer/reader.mjs';
+            console.log(JSON.stringify(await readStatus(process.argv[1])));
+        """, str(repo))
+        self.assertEqual(pre_merge_status["corrupt_branches"], 0)
+        trunk_status = next(b for b in pre_merge_status["branches"] if b["branch"] == trunk)
+        self.assertEqual(trunk_status["agy_lead_session_id"], long_lead_cid)
+
+        # Execute real bbx merge-branch and review PASS (storing review report under brain/<125-char-cid>/scratch/...) + bbx merge-main
+        merge_sub_receipt = self._local_bbx(self.runtime, "merge-branch", str(repo), sub, sub_sha, "--cleanup")
+        trunk_wt = Path(trunk_open["child_wt"])
+        trunk_sha = subprocess.check_output(["git", "-C", str(trunk_wt), "rev-parse", "HEAD"], text=True).strip()
+        with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
+            rev_receipt = self._local_bbx(self.runtime, "review", str(repo), "--branch", trunk, "--agy-session", long_lead_cid)
+        self.assertIn(long_lead_cid, rev_receipt["out_path"])
+        self.assertEqual(rev_receipt["verdict"], "PASS")
+        with patch("assembly.bbx_cli.confirm_merge", return_value=None):
+            merge_main_receipt = self._local_bbx(self.runtime, "merge-main", str(repo), trunk, trunk_sha, "--cleanup")
+
+        # Coordinator conversation executing both CLI merge-branch and CLI merge-main via run_command + GENERIC output
+        coord_cid = "coord_" + ("y" * 119)
+        self.assertEqual(len(coord_cid), 125)
+        coord_transcript = self.home / ".gemini/antigravity/brain" / coord_cid / ".system_generated/logs/transcript.jsonl"
+        coord_transcript.parent.mkdir(parents=True, exist_ok=True)
+        wrapped_merge_main_out = (
+            "Created At: 2026-12-30T18:00:00Z\nCompleted At: 2026-12-30T18:00:01Z\n"
+            "Command exited with code 0.\n\nCommand output:\n" + json.dumps(merge_main_receipt) + "\n"
+        )
+        coord_transcript.write_text(
+            "\n".join(json.dumps(r) for r in [
+                {"type": "USER_INPUT", "created_at": now_iso, "content": "MERGE_VIA_CLI"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
+                 "input_tokens": 110, "output_tokens": 12, "content": "CLI_MERGE_BRANCH_STEP",
+                 "tool_calls": [{"id": "mb1", "name": "run_command", "arguments": {
+                     "CommandLine": f"~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-branch {repo} {sub} {sub_sha} --cleanup",
+                 }}]},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "mb1", "content": json.dumps(merge_sub_receipt)},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": now_iso,
+                 "input_tokens": 130, "output_tokens": 14, "content": "CLI_MERGE_MAIN_STEP",
+                 "tool_calls": [{"id": "mm2", "name": "run_command", "arguments": {
+                     "CommandLine": f"bbx merge-main {repo} {trunk} {trunk_sha} --cleanup",
+                 }}]},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "mm2", "content": wrapped_merge_main_out},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        handle_stop(json.dumps({
+            "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
+        }), self.runtime)
+
+        # Also exercise restricted-coordinator tool summary view by metering a foreign step on another repo in a 2nd coordinator
+        foreign_repo = self.tmp / "foreign-cli"
+        self.init_repo(foreign_repo)
+        shared_cid = "shared-cli-merge-coord"
+        shared_transcript = self.home / ".gemini/antigravity/brain" / shared_cid / ".system_generated/logs/transcript.jsonl"
+        shared_transcript.parent.mkdir(parents=True, exist_ok=True)
+        shared_transcript.write_text(
+            "\n".join(json.dumps(r) for r in [
+                {"type": "USER_INPUT", "created_at": now_iso, "content": "SHARED_PRIVATE_PROMPT"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
+                 "input_tokens": 20, "output_tokens": 2, "content": "SHARED_LOCAL_MERGE_PROSE",
+                 "tool_calls": [{"id": "sm1", "name": "run_command", "arguments": {
+                     "CommandLine": f"bbx merge-main {repo} {trunk} {trunk_sha} --cleanup",
+                 }}]},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "sm1",
+                 "content": json.dumps({k: v for k, v in merge_main_receipt.items() if k != "preflight_event_id"})},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": now_iso,
+                 "input_tokens": 30, "output_tokens": 3, "content": "SHARED_FOREIGN_PROSE",
+                 "tool_calls": [{"id": "sf2", "name": "run_command", "arguments": {
+                     "CommandLine": f"bbx status {foreign_repo}",
+                 }}]},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        handle_stop(json.dumps({
+            "conversationId": shared_cid, "transcriptPath": str(shared_transcript), "cwd": str(repo),
+        }), self.runtime)
+        handle_stop(json.dumps({
+            "conversationId": shared_cid, "transcriptPath": str(shared_transcript), "cwd": str(foreign_repo),
+        }), self.runtime)
+
+        # Re-check restricted summary + full coordinator tree attribution + SECURITY_DENY + 125-char reviewDetail
+        snap, (coord_detail, shared_detail, rev_detail) = self.trace(
+            repo, f"agy:{coord_cid}", f"agy:{shared_cid}", f"review:{trunk_open['instance_id']}/1",
+        )
+        tree_graph, = (g for g in snap["traces"] if g["trace_id"] == f"tree:{trunk_open['instance_id']}")
+        # CLI merge steps (110 + 130 + 20) + locked 125-char squad lead step (77) are billed on the delivery tree!
+        self.assertEqual(tree_graph["bill"]["llm"]["input_tokens"], 77 + 110 + 130 + 20)
+        self.assertIn("CLI_MERGE_BRANCH_STEP", json.dumps(coord_detail))
+        self.assertIn("CLI_MERGE_MAIN_STEP", json.dumps(coord_detail))
+        self.assertEqual([(s["step_index"], s["summary"]) for s in shared_detail["steps"]], [(1, "bbx_merge_main")])
+        self.assertNotIn("SHARED_PRIVATE_PROMPT", json.dumps(shared_detail))
+        self.assertIn('"verdict": "PASS"', rev_detail["report"])
+        # 3 host denials on the 125-char session emit SECURITY_DENY alert
+        self.assertIn("SECURITY_DENY", [a["code"] for a in snap["alerts"]["active"]])
+        self.verify_trace(repo, snap, instances=0, merges=2, reviews=0, runs=0, slice_rounds=0, started_attempts=0)

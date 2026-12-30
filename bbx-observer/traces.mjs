@@ -2,7 +2,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   MAX_JSONL_LINE_BYTES, ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
 import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
-import { CanonicalFact, QueryError, agyDetailId, count, detailId, goalSummary, identifier, localPath,
+import { CanonicalFact, QueryError, agyDetailId, branch, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
   hash, inspect, names, read, resolvePhysicalPath, resolveTrustedGuidanceRoots, roots, systemPath,
@@ -531,7 +531,7 @@ export async function reviewDetail(instance_id, review) {
   const path = systemPath(out_path);
   const suffix = join('bbx-reviews', instance_id, 'r' + round + '.json');
   const id = relative(systemPath(brain), path).split('/')[0];
-  if (path !== systemPath(resolve(cache, suffix)) && !(detailId(id) &&
+  if (path !== systemPath(resolve(cache, suffix)) && !(agyDetailId(id) &&
       path === join(systemPath(brain), id, 'scratch', suffix))) throw invalid();
   const report = decode((await read(path, { limit, review: true })).bytes);
   if (!['PASS', 'ISSUES_FOUND'].includes(report?.verdict) || typeof report.intent_aligned !== 'boolean' ||
@@ -2507,6 +2507,26 @@ function invokeSubagentEvidence(args) {
   return { repos, cwds, unverified };
 }
 
+const bbxCliSpecs = {
+  branch: { pos: [], boolFlags: new Set(['--reset']) },
+  delegate: { pos: [], boolFlags: new Set() },
+  lead: { pos: [], boolFlags: new Set() },
+  submit: { pos: [], boolFlags: new Set() },
+  wait: { pos: [], boolFlags: new Set() },
+  abort: { pos: [], boolFlags: new Set() },
+  review: { pos: [], boolFlags: new Set(['--multi-agent', '--no-multi-agent']) },
+  exec: { pos: [], boolFlags: new Set(['--multi-agent']) },
+  consult: { pos: [], boolFlags: new Set(['--multi-agent']) },
+  'merge-main': { pos: ['branch', 'verified_sha'], boolFlags: new Set(['--cleanup']), closedFlags: new Set(['--cleanup']) },
+  'merge-branch': { pos: ['branch', 'verified_sha'], boolFlags: new Set(['--cleanup']), closedFlags: new Set(['--cleanup']) },
+  run: { pos: ['run_id', 'slice_id'], boolFlags: new Set(['--auto-stage', '--continue', '--fresh-session', '--rebase-target']) },
+  reverify: { pos: ['run_id', 'slice_id'], boolFlags: new Set(['--auto-stage']) },
+  'update-spec': { pos: ['run_id', 'slice_id'], boolFlags: new Set() },
+  recast: { pos: ['run_id', 'slice_id'], boolFlags: new Set() },
+  'land-batch': { pos: ['run_id'], boolFlags: new Set(['--handoff']), closedFlags: new Set(['--handoff']) },
+  gc: { pos: [], boolFlags: new Set(['--apply']), closedFlags: new Set(['--apply']) },
+};
+
 // Only a single literal argv can establish a CLI target. Ordinary host commands
 // without a BBX token stay neutral; unparseable BBX shell lines withhold body auth.
 function cliTool(args) {
@@ -2540,7 +2560,10 @@ function cliTool(args) {
     const match = word.exec(source);
     if (!match) return attachMeta({ unverified: true });
     if (match[1] !== undefined && match[1].includes('!')) return attachMeta({ unverified: true });
-    if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return attachMeta({ unverified: true });
+    if (match[3] !== undefined) {
+      const checkUnquoted = rawArgv.length === 0 && match[3].startsWith('~/') ? match[3].slice(2) : match[3];
+      if (/[;&|<>(){}*?!~#\[\]]/.test(checkUnquoted)) return attachMeta({ unverified: true });
+    }
     rawArgv.push(match[1] ?? match[2] ?? match[3]);
   }
   let argv = rawArgv;
@@ -2573,19 +2596,74 @@ function cliTool(args) {
     if (Boolean(cwdInfo.unverified)) return attachMeta({ unverified: true, repo });
     return { ...(cwds.length ? { cwds } : {}), tool: 'bbx_status', params: { repo } };
   }
-  let next = 2;
-  if (argv[next] === '--repo') next++;
-  const repo = argv[next++]?.replace(/^--repo=/, '');
-  if (!localPath(repo) || resolve(repo) !== repo) return attachMeta({ unverified: true });
+  const cliSpec = bbxCliSpecs[verb] ?? { pos: [], boolFlags: new Set() };
+  const rawPos = [], parsedOpts = [], repoOptVals = [];
+  const tryKnownRepo = () => {
+    const cand = repoOptVals[0] ?? rawPos[0];
+    return cand && localPath(cand) && resolve(cand) === cand ? cand : undefined;
+  };
+  let endFlags = false;
+  for (let idx = 2; idx < argv.length; idx++) {
+    const token = argv[idx];
+    if (!endFlags && token === '--') {
+      endFlags = true;
+      continue;
+    }
+    if (!endFlags && token.startsWith('-')) {
+      if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(token)) {
+        const knownRepo = tryKnownRepo();
+        return attachMeta(knownRepo ? { unverified: true, repo: knownRepo } : { unverified: true });
+      }
+      const eq = token.indexOf('=');
+      const optName = eq >= 0 ? token.slice(0, eq) : token;
+      if (optName === '--repo') {
+        const rVal = eq >= 0 ? token.slice(eq + 1) : (idx + 1 < argv.length && !argv[idx + 1].startsWith('-') ? argv[++idx] : null);
+        if (!rVal) return attachMeta({ unverified: true });
+        repoOptVals.push(rVal);
+        continue;
+      }
+      if (cliSpec.closedFlags && !cliSpec.closedFlags.has(optName)) {
+        const knownRepo = tryKnownRepo();
+        return attachMeta(knownRepo ? { unverified: true, repo: knownRepo } : { unverified: true });
+      }
+      if (cliSpec.boolFlags.has(optName)) {
+        if (eq >= 0) {
+          const knownRepo = tryKnownRepo();
+          return attachMeta(knownRepo ? { unverified: true, repo: knownRepo } : { unverified: true });
+        }
+        parsedOpts.push([optName, true]);
+        continue;
+      }
+      const val = eq >= 0 ? token.slice(eq + 1)
+        : (idx + 1 < argv.length && !argv[idx + 1].startsWith('-') ? argv[++idx] : null);
+      parsedOpts.push([optName, val]);
+      continue;
+    }
+    rawPos.push(token);
+  }
+  if (repoOptVals.length > 1) return attachMeta({ unverified: true });
+  const repo = repoOptVals.length === 1 ? repoOptVals[0] : rawPos[0];
+  const restPos = repoOptVals.length === 1 ? rawPos : rawPos.slice(1);
+  if (!repo || !localPath(repo) || resolve(repo) !== repo) return attachMeta({ unverified: true });
+  if (restPos.length !== cliSpec.pos.length) return attachMeta({ unverified: true, repo });
   const params = { repo };
-  while (next < argv.length) {
-    const option = argv[next++];
-    if (/^--repo(?:=|$)/.test(option)) return attachMeta({ unverified: true });
-    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option)) return attachMeta({ unverified: true, repo });
-    const equal = option.indexOf('=');
-    const optName = option.split('=', 1)[0];
-    const value = equal >= 0 ? option.slice(equal + 1)
-      : next < argv.length && !argv[next].startsWith('-') ? argv[next++] : null;
+  for (const [posIdx, posKind] of cliSpec.pos.entries()) {
+    const val = restPos[posIdx];
+    if (posKind === 'branch') {
+      if (!branch(val)) return attachMeta({ unverified: true, repo });
+      params.call_branch = val;
+    } else if (posKind === 'verified_sha') {
+      if (!identifier(val)) return attachMeta({ unverified: true, repo });
+      params.verified_sha = val;
+    } else if (posKind === 'run_id') {
+      if (!identifier(val)) return attachMeta({ unverified: true, repo });
+      params.run_id = val;
+    } else if (posKind === 'slice_id') {
+      if (!identifier(val)) return attachMeta({ unverified: true, repo });
+      params.slice_id = val;
+    }
+  }
+  for (const [optName, value] of parsedOpts) {
     if (optName === '--plan') {
       if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) {
         return attachMeta({ unverified: true, repo });
@@ -2702,6 +2780,27 @@ function tools(row) {
           item.call_branch = rawBranch;
         }
       }
+      if (tool === 'bbx_merge_branch' || tool === 'bbx_merge_main') {
+        const rawBranch = Object.hasOwn(params, 'call_branch') ? params.call_branch
+          : (Object.hasOwn(params, 'branch') ? unquote(params.branch) : undefined);
+        if (rawBranch !== undefined) {
+          if (!branch(rawBranch)) return null;
+          item.call_branch = rawBranch;
+        }
+        if (Object.hasOwn(params, 'verified_sha')) {
+          const sha = unquote(params.verified_sha);
+          if (!identifier(sha)) return null;
+          item.verified_sha = sha;
+        }
+      }
+      for (const idKey of ['run_id', 'slice_id']) {
+        if (Object.hasOwn(params, idKey) && params[idKey] != null) {
+          const idVal = unquote(params[idKey]);
+          if (!identifier(idVal)) return null;
+          item[idKey] = idVal;
+        }
+      }
+      if (cli) Object.defineProperty(item, 'via_cli', { value: true, enumerable: false });
       bbx.push(item);
     }
     items.push(item);
@@ -2711,9 +2810,13 @@ function tools(row) {
     : { items, bbx, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells };
 }
 
-function receipt(row, tool) {
-  const contentData = Array.isArray(row.truncated_fields) && row.truncated_fields.includes('content')
-    ? null : argumentObject(row.content);
+function receipt(row, tool, viaCli = false) {
+  const truncatedContent = Array.isArray(row.truncated_fields) && row.truncated_fields.includes('content');
+  let contentData = truncatedContent ? null : argumentObject(row.content);
+  if (!contentData && viaCli && !truncatedContent && typeof row.content === 'string') {
+    const outMatch = /\nCommand output:\r?\n([\s\S]+)$/.exec(row.content);
+    if (outMatch) contentData = argumentObject(outMatch[1].trim());
+  }
   const data = contentData ?? (row.error != null ? argumentObject(row.error) : null);
   const result = {};
   for (const key of ['preflight_event_id', 'instance_id', 'run_id', 'session_id']) {
@@ -2800,6 +2903,18 @@ function receipt(row, tool) {
     if (rawGen != null) {
       if (!positiveCount(rawGen)) return null;
       result.delegation_generation = rawGen;
+    }
+  }
+  if ((tool === 'bbx_merge_branch' || tool === 'bbx_merge_main') && data) {
+    if (Object.hasOwn(data, 'ok') && data.ok !== true) return null;
+    if (data.verified_sha != null) {
+      if (!identifier(data.verified_sha)) return null;
+      result.verified_sha = data.verified_sha;
+    }
+    for (const refKey of ['target_ref', 'dest_ref']) {
+      if (data[refKey] == null) continue;
+      if (!branch(data[refKey])) return null;
+      result[refKey] = data[refKey];
     }
   }
   // Branch configuration returns the snapshot directly, without a preflight ID.
@@ -2953,8 +3068,10 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
     if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
       const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells } = binding;
-      const fields = receipt(row, item.tool_name);
-      if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
+      const fields = receipt(row, item.tool_name, Boolean(item.via_cli));
+      const branchMismatch = Boolean(fields && item.call_branch && fields.target_ref &&
+        normBranchName(item.call_branch) !== normBranchName(fields.target_ref));
+      if (!fields || branchMismatch || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
         rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells });
       } else {
         Object.assign(item, fields);

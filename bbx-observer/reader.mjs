@@ -681,7 +681,7 @@ async function displayLead(primary, instance) {
     const binding = decode(bytes);
     if (binding?.contract_version !== instance.contract_version ||
         (Object.hasOwn(binding, 'primary_key') && binding.primary_key !== key)) return null;
-    return detailId(binding.recipient) ?? null;
+    return agyDetailId(binding.recipient) ?? null;
   } catch (error) {
     if (!optionalSource(error)) throw error;
     return null;

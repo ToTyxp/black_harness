@@ -1,4 +1,4 @@
-import { FlowNode, FlowEdge, DualBill, HardAlert, assertTopologicalDag, identifier, count, rate,
+import { FlowNode, FlowEdge, DualBill, HardAlert, agySessionId, assertTopologicalDag, identifier, count, rate,
   timestamp, shortText, ruleId, signedInt, boolean, branch, handoffRound } from './projection.mjs';
 import { SECURITY_DENY_THRESHOLD } from './config.mjs';
 
@@ -622,7 +622,7 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     } else {
       if (e.failed_review && state && e.trace_id === state.g.graph.trace_id) g.edge(state.open, node, 'contract');
       if (e.action === 'pre_tool_deny' || e.anomaly_type === 'SUBAGENT_GUARD_DENY') {
-        if (!identifier(e.session_ref)) continue;
+        if (!agySessionId(e.session_ref)) continue;
         const session = 'host:' + e.session_ref;
         if (!hostDenials.has(session)) hostDenials.set(session, []);
         hostDenials.get(session).push({ g, node });

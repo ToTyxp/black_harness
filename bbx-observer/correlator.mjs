@@ -580,8 +580,13 @@ const delegateActionRe = /^delegate_(?:open|shrink|escalate|takeover|abort)$/;
 function originalTool(original) {
   if (!original) return null;
   const { kind, event } = original;
-  if (kind === 'ledger_occ_op' && event.component === 'worktree_occ' && event.action === 'wait') return 'bbx_wait';
-  if (kind === 'ledger_occ_op' && event.component === 'worktree_occ' && delegateActionRe.test(event.action)) return 'bbx_delegate';
+  if (kind === 'ledger_occ_op' && event.component === 'worktree_occ') {
+    if (event.action === 'wait') return 'bbx_wait';
+    if (event.action === 'merge_branch') return 'bbx_merge_branch';
+    if (event.action === 'merge_main') return 'bbx_merge_main';
+    if (event.action === 'land_batch') return 'bbx_land_batch';
+    if (delegateActionRe.test(event.action)) return 'bbx_delegate';
+  }
   if (kind === 'ledger_occ_op' && gateFailure(event)) return 'bbx_review';
   const command = role(event);
   if (kind === 'ledger_turn' && event.provider === 'codex' && ['exec', 'consult', 'review'].includes(command)) {
@@ -730,6 +735,28 @@ function corroborateReceipt(p, original, row, run, instances, leasesById, delega
       if (reviewBranch(p.call_branch) !== expectedBranch) return null;
     }
     const targetRow = event.action === 'delegate_open' || event.action === 'delegate_takeover' ? d.parent : d.child;
+    return { ok: true, row: targetRow, run };
+  }
+  if (p.tool_name === 'bbx_merge_branch' || p.tool_name === 'bbx_merge_main') {
+    if (original.kind !== 'ledger_occ_op' || event.component !== 'worktree_occ' ||
+        event.action !== p.tool_name.slice(4) || (event.exit_code ?? 0) !== 0) {
+      return null;
+    }
+    const targetBranch = p.target_ref ?? p.call_branch ?? event.branch;
+    const targetSha = p.verified_sha ?? event.verified_sha;
+    const targetRow = row ?? (targetBranch && targetSha
+      ? only([...instances.values()].filter(r => r.merge && r.merge.verified_sha === targetSha &&
+          short(r.target_ref) === reviewBranch(targetBranch)))
+      : null);
+    if (!targetRow?.merge) return null;
+    if (p.instance_id && targetRow.instance_id !== p.instance_id) return null;
+    if (targetSha && targetRow.merge.verified_sha && targetRow.merge.verified_sha !== targetSha) return null;
+    if (targetBranch && short(targetRow.target_ref) !== reviewBranch(targetBranch)) return null;
+    if (p.tool_name === 'bbx_merge_main'
+      ? (targetRow.merge.dest_ref && short(targetRow.merge.dest_ref) !== 'main')
+      : (targetRow.merge.dest_ref && short(targetRow.merge.dest_ref) === 'main')) {
+      return null;
+    }
     return { ok: true, row: targetRow, run };
   }
   if ((p.instance_id && !row) || (p.run_id && (!run || (row && run.instance_id !== row.instance_id)))) return null;
@@ -907,13 +934,26 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
       row = waitTarget.row;
       run = waitTarget.run;
     }
+    if (transcript && !row && (p.tool_name === 'bbx_merge_branch' || p.tool_name === 'bbx_merge_main') &&
+        !p.instance_id && (p.target_ref || p.call_branch) && p.verified_sha) {
+      row = only(rows.filter(r => r.merge && r.merge.verified_sha === p.verified_sha &&
+        short(r.target_ref) === reviewBranch(p.target_ref ?? p.call_branch)));
+    }
     const eventMatch = pointer && tool != null && tool === p.tool_name;
     const opening = p.tool_name === 'bbx_branch' && !!p.instance_id && p.instance_id === row?.instance_id &&
       (p.exit_code == null || p.exit_code === 0) && (!p.branch || reviewBranch(p.branch) === short(row.target_ref)) &&
       (!p.target_ref || short(p.target_ref) === short(row.target_ref));
     if (transcript && p.tool_name === 'bbx_branch' && !opening) continue;
-    const merging = p.tool_name === 'bbx_merge_branch' && !!p.instance_id && p.instance_id === row?.instance_id &&
-      Boolean(row?.merge) && (p.exit_code == null || p.exit_code === 0);
+    const isMergeTool = p.tool_name === 'bbx_merge_branch' || p.tool_name === 'bbx_merge_main';
+    const merging = isMergeTool && !!row?.merge &&
+      (!p.instance_id || p.instance_id === row.instance_id) &&
+      (!p.verified_sha || !row.merge.verified_sha || row.merge.verified_sha === p.verified_sha) &&
+      (!p.call_branch || reviewBranch(p.call_branch) === short(row.target_ref)) &&
+      (p.tool_name === 'bbx_merge_main'
+        ? (!row.merge.dest_ref || short(row.merge.dest_ref) === 'main')
+        : (!row.merge.dest_ref || short(row.merge.dest_ref) !== 'main')) &&
+      (p.exit_code == null || p.exit_code === 0);
+    if (transcript && isMergeTool && !merging) continue;
     const hook = p.action === 'post_tool_bbx';
     const verified = !!row || !!receipt || !!eventMatch || (f.kind === 'ledger_hook' && hook);
     if (transcript && verified && (p.multi_call || p.preflight_event_id)) {
@@ -1039,10 +1079,15 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     const sameTree = targets.size === 1 ? [...targets][0] : null;
     const treeRoot = sameTree?.startsWith('tree:') ? instances.get(sameTree.slice(5)) : null;
     const uniqueRow = only([...new Set(near.map(c => c.row))]);
+    const directMergeOwner = direct.length > 0 && direct.every(c => c.merging && c.verified && c.row &&
+      time(c.row.created_at) <= time(ts));
     const nearValid = near.every(c => c.verified && c.row &&
-      (active(c.row, ts) || (treeRoot && active(treeRoot, ts) && active(c.row, c.ts))));
+      (active(c.row, ts) || (directMergeOwner && direct.includes(c)) ||
+       (treeRoot && (active(treeRoot, ts) || directMergeOwner) && (active(c.row, c.ts) || c.merging))));
     const owner = boundary || ambiguousStep ? null : lead && active(lead, ts) ? lead : (!lead && sameTree && nearValid
-      ? (uniqueRow && active(uniqueRow, ts) ? uniqueRow : (treeRoot && active(treeRoot, ts) ? treeRoot : null))
+      ? (uniqueRow && (active(uniqueRow, ts) || directMergeOwner)
+        ? uniqueRow
+        : (treeRoot && (active(treeRoot, ts) || directMergeOwner) ? treeRoot : null))
       : null);
     // Transcript metadata supplies model identity only. Usage belongs to the ledger.
     const metaRow = only(metadata.get(key(id, p.step_index)));

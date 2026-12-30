@@ -87,7 +87,7 @@ const ObserverBranch = record({
   reviews: sequence(ObserverReviewRecord),
   merged_children: sequence(branch),
   merged_at: nullable(timestamp),
-  agy_lead_session_id: nullable(identifier),
+  agy_lead_session_id: nullable(agyDetailId),
   phases: sequence(ObserverPhase),
   instance_ref: nullable(identifier),
 }, ["branch", "base_ref", "child_wt", "coordinator"]);
