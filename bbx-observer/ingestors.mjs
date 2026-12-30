@@ -7,7 +7,7 @@ import { ByteBudgetLru, JsonlTailCursor, decode, names, roots, withFile } from '
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const check = valid => { if (!valid) throw new QueryError('INVALID_RECORD'); };
 const dayMs = 86400000;
-const turnActions = new Set(['turn_complete', 'turn_failed', 'tier_retry']);
+const turnActions = new Set(['turn_complete', 'turn_failed', 'tier_retry', 'budget_rejected']);
 const rejected = new Set(['SESSION_BUSY', 'POOL_BINDING_MISMATCH', 'BUDGET_REJECTED',
   'POOL_UNAVAILABLE', 'PROXY_PREFLIGHT_FAIL']);
 
@@ -42,7 +42,13 @@ function ledgerFact(event, source, ordinal) {
       action === 'verify_failed' && diagnostic === 'GIT_FENCE_DENY' ? 'GIT_FENCE_DENY' :
       action === 'turn_failed' && diagnostic === 'turn_loop_breaker' ? 'TURN_LOOP_BREAKER' : event.anomaly_type ?? null,
   };
-  if (typeof diagnostic === 'string' && rejected.has(diagnostic.toUpperCase())) payload.reason = diagnostic;
+  if (action === 'budget_rejected') {
+    payload.reason = typeof diagnostic === 'string' && rejected.has(diagnostic.toUpperCase())
+      ? diagnostic : 'budget_rejected';
+  } else if (typeof diagnostic === 'string' && rejected.has(diagnostic.toUpperCase())) {
+    payload.reason = diagnostic;
+  }
+  if (Array.isArray(event.started_attempt_ids)) payload.started_attempt_ids = event.started_attempt_ids;
   if (event.turn_started != null) payload.turn_started = event.turn_started;
   if (event.start_unknown != null) payload.start_unknown = event.start_unknown;
   if (provider === 'agy' && component !== 'codex_hook') {

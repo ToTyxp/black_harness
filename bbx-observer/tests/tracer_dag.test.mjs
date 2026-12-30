@@ -1068,3 +1068,112 @@ test('confirmed-stopped synchronous worker remains cancelled across start, inter
     rounds: [recastRow, { round_id: 'r2', generation: 2, dispatch_kind: 'edits', ok: true, state: 'finished' }] },
   'cancelled', [], false);
 });
+
+test('pre-start vs post-start budget_rejected worker turns separate start proof, billing and body authorization', async t => {
+  const { repo, root, journal, save, branch, ts: now } = fixture(t);
+  save(join(root, 'instances/ui.json'), branch);
+  save(join(root, 'runs/budget.json'), {
+    run_id: 'budget', instance_id: branch.instance_id, target_ref: branch.target_ref,
+    slices: {
+      pre: { rounds: [{ round_id: 'r1', state: 'failed', ok: false, reason: 'budget_rejected',
+        budget: { attempt_id: 'pre-att' }, attempt_states: { 'pre-att': 'unused' },
+        turn: { ok: false, reason: 'budget_rejected', started_attempt_ids: [],
+          session_id: 'unauth-pre', turn_id: 'unauth-turn-pre', metrics: { started_attempt_ids: [] } } }] },
+      post: { rounds: [{ round_id: 'r1', state: 'failed', ok: false, reason: 'budget_rejected',
+        budget: { attempt_id: 'post-att' }, attempt_states: { 'post-att': 'started' },
+        turn: { ok: false, reason: 'budget_rejected', started_attempt_ids: ['post-att'],
+          session_id: 'unauth-post', turn_id: 'unauth-turn-post',
+          metrics: { started_attempt_ids: ['post-att'], input_tokens: 48, cached_input_tokens: 12,
+            output_tokens: 9, reasoning_tokens: 4, duration_ms: 150 } } }] },
+    },
+  });
+  save(journal, [
+    { event_id: 'evt-pre', ts: now, component: 'codex_runner', provider: 'codex',
+      correlation_id: 'pre-att', action: 'budget_rejected', exit_code: 1,
+      is_anomaly: true, anomaly_type: 'BUDGET_REJECTED',
+      local_only: { repo, workspace: repo, raw_diag: 'effort exceeds ceiling' },
+      metrics: { policy_id: 'guard:rpc_roles.worker.readonly', started_attempt_ids: [],
+        session_id: 'unauth-pre', turn_id: 'unauth-turn-pre' } },
+    { event_id: 'evt-post', ts: now, component: 'codex_runner', provider: 'codex',
+      correlation_id: 'post-att', action: 'budget_rejected', exit_code: 1,
+      is_anomaly: true, anomaly_type: 'BUDGET_REJECTED', duration_ms: 150,
+      local_only: { repo, workspace: repo, raw_diag: 'thread model drifted after start' },
+      metrics: { policy_id: 'guard:rpc_roles.worker.readonly', started_attempt_ids: ['post-att'],
+        session_id: 'unauth-post', turn_id: 'unauth-turn-post',
+        input_tokens: 48, cached_input_tokens: 12, output_tokens: 9, reasoning_tokens: 4 } },
+  ].map(r => JSON.stringify(r)).join('\n'));
+  const occ = await ingestOcc({ primary: repo, root });
+  const ledger = await ingestLedger(Date.parse(now), 1);
+  assert.equal(ledger.rawCounts.ledger_turns, 2);
+  const makeReplay = facts => {
+    const linked = correlateFacts({ repo, facts });
+    const counts = { ...occ.rawCounts, ledger_events: facts.filter(f => f.kind.startsWith('ledger_')).length,
+      ledger_turns: facts.filter(f => f.kind === 'ledger_turn').length, agy_steps: 0, hooks: 0, occ_ops: 0 };
+    return { facts, linked, snapshot: { traces: reduceTraceGraphs(linked), raw_counts: counts,
+      accounted_counts: counts, orphan_facts: linked.orphan_facts } };
+  };
+  const replay = makeReplay([...occ.facts, ...ledger.facts]);
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+  // Pre-start rejection has no worker_infer air node and no body grant; post-start bills 48/9/4 without body grant
+  const tree = replay.snapshot.traces.find(g => g.trace_id === `tree:${branch.instance_id}`);
+  assert.equal(tree.nodes.some(n => n.id === 'worker_infer:budget:pre:r1'), false);
+  const postInfer = tree.nodes.find(n => n.id === 'worker_infer:budget:post:r1');
+  assert.ok(postInfer);
+  assert.equal(postInfer.llm_metrics.input_tokens, 48);
+  assert.equal(postInfer.llm_metrics.output_tokens, 9);
+  assert.equal(postInfer.llm_metrics.reasoning_tokens, 4);
+  assert.equal(tree.bill.llm.input_tokens, 48);
+  assert.equal(replay.linked.grants.codex.size, 0);
+  // Independent CLI audit catches missing post-start budget_rejected charge
+  const dropped = structuredClone(replay.snapshot);
+  const tamperedTree = dropped.traces.find(g => g.trace_id === `tree:${branch.instance_id}`);
+  tamperedTree.nodes = tamperedTree.nodes.filter(n => n.id !== 'worker_infer:budget:post:r1');
+  tamperedTree.edges = tamperedTree.edges.filter(e => e.from !== 'worker_infer:budget:post:r1' && e.to !== 'worker_infer:budget:post:r1');
+  tamperedTree.bill.llm.input_tokens = null;
+  tamperedTree.bill.llm.cached_input_tokens = null;
+  tamperedTree.bill.llm.output_tokens = null;
+  tamperedTree.bill.llm.reasoning_tokens = null;
+  assert.throws(() => auditReplay({ ...replay, snapshot: dropped }), /MISSING_METERED_TURN/);
+  // OCC-only post-start budget_rejected (without ledger event) also bills round.turn.metrics
+  const occOnlyReplay = makeReplay(occ.facts);
+  assert.equal(auditReplay(occOnlyReplay).dual_bill_ok, true);
+  assert.equal(occOnlyReplay.snapshot.traces[0].bill.llm.input_tokens, 48);
+  assert.equal(occOnlyReplay.linked.grants.codex.size, 0);
+});
+
+test('interrupted tier-retry reservation with cleared lease turn_id recovers thread grant only for executed prior turns', () => {
+  const baseLease = {
+    instance_id: 'i', run_id: 'retry-int', slice_id: 'worker', lease_id: 'lease-r1', generation: 1,
+    pool_instance_id: 'pool-a', thread_id: 'thread-a', turn_id: null, attempt_id: 'att1',
+  };
+  const abortedRow = {
+    round_id: 'r1', lease_id: 'lease-r1', generation: 1, state: 'started',
+    started_at: ts(1), ended_at: ts(3), budget: { attempt_id: 'att1' },
+    attempt_states: { att1: 'started', 'att1:2': 'unused' },
+    prior_turn_ids: { att1: 'executed-turn-1', 'att1:2': 'unused-turn-2' },
+  };
+  for (const state of ['UNKNOWN', 'ABORTED']) {
+    const linked = link([instance(), run('retry-int', {
+      worker: { generation: 1, lease: { ...baseLease, state }, rounds: [abortedRow] },
+    })]);
+    const [worker] = linked.runs.get('retry-int').rounds;
+    assert.equal(worker.infer, true);
+    assert.deepEqual(worker.subturns.map(s => [s.context_index, s.session_id, s.turn_id]),
+      [[0, 'thread-a', 'executed-turn-1']]);
+    assert.deepEqual(linked.grants.codex.get('thread-a')?.allowedTurnIds, new Set(['executed-turn-1']));
+  }
+  // Mismatched run, slice, lease, generation, pool or attempt identity revokes historical thread recovery
+  for (const bad of [
+    { run_id: 'other-run' },
+    { slice_id: 'other-slice' },
+    { lease_id: 'other-lease' },
+    { generation: 2 },
+    { pool_instance_id: null },
+    { attempt_id: 'foreign-attempt' },
+  ]) {
+    const denied = link([instance(), run('retry-int', {
+      worker: { generation: 1, lease: { ...baseLease, state: 'ABORTED', ...bad }, rounds: [abortedRow] },
+    })]);
+    assert.equal(denied.grants.codex.size, 0);
+  }
+});

@@ -9,7 +9,7 @@ import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, isOid, names, p
 import { ingestLedger, ingestOcc } from './ingestors.mjs';
 import { correlateFacts } from './correlator.mjs';
 import { joinVerification, reduceTraceGraphs } from './reducer.mjs';
-import { createTraceCaches, headerAt, indexCodexRollouts, ingestAgySteps, reviewDetail,
+import { createTraceCaches, headerAt, indexCodexRolloutFiles, ingestAgySteps, reviewDetail,
   sliceAgyTrajectory, sliceCodexTrajectory } from './traces.mjs';
 
 export { publicError } from './projection.mjs';
@@ -182,14 +182,16 @@ async function agySources(input, rollouts, paths, cache, corrupt) {
   if (!headers.length) return [];
   // Authenticate the lock, generation and lifetime before scanning beyond the header.
   const preliminary = correlateFacts({ ...input,
-    facts: [...input.facts.filter(f => f.kind !== 'ledger_agy_step'), ...rollouts, ...headers] });
+    facts: [...input.facts, ...rollouts, ...headers] });
   const localIds = localReceiptIds(preliminary, input.facts, paths);
   const result = [];
   for (const header of headers) {
     const { conv_id, lock } = header.payload;
     const owner = owners.get(conv_id);
     const anchoredHint = header.payload.kind === 'coordinator' && owner?.anchored === true;
-    if (!anchoredHint && !preliminary.grants.agy.has(conv_id)) continue;
+    const meteredLocal = header.payload.kind === 'coordinator' &&
+      [...(owner?.stepRepos.values() ?? [])].includes(input.repo);
+    if (!anchoredHint && !meteredLocal && !preliminary.grants.agy.has(conv_id)) continue;
     const repo = lock?.repo ?? input.repo;
     const stepRepos = new Map();
     for (const [index, path] of owner?.stepRepos ?? []) stepRepos.set(index, path === input.repo ? repo : path);
@@ -266,7 +268,7 @@ async function build(repo, now, options = {}) {
   mark('occ');
   const input = { repo: checkout.primary, checkoutPaths: [...paths], facts: [...occ.facts.map(liveFact), ...ledger.facts] };
   occ.leases = occ.leases.map(lease => projectedLease(lease));
-  const rollouts = await indexCodexRollouts(cache);
+  const { facts: rollouts, files: rolloutFiles } = await indexCodexRolloutFiles(cache);
   mark('rollouts');
   const agy = await agySources(input, rollouts, paths, cache, corrupt);
   mark('agy');
@@ -285,7 +287,7 @@ async function build(repo, now, options = {}) {
     orphan_facts: linked.orphan_facts, corrupt, timing_ms };
   mark('reduce');
   timing_ms.total = last - start;
-  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy, checkout, rollouts };
+  return { snapshot, linked, occ, local, checkouts, workspaces, cache, agy, checkout, rollouts, rolloutFiles };
 }
 
 // Keep source evidence local to the verifier. It is never part of the HTTP snapshot.
@@ -301,7 +303,7 @@ export async function readTraceSnapshot(repo, now = Date.now(), options = {}) {
 function indexTurns(events) {
   const byId = new Map(), byAttempt = new Map();
   for (const event of events) {
-    if (event.action === 'turn_complete' || event.action === 'turn_failed') {
+    if (['turn_complete', 'turn_failed', 'budget_rejected'].includes(event.action)) {
       byId.set(event.event_id, event);
       if (event.preflight_event_id) byId.set(event.preflight_event_id, event);
       if (event.correlation_id) byAttempt.set(event.correlation_id, event);
@@ -681,7 +683,7 @@ function detailReadPins(pins) {
   return Object.fromEntries(result);
 }
 
-async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
+async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, requested) {
   const run = linked.runs.get(run_id);
   if (!run || run.corrupt || !Object.hasOwn(run.slices, slice_id)) throw invalid();
   const item = run.slices[slice_id];
@@ -697,15 +699,68 @@ async function sliceDetail({ linked, cache }, run_id, slice_id, requested) {
   const deliverables = detailDeliverables(row?.deliverables ?? row?.turn?.deliverables ?? []);
   const read_pins = detailReadPins(part?.read_pins ?? []);
   const dynamic_read_pins = detailReadPins(row?.dynamic_read_pins ?? {});
-  const reads = [];
-  for (const { session_id, turn_id } of part?.subturns ?? []) {
+  const currentTurns = new Set(), inheritedParts = [];
+  const wantedBySession = new Map();
+  const enqueue = (session_id, turn_id) => {
     const grant = linked.grants.codex.get(session_id);
-    if (!grant?.allowedTurnIds.has(turn_id)) continue;
+    if (!grant?.allowedTurnIds.has(turn_id)) return false;
+    if (!wantedBySession.has(session_id)) wantedBySession.set(session_id, new Set());
+    wantedBySession.get(session_id).add(turn_id);
+    return true;
+  };
+  for (const { session_id, turn_id } of part?.subturns ?? []) {
+    if (enqueue(session_id, turn_id)) currentTurns.add(`${session_id}:${turn_id}`);
+  }
+  if (Object.keys(dynamic_read_pins).length > 0) {
+    const priorParts = run.rounds.filter(p => p.slice_id === slice_id && p.round < round)
+      .sort((a, b) => b.round - a.round);
+    for (const priorPart of priorParts) {
+      const priorDyn = priorPart.row?.dynamic_read_pins;
+      if (!priorDyn || typeof priorDyn !== 'object' || Array.isArray(priorDyn)) continue;
+      const sharedPaths = Object.keys(dynamic_read_pins).filter(path => priorDyn[path] === dynamic_read_pins[path]);
+      if (!sharedPaths.length) continue;
+      const turns = [];
+      for (const { session_id, turn_id } of priorPart.subturns ?? []) {
+        if (enqueue(session_id, turn_id)) turns.push(`${session_id}:${turn_id}`);
+      }
+      if (turns.length) inheritedParts.push({ turns: new Set(turns), sharedPaths: new Set(sharedPaths) });
+    }
+  }
+  const readsByTurn = new Map();
+  for (const [session_id, allowedTurnIds] of wantedBySession) {
     try {
-      const trajectory = await sliceCodexTrajectory(session_id, turn_id, grant, cache);
-      for (const range of trajectory.reads) if (Object.hasOwn(dynamic_read_pins, range.path)) reads.push(range);
+      const trajectory = await sliceCodexTrajectory(session_id, null, { allowedTurnIds }, cache, rolloutFiles);
+      for (const step of trajectory.steps) {
+        if (step.kind === 'task_complete' && Array.isArray(step.reads) && step.reads.length) {
+          const id = `${session_id}:${step.turn_id}`;
+          if (!readsByTurn.has(id)) readsByTurn.set(id, []);
+          readsByTurn.get(id).push(...step.reads);
+        }
+      }
     } catch (error) {
       if (!['TRACE_UNAVAILABLE', 'ENOENT'].includes(error.code)) throw error;
+    }
+  }
+  const reads = [], coveredPaths = new Set();
+  for (const id of currentTurns) {
+    for (const range of readsByTurn.get(id) ?? []) {
+      if (Object.hasOwn(dynamic_read_pins, range.path)) {
+        reads.push(range);
+        coveredPaths.add(range.path);
+      }
+    }
+  }
+  for (const { turns, sharedPaths } of inheritedParts) {
+    const missing = [...sharedPaths].filter(path => !coveredPaths.has(path));
+    if (!missing.length) continue;
+    const missingSet = new Set(missing);
+    for (const id of turns) {
+      for (const range of readsByTurn.get(id) ?? []) {
+        if (missingSet.has(range.path)) {
+          reads.push(range);
+          coveredPaths.add(range.path);
+        }
+      }
     }
   }
   const detail = { run_id, slice_id, round, intent, summary, assumptions, deliverables, read_pins, dynamic_read_pins,
@@ -739,7 +794,7 @@ export async function readDetail(repo, key) {
   if (kind === 'codex') {
     const grant = linked.grants.codex.get(id);
     if (!grant) throw invalid();
-    return sliceCodexTrajectory(id, second, grant, cache);
+    return sliceCodexTrajectory(id, second, grant, cache, state.rolloutFiles);
   }
   const grant = linked.grants.agy.get(id);
   if (!grant) throw invalid();

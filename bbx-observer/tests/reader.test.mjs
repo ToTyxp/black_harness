@@ -1158,10 +1158,12 @@ test('in-flight transcript prelude is provisional and only closed steps authoriz
   assert.equal((await readStatus(repo)).branches[0].agy_lead_session_id, undefined);
   await fs.appendFile(path, '\n');
   assert.equal((await readStatus(repo)).branches[0].agy_lead_session_id, 'lead');
-  const response = JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'last' });
-  await fs.appendFile(path, response + '\n' + row('unfinished'));
+  const oversized = JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'x'.repeat(1024 * 1024) });
+  const response = JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'last' });
+  await fs.appendFile(path, oversized + '\n' + response + '\n' + row('unfinished'));
   const detail = await readDetail(repo, 'agy:lead');
-  assert.deepEqual(detail.steps.map(s => s.summary), ['prepare', '队长会话绑定', 'last']);
+  assert.equal(detail.truncated, true);
+  assert.deepEqual(detail.steps.map(s => s.summary), ['prepare', '队长会话绑定', '中间记录已省略', 'last']);
   save(path, row('prepare') + '\n' + JSON.stringify({ type: 'PLANNER_RESPONSE' }) + '\n' + lock);
   await assert.rejects(readDetail(repo, 'agy:lead'), /INVALID_DETAIL/);
 });
@@ -1537,4 +1539,96 @@ test('rollout lookup reuses verified paths but reads fresh content and invalidat
   rollout({ ...f, ts: next }, 'thread', [['t1', 'relocated']]);
   assert.match(await load(), /relocated/);
   assert.ok(scans() > initial);
+});
+
+test('long AGY details keep head and tail steps with elision marker, report goalSummary clipping, and attribute pointerless coordinator gate failures', async t => {
+  const f = fixture(t);
+  const { repo, root, dir, save, journal, branch, ts } = f;
+  // 1. Single shortened message (< 1 MiB, > 4096 chars) reports truncated = true
+  const shortLeadPath = join(dir, '.gemini/antigravity/brain/lead-clip/.system_generated/logs/transcript.jsonl');
+  const lock = `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo="${repo}"]`;
+  save(shortLeadPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: lock },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'y'.repeat(5000) },
+  ]));
+  const clippedDetail = await readDetail(repo, 'agy:lead-clip');
+  assert.equal(clippedDetail.truncated, true);
+  assert.equal(clippedDetail.steps.length, 2);
+  assert.ok(clippedDetail.steps[1].summary.endsWith('…'));
+
+  // 2. Multi-step long session (> 1 MiB total) keeps head, elision marker, and latest tail steps
+  const longLeadPath = join(dir, '.gemini/antigravity/brain/lead-long/.system_generated/logs/transcript.jsonl');
+  const rows = [{ type: 'USER_INPUT', created_at: ts, content: lock }];
+  const pad = 'z'.repeat(2000);
+  for (let i = 1; i <= 620; i++) {
+    rows.push({ type: 'PLANNER_RESPONSE', created_at: ts, step_index: i, content: `step-${i}-${pad}` });
+  }
+  save(longLeadPath, jsonl(rows));
+  const longDetail = await readDetail(repo, 'agy:lead-long');
+  assert.equal(longDetail.truncated, true);
+  assert.equal(longDetail.steps[0].summary, '队长会话绑定');
+  assert.ok(longDetail.steps[1].summary.startsWith('step-1-'));
+  assert.ok(longDetail.steps.some(s => s.kind === 'elided' && s.summary === '中间记录已省略'));
+  assert.ok(longDetail.steps.at(-1).summary.startsWith('step-620-'));
+
+  // 3. Pointerless coordinator gate-failed review (only verify_failed + agy_response, no post_tool_bbx)
+  //    attributes to confirmed delivery tree and exposes verified tool summary without leaking prose
+  const coordId = 'coord-no-ptr';
+  const coordPath = join(dir, '.gemini/antigravity/brain', coordId, '.system_generated/logs/transcript.jsonl');
+  const gateFailReceipt = JSON.stringify({
+    repo_head_sha: 'a'.repeat(40), instance_id: branch.instance_id, ok: false,
+    exit_code: 124, reason: 'REVIEW_GATE_FAILED', preflight_event_id: 'evt_coord_gate_fail',
+  });
+  save(coordPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'PRIVATE_COORD_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'PRIVATE_COORD_THOUGHT',
+      tool_calls: [{ id: 'rev1', name: 'call_mcp_tool', arguments: JSON.stringify({
+        ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_review',
+        Arguments: JSON.stringify({ repo, branch: 'feat/ui' }) }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'rev1', status: 'ERROR', error: gateFailReceipt,
+      content: gateFailReceipt.slice(0, 32) + '\n<truncated>', truncated_fields: ['content'] },
+  ]));
+  save(journal, jsonl([
+    { event_id: 'evt_coord_gate_fail', ts, component: 'bbx_cli', action: 'verify_failed',
+      exit_code: 124, is_anomaly: true, anomaly_type: 'VERIFY_CMD_FAILED',
+      local_only: { repo, workspace: repo, raw_diag: 'REVIEW_GATE_FAILED' },
+      metrics: { instance_id: branch.instance_id, gate_reason: 'VERIFY_TIMEOUT' } },
+    agyResponse(repo, coordId, 1, ts, 33),
+  ]));
+  const snapshot = await readTraceSnapshot(repo);
+  const treeGraph = snapshot.traces.find(g => g.trace_id === `tree:${branch.instance_id}`);
+  assert.ok(treeGraph);
+  assert.equal(treeGraph.bill.llm.input_tokens, 33);
+  assert.ok(treeGraph.nodes.some(n => n.kind === 'plan' && n.session_id === coordId));
+  const coordDetail = await readDetail(repo, `agy:${coordId}`);
+  assert.equal(coordDetail.truncated, false);
+  assert.ok(coordDetail.steps.length >= 1);
+
+  // 4. Inherited dynamic_read_pins across reverify round recover prior authorized read ranges
+  rollout(f, 'worker-dyn', [
+    ['t-r1', JSON.stringify({ state: 'need_context', reads: [{ path: 'src/lib.js', start_line: 10, end_line: 25 }] })],
+    ['t-r1-end', 'completed'],
+  ]);
+  save(join(root, 'runs/dyn-inherit.json'), {
+    run_id: 'dyn-inherit', instance_id: branch.instance_id, planned_slices: ['s'],
+    slices: {
+      s: {
+        generation: 2,
+        rounds: [
+          { round_id: 'r1', generation: 1, state: 'finished', ok: false, pinned_oid: 'c'.repeat(40),
+            dynamic_read_pins: { 'src/lib.js': 'b'.repeat(40) },
+            attempt_states: { a1: 'started' }, context_attempt_states: { 'a1:ctx1': 'started' },
+            prior_turn_ids: { a1: 't-r1' },
+            turn: { session_id: 'worker-dyn', turn_id: 't-r1-end', exit_code: 0 },
+            verify: { ok: false, reason: 'VERIFY_NONZERO_EXIT' } },
+          { round_id: 'r2', generation: 2, dispatch_kind: 'reverify', state: 'finished', ok: true,
+            pinned_oid: 'c'.repeat(40), dynamic_read_pins: { 'src/lib.js': 'b'.repeat(40) },
+            verify: { ok: true, setup_ms: 5, exec_ms: 12, postcheck_ms: 2 } },
+        ],
+      },
+    },
+  });
+  const inheritedSlice = await readDetail(repo, 'slice:dyn-inherit/s/2');
+  assert.deepEqual(inheritedSlice.reads, [{ path: 'src/lib.js', start_line: 10, end_line: 25 }]);
+  assert.equal(inheritedSlice.ranges_unavailable, false);
 });

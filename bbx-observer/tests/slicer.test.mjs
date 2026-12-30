@@ -724,3 +724,127 @@ test('review detail validates both roots, pending links and verdict identity', a
     await assert.rejects(reviewDetail('i', { ...review, out_path: join(dir, 'r1.json') }), /INVALID_DETAIL/);
   }
 });
+
+test('real successful bbx_review receipt with empty reason and MCP error receipt both keep delivery-tree billing and summaries', async t => {
+  const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const sha = 'd'.repeat(40);
+  const path = join(dir, '.gemini/antigravity/brain/rev-ok/.system_generated/logs/transcript.jsonl');
+  const reviewCall = (step_index, id) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: at(step_index),
+    content: 'private review prose', tool_calls: [{ id, name: 'call_mcp_tool', arguments: JSON.stringify({
+      ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_review', Arguments: JSON.stringify({ repo, branch: 'feat/ui' }) }) }] });
+  const gateErrorPayload = JSON.stringify({
+    repo_head_sha: sha, instance_id: 'i', ok: false, preflight_gate_ms: 1200,
+    exit_code: 124, reason: 'REVIEW_GATE_FAILED', preflight_event_id: 'evt_gate_1',
+  });
+  const okPayload = JSON.stringify({
+    repo_head_sha: sha, instance_id: 'i', ok: true, exit_code: 0, session_id: 'rev-sess-1',
+    review_llm_ms: 8500, summary: 'private review summary', reason: '', detail: '',
+    preflight_event_id: 'evt_rev_1', round: 1, contract_version: 1, reviewed_sha: sha,
+    verdict: 'ISSUES_FOUND', intent_aligned: false, gate_only_refresh: false,
+  });
+  save(path, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'run review' },
+    reviewCall(1, 'c1'),
+    { type: 'GENERIC', tool_call_id: 'c1', status: 'ERROR', error: gateErrorPayload,
+      content: gateErrorPayload.slice(0, 40) + '\n<truncated 120 bytes>\n', truncated_fields: ['content'] },
+    reviewCall(2, 'c2'),
+    { type: 'GENERIC', tool_call_id: 'c2', content: okPayload },
+  ]));
+  const agyFacts = await ingestAgySteps('rev-ok', {
+    repo, singleRepo: false, stepRepos: new Map([[1, repo], [2, repo]]),
+    receipts: new Map([['evt_gate_1', true], ['evt_rev_1', true]]),
+  }, caches);
+  assert.equal(agyFacts[0].payload.boundary_steps, undefined);
+  assert.equal(agyFacts.length, 3);
+  const facts = [
+    ...agyFacts,
+    { kind: 'occ_instance', source: 'occ', fact_id: 'inst-i', repo, ts, payload: {
+      instance_id: 'i', contract_version: 1, created_at: ts, target_ref: 'refs/heads/feat/ui',
+      reviews: [{ round: 1, contract_version: 1, reviewed_sha: sha, verdict: 'ISSUES_FOUND',
+        intent_aligned: false, gate_only_refresh: false, review_mode: 'trunk_final',
+        started_at: at(1), ended_at: at(3) }] } },
+    { kind: 'ledger_occ_op', source: 'ledger', fact_id: 'op-gate', repo, ts: at(1), payload: {
+      event_id: 'evt_gate_1', action: 'review_gate_failed', component: 'bbx_cli', instance_id: 'i', exit_code: 124 } },
+    { kind: 'ledger_turn', source: 'ledger', fact_id: 'turn-rev', repo, ts: at(2), payload: {
+      event_id: 'evt_rev_1', preflight_event_id: 'evt_rev_1', provider: 'codex', action: 'turn_complete',
+      turn_started: true, session_id: 'rev-sess-1', turn_id: 'rev-turn-1', instance_id: 'i', branch: 'feat/ui',
+      metrics: { policy_id: 'guard:rpc_roles.review.cow', input_tokens: 40, output_tokens: 10, reasoning_tokens: 5 } } },
+    { kind: 'ledger_agy_step', source: 'ledger', fact_id: 's1', repo, ts: at(1), payload: {
+      event_id: 'e1', provider: 'agy', action: 'agy_response', conv_id: 'rev-ok', step_index: 1, step_ts: at(1),
+      metrics: { input_tokens: 15 } } },
+    { kind: 'ledger_agy_step', source: 'ledger', fact_id: 's2', repo, ts: at(2), payload: {
+      event_id: 'e2', provider: 'agy', action: 'agy_response', conv_id: 'rev-ok', step_index: 2, step_ts: at(2),
+      metrics: { input_tokens: 25 } } },
+  ];
+  const linked = correlateFacts({ repo, facts });
+  assert.deepEqual(linked.steps.map(s => [s.step_index, s.trace_id]), [[1, 'tree:i'], [2, 'tree:i']]);
+  const grant = linked.grants.agy.get('rev-ok');
+  assert.deepEqual(grant.allowedSteps, new Set([1, 2]));
+  const detail = await sliceAgyTrajectory('rev-ok', grant, caches);
+  assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_review'], [2, 'bbx_review']]);
+  assert.doesNotMatch(JSON.stringify(detail), /private review/);
+});
+
+test('multi-dispatch from one parent turn to one child thread links all child turns without inflating parent bill', async t => {
+  const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
+  const parentPath = rollout(dir, 'p-multi'), childPath = rollout(dir, 'c-multi');
+  save(parentPath, jsonl([
+    meta('p-multi'),
+    msg('task_started', 'pt1', { started_at_ms: 1000 }),
+    msg('token_usage_record', 'pt1', { response_id: 'pr1', usage: { input_tokens: 80, output_tokens: 20, reasoning_output_tokens: 10 } }),
+    msg('item_completed', 'pt1', { item: { type: 'collabAgentToolCall', tool: 'spawnAgent', receiver_thread_ids: ['c-multi'] } }),
+  ]));
+  save(childPath, jsonl([
+    meta('c-multi', { parent_thread_id: 'p-multi', depth: 1, agent_role: 'explorer' }),
+    { ...msg('task_started', 'ct1', { turn_attribution: { parent_turn_id: 'pt1', root_turn_id: 'pt1' } }), timestamp: '2026-01-01T00:00:01.000Z' },
+    msg('token_usage_record', 'ct1', { usage: { input_tokens: 30, output_tokens: 7, reasoning_output_tokens: 3 } }),
+    { ...msg('task_complete', 'ct1', { last_agent_message: 'first child turn' }), timestamp: '2026-01-01T00:00:02.000Z' },
+  ]));
+  // Before second round: ct1 is linked and authorized
+  const beforeCold = await indexCodexRollouts(caches);
+  assert.deepEqual(await indexCodexRollouts(caches), beforeCold);
+  const beforeSpan = beforeCold.find(f => f.kind === 'codex_turn_span' && f.payload.session_id === 'p-multi');
+  assert.deepEqual(beforeSpan.payload.child_turns.map(c => c.turn_id), ['ct1']);
+  const beforeLinked = correlateFacts({ repo, facts: beforeCold, live_turns: [{ repo, session_id: 'p-multi', turn_id: 'pt1' }] });
+  assert.deepEqual([...beforeLinked.grants.codex.get('c-multi').allowedTurnIds], ['ct1']);
+  // Append sendInput + second child turn ct2 on the same parent turn pt1
+  appendFileSync(parentPath, '\n' + jsonl([
+    msg('item_completed', 'pt1', { item: { type: 'collabAgentToolCall', tool: 'sendInput', receiver_thread_ids: ['c-multi'] } }),
+    msg('task_complete', 'pt1', { completed_at_ms: 5000 }),
+  ]) + '\n');
+  appendFileSync(childPath, '\n' + jsonl([
+    { ...msg('task_started', 'ct2', { turn_attribution: { parent_turn_id: 'pt1', root_turn_id: 'pt1' } }), timestamp: '2026-01-01T00:00:03.000Z' },
+    msg('token_usage_record', 'ct2', { usage: { input_tokens: 45, output_tokens: 9, reasoning_output_tokens: 4 } }),
+    { ...msg('task_complete', 'ct2', { last_agent_message: 'second child turn' }), timestamp: '2026-01-01T00:00:04.500Z' },
+  ]) + '\n');
+  const afterWarm = await indexCodexRollouts(caches);
+  const afterCold = await indexCodexRollouts();
+  assert.deepEqual(afterWarm, afterCold);
+  const afterSpan = afterWarm.find(f => f.kind === 'codex_turn_span' && f.payload.session_id === 'p-multi');
+  assert.deepEqual(afterSpan.payload.child_turns, [
+    { session_id: 'c-multi', turn_id: 'ct1', input_tokens: 30, output_tokens: 7, reasoning_tokens: 3, duration_ms: 1000 },
+    { session_id: 'c-multi', turn_id: 'ct2', input_tokens: 45, output_tokens: 9, reasoning_tokens: 4, duration_ms: 1500 },
+  ]);
+  const execFact = { kind: 'ledger_turn', source: 'ledger', fact_id: 'exec-pt1', repo, ts, payload: {
+    event_id: 'exec-pt1', provider: 'codex', action: 'turn_complete', turn_started: true,
+    session_id: 'p-multi', turn_id: 'pt1', duration_ms: 4000,
+    metrics: { policy_id: 'guard:rpc_roles.exec.readonly', input_tokens: 80, output_tokens: 20, reasoning_tokens: 10 } } };
+  const afterLinked = correlateFacts({ repo, facts: [...afterWarm, execFact] });
+  assert.deepEqual([...afterLinked.grants.codex.get('c-multi').allowedTurnIds], ['ct1', 'ct2']);
+  const { reduceTraceGraphs } = await import('../reducer.mjs');
+  const [graph] = reduceTraceGraphs(afterLinked);
+  // Parent DualBill.llm reflects only the root turn (80/20/10), never double-billing ct1/ct2
+  assert.equal(graph.bill.llm.input_tokens, 80);
+  assert.equal(graph.bill.llm.output_tokens, 20);
+  assert.equal(graph.bill.llm.reasoning_tokens, 10);
+  const execNode = graph.nodes.find(n => n.kind === 'exec_infer');
+  assert.deepEqual(execNode.llm_metrics.child_turns.map(c => [c.turn_id, c.input_tokens]), [['ct1', 30], ['ct2', 45]]);
+  // Extra unsolicited third child turn without a third parent call withholds ambiguous unkeyed turns
+  appendFileSync(childPath, jsonl([
+    { ...msg('task_started', 'ct3', { turn_attribution: { parent_turn_id: 'pt1', root_turn_id: 'pt1' } }), timestamp: '2026-01-01T00:00:05.000Z' },
+    { ...msg('task_complete', 'ct3'), timestamp: '2026-01-01T00:00:05.500Z' },
+  ]) + '\n');
+  const over = await indexCodexRollouts(caches);
+  assert.deepEqual(over.find(f => f.kind === 'codex_turn_span' && f.payload.session_id === 'p-multi').payload.child_turns, []);
+});

@@ -11,16 +11,22 @@ const gateFailure = p => p.action === 'review_gate_failed' ||
   (p.action === 'verify_failed' && [p.reason, p.anomaly_type].includes('REVIEW_GATE_FAILED'));
 const role = p => /^guard:rpc_roles\.(review|exec|consult|worker)(?:\.|$)/.exec(p.policy_id)?.[1];
 const retry = p => p.action === 'tier_retry' || p.reason === 'tier_retry';
-const rejected = p => [p.reason, p.anomaly_type, p.failure_class].some(value =>
+const rejected = p => p?.action === 'budget_rejected' || [p?.reason, p?.anomaly_type, p?.failure_class].some(value =>
   ['SESSION_BUSY', 'POOL_BINDING_MISMATCH', 'BUDGET_REJECTED', 'POOL_UNAVAILABLE', 'PROXY_PREFLIGHT_FAIL'].includes(String(value).toUpperCase()));
-const started = p => !retry(p) && p.turn_started !== false && !p.start_unknown && !rejected(p) &&
+const nonStart = p => p?.turn_started === false || p?.metrics?.turn_started === false ||
+  Boolean(p?.start_unknown || p?.metrics?.start_unknown);
+const hasUsage = p => ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens'].some(k =>
+  positiveCount(p?.[k]) || positiveCount(p?.metrics?.[k]));
+const hasStartedIds = p => [p?.started_attempt_ids, p?.metrics?.started_attempt_ids].some(ids =>
+  Array.isArray(ids) && ids.length > 0);
+const started = p => !retry(p) && !nonStart(p) && !rejected(p) &&
   (p.action === 'turn_complete' || (p.action === 'turn_failed' && p.turn_started === true));
-const echo = p => p.turn_started === false || (p.action === 'turn_failed' && rejected(p) &&
-  !['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'step_count'].some(k => positiveCount(p[k])));
+const echo = p => p.turn_started === false || (['turn_failed', 'budget_rejected'].includes(p.action) && rejected(p) &&
+  !hasStartedIds(p) && !hasUsage(p) && !positiveCount(p.step_count));
 
-// Usage proves expenditure, but does not authenticate a rollout locator.
-const metered = p => started(p) || (!retry(p) && p.action === 'turn_failed' &&
-  ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens'].some(k => positiveCount(p[k])));
+// Usage or confirmed post-start budget rejection proves expenditure, without authenticating a rollout locator.
+const metered = p => started(p) || (!retry(p) && ['turn_failed', 'budget_rejected'].includes(p.action) &&
+  !nonStart(p) && (hasUsage(p) || (p.action === 'budget_rejected' && hasStartedIds(p))));
 
 function append(index, id, row) {
   if (id == null || id === '') return;
@@ -202,19 +208,28 @@ function fixedPins(item, row, index, lease, recovery) {
   return ticket.read_pins;
 }
 
-function workerBinding(lease, round) {
-  if (!detailId(lease.thread_id) || !detailId(lease.turn_id) || !identifier(lease.pool_instance_id)) return false;
+function leaseThreadBinding(lease, round) {
+  if (!lease || !detailId(lease.thread_id) || !identifier(lease.pool_instance_id)) return false;
   const attempt = lease.attempt_id;
-  if (attempt && round.budget?.attempt_id && attempt !== round.budget.attempt_id &&
-      !Object.hasOwn(round.attempt_states ?? {}, attempt) &&
-      !Object.hasOwn(round.context_attempt_states ?? {}, attempt)) return false;
+  const prior = round.prior_turn_ids ?? round.turn?.prior_turn_ids;
+  const knownAttempts = new Set([
+    round.budget?.attempt_id,
+    ...Object.keys(round.attempt_states ?? {}),
+    ...Object.keys(round.context_attempt_states ?? {}),
+    ...(prior && typeof prior === 'object' && !Array.isArray(prior) ? Object.keys(prior) : []),
+  ].filter(Boolean));
+  if (attempt && knownAttempts.size > 0 && !knownAttempts.has(attempt)) return false;
   return [round, round.turn, round.turn?.metrics].every(row => !row || (
     (!row.lease_id || row.lease_id === lease.lease_id) &&
     (row.generation == null || row.generation === lease.generation) &&
     (!row.pool_instance_id || row.pool_instance_id === lease.pool_instance_id) &&
     (!row.session_id || row.session_id === lease.thread_id) &&
-    (!row.thread_id || row.thread_id === lease.thread_id) &&
-    (!row.turn_id || row.turn_id === lease.turn_id)));
+    (!row.thread_id || row.thread_id === lease.thread_id)));
+}
+
+function workerBinding(lease, round) {
+  return leaseThreadBinding(lease, round) && detailId(lease.turn_id) &&
+    [round, round.turn, round.turn?.metrics].every(row => !row || (!row.turn_id || row.turn_id === lease.turn_id));
 }
 
 function confirmedDisconnect(round, lease, startedIds, context, nextContext) {
@@ -244,9 +259,10 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   const startedIds = [...ids].filter(id => states[id] !== 'unused');
   const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
   const prior = round.prior_turn_ids ?? turn?.prior_turn_ids ?? [];
+  const executedAttempt = id => !Object.hasOwn(states, id) || ['started', 'consumed'].includes(states[id]);
   // Dictionary order carries no chronology. Array positions are logical context indices.
   const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id =>
-    states[id] !== 'unused' && detailId(prior[id]));
+    executedAttempt(id) && detailId(prior[id]));
   const priorTurns = Array.isArray(prior) ? prior.map((tid, i) => [i, tid]) :
     priorAttempts.map(id => [context(id), prior[id]]).sort(([a], [b]) => a - b);
   const priorIds = new Set(priorTurns.map(([, tid]) => tid));
@@ -286,10 +302,13 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     (!e.instance_id || e.instance_id === run.instance_id) && (!e.run_id || e.run_id === run.run_id) &&
     (!e.slice_id || e.slice_id === slice_id));
   const actual = linked.filter(metered);
-  const infer = !deterministic && !!(startedIds.length || actual.length || priorTurns.length || canRecover);
+  const turnMetered = Boolean(turn && !nonStart(turn) && (startedIds.length > 0 || hasUsage(turn)));
+  const infer = !deterministic && !!(startedIds.length || actual.length || priorTurns.length || canRecover || turnMetered);
   const subturns = new Map();
-  const rejectedTurn = turn && (rejected(turn) || rejected(metrics) || turn.turn_started === false || metrics.turn_started === false);
+  const rejectedTurn = Boolean(turn && (rejected(turn) || rejected(metrics) || nonStart(turn)));
   const session = recover ? lease.thread_id : (!rejectedTurn && turn?.session_id) || round.session_id;
+  const boundTicket = lease ?? (recovery?.origin === round ? recovery.ticket : null);
+  const priorSession = session ?? (leaseThreadBinding(boundTicket, round) ? boundTicket.thread_id : null);
   function add(n, sid, tid, event) {
     const part = subturns.get(n) ?? { context_index: n };
     if (detailId(tid)) part.turn_id = tid;
@@ -300,12 +319,13 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
   if (infer) {
     for (const id of startedIds) add(context(id));
     for (const [n, tid] of priorTurns) {
-      add(n, session, tid);
-      grant(session, tid);
+      add(n, priorSession, tid);
+      grant(priorSession, tid);
     }
     for (const e of actual) {
       const n = e === terminal ? nextContext : context(e.correlation_id);
-      add(n, e.session_id, started(e) ? e.turn_id : null, e);
+      const auth = started(e);
+      add(n, auth ? e.session_id : null, auth ? e.turn_id : null, e);
     }
     const last = Math.max(0, ...subturns.keys());
     if (canRecover) {
@@ -318,13 +338,17 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
         if (occupied?.turn_id && occupied.turn_id !== resolvedTurnId) grant(occupied.session_id, occupied.turn_id);
         add(slot, lease.thread_id, resolvedTurnId);
       }
-    } else if (turn && (startedIds.length || actual.length) && !rejectedTurn &&
+    } else if (turn && (startedIds.length || actual.length || turnMetered) && !rejectedTurn &&
         (!turn.turn_id || !priorIds.has(turn.turn_id))) {
       const n = Math.max(last, nextContext);
       if (!turn.turn_id || startedIds.some(id => context(id) === n) || actual.some(e => e.turn_id === turn.turn_id)) {
         add(n, session, turn.turn_id);
         if (!subturns.get(n).event) subturns.get(n).metrics = metrics;
       }
+    } else if (turn && rejectedTurn && turnMetered) {
+      const n = Math.max(last, nextContext);
+      add(n, null, null);
+      if (!subturns.get(n).event) subturns.get(n).metrics = metrics;
     }
     for (const part of subturns.values()) grant(part.session_id, part.turn_id);
     for (const event of linked) used.add(event);
@@ -542,10 +566,18 @@ function corroborateReceipt(p, original, row, run, instances, leasesById) {
       }
       return { ok: true, row: targetRow, run };
     }
-    if (p.instance_id || p.reviewed_sha || p.round != null || p.verdict) {
+    if (p.ok === false || event.action !== 'turn_complete') {
+      if (p.verdict != null || p.round != null || p.reviewed_sha != null || p.gate_only_refresh != null ||
+          p.intent_aligned != null) return null;
+      const targetRow = row ?? (event.instance_id ? instances.get(event.instance_id) : null) ??
+        (event.branch ? only([...instances.values()].filter(r => short(r.target_ref) === reviewBranch(event.branch) && active(r, event.ts))) : null);
+      if (!targetRow || !active(targetRow, event.ts) || (p.instance_id && p.instance_id !== targetRow.instance_id)) return null;
+      return { ok: true, row: targetRow, run };
+    }
+    if (p.instance_id || p.reviewed_sha || p.round != null || p.verdict || p.intent_aligned != null) {
       if (!row) return null;
       const review = only(row.reviews.filter(r => r.event?.event_id === event.event_id));
-      if (!review || ['round', 'reviewed_sha', 'verdict', 'contract_version', 'gate_only_refresh'].some(k =>
+      if (!review || ['round', 'reviewed_sha', 'verdict', 'intent_aligned', 'contract_version', 'gate_only_refresh'].some(k =>
         p[k] != null && review[k] != null && p[k] !== review[k])) return null;
       if (p.reviewed_sha != null && review.reviewed_sha !== p.reviewed_sha) return null;
     }

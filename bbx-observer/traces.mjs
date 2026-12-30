@@ -36,20 +36,46 @@ function embedded(value) {
   }
 }
 
+const headLimit = 128 * 1024;
+const elidedStep = Object.freeze({ kind: 'elided', summary: '中间记录已省略' });
+const elidedBytes = Buffer.byteLength(JSON.stringify(elidedStep)) + 1;
+
 function detailBuffer() {
-  let remaining = limit;
-  const result = { steps: [], truncated: false };
-  function add(step) {
+  const head = [], tail = [];
+  let headBytes = 0, tailBytes = 0, elided = false, clipped = false;
+  function add(step, { rawBytes = 0, wasClipped = false } = {}) {
     const bytes = Buffer.byteLength(JSON.stringify(step)) + 1;
-    if (bytes > remaining) {
-      result.truncated = true;
-      return false;
+    const effective = Math.max(bytes, rawBytes);
+    if (!elided && headBytes + bytes <= headLimit && headBytes + tailBytes + effective <= limit) {
+      head.push({ step, bytes });
+      headBytes += bytes;
+      if (wasClipped) clipped = true;
+      return true;
     }
-    remaining -= bytes;
-    result.steps.push(step);
+    if (!elided && headBytes + tailBytes + effective <= limit) {
+      tail.push({ step, bytes });
+      tailBytes += bytes;
+      if (wasClipped) clipped = true;
+      return true;
+    }
+    elided = true;
+    const maxTail = limit - headBytes - elidedBytes;
+    if (effective > maxTail || bytes > maxTail) return false;
+    while (tail.length && tailBytes + bytes > maxTail) {
+      tailBytes -= tail.shift().bytes;
+    }
+    if (tailBytes + bytes > maxTail) return false;
+    tail.push({ step, bytes });
+    tailBytes += bytes;
+    if (wasClipped) clipped = true;
     return true;
   }
-  return { result, add };
+  function finish() {
+    const steps = elided ? [...head.map(e => e.step), elidedStep, ...tail.map(e => e.step)]
+      : [...head.map(e => e.step), ...tail.map(e => e.step)];
+    return { steps, truncated: elided || clipped };
+  }
+  return { add, finish };
 }
 
 async function directoryNames(path, cache) {
@@ -317,8 +343,8 @@ async function sessions(cache) {
   return files;
 }
 
-// Require both the child's thread ancestry and a unique parent call. Thread ancestry alone
-// never grants a turn. A root id shared by several child turns needs a call or turn id.
+// Require both the child's thread ancestry and a unique parent turn with sufficient call evidence.
+// Thread ancestry alone never grants a turn; cross-parent ambiguity and explicit ID conflicts are rejected.
 function childLinks(files) {
   const links = new Map();
   for (const file of files.values()) {
@@ -328,23 +354,60 @@ function childLinks(files) {
     if (!parent || parent === index) continue;
     const parents = uniqueSpans(parent);
     const children = [...uniqueSpans(index).values()].filter(Boolean);
-    const candidates = new Map();
+    const callsBySpan = new Map();
     for (const call of parent.calls) {
       const span = parents.get(call.parent);
       if (!span || call.session_id !== index.meta.session_id || (call.implicit && !contains(span, call.ordinal))) continue;
-      const matches = children.filter(child => {
-        if (child.parent_turn_id && child.parent_turn_id !== span.turn_id) return false;
-        if (call.turn_id) return child.turn_id === call.turn_id && (!child.call_id || !call.call_id || child.call_id === call.call_id);
-        if (child.call_id && call.call_id) return child.call_id === call.call_id;
-        return (child.parent_turn_id ?? child.root_turn_id) === span.turn_id;
-      });
-      if (matches.length !== 1) continue;
-      const child = matches[0];
+      if (!callsBySpan.has(span)) callsBySpan.set(span, []);
+      callsBySpan.get(span).push(call);
+    }
+    const candidates = new Map();
+    const addCandidate = (child, span) => {
       if (!candidates.has(child)) candidates.set(child, new Set());
       candidates.get(child).add(span);
+    };
+    for (const [span, spanCalls] of callsBySpan) {
+      const usedCalls = new Set(), boundChildren = new Set();
+      for (const call of spanCalls) {
+        if (!call.turn_id) continue;
+        usedCalls.add(call);
+        const matches = children.filter(child =>
+          (!child.parent_turn_id || child.parent_turn_id === span.turn_id) &&
+          child.turn_id === call.turn_id &&
+          (!child.call_id || !call.call_id || child.call_id === call.call_id));
+        if (matches.length === 1) {
+          boundChildren.add(matches[0]);
+          addCandidate(matches[0], span);
+        }
+      }
+      for (const call of spanCalls) {
+        if (usedCalls.has(call) || !call.call_id) continue;
+        const matches = children.filter(child => !boundChildren.has(child) &&
+          (!child.parent_turn_id || child.parent_turn_id === span.turn_id) &&
+          child.call_id === call.call_id);
+        if (matches.length > 0) {
+          usedCalls.add(call);
+          if (matches.length === 1) {
+            boundChildren.add(matches[0]);
+            addCandidate(matches[0], span);
+          } else {
+            for (const m of matches) boundChildren.add(m);
+          }
+        }
+      }
+      const remCalls = spanCalls.filter(call => !usedCalls.has(call));
+      if (!remCalls.length) continue;
+      const spanClaimants = children.filter(child => !boundChildren.has(child) &&
+        (child.parent_turn_id ?? child.root_turn_id) === span.turn_id);
+      const noConflict = spanClaimants.every(child =>
+        remCalls.some(call => !child.call_id || !call.call_id || child.call_id === call.call_id));
+      if (noConflict && spanClaimants.length > 0 && spanClaimants.length <= remCalls.length) {
+        for (const child of spanClaimants) addCandidate(child, span);
+      }
     }
-    for (const [child, matches] of candidates) {
-      if (matches.size !== 1) continue;
+    for (const child of children) {
+      const matches = candidates.get(child);
+      if (matches?.size !== 1) continue;
       const [span] = matches;
       if (!links.has(span)) links.set(span, []);
       links.get(span).push({ session_id: child.session_id, turn_id: child.turn_id,
@@ -354,7 +417,7 @@ function childLinks(files) {
   return links;
 }
 
-export async function indexCodexRollouts(caches = createTraceCaches()) {
+export async function indexCodexRolloutFiles(caches = createTraceCaches()) {
   const files = await sessions(caches.rollouts);
   const links = childLinks(files), facts = [];
   for (const [id, file] of files) {
@@ -366,7 +429,11 @@ export async function indexCodexRollouts(caches = createTraceCaches()) {
         { ...span, reasoning_tokens: rootReasoning(file.index, span), child_turns: links.get(span) ?? [] }, span.started_at));
     }
   }
-  return facts;
+  return { facts, files };
+}
+
+export async function indexCodexRollouts(caches = createTraceCaches()) {
+  return (await indexCodexRolloutFiles(caches)).facts;
 }
 
 function readRanges(value) {
@@ -408,17 +475,17 @@ function codexStep(p, row, turn_id, ordinal) {
   }
 }
 
-export async function sliceCodexTrajectory(session_id, turn_id, authGrant, caches = createTraceCaches()) {
+export async function sliceCodexTrajectory(session_id, turn_id, authGrant, caches = createTraceCaches(), rolloutFiles = null) {
   const allowed = authGrant?.allowedTurnIds;
   if (!detailId(session_id) || !(allowed instanceof Set) || !allowed.size ||
       (turn_id != null && (!detailId(turn_id) || !allowed.has(turn_id)))) throw invalid();
-  const file = (await sessions(caches.rollouts)).get(session_id);
+  const file = rolloutFiles instanceof Map ? rolloutFiles.get(session_id) : (await sessions(caches.rollouts)).get(session_id);
   if (!file) throw unavailable();
   const { index, checkpoint } = file, spans = uniqueSpans(index);
   const accepts = id => allowed.has(id) && (turn_id == null || turn_id === id) && spans.get(id);
   if (![...allowed].some(accepts)) throw unavailable();
-  const { add, result } = detailBuffer();
-  const cursor = new JsonlTailCursor(), reads = [];
+  const { add, finish } = detailBuffer();
+  const cursor = new JsonlTailCursor();
   let current = null, next = 0, unattributed_steps = 0;
   await cursor.scan(file.path, ({ value: row, ordinal }) => {
     if (ordinal === 1 && sessionMeta(row)?.session_id !== session_id) throw unavailable();
@@ -436,9 +503,15 @@ export async function sliceCodexTrajectory(session_id, turn_id, authGrant, cache
     }
     if (!accepts(id)) return;
     const step = codexStep(p, row, id, ordinal);
-    if (step && add(step) && step.reads) for (const range of step.reads) reads.push(range);
+    if (!step) return;
+    const rawMsg = p.type === 'task_complete' && typeof p.last_agent_message === 'string' ? p.last_agent_message : null;
+    const wasClipped = rawMsg != null && step.summary !== rawMsg;
+    const rawBytes = wasClipped ? Buffer.byteLength(JSON.stringify({ ...step, summary: rawMsg })) + 1 : 0;
+    add(step, { rawBytes, wasClipped });
   });
   if (Object.keys(checkpoint).some(key => checkpoint[key] !== cursor.checkpoint[key])) throw unavailable();
+  const result = finish();
+  const reads = result.steps.flatMap(s => Array.isArray(s.reads) ? s.reads : []);
   return { kind: 'codex', session_id, turn_id: turn_id ?? null, ...result, reads,
     ranges_unavailable: !reads.length, unattributed_steps, oversized_line: index.oversized_line, invalid_json: index.invalid_json };
 }
@@ -618,7 +691,9 @@ function tools(row) {
 }
 
 function receipt(row, tool) {
-  const data = argumentObject(row.content);
+  const contentData = Array.isArray(row.truncated_fields) && row.truncated_fields.includes('content')
+    ? null : argumentObject(row.content);
+  const data = contentData ?? (row.error != null ? argumentObject(row.error) : null);
   const result = {};
   for (const key of ['preflight_event_id', 'instance_id', 'run_id', 'session_id']) {
     if (data?.[key] == null) continue;
@@ -628,10 +703,32 @@ function receipt(row, tool) {
   // Ticket and review fields belong to their respective receipt types.
   if (tool === 'bbx_wait' || tool === 'bbx_review') {
     const wait = tool === 'bbx_wait';
-    for (const key of wait ? ['lease_id', 'slice_id'] : ['verdict', 'reason']) {
-      if (data?.[key] == null) continue;
-      if (!identifier(data[key])) return null;
-      result[key] = data[key];
+    if (wait) {
+      for (const key of ['lease_id', 'slice_id']) {
+        if (data?.[key] == null) continue;
+        if (!identifier(data[key])) return null;
+        result[key] = data[key];
+      }
+    } else {
+      if (data?.ok != null) {
+        if (typeof data.ok !== 'boolean') return null;
+        result.ok = data.ok;
+      }
+      if (data?.verdict != null) {
+        if (!['PASS', 'ISSUES_FOUND'].includes(data.verdict) || data.ok === false) return null;
+        result.verdict = data.verdict;
+      }
+      if (data?.intent_aligned != null) {
+        if (typeof data.intent_aligned !== 'boolean' || data.ok === false) return null;
+        result.intent_aligned = data.intent_aligned;
+      }
+      if (data?.reason != null) {
+        if (typeof data.reason !== 'string') return null;
+        if (data.reason !== '') {
+          if (!identifier(data.reason) || data.ok === true || data.verdict != null) return null;
+          result.reason = data.reason;
+        }
+      }
     }
     for (const key of wait ? ['generation'] : ['round', 'contract_version']) {
       if (data?.[key] == null) continue;
@@ -850,7 +947,7 @@ export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTrac
   if (!detailId(conv_id) || !(authGrant?.allowedSteps instanceof Set) || typeof authGrant.full !== 'boolean') throw invalid();
   const header = await headerAt(conv_id, caches);
   if (!['locked', 'coordinator'].includes(header?.payload.kind)) throw invalid();
-  const { add, result } = detailBuffer();
+  const { add, finish } = detailBuffer();
   const seen = new Set();
   const cursor = new JsonlTailCursor();
   const stats = await cursor.scan(transcript(conv_id), ({ value: row }) => {
@@ -865,8 +962,13 @@ export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTrac
       if (bbx?.length) for (const call of bbx) add({ kind: row.type, ts, step_index, summary: call.tool_name });
       return;
     }
-    const summary = isLock(row) ? '队长会话绑定' : goalSummary(row.content);
-    if (summary != null) add({ kind: row.type, ts, step_index, summary });
+    const lockRow = isLock(row);
+    const summary = lockRow ? '队长会话绑定' : goalSummary(row.content);
+    if (summary == null) return;
+    const step = { kind: row.type, ts, step_index, summary };
+    const wasClipped = !lockRow && typeof row.content === 'string' && summary !== row.content;
+    const rawBytes = wasClipped ? Buffer.byteLength(JSON.stringify({ ...step, summary: row.content })) + 1 : 0;
+    add(step, { rawBytes, wasClipped });
   });
-  return { kind: 'agy', session_id: conv_id, ...result, oversized_line: stats.oversized_line, invalid_json: stats.invalid_json };
+  return { kind: 'agy', session_id: conv_id, ...finish(), oversized_line: stats.oversized_line, invalid_json: stats.invalid_json };
 }

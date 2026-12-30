@@ -319,8 +319,12 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage) {
     if (!['ledger_turn', 'ledger_agy_step'].includes(kind) || ignored.has(fact_id)) continue;
     const source = { ...payload.metrics, ...payload };
     if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
+    const nonStart = source.turn_started === false || Boolean(source.start_unknown);
+    const hasTokens = usage.slice(0, 4).some(k => count(source[k]) > 0);
+    const postStartBudgetReject = source.action === 'budget_rejected' && !nonStart &&
+      Array.isArray(source.started_attempt_ids) && source.started_attempt_ids.length > 0;
     if (kind === 'ledger_turn' && source.action !== 'turn_complete' &&
-        !usage.slice(0, 4).some(k => count(source[k]) > 0)) continue;
+        !(hasTokens && !nonStart) && !postStartBudgetReject) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
     if (owner.kind !== 'worker_infer') {
@@ -330,12 +334,20 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage) {
     else check(workers.get(owner.id)?.subturns.some(p => p.event?.fact_id === fact_id), 'MISSING_METERED_TURN');
   }
   for (const [id, part] of workers) {
-    if (!part.infer || !part.events.length) continue;
+    const turn = part.row?.turn, turnMetrics = turn?.metrics;
+    const nonStart = turn?.turn_started === false || turnMetrics?.turn_started === false ||
+      Boolean(turn?.start_unknown || turnMetrics?.start_unknown);
+    if (!part.events?.length && turnMetrics && !nonStart &&
+        (part.startedIds?.length > 0 || usage.slice(0, 4).some(k => count(turnMetrics[k]) > 0))) {
+      check(part.infer && part.subturns?.some(p => p.metrics === turnMetrics), 'MISSING_METERED_TURN');
+    }
+    if (!part.infer || !part.events?.length) continue;
     const node = owners.get(part.events[0].fact_id);
     check(node?.id === id, 'MISSING_METERED_TURN');
     const rows = part.subturns.map(p => {
       if (!p.event) {
-        const original = part.row.turn && part.row.turn.turn_id === p.turn_id ? part.row.turn.metrics : null;
+        const turn = part.row.turn;
+        const original = turn && (turn.turn_id === p.turn_id || p.metrics === turn.metrics) ? turn.metrics : null;
         return nativeUsage({ ...p.metrics, reasoning_tokens: original?.reasoning_tokens ?? null }, p);
       }
       const source = raw.get(p.event.fact_id);
@@ -420,8 +432,9 @@ export function auditReplay(replay) {
           const identity = part?.subturns[i] ?? source;
           const raw = ledger.get(source.fact_id);
           const turn = part?.row.turn;
+          const matchesTurn = turn && (turn.turn_id === identity.turn_id || identity.metrics === turn.metrics);
           const original = raw ? { ...raw.metrics, ...raw } : { ...source,
-            reasoning_tokens: turn && turn.turn_id === identity.turn_id ? turn.metrics?.reasoning_tokens : null };
+            reasoning_tokens: matchesTurn ? turn.metrics?.reasoning_tokens ?? null : null };
           return nativeUsage(original, identity);
         });
         checkTotals(metrics, expected, ['reasoning_tokens']);
