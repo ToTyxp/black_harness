@@ -662,11 +662,21 @@ class ContextExam(LeaseKernelBase):
         policy = get_worker_context_policy()
         run = dict(child_wt=str(self.child))
 
-        # Startup OSError preserves git/GIT_FAILED classification.
+        # Startup OSError on cat-file --batch (after ls-tree succeeds) preserves git/GIT_FAILED.
         attempt = dict(base_sha=base, dynamic_read_pins=[], spec=dict(context_refs=["src/a.py", "src/b.py"]))
-        with patch.object(subprocess, "Popen", side_effect=OSError("spawn failed")):
+        real_popen = subprocess.Popen
+        intercepted = []
+
+        def fail_batch_spawn(cmd, **kwargs):
+            if "cat-file" in cmd and "--batch" in cmd:
+                intercepted.append(True)
+                raise OSError("spawn failed")
+            return real_popen(cmd, **kwargs)
+
+        with patch.object(subprocess, "Popen", side_effect=fail_batch_spawn):
             with self.assertRaises(BbxError) as err:
                 _context_pack.initial(self.repo, self.repo_state, run, attempt, policy)
+        self.assertEqual(intercepted, [True])
         self.assertEqual((err.exception.phase, err.exception.code), ("git", "GIT_FAILED"))
         self.assertEqual(attempt["dynamic_read_pins"], [])
 
@@ -698,8 +708,6 @@ class ContextExam(LeaseKernelBase):
             spawned_real.append(proc)
             return proc
 
-        orig_block = _context_pack._block
-
         def interrupt_first(*args, **kwargs):
             raise KeyboardInterrupt
 
@@ -711,3 +719,22 @@ class ContextExam(LeaseKernelBase):
         self.assertTrue(spawned_real)
         self.assertIsNotNone(spawned_real[-1].poll())
         self.assertTrue(spawned_real[-1].stdin.closed and spawned_real[-1].stdout.closed)
+
+    def test_initial_prompt_budget_overflow_commits_no_new_read_pins(self):
+        (self.child / "src/a.py").write_text("a" * 300 + "\n")
+        (self.child / "src/b.py").write_text("b" * 300 + "\n")
+        commit_paths(self.child, "Budget overflow blobs", "src/a.py", "src/b.py")
+        plan = self.root / "plan.md"
+        plan.write_text("p" * 800)
+        self.engine = WorktreeOccEngine(self.unexpected_worker)
+        self.engine.branch_configure(self.repo, "delivery", BranchContract(goal="Delivery", plan=str(plan)))
+        ticket, = self.submit("overflow", dict(spec("one"), context_refs=["src/a.py", "src/b.py"])).tickets
+        # Each context item and plan fits individually under 1300 bytes, while the full encoded prompt overflows.
+        tight = replace(get_worker_context_policy(), max_initial_bytes=1300)
+        with patch.object(_worker, "get_worker_context_policy", return_value=tight):
+            result = self.job(ticket.lease_id)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "CONTEXT_ROUNDS_EXCEEDED")
+        self.assertEqual(result["dynamic_read_pins"], [])
+        persisted = self.repo_state.run(ticket.run_id)["slices"]["one"]["rounds"][0]
+        self.assertEqual(persisted["dynamic_read_pins"], [])

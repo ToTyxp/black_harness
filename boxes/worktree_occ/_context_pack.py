@@ -119,6 +119,11 @@ def _pin(attempt, path, entry):
         pins.append(pin)
 
 
+def commit_pins(attempt, pins):
+    for path, entry in pins:
+        _pin(attempt, path, entry)
+
+
 _RULES = ("AGENTS.md", "CLAUDE.md")
 
 
@@ -142,7 +147,7 @@ def _references(repo, base, refs, files):
             yield ref, None, False
 
 
-def initial(repo, state, run, attempt, policy):
+def initial(repo, state, run, attempt, policy, *, deferred_pins=None):
     blocks, omitted, missing = {}, {}, []
     spec = attempt["spec"]
     refs = [parse_context_ref(raw) for raw in spec["context_refs"]]
@@ -160,9 +165,7 @@ def initial(repo, state, run, attempt, policy):
              *(str(path) for path in sources.values() if not path.is_absolute())}
     base = attempt["base_sha"]
     files = _edits.entries(repo, base, sorted(paths))
-    for conflict in conflicts:
-        path = conflict["path"]
-        _pin(attempt, path, files[path])
+    staged_pins = [(conflict["path"], files[conflict["path"]]) for conflict in conflicts]
     remaining = policy.max_initial_bytes
     items = list(dict.fromkeys(_references(repo, base, refs, files)))
     regular_count = sum(1 for _, entry, _ in items if entry is not None and entry.mode in _edits.REGULAR)
@@ -170,7 +173,6 @@ def initial(repo, state, run, attempt, policy):
         1 for path in sources.values()
         if not path.is_absolute() and (entry := files.get(str(path))) is not None and entry.mode in _edits.REGULAR
     )
-    staged_pins = []
     documents = {}
     with _blob_reader(repo, regular_count) as read_text:
         for ref, entry, broad in items:
@@ -209,9 +211,11 @@ def initial(repo, state, run, attempt, policy):
                     raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
                 staged_pins.append((name, files[name]))
                 documents[key] = text
-    for path, entry in staged_pins:
-        _pin(attempt, path, entry)
-    attempt["missing_context_refs"] = missing
+    if deferred_pins is None:
+        commit_pins(attempt, staged_pins)
+        attempt["missing_context_refs"] = missing
+    else:
+        deferred_pins.extend(staged_pins)
     return dict(context=list(blocks.values()), omitted_non_text=list(omitted.values()),
                 missing_context_refs=missing, documents=documents)
 
