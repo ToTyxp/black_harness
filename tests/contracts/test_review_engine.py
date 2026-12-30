@@ -17,7 +17,7 @@ from boxes.review_engine.preflight import preflight
 from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.ledger_contract import FactLedgerPort
 from contracts.policies.review_policy import (
-    REVIEW_POLICY_PATH, RepairBudget, get_review_policy, is_full_suite_gate, load_review_policy,
+    REVIEW_POLICY_PATH, GateExecutionPolicy, RepairBudget, get_review_policy, is_full_suite_gate, load_review_policy,
 )
 from contracts.ports.review_contract import ReviewEnvelope, ReviewOutcome, ReviewPreflightResult, ReviewRequest
 from contracts.ports.runner_contract import CodexRunnerPort, TurnResult
@@ -116,6 +116,7 @@ class ReviewEngineExam(TestCase):
     @patch("boxes.review_engine.engine.time")
     def test_turn_event_excludes_preflight_and_sandbox_lifetime(self, clock, gate_clock):
         gate_clock.monotonic.side_effect = (2, 3.25)
+        self.occ.verify_checkout.return_value = replace(self.occ.verify_checkout.return_value, queue_wait_ms=350)
         clock.monotonic.return_value = 0
 
         def sandbox(_):
@@ -139,7 +140,8 @@ class ReviewEngineExam(TestCase):
         receipt, _ = self.run_review()
         self.assertEqual(receipt["preflight_event_id"], "turn-event")
         self.assertEqual((receipt["preflight_gate_ms"], receipt["review_llm_ms"]), (1250, 7000))
-        self.assertEqual(receipt["preflight_checks"]["gate_verified"]["duration_ms"], 1250)
+        gate = receipt["preflight_checks"]["gate_verified"]
+        self.assertEqual((gate["duration_ms"], gate["queue_wait_ms"]), (1250, 350))
         archived = self.occ.commit_branch_review.call_args.kwargs
         self.assertEqual((archived["preflight_gate_ms"], archived["review_llm_ms"]), (1250, 7000))
         self.stopped.assert_called_once_with()
@@ -154,6 +156,41 @@ class ReviewEngineExam(TestCase):
                 path.write_text(json.dumps(policy))
                 with self.assertRaisesRegex(ValueError, "repair_budget"):
                     load_review_policy(path)
+
+    def test_gate_execution_policy_requires_exact_positive_integer_limits(self):
+        path = self.root / "policy.json"
+        policy = json.loads(REVIEW_POLICY_PATH.read_bytes())
+        rules = policy["preflight"]
+        gate = rules.pop("gate_execution")
+        self.assertEqual(get_review_policy().preflight.gate_execution, GateExecutionPolicy(**gate))
+        path.write_text(json.dumps(policy))
+        with self.assertRaisesRegex(ValueError, "gate_execution"):
+            load_review_policy(path)
+        invalid = [None, {}, {**gate, "extra": 1},
+                   {**gate, "idle_timeout_sec": gate["wall_timeout_sec"] + 1}]
+        for field in gate:
+            invalid.append({key: value for key, value in gate.items() if key != field})
+            invalid.extend({**gate, field: value} for value in (True, 0, -1, 1.5, "1"))
+        for limits in invalid:
+            with self.subTest(limits=limits):
+                rules["gate_execution"] = limits
+                path.write_text(json.dumps(policy))
+                with self.assertRaisesRegex(ValueError, r"preflight\.gate_execution"):
+                    load_review_policy(path)
+
+    def test_preflight_forwards_supplied_gate_execution_policy(self):
+        path = self.root / "policy.json"
+        data = json.loads(REVIEW_POLICY_PATH.read_bytes())
+        limits = GateExecutionPolicy(5, 5, 17, 2)
+        data["preflight"]["gate_execution"] = asdict(limits)
+        path.write_text(json.dumps(data))
+        policy = load_review_policy(path)
+        result = preflight(self.occ, self.review, self.contract.gate, (), policy)
+        self.assertTrue(result.ok)
+        self.occ.verify_checkout.assert_called_once_with(
+            self.review.sandbox_cwd, self.contract.gate, gate_policy=limits,
+        )
+        self.assertEqual(result.details["gate_verified"]["queue_wait_ms"], 0)
 
     def test_preflight_actions_reject_non_strings_as_value_errors(self):
         path = self.root / "policy.json"
@@ -308,7 +345,9 @@ class ReviewEngineExam(TestCase):
                                  diff_check=ReviewDiffCheck(whitespace_warnings=("a.py:1",)))
                 receipt, code = self.run_review(review, gate="ignored", protect=("locked/**", "src/*.py"))
                 self.assertEqual(code, 0)
-                self.occ.verify_checkout.assert_called_with(review.sandbox_cwd, command)
+                self.occ.verify_checkout.assert_called_with(
+                    review.sandbox_cwd, command, gate_policy=get_review_policy().preflight.gate_execution,
+                )
                 checks = self.prompt()["preflight_checks"]
                 self.assertEqual(checks, receipt["preflight_checks"])
                 self.assertTrue(checks["head_verified"] and checks["base_verified"])
@@ -351,14 +390,17 @@ class ReviewEngineExam(TestCase):
         ):
             with self.subTest(matches=matches):
                 self.occ.verify_checkout.reset_mock()
-                gate = VerifyResult(False, 7, self.contract.gate, "a.py", "VERIFY_NONZERO_EXIT", False, matches)
+                gate = VerifyResult(False, 7, self.contract.gate, "a.py", "VERIFY_NONZERO_EXIT", False,
+                                    matches, queue_wait_ms=125)
                 self.occ.verify_checkout.return_value = gate
                 with patch("boxes.review_engine.preflight.time") as clock:
                     clock.monotonic.side_effect = (3, 3.375)
                     receipt, code = self.run_review(tree)
                 self.assertEqual(receipt["preflight_gate_ms"], 375)
                 self.assertNotIn("review_llm_ms", receipt)
-                self.occ.verify_checkout.assert_called_once_with(tree.sandbox_cwd, self.contract.gate)
+                self.occ.verify_checkout.assert_called_once_with(
+                    tree.sandbox_cwd, self.contract.gate, gate_policy=get_review_policy().preflight.gate_execution,
+                )
                 self.assertEqual((receipt["reason"], code, receipt["gate_result"]),
                                  ("REVIEW_GATE_FAILED", 7, {**asdict(gate), "matched_repo_paths": list(matches)}))
                 attribution = receipt["child_attribution"]
@@ -480,7 +522,9 @@ class ReviewEngineExam(TestCase):
         tree = self.sync(history, merged_children=children, merged_children_chain_valid=True,
                          prior_covered_landings=(PRIOR,))
         self.assertEqual(self.run_review(tree)[0]["review_mode"], "gate_only_skip")
-        self.occ.verify_checkout.assert_called_once_with(tree.sandbox_cwd, self.contract.gate)
+        self.occ.verify_checkout.assert_called_once_with(
+            tree.sandbox_cwd, self.contract.gate, gate_policy=get_review_policy().preflight.gate_execution,
+        )
         self.runner.run_turn.assert_not_called()
         self.occ.commit_branch_review.assert_called_once()
         for change in ({"merged_children_chain_valid": False}, {"prior_covered_landings": ()},

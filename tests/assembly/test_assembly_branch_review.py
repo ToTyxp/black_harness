@@ -112,6 +112,9 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
             duration_ms = gate_verified.pop("duration_ms")
             self.assertIs(type(duration_ms), int)
             self.assertGreaterEqual(duration_ms, 0)
+            queue_wait_ms = gate_verified.pop("queue_wait_ms")
+            self.assertIs(type(queue_wait_ms), int)
+            self.assertGreaterEqual(queue_wait_ms, 0)
             self.assertEqual(gate_verified, {
                 "ok": True, "command": gate, "exit_code": 0,
                 "full_suite_verified": False, "forbid_redundant_tests": False,

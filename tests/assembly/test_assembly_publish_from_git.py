@@ -17,6 +17,7 @@ from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC, derive_mcp_timeouts
 from contracts.policies.model_policy import get_worker_context_policy
+from contracts.policies.review_policy import load_review_policy
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT
 from tests.assembly.fixtures import commit, git, init_repo
@@ -90,6 +91,22 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
             snapshots.append(({p.relative_to(snapshot) for p in snapshot.rglob("*") if p.is_file()}, config))
         self.assertEqual(*snapshots)
 
+    def test_source_and_git_exports_scale_mcp_timeout_with_gate_budget(self):
+        source = self.tmp / "gate-source"
+        shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
+        path = source / "review-policy.json"
+        data = json.loads(path.read_bytes())
+        data["preflight"]["gate_execution"]["queue_timeout_sec"] = MCP_HOST_TIMEOUT_SEC + 1
+        path.write_text(json.dumps(data), encoding="utf-8")
+        sha = init_repo(source)
+        gate = load_review_policy(path).preflight.gate_execution
+        _, expected = derive_mcp_timeouts(gate_policy=gate)
+        self.assertGreater(expected, MCP_HOST_TIMEOUT_SEC)
+        for from_git in (False, True):
+            with self.subTest(from_git=from_git):
+                snapshot = build_release_snapshot(source, self.tmp / f"gate-{from_git}", sha, from_git=from_git)
+                config = json.loads((snapshot / "bbx-runtime/mcp_config.json").read_bytes())
+                self.assertEqual(config["mcpServers"]["bbx"]["timeoutSeconds"], expected)
     def test_incomplete_conductor_cannot_be_published_from_source_or_git(self):
         source = self.tmp / "partial-source"
         shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
@@ -201,7 +218,8 @@ def load_model_policy():
         policy = json.loads((runtime / "model-policy.json").read_bytes())
         turn_sec = max(row["max_sec"] for row in policy["effort_turn_timeouts"].values())
         server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(turn_sec, worker_context=None)[1])
+        _, expected = derive_mcp_timeouts(turn_sec, worker_context=None, gate_policy=None)
+        self.assertEqual(server["timeoutSeconds"], expected)
         self._check_stable_config(args, snapshot)
 
     def test_retired_git_export_is_rejected(self):
@@ -324,7 +342,8 @@ def load_model_policy():
         runtime = snapshot / "bbx-runtime"
         self.assertEqual(json.loads((runtime / policy.name).read_bytes())["timeouts"], data["timeouts"])
         server = json.loads((runtime / "mcp_config.json").read_bytes())["mcpServers"]["bbx"]
-        self.assertEqual(server["timeoutSeconds"], derive_mcp_timeouts(data["timeouts"]["turn_sec"], worker_context=None)[1])
+        _, expected = derive_mcp_timeouts(data["timeouts"]["turn_sec"], worker_context=None, gate_policy=None)
+        self.assertEqual(server["timeoutSeconds"], expected)
 
     def test_git_export_and_cache_use_only_target_policy_loaders(self):
         for name in ("load_model_policy", "load_review_policy", "load_guard_policy"):

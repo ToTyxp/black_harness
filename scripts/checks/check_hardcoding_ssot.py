@@ -13,6 +13,7 @@ if not __package__:
 
 from contracts.policies.guard_policy import get_guard_policy
 from contracts.policies.model_policy import PoolConcurrencyPolicy, WorkerContextPolicy
+from contracts.policies.review_policy import GateExecutionPolicy
 from scripts.checks._common import Finding, run_repository_gate
 from scripts.checks.plugin_sources import javascript_tokens, scan_sources
 from vocab import protocol
@@ -27,7 +28,8 @@ _MAX_BLOB_BYTES = get_guard_policy().limits.max_blob_bytes
 _HOTSPOT_BUDGETS = {"max_file_lines", "max_function_cc", "max_items"}
 _CONTEXT_BUDGETS = {field.name for field in fields(WorkerContextPolicy)}
 _POOL_BUDGETS = {field.name for field in fields(PoolConcurrencyPolicy)}
-_KEYWORD_BUDGETS = _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS | _POOL_BUDGETS | {"max_parallel_verifies"}
+_GATE_BUDGETS = {field.name for field in fields(GateExecutionPolicy)}
+_KEYWORD_BUDGETS = _HOTSPOT_BUDGETS | _CONTEXT_BUDGETS | _POOL_BUDGETS | _GATE_BUDGETS | {"max_parallel_verifies"}
 _BUDGETS = _KEYWORD_BUDGETS | {
     "detach_sec", "stalled_detach_sec", "detach_timeout_sec", "stalled_detach_timeout_sec",
     "turn_sec", "model_catalog_sec", "max_blob_bytes", "nested_shell_max_depth",
@@ -40,7 +42,7 @@ _POLICY_FIELDS = _BUDGETS | {
     "pool", "worker_context", "effort_turn_timeouts", "non_coordinator_denied_subpaths",
     "timeouts", "repair_budget", "limits", "worker_max_effort", "service_tier_preference",
     "reasoning_efforts", "service_tiers", "full_suite_gate_commands", "forbid_redundant_tests_when_full_suite",
-    "blocking_severities", "required_fields", "hotspot_advisory",
+    "blocking_severities", "required_fields", "hotspot_advisory", "gate_execution",
 }
 _OPERATORS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,

@@ -1,6 +1,7 @@
 """Materialize committed objects and run frozen checks in a clean temporary checkout."""
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from contextvars import ContextVar
 import logging
 import os
@@ -16,16 +17,19 @@ from threading import Lock, current_thread, main_thread
 import time
 
 from contracts.policies.model_policy import get_max_parallel_verifies
+from contracts.policies.review_policy import GateExecutionPolicy
+from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VerifyResult
 from contracts.primitives import atomic_io
-
-from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, VERIFY_TIMEOUT_SEC, VerifyResult
-from contracts.primitives.runtime_env import expand_host_user, resolve_cache_dir, resolve_host_home, toolchain_env
+from contracts.primitives.runtime_env import (
+    expand_host_user, resolve_cache_dir, resolve_config_dir, resolve_host_home, toolchain_env,
+)
 from contracts.primitives.text_budget import clip_utf8_edges
 from vocab import TURN_TIMEOUT_EXIT_CODE, BbxError
 
 from . import _git as g
 from ._candidate_tree import check_tree
 from ._clones import cow_sandbox_at
+from ._gate_runtime import GateQueueTimeout, acquire_gate_slot, validate_gate_policy, wait_process
 
 
 def _pin_git(repo, oid, target, entries):
@@ -135,6 +139,8 @@ class _ProcessGroups:
 
 
 _batch_groups = ContextVar("verification_groups", default=None)
+_gate_policy = ContextVar[GateExecutionPolicy | None]("verification_gate_policy", default=None)
+_timeout_note = ContextVar("verification_timeout_note", default="")
 
 
 _VERIFY_ERRORS = (BbxError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError)
@@ -196,9 +202,9 @@ def _execute(checkout, writable, command, log):
                 waiting = True
                 if terminated:
                     raise SystemExit(128 + signal.SIGTERM)
-                return process.wait(timeout=VERIFY_TIMEOUT_SEC)
-            except subprocess.TimeoutExpired:
-                return TURN_TIMEOUT_EXIT_CODE
+                rc, note = wait_process(process, log, _gate_policy.get())
+                _timeout_note.set(note)
+                return rc
             except (KeyboardInterrupt, SystemExit):
                 waiting = False
                 try:
@@ -473,28 +479,46 @@ def verify(repo, oid, command) -> VerifyResult:
     return result
 
 
-def verify_checkout(checkout: Path, command: str) -> VerifyResult:
+def verify_checkout(checkout: Path, command: str, *, gate_policy: GateExecutionPolicy | None = None,
+                    config_dir: Path | None = None) -> VerifyResult:
+    validate_gate_policy(gate_policy)
     start = time.perf_counter()
     try:
         head = g.head(checkout)
         main = g.ref_oid(checkout, g.MAIN_REF)
-        return verify_at(checkout, command, head, g.MAIN_REF, main, start=start)
+        return verify_at(checkout, command, head, g.MAIN_REF, main, start=start,
+                         gate_policy=gate_policy, config_dir=config_dir)
     except _VERIFY_ERRORS as exc:
         return _setup_failed(command, exc, start)
 
 
-def verify_at(checkout, command, head, base_ref, base_sha, *, start=None) -> VerifyResult:
+def verify_at(checkout, command, head, base_ref, base_sha, *, start=None, gate_policy=None,
+              config_dir=None) -> VerifyResult:
+    validate_gate_policy(gate_policy)
     if start is None:
         start = time.perf_counter()
     result = None
+    queue_wait_ms = 0
     try:
-        with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as handle:
+        with ExitStack() as stack:
+            if gate_policy is not None:
+                directory = resolve_config_dir() if config_dir is None else config_dir
+                queued = time.perf_counter()
+                try:
+                    queue_wait_ms = stack.enter_context(acquire_gate_slot(directory, gate_policy))
+                except GateQueueTimeout as exc:
+                    return VerifyResult(False, TURN_TIMEOUT_EXIT_CODE, command, str(exc), "VERIFY_TIMEOUT", False,
+                                        queue_wait_ms=_elapsed_ms(queued))
+                # Preserve setup already spent resolving refs and exclude the entire admission interval.
+                start += time.perf_counter() - queued
+            handle = stack.enter_context(cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref))
             gate_checkout = handle.checkout
             result = _run_check(gate_checkout, command, gate_checkout.parent, head, base_sha,
-                                base_ref, base_sha, start=start, mark_stopped=handle.mark_stopped)
+                                base_ref, base_sha, start=start, mark_stopped=handle.mark_stopped,
+                                gate_policy=gate_policy, queue_wait_ms=queue_wait_ms)
     except _VERIFY_ERRORS as exc:
         if result is None:
-            return _setup_failed(command, exc, start)
+            return _setup_failed(command, exc, start, queue_wait_ms=queue_wait_ms)
         logging.warning("Verification cleanup failed: %s", exc)
     return result
 
@@ -525,9 +549,9 @@ def _check_pinned_checkout(checkout, head, main):
         raise _CheckoutChanged("Gate changed the tracked checkout or index.")
 
 
-def _setup_failed(command, exc, start, template_ms=0):
+def _setup_failed(command, exc, start, template_ms=0, *, queue_wait_ms=0):
     return VerifyResult(False, 1, command, str(exc), "VERIFY_SETUP_FAILED", False,
-                        setup_ms=template_ms + _elapsed_ms(start))
+                        setup_ms=template_ms + _elapsed_ms(start), queue_wait_ms=queue_wait_ms)
 
 
 def _budget_utf8_stream(log, newlines):
@@ -538,7 +562,7 @@ def _budget_utf8_stream(log, newlines):
     return clip_utf8_edges(first, log.read(VERIFY_OUTPUT_TAIL_BYTES), length, newlines, VERIFY_OUTPUT_TAIL_BYTES)
 
 
-def _postcheck(log, checkout, head, main, base_ref, base_sha):
+def _postcheck(log, checkout, head, main, base_ref, base_sha, *, timeout_note=""):
     reason = ""
     diagnostics = []
     try:
@@ -563,6 +587,8 @@ def _postcheck(log, checkout, head, main, base_ref, base_sha):
         # needs a newline count and the bounded edges of the original output.
         log.seek(0)
         newlines = sum(chunk.count(b"\n") for chunk in iter(lambda: log.read(_LOG_CHUNK), b""))
+    if timeout_note:
+        diagnostics.append(timeout_note)
     if diagnostics:
         data = ("\n" + "\n".join(diagnostics)).encode("utf-8", "replace")
         try:
@@ -577,7 +603,7 @@ def _postcheck(log, checkout, head, main, base_ref, base_sha):
 
 
 def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sha=None, *,
-               start, template_ms=0, mark_stopped=None):
+               start, template_ms=0, mark_stopped=None, gate_policy=None, queue_wait_ms=0):
     safe_to_release = True
     rc = None
     paths, tail = (), ""
@@ -589,34 +615,44 @@ def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sh
         with (root / "output").open("w+b") as log:
             executing = time.perf_counter()
             setup_ms = template_ms + int((executing - start) * 1000)
+            policy_token = _gate_policy.set(gate_policy)
+            note_token = _timeout_note.set("")
             safe_to_release = False
             try:
                 rc = _execute(checkout, writable, command, log)
+                note = _timeout_note.get()
             except _LaunchFailed:
                 safe_to_release = True
                 raise
+            finally:
+                _timeout_note.reset(note_token)
+                _gate_policy.reset(policy_token)
             # A normal return includes process-group cleanup and the final wait.
             safe_to_release = True
             checking = time.perf_counter()
             exec_ms = int((checking - executing) * 1000)
-            reason, empty, paths, tail = _postcheck(log, checkout, head, main, base_ref, base_sha)
+            reason, empty, paths, tail = _postcheck(
+                log, checkout, head, main, base_ref, base_sha,
+                timeout_note=note if rc == TURN_TIMEOUT_EXIT_CODE else "",
+            )
     except _VERIFY_ERRORS as exc:
         if not safe_to_release:
             return VerifyResult(False, 1, command, str(exc), "VERIFY_EXECUTION_FAILED", False,
-                                setup_ms=setup_ms, exec_ms=_elapsed_ms(executing))
+                                setup_ms=setup_ms, exec_ms=_elapsed_ms(executing), queue_wait_ms=queue_wait_ms)
         if rc is None:
             raise
         # Even a failed read or close after execution must not erase the exit.
         logging.warning("Verification postcheck failed: %s", exc)
         return VerifyResult(False, rc, command, tail or str(exc), "VERIFY_POSTCHECK_FAILED", False,
-                            paths, setup_ms, exec_ms, _elapsed_ms(checking))
+                            paths, setup_ms, exec_ms, _elapsed_ms(checking), queue_wait_ms)
     finally:
         if safe_to_release and mark_stopped is not None:
             mark_stopped()
     postcheck_ms = _elapsed_ms(checking)
     if reason:
         code = (rc or 1) if reason == "VERIFY_CHECKOUT_CHANGED" else rc
-        return VerifyResult(False, code, command, tail, reason, False, paths, setup_ms, exec_ms, postcheck_ms)
+        return VerifyResult(False, code, command, tail, reason, False, paths, setup_ms, exec_ms,
+                            postcheck_ms, queue_wait_ms)
     vacuous = rc == 0 and empty
     if rc == TURN_TIMEOUT_EXIT_CODE:
         reason = "VERIFY_TIMEOUT"
@@ -624,4 +660,5 @@ def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sh
         reason = "VERIFY_NONZERO_EXIT"
     else:
         reason = "VERIFY_VACUOUS" if vacuous else ""
-    return VerifyResult(not reason, rc, command, tail, reason, vacuous, paths, setup_ms, exec_ms, postcheck_ms)
+    return VerifyResult(not reason, rc, command, tail, reason, vacuous, paths, setup_ms, exec_ms,
+                        postcheck_ms, queue_wait_ms)

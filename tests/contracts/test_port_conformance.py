@@ -17,6 +17,7 @@ from contracts.ports.guard_contract import SecurityGuardPort
 from contracts.ports.lead_contract import LeadPort
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
 from contracts.policies.model_policy import resolve_role_turn_policy
+from contracts.policies.review_policy import get_gate_execution_policy
 from contracts.ports.review_contract import ReviewOutcome, ReviewPort, ReviewRequest, has_frozen_objective_evidence
 from contracts.ports.runner_contract import (
     AttemptIdentity, BudgetEnvelope, CodexRunnerPort, PoolLiveSnapshot, StopConfirmation, TurnRequest, TurnResult,
@@ -369,6 +370,9 @@ class PortHandoffTests(RuntimeTestBase):
         review.run_review.assert_called_once_with(
             ReviewRequest(self.tmp, snapshot.branch, model=policy.model, effort=policy.effort),
         )
+        self.occ.verify_checkout.assert_called_once_with(
+            snapshot.sandbox_cwd, snapshot.contract.gate, gate_policy=get_gate_execution_policy(),
+        )
         self.assertEqual(receipt["reason"], "REVIEW_GATE_FAILED")
         self.assertIs(type(receipt["preflight_gate_ms"]), int)
         self.assertGreaterEqual(receipt["preflight_gate_ms"], 0)
@@ -386,7 +390,7 @@ class PortHandoffTests(RuntimeTestBase):
         snapshot = self.review_snapshot()
         contract = snapshot.contract
         digest = sha256(self.plan_content).hexdigest()
-        self.occ.verify_checkout.return_value = VerifyResult(True, 0, contract.gate, "", "", False)
+        self.occ.verify_checkout.return_value = VerifyResult(True, 0, contract.gate, "", "", False, queue_wait_ms=83)
         report = {"verdict": "PASS", "intent_aligned": True, "problem_summary": "Delivered a.py",
                   "issues": [], "assumptions": ["Uses the default configuration"], "open_items": []}
         self.runner.run_turn.return_value = TurnResult(True, 0, raw_text=json.dumps(report))
@@ -402,7 +406,9 @@ class PortHandoffTests(RuntimeTestBase):
         self.assertIsInstance(outcome, ReviewOutcome)
         self.occ.open_branch_review.assert_called_once_with(self.tmp, snapshot.branch)
         self.guard.validate_verify_command.assert_called_once_with(contract.gate, str(snapshot.sandbox_cwd))
-        self.occ.verify_checkout.assert_called_once_with(snapshot.sandbox_cwd, contract.gate)
+        self.occ.verify_checkout.assert_called_once_with(
+            snapshot.sandbox_cwd, contract.gate, gate_policy=get_gate_execution_policy(),
+        )
         self.runner.run_turn.assert_called_once_with(ANY)
         turn = self.runner.run_turn.call_args.args[0]
         self.assertIsInstance(turn, TurnRequest)
@@ -421,6 +427,8 @@ class PortHandoffTests(RuntimeTestBase):
             self.assertGreaterEqual(receipt[key], 0)
         self.assertEqual(envelope["preflight_checks"]["preflight_gate_ms"], receipt["preflight_gate_ms"])
         self.assertEqual(envelope["preflight_checks"]["gate_verified"]["duration_ms"], receipt["preflight_gate_ms"])
+        for checks in (envelope["preflight_checks"], receipt["preflight_checks"]):
+            self.assertEqual(checks["gate_verified"]["queue_wait_ms"], 83)
         self.occ.commit_branch_review.assert_called_once_with(
             self.tmp, snapshot, report, out=None, agy_session_dir=None, validate_output=ANY,
             gate_only_refresh=False, frozen_objective_reviewed=True, plan_sha256=digest,

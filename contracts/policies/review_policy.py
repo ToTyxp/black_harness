@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 import re
 from types import MappingProxyType
@@ -28,11 +28,20 @@ class HotspotAdvisoryPolicy:
 
 
 @dataclass(frozen=True)
+class GateExecutionPolicy:
+    idle_timeout_sec: int
+    wall_timeout_sec: int
+    queue_timeout_sec: int
+    max_host_slots: int
+
+
+@dataclass(frozen=True)
 class ReviewPreflightPolicy:
     protect_violation: PreflightAction
     conflict_markers: PreflightAction
     whitespace_issues: PreflightAction
     hotspot_advisory: HotspotAdvisoryPolicy
+    gate_execution: GateExecutionPolicy
     full_suite_gate_commands: Tuple[str, ...]
     forbid_redundant_tests_when_full_suite: bool
 
@@ -74,6 +83,15 @@ def _positive_int(value: Any, field: str) -> int:
     return value
 
 
+def validate_gate_execution_policy(policy: GateExecutionPolicy) -> None:
+    if not isinstance(policy, GateExecutionPolicy):
+        raise ValueError("Invalid review policy preflight.gate_execution: expected GateExecutionPolicy")
+    for field in fields(GateExecutionPolicy):
+        _positive_int(getattr(policy, field.name), f"preflight.gate_execution.{field.name}")
+    if policy.idle_timeout_sec > policy.wall_timeout_sec:
+        raise ValueError("Invalid review policy preflight.gate_execution: idle timeout exceeds wall timeout")
+
+
 def _normalize_gate(command: str) -> str:
     # Tabs are the only permitted control characters. Never join separate shell lines.
     if re.search(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]", command):
@@ -110,6 +128,7 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
             "conflict_markers",
             "whitespace_issues",
             "hotspot_advisory",
+            "gate_execution",
             "full_suite_gate_commands",
             "forbid_redundant_tests_when_full_suite",
         },
@@ -124,9 +143,16 @@ def load_review_policy(path: Path = REVIEW_POLICY_PATH) -> ReviewPolicy:
         raw_pre["hotspot_advisory"], {"max_file_lines", "max_function_cc", "max_items"},
         "review policy preflight.hotspot_advisory",
     )
+    raw_gate = check_keys(
+        raw_pre["gate_execution"], {field.name for field in fields(GateExecutionPolicy)},
+        "review policy preflight.gate_execution",
+    )
+    gate_execution = GateExecutionPolicy(**raw_gate)
+    validate_gate_execution_policy(gate_execution)
     gate_field = "review policy preflight.full_suite_gate_commands"
     gate_commands = str_tuple(raw_pre["full_suite_gate_commands"], gate_field)
     preflight = ReviewPreflightPolicy(
+        gate_execution=gate_execution,
         hotspot_advisory=HotspotAdvisoryPolicy(**{
             key: _positive_int(value, f"preflight.hotspot_advisory.{key}")
             for key, value in raw_hotspot.items()
@@ -191,6 +217,10 @@ _POLICY = load_review_policy()
 
 def get_review_policy() -> ReviewPolicy:
     return _POLICY
+
+
+def get_gate_execution_policy() -> GateExecutionPolicy:
+    return get_review_policy().preflight.gate_execution
 
 
 def is_full_suite_gate(command: str, policy: ReviewPolicy | None = None) -> bool:

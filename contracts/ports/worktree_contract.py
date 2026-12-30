@@ -8,6 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Tuple, get_args
 
+from contracts.policies.review_policy import GateExecutionPolicy
 from contracts.primitives.batch_edits import BatchEdit, validate_batch_edits
 from vocab import (
     DELEGATION_WORKTREES_DIR, JOBS_SUBDIR, LEASES_SUBDIR, MAIN_REF, POLICY_LOCK_FILE,
@@ -186,9 +187,10 @@ class VerifyResult:
     setup_ms: int = 0
     exec_ms: int = 0
     postcheck_ms: int = 0
+    queue_wait_ms: int = 0
 
     def __post_init__(self) -> None:
-        timings = (self.setup_ms, self.exec_ms, self.postcheck_ms)
+        timings = (self.setup_ms, self.exec_ms, self.postcheck_ms, self.queue_wait_ms)
         if (type(self.ok) is not bool or type(self.vacuous) is not bool or type(self.exit_code) is not int
                 or any(type(value) is not int or value < 0 for value in timings)
                 or not isinstance(self.matched_repo_paths, tuple)
@@ -434,7 +436,9 @@ class WorktreeOccPort(Protocol):
 
     def open_branch_review(self, repo: Path, branch: str) -> AbstractContextManager[BranchReviewSnapshot]: ...
 
-    def verify_checkout(self, checkout: Path, command: str) -> VerifyResult:
+    def verify_checkout(
+        self, checkout: Path, command: str, *, gate_policy: Optional[GateExecutionPolicy] = None,
+    ) -> VerifyResult:
         """Run an isolated gate and return matched_repo_paths collected before truncating output_tail."""
         ...
 

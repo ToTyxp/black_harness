@@ -12,6 +12,7 @@ class ProtocolTests(unittest.TestCase):
         expected = {
             "COLD_ARCHIVE_RETENTION_SEC": 14 * 86400,
             "JJ_LOCKS_SUBDIR": "jj-locks",
+            "GATE_SLOTS_SUBDIR": "gate-slots",
             "TURN_TIMEOUT_EXIT_CODE": 124,
             "TEMP_FAILURE_EXIT_CODE": 75,
             "APPROVAL_POLICY_FILENAME": "approval_policy.json",

@@ -17,6 +17,9 @@ from contracts.policies.model_policy import (
     MAX_WORKER_TURN_SEC, WorkerContextPolicy, get_worker_context_policy,
     DETACH_TIMEOUT_SEC, MAX_TURN_TIMEOUT_SEC, MODEL_CATALOG_TIMEOUT_SEC, WORKER_REASONING_EFFORTS,
 )
+from contracts.policies.review_policy import (
+    GateExecutionPolicy, get_gate_execution_policy, validate_gate_execution_policy,
+)
 from contracts.ports.runner_contract import POOL_STARTUP_TIMEOUT_SEC
 from contracts.ports.worktree_contract import DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC
 from vocab import DELEGATION_BRANCH_SEP, BbxError
@@ -39,11 +42,12 @@ def derive_mcp_timeouts(
     *,
     worker_turn_sec: float = MAX_WORKER_TURN_SEC,
     worker_context: WorkerContextPolicy | None = get_worker_context_policy(),
+    gate_policy: GateExecutionPolicy | None = get_gate_execution_policy(),
     startup_sec: float = POOL_STARTUP_TIMEOUT_SEC,
     catalog_sec: float = MODEL_CATALOG_TIMEOUT_SEC,
     detach_sec: float = DETACH_TIMEOUT_SEC,
 ) -> tuple[int, int]:
-    """Reserve the longer of a single turn and a full worker conversation, then verify once."""
+    """Cover a turn with a queued gate or a worker conversation with one slice verification."""
     max_context_rounds = worker_context.max_context_rounds if worker_context is not None else 0
     overhead = (startup_sec, catalog_sec, detach_sec)
     durations = (*overhead, turn_sec, worker_turn_sec)
@@ -51,10 +55,15 @@ def derive_mcp_timeouts(
             or type(max_context_rounds) is not int or max_context_rounds < 0
             or any(type(sec) not in (float, int) or not isfinite(sec) or sec <= 0 for sec in durations)):
         raise ValueError("Expected positive finite timeouts and whole verification seconds")
-    serial = turn_sec + sum(overhead)
+    if gate_policy is None:
+        gate_budget = verify_sec
+    else:
+        validate_gate_execution_policy(gate_policy)
+        gate_budget = gate_policy.queue_timeout_sec + gate_policy.wall_timeout_sec
+    serial = turn_sec + sum(overhead) + max(verify_sec, gate_budget)
     if max_context_rounds:
-        serial = max(serial, (1 + max_context_rounds) * (worker_turn_sec + sum(overhead)))
-    call = ceil(serial) + verify_sec + MCP_BRIDGE_HEADROOM_SEC
+        serial = max(serial, (1 + max_context_rounds) * (worker_turn_sec + sum(overhead)) + verify_sec)
+    call = ceil(serial) + MCP_BRIDGE_HEADROOM_SEC
     return call, call + MCP_HOST_HEADROOM_SEC
 
 
