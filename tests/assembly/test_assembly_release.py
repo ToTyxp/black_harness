@@ -380,6 +380,12 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         bin_inode_before = (self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino
         rebuilt = build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
         self.assertEqual(rebuilt, self.snap_a)
+        runtime = rebuilt / "bbx-runtime"
+        for relative in (
+            "review-policy.json", "contracts/ports/review_contract.py", "boxes/review_engine/engine.py",
+        ):
+            with self.subTest(relative=relative):
+                self.assertEqual((runtime / relative).read_bytes(), (REPO_ROOT / relative).read_bytes())
         for entry in (rebuilt, *rebuilt.rglob("*")):
             self.assertFalse(entry.stat().st_mode & 0o222, entry)
         self.assertEqual((self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino, bin_inode_before)
