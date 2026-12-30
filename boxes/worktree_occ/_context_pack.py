@@ -119,11 +119,6 @@ def _pin(attempt, path, entry):
         pins.append(pin)
 
 
-def commit_pins(attempt, pins):
-    for path, entry in pins:
-        _pin(attempt, path, entry)
-
-
 _RULES = ("AGENTS.md", "CLAUDE.md")
 
 
@@ -147,7 +142,7 @@ def _references(repo, base, refs, files):
             yield ref, None, False
 
 
-def initial(repo, state, run, attempt, policy, *, deferred_pins=None):
+def initial(repo, state, run, attempt, policy):
     blocks, omitted, missing = {}, {}, []
     spec = attempt["spec"]
     refs = [parse_context_ref(raw) for raw in spec["context_refs"]]
@@ -211,11 +206,9 @@ def initial(repo, state, run, attempt, policy, *, deferred_pins=None):
                     raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
                 staged_pins.append((name, files[name]))
                 documents[key] = text
-    if deferred_pins is None:
-        commit_pins(attempt, staged_pins)
-        attempt["missing_context_refs"] = missing
-    else:
-        deferred_pins.extend(staged_pins)
+    for path, entry in staged_pins:
+        _pin(attempt, path, entry)
+    attempt["missing_context_refs"] = missing
     return dict(context=list(blocks.values()), omitted_non_text=list(omitted.values()),
                 missing_context_refs=missing, documents=documents)
 

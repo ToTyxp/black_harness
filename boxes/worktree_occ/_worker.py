@@ -58,9 +58,8 @@ def _prompt(repo, state, run, item, attempt, policy):
         and run["goal"] != frozen_spec.get("intent")
     ):
         payload["goal"] = run["goal"]
-    staged_pins = []
-    initial = _context_pack.initial(repo, state, run, attempt, policy, deferred_pins=staged_pins)
-    payload.update(initial)
+    staged = {**attempt, "dynamic_read_pins": list(attempt["dynamic_read_pins"])}
+    payload.update(_context_pack.initial(repo, state, run, staged, policy))
     if "rebase_conflicts" in attempt:
         payload.pop("edits", None)
         payload["rebase_conflicts"] = attempt["rebase_conflicts"]
@@ -68,8 +67,9 @@ def _prompt(repo, state, run, item, attempt, policy):
     shared = ("instance_id", "base_sha", "branch_goal", "plan_role", "documents")
     prefix = {key: payload[key] for key in shared if key in payload}
     prompt = _context_pack.encode(prefix | payload, policy.max_initial_bytes)
-    _context_pack.commit_pins(attempt, staged_pins)
-    attempt["missing_context_refs"] = initial["missing_context_refs"]
+    attempt["dynamic_read_pins"] = staged["dynamic_read_pins"]
+    if "missing_context_refs" in staged:
+        attempt["missing_context_refs"] = staged["missing_context_refs"]
     return prompt
 
 
