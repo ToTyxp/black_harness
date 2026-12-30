@@ -312,7 +312,7 @@ function nativeUsageAudit(replay) {
   };
 }
 
-function auditMetering(facts, owners, workers, orphans, nativeUsage) {
+function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) {
   const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
   const ignored = new Set(orphans.map(o => o.fact_id));
   for (const { kind, fact_id, payload } of facts) {
@@ -339,15 +339,29 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage) {
       Boolean(turn?.start_unknown || turnMetrics?.start_unknown);
     if (!part.events?.length && turnMetrics && !nonStart &&
         (part.startedIds?.length > 0 || usage.slice(0, 4).some(k => count(turnMetrics[k]) > 0))) {
-      check(part.infer && part.subturns?.some(p => p.metrics === turnMetrics), 'MISSING_METERED_TURN');
+      const node = nodesById.get(id);
+      check(part.infer && node?.exec_kind === 'llm' && Array.isArray(part.subturns) && part.subturns.length > 0,
+        'MISSING_METERED_TURN');
+      const matchesTerminal = (p, i) => Boolean((turn?.turn_id && turn.turn_id === p.turn_id) ||
+        (!p.turn_id && i === part.subturns.length - 1));
+      check(part.subturns.some((p, i) => matchesTerminal(p, i) &&
+        usage.slice(0, 3).every(k => (count(p.metrics?.[k]) ?? null) === (count(turnMetrics[k]) ?? null))),
+      'MISSING_METERED_TURN');
+      const rows = part.subturns.map((p, i) => nativeUsage({
+        ...(p.metrics ?? {}),
+        reasoning_tokens: matchesTerminal(p, i) ? turnMetrics.reasoning_tokens ?? null : p.metrics?.reasoning_tokens ?? null,
+      }, p));
+      checkTotals(node.llm_metrics, rows, usage);
     }
     if (!part.infer || !part.events?.length) continue;
     const node = owners.get(part.events[0].fact_id);
     check(node?.id === id, 'MISSING_METERED_TURN');
-    const rows = part.subturns.map(p => {
+    const rows = part.subturns.map((p, i) => {
       if (!p.event) {
         const turn = part.row.turn;
-        const original = turn && (turn.turn_id === p.turn_id || p.metrics === turn.metrics) ? turn.metrics : null;
+        const matchesTurn = Boolean(turn && ((turn.turn_id && turn.turn_id === p.turn_id) ||
+          (!p.turn_id && i === part.subturns.length - 1 && turn.metrics)));
+        const original = matchesTurn ? turn.metrics : null;
         return nativeUsage({ ...p.metrics, reasoning_tokens: original?.reasoning_tokens ?? null }, p);
       }
       const source = raw.get(p.event.fact_id);
@@ -432,7 +446,8 @@ export function auditReplay(replay) {
           const identity = part?.subturns[i] ?? source;
           const raw = ledger.get(source.fact_id);
           const turn = part?.row.turn;
-          const matchesTurn = turn && (turn.turn_id === identity.turn_id || identity.metrics === turn.metrics);
+          const matchesTurn = Boolean(turn && ((turn.turn_id && turn.turn_id === identity.turn_id) ||
+            (!identity.turn_id && part && i === part.subturns.length - 1 && turn.metrics)));
           const original = raw ? { ...raw.metrics, ...raw } : { ...source,
             reasoning_tokens: matchesTurn ? turn.metrics?.reasoning_tokens ?? null : null };
           return nativeUsage(original, identity);
@@ -455,7 +470,8 @@ export function auditReplay(replay) {
   }
   check(billedMerges.size === merges.size, 'MISSING_MERGE_BILL');
   for (const child of children) check(!roots.has(child), 'CHILD_DOUBLE_BILLED');
-  auditMetering(replay.facts, owners, workers, snapshot.orphan_facts, nativeUsage);
+  const nodesById = new Map(snapshot.traces.flatMap(g => g.nodes.filter(n => !n.non_billing_ref).map(n => [n.id, n])));
+  auditMetering(replay.facts, owners, workers, snapshot.orphan_facts, nativeUsage, nodesById);
   const rawRuns = new Map(replay.facts.filter(f => f.kind === 'occ_run').map(f => [f.fact_id, f.payload]));
   for (const run of linked.runs.values()) {
     const raw = rawRuns.get(run.fact_id);

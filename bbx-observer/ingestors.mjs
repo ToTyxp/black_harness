@@ -77,7 +77,9 @@ function ledgerFact(event, source, ordinal) {
     payload.step_ts = metrics.created_at;
     kind = 'ledger_agy_step';
   } else if (hook) kind = 'ledger_hook';
-  else if (turnActions.has(action)) {
+  else if (action === 'budget_rejected' && provider === null && component !== 'codex_runner') {
+    kind = 'ledger_occ_op';
+  } else if (turnActions.has(action)) {
     check(provider === 'codex');
     kind = 'ledger_turn';
   } else kind = 'ledger_occ_op';

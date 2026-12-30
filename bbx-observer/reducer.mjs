@@ -189,7 +189,9 @@ function materializeRounds(g, run, wave, owner, children) {
       deliverables: list(row.deliverables ?? row.turn?.deliverables).map(v => typeof v === 'string' ? v : v?.path)
         .filter(v => shortText(v) !== undefined && v.length),
       read_pins_count: (part.read_pins ?? part.lease?.read_pins ?? []).length,
-      dynamic_read_pins_count: Object.keys(row.dynamic_read_pins ?? {}).length }));
+      dynamic_read_pins_count: Array.isArray(row.dynamic_read_pins)
+        ? new Set(row.dynamic_read_pins.map(p => p?.path).filter(p => typeof p === 'string' && p.length > 0)).size
+        : Object.keys(row.dynamic_read_pins ?? {}).length }));
     g.edge(origin, local, label);
     gates.set(slice_id, local);
     gates.set(row, local);

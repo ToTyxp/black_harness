@@ -1604,31 +1604,79 @@ test('long AGY details keep head and tail steps with elision marker, report goal
   assert.equal(coordDetail.truncated, false);
   assert.ok(coordDetail.steps.length >= 1);
 
-  // 4. Inherited dynamic_read_pins across reverify round recover prior authorized read ranges
+  // 4. Inherited dynamic_read_pins list across reverify + multi-version same-path pins across continuation rebase
   rollout(f, 'worker-dyn', [
-    ['t-r1', JSON.stringify({ state: 'need_context', reads: [{ path: 'src/lib.js', start_line: 10, end_line: 25 }] })],
-    ['t-r1-end', 'completed'],
+    ['t-r1', JSON.stringify({ state: 'need_context', reads: [
+      { path: 'src/lib.js', start_line: 10, end_line: 25 },
+      { path: 'src/rebased.js', start_line: 1, end_line: 8 },
+    ] })],
+    ['t-r1-end', 'blocked on rebase'],
+  ]);
+  rollout(f, 'worker-dyn-r3', [
+    ['t-r3', JSON.stringify({ state: 'need_context', reads: [
+      { path: 'src/rebased.js', start_line: 40, end_line: 55 },
+    ] })],
+    ['t-r3-end', 'completed after rebase'],
   ]);
   save(join(root, 'runs/dyn-inherit.json'), {
     run_id: 'dyn-inherit', instance_id: branch.instance_id, planned_slices: ['s'],
     slices: {
       s: {
-        generation: 2,
+        generation: 3,
         rounds: [
-          { round_id: 'r1', generation: 1, state: 'finished', ok: false, pinned_oid: 'c'.repeat(40),
-            dynamic_read_pins: { 'src/lib.js': 'b'.repeat(40) },
+          { round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
+            pinned_oid: 'c'.repeat(40), candidate_round_id: 'r1',
+            dynamic_read_pins: [
+              { path: 'src/lib.js', blob_oid: 'b'.repeat(40) },
+              { path: 'src/rebased.js', blob_oid: '1'.repeat(40) },
+            ],
             attempt_states: { a1: 'started' }, context_attempt_states: { 'a1:ctx1': 'started' },
             prior_turn_ids: { a1: 't-r1' },
             turn: { session_id: 'worker-dyn', turn_id: 't-r1-end', exit_code: 0 },
             verify: { ok: false, reason: 'VERIFY_NONZERO_EXIT' } },
           { round_id: 'r2', generation: 2, dispatch_kind: 'reverify', state: 'finished', ok: true,
-            pinned_oid: 'c'.repeat(40), dynamic_read_pins: { 'src/lib.js': 'b'.repeat(40) },
+            pinned_oid: 'c'.repeat(40), candidate_round_id: 'r1',
+            dynamic_read_pins: [
+              { path: 'src/lib.js', blob_oid: 'b'.repeat(40) },
+              { path: 'src/rebased.js', blob_oid: '1'.repeat(40) },
+            ],
             verify: { ok: true, setup_ms: 5, exec_ms: 12, postcheck_ms: 2 } },
+          { round_id: 'r3', generation: 3, dispatch_kind: 'worker', state: 'finished', ok: true,
+            pinned_oid: 'd'.repeat(40), candidate_round_id: 'r3',
+            dynamic_read_pins: [
+              { path: 'src/lib.js', blob_oid: 'b'.repeat(40) },
+              { path: 'src/rebased.js', blob_oid: '1'.repeat(40) },
+              { path: 'src/rebased.js', blob_oid: '2'.repeat(40) },
+            ],
+            attempt_states: { a3: 'started' }, context_attempt_states: { 'a3:ctx1': 'started' },
+            prior_turn_ids: { a3: 't-r3' },
+            turn: { session_id: 'worker-dyn-r3', turn_id: 't-r3-end', exit_code: 0 },
+            verify: { ok: true, setup_ms: 4, exec_ms: 9, postcheck_ms: 1 } },
         ],
       },
     },
   });
   const inheritedSlice = await readDetail(repo, 'slice:dyn-inherit/s/2');
-  assert.deepEqual(inheritedSlice.reads, [{ path: 'src/lib.js', start_line: 10, end_line: 25 }]);
+  assert.deepEqual(inheritedSlice.dynamic_read_pins, {
+    'src/lib.js': 'b'.repeat(40),
+    'src/rebased.js': '1'.repeat(40),
+  });
+  assert.deepEqual(inheritedSlice.reads, [
+    { path: 'src/lib.js', start_line: 10, end_line: 25 },
+    { path: 'src/rebased.js', start_line: 1, end_line: 8 },
+  ]);
   assert.equal(inheritedSlice.ranges_unavailable, false);
+  const rebasedSlice = await readDetail(repo, 'slice:dyn-inherit/s/3');
+  assert.deepEqual(rebasedSlice.dynamic_read_pins, {
+    'src/lib.js': 'b'.repeat(40),
+    'src/rebased.js': ['1'.repeat(40), '2'.repeat(40)],
+  });
+  assert.deepEqual(rebasedSlice.reads, [
+    { path: 'src/rebased.js', start_line: 40, end_line: 55 },
+    { path: 'src/lib.js', start_line: 10, end_line: 25 },
+    { path: 'src/rebased.js', start_line: 1, end_line: 8 },
+  ]);
+  const rebasedGate = (await readTraceSnapshot(repo)).traces.flatMap(g => g.nodes)
+    .find(n => n.id === 'local_gate:dyn-inherit:s:r3');
+  assert.equal(rebasedGate.det_metrics.dynamic_read_pins_count, Object.keys(rebasedSlice.dynamic_read_pins).length);
 });

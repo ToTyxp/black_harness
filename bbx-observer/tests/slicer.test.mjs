@@ -848,3 +848,79 @@ test('multi-dispatch from one parent turn to one child thread links all child tu
   const over = await indexCodexRollouts(caches);
   assert.deepEqual(over.find(f => f.kind === 'codex_turn_span' && f.payload.session_id === 'p-multi').payload.child_turns, []);
 });
+
+test('detail buffer preserves chronological step order across head-to-tail boundary and cliTool accepts quoted JSON arrays', async t => {
+  const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  // 1. Mixed-length consecutive steps crossing 128 KiB headLimit never invert request/receipt order
+  //    (both < 1 MiB without truncation and > 1 MiB with elision)
+  const orderPath = join(dir, '.gemini/antigravity/brain/order-check/.system_generated/logs/transcript.jsonl');
+  const lockRow = { type: 'USER_INPUT', created_at: ts, content: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo=${repo}]` };
+  const medium = 'm'.repeat(3900);
+  const rows = [lockRow];
+  // 32 medium steps (~127.7 KiB of 131,072B headLimit), then a 4000B request crossing 128 KiB, then a short 40B follow-up
+  for (let i = 1; i <= 32; i++) {
+    rows.push({ type: 'PLANNER_RESPONSE', step_index: i, created_at: at(i), content: `seq-${String(i).padStart(4, '0')}-${medium}` });
+  }
+  rows.push({ type: 'PLANNER_RESPONSE', step_index: 33, created_at: at(33), content: `seq-0033-request-${'q'.repeat(3950)}` });
+  rows.push({ type: 'USER_INPUT', created_at: at(34), content: 'seq-0034-short-receipt' });
+  save(orderPath, jsonl(rows));
+  const nonTruncated = await sliceAgyTrajectory('order-check', { full: true, allowedSteps: new Set() }, caches);
+  assert.equal(nonTruncated.truncated, false);
+  const nonTruncSeqs = nonTruncated.steps.slice(1).map(s => Number(/seq-(\d{4})/.exec(s.summary)[1]));
+  assert.deepEqual(nonTruncSeqs, [...nonTruncSeqs].sort((a, b) => a - b));
+  assert.equal(nonTruncSeqs.at(-2), 33);
+  assert.equal(nonTruncSeqs.at(-1), 34);
+
+  // Append more mixed-length steps to exceed 1 MiB and confirm head + elided + tail remain strictly ordered
+  const extra = [];
+  for (let i = 35; i <= 580; i++) {
+    const body = i % 2 === 0 ? 'r'.repeat(3900) : 's';
+    extra.push({ type: 'PLANNER_RESPONSE', step_index: i, created_at: at(i), content: `seq-${String(i).padStart(4, '0')}-${body}` });
+  }
+  appendFileSync(orderPath, '\n' + jsonl(extra) + '\n');
+  const truncated = await sliceAgyTrajectory('order-check', { full: true, allowedSteps: new Set() }, caches);
+  assert.equal(truncated.truncated, true);
+  const elidedIdx = truncated.steps.findIndex(s => s.kind === 'elided');
+  assert.ok(elidedIdx > 1);
+  // Step 33 crossed headLimit into tail and was evicted; step 34 must NOT have leaked backward into head!
+  const headSeqs = truncated.steps.slice(1, elidedIdx).map(s => Number(/seq-(\d{4})/.exec(s.summary)[1]));
+  const tailSeqs = truncated.steps.slice(elidedIdx + 1).map(s => Number(/seq-(\d{4})/.exec(s.summary)[1]));
+  assert.deepEqual(headSeqs, Array.from({ length: 32 }, (_, i) => i + 1));
+  assert.ok(tailSeqs[0] > 34);
+  assert.equal(tailSeqs.at(-1), 580);
+  assert.deepEqual(tailSeqs, [...tailSeqs].sort((a, b) => a - b));
+
+  // Same head->tail boundary ordering check on Codex rollout trajectory
+  const codexOrderPath = rollout(dir, 'codex-order');
+  const codexRows = [meta('codex-order'), msg('task_started', 't-ord')];
+  for (let i = 1; i <= 750; i++) {
+    codexRows.push(msg('item_completed', 't-ord', { item: { type: 'tool_' + String(i).padStart(4, '0'),
+      tool: 'n_' + 'x'.repeat(i === 710 ? 110 : 90), started_at_ms: i * 10, completed_at_ms: i * 10 + 5 } }));
+  }
+  codexRows.push(msg('task_complete', 't-ord', { last_agent_message: 'done' }));
+  save(codexOrderPath, jsonl(codexRows));
+  await indexCodexRollouts(caches);
+  const codexSliced = await sliceCodexTrajectory('codex-order', 't-ord', { allowedTurnIds: new Set(['t-ord']) }, caches);
+  const ordinals = codexSliced.steps.filter(s => s.ordinal != null).map(s => s.ordinal);
+  assert.deepEqual(ordinals, [...ordinals].sort((a, b) => a - b));
+
+  // 2. cliTool supports single/double-quoted JSON array literals (--slices / --lease-ids) while rejecting unquoted brackets
+  const cliPath = join(dir, '.gemini/antigravity/brain/cli-json/.system_generated/logs/transcript.jsonl');
+  save(cliPath, jsonl([
+    lockRow,
+    { type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), tool_calls: [{ name: 'run_command',
+      args: { CommandLine: `bbx submit "${repo}" --branch feat/ui --request-id req1 --verify-cmd "npm test" --slices '[{"slice_id":"s1","scope":{"allowed":["src/**"]}}]'` } }] },
+    { type: 'GENERIC', content: JSON.stringify({ run_id: 'r1' }) },
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), tool_calls: [{ name: 'run_command',
+      args: { CommandLine: `bbx wait "${repo}" --branch feat/ui --lease-ids '["l1"]'` } }] },
+    { type: 'GENERIC', content: JSON.stringify({ timed_out: true, pending: ['l1'] }) },
+  ]));
+  const cliFacts = await ingestAgySteps('cli-json', {
+    repo, singleRepo: true, stepRepos: new Map([[1, repo], [2, repo]]),
+    localIds: { runs: new Set(['r1']), leases: new Set(['l1']) },
+  }, caches);
+  assert.equal(cliFacts[0].payload.single_repo, true);
+  assert.equal(cliFacts[0].payload.boundary_steps, undefined);
+  assert.deepEqual(cliFacts.slice(1).map(f => f.payload.tool_name), ['bbx_submit', 'bbx_wait']);
+});

@@ -42,16 +42,17 @@ const elidedBytes = Buffer.byteLength(JSON.stringify(elidedStep)) + 1;
 
 function detailBuffer() {
   const head = [], tail = [];
-  let headBytes = 0, tailBytes = 0, elided = false, clipped = false;
+  let headBytes = 0, tailBytes = 0, inTail = false, elided = false, clipped = false;
   function add(step, { rawBytes = 0, wasClipped = false } = {}) {
     const bytes = Buffer.byteLength(JSON.stringify(step)) + 1;
     const effective = Math.max(bytes, rawBytes);
-    if (!elided && headBytes + bytes <= headLimit && headBytes + tailBytes + effective <= limit) {
+    if (!inTail && !elided && headBytes + bytes <= headLimit && headBytes + effective <= limit) {
       head.push({ step, bytes });
       headBytes += bytes;
       if (wasClipped) clipped = true;
       return true;
     }
+    inTail = true;
     if (!elided && headBytes + tailBytes + effective <= limit) {
       tail.push({ step, bytes });
       tailBytes += bytes;
@@ -610,12 +611,14 @@ function cliTool(args) {
   const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
   if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
   if (!mentionsBbx(line)) return Object.hasOwn(args, 'repo') ? null : {};
-  if (Object.hasOwn(args, 'repo') || /[\n\\$`;&|<>(){}*?!~#\[\]]/.test(line)) return { unverified: true };
+  if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return { unverified: true };
   const source = line.trim(), argv = [];
-  const word = /[ \t]*(?:"([^"']*)"|'([^"']*)'|([^ \t"']+))(?=[ \t]|$)/y;
+  const word = /[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t"']+))(?=[ \t]|$)/y;
   while (word.lastIndex < source.length) {
     const match = word.exec(source);
     if (!match) return { unverified: true };
+    if (match[1] !== undefined && match[1].includes('!')) return { unverified: true };
+    if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return { unverified: true };
     argv.push(match[1] ?? match[2] ?? match[3]);
   }
   const [program, verb] = argv;

@@ -668,19 +668,47 @@ function detailDeliverables(items) {
   });
 }
 
-function detailReadPins(pins) {
-  if (!pins || typeof pins !== 'object') throw invalid();
-  // Python persists an ordered list of blob pins. The detail contract indexes them by path.
-  const entries = Array.isArray(pins)
-    ? pins.map(pin => [pin?.path, pin?.blob_oid])
-    : Object.entries(pins);
-  const result = new Map();
-  for (const [path, oid] of entries) {
-    if (typeof path !== 'string' || !path || typeof oid !== 'string' || !oid ||
-        (result.has(path) && result.get(path) !== oid)) throw invalid();
-    result.set(path, oid);
+function parseReadPins(pins, { allowMultiVersion = false, lenient = false } = {}) {
+  if (!pins || typeof pins !== 'object') {
+    if (lenient) return new Map();
+    throw invalid();
   }
-  return Object.fromEntries(result);
+  const pairs = [];
+  if (Array.isArray(pins)) {
+    for (const pin of pins) pairs.push([pin?.path, pin?.blob_oid]);
+  } else {
+    for (const [path, value] of Object.entries(pins)) {
+      if (allowMultiVersion && Array.isArray(value)) {
+        for (const oid of value) pairs.push([path, oid]);
+      } else {
+        pairs.push([path, value]);
+      }
+    }
+  }
+  const versions = new Map();
+  for (const [path, oid] of pairs) {
+    if (typeof path !== 'string' || !path || typeof oid !== 'string' || !oid) {
+      if (lenient) continue;
+      throw invalid();
+    }
+    const list = versions.get(path) ?? [];
+    if (!list.includes(oid)) {
+      if (!allowMultiVersion && list.length > 0) {
+        if (lenient) continue;
+        throw invalid();
+      }
+      list.push(oid);
+      versions.set(path, list);
+    }
+  }
+  return versions;
+}
+
+function detailReadPins(pins, { allowMultiVersion = false } = {}) {
+  // Python persists an ordered list of {path, blob_oid} pins; rebasing a blocked
+  // continuation can retain multiple ordered blob versions for the same path.
+  const versions = parseReadPins(pins, { allowMultiVersion });
+  return Object.fromEntries([...versions].map(([path, list]) => [path, list.length === 1 ? list[0] : list]));
 }
 
 async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, requested) {
@@ -698,8 +726,11 @@ async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, re
       !assumptions.every(value => typeof value === 'string')) throw invalid();
   const deliverables = detailDeliverables(row?.deliverables ?? row?.turn?.deliverables ?? []);
   const read_pins = detailReadPins(part?.read_pins ?? []);
-  const dynamic_read_pins = detailReadPins(row?.dynamic_read_pins ?? {});
-  const currentTurns = new Set(), inheritedParts = [];
+  const currentVersions = parseReadPins(row?.dynamic_read_pins ?? {}, { allowMultiVersion: true });
+  const dynamic_read_pins = Object.fromEntries(
+    [...currentVersions].map(([path, list]) => [path, list.length === 1 ? list[0] : list]),
+  );
+  const currentTurns = [], inheritedParts = [];
   const wantedBySession = new Map();
   const enqueue = (session_id, turn_id) => {
     const grant = linked.grants.codex.get(session_id);
@@ -709,21 +740,36 @@ async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, re
     return true;
   };
   for (const { session_id, turn_id } of part?.subturns ?? []) {
-    if (enqueue(session_id, turn_id)) currentTurns.add(`${session_id}:${turn_id}`);
+    if (enqueue(session_id, turn_id)) currentTurns.push(`${session_id}:${turn_id}`);
   }
-  if (Object.keys(dynamic_read_pins).length > 0) {
+  if (currentVersions.size > 0) {
+    const candidateRoundId = row?.candidate_round_id;
+    const candidatePin = row?.pinned_oid;
     const priorParts = run.rounds.filter(p => p.slice_id === slice_id && p.round < round)
-      .sort((a, b) => b.round - a.round);
+      .sort((a, b) => {
+        const aExp = Number(Boolean(candidateRoundId && a.row?.round_id === candidateRoundId)) * 2 +
+          Number(Boolean(candidatePin && a.row?.pinned_oid === candidatePin));
+        const bExp = Number(Boolean(candidateRoundId && b.row?.round_id === candidateRoundId)) * 2 +
+          Number(Boolean(candidatePin && b.row?.pinned_oid === candidatePin));
+        return (bExp - aExp) || (b.round - a.round);
+      });
     for (const priorPart of priorParts) {
-      const priorDyn = priorPart.row?.dynamic_read_pins;
-      if (!priorDyn || typeof priorDyn !== 'object' || Array.isArray(priorDyn)) continue;
-      const sharedPaths = Object.keys(dynamic_read_pins).filter(path => priorDyn[path] === dynamic_read_pins[path]);
-      if (!sharedPaths.length) continue;
+      const priorVersions = parseReadPins(priorPart.row?.dynamic_read_pins ?? {}, { allowMultiVersion: true, lenient: true });
+      if (!priorVersions.size) continue;
+      const sharedKeys = [];
+      for (const [path, oids] of currentVersions) {
+        const priorOids = priorVersions.get(path);
+        if (!priorOids) continue;
+        for (const oid of oids) {
+          if (priorOids.includes(oid)) sharedKeys.push([path, `${path}\0${oid}`]);
+        }
+      }
+      if (!sharedKeys.length) continue;
       const turns = [];
       for (const { session_id, turn_id } of priorPart.subturns ?? []) {
         if (enqueue(session_id, turn_id)) turns.push(`${session_id}:${turn_id}`);
       }
-      if (turns.length) inheritedParts.push({ turns: new Set(turns), sharedPaths: new Set(sharedPaths) });
+      if (turns.length) inheritedParts.push({ turns, sharedKeys });
     }
   }
   const readsByTurn = new Map();
@@ -741,26 +787,38 @@ async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, re
       if (!['TRACE_UNAVAILABLE', 'ENOENT'].includes(error.code)) throw error;
     }
   }
-  const reads = [], coveredPaths = new Set();
+  const reads = [], seenRanges = new Set(), coveredVersionKeys = new Set();
+  const addRange = range => {
+    const sig = `${range.path}\0${range.start_line}\0${range.end_line}`;
+    if (seenRanges.has(sig)) return;
+    seenRanges.add(sig);
+    reads.push(range);
+  };
   for (const id of currentTurns) {
     for (const range of readsByTurn.get(id) ?? []) {
-      if (Object.hasOwn(dynamic_read_pins, range.path)) {
-        reads.push(range);
-        coveredPaths.add(range.path);
-      }
+      const oids = currentVersions.get(range.path);
+      if (!oids) continue;
+      addRange(range);
+      coveredVersionKeys.add(`${range.path}\0${oids.at(-1)}`);
     }
   }
-  for (const { turns, sharedPaths } of inheritedParts) {
-    const missing = [...sharedPaths].filter(path => !coveredPaths.has(path));
-    if (!missing.length) continue;
-    const missingSet = new Set(missing);
+  for (const { turns, sharedKeys } of inheritedParts) {
+    const missingPaths = new Set();
+    for (const [path, vKey] of sharedKeys) {
+      if (!coveredVersionKeys.has(vKey)) missingPaths.add(path);
+    }
+    if (!missingPaths.size) continue;
+    const matchedPaths = new Set();
     for (const id of turns) {
       for (const range of readsByTurn.get(id) ?? []) {
-        if (missingSet.has(range.path)) {
-          reads.push(range);
-          coveredPaths.add(range.path);
+        if (missingPaths.has(range.path)) {
+          addRange(range);
+          matchedPaths.add(range.path);
         }
       }
+    }
+    for (const [path, vKey] of sharedKeys) {
+      if (matchedPaths.has(path)) coveredVersionKeys.add(vKey);
     }
   }
   const detail = { run_id, slice_id, round, intent, summary, assumptions, deliverables, read_pins, dynamic_read_pins,

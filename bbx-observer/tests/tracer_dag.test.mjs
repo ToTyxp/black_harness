@@ -1101,19 +1101,26 @@ test('pre-start vs post-start budget_rejected worker turns separate start proof,
       metrics: { policy_id: 'guard:rpc_roles.worker.readonly', started_attempt_ids: ['post-att'],
         session_id: 'unauth-post', turn_id: 'unauth-turn-post',
         input_tokens: 48, cached_input_tokens: 12, output_tokens: 9, reasoning_tokens: 4 } },
+    { event_id: 'evt-cli-reject', ts: now, component: 'bbx_cli',
+      action: 'budget_rejected', exit_code: 2, is_anomaly: true, anomaly_type: 'BUDGET_REJECTED',
+      local_only: { repo, raw_diag: 'MAX_ATTEMPTS_EXCEEDED' }, metrics: {} },
   ].map(r => JSON.stringify(r)).join('\n'));
   const occ = await ingestOcc({ primary: repo, root });
   const ledger = await ingestLedger(Date.parse(now), 1);
+  assert.equal(ledger.corrupt.events, 0);
   assert.equal(ledger.rawCounts.ledger_turns, 2);
+  assert.equal(ledger.rawCounts.occ_ops, 1);
   const makeReplay = facts => {
     const linked = correlateFacts({ repo, facts });
     const counts = { ...occ.rawCounts, ledger_events: facts.filter(f => f.kind.startsWith('ledger_')).length,
-      ledger_turns: facts.filter(f => f.kind === 'ledger_turn').length, agy_steps: 0, hooks: 0, occ_ops: 0 };
+      ledger_turns: facts.filter(f => f.kind === 'ledger_turn').length, agy_steps: 0, hooks: 0,
+      occ_ops: facts.filter(f => f.kind === 'ledger_occ_op').length };
     return { facts, linked, snapshot: { traces: reduceTraceGraphs(linked), raw_counts: counts,
       accounted_counts: counts, orphan_facts: linked.orphan_facts } };
   };
   const replay = makeReplay([...occ.facts, ...ledger.facts]);
   assert.equal(auditReplay(replay).dual_bill_ok, true);
+  assert.ok(replay.snapshot.traces.flatMap(g => g.nodes).some(n => n.id === 'event:evt-cli-reject' && n.exec_kind === 'det'));
   // Pre-start rejection has no worker_infer air node and no body grant; post-start bills 48/9/4 without body grant
   const tree = replay.snapshot.traces.find(g => g.trace_id === `tree:${branch.instance_id}`);
   assert.equal(tree.nodes.some(n => n.id === 'worker_infer:budget:pre:r1'), false);
@@ -1139,6 +1146,45 @@ test('pre-start vs post-start budget_rejected worker turns separate start proof,
   assert.equal(auditReplay(occOnlyReplay).dual_bill_ok, true);
   assert.equal(occOnlyReplay.snapshot.traces[0].bill.llm.input_tokens, 48);
   assert.equal(occOnlyReplay.linked.grants.codex.size, 0);
+
+  // Historical (>14d ledger expired) successful OCC worker round + retained native rollout reasoning_tokens passes auditReplay
+  const histOccFacts = [
+    instance('hist-inst'),
+    fact('occ_run', 'hist-run', {
+      run_id: 'hist-run', instance_id: 'hist-inst',
+      slices: {
+        s: {
+          rounds: [{
+            round_id: 'r1', state: 'finished', ok: true, fence_ok: true,
+            attempt_states: { h1: 'started' },
+            turn: { ok: true, exit_code: 0, session_id: 'hist-sess', turn_id: 'hist-turn',
+              metrics: { started_attempt_ids: ['h1'], input_tokens: 60, cached_input_tokens: 20, output_tokens: 15 } },
+            verify: { ok: true, exec_ms: 10 },
+          }],
+        },
+      },
+    }),
+  ];
+  const histRollouts = [
+    fact('codex_session_meta', 'hist-sess', { session_id: 'hist-sess', cwd: '/repo', parent_thread_id: null }),
+    fact('codex_turn_span', 'hist-sess:hist-turn', {
+      session_id: 'hist-sess', turn_id: 'hist-turn', ambiguous: false, reasoning_tokens: 11, child_turns: [],
+    }),
+  ];
+  const histLinked = correlateFacts({ repo: '/repo', facts: [...histOccFacts, ...histRollouts] });
+  const histTraces = reduceTraceGraphs(histLinked);
+  const histReplay = {
+    facts: histOccFacts, rollouts: histRollouts, linked: histLinked,
+    snapshot: {
+      traces: histTraces,
+      raw_counts: { instances: 1, runs: 1, slice_rounds: 1, started_attempts: 1, ledger_events: 0, ledger_turns: 0, agy_steps: 0, hooks: 0, occ_ops: 0 },
+      accounted_counts: { instances: 1, runs: 1, slice_rounds: 1, started_attempts: 1, ledger_events: 0, ledger_turns: 0, agy_steps: 0, hooks: 0, occ_ops: 0 },
+      orphan_facts: histLinked.orphan_facts,
+    },
+  };
+  assert.equal(auditReplay(histReplay).dual_bill_ok, true);
+  assert.equal(histTraces[0].bill.llm.input_tokens, 60);
+  assert.equal(histTraces[0].bill.llm.reasoning_tokens, 11);
 });
 
 test('interrupted tier-retry reservation with cleared lease turn_id recovers thread grant only for executed prior turns', () => {
