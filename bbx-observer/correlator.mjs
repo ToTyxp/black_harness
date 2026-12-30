@@ -1,4 +1,6 @@
-import { CanonicalFact, OrphanFact, QueryError, agyDetailId, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
+import { CanonicalFact, OrphanFact, QueryError, agyDetailId, commitOid, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
+
+const mergeOid = value => commitOid(value) ?? value;
 
 const time = value => Date.parse(value);
 const short = value => value?.replace(/^refs\/heads\//, '');
@@ -743,14 +745,14 @@ function corroborateReceipt(p, original, row, run, instances, leasesById, delega
       return null;
     }
     const targetBranch = p.target_ref ?? p.call_branch ?? event.branch;
-    const targetSha = p.verified_sha ?? event.verified_sha;
+    const targetSha = mergeOid(p.verified_sha ?? event.verified_sha);
     const targetRow = row ?? (targetBranch && targetSha
-      ? only([...instances.values()].filter(r => r.merge && r.merge.verified_sha === targetSha &&
+      ? only([...instances.values()].filter(r => r.merge && mergeOid(r.merge.verified_sha) === targetSha &&
           short(r.target_ref) === reviewBranch(targetBranch)))
       : null);
     if (!targetRow?.merge) return null;
     if (p.instance_id && targetRow.instance_id !== p.instance_id) return null;
-    if (targetSha && targetRow.merge.verified_sha && targetRow.merge.verified_sha !== targetSha) return null;
+    if (targetSha && targetRow.merge.verified_sha && mergeOid(targetRow.merge.verified_sha) !== targetSha) return null;
     if (targetBranch && short(targetRow.target_ref) !== reviewBranch(targetBranch)) return null;
     if (p.tool_name === 'bbx_merge_main'
       ? (targetRow.merge.dest_ref && short(targetRow.merge.dest_ref) !== 'main')
@@ -936,7 +938,8 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     }
     if (transcript && !row && (p.tool_name === 'bbx_merge_branch' || p.tool_name === 'bbx_merge_main') &&
         !p.instance_id && (p.target_ref || p.call_branch) && p.verified_sha) {
-      row = only(rows.filter(r => r.merge && r.merge.verified_sha === p.verified_sha &&
+      const targetSha = mergeOid(p.verified_sha);
+      row = only(rows.filter(r => r.merge && mergeOid(r.merge.verified_sha) === targetSha &&
         short(r.target_ref) === reviewBranch(p.target_ref ?? p.call_branch)));
     }
     const eventMatch = pointer && tool != null && tool === p.tool_name;
@@ -947,7 +950,7 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     const isMergeTool = p.tool_name === 'bbx_merge_branch' || p.tool_name === 'bbx_merge_main';
     const merging = isMergeTool && !!row?.merge &&
       (!p.instance_id || p.instance_id === row.instance_id) &&
-      (!p.verified_sha || !row.merge.verified_sha || row.merge.verified_sha === p.verified_sha) &&
+      (!p.verified_sha || !row.merge.verified_sha || mergeOid(row.merge.verified_sha) === mergeOid(p.verified_sha)) &&
       (!p.call_branch || reviewBranch(p.call_branch) === short(row.target_ref)) &&
       (p.tool_name === 'bbx_merge_main'
         ? (!row.merge.dest_ref || short(row.merge.dest_ref) === 'main')

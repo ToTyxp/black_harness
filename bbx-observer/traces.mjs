@@ -2,7 +2,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   MAX_JSONL_LINE_BYTES, ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
 import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
-import { CanonicalFact, QueryError, agyDetailId, branch, count, detailId, goalSummary, identifier, localPath,
+import { CanonicalFact, QueryError, agyDetailId, branch, commitOid, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
   hash, inspect, names, read, resolvePhysicalPath, resolveTrustedGuidanceRoots, roots, systemPath,
@@ -2653,8 +2653,9 @@ function cliTool(args) {
       if (!branch(val)) return attachMeta({ unverified: true, repo });
       params.call_branch = val;
     } else if (posKind === 'verified_sha') {
-      if (!identifier(val)) return attachMeta({ unverified: true, repo });
-      params.verified_sha = val;
+      const oid = commitOid(val);
+      if (!oid) return attachMeta({ unverified: true, repo });
+      params.verified_sha = oid;
     } else if (posKind === 'run_id') {
       if (!identifier(val)) return attachMeta({ unverified: true, repo });
       params.run_id = val;
@@ -2788,8 +2789,8 @@ function tools(row) {
           item.call_branch = rawBranch;
         }
         if (Object.hasOwn(params, 'verified_sha')) {
-          const sha = unquote(params.verified_sha);
-          if (!identifier(sha)) return null;
+          const sha = commitOid(unquote(params.verified_sha));
+          if (!sha) return null;
           item.verified_sha = sha;
         }
       }
@@ -2800,7 +2801,7 @@ function tools(row) {
           item[idKey] = idVal;
         }
       }
-      if (cli) Object.defineProperty(item, 'via_cli', { value: true, enumerable: false });
+      if (cli) item.via_cli = true;
       bbx.push(item);
     }
     items.push(item);
@@ -2814,7 +2815,7 @@ function receipt(row, tool, viaCli = false) {
   const truncatedContent = Array.isArray(row.truncated_fields) && row.truncated_fields.includes('content');
   let contentData = truncatedContent ? null : argumentObject(row.content);
   if (!contentData && viaCli && !truncatedContent && typeof row.content === 'string') {
-    const outMatch = /\nCommand output:\r?\n([\s\S]+)$/.exec(row.content);
+    const outMatch = /(?:^|\r?\n)Command output:\r?\n([\s\S]+)$/.exec(row.content);
     if (outMatch) contentData = argumentObject(outMatch[1].trim());
   }
   const data = contentData ?? (row.error != null ? argumentObject(row.error) : null);
@@ -2908,8 +2909,9 @@ function receipt(row, tool, viaCli = false) {
   if ((tool === 'bbx_merge_branch' || tool === 'bbx_merge_main') && data) {
     if (Object.hasOwn(data, 'ok') && data.ok !== true) return null;
     if (data.verified_sha != null) {
-      if (!identifier(data.verified_sha)) return null;
-      result.verified_sha = data.verified_sha;
+      const sha = commitOid(data.verified_sha);
+      if (!sha) return null;
+      result.verified_sha = sha;
     }
     for (const refKey of ['target_ref', 'dest_ref']) {
       if (data[refKey] == null) continue;
@@ -3027,20 +3029,26 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
       return;
     }
     const { items, bbx } = parsed;
+    const stripInternal = ({ via_cli: _, ...rest }) => rest;
+    const viaCliFlags = bbx.map(b => Boolean(b.via_cli));
     const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
-      ...tokens(row.token_usage ?? row), tools: items.map(item => ({ ...item })),
+      ...tokens(row.token_usage ?? row), tools: items.map(stripInternal),
       ...(hostRepos.length ? { host_repos: [...hostRepos] } : {}),
       ...(hostCwds.length ? { host_cwds: [...hostCwds] } : {}),
       ...(hostReads.length ? { host_reads: [...hostReads] } : {}),
       ...(hostRecursiveReads.length ? { host_recursive_reads: [...hostRecursiveReads] } : {}),
       ...(hostWrites.length ? { host_writes: [...hostWrites] } : {}),
       ...(hostShells.length ? { host_shells: [...hostShells] } : {}) };
-    if (bbx.length === 1) Object.assign(step, bbx[0]);
-    if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
+    if (bbx.length === 1) Object.assign(step, stripInternal(bbx[0]));
+    if (bbx.length > 1) step.bbx_calls = bbx.map(stripInternal);
     index.steps.set(step_index, step);
     index.bytes += Buffer.byteLength(JSON.stringify(step)) + 64;
-    for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
-      const binding = { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells };
+    const targetCalls = step.bbx_calls ?? (bbx.length ? [step] : []);
+    for (const [callIdx, item] of targetCalls.entries()) {
+      const binding = {
+        step, item, viaCli: Boolean(viaCliFlags[callIdx]),
+        bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells,
+      };
       if (item.call_id) {
         const other = index.calls.get(item.call_id);
         if (index.calls.has(item.call_id)) {
@@ -3067,8 +3075,8 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
   if (row?.type === 'GENERIC') {
     const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
     if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
-      const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells } = binding;
-      const fields = receipt(row, item.tool_name, Boolean(item.via_cli));
+      const { step, item, viaCli, bbxRepos, hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells } = binding;
+      const fields = receipt(row, item.tool_name, Boolean(viaCli));
       const branchMismatch = Boolean(fields && item.call_branch && fields.target_ref &&
         normBranchName(item.call_branch) !== normBranchName(fields.target_ref));
       if (!fields || branchMismatch || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {

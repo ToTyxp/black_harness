@@ -521,41 +521,67 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         trunk_status = next(b for b in pre_merge_status["branches"] if b["branch"] == trunk)
         self.assertEqual(trunk_status["agy_lead_session_id"], long_lead_cid)
 
-        # Execute real bbx merge-branch and review PASS (storing review report under brain/<125-char-cid>/scratch/...) + bbx merge-main
-        merge_sub_receipt = self._local_bbx(self.runtime, "merge-branch", str(repo), sub, sub_sha, "--cleanup")
+        # Execute real bbx submit (for wrapped CLI run_id attribution), bbx merge-branch (mixed-case OID), review PASS, and bbx merge-main (mixed-case OID)
+        sub_spec = [{"slice_id": "s_cli", "intent": "CLI wrapped submit", "scope": {"allowed": ["sub_cli.txt"]},
+                     "edits": [{"op": "replace", "path": "sub_cli.txt", "new": "cli-ok\n"}], "verify_cmd": "test -s sub_cli.txt"}]
+        with patch("assembly.bbx_cli.launch_jobs"):
+            sub_batch = self._local_bbx(
+                self.runtime, "submit", str(repo), "--branch", sub, "--request-id", "req-cli-wrap",
+                "--run-id", "run-cli-wrap", "--slices", json.dumps(sub_spec),
+            )
+        sub_ticket, = sub_batch["tickets"]
+        self._run_ticket(repo, sub_ticket)
+        self.wait_pair_ticket((str(repo), "--branch", sub), sub_ticket)
+        sub_sha = subprocess.check_output(["git", "-C", str(sub_wt), "rev-parse", "HEAD"], text=True).strip()
+        mixed_sub_sha = sub_sha[:20].upper() + sub_sha[20:]
+        merge_sub_receipt = self._local_bbx(self.runtime, "merge-branch", str(repo), sub, mixed_sub_sha, "--cleanup")
+        self.assertEqual(merge_sub_receipt["verified_sha"], sub_sha)
         trunk_wt = Path(trunk_open["child_wt"])
         trunk_sha = subprocess.check_output(["git", "-C", str(trunk_wt), "rev-parse", "HEAD"], text=True).strip()
+        mixed_trunk_sha = trunk_sha.upper()
         with patch.object(self.runtime.runner, "run_turn", return_value=PASS):
             rev_receipt = self._local_bbx(self.runtime, "review", str(repo), "--branch", trunk, "--agy-session", long_lead_cid)
         self.assertIn(long_lead_cid, rev_receipt["out_path"])
         self.assertEqual(rev_receipt["verdict"], "PASS")
         with patch("assembly.bbx_cli.confirm_merge", return_value=None):
-            merge_main_receipt = self._local_bbx(self.runtime, "merge-main", str(repo), trunk, trunk_sha, "--cleanup")
+            merge_main_receipt = self._local_bbx(self.runtime, "merge-main", str(repo), trunk, mixed_trunk_sha, "--cleanup")
+        self.assertEqual(merge_main_receipt["verified_sha"], trunk_sha)
 
-        # Coordinator conversation executing both CLI merge-branch and CLI merge-main via run_command + GENERIC output
+        def wrap_cli_out(payload):
+            return (
+                "Created At: 2026-12-30T18:00:00Z\nCompleted At: 2026-12-30T18:00:01Z\n"
+                "Command exited with code 0.\n\nCommand output:\n" + json.dumps(payload) + "\n"
+            )
+
+        # Coordinator conversation:
+        # - step 1: CLI bbx submit WITHOUT --run-id flag, relying SOLELY on wrapped Command output run_id/preflight_event_id!
+        # - step 2: Parallel CLI merge-branch (mixed-case OID) + MCP merge-main (uppercase OID) in one step, wrapped CLI output!
         coord_cid = "coord_" + ("y" * 119)
         self.assertEqual(len(coord_cid), 125)
         coord_transcript = self.home / ".gemini/antigravity/brain" / coord_cid / ".system_generated/logs/transcript.jsonl"
         coord_transcript.parent.mkdir(parents=True, exist_ok=True)
-        wrapped_merge_main_out = (
-            "Created At: 2026-12-30T18:00:00Z\nCompleted At: 2026-12-30T18:00:01Z\n"
-            "Command exited with code 0.\n\nCommand output:\n" + json.dumps(merge_main_receipt) + "\n"
-        )
         coord_transcript.write_text(
             "\n".join(json.dumps(r) for r in [
                 {"type": "USER_INPUT", "created_at": now_iso, "content": "MERGE_VIA_CLI"},
                 {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
-                 "input_tokens": 110, "output_tokens": 12, "content": "CLI_MERGE_BRANCH_STEP",
-                 "tool_calls": [{"id": "mb1", "name": "run_command", "arguments": {
-                     "CommandLine": f"~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-branch {repo} {sub} {sub_sha} --cleanup",
+                 "input_tokens": 90, "output_tokens": 10, "content": "CLI_WRAPPED_SUBMIT_STEP",
+                 "tool_calls": [{"id": "sb1", "name": "run_command", "arguments": {
+                     "CommandLine": f"bbx submit {repo} --branch {sub} --request-id req-cli-wrap --verify-cmd true",
                  }}]},
-                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "mb1", "content": json.dumps(merge_sub_receipt)},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "sb1",
+                 "content": wrap_cli_out({"ok": True, "run_id": "run-cli-wrap"})},
                 {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": now_iso,
-                 "input_tokens": 130, "output_tokens": 14, "content": "CLI_MERGE_MAIN_STEP",
-                 "tool_calls": [{"id": "mm2", "name": "run_command", "arguments": {
-                     "CommandLine": f"bbx merge-main {repo} {trunk} {trunk_sha} --cleanup",
-                 }}]},
-                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "mm2", "content": wrapped_merge_main_out},
+                 "input_tokens": 110, "output_tokens": 12, "content": "CLI_MERGE_BRANCH_STEP",
+                 "tool_calls": [
+                     {"id": "mb2a", "name": "run_command", "arguments": {
+                         "CommandLine": f"~/.gemini/config/plugins/bbx-runtime/bin/bbx merge-branch {repo} {sub} {mixed_sub_sha} --cleanup",
+                     }},
+                     {"id": "mb2b", "name": "run_command", "arguments": {
+                         "CommandLine": f"bbx merge-main {repo} {trunk} {mixed_trunk_sha} --cleanup",
+                     }},
+                 ]},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "mb2a", "content": wrap_cli_out(merge_sub_receipt)},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "mb2b", "content": wrap_cli_out(merge_main_receipt)},
             ]) + "\n",
             encoding="utf-8",
         )
@@ -563,7 +589,7 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
         }), self.runtime)
 
-        # Also exercise restricted-coordinator tool summary view by metering a foreign step on another repo in a 2nd coordinator
+        # Also exercise restricted-coordinator tool summary view for wrapped CLI submit + mixed-case CLI merge-branch & MCP merge-main
         foreign_repo = self.tmp / "foreign-cli"
         self.init_repo(foreign_repo)
         shared_cid = "shared-cli-merge-coord"
@@ -573,15 +599,29 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             "\n".join(json.dumps(r) for r in [
                 {"type": "USER_INPUT", "created_at": now_iso, "content": "SHARED_PRIVATE_PROMPT"},
                 {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
-                 "input_tokens": 20, "output_tokens": 2, "content": "SHARED_LOCAL_MERGE_PROSE",
-                 "tool_calls": [{"id": "sm1", "name": "run_command", "arguments": {
-                     "CommandLine": f"bbx merge-main {repo} {trunk} {trunk_sha} --cleanup",
+                 "input_tokens": 15, "output_tokens": 2, "content": "SHARED_WRAPPED_SUBMIT_PROSE",
+                 "tool_calls": [{"id": "ss0", "name": "run_command", "arguments": {
+                     "CommandLine": f"bbx submit {repo} --branch {sub} --request-id req-cli-wrap",
                  }}]},
-                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "sm1",
-                 "content": json.dumps({k: v for k, v in merge_main_receipt.items() if k != "preflight_event_id"})},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "ss0",
+                 "content": wrap_cli_out({"ok": True, "run_id": "run-cli-wrap"})},
                 {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": now_iso,
+                 "input_tokens": 20, "output_tokens": 2, "content": "SHARED_LOCAL_MERGE_PROSE",
+                 "tool_calls": [
+                     {"id": "sm1", "name": "run_command", "arguments": {
+                         "CommandLine": f"bbx merge-branch {repo} {sub} {mixed_sub_sha} --cleanup",
+                     }},
+                     {"id": "sm2", "name": "bbx_merge_main", "arguments": {
+                         "repo": str(repo), "branch": trunk, "verified_sha": mixed_trunk_sha,
+                     }},
+                 ]},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "sm1",
+                 "content": wrap_cli_out({k: v for k, v in merge_sub_receipt.items() if k != "preflight_event_id"})},
+                {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "sm2",
+                 "content": json.dumps({k: v for k, v in merge_main_receipt.items() if k != "preflight_event_id"})},
+                {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": now_iso,
                  "input_tokens": 30, "output_tokens": 3, "content": "SHARED_FOREIGN_PROSE",
-                 "tool_calls": [{"id": "sf2", "name": "run_command", "arguments": {
+                 "tool_calls": [{"id": "sf3", "name": "run_command", "arguments": {
                      "CommandLine": f"bbx status {foreign_repo}",
                  }}]},
             ]) + "\n",
@@ -599,13 +639,16 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             repo, f"agy:{coord_cid}", f"agy:{shared_cid}", f"review:{trunk_open['instance_id']}/1",
         )
         tree_graph, = (g for g in snap["traces"] if g["trace_id"] == f"tree:{trunk_open['instance_id']}")
-        # CLI merge steps (110 + 130 + 20) + locked 125-char squad lead step (77) are billed on the delivery tree!
-        self.assertEqual(tree_graph["bill"]["llm"]["input_tokens"], 77 + 110 + 130 + 20)
+        # Wrapped CLI submit (90 + 15) + parallel mixed-case merge steps (110 + 20) + locked 125-char squad lead step (77) are ALL billed on the delivery tree!
+        self.assertEqual(tree_graph["bill"]["llm"]["input_tokens"], 77 + 90 + 110 + 15 + 20)
+        self.assertIn("CLI_WRAPPED_SUBMIT_STEP", json.dumps(coord_detail))
         self.assertIn("CLI_MERGE_BRANCH_STEP", json.dumps(coord_detail))
-        self.assertIn("CLI_MERGE_MAIN_STEP", json.dumps(coord_detail))
-        self.assertEqual([(s["step_index"], s["summary"]) for s in shared_detail["steps"]], [(1, "bbx_merge_main")])
+        self.assertEqual(
+            [(s["step_index"], s["summary"]) for s in shared_detail["steps"]],
+            [(1, "bbx_submit"), (2, "bbx_merge_branch"), (2, "bbx_merge_main")],
+        )
         self.assertNotIn("SHARED_PRIVATE_PROMPT", json.dumps(shared_detail))
         self.assertIn('"verdict": "PASS"', rev_detail["report"])
         # 3 host denials on the 125-char session emit SECURITY_DENY alert
         self.assertIn("SECURITY_DENY", [a["code"] for a in snap["alerts"]["active"]])
-        self.verify_trace(repo, snap, instances=0, merges=2, reviews=0, runs=0, slice_rounds=0, started_attempts=0)
+        self.verify_trace(repo, snap, instances=0, merges=2, reviews=0, runs=1, slice_rounds=1, started_attempts=0)

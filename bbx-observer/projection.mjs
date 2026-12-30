@@ -2,6 +2,8 @@ const TURN_TIMEOUT_EXIT_CODE = 124;
 const scalar = valid => value => valid(value) ? value : undefined;
 const boolean = scalar(value => typeof value === 'boolean');
 const identifier = scalar(value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(value));
+const commitOid = value => typeof value === 'string' && /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(value)
+  ? value.toLowerCase() : undefined;
 const agySessionId = scalar(value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value));
 const detailId = scalar(value => typeof value === 'string' && /^(?!.*[.][.])[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(value));
 const agyDetailId = scalar(value => typeof value === 'string' && /^(?!.*[.][.])[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value));
@@ -356,7 +358,7 @@ export function projectPoolLive(input) {
   return pool;
 }
 
-export { scalar, boolean, identifier, agySessionId, detailId, agyDetailId, ruleId, checked, count, positiveCount, signedInt,
+export { scalar, boolean, identifier, commitOid, agySessionId, detailId, agyDetailId, ruleId, checked, count, positiveCount, signedInt,
   rate, ratio, timestamp, shortText, localPath, oneOf, nullable, sequence, record };
 
 export class QueryError extends Error {
