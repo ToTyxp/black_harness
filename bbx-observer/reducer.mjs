@@ -25,8 +25,21 @@ function totals(rows, fields, zero = []) {
 
 import { handoffDiagnostic } from './projection.mjs';
 
+function unwrapInferencePart(p) {
+  const src = p.event ?? p;
+  const m = src.metrics ?? p.metrics;
+  if (!m) return src;
+  return {
+    ...p, ...m, ...src,
+    duration_ms: rate(src.duration_ms) ?? rate(m.duration_ms) ?? rate(p.duration_ms),
+    started_at: src.started_at ?? m.started_at ?? p.started_at,
+    ended_at: src.ended_at ?? m.ended_at ?? p.ended_at,
+    ts: src.ts ?? m.ts ?? p.ts,
+  };
+}
+
 function inference(parts, children, provider = 'codex') {
-  const rows = parts.map(p => p.event ?? p.metrics ?? p);
+  const rows = parts.map(unwrapInferencePart);
   const sums = totals(rows, [...tokens, ...latency], counters);
   const last = rows.at(-1) ?? {};
   const subturns = [], child_turns = [], seen = new Set();
@@ -111,9 +124,12 @@ function reviewNodes(g, row, children) {
     let end = pre;
     if (r.mode !== 'gate_only_skip') {
       const e = r.event;
-      end = g.add('review_infer', 'review_infer:' + id, { ...fields, status: blocked(r) ? 'blocked' : 'passed',
-        session_id: identifier(e?.session_id), turn_id: identifier(e?.turn_id), fact_ids: e ? [e.fact_id] : [] },
-      inference(e ? [e] : [], children));
+      const inf = inference(e ? [e] : [], children);
+      end = g.add('review_infer', 'review_infer:' + id, { ...fields,
+        started_at: fields.started_at ?? inf.subturns[0]?.started_at ?? null,
+        ended_at: fields.ended_at ?? inf.subturns[0]?.ended_at ?? null,
+        status: blocked(r) ? 'blocked' : 'passed',
+        session_id: identifier(e?.session_id), turn_id: identifier(e?.turn_id), fact_ids: e ? [e.fact_id] : [] }, inf);
       g.edge(pre, end, 'review_input', { artifact_id: identifier(r.reviewed_sha) });
     }
     if (blocked(r)) g.alert('UNRESOLVED_BLOCK', end, row.merge || r !== row.reviews.at(-1));
@@ -527,10 +543,13 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     const g = graph(e.trace_id), state = branches.get(e.instance_id);
     const kind = e.gate_failure ? 'review_preflight' : e.inference ? 'exec_infer' : 'control_event';
     const id = e.gate_failure ? `rev_gate_fail:${e.instance_id}:${e.event_id}` : 'event:' + e.event_id;
-    const node = g.add(kind, id, { fact_ids: [e.fact_id], ended_at: at(e.ts),
+    const inf = e.inference ? inference([e], children) : null;
+    const node = g.add(kind, id, { fact_ids: [e.fact_id],
+      ...(inf?.subturns[0]?.started_at ? { started_at: inf.subturns[0].started_at } : {}),
+      ended_at: at(e.ts),
       instance_id: e.trace_id === 'unbound_stream' ? undefined : identifier(e.instance_id),
       session_id: e.inference ? identifier(e.session_id) : undefined, turn_id: e.inference ? identifier(e.turn_id) : undefined },
-    e.inference ? inference([e], children) : gate(kind, { exit_code: e.exit_code }));
+    inf ?? gate(kind, { exit_code: e.exit_code }));
     if (e.gate_failure) {
       g.edge(state.open, node, 'contract');
       g.alert('HARD_EXEC_FAIL', node, state.merge || state.reviews.some(r => time(r.r.ended_at) > time(e.ts)));

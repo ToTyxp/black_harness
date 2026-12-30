@@ -402,32 +402,30 @@ function indexTurns(events) {
 export async function reviewAncestors(common, { instances, runs, delegations }, cache) {
   const scopes = new Map();
   function scope(id) {
-    if (!scopes.has(id)) scopes.set(id, { wanted: new Set(), stops: new Set(), bases: new Set() });
+    if (!scopes.has(id)) scopes.set(id, { wanted: new Set(), forkBases: new Set(), mainBases: new Set() });
     return scopes.get(id);
   }
   function add(set, ...oids) {
     for (const oid of oids) if (isOid(oid)) set.add(oid);
   }
   for (const row of instances.values()) {
-    const { wanted, stops, bases } = scope(row.instance_id);
-    add(stops, row.main_base_sha, row.base_sha, row.merge?.history?.main_base_sha, row.merge?.history?.base_sha);
-    add(bases, row.contract?.base_sha);
-    for (const r of row.reviews ?? []) add(stops, r.main_base_sha, r.base_sha);
+    const { wanted, forkBases, mainBases } = scope(row.instance_id);
+    // Only pre-branch creation bases are valid boundaries across all reviews of the instance.
+    // Mid-branch run.base_sha or delegation.base_sha may sit at or after earlier outputs/reviews.
+    add(forkBases, row.base_sha, row.contract?.base_sha, row.merge?.history?.base_sha);
+    add(mainBases, row.main_base_sha, row.merge?.history?.main_base_sha);
     add(wanted, row.merge?.verified_sha, row.merge?.main_after);
     if (row.parent_instance_id) {
       add(scope(row.parent_instance_id).wanted, row.merge?.verified_sha, row.merge?.main_after);
     }
   }
   for (const d of delegations) {
-    const parentScope = scope(d.parent_instance_id);
-    add(parentScope.wanted, d.merged_oid, d.takeover_oid);
-    add(parentScope.bases, d.base_sha);
+    add(scope(d.parent_instance_id).wanted, d.merged_oid, d.takeover_oid);
   }
   for (const run of runs.values()) {
     if (run.corrupt) continue;
     // A batch freezes the preceding tip, which can itself cover earlier publications.
-    const { wanted, bases } = scope(run.instance_id);
-    add(bases, run.base_sha);
+    const { wanted } = scope(run.instance_id);
     add(wanted, run.landed_oid);
     for (const pub of run.publications ?? [run.landed, run.partial_landed]) {
       if (!pub) continue;
@@ -444,12 +442,18 @@ export async function reviewAncestors(common, { instances, runs, delegations }, 
   for (const row of instances.values()) {
     for (const review of row.reviews) {
       const id = review.instance_id ?? row.instance_id;
-      const { wanted, stops, bases } = scope(id);
-      const boundaries = new Set(stops);
-      for (const baseOid of bases) if (!wanted.has(baseOid)) boundaries.add(baseOid);
-      add(boundaries, review.main_base_sha);
-      if (!id) allArtifacts ??= new Set([...scopes.values()].flatMap(s => [...s.wanted]));
-      queries.push({ tip: review.reviewed_sha, wanted: id ? wanted : allArtifacts, stops: boundaries });
+      const { wanted, forkBases, mainBases } = scope(id);
+      const targetWanted = id ? wanted : (allArtifacts ??= new Set([...scopes.values()].flatMap(s => [...s.wanted])));
+      const boundaries = new Set();
+      for (const baseOid of forkBases) if (!targetWanted.has(baseOid)) boundaries.add(baseOid);
+      if (isOid(review.base_sha) || isOid(review.main_base_sha)) {
+        for (const oid of [review.base_sha, review.main_base_sha]) {
+          if (isOid(oid) && !targetWanted.has(oid)) boundaries.add(oid);
+        }
+      } else {
+        for (const oid of mainBases) if (!targetWanted.has(oid)) boundaries.add(oid);
+      }
+      queries.push({ tip: review.reviewed_sha, wanted: targetWanted, stops: boundaries });
     }
   }
   // Commit parents are immutable. Reachability depends on the current query's boundaries.
@@ -619,6 +623,33 @@ async function displayLead(primary, instance) {
   }
 }
 
+function isVisibleStatusInstance(row, heads, openInstances) {
+  if (row.merge || openInstances.has(row.instance_id) || !heads) return true;
+  return typeof row.target_ref === 'string' ? heads.has(row.target_ref) : true;
+}
+
+function attributeGateFailureInstance(event, branches, mergedIds) {
+  if (event.action !== 'review_gate_failed' || event.instance_ref || !event.branch) return event;
+  const eventMs = Date.parse(event.ts);
+  if (!Number.isFinite(eventMs)) return event;
+  const targetName = short(event.branch);
+  const candidates = branches.filter(b => b.branch === targetName);
+  if (!candidates.length) return event;
+  const matches = [];
+  for (const b of candidates) {
+    const createdMs = Date.parse(b.created_at);
+    const isMerged = b.merged_at != null || mergedIds.has(b.instance_ref);
+    const mergedMs = Date.parse(b.merged_at);
+    if (!Number.isFinite(createdMs) || (isMerged && !Number.isFinite(mergedMs))) {
+      // Incomplete lifecycle evidence cannot prove attribution; if it did not provably end before event.ts, reject ambiguity.
+      if (!isMerged || !Number.isFinite(mergedMs) || mergedMs >= eventMs) return event;
+      continue;
+    }
+    if (createdMs <= eventMs && (!isMerged || eventMs <= mergedMs)) matches.push(b);
+  }
+  return matches.length === 1 ? { ...event, instance_ref: matches[0].instance_ref } : event;
+}
+
 async function statusView({ snapshot, linked, occ, local, checkouts, workspaces, checkout }, heads, now = Date.now()) {
   const { corrupt } = snapshot;
   const activeCutoff = now - ACTIVE_WINDOW_HOURS * 3600 * 1000;
@@ -629,31 +660,44 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
   const status = { checkout_paths: checkouts, branches: [], merges: [], runs: [], leases: [...occ.leases],
     delegations: [], events: [], read_turns: [], corrupt_branches: corrupt.branches, corrupt_merges: corrupt.merges,
     corrupt_runs: corrupt.runs, corrupt_delegations: corrupt.delegations, corrupt_events: corrupt.events };
-  const events = local.map(({ payload: p, ts }) => {
+  const events = local.map(({ repo: factRepo, payload: p, ts }) => {
     const rawSession = p.host_session_id ?? p.conv_id ?? (detailId(p.session_id) ? p.session_id : null);
     const session_ref = rawSession ? hash(rawSession) : null;
-    return { ...p.metrics, ...p, ts, instance_ref: p.instance_id, session_id: detailId(p.session_id) ?? null,
-      session_ref };
+    return { ...p.metrics, ...p, repo: factRepo, ts, instance_ref: p.instance_id ?? null,
+      session_id: detailId(p.session_id) ?? null, session_ref };
   });
   const turns = indexTurns(events);
   const byId = new Map(occ.facts.map(f => [f.fact_id, f]));
+  const openInstances = new Set();
+  for (const lease of occ.leases) {
+    if (!openLease(lease)) continue;
+    if (identifier(lease.instance_id)) openInstances.add(lease.instance_id);
+    for (const [id, row] of linked.instances) {
+      if (short(row.target_ref) === short(lease.branch)) openInstances.add(id);
+    }
+  }
+  const scannedRuns = [];
   for (const run of linked.runs.values()) {
     if (run.corrupt) continue;
     try {
       const { summary, leases } = summarizeRun(run, new Date(byId.get(run.fact_id).ts), turns);
-      status.runs.push(summary);
-      status.leases.push(...leases);
+      if (leases.length && identifier(run.instance_id)) openInstances.add(run.instance_id);
+      scannedRuns.push({ summary, leases });
     } catch (error) {
       if (!(error instanceof QueryError) && error.message !== 'INVALID_STATUS') throw error;
       status.corrupt_runs++;
     }
   }
-  const versions = new Map();
+  const versions = new Map(), deleted = new Set(), deletedBranches = new Set(), mergedIds = new Set();
   for (const row of linked.instances.values()) {
     const id = row.instance_id;
     const instance = row.facts.map(key => byId.get(key)).find(f => f.kind === 'occ_instance');
     const source = instance?.payload;
-    if (!row.merge && instance?.source.startsWith('instances/') && heads && !heads.has(row.target_ref)) continue;
+    if (!isVisibleStatusInstance(row, heads, openInstances)) {
+      deleted.add(id);
+      if (typeof row.target_ref === 'string') deletedBranches.add(short(row.target_ref));
+      continue;
+    }
     if (!row.merge && instance?.source.includes('delegation_branches/') && occ.invalidParents.some(d =>
       d.child_instance_id === id && d.child_branch === short(row.target_ref))) {
       status.corrupt_branches++;
@@ -676,6 +720,7 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
     else status.corrupt_branches++;
     versions.set(id, source?.contract_version);
     if (row.merge) {
+      mergedIds.add(id);
       // The receipt owns publication fields. Only the history schema may supplement them.
       const merge = ObserverMerge({ ...row.merge, ...(history ? mergeHistoryFields(history) : {}),
         reviews: branch?.reviews ?? reviews, instance_ref: id, merged_at: row.merged_at,
@@ -691,6 +736,7 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
       continue;
     }
     status.merges.push(merge);
+    mergedIds.add(receipt.instance_ref);
     if (linked.instances.has(receipt.instance_ref)) continue;
     const branch = ObserverBranch({ branch: short(receipt.target_ref), instance_ref: receipt.instance_ref,
       coordinator: 'agy', created_at: null, merged_at: receipt.merged_at, base_ref: 'refs/heads/main',
@@ -698,14 +744,35 @@ async function statusView({ snapshot, linked, occ, local, checkouts, workspaces,
     if (branch) status.branches.push(branch);
     else status.corrupt_branches++;
   }
+  for (const { summary, leases } of scannedRuns) {
+    if (summary.instance_ref && deleted.has(summary.instance_ref)) continue;
+    status.runs.push(summary);
+    status.leases.push(...leases);
+  }
   for (const d of [...linked.delegations, ...occ.invalidParents]) {
+    if (d.state !== 'ACTIVE' && (deleted.has(d.child_instance_id) || deleted.has(d.parent_instance_id))) continue;
     const leases = status.leases.filter(l => l.instance_id === d.child_instance_id ||
       linked.runs.get(l.run_id)?.instance_id === d.child_instance_id);
     status.delegations.push({ ...d, child_instance_ref: d.child_instance_id, parent_instance_ref: d.parent_instance_id,
       open_child_leases: leases.length, unknown_child_leases: leases.filter(l => l.state === 'UNKNOWN').length });
   }
-  for (const event of events) {
-    if (!withinActiveWindow(event.ts)) continue;
+  const visibleBranchNames = new Set(status.branches.map(b => b.branch));
+  const deletedOnlyBranches = new Set([...deletedBranches].filter(name => !visibleBranchNames.has(name)));
+  const hiddenDeletedPaths = new Set();
+  for (const name of deletedOnlyBranches) {
+    for (const ws of workspaces) {
+      const p = childPath(ws, 'refs/heads/' + name);
+      if (p) {
+        hiddenDeletedPaths.add(p);
+        if (process.platform === 'darwin') hiddenDeletedPaths.add(p.replace(/^\/private\/(tmp|var)\//, '/$1/'));
+      }
+    }
+  }
+  for (let event of events) {
+    if (!withinActiveWindow(event.ts) || hiddenDeletedPaths.has(event.repo)) continue;
+    if (event.instance_ref && deleted.has(event.instance_ref)) continue;
+    if (!event.instance_ref && event.branch && deletedOnlyBranches.has(short(event.branch))) continue;
+    event = attributeGateFailureInstance(event, status.branches, mergedIds);
     if (event.is_anomaly || ['review_gate_failed', 'turn_complete', 'turn_failed', 'tier_retry',
       'verify_failed', 'pre_tool_deny'].includes(event.action)) {
       status.events.push(event);

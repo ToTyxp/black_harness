@@ -1839,3 +1839,58 @@ test('bbx_delegate joint 5-way correlation binds real hashed receipts to tree wh
     assert.deepEqual(denied.grants.agy.get('c-del')?.allowedSteps ?? new Set(), new Set());
   }
 });
+
+test('production ledger_turn top-level duration_ms and ts populate subturn intervals on review_infer and exec_infer', () => {
+  const endTs = ts(10);
+  const expectedStart = new Date(Date.parse(endTs) - 1500).toISOString();
+  const inst = instance('inst-time', {
+    target_ref: 'refs/heads/feat/time', created_at: ts(0),
+    gate_evidence: {
+      instance_id: 'inst-time', created_at: ts(0),
+      review_times: { '/r1.json': { started_at: ts(8), ended_at: endTs, preflight_gate_ms: 120, review_llm_ms: 1500 } },
+    },
+    reviews: [{
+      round: 1, contract_version: 1, out_path: '/r1.json', reviewed_sha: 'a'.repeat(40), main_base_sha: 'b'.repeat(40),
+      verdict: 'PASS', intent_aligned: true,
+    }],
+  });
+  // Production fact_ledger shape: duration_ms and ts live at top-level payload, not inside metrics
+  const revTurn = fact('ledger_turn', 'evt-rev-time', {
+    event_id: 'evt-rev-time', action: 'turn_complete', provider: 'codex', exit_code: 0,
+    duration_ms: 1500,
+    metrics: {
+      policy_id: 'guard:rpc_roles.review.cow', branch: 'feat/time',
+      session_id: 'sess-rev-time', turn_id: 'turn-rev-1',
+      input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_tokens: 10,
+      model: 'gpt-6.3-astra', effort: 'high',
+    },
+  }, 10);
+  const execTurn = fact('ledger_turn', 'evt-exec-time', {
+    event_id: 'evt-exec-time', action: 'turn_complete', provider: 'codex', exit_code: 0,
+    duration_ms: 1500,
+    metrics: {
+      policy_id: 'guard:rpc_roles.exec.readonly',
+      session_id: 'sess-exec-time', turn_id: 'turn-exec-1',
+      input_tokens: 80, cached_input_tokens: 20, output_tokens: 15, reasoning_tokens: 5,
+      model: 'gpt-6.3-astra', effort: 'medium',
+    },
+  }, 10);
+  const traces = reduceTraceGraphs(link([inst, revTurn, execTurn]));
+  const treeGraph = traces.find(g => g.trace_id === 'tree:inst-time');
+  const revNode = treeGraph.nodes.find(n => n.id === 'review_infer:inst-time:r1');
+  assert.equal(revNode.started_at, ts(8));
+  assert.equal(revNode.ended_at, endTs);
+  assert.equal(revNode.llm_metrics.subturns.length, 1);
+  assert.equal(revNode.llm_metrics.subturns[0].duration_ms, 1500);
+  assert.equal(revNode.llm_metrics.subturns[0].started_at, expectedStart);
+  assert.equal(revNode.llm_metrics.subturns[0].ended_at, endTs);
+
+  const unboundGraph = traces.find(g => g.trace_id === 'unbound_stream');
+  const execNode = unboundGraph.nodes.find(n => n.kind === 'exec_infer');
+  assert.equal(execNode.started_at, expectedStart);
+  assert.equal(execNode.ended_at, endTs);
+  assert.equal(execNode.llm_metrics.subturns.length, 1);
+  assert.equal(execNode.llm_metrics.subturns[0].duration_ms, 1500);
+  assert.equal(execNode.llm_metrics.subturns[0].started_at, expectedStart);
+  assert.equal(execNode.llm_metrics.subturns[0].ended_at, endTs);
+});

@@ -626,14 +626,29 @@ class ObserverSubprojectTests(RuntimeTestBase):
                     subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", previous, tip], check=True)
                 self.assertNotIn(tip, tips.values())
                 tips[sid] = tip
+        # Advance main and make a direct thin-wiring/sync commit D on child_wt before the first review
+        (repo / "main_advance.txt").write_text("main-advance\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "main_advance.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "chore:advance main"], check=True)
+        snap = self._local_bbx(self.runtime, "status", str(repo))
+        branch_info = next(b for b in snap["branches"] if b["branch"] == "feat/chain")
+        instance_file = repo / ".git" / "bbx" / "instances"
+        inst_doc = json.loads(next(instance_file.glob("*.json")).read_text(encoding="utf-8"))
+        child_wt = Path(inst_doc["gate_evidence"]["child_wt"])
+        (child_wt / "thin_wire.txt").write_text("direct-commit-D\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(child_wt), "add", "thin_wire.txt"], check=True)
+        subprocess.run(["git", "-C", str(child_wt), "commit", "-m", "chore:direct thin wiring D"], check=True)
+        direct_tip = subprocess.check_output(["git", "-C", str(child_wt), "rev-parse", "HEAD"], text=True).strip()
+        self.assertNotIn(direct_tip, tips.values())
+        self.assertEqual(branch_info["branch"], "feat/chain")
         with patch("tempfile.tempdir", str(self.tmp)), patch.object(self.runtime.runner, "run_turn", return_value=ISSUES):
             review = self._local_bbx(self.runtime, "review", *common)
-        self.assertEqual((review["reviewed_sha"], review["verdict"]), (tips["c"], "ISSUES_FOUND"))
+        self.assertEqual((review["reviewed_sha"], review["verdict"]), (direct_tip, "ISSUES_FOUND"))
 
         def coverage(snapshot):
             graph, = (g for g in snapshot["traces"] if g["reviews"])
             archived, = graph["reviews"]
-            self.assertEqual(archived["reviewed_sha"], tips["c"])
+            self.assertEqual(archived["reviewed_sha"], direct_tip)
             target = f"review_preflight:{archived['instance_id']}:r1"
             edges = [(e["from"], e["to"], e["artifact_id"]) for e in graph["edges"] if e["kind"] == "reduce_join"]
             self.assertCountEqual(edges, [(f"join_gate:wave-{sid}:pub1", target, oid) for sid, oid in tips.items()])
@@ -643,15 +658,17 @@ class ObserverSubprojectTests(RuntimeTestBase):
         original = coverage(before)
         self.verify_trace(repo, before, instances=1, reviews=1, runs=3, slice_rounds=3, started_attempts=3)
         fourth = submit("d")
-        registered, _ = self.trace(repo)
-        self.assertCountEqual(coverage(registered), original)
-        self.verify_trace(repo, registered, instances=1, reviews=1, runs=4, slice_rounds=3, started_attempts=3)
+        registered, registered_warm = self.trace(repo), self.trace(repo)
+        self.assertCountEqual(coverage(registered[0]), original)
+        self.assertCountEqual(coverage(registered_warm[0]), original)
+        self.verify_trace(repo, registered[0], instances=1, reviews=1, runs=4, slice_rounds=3, started_attempts=3)
         with patch.object(self.runtime.runner, "run_turn", side_effect=self.pair_worker):
             self._run_ticket(repo, fourth)
         self.assertNotIn(self.wait_pair_ticket(common, fourth)["landed_oid"], tips.values())
-        published, _ = self.trace(repo)
-        self.assertCountEqual(coverage(published), original)
-        self.verify_trace(repo, published, instances=1, reviews=1, runs=4, slice_rounds=4, started_attempts=4)
+        published, published_warm = self.trace(repo), self.trace(repo)
+        self.assertCountEqual(coverage(published[0]), original)
+        self.assertCountEqual(coverage(published_warm[0]), original)
+        self.verify_trace(repo, published[0], instances=1, reviews=1, runs=4, slice_rounds=4, started_attempts=4)
 
     def submit_pair(self, repo, verify_cmd, *, max_attempts=None):
         self.init_repo(repo)

@@ -822,9 +822,34 @@ test('backfills round intervals from matched ledger events, ignores legacy merge
   assert.equal(s1.ended_at, ts);
   assert.equal(s2.ended_at, null);
   await fs.unlink(join(repo, '.git/refs/heads/feat/ui'));
-  assert.deepEqual((await readStatus(repo)).branches.map(b => b.instance_ref), ['legacy']);
-  save(join(repo, '.git/packed-refs'), 'a'.repeat(40) + ' refs/heads/feat/ui');
+  // While s2 holds an open UNKNOWN lease, current stays visible so the lease retains branch attribution.
   assert.deepEqual((await readStatus(repo)).branches.map(b => b.instance_ref), ['current', 'legacy']);
+  save(join(root, 'runs/r1.json'), {
+    run_id: 'r1', target_ref: branch.target_ref, instance_id: branch.instance_id, planned_slices: ['s1', 's2'],
+    slices: {
+      s1: { lease: null, rounds: [{ turn: { preflight_event_id: 'evt_ok', exit_code: 0 } }] },
+      s2: { lease: null, rounds: [{ turn: { preflight_event_id: 'evt_unk', exit_code: 1 } }] },
+    },
+  });
+  save(join(root, 'runs/gone-run.json'), {
+    run_id: 'gone-run', target_ref: 'refs/heads/feat/deleted', instance_id: 'gone', planned_slices: ['g1'],
+    slices: { g1: { lease: null, rounds: [{ ok: false, verify: { ok: false, reason: 'VERIFY_NONZERO_EXIT' } }] } },
+  });
+  save(journal, jsonl([
+    { ...event, event_id: 'evt_gone_fail', action: 'verify_failed', is_anomaly: true,
+      metrics: { instance_id: 'gone', branch: 'feat/deleted' } },
+    { ...event, event_id: 'evt_gone_gate', action: 'review_gate_failed', is_anomaly: true,
+      metrics: { branch: 'feat/deleted' } },
+  ]));
+  const hiddenStatus = await readStatus(repo);
+  assert.deepEqual(hiddenStatus.branches.map(b => b.instance_ref), ['legacy']);
+  assert.deepEqual(hiddenStatus.runs, []);
+  assert.deepEqual(hiddenStatus.events, []);
+  assert.deepEqual(diagnostics(hiddenStatus, repo).active, []);
+  save(join(repo, '.git/packed-refs'), 'a'.repeat(40) + ' refs/heads/feat/ui');
+  const restoredStatus = await readStatus(repo);
+  assert.deepEqual(restoredStatus.branches.map(b => b.instance_ref), ['current', 'legacy']);
+  assert.deepEqual(restoredStatus.runs.map(r => r.run_id), ['r1']);
 });
 
 test('linked checkouts share discovery, journal and workspaces only with reciprocal registration', async t => {
@@ -1121,7 +1146,7 @@ test('replay escalations require the matching candidate and preserve absent veri
 });
 
 test('journal resumes closed records, isolates derived references and rescans replacements at the cursor', async t => {
-  const { repo, journal, event, save, ts } = fixture(t);
+  const { repo, root, journal, event, save, ts } = fixture(t);
   const now = Date.parse(ts);
   const gate = JSON.stringify({ ...event, action: 'review_gate_failed', metrics: { branch: 'feat/ui', denial_rules: ['rule'] } });
   save(journal, gate + '\n{');
@@ -1130,8 +1155,27 @@ test('journal resumes closed records, isolates derived references and rescans re
   assert.equal(first.corrupt.events, 1);
   assert.equal(first.facts[0].kind, 'ledger_occ_op');
   assert.ok(Object.isFrozen(first.facts[0]) && Object.isFrozen(first.facts[0].payload.metrics.denial_rules));
-  await readStatus(repo, now, first);
+  assert.equal((await readStatus(repo, now, first)).events[0].instance_ref, 'current');
   assert.equal(first.facts[0].payload.instance_id, null);
+  // Same-name --reset recreation after event.ts must keep pre-recreation event unattributed
+  save(join(root, 'instances/ui.json'), {
+    target_ref: 'refs/heads/feat/ui', instance_id: 'recreated', contract_version: 1,
+    gate_evidence: { instance_id: 'recreated', created_at: new Date(now + 5000).toISOString() },
+    contract: { base_ref: 'refs/heads/main' },
+  });
+  assert.equal((await readStatus(repo, now, first)).events[0].instance_ref, null);
+  // Ambiguous same-name instances (e.g. undated legacy receipt alongside active instance) stay unattributed
+  save(join(root, 'instances/ui.json'), {
+    target_ref: 'refs/heads/feat/ui', instance_id: 'current', contract_version: 1,
+    gate_evidence: { instance_id: 'current', created_at: new Date(now - 60000).toISOString() },
+    contract: { base_ref: 'refs/heads/main' },
+  });
+  save(join(root, 'merges/legacy-ui.json'), {
+    instance_id: 'legacy-ui', target_ref: 'refs/heads/feat/ui', reviews: [], run_ids: [],
+    merged_at: new Date(now + 1000).toISOString(),
+  });
+  assert.equal((await readStatus(repo, now, first)).events[0].instance_ref, null);
+  await fs.unlink(join(root, 'merges/legacy-ui.json'));
   await fs.appendFile(journal, JSON.stringify({ ...event, event_id: 'next' }));
   assert.deepEqual(ids(await readJournal(now)), ['e']);
   await fs.appendFile(journal, '\n');
@@ -2199,7 +2243,10 @@ test('end-to-end squad lead preserves prose across published release symlink and
   const foreignRepo = join(dir, 'repo-b');
   save(join(repo, 'README.md'), '# repo A');
   save(join(repo, 'sub/note.txt'), 'local note');
+  save(join(repo, 'sub/filter.jq'), '.ok');
+  save(join(repo, 'data.json'), '{"ok":true}');
   save(join(foreignRepo, 'secret.txt'), 'SIBLING_SHELL_SECRET_BODY');
+  save(join(foreignRepo, 'secret.json'), '{"secret":"SIBLING_SHELL_SECRET_BODY"}');
 
   // Same-repo registered worktree nested inside repo vs independent nested Git repo A/vendor/nested-b
   const sameRepoWt = join(repo, 'nested-wt');
@@ -2269,12 +2316,12 @@ test('end-to-end squad lead preserves prose across published release symlink and
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 3, content: 'LEAD_POST_DELEGATE_LOCAL_SHELL_PROSE',
       tool_calls: [{ id: 'ls3', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n repo README.md',
+        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n repo README.md && jq -f sub/filter.jq data.json',
       }) }] },
-    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: '1\tlocal note\n1:# repo A' },
+    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: '1\tlocal note\n1:# repo A\ntrue' },
   ]));
 
-  // 2. Coordinator running cat -n / grep -n / rg -n reading sibling repo-b file from repo A
+  // 2. Coordinator running cat -n / rg -n / jq -f local.jq reading sibling repo-b file from repo A
   const shellCoordId = 'c0000000-0000-4000-8000-000000000402';
   const shellCoordPath = join(dir, `.gemini/antigravity/brain/${shellCoordId}/.system_generated/logs/transcript.jsonl`);
   save(shellCoordPath, jsonl([
@@ -2287,16 +2334,10 @@ test('end-to-end squad lead preserves prose across published release symlink and
       ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'SHELL_COORD_READ_B_PROSE',
-      tool_calls: [
-        { id: 'sc2a', name: 'run_command', arguments: JSON.stringify({
-          CommandLine: `cat -n "${join(foreignRepo, 'secret.txt')}"`,
-        }) },
-        { id: 'sc2b', name: 'run_command', arguments: JSON.stringify({
-          CommandLine: `rg -n SECRET "${join(foreignRepo, 'secret.txt')}"`,
-        }) },
-      ] },
-    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2a', content: '1\tSIBLING_SHELL_SECRET_BODY' },
-    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2b', content: '1:SIBLING_SHELL_SECRET_BODY' },
+      tool_calls: [{ id: 'sc2a', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: `jq -f sub/filter.jq "${join(foreignRepo, 'secret.json')}"`,
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2a', content: '"SIBLING_SHELL_SECRET_BODY"' },
   ]));
 
   // 3. Coordinator reading independent nested Git repo A/vendor/nested-b

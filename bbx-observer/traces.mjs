@@ -1243,7 +1243,7 @@ function inspectShellSegments(line) {
     }
     if (execBase === 'git') {
       seg.needsCwd = true;
-      let m = 0, afterDashDash = false, sawSubcmd = false;
+      let m = 0, afterDashDash = false, sawSubcmd = false, subcmd = '', noIndex = false;
       while (m < args.length) {
         const arg = args[m++];
         if (!arg.literal) {
@@ -1285,8 +1285,30 @@ function inspectShellSegments(line) {
             if (!next || !next.literal) unverified = true;
             continue;
           }
-          if (val.startsWith('-')) continue;
+          if (val.startsWith('-')) {
+            const eq = val.indexOf('=');
+            if (eq > 0 && isPathLikeArg(val.slice(eq + 1))) seg.readOps.push(val.slice(eq + 1));
+            continue;
+          }
           sawSubcmd = true;
+          subcmd = val.toLowerCase();
+          continue;
+        }
+        if (val === '--no-index') { noIndex = true; continue; }
+        if (subcmd === 'config') {
+          if (val === '--global' || val === '--system' || val === '--blob') { unverified = true; continue; }
+          if (val === '-f' || val === '--file') {
+            if (args[m]) addOperand(args[m++], false);
+            else unverified = true;
+            continue;
+          }
+          if (val.startsWith('--file=') || (val.startsWith('-f') && val.length > 2)) {
+            addOperand({ ...arg, value: val.startsWith('--file=') ? val.slice(7) : val.slice(2) }, false);
+            continue;
+          }
+        }
+        if (!val.startsWith('-') && (noIndex || ['apply', 'hash-object', 'mailinfo', 'stripspace', 'check-ignore'].includes(subcmd))) {
+          addOperand(arg, false);
           continue;
         }
         if (isPathLikeArg(val)) addOperand(arg, false);
@@ -1562,40 +1584,125 @@ function inspectShellSegments(line) {
     }
     if (execBase === 'sed' || execBase === 'awk') {
       seg.needsCwd = true;
+      const isSed = execBase === 'sed';
+      const boolShort = isSed ? 'EnruzsHb' : 'bcCdgNPpS';
+      const boolLong = isSed
+        ? new Set(['--quiet', '--silent', '--regexp-extended', '--posix', '--null-data', '--separate', '--unbuffered', '--sandbox'])
+        : new Set(['--posix', '--traditional', '--lint', '--bignum', '--characters-as-bytes', '--sandbox']);
+      const inspectScriptText = src => {
+        if (typeof src !== 'string') return;
+        collectEmbeddedPaths(src, seg.readOps);
+        if (isSed && /(?:^|[;\n\s}])(?:[rRwWe](?:[\s\t]|$))/.test(src)) unverified = true;
+        if (!isSed && /system\s*\(|getline\b|[|><]/.test(src)) unverified = true;
+      };
       let explicitScript = false, inPlace = false, afterDashDash = false;
       const positionals = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
         if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
         const v = arg.value;
-        if (afterDashDash) { positionals.push(arg); continue; }
+        if (afterDashDash || !v.startsWith('-') || v === '-') { positionals.push(arg); continue; }
         if (v === '--') { afterDashDash = true; continue; }
-        if (execBase === 'sed' && (v === '-i' || v.startsWith('-i') || v === '--in-place' || v.startsWith('--in-place='))) {
+        if (isSed && (v === '-i' || v === '--in-place' || v.startsWith('--in-place='))) {
           inPlace = true;
-          if (v === '-i' && args[m + 1] && !args[m + 1].value.startsWith('-') && args.length - m > 2) m++;
+          if (v === '-i') {
+            if (args[m + 1]?.literal && args[m + 1].value === '') m++;
+            else unverified = true;
+          }
           continue;
         }
-        if (v === '-e' || v === '--expression') {
+        if (v === '-e' || v === '--expression' || (!isSed && v === '--source')) {
           explicitScript = true;
-          const sc = args[++m];
-          if (sc && execBase === 'awk' && /system\s*\(|getline\b/.test(sc.value)) unverified = true;
-          continue;
-        }
-        if (v === '-f' || v === '--file') {
-          explicitScript = true;
-          if (args[m + 1]) addOperand(args[++m], false);
+          if (args[m + 1]) inspectScriptText(args[++m].value);
           else unverified = true;
           continue;
         }
-        if (execBase === 'awk' && (v === '-F' || v === '-v')) { m++; continue; }
-        if (v.startsWith('-')) continue;
-        positionals.push(arg);
+        if (v === '-f' || v === '--file' || (!isSed && (v === '-i' || v === '--include'))) {
+          if (v === '-f' || v === '--file') explicitScript = true;
+          unverified = true;
+          if (args[m + 1]) addOperand(args[++m], false);
+          continue;
+        }
+        if (!isSed && (v === '-F' || v === '--field-separator')) {
+          if (args[m + 1]) m++;
+          else unverified = true;
+          continue;
+        }
+        if (!isSed && (v === '-v' || v === '--assign')) {
+          const next = args[++m];
+          if (!next) { unverified = true; continue; }
+          const eq = next.value.indexOf('=');
+          if (eq > 0 && isPathLikeArg(next.value.slice(eq + 1))) seg.readOps.push(next.value.slice(eq + 1));
+          continue;
+        }
+        if (v.startsWith('--')) {
+          const eq = v.indexOf('=');
+          if (eq > 0) {
+            const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
+            if (flagKey === '--expression' || (!isSed && flagKey === '--source')) {
+              explicitScript = true;
+              inspectScriptText(rhs);
+            } else if (flagKey === '--file' || (!isSed && flagKey === '--include')) {
+              if (flagKey === '--file') explicitScript = true;
+              unverified = true;
+              addOperand({ ...arg, value: rhs }, false);
+            } else if (!isSed && flagKey === '--field-separator') {
+              // non-file delimiter
+            } else if (!isSed && flagKey === '--assign') {
+              const innerEq = rhs.indexOf('=');
+              if (innerEq > 0 && isPathLikeArg(rhs.slice(innerEq + 1))) seg.readOps.push(rhs.slice(innerEq + 1));
+            } else {
+              unverified = true;
+              if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+            }
+          } else if (!boolLong.has(v)) {
+            unverified = true;
+          }
+          continue;
+        }
+        if (isSed && v.startsWith('-i') && v.length > 2) { inPlace = true; continue; }
+        if (!isSed && (v.startsWith('-F') || v.startsWith('-v')) && v.length > 2) {
+          if (v.startsWith('-v')) {
+            const eq = v.indexOf('=');
+            if (eq > 0 && isPathLikeArg(v.slice(eq + 1))) seg.readOps.push(v.slice(eq + 1));
+          }
+          continue;
+        }
+        let handledCombined = false;
+        for (let idx = 1; idx < v.length; idx++) {
+          const ch = v[idx];
+          if (boolShort.includes(ch)) continue;
+          const tail = v.slice(idx + 1);
+          if (ch === 'e') {
+            explicitScript = true;
+            if (tail) inspectScriptText(tail);
+            else if (args[m + 1]) inspectScriptText(args[++m].value);
+            else unverified = true;
+            handledCombined = true;
+            break;
+          }
+          if (ch === 'f') {
+            explicitScript = true;
+            unverified = true;
+            if (tail) addOperand({ ...arg, value: tail }, false);
+            else if (args[m + 1]) addOperand(args[++m], false);
+            handledCombined = true;
+            break;
+          }
+          unverified = true;
+        }
+        if (handledCombined) continue;
       }
-      if (!explicitScript && positionals[0] && execBase === 'awk' && /system\s*\(|getline\b/.test(positionals[0].value)) {
-        unverified = true;
-      }
+      if (!explicitScript && positionals[0]) inspectScriptText(positionals[0].value);
       const fileArgs = explicitScript ? positionals : positionals.slice(1);
-      for (const fArg of fileArgs) addOperand(fArg, inPlace);
+      for (const fArg of fileArgs) {
+        if (!isSed && /^[A-Za-z_][A-Za-z0-9_]*=/.test(fArg.value)) {
+          const rhs = fArg.value.slice(fArg.value.indexOf('=') + 1);
+          if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+          continue;
+        }
+        addOperand(fArg, inPlace);
+      }
       segments.push(seg);
       continue;
     }
@@ -1709,14 +1816,38 @@ function inspectShellSegments(line) {
         const arg = args[m];
         if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.writeOps); continue; }
         const v = arg.value;
-        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
-        if (!afterDashDash && (v === '-t' || v === '--target-directory' || v === '-S' || v === '--suffix' || v === '-m')) {
-          if ((v === '-t' || v === '--target-directory') && args[m + 1]) addOperand(args[++m], true);
-          else m++;
+        if (afterDashDash || !v.startsWith('-') || v === '-') { pos.push(arg); continue; }
+        if (v === '--') { afterDashDash = true; continue; }
+        if (isCopyMove && (v === '-t' || v === '--target-directory')) {
+          if (args[m + 1]) addOperand(args[++m], true);
+          else unverified = true;
           continue;
         }
-        if (!afterDashDash && v.startsWith('-') && v !== '-') continue;
-        pos.push(arg);
+        if (isCopyMove && v.startsWith('--target-directory=')) {
+          addOperand({ ...arg, value: v.slice('--target-directory='.length) }, true);
+          continue;
+        }
+        if ((execBase === 'touch' || execBase === 'chmod') && (v === '-r' || v === '--reference')) {
+          if (args[m + 1]) addOperand(args[++m], false);
+          else unverified = true;
+          continue;
+        }
+        if ((execBase === 'touch' || execBase === 'chmod') && v.startsWith('--reference=')) {
+          addOperand({ ...arg, value: v.slice('--reference='.length) }, false);
+          continue;
+        }
+        if ((isCopyMove && (v === '-S' || v === '--suffix')) ||
+            ((execBase === 'mkdir' || execBase === 'install') && (v === '-m' || v === '--mode')) ||
+            (execBase === 'touch' && (v === '-d' || v === '--date' || v === '-t'))) {
+          if (args[m + 1]) m++;
+          else unverified = true;
+          continue;
+        }
+        if (v.startsWith('-')) {
+          const eq = v.indexOf('=');
+          if (eq > 0 && isPathLikeArg(v.slice(eq + 1))) addOperand({ ...arg, value: v.slice(eq + 1) }, true);
+          continue;
+        }
       }
       if (isCopyMove) {
         for (const pArg of pos) addOperand(pArg, false);
@@ -1729,6 +1860,7 @@ function inspectShellSegments(line) {
     }
     if (buildRunnerCommands.has(execBase)) {
       seg.needsCwd = true;
+      if (execBase === 'npx') unverified = true;
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
         if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
@@ -1739,10 +1871,19 @@ function inspectShellSegments(line) {
           else seg.writeOps.push(next.value);
           continue;
         }
-        if (['-f', '--file', '--makefile', '--manifest-path'].includes(v)) {
+        if (['-f', '--file', '--makefile', '--manifest-path', '-I', '--include-dir'].includes(v)) {
           const next = args[++m];
           if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
           else addOperand(next, false);
+          continue;
+        }
+        if (v.startsWith('-C') && v.length > 2) {
+          if (arg.hasGlob) unverified = true;
+          else seg.writeOps.push(v.slice(2));
+          continue;
+        }
+        if ((v.startsWith('-f') || v.startsWith('-I')) && v.length > 2) {
+          addOperand({ ...arg, value: v.slice(2) }, false);
           continue;
         }
         if (v.startsWith('-')) {
@@ -1761,29 +1902,80 @@ function inspectShellSegments(line) {
     }
     if (execBase === 'jq') {
       seg.needsCwd = true;
-      let afterDashDash = false;
+      const jqBoolShort = 'cnrRsSeMSCabj0';
+      const jqBoolLong = new Set([
+        '--compact-output', '--null-input', '--raw-output', '--raw-output0', '--raw-input',
+        '--slurp', '--sort-keys', '--exit-status', '--monochrome-output', '--color-output',
+        '--ascii-output', '--unbuffered', '--join-output', '--tab', '--seq', '--stream', '--stream-errors',
+      ]);
+      let afterDashDash = false, fromFile = false;
       const pos = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
         if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
         const v = arg.value;
-        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
-        if (!afterDashDash && ['--arg', '--argjson', '--slurpfile', '--rawfile'].includes(v)) {
-          const isFileArg = v === '--slurpfile' || v === '--rawfile';
-          m++;
-          if (isFileArg && args[m + 1]) addOperand(args[++m], false);
-          else m++;
+        if (afterDashDash || !v.startsWith('-') || v === '-') { pos.push(arg); continue; }
+        if (v === '--') { afterDashDash = true; continue; }
+        if (v === '--args' || v === '--jsonargs') { unverified = true; break; }
+        if (v === '--indent') {
+          if (args[m + 1]?.literal && /^\d+$/.test(args[m + 1].value)) m++;
+          else unverified = true;
           continue;
         }
-        if (!afterDashDash && (v === '-f' || v === '--from-file')) {
+        if (['--arg', '--argjson', '--slurpfile', '--rawfile'].includes(v)) {
+          const isFileArg = v === '--slurpfile' || v === '--rawfile';
+          const nameArg = args[++m], valArg = args[++m];
+          if (!nameArg || !valArg) { unverified = true; continue; }
+          if (isFileArg) addOperand(valArg, false);
+          continue;
+        }
+        if (v === '-f' || v === '--from-file') {
+          fromFile = true;
           if (args[m + 1]) addOperand(args[++m], false);
           else unverified = true;
           continue;
         }
-        if (!afterDashDash && v.startsWith('-')) continue;
-        pos.push(arg);
+        if (v === '-L' || v === '--library-path') {
+          if (args[m + 1]) addOperand(args[++m], false);
+          else unverified = true;
+          continue;
+        }
+        if (v.startsWith('--')) {
+          const eq = v.indexOf('=');
+          if (eq > 0) {
+            const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
+            if (flagKey === '--from-file') {
+              fromFile = true;
+              addOperand({ ...arg, value: rhs }, false);
+            } else if (flagKey === '--library-path') {
+              addOperand({ ...arg, value: rhs }, false);
+            } else if (flagKey === '--indent') {
+              if (!/^\d+$/.test(rhs)) unverified = true;
+            } else {
+              unverified = true;
+              if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+            }
+          } else if (!jqBoolLong.has(v)) {
+            unverified = true;
+          }
+          continue;
+        }
+        for (let idx = 1; idx < v.length; idx++) {
+          const ch = v[idx];
+          if (jqBoolShort.includes(ch)) continue;
+          const tail = v.slice(idx + 1);
+          if (ch === 'f' || ch === 'L') {
+            if (ch === 'f') fromFile = true;
+            if (tail) addOperand({ ...arg, value: tail }, false);
+            else if (args[m + 1]) addOperand(args[++m], false);
+            else unverified = true;
+            break;
+          }
+          unverified = true;
+        }
       }
-      for (const fArg of pos.slice(1)) addOperand(fArg, false);
+      const fileArgs = fromFile ? pos : pos.slice(1);
+      for (const fArg of fileArgs) addOperand(fArg, false);
       segments.push(seg);
       continue;
     }

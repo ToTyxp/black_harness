@@ -1174,7 +1174,10 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   save(join(nestedForeign, 'nested-secret.txt'), 'NESTED_SUBREPO_SECRET');
 
   // 4. Sibling foreign repo + symlink inside repo pointing to sibling foreign repo
+  save(join(repo, 'filter.jq'), '.ok');
+  save(join(repo, 'data.json'), '{"ok":true}');
   save(join(foreign, 'secret.txt'), 'FOREIGN_SIBLING_SECRET');
+  save(join(foreign, 'secret.json'), '{"secret":"FOREIGN_JSON_SECRET"}');
   symlinkSync(join(foreign, 'secret.txt'), join(repo, 'escape-link.txt'));
 
   // 5. Published release symlink layout (scripts/publish-release.sh:417-424) + retired snapshot + rogue external symlink
@@ -1209,7 +1212,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'LOCAL_CHECKS',
       tool_calls: [
         { id: 'c1', name: 'run_command', arguments: {
-          CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n -C 2 export packages/sub/index.mjs && test -f README.md && echo EXISTS',
+          CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n -C 2 export packages/sub/index.mjs && jq -rf filter.jq data.json && sed -n -e "1p" README.md && test -f README.md && echo EXISTS',
         } },
         { id: 'c2', name: 'run_command', arguments: {
           CommandLine: `git -C "${sameRepoWt}" status --short && cat -nb "${pluginWorkflowsLink}"`,
@@ -1239,6 +1242,12 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: `rg -n SECRET "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `rg --line-number -C 2 SECRET "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `rg --files "${foreign}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `jq -f filter.jq "${join(foreign, 'secret.json')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'jq --from-file filter.jq ../foreign-repo/secret.json' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `jq -rf filter.jq "${join(foreign, 'secret.json')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'jq --from-file=filter.jq ../foreign-repo/secret.json' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `sed -f filter.jq "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `awk -f filter.jq "${join(foreign, 'secret.txt')}"` } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat --unknown-arity-flag README.md' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'cat ../foreign-repo/secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cd ../foreign-repo && cat secret.txt' } }, true],
