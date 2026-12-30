@@ -472,10 +472,19 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
       }
     }
   }
+  const stepKeyCounts = new Map();
+  for (const step of steps) {
+    const baseKey = `${step.conv_id}\0${step.step_index}`;
+    stepKeyCounts.set(baseKey, (stepKeyCounts.get(baseKey) ?? 0) + 1);
+  }
   for (const step of steps) {
     const g = graph(step.trace_id), state = branches.get(step.instance_id);
     const kind = step.lead ? 'lead_orchestrate' : 'plan';
-    const id = `${kind}:${step.conv_id}:${step.step_index}`;
+    const baseKey = `${step.conv_id}\0${step.step_index}`;
+    const rawStepTs = step.step_ts ?? step.ts;
+    const id = stepKeyCounts.get(baseKey) > 1 && rawStepTs
+      ? `${kind}:${step.conv_id}:${step.step_index}:${rawStepTs}`
+      : `${kind}:${step.conv_id}:${step.step_index}`;
     const fields = { session_id: step.conv_id, started_at: at(step.ts), fact_ids: [step.fact_id],
       instance_id: step.instance_id, detail_key: !step.boundary && linked.grants.agy.has(step.conv_id) ? 'agy:' + step.conv_id : null };
     const node = g.add(kind, id, fields, inference([step], children, 'agy'));

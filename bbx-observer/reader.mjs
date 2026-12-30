@@ -1,7 +1,7 @@
 import { basename, join } from 'node:path';
 import { ACTIVE_WINDOW_HOURS, LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
   DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
-import { CanonicalFact, QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount,
+import { CanonicalFact, QueryError, agyDetailId, boolean, count, detailId, goalSummary, identifier, positiveCount,
   publicError, rate, signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
   projectObserverStatus } from './projection.mjs';
 import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, isOid, names, probePid,
@@ -46,8 +46,8 @@ export function validDetail(key) {
   if (!body || extra !== undefined) return false;
   const parts = body.split('/');
   const [id, second, third] = parts;
+  if (kind === 'agy') return parts.length === 1 && !!agyDetailId(id);
   if (!detailId(id)) return false;
-  if (kind === 'agy') return parts.length === 1;
   if (kind === 'codex') return parts.length === 1 || (parts.length === 2 && !!detailId(second));
   if (kind === 'review') return parts.length === 2 && roundNumber(second);
   return kind === 'slice' && !!detailId(second) && id.toLowerCase() !== 'children' &&
@@ -170,7 +170,7 @@ function conversationOwners(facts, paths, primary) {
         }
       }
     }
-    if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
+    if (p.provider !== 'agy' || !agyDetailId(p.conv_id)) continue;
     if (!owners.has(p.conv_id)) owners.set(p.conv_id, {
       stepRepos: new Map(), stepWorkspaces: new Map(), repos: new Set(),
       pointers: new Map(), anchored: false, hasLocalPointer: false,
@@ -267,7 +267,7 @@ async function agySources(input, rollouts, paths, cache, corrupt, expectedCommon
   const { owners, receipts, delegateEvents } = conversationOwners(input.facts, paths, input.repo);
   const headers = [];
   for (const id of await names(roots().brain)) {
-    if (!detailId(id)) continue;
+    if (!agyDetailId(id)) continue;
     try {
       const header = await headerAt(id, cache);
       if (header && (paths.has(header.payload.lock?.repo) || owners.get(id)?.repos.has(input.repo))) headers.push(header);

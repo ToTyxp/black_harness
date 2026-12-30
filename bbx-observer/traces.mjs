@@ -2,7 +2,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
   MAX_JSONL_LINE_BYTES, ROLLOUT_INDEX_MAX_BYTES } from './config.mjs';
 import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
-import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
+import { CanonicalFact, QueryError, agyDetailId, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
   hash, inspect, names, read, resolvePhysicalPath, resolveTrustedGuidanceRoots, roots, systemPath,
@@ -543,7 +543,7 @@ export async function reviewDetail(instance_id, review) {
 
 // A provisional coordinator prelude cannot authorize a body until its authentication window closes.
 export async function headerAt(conv_id, caches = createTraceCaches()) {
-  if (!detailId(conv_id)) throw invalid();
+  if (!agyDetailId(conv_id)) throw invalid();
   const path = transcript(conv_id);
   return withFile(path, async ({ dev, ino, size }, range) => {
     const cached = caches.headers.get(path);
@@ -2872,11 +2872,6 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
   if (row?.type === 'PLANNER_RESPONSE') {
     index.previous = null;
     const step_index = count(row.step_index);
-    if (step_index == null || index.steps.has(step_index) || index.rejected.has(step_index)) {
-      index.valid = false;
-      if (step_index != null) rejectStep(step_index, { duplicate: true, bbxRepos: [] });
-      return;
-    }
     const parsed = tools(row);
     const bbxRepos = parsed ? parsed.bbx.filter(item => Object.hasOwn(item, 'repo')).map(item => item.repo) : [];
     const hostRepos = parsed?.hostRepos ?? [];
@@ -2885,6 +2880,30 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     const hostRecursiveReads = parsed?.hostRecursiveReads ?? [];
     const hostWrites = parsed?.hostWrites ?? [];
     const hostShells = parsed?.hostShells ?? [];
+    if (step_index == null || index.steps.has(step_index) || index.rejected.has(step_index)) {
+      index.valid = false;
+      if (step_index != null) {
+        const prevStep = index.steps.get(step_index);
+        const prevRej = index.rejected.get(step_index);
+        const prevBbxRepos = prevRej?.bbxRepos ??
+          (prevStep?.bbx_calls ?? (prevStep ? [prevStep] : []))
+            .filter(item => Object.hasOwn(item, 'repo'))
+            .map(item => item.repo);
+        rejectStep(step_index, {
+          duplicate: true,
+          malformed: Boolean(prevRej?.malformed || !parsed),
+          unverified: Boolean(prevRej?.unverified || parsed?.unverified),
+          bbxRepos: [...prevBbxRepos, ...bbxRepos],
+          hostRepos: [...(prevRej?.hostRepos ?? prevStep?.host_repos ?? []), ...hostRepos],
+          hostCwds: [...(prevRej?.hostCwds ?? prevStep?.host_cwds ?? []), ...hostCwds],
+          hostReads: [...(prevRej?.hostReads ?? prevStep?.host_reads ?? []), ...hostReads],
+          hostRecursiveReads: [...(prevRej?.hostRecursiveReads ?? prevStep?.host_recursive_reads ?? []), ...hostRecursiveReads],
+          hostWrites: [...(prevRej?.hostWrites ?? prevStep?.host_writes ?? []), ...hostWrites],
+          hostShells: [...(prevRej?.hostShells ?? prevStep?.host_shells ?? []), ...hostShells],
+        });
+      }
+      return;
+    }
     if (!parsed || parsed.unverified) {
       rejectStep(step_index, {
         malformed: !parsed, unverified: Boolean(parsed?.unverified),
@@ -3403,10 +3422,6 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     if (conflict) conflicts.add(index);
   }
   for (const [step_index, info] of indexed.rejected) {
-    if (info.duplicate) {
-      complete = false;
-      continue;
-    }
     const hostCheck = await evaluateHostEvidence(step_index, info);
     const foreignCall = info.bbxRepos.some(target => !hasRepoPath(target)) || hostCheck.conflict;
     reject(step_index, foreignCall);
@@ -3527,7 +3542,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
 }
 
 export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTraceCaches()) {
-  if (!detailId(conv_id) || !(authGrant?.allowedSteps instanceof Set) || typeof authGrant.full !== 'boolean') throw invalid();
+  if (!agyDetailId(conv_id) || !(authGrant?.allowedSteps instanceof Set) || typeof authGrant.full !== 'boolean') throw invalid();
   const header = await headerAt(conv_id, caches);
   if (!['locked', 'coordinator'].includes(header?.payload.kind)) throw invalid();
   const { add, finish } = detailBuffer();

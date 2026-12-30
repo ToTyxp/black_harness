@@ -1,6 +1,6 @@
 import { join, resolve } from 'node:path';
 import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS } from './config.mjs';
-import { CanonicalFact, ObserverDelegation, ObserverLease, QueryError, branch, identifier,
+import { CanonicalFact, ObserverDelegation, ObserverLease, QueryError, agyDetailId, agySessionId, branch, identifier,
   localPath, positiveCount, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, decode, names, roots, withFile } from './vault.mjs';
 
@@ -63,7 +63,7 @@ function ledgerFact(event, source, ordinal) {
       if (action === 'post_tool_bbx' && typeof event.idempotency_key === 'string' &&
           event.idempotency_key.startsWith('sess_ptr_')) payload.session_pointer = true;
       const id = payload.conv_id;
-      if (action === 'stop_check' && event.exit_code === 0 && identifier(id) &&
+      if (action === 'stop_check' && event.exit_code === 0 && agyDetailId(id) &&
           event.idempotency_key === `plan_sess_${id}` && local.repo === local.workspace &&
           diagnostic === join(roots().brain, id)) {
         payload.plan = join(diagnostic, 'implementation_plan.md');
@@ -74,7 +74,7 @@ function ledgerFact(event, source, ordinal) {
   }
   let kind;
   if (action === 'agy_response') {
-    check(provider === 'agy' && identifier(payload.conv_id) && timestamp(metrics.created_at));
+    check(provider === 'agy' && agySessionId(payload.conv_id) && timestamp(metrics.created_at));
     const match = typeof event.idempotency_key === 'string' && /(?:^|:)(\d+)$/.exec(event.idempotency_key);
     check(match);
     payload.step_index = Number(match[1]);
@@ -88,7 +88,7 @@ function ledgerFact(event, source, ordinal) {
     kind = 'ledger_turn';
   } else kind = 'ledger_occ_op';
   // Host identity groups hook diagnostics only. It never supplies a rollout or AGY grant.
-  if (kind === 'ledger_hook') payload.host_session_id = identifier(local.conversation_id ?? metrics.conversation_id) ?? null;
+  if (kind === 'ledger_hook') payload.host_session_id = agySessionId(local.conversation_id ?? metrics.conversation_id) ?? null;
   return CanonicalFact({ kind, fact_id: `${source}:${ordinal}:${event_id}`, source, repo, ts, payload });
 }
 

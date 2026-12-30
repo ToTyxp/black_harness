@@ -434,19 +434,35 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
       (source.correlation_id ? roundStatesByAttempt.get(source.correlation_id) : null) ??
       null;
   };
-  for (const { kind, fact_id, payload } of facts) {
+  const rawAgyStepsSeen = new Set();
+  for (const { kind, fact_id, payload, ts } of facts) {
     if (!['ledger_turn', 'ledger_agy_step'].includes(kind)) continue;
     const source = { ...payload.metrics, ...payload };
     if (source.action === 'tier_retry' || source.reason === 'tier_retry') continue;
-    const provenTurn = kind === 'ledger_turn' && rawEventProvenStart(payload, resolveRoundStates(fact_id, payload));
-    const turnRole = /^guard:rpc_roles\.(review|exec|consult|worker)(?:\.|$)/.exec(source.policy_id)?.[1];
-    const standaloneMeteredTurn = provenTurn && (['exec', 'consult'].includes(turnRole) ||
-      (turnRole === 'review' && (source.action !== 'turn_complete' || (source.exit_code != null && source.exit_code !== 0))));
-    if (ignored.has(fact_id)) {
-      check(!(standaloneMeteredTurn && orphanReasonById.get(fact_id) !== 'DUPLICATE_EVENT'), 'ORPHANED_METERED_TURN');
-      continue;
+    if (kind === 'ledger_agy_step') {
+      const rawStepKey = JSON.stringify([
+        payload.conv_id,
+        payload.step_ts ?? payload.metrics?.created_at ?? ts ?? null,
+        payload.step_index,
+      ]);
+      const isDuplicateAgyStep = rawAgyStepsSeen.has(rawStepKey);
+      rawAgyStepsSeen.add(rawStepKey);
+      if (ignored.has(fact_id)) {
+        check(isDuplicateAgyStep && orphanReasonById.get(fact_id) === 'DUPLICATE_STEP', 'ORPHANED_METERED_TURN');
+        continue;
+      }
+      check(!isDuplicateAgyStep, 'DUPLICATE_ACCOUNTING');
+    } else {
+      const provenTurn = rawEventProvenStart(payload, resolveRoundStates(fact_id, payload));
+      const turnRole = /^guard:rpc_roles\.(review|exec|consult|worker)(?:\.|$)/.exec(source.policy_id)?.[1];
+      const standaloneMeteredTurn = provenTurn && (['exec', 'consult'].includes(turnRole) ||
+        (turnRole === 'review' && (source.action !== 'turn_complete' || (source.exit_code != null && source.exit_code !== 0))));
+      if (ignored.has(fact_id)) {
+        check(!(standaloneMeteredTurn && orphanReasonById.get(fact_id) !== 'DUPLICATE_EVENT'), 'ORPHANED_METERED_TURN');
+        continue;
+      }
+      if (!provenTurn) continue;
     }
-    if (kind === 'ledger_turn' && !provenTurn) continue;
     const owner = owners.get(fact_id);
     check(owner?.exec_kind === 'llm', 'MISSING_METERED_TURN');
     if (owner.kind !== 'worker_infer') {
@@ -527,6 +543,7 @@ export function auditReplay(replay) {
   for (const row of linked.instances.values()) {
     for (const r of row.reviews) reviews.set(`review_infer:${row.instance_id}:r${r.round}`, r);
   }
+  const rawFactsById = new Map(replay.facts.map(f => [f.fact_id, f]));
   const events = new Map([...linked.events, ...linked.steps].map(e => [e.fact_id, e]));
   const rawRunsById = new Map(replay.facts.filter(f => f.kind === 'occ_run' && !orphanIds.has(f.fact_id))
     .map(f => [f.payload.run_id, f.payload]));
@@ -613,7 +630,11 @@ export function auditReplay(replay) {
         const event = events.get(node.fact_ids?.[0]);
         const rawTurn = ledger.get(node.fact_ids?.[0]);
         check(event && (event.action === 'agy_response' || (rawTurn && rawEventProvenStart(rawTurn))), 'AIR_LLM_NODE');
-        if (event.action === 'agy_response') claim(steps, JSON.stringify([event.conv_id, event.step_index]));
+        if (event.action === 'agy_response') {
+          const rawFact = rawFactsById.get(node.fact_ids?.[0]);
+          const stepTs = event.step_ts ?? event.metrics?.created_at ?? rawFact?.ts ?? event.ts ?? null;
+          claim(steps, JSON.stringify([event.conv_id, stepTs, event.step_index]));
+        }
         sources = [event];
       }
       checkTotals(metrics, sources, usage);

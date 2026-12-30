@@ -497,7 +497,7 @@ test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_
 
   // Direct-commit trunk entering review without batches keeps traceable branch_open -> review_preflight:r1
   // and direct-commit / base-refresh follow-up review r2 chains review_infer:r1 -> review_preflight:r2
-  // (including when prior_reviewed_sha lives in validated review_evidence)
+  // (including when prior_reviewed_sha lives in complete validated review_evidence; incomplete indexes are ignored)
   const directReviewedTrunk = instance('inst-direct-trunk', {
     target_ref: 'refs/heads/feat/direct-trunk', created_at: ts(0), contract: { base_ref: 'refs/heads/main' },
     reviews: [
@@ -505,6 +505,10 @@ test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_
       { ...review(2, 9, 'sha-direct-trunk-2', 'PASS'), main_base_sha: 'main-0', contract_version: 1 },
     ],
     review_evidence: {
+      1: {
+        reviewed_sha: 'sha-direct-trunk-1', main_base_sha: 'main-0', contract_version: 1,
+        review_mode: 'trunk_final',
+      },
       2: {
         reviewed_sha: 'sha-direct-trunk-2', main_base_sha: 'main-0', contract_version: 1,
         prior_reviewed_sha: 'sha-direct-trunk-1', review_mode: 'trunk_final',
@@ -519,4 +523,21 @@ test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_
   assert.ok(directTrunkGraph.edges.some(e =>
     e.from === 'review_infer:inst-direct-trunk:r1' && e.to === 'review_preflight:inst-direct-trunk:r2' &&
     e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-trunk-2'));
+
+  const partialEvidenceTrunk = instance('inst-partial-evidence', {
+    target_ref: 'refs/heads/feat/partial-evidence', created_at: ts(0), contract: { base_ref: 'refs/heads/main' },
+    reviews: [
+      { ...review(1, 6, 'sha-pe-1', 'ISSUES_FOUND'), main_base_sha: 'main-0', contract_version: 1 },
+      { ...review(2, 9, 'sha-pe-2', 'PASS'), main_base_sha: 'main-0', contract_version: 1 },
+    ],
+    review_evidence: {
+      2: {
+        reviewed_sha: 'sha-pe-2', main_base_sha: 'main-0', contract_version: 1,
+        prior_reviewed_sha: 'sha-pe-1', review_mode: 'trunk_final',
+      },
+    },
+  });
+  const partialGraph = replayFor([partialEvidenceTrunk], { instances: 1, reviews: 2 })
+    .snapshot.traces.find(g => g.trace_id === 'tree:inst-partial-evidence');
+  assert.ok(!partialGraph.edges.some(e => e.to === 'review_preflight:inst-partial-evidence:r2' && e.kind === 'reduce_join'));
 });

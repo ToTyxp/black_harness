@@ -2,7 +2,9 @@ const TURN_TIMEOUT_EXIT_CODE = 124;
 const scalar = valid => value => valid(value) ? value : undefined;
 const boolean = scalar(value => typeof value === 'boolean');
 const identifier = scalar(value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(value));
+const agySessionId = scalar(value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value));
 const detailId = scalar(value => typeof value === 'string' && /^(?!.*[.][.])[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(value));
+const agyDetailId = scalar(value => typeof value === 'string' && /^(?!.*[.][.])[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value));
 const ruleId = scalar(value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,119}$/.test(value));
 const checked = project => value => {
   const result = project(value);
@@ -354,7 +356,7 @@ export function projectPoolLive(input) {
   return pool;
 }
 
-export { scalar, boolean, identifier, detailId, ruleId, checked, count, positiveCount, signedInt,
+export { scalar, boolean, identifier, agySessionId, detailId, agyDetailId, ruleId, checked, count, positiveCount, signedInt,
   rate, ratio, timestamp, shortText, localPath, oneOf, nullable, sequence, record };
 
 export class QueryError extends Error {
@@ -409,11 +411,11 @@ const factIdentity = {
   occ_run: { run_id: identifier },
   occ_merge: { instance_id: identifier, target_ref: branch, verified_sha: identifier },
   ledger_turn: { event_id: identifier },
-  ledger_agy_step: { event_id: identifier, conv_id: identifier, step_index: count },
+  ledger_agy_step: { event_id: identifier, conv_id: agySessionId, step_index: count },
   ledger_hook: { event_id: identifier },
   ledger_occ_op: { event_id: identifier },
-  agy_header: { conv_id: identifier },
-  agy_step_meta: { conv_id: identifier, step_index: count },
+  agy_header: { conv_id: agyDetailId },
+  agy_step_meta: { conv_id: agyDetailId, step_index: count },
   codex_session_meta: { session_id: identifier },
   codex_turn_span: { session_id: identifier, turn_id: identifier },
 };
@@ -556,7 +558,7 @@ const nodeFields = {
   id: ref, kind: identifier, trace_id: ref, fact_ids: sequence(ref), started_at: nullable(timestamp),
   ended_at: nullable(timestamp), status: identifier, detail_key: nullable(ref), non_billing_ref: boolean,
   instance_id: identifier, run_id: identifier, slice_id: identifier, round: positiveCount,
-  delegation_id: identifier, session_id: identifier, turn_id: identifier, branch,
+  delegation_id: identifier, session_id: agySessionId, turn_id: identifier, branch,
 };
 const nodeVariant = (kind, metrics) => exact({
   ...nodeFields, exec_kind: oneOf([kind]), [kind + '_metrics']: metrics,

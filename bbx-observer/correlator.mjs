@@ -1,9 +1,9 @@
-import { CanonicalFact, OrphanFact, QueryError, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
+import { CanonicalFact, OrphanFact, QueryError, agyDetailId, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
 
 const time = value => Date.parse(value);
 const short = value => value?.replace(/^refs\/heads\//, '');
 const reviewBranch = value => typeof value === 'string' && value && !value.includes('/') ? `feat/${value}` : short(value);
-const key = (session, turn) => JSON.stringify([session, turn]);
+const key = (...parts) => JSON.stringify(parts);
 const only = rows => rows?.length === 1 ? rows[0] : undefined;
 const active = (row, ts) => time(row.created_at) <= time(ts) &&
   (row.merged_at == null || time(ts) <= time(row.merged_at));
@@ -92,10 +92,13 @@ function instanceRows(facts, orphan) {
       row.merge = p;
       row.merged_at = history?.merged_at ?? p.merged_at ?? null;
     }
-    for (const review of history?.reviews ?? p.reviews ?? []) {
+    const rawReviews = history?.reviews ?? p.reviews ?? [];
+    const evidenceMap = p.review_evidence && typeof p.review_evidence === 'object' && !Array.isArray(p.review_evidence) &&
+      Object.keys(p.review_evidence).length === rawReviews.length ? p.review_evidence : null;
+    for (const review of rawReviews) {
       if (!positiveCount(review.round)) throw new QueryError('INVALID_REVIEW');
       const timing = evidence?.review_times?.[review.out_path] ?? review;
-      const proof = p.review_evidence?.[review.round];
+      const proof = evidenceMap?.[review.round];
       const valid = proof && ['reviewed_sha', 'main_base_sha', 'contract_version'].every(k => proof[k] === review[k]);
       const bound = valid ? proof : {};
       const entry = { ...review, instance_id: id,
@@ -943,7 +946,7 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
   recoverPlans(instances, runs, calls);
   for (const [id, list] of headers) {
     const header = only(list), lock = header?.lock;
-    if (!header || !detailId(id)) continue;
+    if (!header || !agyDetailId(id)) continue;
     const repos = owners.get(id);
     const shared = !repos || [...repos].some(repo => !local.paths.has(repo));
     const blocked = boundaries.get(id);
@@ -965,12 +968,25 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
       agy.set(id, { full: !blocked?.size && !shared && header.single_repo === true, allowedSteps });
     }
   }
+  const stepIndexCounts = new Map();
+  const seenForCount = new Set();
   for (const fact of local.filter(f => f.kind === 'ledger_agy_step')) {
-    const p = fact.payload, id = p.conv_id, ts = p.step_ts ?? p.metrics?.created_at ?? fact.ts;
+    const p = fact.payload, id = p.conv_id, rawTs = p.step_ts ?? p.metrics?.created_at ?? fact.ts ?? null;
+    const phys = key(id, rawTs, p.step_index);
+    if (seenForCount.has(phys)) continue;
+    seenForCount.add(phys);
+    const idxKey = key(id, p.step_index);
+    stepIndexCounts.set(idxKey, (stepIndexCounts.get(idxKey) ?? 0) + 1);
+  }
+  for (const fact of local.filter(f => f.kind === 'ledger_agy_step')) {
+    const p = fact.payload, id = p.conv_id;
+    const rawTs = p.step_ts ?? p.metrics?.created_at ?? fact.ts ?? null;
+    const ts = rawTs ?? fact.ts;
     const tsMs = time(ts);
-    const physical = key(id, p.step_index);
+    const physical = key(id, rawTs, p.step_index);
     if (seen.has(physical)) { orphan(fact, 'DUPLICATE_STEP'); continue; }
     seen.add(physical);
+    const sharedStepIndex = (stepIndexCounts.get(key(id, p.step_index)) ?? 0) > 1;
     const barriers = boundaries.get(id);
     const lockConflicts = conflicts.get(id);
     const boundary = barriers?.has(p.step_index) ?? false;
@@ -990,25 +1006,30 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     }
     const auth = agy.get(id);
     const lockRevoked = lockConflicts && [...lockConflicts].some(index => index <= p.step_index);
-    const lead = boundary || lockRevoked ? null : instances.get(auth?.instance_id);
     const list = (calls.get(id) ?? []).filter(c => !crosses(c));
-    const direct = Number.isSafeInteger(p.step_index) ? list.filter(c => c.step_index === p.step_index) : [];
+    const direct = Number.isSafeInteger(p.step_index)
+      ? list.filter(c => c.step_index === p.step_index && (!sharedStepIndex || (c.transcript && c.ts === rawTs)))
+      : [];
+    const ambiguousStep = sharedStepIndex && !direct.length;
+    const lead = boundary || lockRevoked || ambiguousStep ? null : instances.get(auth?.instance_id);
     const sameCallStep = (a, b) => (Number.isSafeInteger(a.step_index) || Number.isSafeInteger(b.step_index))
       ? a.step_index === b.step_index : a.tsMs === b.tsMs;
-    const beforeAnchor = list.findLast(c => c.tsMs < tsMs || (c.tsMs === tsMs &&
+    const beforeAnchor = ambiguousStep ? null : list.findLast(c => c.tsMs < tsMs || (c.tsMs === tsMs &&
       (!Number.isSafeInteger(c.step_index) || !Number.isSafeInteger(p.step_index) || c.step_index <= p.step_index)));
-    const afterAnchor = list.find(c => c.tsMs > tsMs || (c.tsMs === tsMs &&
+    const afterAnchor = ambiguousStep ? null : list.find(c => c.tsMs > tsMs || (c.tsMs === tsMs &&
       (!Number.isSafeInteger(c.step_index) || !Number.isSafeInteger(p.step_index) || c.step_index >= p.step_index)));
     const beforeGroup = beforeAnchor ? list.filter(c => sameCallStep(c, beforeAnchor)) : [];
     const afterGroup = afterAnchor ? list.filter(c => sameCallStep(c, afterAnchor)) : [];
-    const near = direct.length ? direct : [...new Set([...beforeGroup, ...afterGroup])];
+    const near = direct.length ? direct : (ambiguousStep ? [] : [...new Set([...beforeGroup, ...afterGroup])]);
     const targets = new Set(near.map(c => c.row?.trace_id));
     // Frozen stop_check plan pointers remain independent non-billing evidence.
     const refs = new Set(near.flatMap(c => c.row ? [c.row] : []));
-    for (const pointer of plans.get(id) ?? []) {
-      if (!(time(ts) <= time(pointer.ts))) continue;
-      for (const row of rows) {
-        if (row.plan === pointer.plan && time(pointer.ts) <= time(row.created_at)) refs.add(row);
+    if (!ambiguousStep) {
+      for (const pointer of plans.get(id) ?? []) {
+        if (!(time(ts) <= time(pointer.ts))) continue;
+        for (const row of rows) {
+          if (row.plan === pointer.plan && time(pointer.ts) <= time(row.created_at)) refs.add(row);
+        }
       }
     }
     for (const c of near) {
@@ -1020,15 +1041,17 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     const uniqueRow = only([...new Set(near.map(c => c.row))]);
     const nearValid = near.every(c => c.verified && c.row &&
       (active(c.row, ts) || (treeRoot && active(treeRoot, ts) && active(c.row, c.ts))));
-    const owner = boundary ? null : lead && active(lead, ts) ? lead : (!lead && sameTree && nearValid
+    const owner = boundary || ambiguousStep ? null : lead && active(lead, ts) ? lead : (!lead && sameTree && nearValid
       ? (uniqueRow && active(uniqueRow, ts) ? uniqueRow : (treeRoot && active(treeRoot, ts) ? treeRoot : null))
       : null);
     // Transcript metadata supplies model identity only. Usage belongs to the ledger.
-    const model = p.metrics?.model ?? p.model ?? only(metadata.get(physical))?.model;
+    const metaRow = only(metadata.get(key(id, p.step_index)));
+    const model = p.metrics?.model ?? p.model ?? (!sharedStepIndex || metaRow?.created_at === rawTs ? metaRow?.model : undefined);
     const metrics = typeof model === 'string' && model ? { ...p.metrics, model } : p.metrics;
-    steps.push({ ...p.metrics, ...p, ...(metrics?.model ? { metrics, model: metrics.model } : {}),
+    steps.push({ ...p.metrics, ...p, ...(rawTs != null ? { step_ts: rawTs } : {}),
+      ...(metrics?.model ? { metrics, model: metrics.model } : {}),
       fact_id: fact.fact_id, ts, instance_id: owner?.instance_id,
-      trace_id: owner?.trace_id ?? 'unbound_stream', refs: owner ? [] : [...refs], lead: !!lead, boundary });
+      trace_id: owner?.trace_id ?? 'unbound_stream', refs: owner || ambiguousStep ? [] : [...refs], lead: !!lead, boundary });
   }
   return steps;
 }

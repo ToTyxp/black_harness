@@ -368,3 +368,93 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
         self.assertEqual(recast_nodes["worker_infer:handoff:aborted:r1"]["status"], "cancelled")
         self.assertEqual(recast_nodes["local_gate:handoff:aborted:r1"]["status"], "cancelled")
         self.verify_trace(repo, after_recast, instances=1, runs=1, slice_rounds=4, started_attempts=4)
+
+    def test_agy_meter_same_step_distinct_timestamps_and_128_char_session_boundaries(self):
+        from datetime import datetime, timedelta, timezone
+        from assembly.container import AGY_SESSION_ID_RE
+        from assembly.runtime_hook import handle_stop
+
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        t1 = (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=20)).isoformat().replace("+00:00", "Z")
+        t2 = (datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+
+        # 1. Same conversation_id + same step_index=0 with distinct created_at timestamps from Python handle_stop / iter_agy_events
+        dup_cid = "conv-same-step-distinct-ts"
+        dup_transcript = self.home / ".gemini/antigravity/brain" / dup_cid / ".system_generated/logs/transcript.jsonl"
+        dup_transcript.parent.mkdir(parents=True, exist_ok=True)
+        dup_transcript.write_text(
+            "\n".join(json.dumps(r) for r in [
+                {"type": "USER_INPUT", "created_at": t1, "content": "INITIAL_PROMPT"},
+                {"type": "PLANNER_RESPONSE", "step_index": 0, "created_at": t1,
+                 "input_tokens": 101, "cache_read_tokens": 40, "output_tokens": 9, "content": "first try"},
+                {"type": "PLANNER_RESPONSE", "step_index": 0, "created_at": t2,
+                 "input_tokens": 203, "cache_read_tokens": 60, "output_tokens": 11, "content": "rewound retry"},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        handle_stop(json.dumps({
+            "conversationId": dup_cid, "transcriptPath": str(dup_transcript), "cwd": str(repo),
+        }), self.runtime)
+
+        # 2. Boundary AGY session ID lengths: 120, 121, 128 (valid in Python & observer) vs 129 (rejected)
+        cid_120 = "a" * 120
+        cid_121 = "b" * 121
+        cid_128 = "c" * 128
+        cid_129 = "d" * 129
+        for valid_cid in (cid_120, cid_121, cid_128):
+            self.assertIsNotNone(AGY_SESSION_ID_RE.fullmatch(valid_cid))
+        self.assertIsNone(AGY_SESSION_ID_RE.fullmatch(cid_129))
+
+        for idx, cid in enumerate((cid_120, cid_121, cid_128, cid_129), start=1):
+            tpath = self.home / ".gemini/antigravity/brain" / cid / ".system_generated/logs/transcript.jsonl"
+            tpath.parent.mkdir(parents=True, exist_ok=True)
+            tpath.write_text(
+                "\n".join(json.dumps(r) for r in [
+                    {"type": "USER_INPUT", "created_at": now_iso, "content": f"PROMPT_{len(cid)}"},
+                    {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
+                     "input_tokens": 50 * idx, "cache_read_tokens": 10 * idx, "output_tokens": 5 * idx,
+                     "content": f"BODY_{len(cid)}"},
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            handle_stop(json.dumps({
+                "conversationId": cid, "transcriptPath": str(tpath), "cwd": str(repo),
+            }), self.runtime)
+
+        # Verify all 5 physical valid responses (2 from dup_cid + 3 from 120/121/128) are conserved in raw_counts & DualBill
+        snap, (det_120, det_121, det_128) = self.trace(repo, f"agy:{cid_120}", f"agy:{cid_121}", f"agy:{cid_128}")
+        self.assertEqual(snap["raw_counts"]["agy_steps"], 5)
+        self.assertEqual(snap["accounted_counts"]["agy_steps"], 5)
+        self.assertEqual(snap["corrupt"]["events"], 0)
+        self.assertEqual(snap["orphan_facts"], [])
+        unbound, = (g for g in snap["traces"] if g["trace_id"] == "unbound_stream")
+        dup_nodes = [n for n in unbound["nodes"] if n.get("session_id") == dup_cid]
+        self.assertEqual(len(dup_nodes), 2)
+        self.assertEqual(len({n["id"] for n in dup_nodes}), 2)
+        self.assertEqual(unbound["bill"]["llm"]["input_tokens"], 101 + 203 + 50 + 100 + 150)
+        self.assertEqual(unbound["bill"]["llm"]["output_tokens"], 9 + 11 + 5 + 10 + 15)
+        self.assertIn("BODY_120", json.dumps(det_120))
+        self.assertIn("BODY_121", json.dumps(det_121))
+        self.assertIn("BODY_128", json.dumps(det_128))
+        verified = self.verify_trace(repo, snap, instances=0, runs=0, slice_rounds=0, started_attempts=0)
+        self.assertEqual(verified["billed_agy_steps"], 5)
+
+        # Append a raw 129-char conversation_id record directly to daily ledger JSONL and confirm observer rejects it as corrupt
+        daily, = (self.log_dir / "events").glob("*.jsonl")
+        bad_row = json.loads(daily.read_text(encoding="utf-8").splitlines()[-1])
+        bad_row["event_id"] = "evt_bad_129"
+        bad_row["idempotency_key"] = f"agy:{cid_129}:{now_iso}:1"
+        bad_row["local_only"] = {**bad_row["local_only"], "conversation_id": cid_129}
+        with daily.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(bad_row) + "\n")
+        after_bad, _ = self.trace(repo)
+        self.assertEqual(after_bad["corrupt"]["events"], 1)
+        self.assertEqual(after_bad["raw_counts"]["agy_steps"], 5)
+        self.assertEqual(after_bad["accounted_counts"]["agy_steps"], 5)
+        valid_check = self.node(f"""
+            const {{ validDetail }} = await import('./bbx-observer/reader.mjs');
+            console.log(JSON.stringify([validDetail('agy:{cid_128}'), validDetail('agy:{cid_129}')]));
+        """)
+        self.assertEqual(valid_check, [True, False])
