@@ -116,7 +116,11 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual((merged["main_after"], merged["verified_sha"]), (landing, second))
         self.assertEqual(merged["merged_child"], replay["merged_child"])
         self.assertEqual(merged["merged_child"]["merge_parents"], [first, second])
+        parent = self.runtime.occ.active_branch(self.repo, TRUNK)
         for receipt in (ff, merged):
+            self.assertEqual(receipt["parent_instance_id"], parent.instance_id)
+            record = json.loads(Path(receipt["merge_record"]).read_bytes())
+            self.assertEqual(record["merged_child"], receipt["merged_child"])
             self.assertEqual(set(receipt["merged_child"]), {
                 "child_ref", "instance_id", "verified_sha", "parent_before", "parent_after",
                 "changed_files", "merge_parents",
