@@ -90,6 +90,16 @@ def _fields(value: object, expected: set[str], where: str) -> dict[str, object]:
     return value
 
 
+def _python_tests(parent: Path):
+    """Follow the runner's package discovery without following directory symlinks."""
+    for path in sorted(parent.iterdir()):
+        if path.is_dir():
+            if not path.is_symlink() and (path / "__init__.py").is_file():
+                yield from _python_tests(path)
+        elif fnmatchcase(path.name, "test_*.py") and path.stem.isidentifier() and path.is_file():
+            yield path
+
+
 def _candidates(root: Path) -> dict[str, tuple[str, ...]]:
     result: dict[str, tuple[str, ...]] = {}
     seen: dict[str, str] = {}
@@ -97,14 +107,14 @@ def _candidates(root: Path) -> dict[str, tuple[str, ...]]:
         parent = root / directory
         names: list[str] = []
         if parent.is_dir():
-            for path in sorted(parent.iterdir()):
-                name = path.name
-                if directory == _NODE:
-                    candidate = not name.startswith(".") and fnmatchcase(name, "*.test.mjs")
-                else:
-                    candidate = fnmatchcase(name, "test_*.py") and path.stem.isidentifier()
-                if not candidate or not path.is_file():
-                    continue
+            if directory == _NODE:
+                paths = (path for path in sorted(parent.iterdir())
+                         if not path.name.startswith(".") and fnmatchcase(path.name, "*.test.mjs")
+                         and path.is_file())
+            else:
+                paths = _python_tests(parent)
+            for path in paths:
+                name = path.relative_to(parent).as_posix()
                 rel = f"{directory}/{name}"
                 key = normalize("NFD", rel).casefold()
                 if key in seen:
@@ -136,7 +146,9 @@ def _suite(suite_id: str, value: object, candidates: dict[str, tuple[str, ...]])
         directory, _, glob = pattern.rpartition("/")
         if directory not in candidates or glob in ("", ".", "..") or "\\" in glob or "\x00" in glob:
             raise ValueError(f"{suite_id}: invalid test pattern {pattern!r}")
-        matches = {f"{directory}/{name}" for name in candidates[directory] if fnmatchcase(name, glob)}
+        # Nested package tests are discoverable, but filename globs cannot claim them.
+        matches = {f"{directory}/{name}" for name in candidates[directory]
+                   if "/" not in name and fnmatchcase(name, glob)}
         if not matches:
             raise ValueError(f"{suite_id}: pattern matches no test files: {pattern}")
         files.update(matches)

@@ -180,6 +180,23 @@ class SuiteOwnershipTests(_SuiteFixture):
         self.assertEqual(test_suites.resolve_suite_files(self.root, config, "python"),
                          tuple(self.root / rel for rel in expected))
 
+    def test_discoverable_subpackage_tests_are_orphans_even_with_broad_globs(self):
+        self.write(_ASSEMBLY)
+        self.data["suites"] = {"python": _suite("tests/contracts/*.py", "tests/assembly/*.py")}
+        self.save()
+        contract = "tests/contracts/sub/deep/test_nested.py"
+        assembly = "tests/assembly/sub/test_nested.py"
+        self.write(contract)
+        self.write(assembly)
+        self.write("tests/contracts/sub/deep/__init__.py")
+        self.write("tests/contracts/sub/test_bad-name.py")
+        self.write("tests/assembly/sub/_helper.py")
+        self.assert_clean()
+        self.write("tests/contracts/sub/__init__.py")
+        self.assert_index_error(f"orphan test files: {contract}")
+        self.write("tests/assembly/sub/__init__.py")
+        self.assert_index_error(f"orphan test files: {assembly}, {contract}")
+
     def test_resolution_uses_frozen_ownership_and_checks_root_and_id(self):
         config = test_suites.load_suites(self.root)
         self.index.unlink()
@@ -286,6 +303,14 @@ class SuiteDocumentationTests(_SuiteFixture):
                     self.write(self.guide, f"# Guide\n\n{link}\n")
                     self.assert_findings(("test-doc-link", self.guide, 3))
 
+    def test_reference_followed_by_chinese_prose_checks_target_at_use(self):
+        for target, gate in ((_NODE, "test-doc-link"), (_CONTRACT, "test-doc-link"),
+                             (f"{_INDEX}#absent", "test-suite-anchor"),
+                             (_INDEX, "test-suite-anchor")):
+            with self.subTest(target=target):
+                self.write(self.guide, f"# Guide\n\n[读取器测试][ref]检查数据。\n\n[ref]: ../{target}\n")
+                self.assert_findings((gate, self.guide, 3))
+
     def test_concrete_paths_and_modules_in_prose_and_commands(self):
         for content, line in ((f"`{_CONTRACT}:12`", 1),
                               (f"`../{_ASSEMBLY}`", 1),
@@ -343,6 +368,8 @@ class SuiteDocumentationTests(_SuiteFixture):
         for guards in (f"[suite]({target})",
                        f"[suite][ref]\n\n[ref]: {target}",
                        f"[suite][]\n\n[suite]: {target}",
+                       f"[读取器测试][ref]检查数据。\n\n[ref]: {target}",
+                       f"[读取器测试][]检查数据。\n\n[读取器测试]: {target}",
                        f"[suite]\n\n## Details\n\n[suite]: {target}"):
             with self.subTest(guards=guards):
                 self.write_postmortem(guards)
@@ -352,6 +379,8 @@ class SuiteDocumentationTests(_SuiteFixture):
         target = f"../../{_INDEX}#sample-1"
         for guards in (f"![image]({target})",
                        f"![image][ref]\n\n[ref]: {target}",
+                       f"![读取器测试][ref]检查数据。\n\n[ref]: {target}",
+                       f"[ref]检查数据。\n\n[ref]: {target}",
                        f"[unused]: {target}",
                        f"`[suite]({target})`",
                        f"## Details\n\n[suite]({target})",

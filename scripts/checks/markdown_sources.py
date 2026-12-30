@@ -23,7 +23,8 @@ _DEST = r"(<[^>]+>|(?:\\.|[^\s\\()]|\([^()\n]*\))+)"
 _LINK = re.compile(r"(?<!\\)\[(?:\\.|[^\]\\])*\]\(\s*" + _DEST
                    + r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^()]*\)))?\s*\)""")
 _REFERENCE = re.compile(r"^\s{0,3}\[((?:\\.|[^\]\\])+)\]:\s*" + _DEST)
-_REFERENCE_USE = re.compile(r"(?<!\\)\[([^\[\]]+)\](?:\[([^\[\]]*)\])?(?![\w\[(])")
+# Only shortcut references need a trailing boundary. Explicit labels may touch prose.
+_REFERENCE_USE = re.compile(r"(?<!\\)\[([^\[\]]+)\](?:\[([^\[\]]*)\]|(?![\w\[(]))")
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _FILENAME = re.compile(r"[\w.-]+\.(?:md|txt|json|ya?ml|toml|ini|cfg|py|sh|js|[cm]js|ts|tsx|jsx|css|html|"
                        r"svg|png|jpg|go|rs|swift|java|kt|rb|sql|xml|plist|lock|csv|rst)", re.I)
