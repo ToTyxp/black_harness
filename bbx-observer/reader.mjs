@@ -89,10 +89,21 @@ function optionalSource(error) {
 
 // A conversation pointer permits inspection. Only independent evidence identifies a tool result.
 function conversationOwners(facts, paths, primary) {
-  const owners = new Map(), receipts = new Map();
+  const owners = new Map(), receipts = new Map(), delegateEvents = new Map();
+  const isDelegateAction = action => typeof action === 'string' &&
+    /^delegate_(?:open|shrink|escalate|takeover|abort)$/.test(action);
   for (const { payload: p, repo, kind } of facts) {
     const owner = paths.has(repo) ? primary : repo;
     const local = owner === primary && p.target_known !== false;
+    if (kind === 'ledger_occ_op' && p.component === 'worktree_occ' && isDelegateAction(p.action)) {
+      for (const key of new Set([p.event_id, p.preflight_event_id])) {
+        if (!identifier(key)) continue;
+        if (!local || delegateEvents.has(key)) delegateEvents.set(key, false);
+        else delegateEvents.set(key, {
+          action: p.action, correlation_id: p.correlation_id ?? null, exit_code: p.exit_code ?? 0,
+        });
+      }
+    }
     if (kind === 'ledger_turn' || kind === 'ledger_occ_op') {
       if (!(p.workspace_hash && local)) {
         for (const key of new Set([p.event_id, p.preflight_event_id])) {
@@ -102,32 +113,53 @@ function conversationOwners(facts, paths, primary) {
     }
     if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
     if (!owners.has(p.conv_id)) owners.set(p.conv_id, {
-      stepRepos: new Map(), repos: new Set(), pointers: new Map(), anchored: false,
+      stepRepos: new Map(), stepWorkspaces: new Map(), repos: new Set(),
+      pointers: new Map(), anchored: false, hasLocalPointer: false,
     });
     const conversation = owners.get(p.conv_id);
-    const { stepRepos, repos, pointers } = conversation;
+    const { stepRepos, stepWorkspaces, repos, pointers } = conversation;
     repos.add(owner);
     if (p.component === 'runtime_hook' || p.workspace) repos.add(paths.has(p.workspace) ? primary : p.workspace);
     if (p.target_known === false) repos.add(null);
     if (p.action === 'post_tool_bbx') {
-      if (local) conversation.anchored = true;
+      if (local) {
+        conversation.anchored = true;
+        if (p.exit_code == null || p.exit_code === 0) conversation.hasLocalPointer = true;
+      }
       const key = p.preflight_event_id;
       if (identifier(key)) pointers.set(key, local && !pointers.has(key));
     }
     if (kind !== 'ledger_agy_step' || count(p.step_index) == null) continue;
     const previous = stepRepos.get(p.step_index);
     stepRepos.set(p.step_index, previous === undefined || previous === owner ? owner : false);
+    const physWs = typeof p.workspace === 'string' && p.workspace.startsWith('/') ? p.workspace
+      : (typeof repo === 'string' && repo.startsWith('/') ? repo : null);
+    const prevWs = stepWorkspaces.get(p.step_index);
+    stepWorkspaces.set(p.step_index, prevWs === undefined || prevWs === physWs ? physWs : null);
   }
-  return { owners, receipts };
+  return { owners, receipts, delegateEvents };
 }
 
-function localReceiptIds(linked, facts, paths) {
+function localReceiptIds(linked, facts, paths, delegateEvents = new Map()) {
   const instances = new Set(linked.instances.keys());
   const runs = new Set([...linked.runs].filter(([, run]) => !run.corrupt).map(([id]) => id));
-  const sessions = new Set(), leases = new Set();
+  const sessions = new Set(), leases = new Set(), delegations = new Map();
   const traceByInstance = new Map(), traceByRun = new Map(), traceByLease = new Map();
   const duplicateLeases = new Set();
   for (const [id, row] of linked.instances) traceByInstance.set(id, row.trace_id);
+  for (const d of linked.delegations ?? []) {
+    if (!identifier(d.delegation_id) || !d.parent || !d.child) continue;
+    if (delegations.has(d.delegation_id)) delegations.set(d.delegation_id, null);
+    else delegations.set(d.delegation_id, {
+      delegation_id: d.delegation_id,
+      parent_instance_id: d.parent.instance_id,
+      child_instance_id: d.child.instance_id,
+      parent_branch: short(d.parent.target_ref),
+      child_branch: short(d.child.target_ref),
+      generation: d.generation,
+      trace_id: d.parent.trace_id,
+    });
+  }
   for (const [id, run] of linked.runs) {
     if (run.corrupt) continue;
     traceByRun.set(id, run.trace_id);
@@ -157,9 +189,12 @@ function localReceiptIds(linked, facts, paths) {
     sessions.delete(p.session_id);
     leases.delete(p.lease_id);
     traceByLease.delete(p.lease_id);
+    delegations.delete(p.delegation_id);
+    delegations.delete(p.correlation_id);
   }
+  for (const [did, info] of delegations) if (!info) delegations.delete(did);
   for (const lid of duplicateLeases) traceByLease.delete(lid);
-  return { instances, runs, sessions, leases, traceByInstance, traceByRun, traceByLease };
+  return { instances, runs, sessions, leases, delegations, delegateEvents, traceByInstance, traceByRun, traceByLease };
 }
 
 function conversationReceipts(receipts, pointers) {
@@ -169,8 +204,8 @@ function conversationReceipts(receipts, pointers) {
   return result;
 }
 
-async function agySources(input, rollouts, paths, cache, corrupt) {
-  const { owners, receipts } = conversationOwners(input.facts, paths, input.repo);
+async function agySources(input, rollouts, paths, cache, corrupt, expectedCommon = null) {
+  const { owners, receipts, delegateEvents } = conversationOwners(input.facts, paths, input.repo);
   const headers = [];
   for (const id of await names(roots().brain)) {
     if (!detailId(id)) continue;
@@ -186,7 +221,7 @@ async function agySources(input, rollouts, paths, cache, corrupt) {
   // Authenticate the lock, generation and lifetime before scanning beyond the header.
   const preliminary = correlateFacts({ ...input,
     facts: [...input.facts, ...rollouts, ...headers] });
-  const localIds = localReceiptIds(preliminary, input.facts, paths);
+  const localIds = localReceiptIds(preliminary, input.facts, paths, delegateEvents);
   const localReadFiles = [];
   for (const row of preliminary.instances.values()) {
     if (typeof row.plan === 'string' && row.plan.startsWith('/')) localReadFiles.push(row.plan);
@@ -204,11 +239,14 @@ async function agySources(input, rollouts, paths, cache, corrupt) {
       [...(owner?.stepRepos.values() ?? [])].includes(input.repo);
     if (!anchoredHint && !meteredLocal && !preliminary.grants.agy.has(conv_id)) continue;
     const repo = lock?.repo ?? input.repo;
-    const stepRepos = new Map();
+    const stepRepos = new Map(), stepWorkspaces = new Map();
     for (const [index, path] of owner?.stepRepos ?? []) stepRepos.set(index, path === input.repo ? repo : path);
+    for (const [index, ws] of owner?.stepWorkspaces ?? []) if (ws) stepWorkspaces.set(index, ws);
     try {
-      const rows = await ingestAgySteps(conv_id, { repo, stepRepos, paths, anchoredHint, localIds,
-        localReadFiles, pathMemo,
+      const rows = await ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces, paths, anchoredHint, localIds,
+        localReadFiles, pathMemo, expectedCommon,
+        hasLocalPointer: Boolean(owner?.hasLocalPointer),
+        authenticatedLock: Boolean(lock && preliminary.grants.agy.has(conv_id)),
         receipts: conversationReceipts(receipts, owner?.pointers),
         singleRepo: !owner || (owner.repos.size === 1 && owner.repos.has(input.repo)) }, cache);
       result.push(...rows);
@@ -312,7 +350,7 @@ async function build(repo, now, options = {}) {
   occ.leases = occ.leases.map(lease => projectedLease(lease));
   const { facts: rollouts, files: rolloutFiles } = await indexCodexRolloutFiles(cache);
   mark('rollouts');
-  const agy = workspaceConflict ? [] : await agySources(input, rollouts, paths, cache, corrupt);
+  const agy = workspaceConflict ? [] : await agySources(input, rollouts, paths, cache, corrupt, checkout.common);
   mark('agy');
   const { pool, poolError } = await readPoolOverlay(options);
   const linked = correlateFacts({ ...input, facts: [...input.facts, ...agy, ...rollouts],

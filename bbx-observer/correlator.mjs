@@ -565,10 +565,13 @@ function physicalCalls(list) {
   return ordered.filter(call => !paired.has(call));
 }
 
+const delegateActionRe = /^delegate_(?:open|shrink|escalate|takeover|abort)$/;
+
 function originalTool(original) {
   if (!original) return null;
   const { kind, event } = original;
   if (kind === 'ledger_occ_op' && event.component === 'worktree_occ' && event.action === 'wait') return 'bbx_wait';
+  if (kind === 'ledger_occ_op' && event.component === 'worktree_occ' && delegateActionRe.test(event.action)) return 'bbx_delegate';
   if (kind === 'ledger_occ_op' && gateFailure(event)) return 'bbx_review';
   const command = role(event);
   if (kind === 'ledger_turn' && event.provider === 'codex' && ['exec', 'consult', 'review'].includes(command)) {
@@ -687,12 +690,38 @@ function compatibleReceipt(p, event) {
       if (p.reason != null && p.reason !== 'REVIEW_GATE_FAILED') return false;
     } else fields.push('reviewed_sha', 'round', 'contract_version', 'verdict', 'gate_only_refresh');
   }
+  if (p.tool_name === 'bbx_delegate') {
+    if (!delegateActionRe.test( event.action ?? '')) return null;
+    if (p.delegate_action && event.action !== 'delegate_' + p.delegate_action) return null;
+    if (!identifier(p.delegation_id) || (event.correlation_id && event.correlation_id !== p.delegation_id)) return false;
+  }
   return fields.every(k => p[k] == null || event[k] == null || p[k] === event[k]);
 }
 
-function corroborateReceipt(p, original, row, run, instances, leasesById) {
+function corroborateReceipt(p, original, row, run, instances, leasesById, delegateCtx = null) {
   const event = original?.event;
   if (!event || !compatibleReceipt(p, event)) return null;
+  if (event.workspace_hash && p.tool_name !== 'bbx_delegate') return null;
+  if (p.tool_name === 'bbx_delegate') {
+    if (original.kind !== 'ledger_occ_op' || event.component !== 'worktree_occ' || !delegateActionRe.test(event.action)) {
+      return null;
+    }
+    if (!delegateCtx || !p.repo || !delegateCtx.paths.has(p.repo) || !delegateCtx.sessionAnchored) return null;
+    if (p.ok === false ? (event.exit_code ?? 0) === 0 : (event.exit_code ?? 0) !== 0) return null;
+    if (!identifier(p.delegation_id) || (event.correlation_id && event.correlation_id !== p.delegation_id)) return null;
+    const d = only((delegateCtx.links ?? []).filter(item => item.delegation_id === p.delegation_id));
+    if (!d?.parent || !d?.child) return null;
+    if (p.parent_instance_id !== d.parent.instance_id || p.child_instance_id !== d.child.instance_id) return null;
+    if (!positiveCount(p.delegation_generation) || p.delegation_generation > d.generation) return null;
+    if (p.parent_branch && reviewBranch(p.parent_branch) !== short(d.parent.target_ref)) return null;
+    if (p.child_branch && reviewBranch(p.child_branch) !== short(d.child.target_ref)) return null;
+    if (p.call_branch) {
+      const expectedBranch = event.action === 'delegate_open' ? short(d.parent.target_ref) : short(d.child.target_ref);
+      if (reviewBranch(p.call_branch) !== expectedBranch) return null;
+    }
+    const targetRow = event.action === 'delegate_open' || event.action === 'delegate_takeover' ? d.parent : d.child;
+    return { ok: true, row: targetRow, run };
+  }
   if ((p.instance_id && !row) || (p.run_id && (!run || (row && run.instance_id !== row.instance_id)))) return null;
   if (p.tool_name === 'bbx_wait') {
     const waitTarget = resolveWaitTarget(p, event, row, run, instances, leasesById);
@@ -734,7 +763,8 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
   const leasesById = indexOccLeases(runs, instances);
   for (const f of all) {
     const p = f.payload;
-    if ((f.kind === 'ledger_turn' || f.kind === 'ledger_occ_op') && !p.workspace_hash) {
+    if ((f.kind === 'ledger_turn' || f.kind === 'ledger_occ_op') &&
+        (!p.workspace_hash || (f.kind === 'ledger_occ_op' && p.component === 'worktree_occ' && delegateActionRe.test(p.action)))) {
       const event = { ...p.metrics, ...p, ts: f.ts ?? p.ts };
       const ids = f.kind === 'ledger_turn' ? [event.event_id, event.preflight_event_id] : [event.event_id];
       for (const eventId of new Set(ids)) append(originals, eventId, eventId === event.event_id ?
@@ -834,8 +864,23 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     if (transcript && p.preflight_event_id) {
       if (only(claims.get(original ?? p.preflight_event_id)) !== p) continue;
       if (original) {
-        if (tool !== p.tool_name && (tool || ['bbx_wait', 'bbx_review', 'bbx_exec', 'bbx_consult'].includes(p.tool_name))) continue;
-        const corroborated = corroborateReceipt(p, original, row, run, instances, leasesById);
+        if (tool !== p.tool_name && (tool || ['bbx_wait', 'bbx_review', 'bbx_exec', 'bbx_consult', 'bbx_delegate'].includes(p.tool_name))) continue;
+        const hdr = only(headers.get(id));
+        const hasAuthLock = Boolean(hdr?.lock && local.paths.has(hdr.lock.repo) && (() => {
+          const hTs = hdr.headerAt ?? hdr.created_at ?? all.find(x => x.payload === hdr)?.ts;
+          const lockedRow = only(rows.filter(r => short(r.target_ref) === hdr.lock.branch && active(r, hTs)));
+          if (!lockedRow) return false;
+          if (hdr.lock.role === 'squad_lead') return true;
+          if (hdr.lock.role !== 'deputy') return false;
+          const d = links.find(item => item.delegation_id === hdr.lock.delegation_id && item.child === lockedRow);
+          return Boolean(d && short(d.parent.target_ref) === hdr.lock.parent_branch &&
+            positiveCount(hdr.lock.generation) && hdr.lock.generation <= d.generation &&
+            time(d.created_at) <= time(hTs) && (d.ended_at == null || time(hTs) <= time(d.ended_at)));
+        })());
+        const hasLocalReceipt = Boolean(receipt?.length && receipt.every(path => local.paths.has(path)));
+        const corroborated = corroborateReceipt(p, original, row, run, instances, leasesById, {
+          paths: local.paths, links, sessionAnchored: hasAuthLock || pointer || hasLocalReceipt,
+        });
         if (!corroborated) continue;
         row = corroborated.row;
         run = corroborated.run;
@@ -843,7 +888,7 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
         if (!receipt) continue;
         // Branch and submit hooks carry their own OCC-backed instance identity.
         // A hook alone cannot bind a missing model turn or wait ticket to a tree.
-        if (['bbx_wait', 'bbx_review', 'bbx_exec', 'bbx_consult'].includes(p.tool_name)) row = undefined;
+        if (['bbx_wait', 'bbx_review', 'bbx_exec', 'bbx_consult', 'bbx_delegate'].includes(p.tool_name)) row = undefined;
         else if ((p.run_id && !run) || (p.instance_id && !row)) continue;
       }
     } else if (transcript && p.tool_name === 'bbx_wait' && (p.lease_id || p.pending?.length)) {
@@ -1166,6 +1211,14 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
   bindFenceAudits(events, runs);
   for (const event of events) {
     event.session_ref = event.host_session_id ?? event.conv_id ?? null;
+    if (!event.instance_id && event.component === 'worktree_occ' &&
+        delegateActionRe.test(event.action ?? '') && event.correlation_id) {
+      const matchedDel = only(delegations.filter(d => d.delegation_id === event.correlation_id));
+      if (matchedDel) {
+        event.instance_id = event.action === 'delegate_open' || event.action === 'delegate_takeover'
+          ? matchedDel.parent.instance_id : matchedDel.child.instance_id;
+      }
+    }
     event.instance_id ??= runs.get(event.run_id)?.instance_id;
     const row = instances.get(event.instance_id);
     event.trace_id = row && active(row, event.ts) ? row.trace_id : 'unbound_stream';

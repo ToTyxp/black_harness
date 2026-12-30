@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
 import { constants, realpathSync } from 'node:fs';
-import { lstat, open, readdir, realpath } from 'node:fs/promises';
+import { lstat, open, readdir, readlink, realpath } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -626,57 +626,193 @@ function realpathWithMemo(target, memo) {
   return pending;
 }
 
-function lstatExistsWithMemo(target, memo) {
-  const key = 'l:' + target;
+function lstatInfoWithMemo(target, memo) {
+  const key = 's:' + target;
   let pending = memo.get(key);
   if (!pending) {
     pending = lstat(target).then(
-      () => true,
-      error => !['ENOENT', 'ENOTDIR'].includes(error?.code),
+      info => ({ ok: true, info }),
+      error => ({ ok: false, missing: ['ENOENT', 'ENOTDIR'].includes(error?.code) }),
     );
     memo.set(key, pending);
   }
   return pending;
 }
 
-export async function compileHostPathChecker({ roots: allowedRoots = [], exactFiles = [] } = {}, memo = new Map()) {
+async function lstatExistsWithMemo(target, memo) {
+  const res = await lstatInfoWithMemo(target, memo);
+  return res.ok || !res.missing;
+}
+
+function repoCommonWithMemo(dir, memo) {
+  const key = 'c:' + dir;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = resolveRepository(dir).then(
+      ({ common }) => ({ ok: true, common }),
+      error => {
+        if (error instanceof QueryError || ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes(error?.code)) {
+          return { ok: false };
+        }
+        throw error;
+      },
+    );
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
+function nearestGitCommonForDir(dir, memo) {
+  const key = 'g:' + dir;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = (async () => {
+      if (await lstatExistsWithMemo(join(dir, '.git'), memo)) {
+        const repoInfo = await repoCommonWithMemo(dir, memo);
+        return repoInfo.ok ? repoInfo.common : '__UNVERIFIED_GIT__';
+      }
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      return nearestGitCommonForDir(parent, memo);
+    })();
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
+export async function resolveTrustedGuidanceRoots(runtimeRoots = roots(), memo = new Map()) {
+  const agyRoot = dirname(runtimeRoots.brain);
+  const homeRoot = dirname(dirname(agyRoot));
+  const pluginRoots = [...new Set([join(homeRoot, '.gemini/config/plugins'), runtimeRoots.plugins])]
+    .filter(p => typeof p === 'string' && p.startsWith('/'));
+  const result = [
+    join(homeRoot, '.gemini/config'),
+    ...pluginRoots,
+    join(agyRoot, 'builtin'),
+    join(agyRoot, 'mcp'),
+    join(homeRoot, '.agents/skills'),
+  ].filter(p => typeof p === 'string' && p.startsWith('/'));
+  const uid = process.getuid();
+  const verifyReleaseTree = async relDir => {
+    if (typeof relDir !== 'string' || !relDir.startsWith('/')) return;
+    const relStat = await lstatInfoWithMemo(relDir, memo);
+    const relReal = await realpathWithMemo(relDir, memo);
+    if (!relStat.ok || relStat.info.isSymbolicLink() || relStat.info.uid !== uid || !relReal.ok) return;
+    const currentLink = join(relReal.path, 'current');
+    const curStat = await lstatInfoWithMemo(currentLink, memo);
+    const curReal = await realpathWithMemo(currentLink, memo);
+    if (!curStat.ok || !curStat.info.isSymbolicLink() || curStat.info.uid !== uid || !curReal.ok) return;
+    const snapName = basename(curReal.path);
+    if (dirname(curReal.path) !== relReal.path || snapName === 'current' || snapName.startsWith('.')) return;
+    const snapStat = await lstatInfoWithMemo(curReal.path, memo);
+    if (!snapStat.ok || snapStat.info.isSymbolicLink() || !snapStat.info.isDirectory() || snapStat.info.uid !== uid) {
+      return;
+    }
+    if (await lstatExistsWithMemo(join(curReal.path, '.git'), memo)) return;
+    for (const bundle of ['bbx-conductor', 'bbx-runtime']) {
+      const bundleDir = join(curReal.path, bundle);
+      const bundleStat = await lstatInfoWithMemo(bundleDir, memo);
+      if (bundleStat.ok && !bundleStat.info.isSymbolicLink() && bundleStat.info.isDirectory() &&
+          bundleStat.info.uid === uid && !(await lstatExistsWithMemo(join(bundleDir, '.git'), memo))) {
+        result.push(join(currentLink, bundle), bundleDir);
+      }
+    }
+  };
+  await verifyReleaseTree(runtimeRoots.releases);
+  for (const pRoot of pluginRoots) {
+    for (const bundle of ['bbx-conductor', 'bbx-runtime']) {
+      const linkPath = join(pRoot, bundle);
+      const linkStat = await lstatInfoWithMemo(linkPath, memo);
+      if (!linkStat.ok || !linkStat.info.isSymbolicLink() || linkStat.info.uid !== uid) continue;
+      let rawTarget;
+      try {
+        rawTarget = await readlink(linkPath);
+      } catch {
+        continue;
+      }
+      const hop = resolve(dirname(linkPath), rawTarget);
+      if (basename(hop) !== bundle || basename(dirname(hop)) !== 'current') continue;
+      await verifyReleaseTree(dirname(dirname(hop)));
+    }
+  }
+  return [...new Set(result)];
+}
+
+export async function compileHostPathChecker({
+  roots: legacyRoots = [],
+  repoRoots = null,
+  otherRoots = [],
+  brainRoots = [],
+  exactFiles = [],
+  expectedCommon = undefined,
+  primaryRepo = null,
+} = {}, memo = new Map()) {
   const norm = p => process.platform === 'darwin' ? pathKey(p) : p;
   const within = (candidate, rootKey) => candidate === rootKey || candidate.startsWith(rootKey + '/');
-  const rootKeys = new Set();
-  for (const root of allowedRoots) {
-    if (typeof root !== 'string' || root.includes('\0') || !root.startsWith('/')) continue;
-    rootKeys.add(norm(root));
-    const resolved = await realpathWithMemo(root, memo);
-    if (resolved.ok) rootKeys.add(norm(resolved.path));
+  const effectiveRepoRoots = repoRoots ?? legacyRoots;
+  const addRoots = async list => {
+    const keys = new Set();
+    for (const root of list) {
+      if (typeof root !== 'string' || root.includes('\0') || !root.startsWith('/')) continue;
+      keys.add(norm(root));
+      const resolved = await realpathWithMemo(root, memo);
+      if (resolved.ok) keys.add(norm(resolved.path));
+    }
+    return keys;
+  };
+  const repoRootKeys = await addRoots(effectiveRepoRoots);
+  const brainRootKeys = await addRoots(brainRoots);
+  const otherRootKeys = await addRoots(otherRoots);
+  const exactKeys = await addRoots(exactFiles);
+  let resolvedExpectedCommon = expectedCommon;
+  if (resolvedExpectedCommon === undefined && typeof primaryRepo === 'string' && primaryRepo.startsWith('/')) {
+    const detected = await repoCommonWithMemo(primaryRepo, memo);
+    resolvedExpectedCommon = detected.ok ? detected.common : null;
   }
-  const exactKeys = new Set();
-  for (const file of exactFiles) {
-    if (typeof file !== 'string' || file.includes('\0') || !file.startsWith('/')) continue;
-    exactKeys.add(norm(file));
-    const resolved = await realpathWithMemo(file, memo);
-    if (resolved.ok) exactKeys.add(norm(resolved.path));
+  let expectedCommonKeys = null;
+  if (typeof resolvedExpectedCommon === 'string' && resolvedExpectedCommon.startsWith('/')) {
+    expectedCommonKeys = await addRoots([resolvedExpectedCommon]);
+  } else if (resolvedExpectedCommon === null) {
+    expectedCommonKeys = new Set();
   }
-  const matchesAny = candidate => {
+  const matchesSet = (candidate, keySet) => {
     const key = norm(candidate);
-    if (exactKeys.has(key)) return true;
-    for (const rootKey of rootKeys) {
-      if (within(key, rootKey)) return true;
+    for (const rk of keySet) {
+      if (within(key, rk)) return true;
     }
     return false;
   };
+  const matchesExact = candidate => exactKeys.has(norm(candidate));
+  const matchesAnyLexical = candidate =>
+    matchesExact(candidate) ||
+    matchesSet(candidate, repoRootKeys) ||
+    matchesSet(candidate, brainRootKeys) ||
+    matchesSet(candidate, otherRootKeys);
+  const hasAnyKeys = Boolean(repoRootKeys.size || brainRootKeys.size || otherRootKeys.size || exactKeys.size);
+  const validEnclosingGit = async existingAncPath => {
+    if (expectedCommonKeys === null) return true;
+    const enclosing = await nearestGitCommonForDir(existingAncPath, memo);
+    if (enclosing === null) return true;
+    if (enclosing === '__UNVERIFIED_GIT__') return false;
+    return expectedCommonKeys.has(norm(enclosing));
+  };
   return async target => {
-    if ((!rootKeys.size && !exactKeys.size) || typeof target !== 'string' ||
+    if (!hasAnyKeys || typeof target !== 'string' ||
         target.includes('\0') || !target.startsWith('/') || resolve(target) !== target) {
       return false;
     }
-    if (!matchesAny(target)) return false;
+    if (!matchesAnyLexical(target)) return false;
     let anc = target;
     for (;;) {
       const resolved = await realpathWithMemo(anc, memo);
       if (resolved.ok) {
         const suffix = target.slice(anc.length);
         const resolvedTarget = suffix ? join(resolved.path, suffix) : resolved.path;
-        return matchesAny(resolvedTarget);
+        if (matchesExact(resolvedTarget)) return true;
+        if (matchesSet(resolvedTarget, otherRootKeys)) return true;
+        if (matchesSet(resolvedTarget, brainRootKeys)) return validEnclosingGit(resolved.path);
+        if (matchesSet(resolvedTarget, repoRootKeys)) return validEnclosingGit(resolved.path);
+        return false;
       }
       if (!resolved.missing || await lstatExistsWithMemo(anc, memo)) return false;
       const parent = dirname(anc);
@@ -684,6 +820,29 @@ export async function compileHostPathChecker({ roots: allowedRoots = [], exactFi
       anc = parent;
     }
   };
+}
+
+export async function directoryHasEscapingSymlink(dirPath, ownsTarget, memo = new Map()) {
+  const resolved = await realpathWithMemo(dirPath, memo);
+  if (!resolved.ok) return !resolved.missing;
+  const info = await lstatInfoWithMemo(resolved.path, memo);
+  if (!info.ok || !info.info.isDirectory()) return false;
+  let entries;
+  try {
+    entries = await readdir(resolved.path);
+  } catch (error) {
+    return !['ENOENT', 'ENOTDIR'].includes(error?.code);
+  }
+  for (const name of entries) {
+    if (name === '.git') continue;
+    const entryPath = join(dirPath, name);
+    const entryStat = await lstatInfoWithMemo(join(resolved.path, name), memo);
+    if (!entryStat.ok) return true;
+    if (entryStat.info.isSymbolicLink() || entryStat.info.isDirectory()) {
+      if (!(await ownsTarget(entryPath))) return true;
+    }
+  }
+  return false;
 }
 
 export async function verifyHostPathOwnership(target, allowedRoots, memo = new Map()) {

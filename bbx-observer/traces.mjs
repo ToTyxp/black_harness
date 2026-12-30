@@ -4,8 +4,8 @@ import { AGY_HEADER_CACHE_MAX_BYTES, DETAIL_TEXT_BUDGET_BYTES as limit,
 import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock.mjs';
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
-import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, hash, inspect, names, pathKey, read, roots,
-  systemPath, withFile } from './vault.mjs';
+import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
+  hash, inspect, names, pathKey, read, resolveTrustedGuidanceRoots, roots, systemPath, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
 const unavailable = () => new QueryError('TRACE_UNAVAILABLE');
@@ -673,127 +673,748 @@ function hostFileEvidence(toolLower, args) {
   return { cwds, readTargets, writeTargets, unverified };
 }
 
-function decodeSimpleShellPath(rawToken) {
-  if (!rawToken || /[$`*?~]/.test(rawToken)) return { unverified: true };
-  if ((rawToken.startsWith('"') && rawToken.endsWith('"')) ||
-      (rawToken.startsWith("'") && rawToken.endsWith("'"))) {
-    if (rawToken.startsWith('"') && /[$`\\!]/.test(rawToken.slice(1, -1))) return { unverified: true };
-    return { path: rawToken.slice(1, -1) };
+const shellTokenRe = /(?<![^\s;&|()\n])#[^\n]*|(&>>?|\d*(?:<<<|<<-?|<>|>>|>\||[<>]&|[<>]))|(&&|\|\||[;&|()\n])|((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|`[^`]*`|\\[\s\S]|[^\s;|&<>()'"`\\])+)|([^\t ]|\r)/y;
+const shellWordPartRe = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^'"\\]/g;
+const activeDoubleQuoteRe = /(?:^|[^\\])(?:\\\\)*[$`!]/;
+const embeddedPathRe = /(?:^|[\s'"`(,=])((?:file:\/\/\/|~\/|\/|\.\.?\/)[^'"`\s(),;]+)/g;
+const systemBinPrefixRe = /^\/(?:usr\/(?:local\/)?s?bin|s?bin|opt\/homebrew\/bin)\//;
+const safePseudoDevices = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/stdin']);
+const pureNoFileCommands = new Set([
+  'true', 'false', 'pwd', 'uptime', 'uname', 'whoami', 'id', 'date', 'echo', 'printf', 'sleep',
+]);
+const readFileCommands = new Set([
+  'cat', 'head', 'tail', 'less', 'more', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64',
+  'shasum', 'sha256sum', 'md5', 'wc', 'sort', 'uniq', 'cut', 'paste', 'tr', 'stat', 'file',
+  'readlink', 'realpath', 'ls', 'diff', 'cmp', 'comm', 'dirname', 'basename',
+]);
+const searchFileCommands = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
+const readFlagValueOpts = new Set([
+  '-n', '-c', '-U', '-L', '-d', '-f', '-t', '-k', '-A', '-B', '-C', '-m', '--max-count',
+  '--context', '--after-context', '--before-context', '--color', '--label',
+]);
+const fileTestFlags = new Set(['-e', '-f', '-d', '-r', '-w', '-x', '-s', '-L', '-h', '-O', '-G', '-S', '-p', '-b', '-c']);
+const fileCompareFlags = new Set(['-nt', '-ot', '-ef']);
+const writeOnlyCommands = new Set(['rm', 'mkdir', 'rmdir', 'touch', 'chmod', 'tee']);
+const copyMoveCommands = new Set(['cp', 'mv', 'ln', 'install']);
+const buildRunnerCommands = new Set(['make', 'npm', 'npx', 'pnpm', 'yarn', 'cargo']);
+const validDelegateActions = new Set(['open', 'shrink', 'escalate', 'takeover', 'abort']);
+
+function decodeShellWord(raw, { delimiter = false } = {}) {
+  let value = '', literal = true, hasGlob = false, firstGlobIndex = -1;
+  for (const match of raw.matchAll(shellWordPartRe)) {
+    const piece = match[0];
+    if (piece.startsWith("'")) {
+      value += piece.slice(1, -1);
+    } else if (piece.startsWith('"')) {
+      const inner = piece.slice(1, -1);
+      if (activeDoubleQuoteRe.test(inner)) literal = false;
+      value += inner.replace(/\\(["\\$`\n])/g, (_, ch) => (ch === '\n' ? '' : ch));
+    } else if (piece.startsWith('\\')) {
+      if (piece !== '\\\n') value += piece.slice(1);
+    } else {
+      if (!delimiter && /[$`!]/.test(piece)) literal = false;
+      if (!delimiter && /[*?[\]{}]/.test(piece)) {
+        if (!hasGlob) firstGlobIndex = value.length;
+        hasGlob = true;
+      }
+      value += piece;
+    }
   }
-  if (/['"\\]/.test(rawToken)) return { unverified: true };
-  return { path: rawToken };
+  if (delimiter) return { value, literal: true, hasGlob: false, globDir: null };
+  if (raw.startsWith('~') && raw !== '~' && !raw.startsWith('~/')) literal = false;
+  if (raw.startsWith('=')) literal = false;
+  let globDir = null;
+  if (hasGlob) {
+    const suffix = value.slice(firstGlobIndex);
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(suffix) || value.includes('{')) literal = false;
+    else {
+      const prefix = value.slice(0, firstGlobIndex);
+      const slash = prefix.lastIndexOf('/');
+      globDir = slash < 0 ? '.' : (slash === 0 ? '/' : prefix.slice(0, slash));
+    }
+  }
+  return { value, literal, hasGlob, globDir };
 }
 
+function splitShellCommands(source) {
+  const commands = [];
+  let tokens = [], heredocs = [], pendingRedirect = '', valid = true;
+  let openParens = 0, cursor = 0;
+  const flush = sep => {
+    const closeParens = sep === ')' ? 1 : 0;
+    const cmd = {
+      tokens,
+      separator: sep,
+      openParens,
+      closeParens,
+      syntaxOk: valid && !pendingRedirect,
+      heredocBodies: [],
+    };
+    if (tokens.length || openParens || closeParens || !cmd.syntaxOk) commands.push(cmd);
+    tokens = [];
+    pendingRedirect = '';
+    valid = true;
+    openParens = 0;
+  };
+  while (cursor < source.length) {
+    while (cursor < source.length && (source[cursor] === ' ' || source[cursor] === '\t')) cursor++;
+    if (cursor >= source.length) break;
+    shellTokenRe.lastIndex = cursor;
+    const match = shellTokenRe.exec(source);
+    if (!match) {
+      valid = false;
+      break;
+    }
+    cursor = shellTokenRe.lastIndex;
+    const [full, redirect, separator, word, other] = match;
+    if (other !== undefined) {
+      valid = false;
+      continue;
+    }
+    if (redirect !== undefined) {
+      if (pendingRedirect) valid = false;
+      pendingRedirect = redirect;
+      continue;
+    }
+    if (word !== undefined) {
+      if (word !== '\\\n') {
+        const isHeredoc = /^(?:\d*)<<-?$/.test(pendingRedirect);
+        tokens.push({ raw: word, redirect: pendingRedirect, isHeredoc });
+        if (isHeredoc) heredocs.push({ cmdIndex: commands.length, raw: word, stripTabs: pendingRedirect.endsWith('-') });
+        pendingRedirect = '';
+      }
+      continue;
+    }
+    if (separator !== undefined) {
+      if (separator === '(' && !tokens.length && !pendingRedirect) {
+        openParens++;
+        continue;
+      }
+      flush(separator);
+      if (separator === '\n' && heredocs.length) {
+        for (const doc of heredocs) {
+          const delim = decodeShellWord(doc.raw, { delimiter: true }).value;
+          const quoted = /['"\\]/.test(doc.raw.replace(/\\\n/g, ''));
+          let closed = false;
+          const bodyLines = [];
+          while (cursor < source.length) {
+            const nl = source.indexOf('\n', cursor);
+            const line = nl < 0 ? source.slice(cursor) : source.slice(cursor, nl);
+            cursor = nl < 0 ? source.length : nl + 1;
+            const checkLine = doc.stripTabs ? line.replace(/^\t+/, '') : line;
+            if (checkLine === delim) {
+              closed = true;
+              break;
+            }
+            bodyLines.push(line);
+          }
+          const owner = commands[doc.cmdIndex];
+          if (owner) {
+            if (!closed) owner.syntaxOk = false;
+            owner.heredocBodies.push({ text: bodyLines.join('\n'), quoted });
+          }
+        }
+        heredocs = [];
+      }
+      continue;
+    }
+    if (full.startsWith('#')) continue;
+  }
+  flush('');
+  if (heredocs.length) for (const cmd of commands) cmd.syntaxOk = false;
+  return commands;
+}
+
+function collectEmbeddedPaths(text, bucket) {
+  for (const m of text.matchAll(embeddedPathRe)) {
+    const candidate = m[1];
+    if (candidate && !safePseudoDevices.has(candidate)) bucket.push(candidate);
+  }
+}
+
+const isPathLikeArg = val => typeof val === 'string' && (
+  val === '..' || val.startsWith('/') || val.startsWith('~/') || val === '~' ||
+  val.startsWith('./') || val.startsWith('../') || val.startsWith('file://')
+);
+
 function inspectShellSegments(line) {
-  const cwds = [];
-  let hasBbx = false, cwdUnverified = false;
-  const segments = line.split(/\r?\n|&&|\|\||[;|]/);
-  for (const rawSeg of segments) {
-    const seg = rawSeg.replace(/^[\s(]+/, '').trim();
-    if (!seg) continue;
-    const tokens = seg.match(/(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|[^\s()<>'"])+/g) ?? [];
-    if (!tokens.length) continue;
+  let hasBbx = false, unverified = false;
+  const segments = [];
+  const rawCommands = splitShellCommands(line);
+  let prevPiped = false;
+  for (const cmd of rawCommands) {
+    if (!cmd.syntaxOk) unverified = true;
+    const piped = prevPiped || cmd.separator === '|';
+    prevPiped = cmd.separator === '|';
+    const seg = {
+      openParens: cmd.openParens,
+      closeParens: cmd.closeParens,
+      piped,
+      isCd: false,
+      cdTarget: null,
+      cdUnknown: false,
+      segChdirs: [],
+      gitDirs: [],
+      readOps: [],
+      writeOps: [],
+      globDirs: [],
+      needsCwd: false,
+    };
+    for (const body of cmd.heredocBodies) {
+      if (!body.quoted && /[$`]/.test(body.text)) unverified = true;
+      collectEmbeddedPaths(body.text, seg.readOps);
+    }
+    const addOperand = (wordInfo, write = false) => {
+      const val = wordInfo.value;
+      if (!val || val === '-' || safePseudoDevices.has(val)) return;
+      if (!wordInfo.literal) {
+        unverified = true;
+        collectEmbeddedPaths(val, write ? seg.writeOps : seg.readOps);
+        return;
+      }
+      if (wordInfo.hasGlob) {
+        if (wordInfo.globDir) seg.globDirs.push(wordInfo.globDir);
+        else unverified = true;
+        return;
+      }
+      if (/^https?:\/\//i.test(val)) return;
+      (write ? seg.writeOps : seg.readOps).push(val);
+    };
+    const words = [];
+    for (const tok of cmd.tokens) {
+      const decoded = decodeShellWord(tok.raw, { delimiter: tok.isHeredoc });
+      if (tok.redirect) {
+        if (tok.isHeredoc) continue;
+        const op = tok.redirect.replace(/^\d+/, '');
+        if (op === '<<<') {
+          if (!decoded.literal) unverified = true;
+          collectEmbeddedPaths(decoded.value, seg.readOps);
+        } else if (op === '<&' || op === '>&') {
+          if (!/^(?:\d+|-)$/.test(decoded.value) || !decoded.literal) unverified = true;
+        } else if (op === '<') {
+          addOperand(decoded, false);
+        } else {
+          addOperand(decoded, true);
+        }
+      } else {
+        words.push({ ...decoded, raw: tok.raw });
+      }
+    }
+    if (!words.length) {
+      if (seg.openParens || seg.closeParens || seg.readOps.length || seg.writeOps.length || seg.globDirs.length) {
+        segments.push(seg);
+      }
+      continue;
+    }
     let k = 0;
-    while (k < tokens.length) {
-      const clean = tokens[k].replace(/\\\n|['"\\]/g, '');
-      const eq = clean.indexOf('=');
-      if (eq <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(clean.slice(0, eq))) break;
-      if (clean.slice(0, eq).toUpperCase() === 'BBX_RUNTIME_BIN') hasBbx = true;
+    while (k < words.length) {
+      const cleanRaw = words[k].raw.replace(/\\\n/g, '');
+      const eq = words[k].value.indexOf('=');
+      if (eq <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(cleanRaw)) break;
+      const varName = words[k].value.slice(0, eq);
+      const rhs = words[k].value.slice(eq + 1);
+      if (varName.toUpperCase() === 'BBX_RUNTIME_BIN') hasBbx = true;
+      if (!words[k].literal) unverified = true;
+      if (varName.toUpperCase() !== 'PATH' && isPathLikeArg(rhs)) seg.readOps.push(rhs);
       k++;
     }
-    while (k < tokens.length) {
-      const clean = tokens[k].replace(/\\\n|['"\\]/g, '').split('/').at(-1).toLowerCase();
-      if (!shellWrappers.has(clean)) break;
-      const isEnv = clean === 'env';
+    let commandLookupOnly = false;
+    while (k < words.length) {
+      const progBase = words[k].value.split('/').at(-1).toLowerCase();
+      if (!words[k].literal || !shellWrappers.has(progBase)) break;
+      const isEnv = progBase === 'env', isCommand = progBase === 'command';
       k++;
-      while (k < tokens.length) {
-        const opt = tokens[k].replace(/\\\n|['"\\]/g, '');
-        if (opt === '--') { k++; break; }
-        if (opt.startsWith('-')) { k++; continue; }
-        if (isEnv && /^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
-          if (opt.toUpperCase().startsWith('BBX_RUNTIME_BIN=')) hasBbx = true;
+      while (k < words.length) {
+        const flag = words[k].value;
+        if (flag === '--') { k++; break; }
+        if (!flag.startsWith('-')) break;
+        k++;
+        if (isEnv && (flag === '-u' || flag === '--unset')) {
           k++;
-          continue;
+        } else if (isEnv && (flag === '-C' || flag === '--chdir')) {
+          const dirWord = words[k++];
+          if (!dirWord || !dirWord.literal || dirWord.hasGlob || !dirWord.value) unverified = true;
+          else seg.segChdirs.push(dirWord.value);
+        } else if (isEnv && flag.startsWith('--chdir=')) {
+          const dirVal = flag.slice('--chdir='.length);
+          if (!words[k - 1].literal || !dirVal) unverified = true;
+          else seg.segChdirs.push(dirVal);
+        } else if (isCommand && (flag === '-v' || flag === '-V')) {
+          commandLookupOnly = true;
         }
-        break;
       }
+      if (isEnv) {
+        while (k < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k].value)) {
+          const eq = words[k].value.indexOf('=');
+          const varName = words[k].value.slice(0, eq);
+          const rhs = words[k].value.slice(eq + 1);
+          if (varName.toUpperCase() === 'BBX_RUNTIME_BIN') hasBbx = true;
+          if (!words[k].literal) unverified = true;
+          if (varName.toUpperCase() !== 'PATH' && isPathLikeArg(rhs)) seg.readOps.push(rhs);
+          k++;
+        }
+      }
+      if (commandLookupOnly) break;
     }
-    const rawExec = tokens[k];
-    if (!rawExec) continue;
-    if (/[$`]/.test(rawExec)) {
+    if (commandLookupOnly || k >= words.length) {
+      segments.push(seg);
+      continue;
+    }
+    const execWord = words[k];
+    if (!execWord.literal || execWord.hasGlob) {
       hasBbx = true;
+      unverified = true;
+      segments.push(seg);
       continue;
     }
-    const cleanExec = rawExec.replace(/\\\n|['"\\]/g, '');
+    const cleanExec = execWord.value;
     const execBase = cleanExec.split('/').at(-1).toLowerCase();
-    if (execBase === 'git') {
-      for (let m = k + 1; m < tokens.length; m++) {
-        const tok = tokens[m], cleanTok = tok.replace(/\\\n|['"\\]/g, '');
-        if (cleanTok === '--') break;
-        if (cleanTok === '-C') {
-          const nextTok = tokens[++m];
-          const decoded = decodeSimpleShellPath(nextTok);
-          if (decoded.unverified) cwdUnverified = true;
-          else if (localPath(decoded.path) && resolve(decoded.path) === decoded.path) cwds.push(decoded.path);
-          else if (decoded.path.startsWith('/') || decoded.path.startsWith('~') || decoded.path.includes('..')) {
-            cwdUnverified = true;
-          }
-          continue;
-        }
-        if (cleanTok.startsWith('-C') && cleanTok.length > 2) {
-          const decoded = decodeSimpleShellPath(tok.replace(/^-C/, ''));
-          if (decoded.unverified) cwdUnverified = true;
-          else if (localPath(decoded.path) && resolve(decoded.path) === decoded.path) cwds.push(decoded.path);
-          else if (decoded.path.startsWith('/') || decoded.path.startsWith('~') || decoded.path.includes('..')) {
-            cwdUnverified = true;
-          }
-          continue;
-        }
-        if (!cleanTok.startsWith('-')) break;
-      }
+    const args = words.slice(k + 1);
+    if (['bbx', 'bbx.py', 'bbx_cli.py'].includes(execBase) || /(?:^|\/)bbx[-_]runtime\/bin\//i.test(cleanExec)) {
+      hasBbx = true;
+      segments.push(seg);
       continue;
+    }
+    if (cleanExec.includes('/') && !systemBinPrefixRe.test(cleanExec)) {
+      addOperand(execWord, false);
     }
     if (execBase === 'cd') {
-      const targetTok = tokens[k + 1];
-      if (targetTok && targetTok !== '-') {
-        const decoded = decodeSimpleShellPath(targetTok);
-        if (decoded.unverified) {
-          if (targetTok.startsWith('~') || targetTok.includes('/')) cwdUnverified = true;
-        } else if (localPath(decoded.path) && resolve(decoded.path) === decoded.path) {
-          cwds.push(decoded.path);
-        } else if (decoded.path.startsWith('/') || decoded.path.startsWith('~')) {
-          cwdUnverified = true;
-        }
+      seg.isCd = true;
+      const pos = [];
+      let endOpts = false;
+      for (const arg of args) {
+        if (!arg.literal || arg.hasGlob) { seg.cdUnknown = true; break; }
+        if (!endOpts && arg.value === '--') { endOpts = true; continue; }
+        if (!endOpts && /^-[LP]+$/.test(arg.value)) continue;
+        if (!endOpts && arg.value.startsWith('-') && arg.value !== '-') { seg.cdUnknown = true; break; }
+        pos.push(arg.value);
       }
+      if (seg.cdUnknown || pos.length !== 1 || !pos[0] || pos[0] === '-') {
+        seg.cdUnknown = true;
+      } else {
+        seg.cdTarget = pos[0];
+      }
+      segments.push(seg);
       continue;
     }
-    if (['sh', 'bash', 'zsh'].includes(execBase)) {
-      const hasDashC = tokens.slice(k + 1).some(t => /^-[A-Za-z]*c$/.test(t.replace(/\\\n|['"\\]/g, '')));
-      if (hasDashC && (rawBbx(seg) || rawBbx(seg.replace(/\\\n|['"\\]/g, '')))) hasBbx = true;
+    if (execBase === 'pushd' || execBase === 'popd') {
+      seg.cdUnknown = true;
+      segments.push(seg);
+      continue;
+    }
+    if (execBase === 'git') {
+      seg.needsCwd = true;
+      let m = 0, afterDashDash = false, sawSubcmd = false;
+      while (m < args.length) {
+        const arg = args[m++];
+        if (!arg.literal) {
+          unverified = true;
+          collectEmbeddedPaths(arg.value, seg.readOps);
+          continue;
+        }
+        const val = arg.value;
+        if (afterDashDash) {
+          addOperand(arg, false);
+          continue;
+        }
+        if (val === '--') {
+          afterDashDash = true;
+          continue;
+        }
+        if (!sawSubcmd) {
+          if (val === '-C' || val === '--git-dir' || val === '--work-tree') {
+            const next = args[m++];
+            if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
+            else seg.gitDirs.push({ flag: val, path: next.value });
+            continue;
+          }
+          if (val.startsWith('-C') && val.length > 2) {
+            if (arg.hasGlob) unverified = true;
+            else seg.gitDirs.push({ flag: '-C', path: val.slice(2) });
+            continue;
+          }
+          if (val.startsWith('--git-dir=') || val.startsWith('--work-tree=')) {
+            const eqIdx = val.indexOf('=');
+            const flagName = val.slice(0, eqIdx);
+            const pVal = val.slice(eqIdx + 1);
+            if (arg.hasGlob || !pVal) unverified = true;
+            else seg.gitDirs.push({ flag: flagName, path: pVal });
+            continue;
+          }
+          if (val === '-c' || val === '--config-env' || val === '--namespace' || val === '--super-prefix') {
+            const next = args[m++];
+            if (!next || !next.literal) unverified = true;
+            continue;
+          }
+          if (val.startsWith('-')) continue;
+          sawSubcmd = true;
+          continue;
+        }
+        if (isPathLikeArg(val)) addOperand(arg, false);
+        else if (val.includes('=')) {
+          const rhs = val.slice(val.indexOf('=') + 1);
+          if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+        }
+      }
+      if (seg.gitDirs.some(d => d.flag === '-C' || d.flag === '--work-tree')) {
+        // Explicit worktree override handles CWD when resolved in ingestAgySteps
+        seg.needsCwd = seg.gitDirs.some(d => !d.path.startsWith('/') && !d.path.startsWith('~/') && d.path !== '~');
+      }
+      segments.push(seg);
+      continue;
+    }
+    if (['sh', 'bash', 'zsh', 'dash', 'ksh', 'eval', 'source', '.'].includes(execBase)) {
+      unverified = true;
+      const rawJoined = [execWord, ...args].map(w => w.raw).join(' ');
+      if (['sh', 'bash', 'zsh', 'dash', 'ksh'].includes(execBase)) {
+        const hasDashC = args.some(a => /^-[A-Za-z]*c$/.test(a.value));
+        if (hasDashC && (rawBbx(rawJoined) || rawBbx(rawJoined.replace(/\\\n|['"\\]/g, '')))) hasBbx = true;
+      }
+      for (const arg of args) {
+        collectEmbeddedPaths(arg.value, seg.readOps);
+        if (!arg.value.startsWith('-') && isPathLikeArg(arg.value)) addOperand(arg, false);
+      }
+      segments.push(seg);
       continue;
     }
     if (isPythonBin(cleanExec)) {
-      let m = k + 1;
-      while (m < tokens.length && /^-[BEISs]+$/.test(tokens[m].replace(/\\\n|['"\\]/g, ''))) m++;
-      if (tokens[m]?.replace(/\\\n|['"\\]/g, '') === '--') m++;
-      const scriptRaw = tokens[m] ?? '';
-      const scriptClean = scriptRaw.replace(/\\\n|['"\\]/g, '');
-      if (scriptClean === '-m') {
-        const modClean = (tokens[m + 1] ?? '').replace(/\\\n|['"\\]/g, '');
-        if (/bbx/i.test(modClean)) hasBbx = true;
-      } else if (/[$`]/.test(scriptRaw) ||
-          /(?:^|\/)(?:bbx|bbx\.py|bbx_cli\.py)$/i.test(scriptClean) ||
-          /assembly\/bbx_cli|bbx[-_]runtime\/(?:bin|assembly)\//i.test(scriptClean)) {
-        hasBbx = true;
+      let m = 0;
+      while (m < args.length) {
+        const v = args[m].value;
+        if (/^-[BEIOqsSuvVx]+$/.test(v)) { m++; continue; }
+        if (v === '-W' || v === '-X') { m += 2; continue; }
+        break;
       }
+      if (args[m]?.value === '--') m++;
+      const target = args[m];
+      if (!target) {
+        unverified = true;
+        segments.push(seg);
+        continue;
+      }
+      if (!target.literal) {
+        hasBbx = true;
+        unverified = true;
+        collectEmbeddedPaths(target.value, seg.readOps);
+        segments.push(seg);
+        continue;
+      }
+      if (target.value === '-c') {
+        unverified = true;
+        for (const arg of args.slice(m + 1)) collectEmbeddedPaths(arg.value, seg.readOps);
+        segments.push(seg);
+        continue;
+      }
+      if (target.value === '-m') {
+        const mod = args[m + 1];
+        if (!mod || !mod.literal) {
+          hasBbx = true;
+          unverified = true;
+          segments.push(seg);
+          continue;
+        }
+        if (/bbx/i.test(mod.value)) {
+          hasBbx = true;
+          segments.push(seg);
+          continue;
+        }
+        seg.needsCwd = true;
+        if (!['unittest', 'pytest'].includes(mod.value)) unverified = true;
+        for (const arg of args.slice(m + 2)) {
+          if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+          if (arg.value.startsWith('-')) {
+            const eq = arg.value.indexOf('=');
+            if (eq > 0 && isPathLikeArg(arg.value.slice(eq + 1))) seg.readOps.push(arg.value.slice(eq + 1));
+            continue;
+          }
+          addOperand(arg, false);
+        }
+        segments.push(seg);
+        continue;
+      }
+      if (/(?:^|\/)(?:bbx|bbx\.py|bbx_cli\.py)$/i.test(target.value) ||
+          /assembly\/bbx_cli|bbx[-_]runtime\/(?:bin|assembly)\//i.test(target.value)) {
+        hasBbx = true;
+        segments.push(seg);
+        continue;
+      }
+      seg.needsCwd = true;
+      unverified = true;
+      addOperand(target, false);
+      for (const arg of args.slice(m + 1)) {
+        if (isPathLikeArg(arg.value)) addOperand(arg, false);
+      }
+      segments.push(seg);
       continue;
     }
-    if (['bbx', 'bbx.py', 'bbx_cli.py'].includes(execBase) ||
-        /(?:^|\/)bbx[-_]runtime\/bin\//i.test(cleanExec)) {
-      hasBbx = true;
+    if (execBase === 'node') {
+      seg.needsCwd = true;
+      const isEval = args.some(a => ['-e', '--eval', '-p', '--print'].includes(a.value));
+      const isTest = args.some(a => a.value === '--test' || a.value.startsWith('--test-'));
+      if (isEval || !args.length) {
+        unverified = true;
+        for (const arg of args) collectEmbeddedPaths(arg.value, seg.readOps);
+        segments.push(seg);
+        continue;
+      }
+      if (!isTest) unverified = true;
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        if (['--import', '--require', '-r', '-C', '--conditions'].includes(arg.value)) {
+          const next = args[++m];
+          if (next && isPathLikeArg(next.value)) addOperand(next, false);
+          continue;
+        }
+        if (arg.value.startsWith('-')) {
+          const eq = arg.value.indexOf('=');
+          if (eq > 0 && isPathLikeArg(arg.value.slice(eq + 1))) seg.readOps.push(arg.value.slice(eq + 1));
+          continue;
+        }
+        addOperand(arg, false);
+      }
+      segments.push(seg);
+      continue;
     }
+    if (pureNoFileCommands.has(execBase)) {
+      for (const arg of args) if (!arg.literal) unverified = true;
+      segments.push(seg);
+      continue;
+    }
+    if (execBase === 'test' || execBase === '[' || execBase === '[[') {
+      seg.needsCwd = true;
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        if ((execBase === '[' && arg.value === ']') || (execBase === '[[' && arg.value === ']]')) continue;
+        if (fileTestFlags.has(arg.value) && args[m + 1]) {
+          addOperand(args[++m], false);
+          continue;
+        }
+        if (fileCompareFlags.has(arg.value)) {
+          if (args[m - 1]) addOperand(args[m - 1], false);
+          if (args[m + 1]) addOperand(args[++m], false);
+          continue;
+        }
+        if (isPathLikeArg(arg.value)) addOperand(arg, false);
+      }
+      segments.push(seg);
+      continue;
+    }
+    if (searchFileCommands.has(execBase)) {
+      seg.needsCwd = true;
+      let explicitPattern = false, afterDashDash = false;
+      const positionals = [];
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        const v = arg.value;
+        if (afterDashDash) { positionals.push(arg); continue; }
+        if (v === '--') { afterDashDash = true; continue; }
+        if (v === '-e' || v === '--regexp') { explicitPattern = true; m++; continue; }
+        if (v.startsWith('--regexp=') || (v.startsWith('-e') && v.length > 2)) { explicitPattern = true; continue; }
+        if (v === '-f' || v === '--file') {
+          explicitPattern = true;
+          if (args[m + 1]) addOperand(args[++m], false);
+          else unverified = true;
+          continue;
+        }
+        if (v.startsWith('--file=')) {
+          explicitPattern = true;
+          addOperand({ ...arg, value: v.slice('--file='.length) }, false);
+          continue;
+        }
+        if (['-g', '--glob', '-t', '--type', '-T', '--type-not', '--iglob', '--max-depth', '--maxdepth'].includes(v) ||
+            readFlagValueOpts.has(v)) {
+          m++;
+          continue;
+        }
+        if (v.startsWith('-')) continue;
+        positionals.push(arg);
+      }
+      const fileArgs = explicitPattern ? positionals : positionals.slice(1);
+      for (const fArg of fileArgs) addOperand(fArg, false);
+      segments.push(seg);
+      continue;
+    }
+    if (execBase === 'sed' || execBase === 'awk') {
+      seg.needsCwd = true;
+      let explicitScript = false, inPlace = false, afterDashDash = false;
+      const positionals = [];
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        const v = arg.value;
+        if (afterDashDash) { positionals.push(arg); continue; }
+        if (v === '--') { afterDashDash = true; continue; }
+        if (execBase === 'sed' && (v === '-i' || v.startsWith('-i') || v === '--in-place' || v.startsWith('--in-place='))) {
+          inPlace = true;
+          if (v === '-i' && args[m + 1] && !args[m + 1].value.startsWith('-') && args.length - m > 2) m++;
+          continue;
+        }
+        if (v === '-e' || v === '--expression') {
+          explicitScript = true;
+          const sc = args[++m];
+          if (sc && execBase === 'awk' && /system\s*\(|getline\b/.test(sc.value)) unverified = true;
+          continue;
+        }
+        if (v === '-f' || v === '--file') {
+          explicitScript = true;
+          if (args[m + 1]) addOperand(args[++m], false);
+          else unverified = true;
+          continue;
+        }
+        if (execBase === 'awk' && (v === '-F' || v === '-v')) { m++; continue; }
+        if (v.startsWith('-')) continue;
+        positionals.push(arg);
+      }
+      if (!explicitScript && positionals[0] && execBase === 'awk' && /system\s*\(|getline\b/.test(positionals[0].value)) {
+        unverified = true;
+      }
+      const fileArgs = explicitScript ? positionals : positionals.slice(1);
+      for (const fArg of fileArgs) addOperand(fArg, inPlace);
+      segments.push(seg);
+      continue;
+    }
+    if (execBase === 'find') {
+      seg.needsCwd = true;
+      let inExpr = false;
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        const v = arg.value;
+        if (!inExpr && (v === '-H' || v === '-L' || v === '-P')) {
+          if (v === '-L') unverified = true;
+          continue;
+        }
+        if (!inExpr && !v.startsWith('-') && v !== '!' && v !== '(') {
+          addOperand(arg, false);
+          continue;
+        }
+        inExpr = true;
+        if (['-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprintf', '-fls'].includes(v)) {
+          unverified = true;
+        }
+        if (isPathLikeArg(v)) addOperand(arg, false);
+      }
+      segments.push(seg);
+      continue;
+    }
+    if (readFileCommands.has(execBase)) {
+      seg.needsCwd = true;
+      let afterDashDash = false;
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        const v = arg.value;
+        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
+        if (!afterDashDash && readFlagValueOpts.has(v)) { m++; continue; }
+        if (!afterDashDash && v.startsWith('-') && v !== '-') {
+          const eq = v.indexOf('=');
+          if (eq > 0 && isPathLikeArg(v.slice(eq + 1))) seg.readOps.push(v.slice(eq + 1));
+          continue;
+        }
+        addOperand(arg, false);
+      }
+      segments.push(seg);
+      continue;
+    }
+    if (writeOnlyCommands.has(execBase) || copyMoveCommands.has(execBase)) {
+      seg.needsCwd = true;
+      const isCopyMove = copyMoveCommands.has(execBase);
+      let afterDashDash = false;
+      const pos = [];
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.writeOps); continue; }
+        const v = arg.value;
+        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
+        if (!afterDashDash && (v === '-t' || v === '--target-directory' || v === '-S' || v === '--suffix' || v === '-m')) {
+          if ((v === '-t' || v === '--target-directory') && args[m + 1]) addOperand(args[++m], true);
+          else m++;
+          continue;
+        }
+        if (!afterDashDash && v.startsWith('-') && v !== '-') continue;
+        pos.push(arg);
+      }
+      if (isCopyMove) {
+        for (const pArg of pos) addOperand(pArg, false);
+        if (pos.length) addOperand(pos.at(-1), true);
+      } else {
+        for (const pArg of pos) addOperand(pArg, true);
+      }
+      segments.push(seg);
+      continue;
+    }
+    if (buildRunnerCommands.has(execBase)) {
+      seg.needsCwd = true;
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        const v = arg.value;
+        if (['-C', '--directory', '--prefix', '--cwd'].includes(v)) {
+          const next = args[++m];
+          if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
+          else seg.writeOps.push(next.value);
+          continue;
+        }
+        if (['-f', '--file', '--makefile', '--manifest-path'].includes(v)) {
+          const next = args[++m];
+          if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
+          else addOperand(next, false);
+          continue;
+        }
+        if (v.startsWith('-')) {
+          const eq = v.indexOf('=');
+          if (eq > 0 && isPathLikeArg(v.slice(eq + 1))) {
+            const flagKey = v.slice(0, eq);
+            const targetBucket = ['--directory', '--prefix', '--cwd'].includes(flagKey);
+            addOperand({ ...arg, value: v.slice(eq + 1) }, targetBucket);
+          }
+          continue;
+        }
+        if (isPathLikeArg(v)) addOperand(arg, false);
+      }
+      segments.push(seg);
+      continue;
+    }
+    if (execBase === 'jq') {
+      seg.needsCwd = true;
+      let afterDashDash = false;
+      const pos = [];
+      for (let m = 0; m < args.length; m++) {
+        const arg = args[m];
+        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        const v = arg.value;
+        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
+        if (!afterDashDash && ['--arg', '--argjson', '--slurpfile', '--rawfile'].includes(v)) {
+          const isFileArg = v === '--slurpfile' || v === '--rawfile';
+          m++;
+          if (isFileArg && args[m + 1]) addOperand(args[++m], false);
+          else m++;
+          continue;
+        }
+        if (!afterDashDash && (v === '-f' || v === '--from-file')) {
+          if (args[m + 1]) addOperand(args[++m], false);
+          else unverified = true;
+          continue;
+        }
+        if (!afterDashDash && v.startsWith('-')) continue;
+        pos.push(arg);
+      }
+      for (const fArg of pos.slice(1)) addOperand(fArg, false);
+      segments.push(seg);
+      continue;
+    }
+    seg.needsCwd = true;
+    unverified = true;
+    for (const arg of args) {
+      collectEmbeddedPaths(arg.value, seg.readOps);
+      if (!arg.value.startsWith('-') && arg.literal && !arg.hasGlob) addOperand(arg, false);
+    }
+    segments.push(seg);
   }
-  return { hasBbx, cwds, cwdUnverified };
+  return { hasBbx, unverified, segments };
 }
 
 function invokeSubagentEvidence(args) {
@@ -849,24 +1470,33 @@ function cliTool(args) {
   if (cwdInfo.malformed) return null;
   const cwds = cwdInfo.cwd ? [cwdInfo.cwd] : [];
   let cwdUnverified = Boolean(cwdInfo.unverified);
-  const attachCwds = obj => (cwds.length ? { ...obj, cwds } : obj);
   const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
   if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
   const shellInfo = inspectShellSegments(line);
-  if (shellInfo.cwds.length) cwds.push(...shellInfo.cwds);
-  if (shellInfo.cwdUnverified) cwdUnverified = true;
+  if (shellInfo.unverified) cwdUnverified = true;
+  const shell = {
+    explicitCwd: cwdInfo.cwd ?? null,
+    explicitCwdUnverified: Boolean(cwdInfo.unverified),
+    segments: shellInfo.segments,
+    unverified: Boolean(shellInfo.unverified || cwdInfo.unverified),
+  };
+  const attachMeta = obj => ({
+    ...obj,
+    ...(cwds.length ? { cwds } : {}),
+    ...(!shellInfo.hasBbx || shellInfo.segments.length ? { shell } : {}),
+  });
   if (!shellInfo.hasBbx) {
     if (Object.hasOwn(args, 'repo')) return null;
-    return cwdUnverified ? attachCwds({ unverified: true }) : attachCwds({});
+    return cwdUnverified ? attachMeta({ unverified: true }) : attachMeta({});
   }
-  if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return attachCwds({ unverified: true });
+  if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return attachMeta({ unverified: true });
   const source = line.trim(), rawArgv = [];
   const word = /[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t"']+))(?=[ \t]|$)/y;
   while (word.lastIndex < source.length) {
     const match = word.exec(source);
-    if (!match) return attachCwds({ unverified: true });
-    if (match[1] !== undefined && match[1].includes('!')) return attachCwds({ unverified: true });
-    if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return attachCwds({ unverified: true });
+    if (!match) return attachMeta({ unverified: true });
+    if (match[1] !== undefined && match[1].includes('!')) return attachMeta({ unverified: true });
+    if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return attachMeta({ unverified: true });
     rawArgv.push(match[1] ?? match[2] ?? match[3]);
   }
   let argv = rawArgv;
@@ -881,52 +1511,63 @@ function cliTool(args) {
   const validEntry = viaPython
     ? /(?:^|\/)(?:assembly\/bbx_cli\.py|bin\/bbx|bbx(?:\.py|_cli\.py)?)$/.test(program ?? '')
     : /(?:^|\/)(?:bbx|bbx\.py|bbx_cli\.py)$/.test(program ?? '');
-  if (!validEntry || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return attachCwds({ unverified: true });
+  if (!validEntry || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return attachMeta({ unverified: true });
   if (verb === 'status') {
     const pos = [];
     for (let i = 2; i < argv.length; i++) {
       const arg = argv[i];
       if (['--pool', '--probe', '--stats'].includes(arg)) continue;
-      if (arg.startsWith('-')) return attachCwds({ unverified: true });
+      if (arg.startsWith('-')) return attachMeta({ unverified: true });
       pos.push(arg);
     }
     const [repo, runId, sliceId, ...extra] = pos;
-    if (!repo || !localPath(repo) || resolve(repo) !== repo) return attachCwds({ unverified: true });
+    if (!repo || !localPath(repo) || resolve(repo) !== repo) return attachMeta({ unverified: true });
     if (extra.length || (runId !== undefined && !identifier(runId)) ||
         (sliceId !== undefined && !identifier(sliceId))) {
-      return attachCwds({ unverified: true, repo });
+      return attachMeta({ unverified: true, repo });
     }
-    if (cwdUnverified) return attachCwds({ unverified: true, repo });
-    return attachCwds({ tool: 'bbx_status', params: { repo } });
+    if (Boolean(cwdInfo.unverified)) return attachMeta({ unverified: true, repo });
+    return { ...(cwds.length ? { cwds } : {}), tool: 'bbx_status', params: { repo } };
   }
   let next = 2;
   if (argv[next] === '--repo') next++;
   const repo = argv[next++]?.replace(/^--repo=/, '');
-  if (!localPath(repo) || resolve(repo) !== repo) return attachCwds({ unverified: true });
+  if (!localPath(repo) || resolve(repo) !== repo) return attachMeta({ unverified: true });
   const params = { repo };
   while (next < argv.length) {
     const option = argv[next++];
-    if (/^--repo(?:=|$)/.test(option)) return attachCwds({ unverified: true });
-    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option)) return attachCwds({ unverified: true, repo });
+    if (/^--repo(?:=|$)/.test(option)) return attachMeta({ unverified: true });
+    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option)) return attachMeta({ unverified: true, repo });
     const equal = option.indexOf('=');
+    const optName = option.split('=', 1)[0];
     const value = equal >= 0 ? option.slice(equal + 1)
       : next < argv.length && !argv[next].startsWith('-') ? argv[next++] : null;
-    if (option.split('=', 1)[0] === '--plan') {
+    if (optName === '--plan') {
       if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) {
-        return attachCwds({ unverified: true, repo });
+        return attachMeta({ unverified: true, repo });
       }
       params.plan = value;
+    } else if (verb === 'delegate' && optName === '--action') {
+      if (Object.hasOwn(params, 'delegate_action') || !validDelegateActions.has(value)) {
+        return attachMeta({ unverified: true, repo });
+      }
+      params.delegate_action = value;
+    } else if (verb === 'delegate' && optName === '--branch') {
+      if (Object.hasOwn(params, 'call_branch') || !shortText(value)) {
+        return attachMeta({ unverified: true, repo });
+      }
+      params.call_branch = value;
     }
   }
-  if (cwdUnverified) return attachCwds({ unverified: true, repo });
-  return attachCwds({ tool: 'bbx_' + verb.replaceAll('-', '_'), params });
+  if (Boolean(cwdInfo.unverified)) return attachMeta({ unverified: true, repo });
+  return { ...(cwds.length ? { cwds } : {}), tool: 'bbx_' + verb.replaceAll('-', '_'), params };
 }
 
 // CLI and MCP calls share target validation. A null result invalidates the
 // whole step, including any otherwise local sibling call.
 function tools(row) {
   if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
-  const items = [], bbx = [], hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [];
+  const items = [], bbx = [], hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [], hostShells = [];
   let unverified = false;
   for (const call of list(row.tool_calls)) {
     const raw = unquote(call?.name);
@@ -975,6 +1616,7 @@ function tools(row) {
       const parsed = cliTool(args);
       if (!parsed) return null;
       if (parsed.cwds?.length) hostCwds.push(...parsed.cwds);
+      if (parsed.shell) hostShells.push(parsed.shell);
       if (parsed.unverified) {
         unverified = true;
         if (parsed.repo) bbx.push({ server_name: 'bbx', repo: parsed.repo });
@@ -1001,13 +1643,27 @@ function tools(row) {
         if (localPath(path) && resolve(path) === path) item[key] = path;
         else if (key === 'repo') return null;
       }
+      if (tool === 'bbx_delegate') {
+        const rawAction = Object.hasOwn(params, 'delegate_action') ? params.delegate_action
+          : (Object.hasOwn(params, 'action') ? unquote(params.action) : undefined);
+        if (rawAction !== undefined) {
+          if (!validDelegateActions.has(rawAction)) return null;
+          item.delegate_action = rawAction;
+        }
+        const rawBranch = Object.hasOwn(params, 'call_branch') ? params.call_branch
+          : (Object.hasOwn(params, 'branch') ? unquote(params.branch) : undefined);
+        if (rawBranch !== undefined) {
+          if (!shortText(rawBranch)) return null;
+          item.call_branch = rawBranch;
+        }
+      }
       bbx.push(item);
     }
     items.push(item);
   }
   return unverified
-    ? { unverified: true, items, bbx, hostRepos, hostCwds, hostReads, hostWrites }
-    : { items, bbx, hostRepos, hostCwds, hostReads, hostWrites };
+    ? { unverified: true, items, bbx, hostRepos, hostCwds, hostReads, hostWrites, hostShells }
+    : { items, bbx, hostRepos, hostCwds, hostReads, hostWrites, hostShells };
 }
 
 function receipt(row, tool) {
@@ -1070,6 +1726,37 @@ function receipt(row, tool) {
       result.reviewed_sha = data.reviewed_sha;
     }
   }
+  if (tool === 'bbx_delegate' && data) {
+    if (data.ok != null) {
+      if (typeof data.ok !== 'boolean') return null;
+      result.ok = data.ok;
+    }
+    for (const key of ['delegation_id', 'parent_instance_id']) {
+      if (data[key] == null) continue;
+      if (!identifier(data[key])) return null;
+      result[key] = data[key];
+    }
+    const rawChildId = data.child_instance_id ?? (data.takeover === true ? data.instance_id : undefined);
+    if (rawChildId != null) {
+      if (!identifier(rawChildId)) return null;
+      result.child_instance_id = rawChildId;
+    }
+    const rawParentBr = data.parent_branch ?? (data.takeover === true ? data.dest_ref : undefined);
+    if (rawParentBr != null) {
+      if (!shortText(rawParentBr)) return null;
+      result.parent_branch = rawParentBr.replace(/^refs\/heads\//, '');
+    }
+    const rawChildBr = data.child_branch ?? (data.takeover === true ? data.target_ref : undefined);
+    if (rawChildBr != null) {
+      if (!shortText(rawChildBr)) return null;
+      result.child_branch = rawChildBr.replace(/^refs\/heads\//, '');
+    }
+    const rawGen = data.generation ?? data.delegation_generation;
+    if (rawGen != null) {
+      if (!positiveCount(rawGen)) return null;
+      result.delegation_generation = rawGen;
+    }
+  }
   // Branch configuration returns the snapshot directly, without a preflight ID.
   if (tool === 'bbx_branch' && data) {
     if (Object.hasOwn(data, 'ok') && data.ok !== true) return null;
@@ -1086,9 +1773,36 @@ function receipt(row, tool) {
   return result;
 }
 
+const normBranchName = value => typeof value === 'string' && value
+  ? (!value.includes('/') ? `feat/${value}` : value.replace(/^refs\/heads\//, ''))
+  : '';
+
 // A conversation pointer permits inspection only. A deduplicated receipt needs
 // an explicit local target and independently established local identities.
-function receiptMatch(step, receipts, localIds) {
+function receiptMatch(step, receipts, localIds, delegateAuth = null) {
+  if (step.tool_name === 'bbx_delegate') {
+    if (step.preflight_event_id != null && receipts.get(step.preflight_event_id) === false) return false;
+    const ev = step.preflight_event_id != null ? localIds?.delegateEvents?.get(step.preflight_event_id) : undefined;
+    if (ev === false) return false;
+    if (!step.repo || !delegateAuth?.hasRepoPath(step.repo)) return undefined;
+    if (!delegateAuth.sessionAnchored || !ev || !identifier(step.delegation_id)) return undefined;
+    if (step.ok === false ? ev.exit_code === 0 : ev.exit_code !== 0) return undefined;
+    if (step.delegate_action && ev.action !== 'delegate_' + step.delegate_action) return undefined;
+    if (ev.correlation_id && ev.correlation_id !== step.delegation_id) return undefined;
+    const d = localIds?.delegations?.get(step.delegation_id);
+    if (!d) return undefined;
+    if (step.parent_instance_id !== d.parent_instance_id || step.child_instance_id !== d.child_instance_id) {
+      return undefined;
+    }
+    if (!positiveCount(step.delegation_generation) || step.delegation_generation > d.generation) return undefined;
+    if (step.parent_branch && normBranchName(step.parent_branch) !== normBranchName(d.parent_branch)) return undefined;
+    if (step.child_branch && normBranchName(step.child_branch) !== normBranchName(d.child_branch)) return undefined;
+    if (step.call_branch) {
+      const expected = ev.action === 'delegate_open' ? d.parent_branch : d.child_branch;
+      if (normBranchName(step.call_branch) !== normBranchName(expected)) return undefined;
+    }
+    return true;
+  }
   if (step.preflight_event_id != null) return receipts.get(step.preflight_event_id);
   if (!step.repo || !localIds) return undefined;
   const ids = [[step.instance_id, localIds.instances], [step.run_id, localIds.runs],
@@ -1124,9 +1838,11 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
     const hostCwds = parsed?.hostCwds ?? [];
     const hostReads = parsed?.hostReads ?? [];
     const hostWrites = parsed?.hostWrites ?? [];
+    const hostShells = parsed?.hostShells ?? [];
     if (!parsed || parsed.unverified) {
       rejectStep(step_index, {
-        malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos, hostRepos, hostCwds, hostReads, hostWrites,
+        malformed: !parsed, unverified: Boolean(parsed?.unverified),
+        bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells,
       });
       return;
     }
@@ -1136,29 +1852,31 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
       ...(hostRepos.length ? { host_repos: [...hostRepos] } : {}),
       ...(hostCwds.length ? { host_cwds: [...hostCwds] } : {}),
       ...(hostReads.length ? { host_reads: [...hostReads] } : {}),
-      ...(hostWrites.length ? { host_writes: [...hostWrites] } : {}) };
+      ...(hostWrites.length ? { host_writes: [...hostWrites] } : {}),
+      ...(hostShells.length ? { host_shells: [...hostShells] } : {}) };
     if (bbx.length === 1) Object.assign(step, bbx[0]);
     if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
     index.steps.set(step_index, step);
     index.bytes += Buffer.byteLength(JSON.stringify(step)) + 64;
     for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
-      const binding = { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites };
+      const binding = { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells };
       if (item.call_id) {
         const other = index.calls.get(item.call_id);
         if (index.calls.has(item.call_id)) {
           if (other?.step.bbx_calls) {
             rejectStep(other.step.step_index, {
               malformed: true, bbxRepos: other.bbxRepos, hostRepos: other.hostRepos,
-              hostCwds: other.hostCwds, hostReads: other.hostReads, hostWrites: other.hostWrites,
+              hostCwds: other.hostCwds, hostReads: other.hostReads,
+              hostWrites: other.hostWrites, hostShells: other.hostShells,
             });
           }
           if (step.bbx_calls) {
-            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites });
+            rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells });
           }
           index.calls.set(item.call_id, null);
         } else index.calls.set(item.call_id, binding);
       } else if (step.bbx_calls) {
-        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites });
+        rejectStep(step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells });
       }
       if (list(row.tool_calls).length === 1 && bbx.length === 1) index.previous = binding;
     }
@@ -1167,10 +1885,10 @@ function indexTranscriptLine(index, conv_id, { value: row, error }) {
   if (row?.type === 'GENERIC') {
     const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
     if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
-      const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites } = binding;
+      const { step, item, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells } = binding;
       const fields = receipt(row, item.tool_name);
       if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
-        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites });
+        rejectStep(step.step_index, { malformed: true, bbxRepos, hostRepos, hostCwds, hostReads, hostWrites, hostShells });
       } else {
         Object.assign(item, fields);
         index.bytes += Buffer.byteLength(JSON.stringify(fields));
@@ -1193,13 +1911,16 @@ async function indexTranscript(conv_id, cache) {
 
 // The caller supplies independently established ledger ownership by physical step. Never
 // promote an entire conversation to the repo of the first matching receipt.
-export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = false,
+export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces = null, singleRepo = false,
   paths = new Set([repo]), receipts = new Map(), anchoredHint = false, localIds = null,
-  localReadFiles = [], pathMemo = new Map() }, caches = createTraceCaches()) {
+  localReadFiles = [], pathMemo = new Map(), expectedCommon = undefined,
+  hasLocalPointer = false, authenticatedLock = undefined }, caches = createTraceCaches()) {
   if (!localPath(repo) || !(stepRepos instanceof Map)) throw invalid();
   const header = await headerAt(conv_id, caches);
   const auth = header?.payload;
   const locked = auth?.kind === 'locked' && auth.lock.repo === repo;
+  const hasDelegateSessionAnchor = Boolean((authenticatedLock ?? locked) || hasLocalPointer || anchoredHint ||
+    [...receipts.values()].includes(true));
   const anchored = anchoredHint === true || [...stepRepos.values()].includes(repo) || [...receipts.values()].includes(true);
   if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
   const indexed = await indexTranscript(conv_id, caches.transcripts);
@@ -1208,41 +1929,159 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   const normPaths = [...paths].map(norm);
   const normRepoSet = new Set(normPaths);
   const hasRepoPath = target => paths.has(target) || normRepoSet.has(norm(target));
+  const delegateAuth = { hasRepoPath, sessionAnchored: hasDelegateSessionAnchor };
   const runtimeRoots = roots();
   const ownBrainRoot = join(runtimeRoots.brain, conv_id);
   const agyRoot = dirname(runtimeRoots.brain);
   const homeRoot = dirname(dirname(agyRoot));
-  const writeAllowedRoots = [...paths, ownBrainRoot];
-  const readAllowedRoots = [
-    ...writeAllowedRoots,
-    join(homeRoot, '.gemini/config'),
-    join(agyRoot, 'builtin'),
-    join(agyRoot, 'mcp'),
-    join(homeRoot, '.agents/skills'),
-  ];
+  const repoRoots = [...paths];
+  const brainRoots = [ownBrainRoot];
+  let trustedGuidanceRoots = null;
   let writeChecker = null, readChecker = null;
   const checkCache = new Map();
   const ownsTarget = async (target, allowReadGuidance = false) => {
     const cacheKey = `${allowReadGuidance ? 'r' : 'w'}:${target}`;
     if (checkCache.has(cacheKey)) return checkCache.get(cacheKey);
     if (allowReadGuidance) {
-      readChecker ??= await compileHostPathChecker({ roots: readAllowedRoots, exactFiles: localReadFiles }, pathMemo);
-    } else {
-      writeChecker ??= await compileHostPathChecker({ roots: writeAllowedRoots }, pathMemo);
+      if (!readChecker) {
+        trustedGuidanceRoots ??= await resolveTrustedGuidanceRoots(runtimeRoots, pathMemo);
+        readChecker = await compileHostPathChecker({
+          repoRoots, brainRoots, otherRoots: trustedGuidanceRoots, exactFiles: localReadFiles,
+          expectedCommon, primaryRepo: repo,
+        }, pathMemo);
+      }
+    } else if (!writeChecker) {
+      writeChecker = await compileHostPathChecker({
+        repoRoots, brainRoots, expectedCommon, primaryRepo: repo,
+      }, pathMemo);
     }
     const ok = await (allowReadGuidance ? readChecker : writeChecker)(target);
     checkCache.set(cacheKey, ok);
     return ok;
   };
-  const hasForeignHostEvidence = async ({ hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [] }) => {
-    if (hostRepos.some(target => !hasRepoPath(target))) return true;
+  const resolveShellOperand = (rawVal, baseCwd) => {
+    if (typeof rawVal !== 'string' || !rawVal || /[\x00-\x1f\x7f]/.test(rawVal)) return { unverified: true };
+    let val = rawVal;
+    if (val.startsWith('file://')) {
+      try {
+        const url = new URL(val);
+        if (url.hostname && url.hostname !== 'localhost') return { unverified: true };
+        val = decodeURIComponent(url.pathname);
+      } catch {
+        return { unverified: true };
+      }
+    } else if (val === '~') {
+      val = homeRoot;
+    } else if (val.startsWith('~/')) {
+      val = homeRoot + val.slice(1);
+    }
+    if (safePseudoDevices.has(val)) return { skip: true };
+    if (val.startsWith('/')) {
+      const resolved = resolve(val);
+      return localPath(resolved) ? { path: resolved } : { unverified: true };
+    }
+    if (!baseCwd) return { unverified: true };
+    const resolved = resolve(baseCwd, val);
+    return localPath(resolved) ? { path: resolved } : { unverified: true };
+  };
+  const evaluateShellCalls = async (shellCalls, defaultBaseCwd) => {
+    let unverified = false, conflict = false;
+    for (const call of shellCalls) {
+      if (call.unverified || call.explicitCwdUnverified) unverified = true;
+      let currentCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
+      if (call.explicitCwd) {
+        if (!(await ownsTarget(call.explicitCwd, false))) conflict = true;
+      } else if (currentCwd && !(await ownsTarget(currentCwd, false))) {
+        conflict = true;
+      }
+      const cwdStack = [];
+      for (const seg of call.segments ?? []) {
+        for (let p = 0; p < (seg.openParens ?? 0); p++) cwdStack.push(currentCwd);
+        let segCwd = currentCwd;
+        for (const chdirRaw of seg.segChdirs ?? []) {
+          const r = resolveShellOperand(chdirRaw, segCwd);
+          if (r.unverified) { unverified = true; segCwd = null; }
+          else if (!r.skip) {
+            segCwd = r.path;
+            if (!(await ownsTarget(segCwd, false))) conflict = true;
+          }
+        }
+        if (seg.cdUnknown) {
+          unverified = true;
+          if (!seg.piped) currentCwd = null;
+        } else if (seg.isCd) {
+          const r = resolveShellOperand(seg.cdTarget, segCwd);
+          if (r.unverified || r.skip) {
+            unverified = true;
+            if (!seg.piped) currentCwd = null;
+          } else {
+            if (!(await ownsTarget(r.path, false))) conflict = true;
+            if (!seg.piped) currentCwd = r.path;
+          }
+        } else {
+          let cmdCwd = segCwd;
+          for (const gDir of seg.gitDirs ?? []) {
+            const r = resolveShellOperand(gDir.path, segCwd);
+            if (r.unverified || r.skip) {
+              unverified = true;
+            } else {
+              if (!(await ownsTarget(r.path, false))) conflict = true;
+              if (gDir.flag === '-C' || gDir.flag === '--work-tree') cmdCwd = r.path;
+            }
+          }
+          if (seg.needsCwd) {
+            if (!cmdCwd) unverified = true;
+            else if (!(await ownsTarget(cmdCwd, false))) conflict = true;
+          }
+          for (const op of seg.readOps ?? []) {
+            const r = resolveShellOperand(op, cmdCwd);
+            if (r.unverified) unverified = true;
+            else if (!r.skip && !(await ownsTarget(r.path, true))) conflict = true;
+          }
+          for (const op of seg.writeOps ?? []) {
+            const r = resolveShellOperand(op, cmdCwd);
+            if (r.unverified) unverified = true;
+            else if (!r.skip && !(await ownsTarget(r.path, false))) conflict = true;
+          }
+          for (const gDirRaw of seg.globDirs ?? []) {
+            const r = resolveShellOperand(gDirRaw, cmdCwd);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) {
+              if (!(await ownsTarget(r.path, true))) conflict = true;
+              else if (await directoryHasEscapingSymlink(r.path, t => ownsTarget(t, true), pathMemo)) conflict = true;
+            }
+          }
+        }
+        for (let p = 0; p < (seg.closeParens ?? 0); p++) {
+          if (!cwdStack.length) { unverified = true; currentCwd = null; }
+          else currentCwd = cwdStack.pop();
+        }
+      }
+    }
+    return { unverified, conflict };
+  };
+  const evaluateHostEvidence = async (stepIndex, {
+    hostRepos = [], hostCwds = [], hostReads = [], hostWrites = [], hostShells = [],
+  }) => {
+    let conflict = false, unverified = false;
+    if (hostRepos.some(target => !hasRepoPath(target))) conflict = true;
     for (const target of [...hostCwds, ...hostWrites]) {
-      if (!(await ownsTarget(target, false))) return true;
+      if (!(await ownsTarget(target, false))) conflict = true;
     }
     for (const target of hostReads) {
-      if (!(await ownsTarget(target, true))) return true;
+      if (!(await ownsTarget(target, true))) conflict = true;
     }
-    return false;
+    if (hostShells.length) {
+      const stepWs = stepWorkspaces?.get(stepIndex);
+      const rawStepOwner = stepRepos.get(stepIndex);
+      const baseCwd = (typeof stepWs === 'string' && stepWs.startsWith('/') ? stepWs : null) ??
+        (typeof rawStepOwner === 'string' && rawStepOwner.startsWith('/') ? rawStepOwner : null) ??
+        (locked ? repo : null);
+      const shellOutcome = await evaluateShellCalls(hostShells, baseCwd);
+      if (shellOutcome.conflict) conflict = true;
+      if (shellOutcome.unverified) unverified = true;
+    }
+    return { conflict, unverified };
   };
   let complete = indexed.valid;
   function reject(index, conflict = false) {
@@ -1255,8 +2094,8 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       complete = false;
       continue;
     }
-    const foreignCall = info.bbxRepos.some(target => !hasRepoPath(target)) ||
-      await hasForeignHostEvidence(info);
+    const hostCheck = await evaluateHostEvidence(step_index, info);
+    const foreignCall = info.bbxRepos.some(target => !hasRepoPath(target)) || hostCheck.conflict;
     reject(step_index, foreignCall);
   }
   const facts = [];
@@ -1266,6 +2105,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       hostCwds: rawStep.host_cwds ?? [],
       hostReads: rawStep.host_reads ?? [],
       hostWrites: rawStep.host_writes ?? [],
+      hostShells: rawStep.host_shells ?? [],
     };
     const step = { ...rawStep, tools: rawStep.tools.map(item => ({ ...item })),
       ...(rawStep.bbx_calls ? { bbx_calls: rawStep.bbx_calls.map(item => ({ ...item })) } : {}),
@@ -1274,10 +2114,12 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     delete step.host_cwds;
     delete step.host_reads;
     delete step.host_writes;
+    delete step.host_shells;
     const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
     if (owner !== repo) complete = false;
-    if (await hasForeignHostEvidence(stepHostEvidence)) {
-      reject(step.step_index, true);
+    const hostCheck = await evaluateHostEvidence(step.step_index, stepHostEvidence);
+    if (hostCheck.conflict || hostCheck.unverified) {
+      reject(step.step_index, hostCheck.conflict);
       continue;
     }
     const bbxCalls = step.bbx_calls ?? (step.tool_name ? [step] : []);
@@ -1288,6 +2130,9 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     if (step.bbx_calls) {
       const group = step.bbx_calls;
       const targetOf = call => {
+        if (call.delegation_id && localIds?.delegations?.get(call.delegation_id)) {
+          return localIds.delegations.get(call.delegation_id).trace_id;
+        }
         if (call.instance_id) return localIds?.traceByInstance?.get(call.instance_id) ?? `inst:${call.instance_id}`;
         if (call.run_id && localIds?.traceByRun?.has(call.run_id)) return localIds.traceByRun.get(call.run_id);
         if (call.lease_id && localIds?.traceByLease?.has(call.lease_id)) return localIds.traceByLease.get(call.lease_id);
@@ -1297,11 +2142,11 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
         }
         return null;
       };
-      const matches = group.map(call => receiptMatch(call, receipts, localIds));
+      const matches = group.map(call => receiptMatch(call, receipts, localIds, delegateAuth));
       const foreignReceipt = matches.includes(false);
       const explicitTargets = new Set(group.map(targetOf).filter(Boolean));
       const hasCarrier = group.every(call => Boolean(call.instance_id || call.run_id || call.lease_id ||
-        call.pending?.length || call.preflight_event_id));
+        call.delegation_id || call.pending?.length || call.preflight_event_id));
       const sameRepo = group.every((call, i) => (call.repo ?? repo) === (group[0].repo ?? repo) && matches[i] === true);
       const ids = group.map(call => call.preflight_event_id).filter(Boolean);
       if (!hasCarrier || !sameRepo || explicitTargets.size > 1 || new Set(ids).size !== ids.length) {
@@ -1311,7 +2156,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
       facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
       continue;
     }
-    const match = receiptMatch(step, receipts, localIds);
+    const match = receiptMatch(step, receipts, localIds, delegateAuth);
     // Stop meters the workspace even when the tool queried another repository.
     // A missing target needs an independently matched receipt for this exact call.
     const implicit = step.tools.some(item => item.server_name === 'bbx' && !item.repo);

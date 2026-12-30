@@ -1144,3 +1144,119 @@ test('repository named bbx distinguishes git -C path arguments from wrapped or u
     assert.deepEqual(wrapped[0].payload.boundary_steps, [2]);
   }
 });
+
+test('AGY shell file operands, relative cd, nested independent git repos and published release symlinks enforce exact ownership', async t => {
+  const { dir, repo, save, ts } = fixture(t);
+  const foreign = join(dir, 'foreign-repo');
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const convId = 'shell-and-nested';
+  const transcriptPath = join(dir, `.gemini/antigravity/brain/${convId}/.system_generated/logs/transcript.jsonl`);
+
+  // 1. Ordinary subdirectory inside repo
+  save(join(repo, 'README.md'), '# local readme');
+  save(join(repo, 'packages/sub/index.mjs'), 'export const x = 1;');
+
+  // 2. Same-repo registered Git worktree nested inside repo
+  const sameRepoWt = join(repo, 'worktrees-nested/child');
+  const wtAdmin = join(repo, '.git/worktrees/child');
+  mkdirSync(sameRepoWt, { recursive: true });
+  mkdirSync(wtAdmin, { recursive: true });
+  save(join(wtAdmin, 'commondir'), '../..');
+  save(join(wtAdmin, 'gitdir'), join(sameRepoWt, '.git'));
+  save(join(sameRepoWt, '.git'), `gitdir: ${wtAdmin}`);
+  save(join(sameRepoWt, 'child-file.mjs'), 'export const child = true;');
+
+  // 3. Independent nested Git repository A/vendor/B with its own .git
+  const nestedForeign = join(repo, 'vendor/subrepo');
+  mkdirSync(join(nestedForeign, '.git/objects'), { recursive: true });
+  mkdirSync(join(nestedForeign, '.git/refs'), { recursive: true });
+  save(join(nestedForeign, '.git/HEAD'), 'ref: refs/heads/main');
+  save(join(nestedForeign, 'nested-secret.txt'), 'NESTED_SUBREPO_SECRET');
+
+  // 4. Sibling foreign repo + symlink inside repo pointing to sibling foreign repo
+  save(join(foreign, 'secret.txt'), 'FOREIGN_SIBLING_SECRET');
+  symlinkSync(join(foreign, 'secret.txt'), join(repo, 'escape-link.txt'));
+
+  // 5. Published release symlink layout (scripts/publish-release.sh:417-424) + retired snapshot + rogue external symlink
+  const activeSha = 'a'.repeat(40);
+  const retiredSha = 'b'.repeat(40);
+  const releasesDir = join(dir, '.gemini-codex-runs/releases');
+  const activeWorkflows = join(releasesDir, activeSha, 'bbx-conductor/rules/WORKFLOWS.md');
+  const retiredWorkflows = join(releasesDir, retiredSha, 'bbx-conductor/rules/WORKFLOWS.md');
+  save(activeWorkflows, '# Active Release Workflows');
+  save(retiredWorkflows, '# Retired Release Workflows');
+  symlinkSync(join(releasesDir, activeSha), join(releasesDir, 'current'));
+  mkdirSync(join(dir, '.gemini/config/plugins'), { recursive: true });
+  symlinkSync(join(releasesDir, 'current/bbx-conductor'), join(dir, '.gemini/config/plugins/bbx-conductor'));
+  symlinkSync(foreign, join(dir, '.gemini/config/plugins/evil-plugin'));
+  const pluginWorkflowsLink = join(dir, '.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md');
+  const roguePluginLink = join(dir, '.gemini/config/plugins/evil-plugin/secret.txt');
+
+  const localBranchStep = {
+    type: 'PLANNER_RESPONSE', step_index: 1, created_at: at(1), content: 'OPEN_LOCAL',
+    tool_calls: [{ id: 'br1', name: 'bbx_branch', arguments: { repo, branch: 'feat/ui', gate: 'true', goal: 'g' } }],
+  };
+  const localBranchReceipt = {
+    type: 'GENERIC', tool_call_id: 'br1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: 'refs/heads/feat/ui', instance_id: 'inst-local', contract_version: 1,
+    }),
+  };
+
+  // Positive: local shell reads, relative cd within repo, ordinary subdir, same-repo registered worktree, and published release symlink
+  save(transcriptPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'LOCAL_INSPECTION' },
+    localBranchStep, localBranchReceipt,
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'LOCAL_CHECKS',
+      tool_calls: [
+        { id: 'c1', name: 'run_command', arguments: {
+          CommandLine: 'cd packages/sub && cat index.mjs && cd ../.. && head -n 5 README.md && test -f README.md && echo EXISTS',
+        } },
+        { id: 'c2', name: 'run_command', arguments: {
+          CommandLine: `git -C "${sameRepoWt}" status --short && cat "${pluginWorkflowsLink}"`,
+        } },
+        { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'packages/sub/index.mjs') } },
+        { id: 'r2', name: 'read_file', arguments: { Path: join(sameRepoWt, 'child-file.mjs') } },
+        { id: 'r3', name: 'read_file', arguments: { Path: pluginWorkflowsLink } },
+      ] },
+  ]));
+  const okFacts = await ingestAgySteps(convId, {
+    repo, paths: new Set([repo, sameRepoWt]), singleRepo: true,
+    stepRepos: new Map([[1, repo], [2, repo]]),
+    localIds: { instances: new Set(['inst-local']) },
+  }, createTraceCaches());
+  assert.equal(okFacts[0].payload.single_repo, true);
+  assert.equal(okFacts[0].payload.boundary_steps, undefined);
+  assert.equal(okFacts[0].payload.conflict_steps, undefined);
+  assert.doesNotMatch(JSON.stringify(okFacts.slice(1)), /host_shells|WORKFLOWS|child-file/);
+
+  // Negative matrix: foreign shell operands, relative cd escape, bare symlink read, nested independent .git repo, retired release, rogue plugin symlink
+  for (const [badCall, expectConflict] of [
+    [{ name: 'run_command', arguments: { CommandLine: `cat "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat ../foreign-repo/secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cd ../foreign-repo && cat secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `cat < "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat escape-link.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `python3 -c "print(open('${join(foreign, 'secret.txt')}').read())"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cd - && cat secret.txt' } }, false],
+    [{ name: 'read_file', arguments: { Path: join(nestedForeign, 'nested-secret.txt') } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `git -C "${nestedForeign}" status` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat vendor/subrepo/nested-secret.txt' } }, true],
+    [{ name: 'read_file', arguments: { Path: retiredWorkflows } }, true],
+    [{ name: 'read_file', arguments: { Path: roguePluginLink } }, true],
+  ]) {
+    save(transcriptPath, jsonl([
+      { type: 'USER_INPUT', created_at: ts, content: 'LOCAL_INSPECTION' },
+      localBranchStep, localBranchReceipt,
+      { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'BAD_STEP_PROSE',
+        tool_calls: [{ id: 'bad2', ...badCall }] },
+    ]));
+    const badFacts = await ingestAgySteps(convId, {
+      repo, paths: new Set([repo, sameRepoWt]), singleRepo: true,
+      stepRepos: new Map([[1, repo], [2, repo]]),
+      localIds: { instances: new Set(['inst-local']) },
+    }, createTraceCaches());
+    assert.equal(badFacts[0].payload.single_repo, false, JSON.stringify(badCall));
+    assert.deepEqual(badFacts[0].payload.boundary_steps, [2], JSON.stringify(badCall));
+    assert.deepEqual(badFacts[0].payload.conflict_steps, expectConflict ? [2] : undefined, JSON.stringify(badCall));
+  }
+});

@@ -2191,3 +2191,171 @@ test('repo named bbx preserves squad lead and single-repo prose across git -C an
   assert.doesNotMatch(JSON.stringify(mixedDetail),
     /MULTI_WS_USER_PROMPT_WITH_B_CONTEXT|MIXED_STEP1_BRANCH_PROSE|MIXED_STEP2_FOREIGN_READ_PROSE|REPO_B_SECRET_KEY|hunter2|SUMMARIZED_HUNTER2/);
 });
+
+test('end-to-end squad lead preserves prose across published release symlink and bbx_delegate open while shell reads and nested git repos revoke prose', async t => {
+  const f = fixture(t);
+  const { dir, repo, root, journal, save, branch, ts } = f;
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const foreignRepo = join(dir, 'repo-b');
+  save(join(repo, 'README.md'), '# repo A');
+  save(join(repo, 'sub/note.txt'), 'local note');
+  save(join(foreignRepo, 'secret.txt'), 'SIBLING_SHELL_SECRET_BODY');
+
+  // Same-repo registered worktree nested inside repo vs independent nested Git repo A/vendor/nested-b
+  const sameRepoWt = join(repo, 'nested-wt');
+  const wtAdmin = join(repo, '.git/worktrees/nested-wt');
+  mkdirSync(sameRepoWt, { recursive: true });
+  mkdirSync(wtAdmin, { recursive: true });
+  save(join(wtAdmin, 'commondir'), '../..');
+  save(join(wtAdmin, 'gitdir'), join(sameRepoWt, '.git'));
+  save(join(sameRepoWt, '.git'), `gitdir: ${wtAdmin}`);
+  save(join(sameRepoWt, 'wt-local.txt'), 'WT_LOCAL_CONTENT');
+
+  const nestedForeign = join(repo, 'vendor/nested-b');
+  mkdirSync(join(nestedForeign, '.git/objects'), { recursive: true });
+  mkdirSync(join(nestedForeign, '.git/refs'), { recursive: true });
+  save(join(nestedForeign, '.git/HEAD'), 'ref: refs/heads/main');
+  save(join(nestedForeign, 'vendor-secret.txt'), 'NESTED_GIT_VENDOR_SECRET');
+
+  // Published release symlink layout (scripts/publish-release.sh:417-424)
+  const snapSha = 'c'.repeat(40);
+  const releasesDir = join(dir, '.gemini-codex-runs/releases');
+  save(join(releasesDir, snapSha, 'bbx-conductor/rules/WORKFLOWS.md'), '# Published BBX Workflows');
+  symlinkSync(join(releasesDir, snapSha), join(releasesDir, 'current'));
+  mkdirSync(join(dir, '.gemini/config/plugins'), { recursive: true });
+  symlinkSync(join(releasesDir, 'current/bbx-conductor'), join(dir, '.gemini/config/plugins/bbx-conductor'));
+  const publishedWorkflows = join(dir, '.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md');
+
+  // Real OCC delegation + deputy child snapshot
+  const deputyInstanceId = 'cinst_dep_search_1';
+  const delegationId = 'del_dep_search_1';
+  save(join(root, 'delegation_branches/ui--dep-search.json'), {
+    target_ref: 'refs/heads/feat/ui--dep-search', instance_id: deputyInstanceId, contract_version: 1,
+    gate_evidence: { instance_id: deputyInstanceId, created_at: at(2) },
+    contract: { base_ref: 'refs/heads/feat/ui', delegation_id: delegationId },
+  });
+  save(join(root, `delegations/${delegationId}.json`), {
+    delegation_id: delegationId, generation: 1, state: 'ACTIVE',
+    parent_branch: 'feat/ui', parent_instance_id: branch.instance_id, parent_contract_version: 1,
+    child_branch: 'feat/ui--dep-search', child_instance_id: deputyInstanceId,
+    created_ts: Date.parse(at(2)) / 1000, updated_ts: Date.parse(at(2)) / 1000,
+    open_child_leases: 0, unknown_child_leases: 0,
+  });
+
+  // 1. Authenticated Squad Lead reading published WORKFLOWS.md + registered nested worktree + calling bbx_delegate open
+  const leadId = 'c0000000-0000-4000-8000-000000000401';
+  const leadPath = join(dir, `.gemini/antigravity/brain/${leadId}/.system_generated/logs/transcript.jsonl`);
+  save(leadPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0),
+      content: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo=${repo} protect=AGENTS.md]` },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'LEAD_READ_PUBLISHED_WORKFLOWS_PROSE',
+      tool_calls: [
+        { id: 'lw1', name: 'read_file', arguments: JSON.stringify({ Path: publishedWorkflows }) },
+        { id: 'lw2', name: 'read_file', arguments: JSON.stringify({ Path: join(sameRepoWt, 'wt-local.txt') }) },
+      ] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'lw1', content: '# Published BBX Workflows' },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'lw2', content: 'WT_LOCAL_CONTENT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'LEAD_DELEGATE_OPEN_PROSE',
+      tool_calls: [{ id: 'ld2', name: 'call_mcp_tool', arguments: JSON.stringify({
+        ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_delegate',
+        Arguments: JSON.stringify({
+          repo, action: 'open', branch: 'feat/ui', deputy_id: 'search', allow: ['src/search.mjs'], goal: 'g', gate: 'true',
+        }),
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'ld2', content: JSON.stringify({
+      ok: true, preflight_event_id: 'evt_real_del_open', delegation_id: delegationId,
+      parent_branch: 'feat/ui', parent_instance_id: branch.instance_id, parent_contract_version: 1,
+      child_branch: 'feat/ui--dep-search', child_instance_id: deputyInstanceId, generation: 1, state: 'ACTIVE',
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 3, content: 'LEAD_POST_DELEGATE_LOCAL_SHELL_PROSE',
+      tool_calls: [{ id: 'ls3', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'cd sub && cat note.txt && cd .. && cat README.md',
+      }) }] },
+    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: 'local note\n# repo A' },
+  ]));
+
+  // 2. Coordinator running ordinary shell command reading sibling repo-b file via relative cd + cat
+  const shellCoordId = 'c0000000-0000-4000-8000-000000000402';
+  const shellCoordPath = join(dir, `.gemini/antigravity/brain/${shellCoordId}/.system_generated/logs/transcript.jsonl`);
+  save(shellCoordPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'SHELL_COORD_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'SHELL_COORD_STEP1_PROSE',
+      tool_calls: [{ id: 'sb1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'sb1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'SHELL_COORD_READ_B_PROSE',
+      tool_calls: [{ id: 'sc2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'cd ../repo-b && cat secret.txt',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2', content: 'SIBLING_SHELL_SECRET_BODY' },
+  ]));
+
+  // 3. Coordinator reading independent nested Git repo A/vendor/nested-b
+  const nestedCoordId = 'c0000000-0000-4000-8000-000000000403';
+  const nestedCoordPath = join(dir, `.gemini/antigravity/brain/${nestedCoordId}/.system_generated/logs/transcript.jsonl`);
+  save(nestedCoordPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'NESTED_COORD_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'NESTED_COORD_STEP1_PROSE',
+      tool_calls: [{ id: 'nb1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'nb1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'NESTED_COORD_READ_VENDOR_PROSE',
+      tool_calls: [{ id: 'nr2', name: 'read_file', arguments: JSON.stringify({
+        Path: join(nestedForeign, 'vendor-secret.txt'),
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'nr2', content: 'NESTED_GIT_VENDOR_SECRET' },
+  ]));
+
+  const workspaceHash = createHash('sha256').update(repo).digest('hex');
+  const repoDigest = workspaceHash.slice(0, 12);
+  save(journal, jsonl([
+    { event_id: 'evt_real_del_open', ts: at(2), ts_minute: at(2).slice(0, 16) + 'Z',
+      repo_hash: 'repo_' + repoDigest, component: 'worktree_occ', action: 'delegate_open',
+      correlation_id: delegationId, exit_code: 0, duration_ms: 11, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { workspace_hash: workspaceHash } },
+    { event_id: 'evt_lead_ptr', ts: at(2), component: 'runtime_hook', action: 'post_tool_bbx',
+      idempotency_key: `sess_ptr_${leadId}_${repoDigest}`, exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: leadId, transcript_path: leadPath, raw_diag: '' } },
+    { event_id: 'evt_shell_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: shellCoordId, transcript_path: shellCoordPath, raw_diag: '' } },
+    { event_id: 'evt_nested_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: nestedCoordId, transcript_path: nestedCoordPath, raw_diag: '' } },
+    agyResponse(repo, leadId, 1, at(1), 15),
+    agyResponse(repo, leadId, 2, at(2), 18),
+    agyResponse(repo, leadId, 3, at(3), 14),
+    agyResponse(repo, shellCoordId, 1, at(1), 10),
+    agyResponse(repo, shellCoordId, 2, at(2), 12),
+    agyResponse(repo, nestedCoordId, 1, at(1), 11),
+    agyResponse(repo, nestedCoordId, 2, at(2), 13),
+  ]));
+
+  const replay = await readTraceReplay(repo, Date.parse(at(10)));
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+
+  // Squad lead keeps lock attribution and full prose across all 3 steps (published symlink + delegate open + local relative cd/cat)
+  const leadSteps = replay.linked.steps.filter(s => s.conv_id === leadId).sort((a, b) => a.step_index - b.step_index);
+  assert.equal(leadSteps.length, 3);
+  assert.ok(leadSteps.every(s => s.trace_id === `tree:${branch.instance_id}` && s.lead === true && !s.boundary));
+  const leadDetail = await readDetail(repo, `agy:${leadId}`);
+  assert.match(JSON.stringify(leadDetail), /LEAD_READ_PUBLISHED_WORKFLOWS_PROSE/);
+  assert.match(JSON.stringify(leadDetail), /LEAD_DELEGATE_OPEN_PROSE/);
+  assert.match(JSON.stringify(leadDetail), /LEAD_POST_DELEGATE_LOCAL_SHELL_PROSE/);
+
+  // Shell foreign read revokes whole-session prose on shellCoordId
+  const shellDetail = await readDetail(repo, `agy:${shellCoordId}`);
+  assert.deepEqual(shellDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(shellDetail), /SHELL_COORD_PRIVATE_PROMPT|SHELL_COORD_READ_B_PROSE|SIBLING_SHELL_SECRET_BODY/);
+
+  // Nested independent .git repo read revokes whole-session prose on nestedCoordId
+  const nestedDetail = await readDetail(repo, `agy:${nestedCoordId}`);
+  assert.deepEqual(nestedDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(nestedDetail), /NESTED_COORD_PRIVATE_PROMPT|NESTED_COORD_READ_VENDOR_PROSE|NESTED_GIT_VENDOR_SECRET/);
+});

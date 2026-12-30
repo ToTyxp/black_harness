@@ -1776,3 +1776,66 @@ test('started tier #1 with unused tier-retry tail ticket preserves shared queue_
   g2.bill.det.exec_ms += 10;
   assert.throws(() => auditReplay(tamperedReviewGate), /REVIEW_PREFLIGHT_TIMING_MISMATCH/);
 });
+
+test('bbx_delegate joint 5-way correlation binds real hashed receipts to tree while rejecting hash-only or forged receipts', () => {
+  const parent = instance('inst-parent', { target_ref: 'refs/heads/feat/ui', created_at: ts(0) });
+  const child = instance('cinst-dep', {
+    target_ref: 'refs/heads/feat/ui--dep-search', created_at: ts(1),
+    contract: { base_ref: 'refs/heads/feat/ui', delegation_id: 'del-1' },
+  });
+  const occDel = fact('occ_delegation', 'occ:del-1', {
+    delegation_id: 'del-1', generation: 2, state: 'ACTIVE',
+    parent_branch: 'feat/ui', parent_instance_id: 'inst-parent',
+    child_branch: 'feat/ui--dep-search', child_instance_id: 'cinst-dep',
+    created_at: ts(1), updated_at: ts(2),
+  }, 1);
+  const hashedOpen = fact('ledger_occ_op', 'evt-del-open', {
+    event_id: 'evt-del-open', component: 'worktree_occ', action: 'delegate_open',
+    correlation_id: 'del-1', exit_code: 0, workspace_hash: 'f'.repeat(64),
+  }, 2);
+  const sessionPtr = fact('ledger_hook', 'ptr-coord', {
+    event_id: 'ptr-coord', component: 'runtime_hook', provider: 'agy', action: 'post_tool_bbx',
+    conv_id: 'c-del', workspace: repo, session_pointer: true, target_known: true, exit_code: 0,
+  }, 2);
+  const header = fact('agy_header', 'hdr-del', { conv_id: 'c-del', kind: 'coordinator', single_repo: false }, 0);
+  const meter = fact('ledger_agy_step', 'm-del', {
+    event_id: 'm-del', action: 'agy_response', provider: 'agy',
+    conv_id: 'c-del', step_index: 1, step_ts: ts(2), metrics: { input_tokens: 15, output_tokens: 5 },
+  }, 2);
+  const validStep = (overrides = {}) => fact('agy_step_meta', 'step-del', {
+    conv_id: 'c-del', step_index: 1, created_at: ts(2), tool_name: 'bbx_delegate',
+    repo, delegate_action: 'open', call_branch: 'feat/ui', preflight_event_id: 'evt-del-open',
+    delegation_id: 'del-1', parent_instance_id: 'inst-parent', child_instance_id: 'cinst-dep',
+    parent_branch: 'feat/ui', child_branch: 'feat/ui--dep-search', delegation_generation: 1,
+    ...overrides,
+  }, 2);
+
+  // Positive: all 5 evidence sources agree -> step binds to tree:inst-parent and step 1 summary is granted
+  const okLinked = link([parent, child, occDel, hashedOpen, sessionPtr, header, meter, validStep()]);
+  assert.equal(okLinked.steps[0].trace_id, 'tree:inst-parent');
+  assert.deepEqual(okLinked.grants.agy.get('c-del').allowedSteps, new Set([1]));
+
+  const stepWithoutRepo = (() => {
+    const { repo: _omitted, ...noRepoPayload } = validStep().payload;
+    return fact('agy_step_meta', 'step-del-norepo', noRepoPayload, 2);
+  })();
+  // Negative matrix: dropping any required leg (repo, action, OCC delegation, party IDs, generation, session pointer) revokes grant
+  for (const [badStep, includeOcc = true, includePtr = true] of [
+    [stepWithoutRepo],
+    [validStep({ delegate_action: 'shrink' })],
+    [validStep({ parent_instance_id: 'forged-parent' })],
+    [validStep({ child_instance_id: 'forged-child' })],
+    [validStep({ delegation_generation: 3 })],
+    [validStep({ call_branch: 'feat/other' })],
+    [validStep(), false, true],
+    [validStep(), true, false],
+  ]) {
+    const facts = [
+      parent, child, ...(includeOcc ? [occDel] : []), hashedOpen,
+      ...(includePtr ? [sessionPtr] : []), header, meter, badStep,
+    ];
+    const denied = link(facts);
+    assert.equal(denied.steps[0].trace_id, 'unbound_stream');
+    assert.deepEqual(denied.grants.agy.get('c-del')?.allowedSteps ?? new Set(), new Set());
+  }
+});
