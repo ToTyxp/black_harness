@@ -495,14 +495,21 @@ test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_
     e.from === 'branch_open:inst-alpha--direct' && e.to === 'merge_commit:inst-alpha--direct' &&
     e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-sub'));
 
-  // Direct-commit trunk entering review without batches keeps traceable branch_open -> review_preflight:r1 edge
+  // Direct-commit trunk entering review without batches keeps traceable branch_open -> review_preflight:r1
+  // and direct-commit / base-refresh follow-up review r2 chains review_infer:r1 -> review_preflight:r2
   const directReviewedTrunk = instance('inst-direct-trunk', {
     target_ref: 'refs/heads/feat/direct-trunk', created_at: ts(0), contract: { base_ref: 'refs/heads/main' },
-    reviews: [review(1, 6, 'sha-direct-trunk', 'PASS')],
+    reviews: [
+      review(1, 6, 'sha-direct-trunk-1', 'ISSUES_FOUND'),
+      { ...review(2, 9, 'sha-direct-trunk-2', 'PASS'), prior_reviewed_sha: 'sha-direct-trunk-1' },
+    ],
   });
-  const directTrunkReplay = replayFor([directReviewedTrunk], { instances: 1, reviews: 1 });
+  const directTrunkReplay = replayFor([directReviewedTrunk], { instances: 1, reviews: 2 });
   const directTrunkGraph = directTrunkReplay.snapshot.traces.find(g => g.trace_id === 'tree:inst-direct-trunk');
   assert.ok(directTrunkGraph.edges.some(e =>
     e.from === 'branch_open:inst-direct-trunk' && e.to === 'review_preflight:inst-direct-trunk:r1' &&
-    e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-trunk'));
+    e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-trunk-1'));
+  assert.ok(directTrunkGraph.edges.some(e =>
+    e.from === 'review_infer:inst-direct-trunk:r1' && e.to === 'review_preflight:inst-direct-trunk:r2' &&
+    e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-trunk-2'));
 });

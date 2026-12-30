@@ -501,6 +501,12 @@ export async function reviewAncestors(common, { instances, runs, delegations }, 
   for (const row of instances.values()) {
     for (const review of row.reviews) {
       const id = review.instance_id ?? row.instance_id;
+      add(scope(id).wanted, review.reviewed_sha, review.prior_reviewed_sha);
+    }
+  }
+  for (const row of instances.values()) {
+    for (const review of row.reviews) {
+      const id = review.instance_id ?? row.instance_id;
       const { wanted, forkBases, mainBases } = scope(id);
       const targetWanted = id ? wanted : (allArtifacts ??= new Set([...scopes.values()].flatMap(s => [...s.wanted])));
       const boundaries = new Set();

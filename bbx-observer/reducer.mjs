@@ -431,7 +431,10 @@ function covered(output, reviews, ancestors) {
     const previous = reviews[i - 1]?.r;
     if (Number.isFinite(landed) && (!(landed < time(r.started_at)) ||
         (previous && !(landed > time(previous.ended_at))))) continue;
+    const priorSha = identifier(r.prior_reviewed_sha);
+    const priorArchived = priorSha && reviews.slice(0, i).some(item => item.r.reviewed_sha === priorSha);
     for (const oid of output.oids ?? [output.oid]) {
+      if (priorArchived && (oid === priorSha || ancestors.get(priorSha)?.has(oid))) continue;
       if (oid === r.reviewed_sha || list(r.ancestor_oids).includes(oid) ||
           ancestors.get(r.reviewed_sha)?.has(oid)) return { pre, oid };
     }
@@ -544,18 +547,42 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
       }
     }
     if (reviews.length) {
-      const first = reviews[0];
-      const firstStart = time(first.r.started_at);
-      const hasPriorOutput = outputs.some(output => {
-        const landed = time(output.landed_at);
-        return Number.isFinite(landed) && Number.isFinite(firstStart)
-          ? landed < firstStart
-          : !coveredReviews.size;
-      });
-      if (!coveredReviews.has(first.pre) && !hasPriorOutput) {
-        const lead = leads.filter(n => first.r.started_at == null || time(n.started_at) <= firstStart)
-          .sort((a, b) => time(b.started_at) - time(a.started_at))[0];
-        g.edge(lead ?? open, first.pre, 'reduce_join', { artifact_id: identifier(first.r.reviewed_sha) });
+      for (const [idx, curr] of reviews.entries()) {
+        if (coveredReviews.has(curr.pre)) continue;
+        const currStart = time(curr.r.started_at);
+        if (idx === 0) {
+          const hasPriorOutput = outputs.some(output => {
+            const landed = time(output.landed_at);
+            return Number.isFinite(landed) && Number.isFinite(currStart)
+              ? landed < currStart
+              : !coveredReviews.size;
+          });
+          if (!hasPriorOutput) {
+            const lead = leads.filter(n => curr.r.started_at == null || time(n.started_at) <= currStart)
+              .sort((a, b) => time(b.started_at) - time(a.started_at))[0];
+            g.edge(lead ?? open, curr.pre, 'reduce_join', { artifact_id: identifier(curr.r.reviewed_sha) });
+          }
+          continue;
+        }
+        const prev = reviews[idx - 1];
+        const prevSha = identifier(prev.r.reviewed_sha);
+        const currSha = identifier(curr.r.reviewed_sha);
+        const provenFollowup = Boolean(prevSha && currSha && (
+          currSha === prevSha ||
+          curr.r.prior_reviewed_sha === prevSha ||
+          list(curr.r.ancestor_oids).includes(prevSha) ||
+          ancestors.get(currSha)?.has(prevSha)
+        ));
+        if (!provenFollowup) continue;
+        const prevEnd = time(prev.r.ended_at);
+        const hasWindowOutput = outputs.some(output => {
+          const landed = time(output.landed_at);
+          return Number.isFinite(landed) && Number.isFinite(currStart) &&
+            landed < currStart && (!Number.isFinite(prevEnd) || landed > prevEnd);
+        });
+        if (!hasWindowOutput) {
+          g.edge(prev.end, curr.pre, 'reduce_join', { artifact_id: currSha });
+        }
       }
     } else if (merge && !outputs.length) {
       const lead = leads.filter(n => row.merged_at == null || time(n.started_at) <= time(row.merged_at))

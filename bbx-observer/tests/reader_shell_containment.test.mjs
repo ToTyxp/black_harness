@@ -430,7 +430,7 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'LOCAL_DIR_DIFF_STEP2_PROSE',
       tool_calls: [{ id: 'ld2', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'git diff --no-index sub/inner vendor/clean-notes && git diff --no-index -- sub/inner vendor/clean-notes && git -C sub/inner stripspace < sub/inner/local.txt && (cd sub/inner || cat sub/inner/local.txt) && cat sub/*/*.txt && make -sC sub -C inner check && npm --prefix=sub/inner test && cat links-dir/clean-notes-link/../clean-notes/note.txt',
+        CommandLine: 'git diff --no-index sub/inner vendor/clean-notes && git diff --no-index -- sub/inner vendor/clean-notes && git -C sub/inner stripspace < sub/inner/local.txt && (cd sub/inner || cat sub/inner/local.txt) && (cd sub/inner || true; cat local.txt) && cat sub/*/*.txt && make -sC sub -C inner check && make -w -sC sub -C inner check && npm --prefix=sub/inner test && cat links-dir/clean-notes-link/../clean-notes/note.txt',
       }) }] },
     { type: 'GENERIC', created_at: at(2), tool_call_id: 'ld2', content: 'LOCAL_DIR_DIFF_STDOUT_OK' },
   ]));
@@ -553,6 +553,42 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     { type: 'GENERIC', created_at: at(2), tool_call_id: 'dp2', content: 'INDEPENDENT_PLUGIN_REPO_SECRET' },
   ]));
 
+  const condJoinId = 'c0000000-0000-4000-8000-000000000511';
+  const condJoinPath = join(dir, `.gemini/antigravity/brain/${condJoinId}/.system_generated/logs/transcript.jsonl`);
+  save(condJoinPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'COND_JOIN_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'COND_JOIN_STEP1',
+      tool_calls: [{ id: 'cj1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'cj1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'COND_JOIN_STEP2_PROSE',
+      tool_calls: [{ id: 'cj2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'cd vendor || true; cat nested-b/secret.txt',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'cj2', content: 'NESTED_B_COND_JOIN_SECRET_LEAK' },
+  ]));
+
+  const makePrintDirId = 'c0000000-0000-4000-8000-000000000512';
+  const makePrintDirPath = join(dir, `.gemini/antigravity/brain/${makePrintDirId}/.system_generated/logs/transcript.jsonl`);
+  save(makePrintDirPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'MAKE_W_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'MAKE_W_STEP1',
+      tool_calls: [{ id: 'mw1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'mw1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'MAKE_W_STEP2_PROSE',
+      tool_calls: [{ id: 'mw2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'make -w -sC vendor -C nested-b test',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'mw2', content: 'NESTED_B_MAKE_W_OUTPUT_LEAK' },
+  ]));
+
   save(journal, jsonl([
     { event_id: 'evt_ld_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
       exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
@@ -575,6 +611,12 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     { event_id: 'evt_dp_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
       exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
       local_only: { repo, workspace: repo, conversation_id: directPluginId, transcript_path: directPluginPath, raw_diag: '' } },
+    { event_id: 'evt_cj_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: condJoinId, transcript_path: condJoinPath, raw_diag: '' } },
+    { event_id: 'evt_mw_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: makePrintDirId, transcript_path: makePrintDirPath, raw_diag: '' } },
     agyResponse(repo, localDiffId, 1, at(1), 10),
     agyResponse(repo, localDiffId, 2, at(2), 11),
     agyResponse(repo, nestedDiffId, 1, at(1), 12),
@@ -589,6 +631,10 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     agyResponse(repo, redirectOrFallbackId, 2, at(2), 21),
     agyResponse(repo, directPluginId, 1, at(1), 22),
     agyResponse(repo, directPluginId, 2, at(2), 23),
+    agyResponse(repo, condJoinId, 1, at(1), 24),
+    agyResponse(repo, condJoinId, 2, at(2), 25),
+    agyResponse(repo, makePrintDirId, 1, at(1), 26),
+    agyResponse(repo, makePrintDirId, 2, at(2), 27),
   ]));
 
   const replay2 = await readTraceReplay(repo, Date.parse(at(12)));
@@ -623,4 +669,14 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
   assert.deepEqual(directPluginDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
   assert.doesNotMatch(JSON.stringify(directPluginDetail),
     /DIRECT_PLUGIN_PRIVATE_PROMPT|DIRECT_PLUGIN_STEP2_PROSE|INDEPENDENT_PLUGIN_REPO_SECRET/);
+
+  const condJoinDetail = await readDetail(repo, `agy:${condJoinId}`);
+  assert.deepEqual(condJoinDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(condJoinDetail),
+    /COND_JOIN_PRIVATE_PROMPT|COND_JOIN_STEP2_PROSE|NESTED_B_COND_JOIN_SECRET_LEAK/);
+
+  const makePrintDirDetail = await readDetail(repo, `agy:${makePrintDirId}`);
+  assert.deepEqual(makePrintDirDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(makePrintDirDetail),
+    /MAKE_W_PRIVATE_PROMPT|MAKE_W_STEP2_PROSE|NESTED_B_MAKE_W_OUTPUT_LEAK/);
 });

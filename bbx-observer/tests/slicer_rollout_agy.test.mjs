@@ -53,7 +53,10 @@ test('forked Codex 0.179.0 subagent rollouts skip inherited pre-fork history and
     { ordinal: 5, timestamp: '2026-01-01T00:00:03.000Z', type: 'token_usage_record', payload: {
       thread_id: 'child0179', turn_id: 'child-turn', root_turn_id: 'parent-turn', response_id: 'resp_1',
       usage: { input_tokens: 120, cached_input_tokens: 80, output_tokens: 15, reasoning_output_tokens: 6 } } },
-    { ordinal: 6, timestamp: '2026-01-01T00:00:04.600Z', ...msg('task_complete', 'child-turn', {
+    { ordinal: 6, timestamp: '2026-01-01T00:00:03.200Z', type: 'token_usage_record', payload: {
+      thread_id: 'child0179', turn_id: 'child-turn', root_turn_id: 'parent-turn', response_id: 'resp_1',
+      usage: { input_tokens: 120, cached_input_tokens: 80, output_tokens: 15, reasoning_output_tokens: 6 } } },
+    { ordinal: 7, timestamp: '2026-01-01T00:00:04.600Z', ...msg('task_complete', 'child-turn', {
       root_turn_id: 'parent-turn', last_agent_message: 'done' }) },
   ]));
   const cold = await indexCodexRollouts(caches);
@@ -71,7 +74,8 @@ test('forked Codex 0.179.0 subagent rollouts skip inherited pre-fork history and
   const sliced = await sliceCodexTrajectory('child0179', null, linked.grants.codex.get('child0179'), caches);
   assert.equal(sliced.unattributed_steps, 0);
   assert.deepEqual(sliced.steps.map(s => [s.kind, s.turn_id]), [
-    ['task_started', 'child-turn'], ['token_usage_record', 'child-turn'], ['task_complete', 'child-turn'],
+    ['task_started', 'child-turn'], ['token_usage_record', 'child-turn'],
+    ['token_usage_record', 'child-turn'], ['task_complete', 'child-turn'],
   ]);
 });
 

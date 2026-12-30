@@ -152,7 +152,7 @@ function callEvidence(p) {
 
 function newIndex() {
   return { meta: null, spans: [], calls: [], open: null, oversized_line: 0, invalid_json: 0,
-    usage: Object.create(null), pendingUsage: {}, startedMs: null,
+    usage: Object.create(null), pendingUsage: {}, startedMs: null, childResponses: new Set(),
     roots: Object.create(null), responses: Object.create(null), baseline: null };
 }
 
@@ -176,6 +176,11 @@ function addUsage(target, usage) {
 // Explicit records can arrive after completion. Untagged records stay provisional
 // until the enclosing turn closes without conflicting turn identities.
 function childUsage(index, p, id) {
+  const response = p.response_id ?? p.usage?.response_id ?? p.token_usage?.response_id;
+  if (typeof response === 'string' && response) {
+    if (index.childResponses.has(response)) return;
+    index.childResponses.add(response);
+  }
   if (id) addUsage(index.usage[id] ??= {}, usageTokens(p));
   else if (p.turn_id == null && index.open) addUsage(index.pendingUsage, usageTokens(p));
 }
@@ -1129,17 +1134,73 @@ const makeBoolLong = new Set([
   '--print-directory', '--question', '--quiet', '--silent', '--touch', '--trace', '--version',
   '--warn-undefined-variables',
 ]);
+const cargoBoolLong = new Set([
+  '--quiet', '--verbose', '--frozen', '--locked', '--offline', '--release', '--all-targets',
+  '--all-features', '--no-default-features', '--lib', '--bins', '--tests', '--benches',
+  '--examples', '--workspace', '--all', '--nocapture', '--no-fail-fast', '--no-run', '--doc', '--version',
+]);
 const pkgBoolLong = new Set([
   '--silent', '--quiet', '--verbose', '--json', '--yes', '--force', '--if-present',
   '--workspaces', '--no-workspaces', '--frozen-lockfile', '--immutable', '--offline',
-  '--prefer-offline', '--prod', '--production', '--dev', '--no-optional', '--ignore-scripts',
-  '--release', '--all-targets', '--all-features', '--no-default-features', '--lib', '--bins',
-  '--tests', '--benches', '--examples', '--locked', '--nocapture', '--no-fail-fast',
+  '--prefer-offline', '--prod', '--production', '--dev', '--no-optional', '--ignore-scripts', '--version',
 ]);
-const pkgScalarValueFlags = new Set([
-  '--loglevel', '--color', '--reporter', '--package', '-p', '--bin', '--test',
-  '--example', '--bench', '--features', '--jobs', '-j', '--profile',
-]);
+const makeBuildSpec = {
+  boolShort: makeBoolShort,
+  boolLong: makeBoolLong,
+  dirShort: 'C',
+  dirLong: new Set(['--directory']),
+  readShort: 'fIoW',
+  readLong: new Set([
+    '--file', '--makefile', '--include-dir', '--old-file',
+    '--assume-old', '--what-if', '--new-file', '--assume-new',
+  ]),
+  writeShort: '',
+  writeLong: new Set(),
+  scalarShort: '',
+  scalarLong: new Set(),
+  optNumericShort: 'jl',
+  optNumericLong: new Set(['--jobs', '--load-average', '--max-load']),
+  optSyncShort: 'O',
+  optSyncLong: '--output-sync',
+  optDebugLong: '--debug',
+  allowsEnvOverrides: true,
+};
+const cargoBuildSpec = {
+  boolShort: 'qvfr',
+  boolLong: cargoBoolLong,
+  dirShort: 'C',
+  dirLong: new Set(['--directory']),
+  readShort: '',
+  readLong: new Set(),
+  writeShort: '',
+  writeLong: new Set(['--manifest-path', '--target-dir', '--out-dir']),
+  scalarShort: 'pjF',
+  scalarLong: new Set([
+    '--color', '--package', '--bin', '--test', '--example',
+    '--bench', '--features', '--jobs', '--profile', '--message-format',
+  ]),
+};
+const pkgBuildSpec = {
+  boolShort: 'sSqdvyf',
+  boolLong: pkgBoolLong,
+  dirShort: 'C',
+  dirLong: new Set(['--prefix', '--cwd', '--dir']),
+  readShort: '',
+  readLong: new Set(),
+  writeShort: 'wF',
+  writeLong: new Set(['--cache', '--store-dir', '--modules-folder', '--workspace', '--filter']),
+  scalarShort: '',
+  scalarLong: new Set(['--loglevel', '--color', '--reporter']),
+};
+const buildToolSpecs = {
+  make: makeBuildSpec,
+  gmake: makeBuildSpec,
+  cargo: cargoBuildSpec,
+  npm: pkgBuildSpec,
+  pnpm: pkgBuildSpec,
+  yarn: pkgBuildSpec,
+  npx: { ...pkgBuildSpec, forceUnverified: true },
+};
 
 function inspectShellSegments(line) {
   let hasBbx = false, unverified = false;
@@ -1148,6 +1209,7 @@ function inspectShellSegments(line) {
   let prevPiped = false;
   for (const cmd of rawCommands) {
     if (!cmd.syntaxOk) unverified = true;
+    const pipeStageIn = prevPiped;
     const pipedIn = prevPiped || cmd.heredocBodies.length > 0;
     const piped = prevPiped || cmd.separator === '|';
     prevPiped = cmd.separator === '|';
@@ -1159,6 +1221,7 @@ function inspectShellSegments(line) {
       closeParens: cmd.closeParens,
       separator: cmd.separator ?? '',
       piped,
+      pipeStageIn,
       isCd: false,
       cdTarget: null,
       cdUnknown: false,
@@ -2173,23 +2236,32 @@ function inspectShellSegments(line) {
       continue;
     }
     if (buildRunnerCommands.has(execBase)) {
+      const spec = buildToolSpecs[execBase];
       seg.isBuild = true;
       seg.buildTool = execBase;
       seg.buildDirs = [];
       seg.buildVarPaths = [];
-      const isMake = execBase === 'make' || execBase === 'gmake';
-      const isCargo = execBase === 'cargo';
-      if (execBase === 'npx') unverified = true;
-      const buildDirFlags = new Set(['-C', '--directory', '--prefix', '--cwd', '--dir']);
-      const buildWriteFlags = new Set([
-        '--manifest-path', '--target-dir', '--out-dir', '--cache', '--store-dir',
-        '--modules-folder', '-w', '--workspace', '--filter',
-      ]);
-      const buildReadFlags = new Set([
-        '-f', '--file', '--makefile', '-I', '--include-dir', '-o', '--old-file',
-        '--assume-old', '-W', '--what-if', '--new-file', '--assume-new',
-      ]);
+      if (!spec || spec.forceUnverified) unverified = true;
       let afterDashDash = false;
+      const consumeDirWord = word => {
+        if (!word || !word.literal || word.hasGlob || !word.value) {
+          unverified = true;
+          if (word && !word.literal) collectEmbeddedPaths(word.value, seg.readOps);
+          seg.buildDirs.push({ unverified: true });
+        } else {
+          seg.buildDirs.push({ path: word.value });
+        }
+      };
+      const consumePathWord = (word, isWrite) => {
+        if (!word || !word.literal || word.hasGlob || !word.value) unverified = true;
+        else addOperand(word, isWrite);
+      };
+      const consumeScalarWord = word => {
+        if (!word || !word.literal || !word.value || isPathLikeArg(word.value)) {
+          unverified = true;
+          if (word) addOperand(word, false);
+        }
+      };
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
         if (!arg.literal) {
@@ -2200,115 +2272,68 @@ function inspectShellSegments(line) {
         }
         const v = arg.value;
         if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
-        if (!afterDashDash && v.startsWith('-') && v !== '-') {
-          if (buildDirFlags.has(v)) {
-            const next = args[++m];
-            if (!next || !next.literal || next.hasGlob || !next.value) {
-              unverified = true;
-              if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
-              seg.buildDirs.push({ unverified: true });
-            } else {
-              seg.buildDirs.push({ path: next.value });
-            }
-            continue;
-          }
-          if (buildWriteFlags.has(v) || (isMake && buildReadFlags.has(v))) {
-            const isWriteOpt = buildWriteFlags.has(v);
-            const next = args[++m];
-            if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
-            else addOperand(next, isWriteOpt);
-            continue;
-          }
-          if (!isMake && pkgScalarValueFlags.has(v)) {
-            const next = args[++m];
-            if (!next || !next.literal || isPathLikeArg(next.value)) {
-              unverified = true;
-              if (next) addOperand(next, false);
-            }
-            continue;
-          }
-          if (isMake && (v === '--jobs' || v === '--load-average' || v === '--max-load')) {
-            if (args[m + 1]?.literal && /^\d+(?:\.\d+)?$/.test(args[m + 1].value)) m++;
-            continue;
-          }
-          if (isMake && v === '--output-sync') {
-            if (args[m + 1]?.literal && /^(?:none|line|target|recurse)$/.test(args[m + 1].value)) m++;
-            continue;
-          }
-          if (v.startsWith('--')) {
-            const eq = v.indexOf('=');
-            if (eq > 0) {
-              const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
-              if (buildDirFlags.has(flagKey)) {
-                if (arg.hasGlob || !rhs) {
-                  unverified = true;
-                  seg.buildDirs.push({ unverified: true });
-                } else {
-                  seg.buildDirs.push({ path: rhs });
-                }
-              } else if (buildWriteFlags.has(flagKey) || (isMake && buildReadFlags.has(flagKey))) {
-                if (arg.hasGlob || !rhs) unverified = true;
-                else addOperand({ ...arg, value: rhs }, buildWriteFlags.has(flagKey));
-              } else if (isMake && (flagKey === '--jobs' || flagKey === '--load-average' || flagKey === '--max-load')) {
-                if (rhs && !/^\d+(?:\.\d+)?$/.test(rhs)) unverified = true;
-              } else if (isMake && flagKey === '--output-sync') {
-                if (rhs && !/^(?:none|line|target|recurse)$/.test(rhs)) unverified = true;
-              } else if (isMake && flagKey === '--debug') {
-                if (!/^[a-z,]*$/i.test(rhs)) unverified = true;
-              } else if (!isMake && pkgScalarValueFlags.has(flagKey)) {
-                if (!rhs || isPathLikeArg(rhs)) {
-                  unverified = true;
-                  if (rhs) addOperand({ ...arg, value: rhs }, false);
-                }
-              } else {
+        if (!afterDashDash && spec && v.startsWith('--')) {
+          const eq = v.indexOf('=');
+          if (eq > 0) {
+            const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
+            const rhsWord = { ...arg, value: rhs };
+            if (spec.dirLong.has(flagKey)) {
+              if (arg.hasGlob || !rhs) {
                 unverified = true;
-                if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
-                  addOperand({ ...arg, value: rhs }, false);
-                }
+                seg.buildDirs.push({ unverified: true });
+              } else {
+                seg.buildDirs.push({ path: rhs });
               }
-            } else if (!(isMake ? makeBoolLong.has(v) : pkgBoolLong.has(v))) {
+            } else if (spec.writeLong.has(flagKey) || spec.readLong.has(flagKey)) {
+              consumePathWord(rhsWord, spec.writeLong.has(flagKey));
+            } else if (spec.optNumericLong?.has(flagKey)) {
+              if (rhs && !/^\d+(?:\.\d+)?$/.test(rhs)) unverified = true;
+            } else if (spec.optSyncLong === flagKey) {
+              if (rhs && !/^(?:none|line|target|recurse)$/.test(rhs)) unverified = true;
+            } else if (spec.optDebugLong === flagKey) {
+              if (!/^[a-z,]*$/i.test(rhs)) unverified = true;
+            } else if (spec.scalarLong.has(flagKey)) {
+              consumeScalarWord(rhsWord);
+            } else {
               unverified = true;
+              if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
+                addOperand(rhsWord, false);
+              }
             }
-            continue;
+          } else if (spec.dirLong.has(v)) {
+            consumeDirWord(args[++m]);
+          } else if (spec.writeLong.has(v) || spec.readLong.has(v)) {
+            consumePathWord(args[++m], spec.writeLong.has(v));
+          } else if (spec.scalarLong.has(v)) {
+            consumeScalarWord(args[++m]);
+          } else if (spec.optNumericLong?.has(v)) {
+            if (args[m + 1]?.literal && /^\d+(?:\.\d+)?$/.test(args[m + 1].value)) m++;
+          } else if (spec.optSyncLong === v) {
+            if (args[m + 1]?.literal && /^(?:none|line|target|recurse)$/.test(args[m + 1].value)) m++;
+          } else if (!spec.boolLong.has(v)) {
+            unverified = true;
           }
-          // Short option bundle (-sC vendor, -sCvendor, -j4, -sf Makefile, etc.)
-          const allowedShort = isMake ? makeBoolShort : (isCargo ? 'qvfr' : 'sSqdvyf');
+          continue;
+        }
+        if (!afterDashDash && spec && v.startsWith('-') && v !== '-') {
           for (let idx = 1; idx < v.length; idx++) {
             const ch = v[idx];
-            if (allowedShort.includes(ch)) continue;
+            if (spec.boolShort.includes(ch)) continue;
             const tail = v.slice(idx + 1);
-            if (ch === 'C') {
-              if (tail) {
-                if (arg.hasGlob) {
-                  unverified = true;
-                  seg.buildDirs.push({ unverified: true });
-                } else {
-                  seg.buildDirs.push({ path: tail });
-                }
-              } else {
-                const next = args[++m];
-                if (!next || !next.literal || next.hasGlob || !next.value) {
-                  unverified = true;
-                  if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
-                  seg.buildDirs.push({ unverified: true });
-                } else {
-                  seg.buildDirs.push({ path: next.value });
-                }
-              }
+            const tailWord = tail ? { ...arg, value: tail } : null;
+            if (spec.dirShort.includes(ch)) {
+              consumeDirWord(tailWord ?? args[++m]);
               break;
             }
-            if (isMake && 'fIoW'.includes(ch)) {
-              if (tail) {
-                if (arg.hasGlob) unverified = true;
-                else addOperand({ ...arg, value: tail }, false);
-              } else {
-                const next = args[++m];
-                if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
-                else addOperand(next, false);
-              }
+            if (spec.readShort.includes(ch) || spec.writeShort.includes(ch)) {
+              consumePathWord(tailWord ?? args[++m], spec.writeShort.includes(ch));
               break;
             }
-            if (isMake && (ch === 'j' || ch === 'l')) {
+            if (spec.scalarShort.includes(ch)) {
+              consumeScalarWord(tailWord ?? args[++m]);
+              break;
+            }
+            if (spec.optNumericShort?.includes(ch)) {
               if (tail) {
                 if (!/^\d+(?:\.\d+)?$/.test(tail)) unverified = true;
               } else if (args[m + 1]?.literal && /^\d+(?:\.\d+)?$/.test(args[m + 1].value)) {
@@ -2316,19 +2341,12 @@ function inspectShellSegments(line) {
               }
               break;
             }
-            if (isMake && ch === 'O') {
-              if (tail && !/^(?:none|line|target|recurse)$/.test(tail)) unverified = true;
-              break;
-            }
-            if (!isMake && !isCargo && (ch === 'w' || ch === 'F')) {
-              const targetVal = tail ? { ...arg, value: tail } : args[++m];
-              if (!targetVal || !targetVal.literal || targetVal.hasGlob || !targetVal.value) unverified = true;
-              else addOperand(targetVal, true);
-              break;
-            }
-            if (!isMake && isCargo && (ch === 'p' || ch === 'j' || ch === 'F')) {
-              const nextVal = tail || args[++m]?.value;
-              if (!nextVal || isPathLikeArg(nextVal)) unverified = true;
+            if (spec.optSyncShort === ch) {
+              if (tail) {
+                if (!/^(?:none|line|target|recurse)$/.test(tail)) unverified = true;
+              } else if (args[m + 1]?.literal && /^(?:none|line|target|recurse)$/.test(args[m + 1].value)) {
+                m++;
+              }
               break;
             }
             unverified = true;
@@ -2336,7 +2354,7 @@ function inspectShellSegments(line) {
           }
           continue;
         }
-        if (isMake && /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
+        if (spec?.allowsEnvOverrides && /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
           const rhs = v.slice(v.indexOf('=') + 1);
           if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
             seg.buildVarPaths.push(rhs);
@@ -3191,9 +3209,9 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       };
       const dedupCwds = list => {
         const uniq = [...new Set(list)];
-        if (uniq.length > 8) {
+        if (uniq.length > 32) {
           unverified = true;
-          return [null];
+          return [...uniq.slice(0, 32), null];
         }
         return uniq.length ? uniq : [null];
       };
@@ -3205,17 +3223,25 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       } else if (initialCwd) {
         applyCheck(await verifyTargetPath(initialCwd, false));
       }
-      let activeCwds = [initialCwd];
-      let orFallbackCwds = [];
+      let entryCwds = [initialCwd];
+      let pendingTrueCwds = [];
+      let pendingFalseCwds = [];
       const cwdStack = [];
       for (const seg of call.segments ?? []) {
         for (let p = 0; p < (seg.openParens ?? 0); p++) {
-          cwdStack.push({ activeCwds: [...activeCwds], orFallbackCwds: [...orFallbackCwds] });
+          cwdStack.push({
+            entryCwds: [...entryCwds],
+            pendingTrueCwds: [...pendingTrueCwds],
+            pendingFalseCwds: [...pendingFalseCwds],
+          });
+          pendingTrueCwds = [];
+          pendingFalseCwds = [];
         }
-        const preSegCwds = [...activeCwds];
-        const nextActiveCwds = [];
-        for (const shellCwd of preSegCwds) {
-          if ( seg.shellOps && shellOpScopeHasEntries(seg.shellOps)) {
+        let segTrueCwds = [];
+        let segFalseCwds = [];
+        for (const shellCwd of entryCwds) {
+          if (!shellCwd) unverified = true;
+          if (seg.shellOps && shellOpScopeHasEntries(seg.shellOps)) {
             await verifyOpScope(seg.shellOps, [shellCwd]);
           }
           let segCwd = shellCwd;
@@ -3229,9 +3255,10 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
           }
           if (seg.cdUnknown) {
             unverified = true;
-            if (!seg.piped) nextActiveCwds.push(null);
+            segTrueCwds.push(null);
+            segFalseCwds.push(shellCwd, null);
           } else if (seg.isCd) {
-            let nextCwd = null, targetMissing = false;
+            let nextCwd = null;
             if (seg.cdPhysical) {
               const r = resolveShellOperand(seg.cdTarget, segCwd);
               if (r.unverified || r.skip) {
@@ -3239,10 +3266,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
               } else {
                 const checked = await verifyTargetPath(r.path, false);
                 applyCheck(checked);
-                if (checked.ok) {
-                  nextCwd = checked.physicalPath;
-                  targetMissing = Boolean(checked.missing);
-                }
+                if (checked.ok) nextCwd = checked.physicalPath;
               }
             } else {
               const r = resolveShellOperand(seg.cdTarget, segCwd);
@@ -3252,7 +3276,6 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
                 const phys = await verifyTargetPath(r.path, false);
                 applyCheck(phys);
                 nextCwd = phys.ok ? r.path : null;
-                targetMissing = Boolean(phys.missing);
                 if (segCwd && /(?:^|\/)\.\.(?:\/|$)/.test(seg.cdTarget)) {
                   const logicalFolded = resolve(segCwd, seg.cdTarget);
                   const logCheck = await verifyTargetPath(logicalFolded, false);
@@ -3264,14 +3287,17 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
                     nextCwd = null;
                   } else {
                     nextCwd = logCheck.physicalPath;
-                    targetMissing = Boolean(logCheck.missing);
                   }
                 }
               }
             }
-            if (!seg.piped) {
-              nextActiveCwds.push(nextCwd);
-              if (targetMissing && seg.separator !== '&&') nextActiveCwds.push(shellCwd);
+            if (seg.wrapperSteps?.length) {
+              segTrueCwds.push(shellCwd);
+              segFalseCwds.push(shellCwd);
+            } else {
+              segTrueCwds.push(nextCwd);
+              if (seg.pipeStageIn) segTrueCwds.push(shellCwd);
+              segFalseCwds.push(shellCwd);
             }
           } else {
             let cmdCwd = segCwd, altCwd = null;
@@ -3284,38 +3310,44 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
               else applyCheck(await verifyTargetPath(cmdCwd, false));
             }
             await verifyOpScope(seg, altCwd ? [cmdCwd, altCwd] : [cmdCwd]);
-            if (!seg.piped) nextActiveCwds.push(shellCwd);
+            segTrueCwds.push(shellCwd);
+            segFalseCwds.push(shellCwd);
           }
         }
-        if (!seg.piped) {
-          activeCwds = dedupCwds(nextActiveCwds);
+        if (seg.separator === '|') {
+          if (seg.closeParens) unverified = true;
+          continue;
         }
         for (let p = 0; p < (seg.closeParens ?? 0); p++) {
           if (!cwdStack.length) {
             unverified = true;
-            activeCwds = [null];
-            orFallbackCwds = [];
+            segTrueCwds = [null];
+            segFalseCwds = [null];
+            pendingTrueCwds = [];
+            pendingFalseCwds = [];
           } else {
-            const popped = cwdStack.pop();
-            activeCwds = popped.activeCwds;
-            orFallbackCwds = popped.orFallbackCwds;
+            const outer = cwdStack.pop();
+            segTrueCwds = [...outer.entryCwds];
+            segFalseCwds = [...outer.entryCwds];
+            pendingTrueCwds = outer.pendingTrueCwds;
+            pendingFalseCwds = outer.pendingFalseCwds;
           }
         }
         if (seg.separator === '&&') {
-          if (seg.isCd || seg.cdUnknown) {
-            orFallbackCwds = dedupCwds([...orFallbackCwds, ...preSegCwds]);
-          }
+          entryCwds = dedupCwds([...pendingTrueCwds, ...segTrueCwds]);
+          pendingFalseCwds = dedupCwds([...pendingFalseCwds, ...segFalseCwds]);
+          pendingTrueCwds = [];
         } else if (seg.separator === '||') {
-          if (seg.isCd) {
-            activeCwds = dedupCwds([...preSegCwds, ...orFallbackCwds]);
-          } else {
-            activeCwds = dedupCwds([...activeCwds, ...orFallbackCwds]);
-          }
-          orFallbackCwds = [...activeCwds];
-        } else if (seg.separator !== '|') {
-          orFallbackCwds = [];
+          entryCwds = dedupCwds([...pendingFalseCwds, ...segFalseCwds]);
+          pendingTrueCwds = dedupCwds([...pendingTrueCwds, ...segTrueCwds]);
+          pendingFalseCwds = [];
+        } else {
+          entryCwds = dedupCwds([...pendingTrueCwds, ...pendingFalseCwds, ...segTrueCwds, ...segFalseCwds]);
+          pendingTrueCwds = [];
+          pendingFalseCwds = [];
         }
       }
+      if (cwdStack.length) unverified = true;
     }
     return { unverified, conflict };
   };

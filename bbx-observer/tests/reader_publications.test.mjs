@@ -315,18 +315,21 @@ test('rollout lookup reuses verified paths but reads fresh content and invalidat
     syncBuiltinESMExports();
   });
   const scans = () => reads.mock.calls.filter(c => c.arguments[0].includes('codex-home/sessions')).length;
-  const load = async () => JSON.stringify(await readDetail(repo, 'codex:thread/t1'));
-  assert.match(await load(), /first/);
+  const loadSummary = async () => {
+    const detail = await readDetail(repo, 'codex:thread/t1');
+    return detail.steps.find(step => step.kind === 'task_complete')?.summary ?? null;
+  };
+  assert.equal(await loadSummary(), 'first');
   const initial = scans();
   assert.ok(initial > 0);
   rollout(f, 'thread', [['t1', 'second']]);
-  assert.match(await load(), /second/);
+  assert.equal(await loadSummary(), 'second');
   assert.equal(scans(), initial);
   await fs.unlink(path);
   await assert.rejects(readDetail(repo, 'codex:thread/t1'), /TRACE_UNAVAILABLE|INVALID_DETAIL|ENOENT/);
   const next = new Date(Date.parse(f.ts) + 86400000).toISOString();
   rollout({ ...f, ts: next }, 'thread', [['t1', 'relocated']]);
-  assert.match(await load(), /relocated/);
+  assert.equal(await loadSummary(), 'relocated');
   assert.ok(scans() > initial);
 });
 
