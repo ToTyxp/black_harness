@@ -11,17 +11,9 @@ from boxes.worktree_occ import WorktreeOccEngine
 from boxes.worktree_occ import _clones, _snapshots, _git, _review
 from boxes.worktree_occ._state import write_json
 from contracts.ports.worktree_contract import BranchContract
+from tests.contracts._occ_branch_reviews_base import split_reviews
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
 from vocab import BbxError
-
-
-def split_reviews(data):
-    index = {}
-    for row in data["reviews"]:
-        entry = {key: row[key] for key in _snapshots._REVIEW_BINDING}
-        entry.update({key: row.pop(key) for key in _snapshots._REVIEW_EVIDENCE_FIELDS})
-        index[str(row["round"])] = entry
-    data["review_evidence"] = index
 
 
 class OccBranchReviewRefreshExam(OccTestBase):
