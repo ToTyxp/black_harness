@@ -248,6 +248,15 @@ def _finish_merge(repo, state, path, pending_path, record, *, cleanup=False):
     return result
 
 
+def finish_included_merges(repo, state, pending, *, skip_pending=None):
+    recovered = set()
+    for path, pending_path, row in pending:
+        if pending_path != skip_pending:
+            _finish_merge(repo, state, path, pending_path, row)
+            recovered.update(parse_run_id(owner, phase="merge") for owner in row["run_ids"])
+    return recovered
+
+
 def discard_stale(repo, pending_path, record, tip):
     """Only discard a losing CAS after proving the destination advanced past its base."""
     before = record["main_before"]

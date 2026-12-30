@@ -20,7 +20,7 @@ from ._snapshots import (
 )
 from ._journals import (
     _check_composite, _finish_merge, _included_pending_merges, _merge_owner,
-    _unsealed_branch, discard_stale, pending_merge_ref,
+    _unsealed_branch, discard_stale, finish_included_merges, pending_merge_ref,
 )
 from ._landing import _finish_landing
 from ._records import child_ref
@@ -143,13 +143,8 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
             runs = dict(all_runs.get(target, ()))
             for run_id in sorted(runs.keys() | needed):
                 locks.enter_context(state.run_lock(run_id))
-            finished_pending = False
-            for path, pending_path, row in pending:
-                if pending_path != paths[1]:
-                    _finish_merge(repo, state, path, pending_path, row)
-                    finished_pending = True
-            if finished_pending:
-                all_runs, hot_runs = state.runs_by_target()
+            if recovered := finish_included_merges(repo, state, pending, skip_pending=paths[1]):
+                state.refresh_runs_by_target(all_runs, hot_runs, recovered)
                 runs = dict(all_runs.get(target, ()))
             leases.require_clear(state, target, "merge", runs=hot_runs.get(target, {}).values())
             if subbranch:
