@@ -603,7 +603,9 @@ function operand(input, keys, absent) {
 }
 
 const bbxServer = name => typeof name === 'string' && (name === 'bbx' || name.endsWith('_bbx'));
-const mentionsBbx = line => /(?:^|[^A-Za-z0-9_.-])bbx(?:$|[^A-Za-z0-9_.-])|bbx_runtime_bin/i.test(line);
+const rawBbx = line => /(?:^|[^A-Za-z0-9_.-])(?:bbx|bbx\.py|bbx_cli(?:\.py)?)(?:$|[^A-Za-z0-9_.-])|assembly[/.]bbx_cli|bbx[-_]runtime/i.test(line);
+const mentionsBbx = line => rawBbx(line) || rawBbx(line.replace(/\\\n|['"\\]/g, ''));
+const isPythonBin = token => /(?:^|\/)python(?:\d+(?:\.\d+)*)?$/i.test(token ?? '');
 
 // Only a single literal argv can establish a CLI target. Ordinary host commands
 // without a BBX token stay neutral; unparseable BBX shell lines withhold body auth.
@@ -612,31 +614,60 @@ function cliTool(args) {
   if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
   if (!mentionsBbx(line)) return Object.hasOwn(args, 'repo') ? null : {};
   if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return { unverified: true };
-  const source = line.trim(), argv = [];
+  const source = line.trim(), rawArgv = [];
   const word = /[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t"']+))(?=[ \t]|$)/y;
   while (word.lastIndex < source.length) {
     const match = word.exec(source);
     if (!match) return { unverified: true };
     if (match[1] !== undefined && match[1].includes('!')) return { unverified: true };
     if (match[3] !== undefined && /[;&|<>(){}*?!~#\[\]]/.test(match[3])) return { unverified: true };
-    argv.push(match[1] ?? match[2] ?? match[3]);
+    rawArgv.push(match[1] ?? match[2] ?? match[3]);
+  }
+  let argv = rawArgv;
+  const viaPython = isPythonBin(argv[0]);
+  if (viaPython) {
+    let idx = 1;
+    while (idx < argv.length && /^-[BEISs]+$/.test(argv[idx])) idx++;
+    if (argv[idx] === '--') idx++;
+    argv = argv.slice(idx);
   }
   const [program, verb] = argv;
-  if (!/(?:^|\/)bbx$/.test(program) || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return { unverified: true };
+  const validEntry = viaPython
+    ? /(?:^|\/)(?:assembly\/bbx_cli\.py|bin\/bbx|bbx(?:\.py|_cli\.py)?)$/.test(program ?? '')
+    : /(?:^|\/)(?:bbx|bbx\.py|bbx_cli\.py)$/.test(program ?? '');
+  if (!validEntry || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return { unverified: true };
+  if (verb === 'status') {
+    const pos = [];
+    for (let i = 2; i < argv.length; i++) {
+      const arg = argv[i];
+      if (['--pool', '--probe', '--stats'].includes(arg)) continue;
+      if (arg.startsWith('-')) return { unverified: true };
+      pos.push(arg);
+    }
+    const [repo, runId, sliceId, ...extra] = pos;
+    if (!repo || !localPath(repo) || resolve(repo) !== repo) return { unverified: true };
+    if (extra.length || (runId !== undefined && !identifier(runId)) ||
+        (sliceId !== undefined && !identifier(sliceId))) {
+      return { unverified: true, repo };
+    }
+    return { tool: 'bbx_status', params: { repo } };
+  }
   let next = 2;
   if (argv[next] === '--repo') next++;
   const repo = argv[next++]?.replace(/^--repo=/, '');
   if (!localPath(repo) || resolve(repo) !== repo) return { unverified: true };
-  if (verb === 'status' && next !== argv.length) return { unverified: true };
   const params = { repo };
   while (next < argv.length) {
     const option = argv[next++];
-    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option) || /^--repo(?:=|$)/.test(option)) return { unverified: true };
+    if (/^--repo(?:=|$)/.test(option)) return { unverified: true };
+    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option)) return { unverified: true, repo };
     const equal = option.indexOf('=');
     const value = equal >= 0 ? option.slice(equal + 1)
       : next < argv.length && !argv[next].startsWith('-') ? argv[next++] : null;
     if (option.split('=', 1)[0] === '--plan') {
-      if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) return { unverified: true };
+      if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) {
+        return { unverified: true, repo };
+      }
       params.plan = value;
     }
   }
@@ -664,7 +695,11 @@ function tools(row) {
     if (cli) {
       const parsed = cliTool(args);
       if (!parsed) return null;
-      if (parsed.unverified) { unverified = true; continue; }
+      if (parsed.unverified) {
+        unverified = true;
+        if (parsed.repo) bbx.push({ server_name: 'bbx', repo: parsed.repo });
+        continue;
+      }
       if (!parsed.tool) continue;
       tool = parsed.tool;
       args = parsed.params;

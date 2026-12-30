@@ -11,8 +11,9 @@ import { requestStatus, resolveRepository } from '../vault.mjs';
 import { RETENTION_DAYS, VERIFY_TAIL_MAX_BYTES } from '../config.mjs';
 import { basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readJournal, readDetail, readPool, readRepos, readStatus, readTraceSnapshot,
+import { readJournal, readDetail, readPool, readRepos, readStatus, readTraceReplay, readTraceSnapshot,
   turnRepository, validDetail } from '../reader.mjs';
+import { auditReplay } from '../cli.mjs';
 import { fixture } from './fixture.mjs';
 import { diagnose } from '../public/diagnose.mjs';
 import { sessions } from '../public/timeline.mjs';
@@ -1611,18 +1612,20 @@ test('long AGY details keep head and tail steps with elision marker, report goal
       { path: 'src/rebased.js', start_line: 1, end_line: 8 },
     ] })],
     ['t-r1-end', 'blocked on rebase'],
-  ]);
-  rollout(f, 'worker-dyn-r3', [
     ['t-r3', JSON.stringify({ state: 'need_context', reads: [
+      { path: 'src/lib.js', start_line: 60, end_line: 75 },
       { path: 'src/rebased.js', start_line: 40, end_line: 55 },
     ] })],
     ['t-r3-end', 'completed after rebase'],
+  ]);
+  rollout(f, 'worker-fresh', [
+    ['t-r4-end', 'completed in fresh session without need_context'],
   ]);
   save(join(root, 'runs/dyn-inherit.json'), {
     run_id: 'dyn-inherit', instance_id: branch.instance_id, planned_slices: ['s'],
     slices: {
       s: {
-        generation: 3,
+        generation: 4,
         rounds: [
           { round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: false,
             pinned_oid: 'c'.repeat(40), candidate_round_id: 'r1',
@@ -1642,7 +1645,7 @@ test('long AGY details keep head and tail steps with elision marker, report goal
             ],
             verify: { ok: true, setup_ms: 5, exec_ms: 12, postcheck_ms: 2 } },
           { round_id: 'r3', generation: 3, dispatch_kind: 'worker', state: 'finished', ok: true,
-            pinned_oid: 'd'.repeat(40), candidate_round_id: 'r3',
+            session_id: 'worker-dyn', pinned_oid: 'd'.repeat(40), candidate_round_id: 'r3',
             dynamic_read_pins: [
               { path: 'src/lib.js', blob_oid: 'b'.repeat(40) },
               { path: 'src/rebased.js', blob_oid: '1'.repeat(40) },
@@ -1650,8 +1653,16 @@ test('long AGY details keep head and tail steps with elision marker, report goal
             ],
             attempt_states: { a3: 'started' }, context_attempt_states: { 'a3:ctx1': 'started' },
             prior_turn_ids: { a3: 't-r3' },
-            turn: { session_id: 'worker-dyn-r3', turn_id: 't-r3-end', exit_code: 0 },
+            turn: { session_id: 'worker-dyn', turn_id: 't-r3-end', exit_code: 0 },
             verify: { ok: true, setup_ms: 4, exec_ms: 9, postcheck_ms: 1 } },
+          { round_id: 'r4', generation: 4, dispatch_kind: 'worker', state: 'finished', ok: true,
+            session_id: null, pinned_oid: 'e'.repeat(40), candidate_round_id: 'r4',
+            dynamic_read_pins: [
+              { path: 'src/lib.js', blob_oid: 'b'.repeat(40) },
+            ],
+            attempt_states: { a4: 'started' },
+            turn: { session_id: 'worker-fresh', turn_id: 't-r4-end', exit_code: 0 },
+            verify: { ok: true, setup_ms: 3, exec_ms: 7, postcheck_ms: 1 } },
         ],
       },
     },
@@ -1672,11 +1683,121 @@ test('long AGY details keep head and tail steps with elision marker, report goal
     'src/rebased.js': ['1'.repeat(40), '2'.repeat(40)],
   });
   assert.deepEqual(rebasedSlice.reads, [
-    { path: 'src/rebased.js', start_line: 40, end_line: 55 },
     { path: 'src/lib.js', start_line: 10, end_line: 25 },
     { path: 'src/rebased.js', start_line: 1, end_line: 8 },
+    { path: 'src/lib.js', start_line: 60, end_line: 75 },
+    { path: 'src/rebased.js', start_line: 40, end_line: 55 },
   ]);
+  // Fresh session (--continue --fresh-session) sets session_id: null and must never inherit prior session need_context ranges
+  const freshSessionSlice = await readDetail(repo, 'slice:dyn-inherit/s/4');
+  assert.deepEqual(freshSessionSlice.dynamic_read_pins, { 'src/lib.js': 'b'.repeat(40) });
+  assert.deepEqual(freshSessionSlice.reads, []);
+  assert.equal(freshSessionSlice.ranges_unavailable, true);
   const rebasedGate = (await readTraceSnapshot(repo)).traces.flatMap(g => g.nodes)
     .find(n => n.id === 'local_gate:dyn-inherit:s:r3');
   assert.equal(rebasedGate.det_metrics.dynamic_read_pins_count, Object.keys(rebasedSlice.dynamic_read_pins).length);
+});
+
+test('supported Python CLI cross-repo status revokes whole-session prose, handoff errors omit fake tails, and hashed delegations reconcile', async t => {
+  const f = fixture(t);
+  const { dir, repo, root, journal, save, branch, ts } = f;
+  const foreignRepo = join(dir, 'foreign-repo');
+  save(join(root, 'instances/ui.json'), branch);
+
+  // 1. Handoff conflict without verification omits raw diagnostic.error from join_verify.output_tail,
+  //    while real SHARED_MERGE_VERIFY_FAILED diagnostic.verify.output_tail is preserved.
+  save(join(root, 'runs/handoff-tail.json'), {
+    run_id: 'handoff-tail', instance_id: branch.instance_id, planned_slices: ['drift', 'verify_fail'],
+    slices: {
+      drift: {
+        staged_round_id: 'r1', staged_oid: 'a'.repeat(40),
+        rounds: [{ round_id: 'r1', generation: 1, dispatch_kind: 'edits', state: 'finished',
+          ok: true, fence_ok: true, pinned_oid: 'a'.repeat(40),
+          verify: { ok: true, exec_ms: 4, output_tail: 'LOCAL_OK' } }],
+      },
+      verify_fail: {
+        staged_round_id: 'r1', staged_oid: 'b'.repeat(40),
+        rounds: [{ round_id: 'r1', generation: 1, dispatch_kind: 'edits', state: 'finished',
+          ok: true, fence_ok: true, pinned_oid: 'b'.repeat(40),
+          verify: { ok: true, exec_ms: 5, output_tail: 'LOCAL_OK_2' } }],
+      },
+    },
+    publications: [{
+      mode: 'handoff', conflicted_slices: ['drift', 'verify_fail'],
+      conflict_diagnostics: {
+        drift: { ok: false, phase: 'land', code: 'API_PIN_DRIFT', error: 'UNBOUNDED_EXCEPTION_SECRET_TEXT' },
+        verify_fail: {
+          ok: false, phase: 'land', code: 'SHARED_MERGE_VERIFY_FAILED', error: 'UNBOUNDED_WRAPPER_ERROR',
+          verify: { ok: false, exit_code: 1, reason: 'VERIFY_NONZERO_EXIT', exec_ms: 19, output_tail: 'BOUNDED_REAL_VERIFY_TAIL' },
+        },
+      },
+    }],
+  });
+  const driftDetail = await readDetail(repo, 'slice:handoff-tail/drift/1');
+  assert.equal(driftDetail.join_verify.ok, false);
+  assert.equal(driftDetail.join_verify.reason, 'API_PIN_DRIFT');
+  assert.equal(driftDetail.join_verify.output_tail, null);
+  assert.doesNotMatch(JSON.stringify(driftDetail), /UNBOUNDED_EXCEPTION_SECRET_TEXT/);
+  const realVerifyDetail = await readDetail(repo, 'slice:handoff-tail/verify_fail/1');
+  assert.equal(realVerifyDetail.join_verify.reason, 'VERIFY_NONZERO_EXIT');
+  assert.equal(realVerifyDetail.join_verify.output_tail, 'BOUNDED_REAL_VERIFY_TAIL');
+  assert.doesNotMatch(JSON.stringify(realVerifyDetail), /UNBOUNDED_WRAPPER_ERROR/);
+
+  // 2. Real production delegate_open event (only workspace_hash) reconciles into raw/accounted counts & auditReplay
+  //    without granting AGY body/step authorization on its own.
+  const coordId = 'c0000000-0000-4000-8000-000000000099';
+  const coordPath = join(dir, `.gemini/antigravity/brain/${coordId}/.system_generated/logs/transcript.jsonl`);
+  const workspaceHash = createHash('sha256').update(repo).digest('hex');
+  const foreignHash = createHash('sha256').update(foreignRepo).digest('hex');
+  for (const cliLine of [
+    `python3 /opt/releases/v1/bbx-runtime/assembly/bbx_cli.py status ${foreignRepo}`,
+    `python3 -B /opt/releases/v1/bbx-runtime/assembly/bbx_cli.py status ../relative`,
+    `/usr/bin/python3.12 -Es -- /opt/releases/v1/bbx-runtime/assembly/"bbx_cli.py" status ${foreignRepo} run_1 slice_1`,
+  ]) {
+    save(coordPath, jsonl([
+      { type: 'USER_INPUT', created_at: ts, content: 'PRIVATE_CROSS_REPO_PROMPT' },
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'PRIVATE_STEP_1_PROSE',
+        tool_calls: [{ id: 'br1', name: 'call_mcp_tool', arguments: JSON.stringify({
+          ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_branch',
+          Arguments: JSON.stringify({ repo, branch: 'feat/ui', gate: 'true', goal: 'g' }) }) }] },
+      { type: 'GENERIC', created_at: ts, tool_call_id: 'br1', content: JSON.stringify({
+        ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1 }) },
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'PRIVATE_FOREIGN_STATUS_PROSE',
+        tool_calls: [{ id: 'st2', name: 'run_command', arguments: JSON.stringify({ CommandLine: cliLine }) }] },
+      { type: 'GENERIC', created_at: ts, tool_call_id: 'st2', content: 'FOREIGN_STATUS_OUTPUT' },
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 3, content: 'PRIVATE_FORGED_DELEGATE_PROSE',
+        tool_calls: [{ id: 'del3', name: 'call_mcp_tool', arguments: JSON.stringify({
+          ServerName: 'bbx-runtime_bbx', ToolName: 'bbx_delegate',
+          Arguments: JSON.stringify({ repo, branch: 'feat/ui', action: 'open' }) }) }] },
+      { type: 'GENERIC', created_at: ts, tool_call_id: 'del3', content: JSON.stringify({
+        ok: true, preflight_event_id: 'evt_del_open_1', instance_id: branch.instance_id }) },
+    ]));
+    save(journal, jsonl([
+      { event_id: 'evt_hook_br1', ts, component: 'runtime_hook', action: 'post_tool_bbx',
+        exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+        local_only: { repo, workspace: repo, conversation_id: coordId, transcript_path: coordPath, raw_diag: '' } },
+      { event_id: 'evt_del_open_1', ts, ts_minute: ts.slice(0, 16) + 'Z', repo_hash: 'repo_' + workspaceHash.slice(0, 12),
+        component: 'worktree_occ', action: 'delegate_open', exit_code: 0, duration_ms: 12,
+        is_anomaly: false, anomaly_type: 'NONE', local_only: { workspace_hash: workspaceHash } },
+      { event_id: 'evt_del_foreign', ts, ts_minute: ts.slice(0, 16) + 'Z', repo_hash: 'repo_' + foreignHash.slice(0, 12),
+        component: 'worktree_occ', action: 'delegate_open', exit_code: 0, duration_ms: 8,
+        is_anomaly: false, anomaly_type: 'NONE', local_only: { workspace_hash: foreignHash } },
+      agyResponse(repo, coordId, 1, ts, 20),
+      agyResponse(repo, coordId, 2, ts, 25),
+      agyResponse(repo, coordId, 3, ts, 15),
+    ]));
+    const replay = await readTraceReplay(repo);
+    assert.equal(auditReplay(replay).dual_bill_ok, true);
+    assert.equal(replay.snapshot.raw_counts.occ_ops, 1);
+    assert.equal(replay.snapshot.accounted_counts.occ_ops, 1);
+    assert.equal(replay.snapshot.raw_counts.ledger_events, 5);
+    assert.equal(replay.snapshot.accounted_counts.ledger_events, 5);
+    assert.ok(replay.snapshot.traces.flatMap(g => g.nodes).some(n => n.id === 'event:evt_del_open_1' && n.exec_kind === 'det'));
+    assert.ok(!replay.snapshot.traces.flatMap(g => g.nodes).some(n => n.id === 'event:evt_del_foreign'));
+    const detail = await readDetail(repo, `agy:${coordId}`);
+    // Whole-session prose is revoked (only step 1 verified tool summary allowed; step 2 foreign Python CLI & step 3 unhooked delegate withheld)
+    assert.deepEqual(detail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+    assert.doesNotMatch(JSON.stringify(detail),
+      /PRIVATE_CROSS_REPO_PROMPT|PRIVATE_STEP_1_PROSE|PRIVATE_FOREIGN_STATUS_PROSE|FOREIGN_STATUS_OUTPUT|PRIVATE_FORGED_DELEGATE_PROSE/);
+  }
 });

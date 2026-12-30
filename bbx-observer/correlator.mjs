@@ -302,10 +302,19 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     (!e.instance_id || e.instance_id === run.instance_id) && (!e.run_id || e.run_id === run.run_id) &&
     (!e.slice_id || e.slice_id === slice_id));
   const actual = linked.filter(metered);
-  const turnMetered = Boolean(turn && !nonStart(turn) && (startedIds.length > 0 || hasUsage(turn)));
-  const infer = !deterministic && !!(startedIds.length || actual.length || priorTurns.length || canRecover || turnMetered);
-  const subturns = new Map();
   const rejectedTurn = Boolean(turn && (rejected(turn) || rejected(metrics) || nonStart(turn)));
+  const priorAttemptSet = new Set(priorAttempts);
+  const terminalStartedIds = startedIds.filter(id => !priorAttemptSet.has(id));
+  const hasAttemptTracking = Boolean(Object.keys(states).length || startedIds.length || priorAttempts.length ||
+    (Array.isArray(prior) && prior.length > 0));
+  const arrayPriorExhausted = Array.isArray(prior) && prior.length > 0 && startedIds.length <= prior.length;
+  const turnMetered = Boolean(turn && !nonStart(turn) && (hasAttemptTracking
+    ? (!arrayPriorExhausted && terminalStartedIds.length > 0)
+    : hasUsage(turn)));
+  const terminalContext = terminalStartedIds.length > 0 ? Math.max(0, ...terminalStartedIds.map(context)) : nextContext;
+  const infer = !deterministic && !!(startedIds.length || actual.length || priorTurns.length || canRecover ||
+    (!rejectedTurn && turn && !nonStart(turn) && !hasAttemptTracking && (turn.turn_id || hasUsage(turn))) || turnMetered);
+  const subturns = new Map();
   const session = recover ? lease.thread_id : (!rejectedTurn && turn?.session_id) || round.session_id;
   const boundTicket = lease ?? (recovery?.origin === round ? recovery.ticket : null);
   const priorSession = session ?? (leaseThreadBinding(boundTicket, round) ? boundTicket.thread_id : null);
@@ -323,7 +332,7 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
       grant(priorSession, tid);
     }
     for (const e of actual) {
-      const n = e === terminal ? nextContext : context(e.correlation_id);
+      const n = e === terminal ? terminalContext : context(e.correlation_id);
       const auth = started(e);
       add(n, auth ? e.session_id : null, auth ? e.turn_id : null, e);
     }
@@ -337,18 +346,21 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
           (slot === 0 && (tiers.length > 1 || pendingTier))) {
         if (occupied?.turn_id && occupied.turn_id !== resolvedTurnId) grant(occupied.session_id, occupied.turn_id);
         add(slot, lease.thread_id, resolvedTurnId);
+        if (turnMetered && slot === terminalContext && !subturns.get(slot).event) {
+          subturns.get(slot).metrics = metrics;
+        }
       }
-    } else if (turn && (startedIds.length || actual.length || turnMetered) && !rejectedTurn &&
+    } else if (turn && (turnMetered || actual.length || (!hasAttemptTracking && !rejectedTurn && turn.turn_id)) && !rejectedTurn &&
         (!turn.turn_id || !priorIds.has(turn.turn_id))) {
-      const n = Math.max(last, nextContext);
-      if (!turn.turn_id || startedIds.some(id => context(id) === n) || actual.some(e => e.turn_id === turn.turn_id)) {
+      const n = turnMetered ? terminalContext : Math.max(last, nextContext);
+      if (!turn.turn_id || terminalStartedIds.some(id => context(id) === n) ||
+          (!hasAttemptTracking && n === 0) || actual.some(e => e.turn_id === turn.turn_id)) {
         add(n, session, turn.turn_id);
-        if (!subturns.get(n).event) subturns.get(n).metrics = metrics;
+        if (turnMetered && !subturns.get(n).event) subturns.get(n).metrics = metrics;
       }
     } else if (turn && rejectedTurn && turnMetered) {
-      const n = Math.max(last, nextContext);
-      add(n, null, null);
-      if (!subturns.get(n).event) subturns.get(n).metrics = metrics;
+      add(terminalContext, null, null);
+      if (!subturns.get(terminalContext).event) subturns.get(terminalContext).metrics = metrics;
     }
     for (const part of subturns.values()) grant(part.session_id, part.turn_id);
     for (const event of linked) used.add(event);
@@ -592,7 +604,7 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
   const leasesById = indexOccLeases(runs, instances);
   for (const f of all) {
     const p = f.payload;
-    if (f.kind === 'ledger_turn' || f.kind === 'ledger_occ_op') {
+    if ((f.kind === 'ledger_turn' || f.kind === 'ledger_occ_op') && !p.workspace_hash) {
       const event = { ...p.metrics, ...p, ts: f.ts ?? p.ts };
       const ids = f.kind === 'ledger_turn' ? [event.event_id, event.preflight_event_id] : [event.event_id];
       for (const eventId of new Set(ids)) append(originals, eventId, eventId === event.event_id ?

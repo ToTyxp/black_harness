@@ -817,7 +817,7 @@ test('handoff uses the staged reverify identity and retains an unattributable fa
   assert.equal(stagedHandoff(pub, 's', rounds), undefined);
   assert.equal(stagedHandoff(pub, 's', item), rounds[1]);
   assert.deepEqual(stagedVerification({ publications: [pub] }, 's', rounds[1], item),
-    { ok: false, reason: 'API_PIN_DRIFT', output_tail: 'pin changed' });
+    { ok: false, reason: 'API_PIN_DRIFT' });
   assert.equal(stagedVerification({ publications: [pub] }, 's', rounds[0], item), null);
   const repo = '/repo';
   const facts = [
@@ -1005,7 +1005,7 @@ test('recast, rebase and re-stage after partial handoff keep old conflict on ret
   const rawRun = { run_id: 'batch', instance_id: 'i', base_sha: base, slices: { writer: writerItem, reader: readerItem }, partial_landed };
   assert.equal(stagedHandoff(partial_landed, 'reader', readerItem), r1);
   assert.deepEqual(stagedVerification(rawRun, 'reader', r1, readerItem),
-    { ok: false, reason: 'API_PIN_DRIFT', output_tail: 'src/writer.txt' });
+    { ok: false, reason: 'API_PIN_DRIFT' });
   assert.equal(stagedVerification(rawRun, 'reader', r2, readerItem), null);
   const replay = replayOf([instance(), fact('occ_run', 'batch', rawRun)], { instances: 1, runs: 1, slice_rounds: 3, started_attempts: 0 });
   const [g] = replay.snapshot.traces;
@@ -1222,4 +1222,73 @@ test('interrupted tier-retry reservation with cleared lease turn_id recovers thr
     })]);
     assert.equal(denied.grants.codex.size, 0);
   }
+});
+
+test('ledger-less auditReplay handles confirmed-start disconnect and unused context tail tickets', () => {
+  // 1. Confirmed-start disconnect without ledger (UNKNOWN -> ABORTED, turn lacks turn_id, lease retains live-turn)
+  const disconnectTicket = {
+    instance_id: 'i', run_id: 'disc-run', slice_id: 's', lease_id: 'lease-disc', generation: 1,
+    pool_instance_id: 'pool', thread_id: 'thread-disc', turn_id: 'live-turn', attempt_id: 'base',
+  };
+  const disconnectRow = {
+    round_id: 'r1', lease_id: 'lease-disc', generation: 1, dispatch_kind: 'worker', state: 'finished',
+    ok: false, attempt_state: 'consumed', budget: { attempt_id: 'base' },
+    attempt_states: { base: 'started' },
+    turn: {
+      ok: false, exit_code: 75, reason: 'pool_unavailable', started_attempt_ids: ['base'],
+      start_unknown: false, metrics: { started_attempt_ids: ['base'], input_tokens: 34, output_tokens: 7 },
+    },
+  };
+  const disconnectRollouts = [
+    fact('codex_session_meta', 'thread-disc', { session_id: 'thread-disc', cwd: repo, parent_thread_id: null }),
+    fact('codex_turn_span', 'thread-disc:live-turn', {
+      session_id: 'thread-disc', turn_id: 'live-turn', ambiguous: false, reasoning_tokens: 5, child_turns: [],
+    }),
+  ];
+  for (const [state, grantExpected, reasoningExpected] of [['UNKNOWN', true, 5], ['ABORTED', false, null]]) {
+    const occFacts = [instance(), run('disc-run', {
+      s: { generation: 1, lease: { ...disconnectTicket, state }, rounds: [disconnectRow] },
+    })];
+    const linked = correlateFacts({ repo, facts: [...occFacts, ...disconnectRollouts] });
+    const traces = reduceTraceGraphs(linked);
+    const replay = {
+      facts: occFacts, rollouts: disconnectRollouts, linked,
+      snapshot: {
+        traces,
+        raw_counts: { instances: 1, runs: 1, slice_rounds: 1, started_attempts: 1,
+          ledger_events: 0, ledger_turns: 0, agy_steps: 0, hooks: 0, occ_ops: 0 },
+        accounted_counts: { instances: 1, runs: 1, slice_rounds: 1, started_attempts: 1,
+          ledger_events: 0, ledger_turns: 0, agy_steps: 0, hooks: 0, occ_ops: 0 },
+        orphan_facts: linked.orphan_facts,
+      },
+    };
+    assert.equal(auditReplay(replay).dual_bill_ok, true);
+    assert.equal(traces[0].bill.llm.input_tokens, 34);
+    assert.equal(traces[0].bill.llm.output_tokens, 7);
+    assert.equal(traces[0].bill.llm.reasoning_tokens, reasoningExpected);
+    assert.equal(linked.grants.codex.get('thread-disc')?.allowedTurnIds.has('live-turn') ?? false, grantExpected);
+  }
+
+  // 2. Queued context read withdrawn with unused tail ticket without ledger never pollutes executed ctx0
+  const unusedTailTicket = {
+    instance_id: 'i', run_id: 'unused-ctx', slice_id: 's', lease_id: 'lease-ctx', generation: 1,
+    pool_instance_id: 'pool', thread_id: 'thread-ctx', turn_id: null, attempt_id: 'base',
+  };
+  const unusedTailRow = {
+    round_id: 'r1', lease_id: 'lease-ctx', generation: 1, dispatch_kind: 'worker', state: 'finished',
+    ok: false, attempt_state: 'consumed', budget: { attempt_id: 'base' }, context_rounds: 1,
+    attempt_states: { base: 'started' }, context_attempt_states: { 'base:ctx1': 'unused' },
+    prior_turn_ids: { base: 'ctx0' },
+    turn: {
+      ok: false, exit_code: 75, reason: 'pool_unavailable', started_attempt_ids: ['base'],
+      start_unknown: false, metrics: { started_attempt_ids: ['base'], input_tokens: 99, output_tokens: 11 },
+    },
+  };
+  const unusedReplay = replayOf([instance(), run('unused-ctx', {
+    s: { generation: 1, lease: { ...unusedTailTicket, state: 'ABORTED' }, rounds: [unusedTailRow] },
+  })], { instances: 1, runs: 1, slice_rounds: 1, started_attempts: 1 });
+  assert.equal(auditReplay(unusedReplay).dual_bill_ok, true);
+  assert.equal(unusedReplay.snapshot.traces[0].bill.llm.input_tokens, null);
+  assert.equal(unusedReplay.snapshot.traces[0].bill.llm.output_tokens, null);
+  assert.deepEqual(unusedReplay.linked.grants.codex.get('thread-ctx')?.allowedTurnIds, new Set(['ctx0']));
 });

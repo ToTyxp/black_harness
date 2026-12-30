@@ -242,8 +242,7 @@ function publicationFailure(pub, sid, item, postBases = []) {
   const first = pub.first_failure;
   if (diagnostic) {
     const row = handoffRound(pub, sid, item, postBases);
-    const verify = diagnostic.verify ?? { ok: false, reason: diagnostic.code,
-      output_tail: typeof diagnostic.error === 'string' ? diagnostic.error : '' };
+    const verify = diagnostic.verify ?? { ok: false, reason: diagnostic.code };
     return { failed: sid, handoff: true, attribution: diagnostic.failure_attribution ?? row?.failure_attribution,
       reason: identifier(diagnostic.code ?? verify.reason), members: [{ sid, row, verify }] };
   }

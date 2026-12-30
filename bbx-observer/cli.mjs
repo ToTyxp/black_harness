@@ -312,6 +312,34 @@ function nativeUsageAudit(replay) {
   };
 }
 
+function terminalTurnSlot(row) {
+  const turn = row?.turn, turnMetrics = turn?.metrics;
+  if (!turn || !turnMetrics) return null;
+  if (turn.turn_started === false || turnMetrics.turn_started === false ||
+      turn.start_unknown || turnMetrics.start_unknown) return null;
+  const states = { ...row.attempt_states, ...row.context_attempt_states };
+  const rawStarted = new Set([
+    ...(turnMetrics.started_attempt_ids ?? []),
+    ...(turn.started_attempt_ids ?? []),
+    ...(row.started_attempt_ids ?? []),
+    ...Object.keys(states).filter(id => states[id] === 'started'),
+  ]);
+  const startedIds = [...rawStarted].filter(id => states[id] !== 'unused');
+  const prior = row.prior_turn_ids ?? turn.prior_turn_ids ?? [];
+  const executed = id => !Object.hasOwn(states, id) || ['started', 'consumed'].includes(states[id]);
+  const priorAttempts = Array.isArray(prior) ? [] : Object.keys(prior).filter(id => executed(id) && Boolean(prior[id]));
+  const context = id => Number(/:ctx(\d+)$/.exec(id)?.[1] ?? 0);
+  if (Object.keys(states).length || startedIds.length || priorAttempts.length ||
+      (Array.isArray(prior) && prior.length > 0)) {
+    if (Array.isArray(prior) && prior.length > 0 && startedIds.length <= prior.length) return null;
+    const priorSet = new Set(priorAttempts);
+    const terminalIds = startedIds.filter(id => !priorSet.has(id));
+    if (!terminalIds.length) return null;
+    return Math.max(0, ...terminalIds.map(context));
+  }
+  return usage.slice(0, 4).some(k => count(turnMetrics[k]) > 0) ? 0 : null;
+}
+
 function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) {
   const raw = new Map(facts.map(f => [f.fact_id, f.payload]));
   const ignored = new Set(orphans.map(o => o.fact_id));
@@ -335,33 +363,28 @@ function auditMetering(facts, owners, workers, orphans, nativeUsage, nodesById) 
   }
   for (const [id, part] of workers) {
     const turn = part.row?.turn, turnMetrics = turn?.metrics;
-    const nonStart = turn?.turn_started === false || turnMetrics?.turn_started === false ||
-      Boolean(turn?.start_unknown || turnMetrics?.start_unknown);
-    if (!part.events?.length && turnMetrics && !nonStart &&
-        (part.startedIds?.length > 0 || usage.slice(0, 4).some(k => count(turnMetrics[k]) > 0))) {
+    const slot = terminalTurnSlot(part.row);
+    if (!part.events?.length && slot !== null) {
       const node = nodesById.get(id);
       check(part.infer && node?.exec_kind === 'llm' && Array.isArray(part.subturns) && part.subturns.length > 0,
         'MISSING_METERED_TURN');
-      const matchesTerminal = (p, i) => Boolean((turn?.turn_id && turn.turn_id === p.turn_id) ||
-        (!p.turn_id && i === part.subturns.length - 1));
-      check(part.subturns.some((p, i) => matchesTerminal(p, i) &&
+      const matchesSlot = p => count(p.context_index) === slot;
+      check(part.subturns.some(p => matchesSlot(p) &&
         usage.slice(0, 3).every(k => (count(p.metrics?.[k]) ?? null) === (count(turnMetrics[k]) ?? null))),
       'MISSING_METERED_TURN');
-      const rows = part.subturns.map((p, i) => nativeUsage({
+      const rows = part.subturns.map(p => nativeUsage({
         ...(p.metrics ?? {}),
-        reasoning_tokens: matchesTerminal(p, i) ? turnMetrics.reasoning_tokens ?? null : p.metrics?.reasoning_tokens ?? null,
+        reasoning_tokens: matchesSlot(p) ? turnMetrics.reasoning_tokens ?? null : p.metrics?.reasoning_tokens ?? null,
       }, p));
       checkTotals(node.llm_metrics, rows, usage);
     }
     if (!part.infer || !part.events?.length) continue;
     const node = owners.get(part.events[0].fact_id);
     check(node?.id === id, 'MISSING_METERED_TURN');
-    const rows = part.subturns.map((p, i) => {
+    const rows = part.subturns.map(p => {
       if (!p.event) {
-        const turn = part.row.turn;
-        const matchesTurn = Boolean(turn && ((turn.turn_id && turn.turn_id === p.turn_id) ||
-          (!p.turn_id && i === part.subturns.length - 1 && turn.metrics)));
-        const original = matchesTurn ? turn.metrics : null;
+        const matchesTurn = slot !== null && count(p.context_index) === slot;
+        const original = matchesTurn ? turnMetrics : null;
         return nativeUsage({ ...p.metrics, reasoning_tokens: original?.reasoning_tokens ?? null }, p);
       }
       const source = raw.get(p.event.fact_id);
@@ -442,12 +465,13 @@ export function auditReplay(replay) {
       checkTotals(metrics, sources, usage);
       if (metrics.provider === 'codex' && sources.length) {
         const part = workers.get(node.id);
+        const termSlot = part ? terminalTurnSlot(part.row) : null;
         const expected = sources.map((source, i) => {
           const identity = part?.subturns[i] ?? source;
           const raw = ledger.get(source.fact_id);
           const turn = part?.row.turn;
-          const matchesTurn = Boolean(turn && ((turn.turn_id && turn.turn_id === identity.turn_id) ||
-            (!identity.turn_id && part && i === part.subturns.length - 1 && turn.metrics)));
+          const matchesTurn = Boolean(turn && ((termSlot !== null && count(identity.context_index) === termSlot) ||
+            (turn.turn_id && turn.turn_id === identity.turn_id)));
           const original = raw ? { ...raw.metrics, ...raw } : { ...source,
             reasoning_tokens: matchesTurn ? turn.metrics?.reasoning_tokens ?? null : null };
           return nativeUsage(original, identity);

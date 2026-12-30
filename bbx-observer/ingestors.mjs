@@ -21,8 +21,11 @@ function ledgerFact(event, source, ordinal) {
     (['codex_runner', 'codex_hook'].includes(component) ? 'codex' : runtime ? 'agy' : null);
   const failure = event.anomaly_type === 'HOOK_FAIL_CLOSED' || metrics.reason === 'HOOK_FAIL_CLOSED' ||
     diagnostic === 'HOOK_FAIL_CLOSED' || event.action === 'HOOK_FAIL_CLOSED';
-  const repo = local.repo || (failure ? null : local.workspace || null);
-  if (repo === null && !failure) return;
+  const workspaceHash = typeof local.workspace_hash === 'string' && /^[0-9a-f]{64}$/.test(local.workspace_hash)
+    ? local.workspace_hash : null;
+  const hashedDelegation = event.action.startsWith('delegate_') && workspaceHash !== null;
+  const repo = local.repo || (failure || hashedDelegation ? null : local.workspace || null);
+  if (repo === null && !failure && !hashedDelegation) return;
   check(repo === null || localPath(repo));
   const gate = event.action === 'review_gate_failed' || [metrics.reason, diagnostic, event.anomaly_type].includes('REVIEW_GATE_FAILED');
   const retry = event.action === 'turn_failed' && diagnostic === 'tier_retry';
@@ -49,6 +52,7 @@ function ledgerFact(event, source, ordinal) {
     payload.reason = diagnostic;
   }
   if (Array.isArray(event.started_attempt_ids)) payload.started_attempt_ids = event.started_attempt_ids;
+  if (workspaceHash) payload.workspace_hash = workspaceHash;
   if (event.turn_started != null) payload.turn_started = event.turn_started;
   if (event.start_unknown != null) payload.start_unknown = event.start_unknown;
   if (provider === 'agy' && component !== 'codex_hook') {
@@ -138,7 +142,7 @@ export async function ingestLedger(now = Date.now(), retentionDays = RETENTION_D
     for (const fact of day.facts) {
       if (fact.repo === null) {
         unassigned.push(fact);
-        rawCounts.unassigned_hooks++;
+        if (fact.kind === 'ledger_hook') rawCounts.unassigned_hooks++;
       } else {
         facts.push(fact);
         rawCounts.ledger_events++;

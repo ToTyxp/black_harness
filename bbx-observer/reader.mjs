@@ -1,11 +1,12 @@
 import { basename, join } from 'node:path';
 import { LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
   DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
-import { QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount, rate,
+import { CanonicalFact, QueryError, boolean, count, detailId, goalSummary, identifier, positiveCount, rate,
   signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
   projectObserverStatus } from './projection.mjs';
 import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, isOid, names, probePid,
-  decode, publishedHeads, read, readAncestors, readPool, resolveRepository, roots, workspaceRoots } from './vault.mjs';
+  decode, publishedHeads, read, readAncestors, readPool, resolveRepository, roots, systemPath,
+  workspaceRoots } from './vault.mjs';
 import { ingestLedger, ingestOcc } from './ingestors.mjs';
 import { correlateFacts } from './correlator.mjs';
 import { joinVerification, reduceTraceGraphs } from './reducer.mjs';
@@ -93,8 +94,10 @@ function conversationOwners(facts, paths, primary) {
     const owner = paths.has(repo) ? primary : repo;
     const local = owner === primary && p.target_known !== false;
     if (kind === 'ledger_turn' || kind === 'ledger_occ_op') {
-      for (const key of new Set([p.event_id, p.preflight_event_id])) {
-        if (identifier(key)) receipts.set(key, local && !receipts.has(key));
+      if (!(p.workspace_hash && local)) {
+        for (const key of new Set([p.event_id, p.preflight_event_id])) {
+          if (identifier(key)) receipts.set(key, local && !receipts.has(key));
+        }
       }
     }
     if (p.provider !== 'agy' || !detailId(p.conv_id)) continue;
@@ -263,10 +266,17 @@ async function build(repo, now, options = {}) {
     if (!['occ_instance', 'occ_merge'].includes(f.kind)) continue;
     for (const workspace of workspaces) paths.add(childPath(workspace, f.payload.target_ref));
   }
-  const local = ledger.facts.filter(f => paths.has(f.repo));
+  const pathHashes = new Set([...paths].flatMap(p => [hash(p), hash(systemPath(p))]));
+  const hashedDelegations = (ledger.unassigned ?? []).filter(f => f.kind === 'ledger_occ_op' &&
+    typeof f.payload.workspace_hash === 'string');
+  const hashedLocal = hashedDelegations.filter(f => pathHashes.has(f.payload.workspace_hash))
+    .map(f => CanonicalFact({ ...f, repo: checkout.primary, payload: { ...f.payload, workspace: checkout.primary } }));
+  const hashedForeign = hashedDelegations.filter(f => !pathHashes.has(f.payload.workspace_hash));
+  const local = [...ledger.facts.filter(f => paths.has(f.repo)), ...hashedLocal];
   const corrupt = { ...occ.corrupt, ...ledger.corrupt, agy: 0 };
   mark('occ');
-  const input = { repo: checkout.primary, checkoutPaths: [...paths], facts: [...occ.facts.map(liveFact), ...ledger.facts] };
+  const input = { repo: checkout.primary, checkoutPaths: [...paths],
+    facts: [...occ.facts.map(liveFact), ...ledger.facts, ...hashedLocal, ...hashedForeign] };
   occ.leases = occ.leases.map(lease => projectedLease(lease));
   const { facts: rollouts, files: rolloutFiles } = await indexCodexRolloutFiles(cache);
   mark('rollouts');
@@ -711,6 +721,65 @@ function detailReadPins(pins, { allowMultiVersion = false } = {}) {
   return Object.fromEntries([...versions].map(([path, list]) => [path, list.length === 1 ? list[0] : list]));
 }
 
+function inheritedAncestors(run, item, slice_id, part) {
+  const earlier = run.rounds.filter(p => p.slice_id === slice_id && p.round < part.round);
+  const chain = [], seen = new Set([part]), excluded = new Set();
+  const isReplay = p => Boolean(p?.row && (p.row.dispatch_kind === 'replay_tree' || p.row.replay_tree));
+  const isWorker = p => Boolean(p?.row && !isReplay(p) && (p.row.dispatch_kind === 'worker' ||
+    (!['reverify', 'edits', 'inline_edits'].includes(p.row.dispatch_kind) && !p.row.spec?.edits?.length)));
+  const isCandidate = p => isWorker(p) || isReplay(p);
+  const roundSession = p => p?.row?.turn?.session_id || p?.row?.session_id ||
+    p?.subturns?.find(s => s.session_id)?.session_id || null;
+  const pushAncestor = node => {
+    if (!node || seen.has(node)) return false;
+    seen.add(node);
+    chain.push({ part: node, excluded: new Set(excluded) });
+    return true;
+  };
+  const rebases = [...(Array.isArray(item?.rebases) ? item.rebases : []), item?.pending_f3_rebase]
+    .filter(r => r && typeof r === 'object');
+  let cursor = part;
+  while (cursor?.row) {
+    const row = cursor.row;
+    const before = earlier.filter(p => p.round < cursor.round);
+    for (const conflict of Array.isArray(row.rebase_conflicts) ? row.rebase_conflicts : []) {
+      if (typeof conflict?.path === 'string') excluded.add(conflict.path);
+    }
+    let next = null;
+    if (row.dispatch_kind === 'reverify') {
+      const pin = row.pinned_oid, base = row.base_sha, cid = row.candidate_round_id;
+      const source = before.findLast(p => isCandidate(p) && p.row?.fence_ok !== false &&
+        (!pin || p.row?.pinned_oid === pin) && (!base || !p.row?.base_sha || p.row.base_sha === base) &&
+        (!cid || !p.row?.candidate_round_id || p.row.candidate_round_id === cid));
+      const exporter = cid ? before.find(p => p.row?.round_id === cid && isCandidate(p) &&
+        (!pin || p.row?.pinned_oid === pin) && (!base || !p.row?.base_sha || p.row.base_sha === base)) : null;
+      next = source ?? exporter;
+      pushAncestor(next);
+      if (exporter && exporter !== next) pushAncestor(exporter);
+    } else if (typeof row.session_id === 'string' && row.session_id.length > 0) {
+      next = before.findLast(p => isWorker(p) && roundSession(p) === row.session_id);
+      pushAncestor(next);
+    } else if (isReplay(cursor) || row.conflict_tree ||
+        (Array.isArray(row.rebase_conflicts) && row.rebase_conflicts.length > 0)) {
+      const rb = rebases.findLast(r => (!row.base_sha || r.target_tip === row.base_sha) &&
+        (row.generation == null || r.generation == null || r.generation <= row.generation));
+      if (rb?.old_head_sha) {
+        const source = before.findLast(p => isCandidate(p) && p.row?.fence_ok !== false &&
+          p.row?.pinned_oid === rb.old_head_sha &&
+          (!rb.old_base_sha || !p.row?.base_sha || p.row.base_sha === rb.old_base_sha));
+        const cid = source?.row?.candidate_round_id;
+        const exporter = cid ? before.find(p => p.row?.round_id === cid && isCandidate(p)) : null;
+        next = source ?? exporter;
+        pushAncestor(next);
+        if (exporter && exporter !== next) pushAncestor(exporter);
+      }
+    }
+    if (!next || next.round >= cursor.round) break;
+    cursor = next;
+  }
+  return chain;
+}
+
 async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, requested) {
   const run = linked.runs.get(run_id);
   if (!run || run.corrupt || !Object.hasOwn(run.slices, slice_id)) throw invalid();
@@ -742,34 +811,22 @@ async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, re
   for (const { session_id, turn_id } of part?.subturns ?? []) {
     if (enqueue(session_id, turn_id)) currentTurns.push(`${session_id}:${turn_id}`);
   }
-  if (currentVersions.size > 0) {
-    const candidateRoundId = row?.candidate_round_id;
-    const candidatePin = row?.pinned_oid;
-    const priorParts = run.rounds.filter(p => p.slice_id === slice_id && p.round < round)
-      .sort((a, b) => {
-        const aExp = Number(Boolean(candidateRoundId && a.row?.round_id === candidateRoundId)) * 2 +
-          Number(Boolean(candidatePin && a.row?.pinned_oid === candidatePin));
-        const bExp = Number(Boolean(candidateRoundId && b.row?.round_id === candidateRoundId)) * 2 +
-          Number(Boolean(candidatePin && b.row?.pinned_oid === candidatePin));
-        return (bExp - aExp) || (b.round - a.round);
-      });
-    for (const priorPart of priorParts) {
+  if (currentVersions.size > 0 && part) {
+    for (const { part: priorPart, excluded } of inheritedAncestors(run, item, slice_id, part)) {
       const priorVersions = parseReadPins(priorPart.row?.dynamic_read_pins ?? {}, { allowMultiVersion: true, lenient: true });
       if (!priorVersions.size) continue;
-      const sharedKeys = [];
+      const allowedPaths = new Set();
       for (const [path, oids] of currentVersions) {
+        if (excluded.has(path)) continue;
         const priorOids = priorVersions.get(path);
-        if (!priorOids) continue;
-        for (const oid of oids) {
-          if (priorOids.includes(oid)) sharedKeys.push([path, `${path}\0${oid}`]);
-        }
+        if (priorOids?.some(oid => oids.includes(oid))) allowedPaths.add(path);
       }
-      if (!sharedKeys.length) continue;
+      if (!allowedPaths.size) continue;
       const turns = [];
       for (const { session_id, turn_id } of priorPart.subturns ?? []) {
         if (enqueue(session_id, turn_id)) turns.push(`${session_id}:${turn_id}`);
       }
-      if (turns.length) inheritedParts.push({ turns, sharedKeys });
+      if (turns.length) inheritedParts.push({ turns, allowedPaths });
     }
   }
   const readsByTurn = new Map();
@@ -787,38 +844,23 @@ async function sliceDetail({ linked, cache, rolloutFiles }, run_id, slice_id, re
       if (!['TRACE_UNAVAILABLE', 'ENOENT'].includes(error.code)) throw error;
     }
   }
-  const reads = [], seenRanges = new Set(), coveredVersionKeys = new Set();
+  const reads = [], seenRanges = new Set();
   const addRange = range => {
     const sig = `${range.path}\0${range.start_line}\0${range.end_line}`;
     if (seenRanges.has(sig)) return;
     seenRanges.add(sig);
     reads.push(range);
   };
-  for (const id of currentTurns) {
-    for (const range of readsByTurn.get(id) ?? []) {
-      const oids = currentVersions.get(range.path);
-      if (!oids) continue;
-      addRange(range);
-      coveredVersionKeys.add(`${range.path}\0${oids.at(-1)}`);
-    }
-  }
-  for (const { turns, sharedKeys } of inheritedParts) {
-    const missingPaths = new Set();
-    for (const [path, vKey] of sharedKeys) {
-      if (!coveredVersionKeys.has(vKey)) missingPaths.add(path);
-    }
-    if (!missingPaths.size) continue;
-    const matchedPaths = new Set();
+  for (const { turns, allowedPaths } of [...inheritedParts].reverse()) {
     for (const id of turns) {
       for (const range of readsByTurn.get(id) ?? []) {
-        if (missingPaths.has(range.path)) {
-          addRange(range);
-          matchedPaths.add(range.path);
-        }
+        if (allowedPaths.has(range.path)) addRange(range);
       }
     }
-    for (const [path, vKey] of sharedKeys) {
-      if (matchedPaths.has(path)) coveredVersionKeys.add(vKey);
+  }
+  for (const id of currentTurns) {
+    for (const range of readsByTurn.get(id) ?? []) {
+      if (currentVersions.has(range.path)) addRange(range);
     }
   }
   const detail = { run_id, slice_id, round, intent, summary, assumptions, deliverables, read_pins, dynamic_read_pins,
