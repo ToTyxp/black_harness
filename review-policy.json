@@ -13,6 +13,12 @@
       "max_function_cc": 30,
       "max_items": 5
     },
+    "gate_execution": {
+      "idle_timeout_sec": 300,
+      "wall_timeout_sec": 1200,
+      "queue_timeout_sec": 1800,
+      "max_host_slots": 1
+    },
     "full_suite_gate_commands": ["make check"],
     "forbid_redundant_tests_when_full_suite": true
   },
