@@ -325,9 +325,10 @@ def _release_policy(root: Path, *, use_target: bool) -> _TargetPolicy:
         return _target_policy(root)
     guard = load_guard_policy(root / GUARD_POLICY_PATH.name)
     model = load_model_policy(root / MODEL_POLICY_PATH.name)
-    load_review_policy(root / REVIEW_POLICY_PATH.name)
+    review = load_review_policy(root / REVIEW_POLICY_PATH.name)
     _, timeout = derive_mcp_timeouts(
         model.max_turn_sec, worker_turn_sec=model.max_worker_turn_sec, worker_context=model.worker_context,
+        gate_policy=review.preflight.gate_execution,
         catalog_sec=model.timeouts["model_catalog_sec"], detach_sec=model.timeouts["detach_sec"],
     )
     return _TargetPolicy(timeout, guard.host_confirmation.release_rule_files, True)
@@ -373,7 +374,7 @@ print(dumps_strict({**timeout, "has_worker_context": hasattr(model, "worker_cont
         raise ValueError("Invalid target worker context capability")
     timeout = data[key]
     if key == "turn_sec":
-        _, timeout = derive_mcp_timeouts(timeout, worker_context=None)
+        _, timeout = derive_mcp_timeouts(timeout, worker_context=None, gate_policy=None)
     if type(timeout) is not int or timeout <= 0:
         raise ValueError("Invalid target host timeout")
     return _TargetPolicy(timeout, str_tuple(data["release_rule_files"], "release_rule_files"),

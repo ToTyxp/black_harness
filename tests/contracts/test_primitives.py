@@ -10,7 +10,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from contracts.policies.review_policy import REVIEW_POLICY_PATH, load_review_policy
+from contracts.policies.review_policy import (
+    REVIEW_POLICY_PATH, GateExecutionPolicy, get_gate_execution_policy, load_review_policy,
+)
 from contracts.ports.runner_contract import AttemptIdentity, CodexRunnerPort, runner_authority_for
 from contracts.primitives.atomic_io import file_lock, rmtree_owned, try_lock_existing, write_bytes_atomic, write_json_atomic
 from contracts.primitives.json_strict import (
@@ -98,6 +100,31 @@ class OwnershipTests(unittest.TestCase):
             key = lead_binding_key(resolve_primary_worktree(alias), "one")
             self.assertEqual(key, sha256(f"{root.resolve()}\0one".encode()).hexdigest())
             self.assertNotEqual(key, lead_binding_key(root.resolve(), "two"))
+
+
+class GateExecutionPolicyTests(unittest.TestCase):
+    def test_gate_execution_defaults_and_schema(self):
+        self.assertEqual(get_gate_execution_policy(), GateExecutionPolicy(300, 1200, 1800, 1))
+        policy = loads_strict(REVIEW_POLICY_PATH.read_bytes())
+        preflight = policy["preflight"]
+        valid = preflight.pop("gate_execution")
+        path = Path(self.enterContext(TemporaryDirectory())) / "policy.json"
+        path.write_bytes(dumps_bytes_strict(policy))
+        with self.assertRaises(ValueError):
+            load_review_policy(path)
+        invalid = [None, dict(valid, extra=1), dict(valid, idle_timeout_sec=valid["wall_timeout_sec"] + 1)]
+        for key in valid:
+            invalid.append({k: v for k, v in valid.items() if k != key})
+            invalid.extend({**valid, key: value} for value in (True, 0, -1, 1.5, "2"))
+        for candidate in invalid:
+            with self.subTest(candidate=candidate):
+                preflight["gate_execution"] = candidate
+                path.write_bytes(dumps_bytes_strict(policy))
+                with self.assertRaisesRegex(ValueError, r"preflight\.gate_execution"):
+                    load_review_policy(path)
+        preflight["gate_execution"] = dict.fromkeys(valid, 7)
+        path.write_bytes(dumps_bytes_strict(policy))
+        self.assertEqual(load_review_policy(path).preflight.gate_execution, GateExecutionPolicy(7, 7, 7, 7))
 
 
 class HotspotTests(unittest.TestCase):

@@ -11,13 +11,45 @@ import tempfile
 from textwrap import dedent
 from time import monotonic, sleep
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from boxes.worktree_occ import _verify
+from boxes.worktree_occ import _gate_runtime, _verify
+from contracts.policies.review_policy import GateExecutionPolicy
+from contracts.ports.worktree_contract import VERIFY_TIMEOUT_SEC
 from tests.contracts._occ_test_base import OccTestBase
+from vocab import TURN_TIMEOUT_EXIT_CODE
 
 
 class OccVerifierExam(OccTestBase):
+    def test_gate_idle_and_wall_timeouts_preserve_log_evidence(self):
+        policy = GateExecutionPolicy(1, 2, 5, 1)
+        for command, diagnostic in (("echo base.txt; exec sleep 30", "Gate idle timeout after 1s without output"),
+                                    ("while :; do echo base.txt; sleep 0.1; done", "Gate wall timeout after 2s")):
+            with self.subTest(command=command):
+                result = _verify.verify_checkout(self.repo, command, gate_policy=policy, config_dir=self.root)
+                self.assertEqual((result.ok, result.exit_code, result.reason),
+                                 (False, TURN_TIMEOUT_EXIT_CODE, "VERIFY_TIMEOUT"), result)
+                self.assertIn(diagnostic, result.output_tail)
+                self.assertEqual(result.matched_repo_paths, ("base.txt",))
+                self.assertIsNone(_verify._gate_policy.get())
+                self.assertEqual(_verify._timeout_note.get(), "")
+
+    def test_gate_output_growth_resets_idle_deadline(self):
+        command = "for i in 1 2 3 4 5 6; do echo progress; sleep 0.25; done"
+        result = _verify.verify_checkout(self.repo, command, gate_policy=GateExecutionPolicy(1, 10, 5, 1),
+                                         config_dir=self.root)
+        self.assertTrue(result.ok, result)
+        self.assertGreater(result.exec_ms, 1000)
+        self.assertEqual(result.output_tail.count("progress"), 6)
+
+    def test_slice_wait_uses_fixed_timeout_without_inspecting_log(self):
+        process = Mock()
+        process.wait.side_effect = [7, subprocess.TimeoutExpired("slice", VERIFY_TIMEOUT_SEC)]
+        self.assertEqual(_gate_runtime.wait_process(process, None, None), (7, ""))
+        process.wait.assert_called_once_with(timeout=VERIFY_TIMEOUT_SEC)
+        self.assertEqual(_gate_runtime.wait_process(process, None, None), (TURN_TIMEOUT_EXIT_CODE, ""))
+        process.wait.assert_called_with(timeout=VERIFY_TIMEOUT_SEC)
+
     def test_verify_runs_committed_tree_in_writable_ephemeral_checkout(self):
         frozen = (
             'test -d .git && git diff --exit-code HEAD && test -f base.txt '

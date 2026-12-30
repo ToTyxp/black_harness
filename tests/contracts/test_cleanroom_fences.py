@@ -180,7 +180,7 @@ class CleanroomFenceTests(unittest.TestCase):
             "version = (0, 6 * 8)", "sys.exit(120 + 4)", "exit_code = 75",
             "TURN_TIMEOUT_EXIT_CODE = 125", "MIN_JJ_VERSION = (0, 49)",
             "policy = root / ('approval_' + 'policy.json')", "lock = '.policy.lock'",
-            "root / 'runs'", "root.joinpath('leases')", "state.subdir('slices')",
+            "root / 'runs'", "root.joinpath('leases')", "state.subdir('slices')", "root / 'gate-slots'",
             "state.subdir('jj', create=True)", "state.records('jj')", "state.iter_records_with_mtime('jj')",
             "state.subdir(name='jj')", "state.records(name='runs')", "state.iter_records_with_mtime(name='merges')",
             "open('.git/bbx/requests/one')", "JOBS_SUBDIR = 'jobs'",
@@ -207,6 +207,22 @@ class CleanroomFenceTests(unittest.TestCase):
         path.write_text("invalid (")
         issue, = check_hardcoding_ssot.scan_repository(root)
         self.assertIn("cannot scan source", issue.invariant)
+
+    def test_gate_execution_policy_fields(self):
+        file = "boxes/example/tool.py"
+        budgets = ("idle_timeout_sec", "wall_timeout_sec", "queue_timeout_sec", "max_host_slots")
+        for key in budgets:
+            with self.subTest(budget=key):
+                for source in (f"configure({key}=2 * 6)", f"{key.upper()} = 12"):
+                    issue, = check_hardcoding_ssot.findings(file, source)
+                    self.assertEqual(issue.invariant, f"hardcoded {key}")
+                clean = f"configure({key}=rules.gate_execution.{key})"
+                self.assertFalse(list(check_hardcoding_ssot.findings(file, clean)))
+        for key in (*budgets, "gate_execution"):
+            with self.subTest(field=key):
+                for source in (f"policy.get('{key}', None)", f"value = policy.{key} or defaults"):
+                    issue, = check_hardcoding_ssot.findings(file, source)
+                    self.assertEqual(issue.invariant, f"hardcoded policy default for {key}")
 
     def test_pool_and_denied_subpath_policy_fields(self):
         file = "boxes/example/tool.py"

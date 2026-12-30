@@ -46,7 +46,7 @@ from contracts.policies.review_policy import REVIEW_MODES, ReviewMode, load_revi
 from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
 from contracts.ports.worktree_contract import (
     CONSULT_ARCHIVE_DIR, DEFAULT_WAIT_TIMEOUT_SEC, VERIFY_TIMEOUT_SEC, BranchContract, BranchInstanceSnapshot,
-    BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, WorktreeOccPort,
+    BranchReviewRecord, BranchReviewSnapshot, MergedChildRecord, SliceSpec, VerifyResult, WorktreeOccPort,
 )
 from scripts.checks import check_mcp_schemas
 from vocab import BranchRef, CommitOid
@@ -320,6 +320,20 @@ class CliContractTests(unittest.TestCase):
         self.assertIsNone(arguments.arguments["agy_session_dir"])
         self.assertIsNone(SliceSpec("Implement", "pytest").agy_session_dir)
 
+    def test_gate_verification_contract(self):
+        verify = signature(WorktreeOccPort.verify_checkout)
+        policy = load_review_policy().preflight.gate_execution
+        self.assertIsNone(verify.parameters["gate_policy"].default)
+        verify.bind(None, Path("/repo"), "make check", gate_policy=policy)
+        with self.assertRaises(TypeError):
+            verify.bind(None, Path("/repo"), "make check", policy)
+        args = (True, 0, "make check", "", "", False)
+        self.assertEqual(VerifyResult(*args).queue_wait_ms, 0)
+        self.assertEqual(VerifyResult(*args, queue_wait_ms=25).queue_wait_ms, 25)
+        for invalid in (True, -1, 1.5, "1"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                VerifyResult(*args, queue_wait_ms=invalid)
+
     def test_review_modes_match_policy(self):
         modes = ("gate_only_skip", "incremental", "trunk_final")
         self.assertEqual(get_args(ReviewMode), modes)
@@ -416,9 +430,10 @@ class McpContractTests(unittest.TestCase):
     def test_timeout_derivation(self):
         self.assertEqual(derive_mcp_timeouts(), derive_mcp_timeouts(MAX_TURN_TIMEOUT_SEC))
         self.assertEqual((MCP_CALL_TIMEOUT_SEC, MCP_HOST_TIMEOUT_SEC), derive_mcp_timeouts())
-        self.assertEqual(derive_mcp_timeouts(600, 300, worker_context=None), (970, 1000))
-        self.assertEqual(derive_mcp_timeouts(600.01, worker_context=None), (971, 1001))
-        self.assertEqual(derive_mcp_timeouts(1, 2, worker_context=None), (73, 103))
+        self.assertEqual(derive_mcp_timeouts(600, 300, worker_context=None, gate_policy=None), (970, 1000))
+        self.assertEqual(derive_mcp_timeouts(600.01, worker_context=None, gate_policy=None), (971, 1001))
+        self.assertEqual(derive_mcp_timeouts(1, 2, worker_context=None, gate_policy=None), (73, 103))
+        self.assertEqual(derive_mcp_timeouts(600, worker_context=None), (3670, 3700))
         for turn, verify in ((True, 300), (0, 300), (float("inf"), 300), (600, False)):
             with self.assertRaises(ValueError):
                 derive_mcp_timeouts(turn, verify)
@@ -432,7 +447,9 @@ class McpContractTests(unittest.TestCase):
 
     def test_bridge_budget_fits_one_serial_round(self):
         # Review runs a gate and a model turn. Wait reserves time for merged-tree verification.
-        self.assertGreater(VERIFY_TIMEOUT_SEC, 0)
+        self.assertEqual(VERIFY_TIMEOUT_SEC, 300)
+        gate = load_review_policy().preflight.gate_execution
+        self.assertLess(MAX_TURN_TIMEOUT_SEC + gate.queue_timeout_sec + gate.wall_timeout_sec, MCP_CALL_TIMEOUT_SEC)
         self.assertEqual(DEFAULT_WAIT_TIMEOUT_SEC, 540)
         self.assertLess(MAX_TURN_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)
         self.assertLess(DEFAULT_WAIT_TIMEOUT_SEC + VERIFY_TIMEOUT_SEC, MCP_CALL_TIMEOUT_SEC)

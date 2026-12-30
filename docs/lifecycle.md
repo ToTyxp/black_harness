@@ -2,10 +2,10 @@
 
 ## 四层治理
 
-- **L1 创建归属**。创建者负责资源直至退役。[宿主目录](../contracts/primitives/runtime_env.py)统一解析配置、日志与缓存根，缓存依次取 `BBX_CACHE_DIR`、`XDG_CACHE_HOME`、`~/.cache`。[原语围栏](../scripts/checks/check_primitives_ssot.py)限定临时目录、进程和锁的创建方。
-- **L2 退役回收**。正常由持有者释放。异常按磁盘身份认领，失活不明则保留。时间仅判冷归档与暂存残留。
+- **L1 创建归属**。创建者负责至退役。[宿主目录](../contracts/primitives/runtime_env.py)统一解析配置、日志与缓存根，缓存依次取 `BBX_CACHE_DIR`、`XDG_CACHE_HOME`、`~/.cache`。[原语围栏](../scripts/checks/check_primitives_ssot.py)限定临时目录、进程和锁的创建方。
+- **L2 退役回收**。持有者正常释放，异常时按磁盘身份认领，失活不明则保留。时间仅判冷归档与暂存残留。
 - **L3 跨版本恢复**。按[回滚规范](rollback.md)验证稳定版接管作业、新版读回追加事实。
-- **L4 契约维护**。资源变更同步本表、准入与测试。`make check-fast` [核对缓存根与仓库子目录](../scripts/checks/check_lifecycle_coverage.py)，设计取舍归[决策账本](../.agents/notes/)，逃逸缺陷归[事故复盘](postmortem/)。
+- **L4 契约维护**。资源变更同步本表、准入与测试。`make check-fast` [核对缓存根与仓库子目录](../scripts/checks/check_lifecycle_coverage.py)。
 
 ## 四域资源归属
 
@@ -16,7 +16,7 @@
 | 仓库 · [状态](../boxes/worktree_occ/_state.py) | `.git/bbx/leases/` 开放索引、`.git/bbx/locks/runs/` 批次锁与 `.git/bbx/locks/slices/` 切片锁 | 租约与文件锁 | 结清撤索引，操作后释锁 | 忙锁保留，兼查旧锁 | 仅收失活索引与归属已清的空闲零字节锁 |
 | 宿主 · [CoW](../boxes/worktree_occ/_clones.py) 与[运行器](../boxes/codex_runner/runner.py) | `bbx-cow/bbx-cow-*`、`bbx-turn-tmp/turn-*` | 出生锁与池私有活跃集 | 未派发或确认停止后删除 | 未确认停止时隔离，后台收割仍占用 | 全量巡检复核身份后删除失活目录，停止凭据永久保留 |
 | 宿主 · [守卫](../boxes/security_guard/_git_policy.py) | `bbx-guard/bbx-merge-probe-*` | 合并探测进程 | 退出删除临时对象库 | 中断可残留 | GC 仅收超过一小时的冷残留 |
-| 宿主 · [验测](../boxes/worktree_occ/_verify.py) | `<cache_dir>/bbx-verify/` 工具链缓存 | 验测进程共享 | 跨次复用 | 不可写时用本次临时缓存 | 临时缓存随验测释放，共享缓存不随批次删除 |
+| 宿主 · [验测](../boxes/worktree_occ/_verify.py) | `<cache_dir>/bbx-verify/` 工具链缓存、`<config_dir>/gate-slots/slot-*.lock` 分支门禁槽 | 进程共享缓存，门禁独占槽锁 | 门禁结束释锁 | 进程退出释锁，缓存不可写时用临时缓存 | 临时缓存随验测释放，共享缓存与锁文件跨批复用 |
 | 宿主 · [热池](../boxes/codex_runner/daemon.py) | 池、线程、应用进程与配置根下的观测和诊断文件 | 池锁、`<config_dir>/app-hold.lock`、池实例和回合绑定 | 排空并收割进程组 | 孤儿进程持锁时保留沙箱 | `<config_dir>/pool-observer.json` 仅供观测，`<config_dir>/app-server.stderr.log` 与 `<config_dir>/pool-daemon.stderr.log` 限幅滚动 |
 | 宿主 · [运行器](../boxes/codex_runner/runner.py) | 配置根下的 `turn-starts/*.json` 与 `codex-home/logs_2.sqlite*` | 离线 GC 依次非阻塞持有 `<config_dir>/.pool-launch.lock`、`<config_dir>/pool.lock`、`<config_dir>/app-hold.lock` | 仅收同名 `turn-stops/*.json` 证明停止且七项身份一致的启动记录 | 锁忙或身份不明时保留 | 主库、`-wal` 与 `-shm` 合计达到 128 MiB 时冷轮转，下次起池重建。永久保留 `<config_dir>/codex-home/sessions/`、`state_5.sqlite*` 与 `thread_history_1.sqlite*` |
 | 宿主 · [只读咨询](../assembly/bbx_cli.py) | 缓存根下 `bbx-consults/consult_<UTC日期>_<随机串>.md` 与 `.md.partial` | 原子改名发布，以文件修改时间判冷 | 成功保留全文，失败保留已抢救正文 | 跳过在途临时文件、符号链接与热文件 | 全量 GC 仅收至少 14 天未改的归档常规文件，预览不建目录或锁 |
@@ -44,10 +44,10 @@
 
 ## 有状态资源准入
 
-1. 指定唯一创建方、域、受管根与命名规则，核对围栏。
-2. 定义唯一身份、发布点与锁序，验证创建中不被回收。
-3. 明确释放时机、责任方与幂等重入行为。
+1. 明确唯一创建方、域、受管根与命名规则，核对围栏。
+2. 定义唯一身份、发布点与锁序，验证创建期间不回收。
+3. 明确释放时机、责任方与重入幂等性。
 4. 模拟断连、退出与部分落盘，验证隔离、恢复与解封。
 5. 验证枚举完整、干跑无创建、执行复核身份，列明永久项。
-6. 分类磁盘状态，验证各稳定版双向读写与回放。
-7. 更新归属表、契约与测试，运行静态门禁和入口冒烟。
+6. 按磁盘状态验证各稳定版双向读写与回放。
+7. 同步归属表、契约与测试，跑静态门禁和入口冒烟。
