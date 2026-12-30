@@ -224,6 +224,22 @@ class State:
         for run_id in self.effective_keys(RUN_LOCKS_SUBDIR):
             yield self._run_snapshot(run_id)
 
+    def runs_by_target(self):
+        """Enumerate hot and archived runs once inside an already-held lock window."""
+        hot = {path.stem: path for path in scan(self.subdir(RUN_LOCKS_SUBDIR), "*.json")}
+        cold = {path.stem: path for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json")}
+        all_runs, hot_runs = {}, {}
+        for run_id in sorted(hot | cold):
+            if run_id in hot and (snapshot := _read_run_with_mtime(hot[run_id], run_id, required=False)) is not None:
+                run = snapshot[1]
+                hot_runs.setdefault(run["target_ref"], {})[run_id] = run
+            elif run_id in cold:
+                run = _read_run_with_mtime(cold[run_id], run_id, required=True)[1]
+            else:
+                continue
+            all_runs.setdefault(run["target_ref"], {})[run_id] = run
+        return all_runs, hot_runs
+
     def recent_runs(self, limit):
         hot = {path.stem: path for path in scan(self.subdir(RUN_LOCKS_SUBDIR), "*.json")}
         cold = [path for path in scan(self.archive(RUN_LOCKS_SUBDIR), "*.json") if path.stem not in hot]

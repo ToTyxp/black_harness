@@ -201,8 +201,9 @@ def host_exited(pid):
         return False
 
 
-def open_for(state, target):
-    return tuple(row for run in state.hot_runs() if run["target_ref"] == target for row in open_in_run(run))
+def open_for(state, target, *, runs=None):
+    source = state.hot_runs() if runs is None else runs
+    return tuple(row for run in source if run["target_ref"] == target for row in open_in_run(run))
 
 
 def locate_lease(state, lease_id, target=None):
@@ -325,8 +326,8 @@ def occupied_scopes(state, target, exclude=()) -> list[Scope]:
     return occupied
 
 
-def require_clear(state, target, phase):
-    if open_for(state, target) or _records.active_scopes(state, target):
+def require_clear(state, target, phase, *, runs=None):
+    if open_for(state, target, runs=runs) or _records.active_scopes(state, target):
         raise BbxError(phase, "OPEN_LEASES", target)
 
 

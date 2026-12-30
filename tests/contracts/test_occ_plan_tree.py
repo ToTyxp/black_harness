@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _snapshots, _git, _lease_state, _merge, _records
+from boxes.worktree_occ import WorktreeOccEngine, _snapshots, _git, _lease_state, _merge, _records, _state
 from boxes.worktree_occ._state import file_lock, write_json
 from contracts.ports.worktree_contract import DELEGATION_WORKTREES_DIR, POLICY_LOCK_FILE, BranchContract, WorktreeOccPort
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths
@@ -1374,3 +1374,48 @@ class DelegationExam(OccTestBase):
         with self.engine.open_branch_review(self.repo, "plan") as review:
             row, = review.merged_children
             self.assertEqual(row.verified_sha, tip)
+
+    def test_merge_branch_enumerates_runs_once_per_lock_window_and_rechecks_after_gate(self):
+        child = self.delegate(deputy="alpha", allow=("src/a",))["child_branch"]
+        self.delegate(deputy="beta", allow=("src/b",))
+        self.delegate(deputy="gamma", allow=("src/c",))
+        # Seed hot runs on unrelated branches and one archived run.
+        state = self.repo_state
+        hot_dir = state.subdir("runs", create=True)
+        cold_dir = state.archive("runs", create=True)
+        for idx in range(4):
+            write_json(hot_dir / f"idle{idx}.json", {
+                "run_id": f"idle{idx}", "target_ref": f"refs/heads/feat/other-{idx}",
+                "instance_id": f"inst_{idx}", "planned_slices": [], "slices": {},
+                "landed": None, "partial_landed": None,
+            })
+        write_json(cold_dir / "cold0.json", {
+            "run_id": "cold0", "target_ref": "refs/heads/feat/archived",
+            "instance_id": "inst_cold", "planned_slices": [], "slices": {},
+            "landed": None, "partial_landed": None,
+        })
+        tip = self.change(child, "src/a")
+        run_reads = []
+        real_read = _state._read_run_with_mtime
+
+        def count_run_read(path, run_id, *, required=True):
+            run_reads.append(run_id)
+            return real_read(path, run_id, required=required)
+
+        with patch.object(_state, "_read_run_with_mtime", side_effect=count_run_read):
+            self.engine.merge_branch(self.repo, child, tip)
+        # 5 distinct run files read once before the unlocked gate and once after (10 total, not 5 * 5+ reads).
+        self.assertEqual(len(run_reads), 10)
+        self.assertEqual(set(run_reads), {"idle0", "idle1", "idle2", "idle3", "cold0"})
+
+        # A lease opened while the gate runs unlocked is still caught by the post-gate fresh scan.
+        second = self.delegate(deputy="delta", allow=("src/d",))["child_branch"]
+        second_tip = self.change(second, "src/d")
+
+        def open_parent_lease_during_gate(*_):
+            self.submit_worker("plan", "side")
+            return 0
+
+        with self.verifier(side_effect=open_parent_lease_during_gate), self.assertRaises(BbxError) as blocked:
+            self.engine.merge_branch(self.repo, second, second_tip)
+        self.assertEqual(blocked.exception.code, "OPEN_LEASES")

@@ -853,6 +853,42 @@ class OccBranchReviewRefreshExam(OccTestBase):
                     self.fail("Expected GIT_FAILED on rev-parse execution error")
             self.assertEqual(failure.exception.code, "GIT_FAILED")
 
+    def test_open_branch_review_memoizes_commit_queries_within_single_snapshot_only(self):
+        engine, child, _ = self._reviewed_branch()
+        (self.repo / "upstream.txt").write_text("main change\n", encoding="utf-8")
+        commit_paths(self.repo, "Advance main", "upstream.txt")
+        command(child, "merge", "--no-edit", "main")
+
+        merge_base_pairs = []
+        real_umb = _review._unique_merge_base
+
+        def record_umb(repo, base, head):
+            merge_base_pairs.append(tuple(sorted((base, head))))
+            return real_umb(repo, base, head)
+
+        with (patch.object(_review, "_unique_merge_base", side_effect=record_umb),
+              engine.open_branch_review(self.repo, "delivery") as first_sync):
+            self.assertTrue(first_sync.zero_overlap_sync_proven)
+            self.assertEqual(len(merge_base_pairs), len(set(merge_base_pairs)))
+            first_pairs = list(merge_base_pairs)
+            engine.commit_branch_review(
+                self.repo, first_sync, {"verdict": "PASS", "intent_aligned": True},
+                gate_only_refresh=True, review_mode="gate_only_skip",
+                prior_reviewed_sha=first_sync.prior_reviewed_sha,
+            )
+
+        # Advancing and syncing main again starts a fresh checkout with zero cross-call memoization.
+        (self.repo / "upstream2.txt").write_text("second main change\n", encoding="utf-8")
+        commit_paths(self.repo, "Advance main again", "upstream2.txt")
+        command(child, "merge", "--no-edit", "main")
+        merge_base_pairs.clear()
+        with (patch.object(_review, "_unique_merge_base", side_effect=record_umb),
+              engine.open_branch_review(self.repo, "delivery") as second_sync):
+            self.assertTrue(second_sync.zero_overlap_sync_proven)
+            self.assertEqual(len(merge_base_pairs), len(set(merge_base_pairs)))
+            self.assertNotEqual(second_sync.main_base_sha, first_sync.main_base_sha)
+            self.assertTrue(merge_base_pairs and merge_base_pairs != first_pairs)
+
 
 if __name__ == "__main__":
     unittest.main()
