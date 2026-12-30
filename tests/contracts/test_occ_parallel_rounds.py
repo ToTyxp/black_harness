@@ -145,6 +145,36 @@ class OccParallelRoundsExam(OccTestBase):
                 self.assertEqual(outcome.failed_result["reason"], "VERIFY_NONZERO_EXIT")
                 self.assertEqual(outcome.attribution["failure_class"], executed_class)
 
+    def test_dirty_child_retries_landing_without_dispatch(self):
+        calls = []
+
+        def worker(request):
+            calls.append(json.loads(request.prompt)["base_sha"])
+            return complete(request)
+
+        engine = WorktreeOccEngine(worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract())
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        dirty = child / "untracked.txt"
+        dirty.write_text("local change\n", encoding="utf-8")
+        self.init(engine, "ready", run_id="dirty")
+        staged = self.run_and_stage(engine, "ready", run_id="dirty")
+        with self.assertRaises(BbxError) as failed:
+            engine.land_batch(self.repo, "dirty", handoff=True)
+        self.assertEqual(failed.exception.code, "DIRTY_WORKTREE")
+        self.assertEqual(str(failed.exception), str(child))
+        self.assertEqual(_git.head(child), self.base)
+        dirty.unlink()
+        result = engine.land_batch(self.repo, "dirty", handoff=True)
+        self.assertEqual(result["slice_heads"]["ready"], staged["staged_oid"])
+        self.assertEqual(_git.head(child), result["landed_oid"])
+        self.assertEqual(calls, [self.base])
+
+
+class GroupBisectUnitExam(unittest.TestCase):
+    repo = Path("repo")
+    base = "base"
+
     def test_group_mixed_failure_preserves_first_command_without_attribution(self):
         candidate = _group_bisect.GroupCandidate("one", "lease", "joined", "ref", "a", {}, "joined", True)
         failed = VerifyResult(False, 1, "a", "command failed", "VERIFY_NONZERO_EXIT", False)
@@ -304,59 +334,24 @@ class OccParallelRoundsExam(OccTestBase):
         self.assertIsNone(outcome.attribution)
         self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(setup))
 
-    def test_group_probe_setup_failure_cannot_establish_interaction(self):
+    def test_group_probe_failure_preserves_joined_failure_without_establishing_interaction(self):
         first = _group_bisect.GroupCandidate("one", "l1", "first", "r1", "a", {}, "first", True)
         second = _group_bisect.GroupCandidate("two", "l2", "solo", "r2", "b", {}, "joined", True)
         passed = VerifyResult(True, 0, "a", "", "", False)
         failed = VerifyResult(False, 1, "b", "joined failure", "VERIFY_NONZERO_EXIT", False)
-        setup = VerifyResult(False, 1, "b", "probe checkout", "VERIFY_SETUP_FAILED", False, setup_ms=23)
-        checks = [{"a": passed, "b": failed}, {"a": passed}, {"b": setup}]
-        with patch.object(_verify, "verify_many", side_effect=checks), patch.object(_landing, "_replay", return_value="solo"):
-            outcome = _group_bisect.evaluate_group(self.repo, self.base, self.base, [], set(), [first, second])
-        self.assertEqual(outcome.healthy, (first,))
-        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
-        self.assertEqual(outcome.attribution["failure_class"], "inconclusive_attribution")
-        self.assertEqual(outcome.attribution["probe_failure"]["verify"], _group_bisect.verify_dict(setup))
-
-    def test_group_probe_postcheck_failure_preserves_joined_failure(self):
-        first = _group_bisect.GroupCandidate("one", "l1", "first", "r1", "a", {}, "first", True)
-        second = _group_bisect.GroupCandidate("two", "l2", "solo", "r2", "b", {}, "joined", True)
-        passed = VerifyResult(True, 0, "a", "", "", False)
-        failed = VerifyResult(False, 1, "b", "joined failure", "VERIFY_NONZERO_EXIT", False)
-        postcheck = VerifyResult(False, 0, "b", "probe evidence", "VERIFY_POSTCHECK_FAILED", False)
-        checks = [{"a": passed, "b": failed}, {"a": passed}, {"b": postcheck}]
-        with (patch.object(_verify, "verify_many", side_effect=checks),
-              patch.object(_landing, "_replay", return_value="solo")):
-            outcome = _group_bisect.evaluate_group(self.repo, self.base, self.base, [], set(), [first, second])
-        self.assertEqual(outcome.healthy, (first,))
-        self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
-        self.assertEqual(outcome.attribution["failure_class"], "inconclusive_attribution")
-        self.assertEqual(outcome.attribution["probe_failure"]["verify"], _group_bisect.verify_dict(postcheck))
-
-    def test_dirty_child_retries_landing_without_dispatch(self):
-        calls = []
-
-        def worker(request):
-            calls.append(json.loads(request.prompt)["base_sha"])
-            return complete(request)
-
-        engine = WorktreeOccEngine(worker)
-        engine.branch_configure(self.repo, "delivery", BranchContract())
-        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
-        dirty = child / "untracked.txt"
-        dirty.write_text("local change\n", encoding="utf-8")
-        self.init(engine, "ready", run_id="dirty")
-        staged = self.run_and_stage(engine, "ready", run_id="dirty")
-        with self.assertRaises(BbxError) as failed:
-            engine.land_batch(self.repo, "dirty", handoff=True)
-        self.assertEqual(failed.exception.code, "DIRTY_WORKTREE")
-        self.assertEqual(str(failed.exception), str(child))
-        self.assertEqual(_git.head(child), self.base)
-        dirty.unlink()
-        result = engine.land_batch(self.repo, "dirty", handoff=True)
-        self.assertEqual(result["slice_heads"]["ready"], staged["staged_oid"])
-        self.assertEqual(_git.head(child), result["landed_oid"])
-        self.assertEqual(calls, [self.base])
+        for probe in (
+            VerifyResult(False, 1, "b", "probe checkout", "VERIFY_SETUP_FAILED", False, setup_ms=23),
+            VerifyResult(False, 0, "b", "probe evidence", "VERIFY_POSTCHECK_FAILED", False),
+        ):
+            with self.subTest(reason=probe.reason):
+                checks = [{"a": passed, "b": failed}, {"a": passed}, {"b": probe}]
+                with (patch.object(_verify, "verify_many", side_effect=checks),
+                      patch.object(_landing, "_replay", return_value="solo")):
+                    outcome = _group_bisect.evaluate_group(self.repo, self.base, self.base, [], set(), [first, second])
+                self.assertEqual(outcome.healthy, (first,))
+                self.assertEqual(outcome.failed_result, _group_bisect.verify_dict(failed))
+                self.assertEqual(outcome.attribution["failure_class"], "inconclusive_attribution")
+                self.assertEqual(outcome.attribution["probe_failure"]["verify"], _group_bisect.verify_dict(probe))
 
 
 if __name__ == "__main__":
