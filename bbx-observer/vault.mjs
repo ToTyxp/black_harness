@@ -664,6 +664,101 @@ function lstatInfoWithMemo(target, memo) {
   return pending;
 }
 
+function readlinkWithMemo(target, memo) {
+  const key = 'l:' + target;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = readlink(target).then(
+      link => ({ ok: true, target: link }),
+      () => ({ ok: false }),
+    );
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
+export function resolvePhysicalPath(rawTarget, memo = new Map(), maxLinks = 40) {
+  if (typeof rawTarget !== 'string' || !rawTarget.startsWith('/') || /[\x00-\x1f\x7f]/.test(rawTarget)) {
+    return Promise.resolve({ ok: false, unverified: true });
+  }
+  const key = 'p:' + rawTarget;
+  let pending = memo.get(key);
+  if (!pending) {
+    pending = (async () => {
+      const queue = rawTarget.split('/').filter(part => part.length > 0 && part !== '.')
+        .map(part => ({ part, fromLink: false }));
+      let current = '/', existingAnc = '/', links = 0, missingDepth = 0;
+      const callerDotDotHops = [];
+      const allDotDotAncs = [];
+      while (queue.length > 0) {
+        const { part, fromLink } = queue.shift();
+        if (part === '..') {
+          const prev = current;
+          const prevAnc = existingAnc;
+          current = dirname(current);
+          if (missingDepth > 0) missingDepth--;
+          else existingAnc = current;
+          allDotDotAncs.push(prevAnc, existingAnc);
+          if (!fromLink) {
+            callerDotDotHops.push({ path: prev, anc: prevAnc }, { path: current, anc: existingAnc });
+          }
+          continue;
+        }
+        const candidate = current === '/' ? '/' + part : current + '/' + part;
+        if (missingDepth > 0) {
+          missingDepth++;
+          current = candidate;
+          continue;
+        }
+        const st = await lstatInfoWithMemo(candidate, memo);
+        if (!st.ok) {
+          if (st.missing) {
+            missingDepth = 1;
+            current = candidate;
+            continue;
+          }
+          return { ok: false, unverified: true };
+        }
+        if (st.info.isSymbolicLink()) {
+          links++;
+          if (links > maxLinks) return { ok: false, unverified: true };
+          const linkRes = await readlinkWithMemo(candidate, memo);
+          if (!linkRes.ok || typeof linkRes.target !== 'string' || !linkRes.target ||
+              /[\x00-\x1f\x7f]/.test(linkRes.target)) {
+            return { ok: false, unverified: true };
+          }
+          const linkParts = linkRes.target.split('/').filter(p => p.length > 0 && p !== '.')
+            .map(p => ({ part: p, fromLink: true }));
+          if (linkRes.target.startsWith('/')) {
+            current = '/';
+            existingAnc = '/';
+            missingDepth = 0;
+          }
+          queue.unshift(...linkParts);
+          continue;
+        }
+        if (queue.length > 0 && !st.info.isDirectory()) {
+          return { ok: false, unverified: true };
+        }
+        current = candidate;
+        existingAnc = candidate;
+      }
+      return {
+        ok: true,
+        physicalPath: current,
+        existingAnc,
+        lexicalPath: resolve(rawTarget),
+        missing: missingDepth > 0,
+        callerDotDotHops,
+        allDotDotAncs,
+        hadSymlink: links > 0,
+      };
+    })();
+    memo.set(key, pending);
+  }
+  return pending;
+}
+
 async function lstatExistsWithMemo(target, memo) {
   const res = await lstatInfoWithMemo(target, memo);
   return res.ok || !res.missing;
@@ -821,47 +916,49 @@ export async function compileHostPathChecker({
     if (enclosing === '__UNVERIFIED_GIT__') return false;
     return expectedCommonKeys.has(norm(enclosing));
   };
+  const checkResolvedPath = async (resolvedTarget, existingAnc) => {
+    if (matchesExact(resolvedTarget)) return true;
+    if (matchesSet(resolvedTarget, otherRootKeys)) return true;
+    if (matchesSet(resolvedTarget, brainRootKeys)) return validEnclosingGit(existingAnc);
+    if (matchesSet(resolvedTarget, repoRootKeys)) return validEnclosingGit(existingAnc);
+    return false;
+  };
   return async target => {
     if (!hasAnyKeys || typeof target !== 'string' ||
-        target.includes('\0') || !target.startsWith('/') || resolve(target) !== target) {
+        /[\x00-\x1f\x7f]/.test(target) || !target.startsWith('/')) {
       return false;
     }
-    if (!matchesAnyLexical(target)) return false;
-    let anc = target;
-    for (;;) {
-      const resolved = await realpathWithMemo(anc, memo);
-      if (resolved.ok) {
-        const suffix = target.slice(anc.length);
-        const resolvedTarget = suffix ? join(resolved.path, suffix) : resolved.path;
-        if (matchesExact(resolvedTarget)) return true;
-        if (matchesSet(resolvedTarget, otherRootKeys)) return true;
-        if (matchesSet(resolvedTarget, brainRootKeys)) return validEnclosingGit(resolved.path);
-        if (matchesSet(resolvedTarget, repoRootKeys)) return validEnclosingGit(resolved.path);
-        return false;
-      }
-      if (!resolved.missing || await lstatExistsWithMemo(anc, memo)) return false;
-      const parent = dirname(anc);
-      if (parent === anc) return false;
-      anc = parent;
+    const walked = await resolvePhysicalPath(target, memo);
+    if (!walked.ok) return false;
+    if (!(await checkResolvedPath(walked.physicalPath, walked.existingAnc))) return false;
+    if (!matchesAnyLexical(walked.lexicalPath) && !matchesAnyLexical(target)) return false;
+    for (const hop of walked.callerDotDotHops) {
+      if (!(await checkResolvedPath(hop.path, hop.anc))) return false;
     }
+    for (const anc of walked.allDotDotAncs) {
+      if (!(await validEnclosingGit(anc))) return false;
+    }
+    return true;
   };
 }
 
 export async function directoryHasEscapingSymlink(dirPath, ownsTarget, memo = new Map()) {
-  const resolved = await realpathWithMemo(dirPath, memo);
-  if (!resolved.ok) return !resolved.missing;
-  const info = await lstatInfoWithMemo(resolved.path, memo);
+  const walked = await resolvePhysicalPath(dirPath, memo);
+  if (!walked.ok) return true;
+  if (walked.missing) return false;
+  const resolvedPath = walked.physicalPath;
+  const info = await lstatInfoWithMemo(resolvedPath, memo);
   if (!info.ok || !info.info.isDirectory()) return false;
   let entries;
   try {
-    entries = await readdir(resolved.path);
+    entries = await readdir(resolvedPath);
   } catch (error) {
     return !['ENOENT', 'ENOTDIR'].includes(error?.code);
   }
   for (const name of entries) {
     if (name === '.git') continue;
-    const entryPath = join(dirPath, name);
-    const entryStat = await lstatInfoWithMemo(join(resolved.path, name), memo);
+    const entryPath = join(resolvedPath, name);
+    const entryStat = await lstatInfoWithMemo(entryPath, memo);
     if (!entryStat.ok) return true;
     if (entryStat.info.isSymbolicLink() || entryStat.info.isDirectory()) {
       if (!(await ownsTarget(entryPath))) return true;
@@ -874,13 +971,14 @@ export async function verifyRecursiveDirectoryScope(targetPath, ownsRead, ownsWr
   maxEntries = 256,
   cachePrefix = '',
 } = {}) {
+  const walked = await resolvePhysicalPath(targetPath, memo);
+  if (!walked.ok) return { ok: false, unverified: true };
   if (!(await ownsRead(targetPath))) return { ok: false, conflict: true };
-  const resolved = await realpathWithMemo(targetPath, memo);
-  if (!resolved.ok) return resolved.missing ? { ok: true } : { ok: false, unverified: true };
-  const info = await lstatInfoWithMemo(resolved.path, memo);
+  if (walked.missing) return { ok: true };
+  const info = await lstatInfoWithMemo(walked.physicalPath, memo);
   if (!info.ok) return { ok: false, unverified: true };
   if (!info.info.isDirectory()) return { ok: true };
-  const rootDir = resolved.path;
+  const rootDir = walked.physicalPath;
   const memoKey = cachePrefix ? `recScope:${cachePrefix}:${rootDir}` : null;
   if (memoKey && memo.has(memoKey)) return memo.get(memoKey);
   const remember = outcome => {
@@ -888,7 +986,7 @@ export async function verifyRecursiveDirectoryScope(targetPath, ownsRead, ownsWr
     return outcome;
   };
   const visitedDirs = new Set([rootDir]);
-  const queue = [{ realDir: rootDir, logicalDir: targetPath }];
+  const queue = [{ realDir: rootDir, logicalDir: rootDir }];
   let scanned = 0;
   while (queue.length) {
     const { realDir, logicalDir } = queue.shift();

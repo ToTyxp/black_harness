@@ -2089,4 +2089,23 @@ test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_
   assert.equal(betaRefs.length, 1);
   assert.ok(alphaGraph.edges.some(e => e.from === alphaRefs[0].id && e.to === 'branch_open:inst-alpha' && e.non_billing_ref));
   assert.ok(betaGraph.edges.some(e => e.from === betaRefs[0].id && e.to === 'branch_open:inst-beta' && e.non_billing_ref));
+
+  // Direct-commit sub-branch without batches or reviews keeps traceable branch_open -> merge_commit artifact edge
+  const directSubMerge = fact('occ_merge', 'm-direct-sub', {
+    instance_id: 'inst-alpha--direct', parent_instance_id: 'inst-alpha',
+    target_ref: 'refs/heads/feat/alpha--direct', dest_ref: 'refs/heads/feat/alpha',
+    verified_sha: 'sha-direct-sub', main_after: 'sha-alpha-joined', run_ids: [],
+    history: {
+      instance_id: 'inst-alpha--direct', target_ref: 'refs/heads/feat/alpha--direct',
+      verified_sha: 'sha-direct-sub', base_ref: 'refs/heads/feat/alpha',
+      created_at: ts(1), merged_at: ts(5), reviews: [],
+    },
+  }, 5);
+  const directSubReplay = replayFor([treeA, directSubMerge], { instances: 1, merges: 1, history_files: 1 });
+  const directGraph = directSubReplay.snapshot.traces.find(g => g.trace_id === 'tree:inst-alpha');
+  assert.ok(directGraph.edges.some(e =>
+    e.from === 'branch_open:inst-alpha' && e.to === 'branch_open:inst-alpha--direct' && e.kind === 'subbranch'));
+  assert.ok(directGraph.edges.some(e =>
+    e.from === 'branch_open:inst-alpha--direct' && e.to === 'merge_commit:inst-alpha--direct' &&
+    e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-sub'));
 });

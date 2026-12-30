@@ -5,7 +5,7 @@ import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
-  hash, inspect, names, pathKey, read, realpathWithMemo, resolveTrustedGuidanceRoots, roots, systemPath,
+  hash, inspect, names, pathKey, read, resolvePhysicalPath, resolveTrustedGuidanceRoots, roots, systemPath,
   verifyRecursiveDirectoryScope, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
@@ -623,6 +623,14 @@ const hostPathKeys = new Set([
   'source', 'destination',
 ]);
 
+function joinRawPosix(base, rel) {
+  if (typeof rel !== 'string' || !rel || /[\x00-\x1f\x7f]/.test(rel)) return null;
+  if (rel.startsWith('/')) return rel.replace(/\/+/g, '/');
+  if (typeof base !== 'string' || !base.startsWith('/') || /[\x00-\x1f\x7f]/.test(base)) return null;
+  const cleanBase = base === '/' ? '' : base.replace(/\/+$/g, '');
+  return `${cleanBase}/${rel}`.replace(/\/+/g, '/');
+}
+
 function extractExplicitCwd(args) {
   const raw = operand(args, ['Cwd', 'cwd', 'WorkingDirectory', 'working_directory'], undefined);
   if (raw === null) return { malformed: true };
@@ -630,8 +638,11 @@ function extractExplicitCwd(args) {
   const path = unquote(raw);
   if (typeof path !== 'string') return { malformed: true };
   if (!path.trim()) return {};
-  if (!localPath(path) || resolve(path) !== path) return { unverified: true };
-  return { cwd: path };
+  if (!path.startsWith('/') || /[\x00-\x1f\x7f]/.test(path) || !localPath(resolve(path))) {
+    return { unverified: true };
+  }
+  const normalized = path.replace(/\/+/g, '/');
+  return resolve(path) === path ? { cwd: normalized } : { cwd: normalized, unverified: true };
 }
 
 function hostFileEvidence(toolLower, args) {
@@ -662,12 +673,12 @@ function hostFileEvidence(toolLower, args) {
         continue;
       }
       if (p.startsWith('/')) {
-        const resolved = resolve(p);
-        if (localPath(resolved)) bucket.push(resolved);
-        if (!localPath(p) || resolved !== p) unverified = true;
+        const rawAbs = joinRawPosix(null, p);
+        if (rawAbs && localPath(resolve(rawAbs))) bucket.push(rawAbs);
+        if (!localPath(p) || resolve(p) !== p) unverified = true;
       } else if (cwdInfo.cwd) {
-        const resolved = resolve(cwdInfo.cwd, p);
-        if (localPath(resolved)) bucket.push(resolved);
+        const rawAbs = joinRawPosix(cwdInfo.cwd, p);
+        if (rawAbs && localPath(resolve(rawAbs))) bucket.push(rawAbs);
         else unverified = true;
       } else {
         unverified = true;
@@ -1281,93 +1292,183 @@ function inspectShellSegments(line) {
     }
     if (execBase === 'git') {
       seg.isGit = true;
-      let m = 0, afterDashDash = false, sawSubcmd = false, subcmd = '', noIndex = false;
-      while (m < args.length) {
+      let m = 0, sawSubcmd = false, subcmd = '';
+      while (m < args.length && !sawSubcmd) {
         const arg = args[m++];
         if (!arg.literal) {
           unverified = true;
           collectEmbeddedPaths(arg.value, seg.readOps);
-          if (!sawSubcmd) seg.gitDirs.push({ flag: '-C', unverified: true });
+          seg.gitDirs.push({ flag: '-C', unverified: true });
           continue;
         }
         const val = arg.value;
-        if (afterDashDash) {
-          addOperand(arg, false);
-          continue;
-        }
         if (val === '--') {
-          afterDashDash = true;
+          unverified = true;
+          break;
+        }
+        if (val === '-C' || val === '--git-dir' || val === '--work-tree') {
+          const next = args[m++];
+          if (!next || !next.literal || next.hasGlob || !next.value) {
+            unverified = true;
+            if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
+            seg.gitDirs.push({ flag: val, unverified: true });
+          } else {
+            seg.gitDirs.push({ flag: val, path: next.value });
+          }
           continue;
         }
-        if (!sawSubcmd) {
-          if (val === '-C' || val === '--git-dir' || val === '--work-tree') {
-            const next = args[m++];
-            if (!next || !next.literal || next.hasGlob || !next.value) {
-              unverified = true;
-              if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
-              seg.gitDirs.push({ flag: val, unverified: true });
-            } else {
-              seg.gitDirs.push({ flag: val, path: next.value });
+        if (val.startsWith('-C') && val.length > 2) {
+          if (arg.hasGlob) {
+            unverified = true;
+            seg.gitDirs.push({ flag: '-C', unverified: true });
+          } else {
+            seg.gitDirs.push({ flag: '-C', path: val.slice(2) });
+          }
+          continue;
+        }
+        if (val.startsWith('--git-dir=') || val.startsWith('--work-tree=')) {
+          const eqIdx = val.indexOf('=');
+          const flagName = val.slice(0, eqIdx);
+          const pVal = val.slice(eqIdx + 1);
+          if (arg.hasGlob || !pVal) {
+            unverified = true;
+            seg.gitDirs.push({ flag: flagName, unverified: true });
+          } else {
+            seg.gitDirs.push({ flag: flagName, path: pVal });
+          }
+          continue;
+        }
+        if (val === '-c' || val === '--config-env' || val === '--namespace' || val === '--super-prefix') {
+          const next = args[m++];
+          if (!next || !next.literal) unverified = true;
+          continue;
+        }
+        if (val.startsWith('--exec-path') || val.startsWith('--attr-source')) {
+          unverified = true;
+          continue;
+        }
+        if (val.startsWith('-')) {
+          const eq = val.indexOf('=');
+          if (eq > 0 && isPathLikeArg(val.slice(eq + 1))) seg.readOps.push(val.slice(eq + 1));
+          continue;
+        }
+        sawSubcmd = true;
+        subcmd = val.toLowerCase();
+      }
+      if (sawSubcmd) {
+        const subArgs = args.slice(m);
+        const dashDashIdx = subArgs.findIndex(a => a.literal && a.value === '--');
+        const optPart = dashDashIdx >= 0 ? subArgs.slice(0, dashDashIdx) : subArgs;
+        const pathPart = dashDashIdx >= 0 ? subArgs.slice(dashDashIdx + 1) : [];
+        let fsRecursive = ['clean', 'check-ignore', 'apply', 'am', 'hash-object', 'mailinfo', 'stripspace'].includes(subcmd);
+        if (subcmd === 'submodule') unverified = true;
+        for (const a of optPart) {
+          if (!a.literal) continue;
+          const v = a.value;
+          if (v === '--no-index' || v.startsWith('--submodule') || v.startsWith('--recurse-submodules')) fsRecursive = true;
+          else if (subcmd === 'grep' && (v === '--untracked' || v === '--exclude-standard')) fsRecursive = true;
+          else if (subcmd === 'ls-files' && (v === '--others' || v === '--ignored' || (/^-[A-Za-z]+$/.test(v) && v.includes('o')))) fsRecursive = true;
+          else if (subcmd === 'status' && (v === '--ignored' || v.startsWith('--ignored=') || v === '-uall' || v === '--untracked-files=all')) fsRecursive = true;
+        }
+        const positionals = [];
+        let grepExplicitPattern = false;
+        for (let idx = 0; idx < optPart.length; idx++) {
+          const arg = optPart[idx];
+          if (!arg.literal) {
+            unverified = true;
+            collectEmbeddedPaths(arg.value, seg.readOps);
+            continue;
+          }
+          const val = arg.value;
+          if (subcmd === 'config') {
+            if (val === '--global' || val === '--system' || val === '--blob') { unverified = true; continue; }
+            if (val === '-f' || val === '--file') {
+              if (optPart[idx + 1]) addOperand(optPart[++idx], false);
+              else unverified = true;
+              continue;
             }
-            continue;
-          }
-          if (val.startsWith('-C') && val.length > 2) {
-            if (arg.hasGlob) {
-              unverified = true;
-              seg.gitDirs.push({ flag: '-C', unverified: true });
-            } else {
-              seg.gitDirs.push({ flag: '-C', path: val.slice(2) });
+            if (val.startsWith('--file=') || (val.startsWith('-f') && val.length > 2)) {
+              addOperand({ ...arg, value: val.startsWith('--file=') ? val.slice(7) : val.slice(2) }, false);
+              continue;
             }
-            continue;
           }
-          if (val.startsWith('--git-dir=') || val.startsWith('--work-tree=')) {
-            const eqIdx = val.indexOf('=');
-            const flagName = val.slice(0, eqIdx);
-            const pVal = val.slice(eqIdx + 1);
-            if (arg.hasGlob || !pVal) {
-              unverified = true;
-              seg.gitDirs.push({ flag: flagName, unverified: true });
-            } else {
-              seg.gitDirs.push({ flag: flagName, path: pVal });
+          if (val.startsWith('-') && val !== '-') {
+            if (subcmd === 'grep' && (val === '-e' || val.startsWith('-e'))) {
+              grepExplicitPattern = true;
+              if (val === '-e' && !optPart[++idx]?.literal) unverified = true;
+              continue;
             }
-            continue;
-          }
-          if (val === '-c' || val === '--config-env' || val === '--namespace' || val === '--super-prefix') {
-            const next = args[m++];
-            if (!next || !next.literal) unverified = true;
-            continue;
-          }
-          if (val.startsWith('-')) {
+            if (subcmd === 'grep' && (val === '-f' || val.startsWith('-f'))) {
+              grepExplicitPattern = true;
+              if (val === '-f') {
+                if (optPart[idx + 1]) addOperand(optPart[++idx], false);
+                else unverified = true;
+              } else {
+                addOperand({ ...arg, value: val.slice(2) }, false);
+              }
+              continue;
+            }
+            if (['--output', '-o'].includes(val) && ['diff', 'format-patch', 'archive', 'log', 'show'].includes(subcmd)) {
+              if (optPart[idx + 1]) addOperand(optPart[++idx], true);
+              else unverified = true;
+              continue;
+            }
+            if ((val === '-F' || val === '--file') && ['commit', 'tag', 'notes', 'merge'].includes(subcmd)) {
+              if (optPart[idx + 1]) addOperand(optPart[++idx], false);
+              else unverified = true;
+              continue;
+            }
+            if (['-O', '--exclude-from', '-X'].includes(val)) {
+              if (optPart[idx + 1]) addOperand(optPart[++idx], false);
+              else unverified = true;
+              continue;
+            }
+            if (val === '--directory' || val === '--relative') {
+              if (optPart[idx + 1] && !optPart[idx + 1].value.startsWith('-')) addOperand(optPart[++idx], false, true);
+              continue;
+            }
+            if (['-m', '--message', '--grep', '--author', '-S', '-G', '-k'].includes(val)) {
+              if (!optPart[++idx]?.literal) unverified = true;
+              continue;
+            }
+            if (['-U', '--unified', '-A', '-B', '-C', '--max-depth', '-n', '--max-count'].includes(val)) {
+              if (optPart[idx + 1]?.literal && /^\d+$/.test(optPart[idx + 1].value)) idx++;
+              continue;
+            }
             const eq = val.indexOf('=');
-            if (eq > 0 && isPathLikeArg(val.slice(eq + 1))) seg.readOps.push(val.slice(eq + 1));
+            if (eq > 0) {
+              const flagKey = val.slice(0, eq), rhs = val.slice(eq + 1);
+              if (flagKey === '--output') addOperand({ ...arg, value: rhs }, true);
+              else if (flagKey === '--directory' || flagKey === '--relative') addOperand({ ...arg, value: rhs }, false, true);
+              else if (flagKey === '--exclude-from') addOperand({ ...arg, value: rhs }, false);
+              else if (isPathLikeArg(rhs)) addOperand({ ...arg, value: rhs }, false, fsRecursive);
+            }
             continue;
           }
-          sawSubcmd = true;
-          subcmd = val.toLowerCase();
-          continue;
+          positionals.push(arg);
         }
-        if (val === '--no-index') { noIndex = true; continue; }
-        if (subcmd === 'grep' && val === '--untracked') { noIndex = true; continue; }
-        if (subcmd === 'config') {
-          if (val === '--global' || val === '--system' || val === '--blob') { unverified = true; continue; }
-          if (val === '-f' || val === '--file') {
-            if (args[m]) addOperand(args[m++], false);
-            else unverified = true;
-            continue;
-          }
-          if (val.startsWith('--file=') || (val.startsWith('-f') && val.length > 2)) {
-            addOperand({ ...arg, value: val.startsWith('--file=') ? val.slice(7) : val.slice(2) }, false);
-            continue;
+        const effectivePos = subcmd === 'grep' && !grepExplicitPattern ? positionals.slice(1) : positionals;
+        for (const arg of effectivePos) {
+          const val = arg.value;
+          if (val.startsWith(':')) { unverified = true; continue; }
+          if (fsRecursive) {
+            addOperand(arg, false, true);
+          } else if (isPathLikeArg(val) || (!arg.hasGlob && val.length <= 255 && !/[\s:@~^{}]/.test(val))) {
+            addOperand(arg, false, false);
           }
         }
-        if (!val.startsWith('-') && (noIndex || ['apply', 'hash-object', 'mailinfo', 'stripspace', 'check-ignore'].includes(subcmd))) {
-          addOperand(arg, false, subcmd === 'grep' && noIndex);
-          continue;
+        for (const arg of pathPart) {
+          if (!arg.literal) {
+            unverified = true;
+            collectEmbeddedPaths(arg.value, seg.readOps);
+            continue;
+          }
+          if (arg.value.startsWith(':')) { unverified = true; continue; }
+          addOperand(arg, false, fsRecursive);
         }
-        if (isPathLikeArg(val)) addOperand(arg, false);
-        else if (val.includes('=')) {
-          const rhs = val.slice(val.indexOf('=') + 1);
-          if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+        if (fsRecursive && effectivePos.length === 0 && pathPart.length === 0 &&
+            ['grep', 'ls-files', 'status', 'clean'].includes(subcmd)) {
+          seg.recursiveReadOps.push('.');
         }
       }
       segments.push(seg);
@@ -2610,6 +2711,13 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     checkCache.set(cacheKey, ok);
     return ok;
   };
+  const verifyTargetPath = async (rawPath, allowReadGuidance = false) => {
+    const walked = await resolvePhysicalPath(rawPath, pathMemo);
+    if (!walked.ok) return { ok: false, unverified: true, conflict: false };
+    const owned = await ownsTarget(rawPath, allowReadGuidance);
+    if (!owned) return { ok: false, unverified: false, conflict: true };
+    return { ok: true, physicalPath: walked.physicalPath, lexicalPath: walked.lexicalPath, missing: walked.missing };
+  };
   const resolveShellOperand = (rawVal, baseCwd) => {
     if (typeof rawVal !== 'string' || !rawVal || /[\x00-\x1f\x7f]/.test(rawVal)) return { unverified: true };
     let val = rawVal;
@@ -2627,16 +2735,15 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       val = homeRoot + val.slice(1);
     }
     if (safePseudoDevices.has(val)) return { skip: true };
-    if (val.startsWith('/')) {
-      const resolved = resolve(val);
-      return localPath(resolved) ? { path: resolved } : { unverified: true };
-    }
-    if (!baseCwd) return { unverified: true };
-    const resolved = resolve(baseCwd, val);
-    return localPath(resolved) ? { path: resolved } : { unverified: true };
+    const rawPath = joinRawPosix(baseCwd, val);
+    return rawPath && localPath(resolve(rawPath)) ? { path: rawPath } : { unverified: true };
   };
   const evaluateShellCalls = async (shellCalls, defaultBaseCwd) => {
     let unverified = false, conflict = false;
+    const applyCheck = checked => {
+      if (checked.conflict) conflict = true;
+      if (checked.unverified) unverified = true;
+    };
     const advancePhysicalDir = async (rawDir, baseDir, { allowPseudoSkip = false } = {}) => {
       const r = resolveShellOperand(rawDir, baseDir);
       if (r.unverified || (r.skip && !allowPseudoSkip)) {
@@ -2644,15 +2751,12 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
         return null;
       }
       if (r.skip) return baseDir;
-      if (!(await ownsTarget(r.path, false))) conflict = true;
-      const real = await realpathWithMemo(r.path, pathMemo);
-      if (real.ok) {
-        if (real.path !== r.path && !(await ownsTarget(real.path, false))) conflict = true;
-        return real.path;
+      const checked = await verifyTargetPath(r.path, false);
+      if (!checked.ok) {
+        applyCheck(checked);
+        return null;
       }
-      if (real.missing) return r.path;
-      unverified = true;
-      return null;
+      return checked.physicalPath;
     };
     const resolveGitExecutionContext = async (seg, segCwd) => {
       let gitCwd = segCwd, sawC = false;
@@ -2674,7 +2778,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       }
       if (!sawC && !(gitDirEntries.length > 0 && workTreeEntries.length > 0)) {
         if (!gitCwd) unverified = true;
-        else if (!(await ownsTarget(gitCwd, false))) conflict = true;
+        else applyCheck(await verifyTargetPath(gitCwd, false));
       }
       const verifyOverrideList = async entries => {
         let lastResolved = null;
@@ -2685,21 +2789,13 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
             unverified = true;
             lastResolved = null;
           } else {
-            if (!(await ownsTarget(rFinal.path, false))) conflict = true;
-            const real = await realpathWithMemo(rFinal.path, pathMemo);
-            if (real.ok) {
-              if (real.path !== rFinal.path && !(await ownsTarget(real.path, false))) conflict = true;
-              lastResolved = real.path;
-            } else if (real.missing) {
-              lastResolved = rFinal.path;
-            } else {
-              unverified = true;
-              lastResolved = null;
-            }
+            const checked = await verifyTargetPath(rFinal.path, false);
+            applyCheck(checked);
+            lastResolved = checked.ok ? checked.physicalPath : null;
           }
           if (entry.atCwd && entry.atCwd !== gitCwd) {
             const rAt = resolveShellOperand(entry.raw, entry.atCwd);
-            if (!rAt.unverified && !rAt.skip && !(await ownsTarget(rAt.path, false))) conflict = true;
+            if (!rAt.unverified && !rAt.skip) applyCheck(await verifyTargetPath(rAt.path, false));
           }
         }
         return lastResolved;
@@ -2714,9 +2810,9 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       if (call.unverified || call.explicitCwdUnverified) unverified = true;
       let currentCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
       if (call.explicitCwd) {
-        if (!(await ownsTarget(call.explicitCwd, false))) conflict = true;
-      } else if (currentCwd && !(await ownsTarget(currentCwd, false))) {
-        conflict = true;
+        applyCheck(await verifyTargetPath(call.explicitCwd, false));
+      } else if (currentCwd) {
+        applyCheck(await verifyTargetPath(currentCwd, false));
       }
       const cwdStack = [];
       for (const seg of call.segments ?? []) {
@@ -2738,8 +2834,23 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
               unverified = true;
               if (!seg.piped) currentCwd = null;
             } else {
-              if (!(await ownsTarget(r.path, false))) conflict = true;
-              if (!seg.piped) currentCwd = r.path;
+              const phys = await verifyTargetPath(r.path, false);
+              applyCheck(phys);
+              let nextCwd = phys.ok ? r.path : null;
+              if (segCwd && /(?:^|\/)\.\.(?:\/|$)/.test(seg.cdTarget)) {
+                const logicalFolded = resolve(segCwd, seg.cdTarget);
+                const logCheck = await verifyTargetPath(logicalFolded, false);
+                applyCheck(logCheck);
+                if (!logCheck.ok) {
+                  nextCwd = null;
+                } else if (phys.ok && logCheck.physicalPath !== phys.physicalPath) {
+                  unverified = true;
+                  nextCwd = null;
+                } else {
+                  nextCwd = logCheck.physicalPath;
+                }
+              }
+              if (!seg.piped) currentCwd = nextCwd;
             }
           }
         } else {
@@ -2748,14 +2859,14 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
             ({ cmdCwd, altCwd } = await resolveGitExecutionContext(seg, segCwd));
           } else if (seg.needsCwd) {
             if (!cmdCwd) unverified = true;
-            else if (!(await ownsTarget(cmdCwd, false))) conflict = true;
+            else applyCheck(await verifyTargetPath(cmdCwd, false));
           }
           const basesForOp = () => altCwd ? [cmdCwd, altCwd] : [cmdCwd];
           for (const op of seg.readOps ?? []) {
             for (const base of basesForOp()) {
               const r = resolveShellOperand(op, base);
               if (r.unverified) unverified = true;
-              else if (!r.skip && !(await ownsTarget(r.path, true))) conflict = true;
+              else if (!r.skip) applyCheck(await verifyTargetPath(r.path, true));
             }
           }
           for (const op of seg.recursiveReadOps ?? []) {
@@ -2776,7 +2887,7 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
             for (const base of basesForOp()) {
               const r = resolveShellOperand(op, base);
               if (r.unverified) unverified = true;
-              else if (!r.skip && !(await ownsTarget(r.path, false))) conflict = true;
+              else if (!r.skip) applyCheck(await verifyTargetPath(r.path, false));
             }
           }
           for (const gDirRaw of seg.globDirs ?? []) {
@@ -2784,8 +2895,11 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
               const r = resolveShellOperand(gDirRaw, base);
               if (r.unverified) unverified = true;
               else if (!r.skip) {
-                if (!(await ownsTarget(r.path, true))) conflict = true;
-                else if (await directoryHasEscapingSymlink(r.path, t => ownsTarget(t, true), pathMemo)) conflict = true;
+                const checked = await verifyTargetPath(r.path, true);
+                applyCheck(checked);
+                if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, true), pathMemo)) {
+                  conflict = true;
+                }
               }
             }
           }
@@ -2804,10 +2918,14 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
     let conflict = false, unverified = false;
     if (hostRepos.some(target => !hasRepoPath(target))) conflict = true;
     for (const target of [...hostCwds, ...hostWrites]) {
-      if (!(await ownsTarget(target, false))) conflict = true;
+      const checked = await verifyTargetPath(target, false);
+      if (checked.conflict) conflict = true;
+      if (checked.unverified) unverified = true;
     }
     for (const target of hostReads) {
-      if (!(await ownsTarget(target, true))) conflict = true;
+      const checked = await verifyTargetPath(target, true);
+      if (checked.conflict) conflict = true;
+      if (checked.unverified) unverified = true;
     }
     for (const target of hostRecursiveReads) {
       const cachePrefix = target.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);

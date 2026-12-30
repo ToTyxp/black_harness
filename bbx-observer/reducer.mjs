@@ -532,11 +532,16 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
     if (['ESCALATED', 'ABORTED'].includes(d.state)) g.alert('UNRESOLVED_BLOCK', node, oid || parent.merge);
   }
   for (const state of branches.values()) {
-    const { g, reviews, outputs, merge } = state;
+    const { row, g, open, reviews, outputs, merge, leads } = state;
     for (const output of outputs) {
       const match = covered(output, reviews, ancestors);
       if (match) g.edge(output.node, match.pre, 'reduce_join', { artifact_id: match.oid });
       else if (merge && !reviews.length) g.edge(output.node, merge, 'reduce_join', { artifact_id: output.oid });
+    }
+    if (merge && !outputs.length && !reviews.length) {
+      const lead = leads.filter(n => row.merged_at == null || time(n.started_at) <= time(row.merged_at))
+        .sort((a, b) => time(b.started_at) - time(a.started_at))[0];
+      g.edge(lead ?? open, merge, 'reduce_join', { artifact_id: identifier(row.merge.verified_sha) });
     }
   }
   for (const e of events) {

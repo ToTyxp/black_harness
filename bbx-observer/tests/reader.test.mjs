@@ -2623,4 +2623,98 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     [2, 'bbx_wait'], [2, 'bbx_wait'], [4, 'bbx_wait'],
   ]);
   assert.doesNotMatch(JSON.stringify(dualDetail), /DUAL_COORD_PRIVATE_PROMPT|DUAL_COORD_PARALLEL_WAIT_PROSE|DUAL_COORD_POST_WAIT_PROSE/);
+
+  // 4. git diff --no-index directory comparison & directory symlink + .. physical traversal
+  save(join(repo, 'vendor/clean-notes/note.txt'), 'CLEAN_NOTE');
+  save(join(foreignRepo, 'secret.txt'), 'FOREIGN_SYMLINK_PARENT_SECRET');
+  mkdirSync(join(foreignRepo, 'deep'), { recursive: true });
+  symlinkSync(join(foreignRepo, 'deep'), join(repo, 'sub/foreign-deep-link'));
+  symlinkSync('../vendor/clean-notes', join(repo, 'sub/clean-notes-link'));
+
+  const localDiffId = 'c0000000-0000-4000-8000-000000000504';
+  const localDiffPath = join(dir, `.gemini/antigravity/brain/${localDiffId}/.system_generated/logs/transcript.jsonl`);
+  save(localDiffPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'LOCAL_DIR_DIFF_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'LOCAL_DIR_DIFF_STEP1',
+      tool_calls: [{ id: 'ld1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'ld1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'LOCAL_DIR_DIFF_STEP2_PROSE',
+      tool_calls: [{ id: 'ld2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'git diff --no-index sub/inner vendor/clean-notes && git diff --no-index -- sub/inner vendor/clean-notes && cat sub/clean-notes-link/../clean-notes/note.txt',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'ld2', content: 'LOCAL_DIR_DIFF_STDOUT_OK' },
+  ]));
+
+  const nestedDiffId = 'c0000000-0000-4000-8000-000000000505';
+  const nestedDiffPath = join(dir, `.gemini/antigravity/brain/${nestedDiffId}/.system_generated/logs/transcript.jsonl`);
+  save(nestedDiffPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'NESTED_DIR_DIFF_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'NESTED_DIR_DIFF_STEP1',
+      tool_calls: [{ id: 'nd1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'nd1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'NESTED_DIR_DIFF_STEP2_PROSE',
+      tool_calls: [{ id: 'nd2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'git diff --no-index -- sub vendor',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'nd2', content: '+NESTED_B_SECRET_DIFF_LEAK' },
+  ]));
+
+  const symlinkDotDotId = 'c0000000-0000-4000-8000-000000000506';
+  const symlinkDotDotPath = join(dir, `.gemini/antigravity/brain/${symlinkDotDotId}/.system_generated/logs/transcript.jsonl`);
+  save(symlinkDotDotPath, jsonl([
+    { type: 'USER_INPUT', created_at: at(0), content: 'SYMLINK_DOTDOT_PRIVATE_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: at(1), step_index: 1, content: 'SYMLINK_DOTDOT_STEP1',
+      tool_calls: [{ id: 'sd1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: at(1), tool_call_id: 'sd1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'SYMLINK_DOTDOT_STEP2_PROSE',
+      tool_calls: [{ id: 'sd2', name: 'run_command', arguments: JSON.stringify({
+        CommandLine: 'cat sub/foreign-deep-link/../secret.txt',
+      }) }] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sd2', content: 'FOREIGN_SYMLINK_PARENT_SECRET' },
+  ]));
+
+  save(journal, jsonl([
+    { event_id: 'evt_ld_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: localDiffId, transcript_path: localDiffPath, raw_diag: '' } },
+    { event_id: 'evt_nd_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: nestedDiffId, transcript_path: nestedDiffPath, raw_diag: '' } },
+    { event_id: 'evt_sd_hook', ts: at(1), component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: symlinkDotDotId, transcript_path: symlinkDotDotPath, raw_diag: '' } },
+    agyResponse(repo, localDiffId, 1, at(1), 10),
+    agyResponse(repo, localDiffId, 2, at(2), 11),
+    agyResponse(repo, nestedDiffId, 1, at(1), 12),
+    agyResponse(repo, nestedDiffId, 2, at(2), 13),
+    agyResponse(repo, symlinkDotDotId, 1, at(1), 14),
+    agyResponse(repo, symlinkDotDotId, 2, at(2), 15),
+  ]));
+
+  const replay2 = await readTraceReplay(repo, Date.parse(at(12)));
+  assert.equal(auditReplay(replay2).dual_bill_ok, true);
+
+  const localDiffDetail = await readDetail(repo, `agy:${localDiffId}`);
+  assert.match(JSON.stringify(localDiffDetail), /LOCAL_DIR_DIFF_PROMPT/);
+  assert.match(JSON.stringify(localDiffDetail), /LOCAL_DIR_DIFF_STDOUT_OK/);
+
+  const nestedDiffDetail = await readDetail(repo, `agy:${nestedDiffId}`);
+  assert.deepEqual(nestedDiffDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(nestedDiffDetail), /NESTED_DIR_DIFF_PRIVATE_PROMPT|NESTED_DIR_DIFF_STEP2_PROSE|NESTED_B_SECRET_DIFF_LEAK/);
+
+  const symlinkDotDotDetail = await readDetail(repo, `agy:${symlinkDotDotId}`);
+  assert.deepEqual(symlinkDotDotDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(symlinkDotDotDetail), /SYMLINK_DOTDOT_PRIVATE_PROMPT|SYMLINK_DOTDOT_STEP2_PROSE|FOREIGN_SYMLINK_PARENT_SECRET/);
 });

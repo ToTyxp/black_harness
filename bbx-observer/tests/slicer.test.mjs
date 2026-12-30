@@ -1176,12 +1176,16 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   const oversizedDir = join(repo, 'oversized-tree');
   for (let idx = 0; idx < 265; idx++) save(join(oversizedDir, `f-${idx}.txt`), 'line');
 
-  // 4. Sibling foreign repo + symlink inside repo pointing to sibling foreign repo
+  // 4. Sibling foreign repo + symlinks inside repo (both direct file symlink and directory symlinks combined with ..)
   save(join(repo, 'filter.jq'), '.ok');
   save(join(repo, 'data.json'), '{"ok":true}');
   save(join(foreign, 'secret.txt'), 'FOREIGN_SIBLING_SECRET');
   save(join(foreign, 'secret.json'), '{"secret":"FOREIGN_JSON_SECRET"}');
+  mkdirSync(join(foreign, 'nested-dir'), { recursive: true });
+  mkdirSync(join(repo, 'links-box'), { recursive: true });
   symlinkSync(join(foreign, 'secret.txt'), join(repo, 'escape-link.txt'));
+  symlinkSync(join(foreign, 'nested-dir'), join(repo, 'links-box/foreign-dir-link'));
+  symlinkSync('../vendor/clean-lib', join(repo, 'links-box/clean-link'));
 
   // 5. Published release symlink layout (scripts/publish-release.sh:417-424) + retired snapshot + rogue external symlink
   const activeSha = 'a'.repeat(40);
@@ -1218,7 +1222,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
           CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n export vendor/clean-lib && rg -n export worktrees-nested && rg -n -C 2 export packages/sub/index.mjs && jq -rf filter.jq data.json && sed -n -e "1p" README.md && test -f README.md && echo EXISTS',
         } },
         { id: 'c2', name: 'run_command', arguments: {
-          CommandLine: `git -C "${sameRepoWt}" status --short && git -C packages -C sub status --short && git -C worktrees-nested -C child status --short && git -C packages/sub -C ../../vendor/clean-lib status --short && cat -nb "${pluginWorkflowsLink}"`,
+          CommandLine: `git -C "${sameRepoWt}" status --short && git -C packages -C sub status --short && git -C worktrees-nested -C child status --short && git -C packages/sub -C ../../vendor/clean-lib status --short && git diff --no-index packages/sub vendor/clean-lib && git diff --no-index -- packages/sub vendor/clean-lib && cat links-box/clean-link/../clean-lib/helper.mjs && cat -nb "${pluginWorkflowsLink}"`,
         } },
         { id: 'r0', name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'vendor/clean-lib', Query: 'helper' } },
         { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'packages/sub/index.mjs') } },
@@ -1265,6 +1269,17 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: 'git -C vendor -C subrepo -C missing-leaf status' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub -C ../../vendor/subrepo status' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'git -C "$UNKNOWN_DIR" -C packages/sub status' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'git diff --no-index packages vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git diff --no-index -- packages vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git diff packages vendor --no-index' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git grep --no-index SECRET -- vendor' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git diff --no-index packages oversized-tree' } }, false],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat links-box/foreign-dir-link/../secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat links-box/clean-link/../subrepo/nested-secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cd links-box/clean-link && cat ../subrepo/nested-secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C links-box/foreign-dir-link/.. status' } }, true],
+    [{ name: 'read_file', arguments: { Path: `${repo}/links-box/foreign-dir-link/../secret.txt` } }, true],
+    [{ name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'links-box/foreign-dir-link/..', Query: 'SECRET' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'rg SECRET vendor' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'grep -rn SECRET vendor' } }, true],

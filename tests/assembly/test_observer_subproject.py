@@ -459,6 +459,8 @@ class ObserverSubprojectTests(RuntimeTestBase):
         self.assertEqual(edge["artifact_id"], delegation_id)
         join, = (n for n in graph["nodes"] if n.get("delegation_id") == delegation_id)
         self.assertEqual((join["instance_id"], join["status"]), (parent_id, "ABSORBED"))
+        direct_edge = self.assert_edge(graph, f"branch_open:{child_id}", f"merge_commit:{child_id}", "reduce_join")
+        self.assertEqual(direct_edge["artifact_id"], draft)
         self.assert_edge(graph, f"merge_commit:{child_id}", join["id"], "reduce_join")
         self.verify_trace(repo, snapshot, merges=2, delegations=1, runs=1, slice_rounds=1)
 
