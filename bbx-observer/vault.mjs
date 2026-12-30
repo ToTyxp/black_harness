@@ -858,6 +858,111 @@ export async function resolveTrustedGuidanceRoots(runtimeRoots = roots(), memo =
   return [...new Set(result)];
 }
 
+async function canonicalizePathWithMemo(rawPath, memo) {
+  const sys = systemPath(resolve(rawPath));
+  const direct = await realpathWithMemo(sys, memo);
+  if (direct.ok) return direct.path;
+  const suffixParts = [];
+  let cur = sys;
+  while (cur !== '/') {
+    suffixParts.unshift(basename(cur));
+    cur = dirname(cur);
+    const anc = await realpathWithMemo(cur, memo);
+    if (anc.ok) {
+      return anc.path === '/' ? '/' + suffixParts.join('/') : anc.path + '/' + suffixParts.join('/');
+    }
+  }
+  return sys;
+}
+
+async function canonicalizeWalkedPath(walked, memo) {
+  if (!walked.missing) {
+    const direct = await realpathWithMemo(walked.physicalPath, memo);
+    if (direct.ok) return direct.path;
+  }
+  const ancReal = await realpathWithMemo(walked.existingAnc, memo);
+  if (!ancReal.ok) return systemPath(walked.physicalPath);
+  if (walked.physicalPath === walked.existingAnc) return ancReal.path;
+  const relTail = walked.existingAnc === '/'
+    ? walked.physicalPath.slice(1)
+    : walked.physicalPath.slice(walked.existingAnc.length + 1);
+  return ancReal.path === '/' ? '/' + relTail : ancReal.path + '/' + relTail;
+}
+
+async function canonicalizeLexicalPath(rawPath, memo) {
+  const sys = systemPath(resolve(rawPath));
+  const parts = sys.split('/').filter(Boolean);
+  let prefix = '/';
+  let lastRealPrefix = '/';
+  let splitIdx = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const next = prefix === '/' ? '/' + parts[i] : prefix + '/' + parts[i];
+    const st = await lstatInfoWithMemo(next, memo);
+    if (!st.ok || st.info.isSymbolicLink()) break;
+    prefix = next;
+    splitIdx = i + 1;
+  }
+  if (splitIdx > 0) {
+    const real = await realpathWithMemo(prefix, memo);
+    lastRealPrefix = real.ok ? real.path : prefix;
+  }
+  if (splitIdx >= parts.length) return lastRealPrefix;
+  const tail = parts.slice(splitIdx).join('/');
+  return lastRealPrefix === '/' ? '/' + tail : lastRealPrefix + '/' + tail;
+}
+
+export async function verifyRepoAliases(basePaths, candidates = [], memo = new Map()) {
+  const verified = new Set();
+  const canonicalRoots = new Set();
+  const rootInodes = new Set();
+  for (const base of basePaths) {
+    if (typeof base !== 'string' || !base.startsWith('/') || base.includes('\0')) continue;
+    const sys = systemPath(base);
+    verified.add(base);
+    verified.add(sys);
+    if (process.platform === 'darwin') {
+      verified.add(sys.replace(/^\/private\/(tmp|var)(?=\/|$)/, '/$1'));
+    }
+    const real = await realpathWithMemo(sys, memo);
+    if (real.ok) {
+      canonicalRoots.add(real.path);
+      verified.add(real.path);
+      const st = await lstatInfoWithMemo(real.path, memo);
+      if (st.ok) rootInodes.add(`${st.info.dev}:${st.info.ino}`);
+    } else {
+      canonicalRoots.add(await canonicalizePathWithMemo(sys, memo));
+    }
+  }
+  if (process.platform === 'darwin') {
+    const candidateKeys = new Set([...verified].map(pathKey));
+    for (const cand of candidates) {
+      if (typeof cand !== 'string' || !cand.startsWith('/') || cand.includes('\0') ||
+          verified.has(cand) || resolve(cand) !== cand || !candidateKeys.has(pathKey(cand))) {
+        continue;
+      }
+      const sysCand = systemPath(cand);
+      const walked = await resolvePhysicalPath(sysCand, memo);
+      if (!walked.ok || walked.hadSymlink) continue;
+      if (!walked.missing) {
+        const st = await lstatInfoWithMemo(sysCand, memo);
+        const real = await realpathWithMemo(sysCand, memo);
+        if (st.ok && !st.info.isSymbolicLink() && real.ok &&
+            canonicalRoots.has(real.path) && rootInodes.has(`${st.info.dev}:${st.info.ino}`)) {
+          verified.add(cand);
+          verified.add(sysCand);
+        }
+      } else {
+        const canon = await canonicalizeWalkedPath(walked, memo);
+        if (canonicalRoots.has(canon)) {
+          verified.add(cand);
+          verified.add(sysCand);
+        }
+      }
+    }
+  }
+  return verified;
+}
+
 export async function compileHostPathChecker({
   roots: legacyRoots = [],
   repoRoots = null,
@@ -867,16 +972,15 @@ export async function compileHostPathChecker({
   expectedCommon = undefined,
   primaryRepo = null,
 } = {}, memo = new Map()) {
-  const norm = p => process.platform === 'darwin' ? pathKey(p) : p;
   const within = (candidate, rootKey) => candidate === rootKey || candidate.startsWith(rootKey + '/');
   const effectiveRepoRoots = repoRoots ?? legacyRoots;
   const addRoots = async list => {
     const keys = new Set();
     for (const root of list) {
       if (typeof root !== 'string' || root.includes('\0') || !root.startsWith('/')) continue;
-      keys.add(norm(root));
-      const resolved = await realpathWithMemo(root, memo);
-      if (resolved.ok) keys.add(norm(resolved.path));
+      keys.add(await canonicalizeLexicalPath(root, memo));
+      const walked = await resolvePhysicalPath(root, memo);
+      if (walked.ok) keys.add(await canonicalizeWalkedPath(walked, memo));
     }
     return keys;
   };
@@ -890,37 +994,46 @@ export async function compileHostPathChecker({
     resolvedExpectedCommon = detected.ok ? detected.common : null;
   }
   let expectedCommonKeys = null;
+  const expectedCommonInodes = new Set();
   if (typeof resolvedExpectedCommon === 'string' && resolvedExpectedCommon.startsWith('/')) {
     expectedCommonKeys = await addRoots([resolvedExpectedCommon]);
+    const canonCommon = await canonicalizePathWithMemo(resolvedExpectedCommon, memo);
+    const commonStat = await lstatInfoWithMemo(canonCommon, memo);
+    if (commonStat.ok) expectedCommonInodes.add(`${commonStat.info.dev}:${commonStat.info.ino}`);
   } else if (resolvedExpectedCommon === null) {
     expectedCommonKeys = new Set();
   }
-  const matchesSet = (candidate, keySet) => {
-    const key = norm(candidate);
+  const matchesSet = (canonCandidate, keySet) => {
     for (const rk of keySet) {
-      if (within(key, rk)) return true;
+      if (within(canonCandidate, rk)) return true;
     }
     return false;
   };
-  const matchesExact = candidate => exactKeys.has(norm(candidate));
-  const matchesAnyLexical = candidate =>
-    matchesExact(candidate) ||
-    matchesSet(candidate, repoRootKeys) ||
-    matchesSet(candidate, brainRootKeys) ||
-    matchesSet(candidate, otherRootKeys);
+  const matchesExact = canonCandidate => exactKeys.has(canonCandidate);
+  const matchesAnyLexical = canonCandidate =>
+    matchesExact(canonCandidate) ||
+    matchesSet(canonCandidate, repoRootKeys) ||
+    matchesSet(canonCandidate, brainRootKeys) ||
+    matchesSet(canonCandidate, otherRootKeys);
   const hasAnyKeys = Boolean(repoRootKeys.size || brainRootKeys.size || otherRootKeys.size || exactKeys.size);
   const validEnclosingGit = async existingAncPath => {
     if (expectedCommonKeys === null) return true;
     const enclosing = await nearestGitCommonForDir(existingAncPath, memo);
     if (enclosing === null) return true;
     if (enclosing === '__UNVERIFIED_GIT__') return false;
-    return expectedCommonKeys.has(norm(enclosing));
+    const canonEnclosing = await canonicalizePathWithMemo(enclosing, memo);
+    if (!expectedCommonKeys.has(canonEnclosing)) return false;
+    if (expectedCommonInodes.size > 0) {
+      const st = await lstatInfoWithMemo(canonEnclosing, memo);
+      if (!st.ok || !expectedCommonInodes.has(`${st.info.dev}:${st.info.ino}`)) return false;
+    }
+    return true;
   };
-  const checkResolvedPath = async (resolvedTarget, existingAnc) => {
-    if (matchesExact(resolvedTarget) ||
-        matchesSet(resolvedTarget, otherRootKeys) ||
-        matchesSet(resolvedTarget, brainRootKeys) ||
-        matchesSet(resolvedTarget, repoRootKeys)) {
+  const checkResolvedPath = async (canonTarget, existingAnc) => {
+    if (matchesExact(canonTarget) ||
+        matchesSet(canonTarget, otherRootKeys) ||
+        matchesSet(canonTarget, brainRootKeys) ||
+        matchesSet(canonTarget, repoRootKeys)) {
       return validEnclosingGit(existingAnc);
     }
     return false;
@@ -932,10 +1045,19 @@ export async function compileHostPathChecker({
     }
     const walked = await resolvePhysicalPath(target, memo);
     if (!walked.ok) return false;
-    if (!(await checkResolvedPath(walked.physicalPath, walked.existingAnc))) return false;
-    if (!matchesAnyLexical(walked.lexicalPath) && !matchesAnyLexical(target)) return false;
+    const canonPhysical = await canonicalizeWalkedPath(walked, memo);
+    if (!(await checkResolvedPath(canonPhysical, walked.existingAnc))) return false;
+    const canonLexWalked = await canonicalizeLexicalPath(walked.lexicalPath, memo);
+    const canonLexTarget = walked.lexicalPath === target
+      ? canonLexWalked
+      : await canonicalizeLexicalPath(target, memo);
+    if (!matchesAnyLexical(canonLexWalked) && !matchesAnyLexical(canonLexTarget)) return false;
     for (const hop of walked.callerDotDotHops) {
-      if (!(await checkResolvedPath(hop.path, hop.anc))) return false;
+      const canonHop = await canonicalizeWalkedPath(
+        { physicalPath: hop.path, existingAnc: hop.anc, missing: hop.path !== hop.anc },
+        memo,
+      );
+      if (!(await checkResolvedPath(canonHop, hop.anc))) return false;
     }
     for (const anc of walked.allDotDotAncs) {
       if (!(await validEnclosingGit(anc))) return false;

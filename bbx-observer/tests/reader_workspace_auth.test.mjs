@@ -514,3 +514,137 @@ test('repo named bbx preserves squad lead and single-repo prose across git -C an
   assert.doesNotMatch(JSON.stringify(mixedDetail),
     /MULTI_WS_USER_PROMPT_WITH_B_CONTEXT|MIXED_STEP1_BRANCH_PROSE|MIXED_STEP2_FOREIGN_READ_PROSE|REPO_B_SECRET_KEY|hunter2|SUMMARIZED_HUNTER2/);
 });
+
+test('AGY path ownership confirms Darwin case-insensitive aliases via filesystem identity and blocks case-distinct repos on case-sensitive volumes', async t => {
+  const f = fixture(t);
+  const { dir, repo, root, journal, save, branch, ts } = f;
+  save(join(root, 'instances/ui.json'), branch);
+  save(join(repo, 'README.md'), '# lowercase primary repo');
+  const upperAlias = join(dir, 'REPO');
+  const hasCaseInsensitiveAlias = Boolean(await fs.stat(upperAlias).catch(() => null));
+
+  // 1. On case-insensitive APFS, upperAlias resolves to the exact same canonical path & inode as repo
+  if (hasCaseInsensitiveAlias) {
+    const ciConv = 'c0000000-0000-4000-8000-000000000601';
+    const ciPath = join(dir, `.gemini/antigravity/brain/${ciConv}/.system_generated/logs/transcript.jsonl`);
+    save(ciPath, jsonl([
+      { type: 'USER_INPUT', created_at: ts, content: 'CASE_INSENSITIVE_SAME_REPO_PROMPT' },
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'CI_STEP1_BRANCH',
+        tool_calls: [{ id: 'ci1', name: 'bbx_branch', arguments: JSON.stringify({
+          repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+        }) }] },
+      { type: 'GENERIC', created_at: ts, tool_call_id: 'ci1', content: JSON.stringify({
+        ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+      }) },
+      { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'CI_STEP2_ALIAS_READ_PROSE',
+        tool_calls: [{ id: 'ci2', name: 'read_file', arguments: JSON.stringify({ Path: join(upperAlias, 'README.md') }) }] },
+      { type: 'GENERIC', created_at: ts, tool_call_id: 'ci2', content: '# lowercase primary repo' },
+    ]));
+    save(journal, jsonl([
+      { event_id: 'evt_ci_hook', ts, component: 'runtime_hook', action: 'post_tool_bbx',
+        exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+        local_only: { repo, workspace: repo, conversation_id: ciConv, transcript_path: ciPath, raw_diag: '' } },
+      agyResponse(repo, ciConv, 1, ts, 10),
+      agyResponse(repo, ciConv, 2, ts, 11),
+    ]));
+    const ciDetail = await readDetail(repo, `agy:${ciConv}`);
+    assert.match(JSON.stringify(ciDetail), /CASE_INSENSITIVE_SAME_REPO_PROMPT/);
+    assert.match(JSON.stringify(ciDetail), /CI_STEP2_ALIAS_READ_PROSE/);
+  }
+
+  // 2. On a case-sensitive volume where /.../repo and /.../REPO are independent repositories with distinct canonical paths & inodes,
+  //    both read_file(/.../REPO/secret.env) and bbx_status({ repo: /.../REPO }) must be rejected as foreign.
+  let csUpperRepo = upperAlias;
+  if (hasCaseInsensitiveAlias) {
+    const backingRepo = secondRepo(f);
+    save(join(backingRepo, 'secret.env'), 'CASE_SENSITIVE_UPPER_SECRET=topsecret');
+    const remap = target => {
+      if (typeof target !== 'string') return target;
+      if (target === upperAlias) return backingRepo;
+      if (target.startsWith(upperAlias + '/')) return backingRepo + target.slice(upperAlias.length);
+      return target;
+    };
+    const origLstat = fs.lstat.bind(fs);
+    const origRealpath = fs.realpath.bind(fs);
+    const origOpen = fs.open.bind(fs);
+    const origReaddir = fs.readdir.bind(fs);
+    const origReadlink = fs.readlink.bind(fs);
+    t.mock.method(fs, 'lstat', (p, ...rest) => origLstat(remap(p), ...rest));
+    t.mock.method(fs, 'realpath', async (p, ...rest) => {
+      const actual = await origRealpath(remap(p), ...rest);
+      if (typeof p === 'string' && (p === upperAlias || p.startsWith(upperAlias + '/'))) {
+        if (actual === backingRepo) return upperAlias;
+        if (actual.startsWith(backingRepo + '/')) return upperAlias + actual.slice(backingRepo.length);
+      }
+      return actual;
+    });
+    t.mock.method(fs, 'open', (p, ...rest) => origOpen(remap(p), ...rest));
+    t.mock.method(fs, 'readdir', (p, ...rest) => origReaddir(remap(p), ...rest));
+    t.mock.method(fs, 'readlink', (p, ...rest) => origReadlink(remap(p), ...rest));
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+  } else {
+    mkdirSync(join(csUpperRepo, '.git/objects'), { recursive: true });
+    mkdirSync(join(csUpperRepo, '.git/refs'), { recursive: true });
+    save(join(csUpperRepo, '.git/HEAD'), 'ref: refs/heads/main');
+    save(join(csUpperRepo, 'secret.env'), 'CASE_SENSITIVE_UPPER_SECRET=topsecret');
+  }
+
+  const csReadConv = 'c0000000-0000-4000-8000-000000000602';
+  const csReadPath = join(dir, `.gemini/antigravity/brain/${csReadConv}/.system_generated/logs/transcript.jsonl`);
+  save(csReadPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'CS_READ_PRIVATE_USER_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'CS_READ_STEP1_PROSE',
+      tool_calls: [{ id: 'csr1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'csr1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'CS_READ_STEP2_FOREIGN_PROSE',
+      tool_calls: [{ id: 'csr2', name: 'read_file', arguments: JSON.stringify({ Path: join(csUpperRepo, 'secret.env') }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'csr2', content: 'CASE_SENSITIVE_UPPER_SECRET=topsecret' },
+  ]));
+
+  const csBbxConv = 'c0000000-0000-4000-8000-000000000603';
+  const csBbxPath = join(dir, `.gemini/antigravity/brain/${csBbxConv}/.system_generated/logs/transcript.jsonl`);
+  save(csBbxPath, jsonl([
+    { type: 'USER_INPUT', created_at: ts, content: 'CS_BBX_PRIVATE_USER_PROMPT' },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 1, content: 'CS_BBX_STEP1_PROSE',
+      tool_calls: [{ id: 'csb1', name: 'bbx_branch', arguments: JSON.stringify({
+        repo, branch: 'feat/ui', gate: 'true', goal: 'g',
+      }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'csb1', content: JSON.stringify({
+      ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
+    }) },
+    { type: 'PLANNER_RESPONSE', created_at: ts, step_index: 2, content: 'CS_BBX_STEP2_FOREIGN_STATUS_PROSE',
+      tool_calls: [{ id: 'csb2', name: 'bbx_status', arguments: JSON.stringify({ repo: csUpperRepo }) }] },
+    { type: 'GENERIC', created_at: ts, tool_call_id: 'csb2', content: JSON.stringify({ ok: true, runs: [] }) },
+  ]));
+
+  save(journal, jsonl([
+    { event_id: 'evt_csr_hook', ts, component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: csReadConv, transcript_path: csReadPath, raw_diag: '' } },
+    { event_id: 'evt_csb_hook', ts, component: 'runtime_hook', action: 'post_tool_bbx',
+      exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo, conversation_id: csBbxConv, transcript_path: csBbxPath, raw_diag: '' } },
+    agyResponse(repo, csReadConv, 1, ts, 10),
+    agyResponse(repo, csReadConv, 2, ts, 11),
+    agyResponse(repo, csBbxConv, 1, ts, 12),
+    agyResponse(repo, csBbxConv, 2, ts, 13),
+  ]));
+
+  const csReadDetail = await readDetail(repo, `agy:${csReadConv}`);
+  assert.deepEqual(csReadDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(csReadDetail),
+    /CS_READ_PRIVATE_USER_PROMPT|CS_READ_STEP2_FOREIGN_PROSE|CASE_SENSITIVE_UPPER_SECRET|topsecret/);
+
+  const csBbxDetail = await readDetail(repo, `agy:${csBbxConv}`);
+  assert.deepEqual(csBbxDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
+  assert.doesNotMatch(JSON.stringify(csBbxDetail),
+    /CS_BBX_PRIVATE_USER_PROMPT|CS_BBX_STEP2_FOREIGN_STATUS_PROSE/);
+});

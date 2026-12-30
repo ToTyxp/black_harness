@@ -99,6 +99,7 @@ function instanceRows(facts, orphan) {
       const valid = proof && ['reviewed_sha', 'main_base_sha', 'contract_version'].every(k => proof[k] === review[k]);
       const bound = valid ? proof : {};
       const entry = { ...review, instance_id: id,
+        prior_reviewed_sha: review.prior_reviewed_sha ?? bound.prior_reviewed_sha ?? null,
         mode: review.mode ?? review.review_mode ?? bound.review_mode ??
           (review.gate_only_refresh || bound.gate_only_refresh ? 'gate_only_skip' : 'trunk_final'),
         started_at: timing.started_at ?? null, ended_at: timing.ended_at ?? null,

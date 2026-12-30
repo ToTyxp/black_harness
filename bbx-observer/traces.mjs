@@ -5,8 +5,8 @@ import { authenticate, isLock, parseSubagentLock, transcriptLines } from './lock
 import { CanonicalFact, QueryError, count, detailId, goalSummary, identifier, localPath,
   positiveCount, shortText, timestamp } from './projection.mjs';
 import { ByteBudgetLru, JsonlTailCursor, compileHostPathChecker, decode, directoryHasEscapingSymlink,
-  hash, inspect, names, pathKey, read, resolvePhysicalPath, resolveTrustedGuidanceRoots, roots, systemPath,
-  verifyRecursiveDirectoryScope, withFile } from './vault.mjs';
+  hash, inspect, names, read, resolvePhysicalPath, resolveTrustedGuidanceRoots, roots, systemPath,
+  verifyRecursiveDirectoryScope, verifyRepoAliases, withFile } from './vault.mjs';
 
 const invalid = () => new QueryError('INVALID_DETAIL');
 const unavailable = () => new QueryError('TRACE_UNAVAILABLE');
@@ -152,7 +152,7 @@ function callEvidence(p) {
 
 function newIndex() {
   return { meta: null, spans: [], calls: [], open: null, oversized_line: 0, invalid_json: 0,
-    usage: Object.create(null), pendingUsage: {}, startedMs: null, childResponses: new Set(),
+    usage: Object.create(null), pendingUsage: {}, startedMs: null, childResponses: Object.create(null),
     roots: Object.create(null), responses: Object.create(null), baseline: null };
 }
 
@@ -178,8 +178,8 @@ function addUsage(target, usage) {
 function childUsage(index, p, id) {
   const response = p.response_id ?? p.usage?.response_id ?? p.token_usage?.response_id;
   if (typeof response === 'string' && response) {
-    if (index.childResponses.has(response)) return;
-    index.childResponses.add(response);
+    if (Object.hasOwn(index.childResponses, response)) return;
+    index.childResponses[response] = 1;
   }
   if (id) addUsage(index.usage[id] ??= {}, usageTokens(p));
   else if (p.turn_id == null && index.open) addUsage(index.pendingUsage, usageTokens(p));
@@ -2973,10 +2973,20 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
   if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
   const indexed = await indexTranscript(conv_id, caches.transcripts);
   const boundaries = new Set(), conflicts = new Set();
-  const norm = p => process.platform === 'darwin' ? pathKey(p) : p;
-  const normPaths = [...paths].map(norm);
-  const normRepoSet = new Set(normPaths);
-  const hasRepoPath = target => paths.has(target) || normRepoSet.has(norm(target));
+  const candidateRepoPaths = new Set();
+  for (const info of indexed.rejected.values()) {
+    for (const p of info.bbxRepos ?? []) if (typeof p === 'string') candidateRepoPaths.add(p);
+    for (const p of info.hostRepos ?? []) if (typeof p === 'string') candidateRepoPaths.add(p);
+  }
+  for (const rawStep of indexed.steps.values()) {
+    for (const p of rawStep.host_repos ?? []) if (typeof p === 'string') candidateRepoPaths.add(p);
+    if (typeof rawStep.repo === 'string') candidateRepoPaths.add(rawStep.repo);
+    for (const item of rawStep.bbx_calls ?? []) if (typeof item.repo === 'string') candidateRepoPaths.add(item.repo);
+    for (const item of rawStep.tools ?? []) if (typeof item.repo === 'string') candidateRepoPaths.add(item.repo);
+  }
+  const verifiedRepoPaths = await verifyRepoAliases(paths, candidateRepoPaths, pathMemo);
+  const hasRepoPath = target => typeof target === 'string' &&
+    (verifiedRepoPaths.has(target) || verifiedRepoPaths.has(systemPath(target)));
   const delegateAuth = { hasRepoPath, sessionAnchored: hasDelegateSessionAnchor };
   const runtimeRoots = roots();
   const ownBrainRoot = join(runtimeRoots.brain, conv_id);

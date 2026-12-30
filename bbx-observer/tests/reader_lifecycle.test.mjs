@@ -301,19 +301,64 @@ test('the timeline attaches live and historical readonly turns to the registered
   assert.match(JSON.stringify(lead), /linked-live|live-session/);
 });
 
-test('Darwin recovers APFS spelling and historical workspace hashes without accepting arbitrary symlinks',
+test('Darwin recovers APFS spelling and historical workspace hashes without merging distinct case-sensitive repos',
   { skip: process.platform !== 'darwin' }, async t => {
-    const { repo, dir, event, journal, save } = fixture(t);
+    const f = fixture(t);
+    const { repo, dir, event, journal, save } = f;
     const alias = join(dir, 'REPO');
-    if (!(await fs.stat(alias).catch(() => null))) return t.skip('case-sensitive filesystem');
-    const child = (await readStatus(repo)).branches[0].child_wt;
-    const hash = createHash('sha256').update(join(alias, '.git')).digest('hex').slice(0, 16);
-    const oldChild = child.replace(/\.bbx-worktrees-\w+/, '.bbx-worktrees-' + hash);
-    save(journal, [alias, repo, child, oldChild].map((repo, i) =>
-      JSON.stringify({ ...event, event_id: 'id' + i, local_only: { repo } })).join('\n'));
-    assert.deepEqual((await readRepos()).map(ref => ref.repo), [repo]);
-    assert.equal((await readStatus(alias)).branches[0].child_wt, child);
-    assert.equal((await readStatus(repo)).events.length, 4);
+    const isCaseInsensitive = Boolean(await fs.stat(alias).catch(() => null));
+    if (isCaseInsensitive) {
+      const child = (await readStatus(repo)).branches[0].child_wt;
+      const hash = createHash('sha256').update(join(alias, '.git')).digest('hex').slice(0, 16);
+      const oldChild = child.replace(/\.bbx-worktrees-\w+/, '.bbx-worktrees-' + hash);
+      save(journal, [alias, repo, child, oldChild].map((rPath, i) =>
+        JSON.stringify({ ...event, event_id: 'id' + i, local_only: { repo: rPath } })).join('\n'));
+      assert.deepEqual((await readRepos()).map(ref => ref.repo), [repo]);
+      assert.equal((await readStatus(alias)).branches[0].child_wt, child);
+      assert.equal((await readStatus(repo)).events.length, 4);
+    }
+
+    // Simulate / exercise a case-sensitive volume where join(dir, 'repo') and join(dir, 'REPO') are independent repositories
+    if (isCaseInsensitive) {
+      const backing = secondRepo(f);
+      const remap = target => {
+        if (typeof target !== 'string') return target;
+        if (target === alias) return backing;
+        if (target.startsWith(alias + '/')) return backing + target.slice(alias.length);
+        return target;
+      };
+      const origLstat = fs.lstat.bind(fs);
+      const origRealpath = fs.realpath.bind(fs);
+      const origOpen = fs.open.bind(fs);
+      const origReaddir = fs.readdir.bind(fs);
+      t.mock.method(fs, 'lstat', (p, ...rest) => origLstat(remap(p), ...rest));
+      t.mock.method(fs, 'realpath', async (p, ...rest) => {
+        const actual = await origRealpath(remap(p), ...rest);
+        if (typeof p === 'string' && (p === alias || p.startsWith(alias + '/'))) {
+          if (actual === backing) return alias;
+          if (actual.startsWith(backing + '/')) return alias + actual.slice(backing.length);
+        }
+        return actual;
+      });
+      t.mock.method(fs, 'open', (p, ...rest) => origOpen(remap(p), ...rest));
+      t.mock.method(fs, 'readdir', (p, ...rest) => origReaddir(remap(p), ...rest));
+      syncBuiltinESMExports();
+      t.after(() => {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      });
+    } else {
+      mkdirSync(join(alias, '.git/objects'), { recursive: true });
+      mkdirSync(join(alias, '.git/refs'), { recursive: true });
+      save(join(alias, '.git/HEAD'), 'ref: refs/heads/main');
+    }
+    save(journal, [
+      JSON.stringify({ ...event, event_id: 'cs-lower', local_only: { repo } }),
+      JSON.stringify({ ...event, event_id: 'cs-upper', local_only: { repo: alias } }),
+    ].join('\n'));
+    assert.deepEqual((await readRepos()).map(ref => ref.repo).sort(), [alias, repo].sort());
+    assert.deepEqual((await readStatus(repo)).events.map(e => e.event_id), ['cs-lower']);
+    assert.deepEqual((await readStatus(alias)).events.map(e => e.event_id), ['cs-upper']);
   });
 
 test('archive fallbacks never shadow current rows and invalid parents affect only their own branch', async t => {

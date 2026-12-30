@@ -77,6 +77,29 @@ test('forked Codex 0.179.0 subagent rollouts skip inherited pre-fork history and
     ['task_started', 'child-turn'], ['token_usage_record', 'child-turn'],
     ['token_usage_record', 'child-turn'], ['task_complete', 'child-turn'],
   ]);
+
+  // Growing distinct child response_ids must be accounted in ByteBudgetLru weight and evict under tight budgets
+  const baseBytes = caches.rollouts.bytes;
+  assert.ok(baseBytes > 0);
+  const manyResponses = Array.from({ length: 18 }, (_, i) => ({
+    ordinal: 8 + i, timestamp: '2026-01-01T00:00:05.000Z', type: 'token_usage_record',
+    payload: {
+      thread_id: 'child0179', turn_id: 'child-turn', root_turn_id: 'parent-turn',
+      response_id: `resp_extra_${String(i).padStart(3, '0')}_${'x'.repeat(24)}`,
+      usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 1 },
+    },
+  }));
+  appendFileSync(rollout(dir, 'child0179'), '\n' + jsonl(manyResponses));
+  const afterMany = await indexCodexRollouts(caches);
+  assert.ok(caches.rollouts.bytes > baseBytes + 400);
+  const afterManyCold = await indexCodexRollouts(createTraceCaches());
+  assert.deepEqual(afterMany, afterManyCold);
+  const fullSize = caches.rollouts.size;
+  const tightLimit = caches.rollouts.bytes - 120;
+  const tightRollouts = new ByteBudgetLru(tightLimit);
+  await indexCodexRollouts({ ...createTraceCaches(), rollouts: tightRollouts });
+  assert.ok(tightRollouts.bytes <= tightLimit);
+  assert.ok(tightRollouts.size < fullSize);
 });
 
 test('locked squad lead keeps lock billing after compound host commands and unverified BBX shell lines', async t => {
