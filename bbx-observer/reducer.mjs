@@ -165,7 +165,7 @@ function roundOutcome(row, unknown, lease, superseded = false) {
   return settled ? 'finished' : 'pending';
 }
 
-function materializeRounds(g, run, wave, owner, children) {
+function materializeRounds(g, run, wave, owner, children, failedLocalGates = null) {
   const gates = new Map();
   const absorbed = new Set();
   for (const pub of run.publications ?? [run.landed ?? run.partial_landed]) {
@@ -212,6 +212,7 @@ function materializeRounds(g, run, wave, owner, children) {
     gates.set(slice_id, local);
     gates.set(row, local);
     if (status === 'failed' || status === 'blocked') {
+      if (status === 'failed') failedLocalGates?.add(local.id);
       const later = run.slices[slice_id].rounds.slice(round);
       const settledRow = r => r && (r.state === 'finished' || r.ended_at != null || r.ok != null ||
         r.fence_ok != null || r.turn?.exit_code != null || (r.local_verify ?? r.verify)?.ok != null);
@@ -445,6 +446,7 @@ function covered(output, reviews, ancestors) {
 export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs = 0, leases = [] } = {}) {
   const { instances, runs, delegations, events, steps, children } = linked;
   const graphs = new Map(), branches = new Map(), unknownTickets = new Set(), hostDenials = new Map();
+  const failedLocalGates = new Set();
   function lost(g, node, lease) {
     if (lease.state !== 'UNKNOWN' || lease.detail === 'DEPENDENCY_WAIT') return;
     const id = JSON.stringify([lease.run_id, lease.slice_id, lease.lease_id, lease.generation]);
@@ -509,7 +511,7 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
       const lead = state.leads.filter(n => time(n.started_at) <= time(run.created_at)).sort((a, b) => time(b.started_at) - time(a.started_at))[0];
       g.edge(lead ?? open, wave, 'dispatch');
     }
-    const gates = materializeRounds(g, run, wave, row, children);
+    const gates = materializeRounds(g, run, wave, row, children, failedLocalGates);
     if (run.corrupt) {
       g.graph.corrupt_runs++;
       g.alert('CONTROL_STATE_INCOMPLETE', wave);
@@ -620,14 +622,18 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
       g.edge(state.open, node, 'contract');
       g.alert('HARD_EXEC_FAIL', node, state.merge || state.reviews.some(r => time(r.r.ended_at) > time(e.ts)));
     } else {
+      const boundGateId = e.bound_round
+        ? `local_gate:${e.bound_round.run_id}:${e.bound_round.slice_id}:${e.bound_round.round_id}`
+        : null;
+      const coveredByLocalGate = Boolean(boundGateId && failedLocalGates.has(boundGateId));
       if (e.failed_review && state && e.trace_id === state.g.graph.trace_id) g.edge(state.open, node, 'contract');
       if (e.action === 'pre_tool_deny' || e.anomaly_type === 'SUBAGENT_GUARD_DENY') {
         if (!agySessionId(e.session_ref)) continue;
         const session = 'host:' + e.session_ref;
         if (!hostDenials.has(session)) hostDenials.set(session, []);
         hostDenials.get(session).push({ g, node });
-      } else if (e.anomaly_type === 'GIT_FENCE_DENY' && !e.bound_round) g.alert('SECURITY_DENY', node);
-      else if ((e.action === 'turn_failed' && e.exit_code !== 130 && e.is_anomaly !== false) ||
+      } else if (e.anomaly_type === 'GIT_FENCE_DENY' && !coveredByLocalGate) g.alert('SECURITY_DENY', node);
+      else if ((e.action === 'turn_failed' && e.exit_code !== 130 && e.is_anomaly !== false && !coveredByLocalGate) ||
                (e.failed_review && e.action === 'budget_rejected')) {
         g.alert('HARD_EXEC_FAIL', node);
       }

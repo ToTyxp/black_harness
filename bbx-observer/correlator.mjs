@@ -481,7 +481,7 @@ function workerRound(run, slice_id, item, round, index, byAttempt, byEvent, used
     (positiveCount(item.generation) && positiveCount(round.generation) && round.generation < item.generation);
   return { row: round, slice_id, round: index + 1, infer, unknown: !!unknown, superseded, startedIds,
     lease, recovery: recovery?.origin === round ? recovery.ticket : null,
-    read_pins: fixedPins(item, round, index, lease, recovery), audit_event_ids: [],
+    read_pins: fixedPins(item, round, index, lease, recovery), audit_event_ids: [], failure_event_ids: [],
     events: infer ? linked.filter(e => metered(e, states) || retry(e)) : [], subturns: [...subturns.values()].sort((a, b) => a.context_index - b.context_index),
     tier_retries: Math.max(0, tiers.length - 1 + (pendingTier ? 1 : 0), linked.filter(retry).length) };
 }
@@ -1282,6 +1282,74 @@ function bindFenceAudits(events, runs) {
   }
 }
 
+function bindWorkerFailures(events, runs) {
+  const byReceipt = new Map(), byAttemptId = new Map();
+  for (const run of runs.values()) for (const part of run.rounds) {
+    part.failure_event_ids.length = 0;
+    const r = part.row;
+    const states = { ...r.attempt_states, ...r.context_attempt_states };
+    const attemptIds = new Set([
+      r.budget?.attempt_id,
+      ...Object.keys(states),
+      ...(r.turn?.metrics?.authorized_attempt_ids ?? []),
+      ...(r.turn?.authorized_attempt_ids ?? []),
+    ].filter(id => typeof id === 'string' && id.length > 0));
+    if (typeof r.budget?.attempt_id === 'string' && r.budget.attempt_id.length > 0 && r.turn?.ok === false) {
+      attemptIds.add(`${r.budget.attempt_id}:ctx${(r.context_rounds ?? 0) + 1}`);
+    }
+    const entry = { run, part, attemptIds };
+    if (typeof r.turn?.preflight_event_id === 'string' && r.turn.preflight_event_id) {
+      append(byReceipt, r.turn.preflight_event_id, entry);
+    }
+    for (const aid of attemptIds) append(byAttemptId, aid, entry);
+  }
+  const candidates = [], byRound = new Map();
+  for (const event of events) {
+    if (event.bound_round || event.inference || event.provider !== 'codex' ||
+        !['turn_failed', 'budget_rejected'].includes(event.action) ||
+        ['review', 'exec', 'consult'].includes(role(event))) continue;
+    const explicitLeaseId = event.metrics?.lease_id ??
+      (event.lease_id && event.lease_id !== event.correlation_id ? event.lease_id : null);
+    const compatible = ({ run, part, attemptIds }) =>
+      (!event.instance_id || event.instance_id === run.instance_id) &&
+      (!event.run_id || event.run_id === run.run_id) &&
+      (!event.slice_id || event.slice_id === part.slice_id) &&
+      (!explicitLeaseId || !part.row.lease_id || explicitLeaseId === part.row.lease_id) &&
+      (event.generation == null || part.row.generation == null || event.generation === part.row.generation) &&
+      (!event.correlation_id || !attemptIds.size || attemptIds.has(event.correlation_id));
+    const matchesReceipt = entry => {
+      const pf = entry.part.row.turn?.preflight_event_id;
+      return Boolean(pf && (event.event_id === pf || event.preflight_event_id === pf));
+    };
+    const receiptPool = [
+      ...(byReceipt.get(event.event_id) ?? []),
+      ...(event.preflight_event_id && event.preflight_event_id !== event.event_id
+        ? (byReceipt.get(event.preflight_event_id) ?? []) : []),
+    ].filter(compatible);
+    const uniqueReceipt = [...new Set(receiptPool)];
+    let match = only(uniqueReceipt);
+    if (!match && !uniqueReceipt.length && event.correlation_id) {
+      const attemptPool = [...new Set((byAttemptId.get(event.correlation_id) ?? []).filter(entry =>
+        compatible(entry) && (!entry.part.row.turn?.preflight_event_id || matchesReceipt(entry))))];
+      match = only(attemptPool);
+    }
+    if (!match) continue;
+    candidates.push({ event, match });
+    append(byRound, match.part, event);
+  }
+  for (const { event, match } of candidates) {
+    if (byRound.get(match.part)?.length !== 1) continue;
+    const { run, part } = match;
+    event.instance_id = run.instance_id;
+    event.bound_round = {
+      run_id: run.run_id,
+      slice_id: part.slice_id,
+      round_id: part.row.round_id ?? `r${part.round}`,
+    };
+    part.failure_event_ids.push(event.event_id);
+  }
+}
+
 // Only the reader supplies authenticated checkout aliases. Never infer repo ownership from a basename.
 export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [] }) {
   if (!localPath(repo)) throw new QueryError('INVALID_REPO');
@@ -1358,6 +1426,7 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
     events.push({ ...event, inference: metered(event), ...(failedReview ? { failed_review: true } : {}) });
   }
   bindFenceAudits(events, runs);
+  bindWorkerFailures(events, runs);
   for (const event of events) {
     event.session_ref = event.host_session_id ?? event.conv_id ?? null;
     if (!event.instance_id && event.component === 'worktree_occ' &&
@@ -1375,7 +1444,8 @@ export function correlateFacts({ repo, facts, checkoutPaths = [], live_turns = [
     }
     event.instance_id ??= runs.get(event.run_id)?.instance_id;
     const row = instances.get(event.instance_id);
-    event.trace_id = row && active(row, event.ts) ? row.trace_id : 'unbound_stream';
+    const boundRun = event.bound_round ? runs.get(event.bound_round.run_id) : null;
+    event.trace_id = boundRun?.trace_id ?? (row && active(row, event.ts) ? row.trace_id : 'unbound_stream');
   }
   const live = live_turns.filter(t => paths.has(t.repo));
   for (const t of live) grant(t.session_id, t.turn_id);

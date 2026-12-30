@@ -473,3 +473,74 @@ class ObserverSubprojectPublicationTests(_ObserverSubprojectBase):
             [(1, "bbx_review"), (2, "bbx_review"), (4, "bbx_merge_main")],
         )
         self.verify_trace(repo, snap, instances=0, merges=1, history_reviews=2, runs=0, slice_rounds=0, started_attempts=0)
+
+    def test_context_not_found_pre_start_failure_alerts_once_and_closes_on_rework_e2e(self):
+        repo = self.tmp / "ctx-miss-repo"
+        self.init_repo(repo)
+        branch = "feat/ctx-miss"
+        common = (str(repo), "--branch", branch)
+        self._local_bbx(
+            self.runtime, "branch", *common,
+            "--goal", "Verify CONTEXT_NOT_FOUND alert lifecycle", "--gate", "true",
+        )
+        bad_spec = {
+            "slice_id": "one",
+            "intent": "Read missing line range",
+            "context_refs": ["missing.txt:1-1"],
+            "scope": {"allowed": ["result.txt"]},
+            "verify_cmd": "test -s result.txt",
+        }
+        with patch("assembly.bbx_cli.launch_jobs"):
+            ticket, = self._local_bbx(
+                self.runtime, "submit", *common,
+                "--request-id", "ctx-miss-req", "--run-id", "ctx-miss-run",
+                "--slices", json.dumps([bad_spec]),
+            )["tickets"]
+
+        with patch.object(self.runtime.runner, "run_turn") as worker_mock:
+            failed_res = self.runtime.occ.run_job(repo, lease_id=ticket["lease_id"], generation=ticket["generation"])
+            worker_mock.assert_not_called()
+        self.assertEqual(failed_res["reason"], "CONTEXT_NOT_FOUND")
+        self.wait_pair_ticket(common, ticket, failed=True)
+
+        # Before rework: exactly one HARD_EXEC_FAIL alert (on local_gate:r1), zero air LLM nodes, zero unbound HARD_EXEC_FAIL!
+        failed_snap, (r1_detail,) = self.trace(repo, "slice:ctx-miss-run/one/1")
+        self.assertIsNone(r1_detail["local_verify"])
+        gate_r1 = "local_gate:ctx-miss-run:one:r1"
+        all_failed_nodes = [n for g in failed_snap["traces"] for n in g["nodes"]]
+        gate_node, = (n for n in all_failed_nodes if n["id"] == gate_r1)
+        self.assertEqual(gate_node["det_metrics"]["failure_class"], "CONTEXT_NOT_FOUND")
+        self.assertEqual(
+            [(a["code"], a["node_id"]) for a in failed_snap["alerts"]["active"]],
+            [("HARD_EXEC_FAIL", gate_r1)],
+        )
+        self.assertFalse(any(n["id"] == "worker_infer:ctx-miss-run:one:r1" for n in all_failed_nodes))
+        self.verify_trace(repo, failed_snap, instances=1, runs=1, slice_rounds=1, started_attempts=0)
+
+        # Rework: fix context_refs via update-spec and complete r2 -> HARD_EXEC_FAIL closes cleanly!
+        fixed_patch = {
+            "context_refs": [],
+            "scope": {"allowed": ["result.txt"], "protected": []},
+        }
+        self._local_bbx(self.runtime, "update-spec", str(repo), "ctx-miss-run", "one", "--patch", json.dumps(fixed_patch))
+
+        def ok_worker(request, *, request_id):
+            request.confirm_start(request.budget.attempt_id)
+            return replace(
+                complete(request, "result.txt", contents={"result.txt": "fixed\n"}, session_id="ctx-rework-worker"),
+                metrics={"policy_id": "guard:rpc_roles.worker.readonly", "input_tokens": 29, "output_tokens": 7},
+            )
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=ok_worker):
+            self._local_bbx(self.runtime, "run", str(repo), "ctx-miss-run", "one", "--auto-stage")
+        self._local_bbx(self.runtime, "land-batch", str(repo), "ctx-miss-run")
+
+        fixed_snap, _ = self.trace(repo)
+        self.assertEqual(fixed_snap["alerts"]["active"], [])
+        self.assertEqual(
+            [(a["code"], a["node_id"]) for a in fixed_snap["alerts"]["closed"]],
+            [("HARD_EXEC_FAIL", gate_r1)],
+        )
+        tree_graph, = (g for g in fixed_snap["traces"] if g["trace_id"] != "unbound_stream")
+        self.assertEqual(tree_graph["bill"]["llm"]["input_tokens"], 29)
+        self.verify_trace(repo, fixed_snap, instances=1, runs=1, slice_rounds=2, started_attempts=1)

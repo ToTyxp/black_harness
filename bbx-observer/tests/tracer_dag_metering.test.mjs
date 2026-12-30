@@ -568,3 +568,74 @@ test('ordinary plan sub-branches join trunk tree before and after bbx_merge_bran
   assert.equal(ambigLinked.instances.get('inst-left').parent_instance_id, undefined);
   assert.equal(ambigLinked.instances.get('inst-left').trace_id, 'tree:inst-left');
 });
+
+test('pre-start CONTEXT_NOT_FOUND worker turn_failed binds to round, alerts once on local_gate, and closes on rework', () => {
+  const ctxFailEvt = fact('ledger_turn', 'evt-ctx-miss', {
+    event_id: 'evt-ctx-miss', provider: 'codex', component: 'codex_runner', action: 'turn_failed',
+    correlation_id: 'att-ctx-miss', lease_id: 'att-ctx-miss', exit_code: 1, is_anomaly: true,
+    anomaly_type: 'TURN_EXEC_ERROR', reason: 'CONTEXT_NOT_FOUND', start_unknown: false,
+    metrics: { policy_id: 'guard:rpc_roles.worker.readonly', authorized_attempt_ids: [],
+      started_attempt_ids: [], unknown_attempt_ids: [] },
+  }, 2);
+  const failedRound = {
+    round_id: 'r1', lease_id: 'l1', generation: 1, dispatch_kind: 'worker', state: 'finished',
+    ok: false, reason: 'CONTEXT_NOT_FOUND', budget: { attempt_id: 'att-ctx-miss' }, attempt_states: {},
+    turn: {
+      ok: false, exit_code: 1, phase: 'context', reason: 'CONTEXT_NOT_FOUND', start_unknown: false,
+      started_attempt_ids: [], preflight_event_id: 'evt-ctx-miss',
+      metrics: { authorized_attempt_ids: [], started_attempt_ids: [], unknown_attempt_ids: [] },
+    },
+  };
+  const reworkEvt = turn('evt-r2-ok', {
+    policy_id: 'guard:rpc_roles.worker.readonly', correlation_id: 'att-r2',
+    session_id: 'sess-r2', turn_id: 't-r2', input_tokens: 31, output_tokens: 8, reasoning_tokens: 3,
+  }, 5);
+  const reworkRound = {
+    round_id: 'r2', lease_id: 'l2', generation: 2, dispatch_kind: 'worker', state: 'finished',
+    ok: true, fence_ok: true, pinned_oid: 'b'.repeat(40),
+    budget: { attempt_id: 'att-r2' }, attempt_states: { 'att-r2': 'started' },
+    turn: {
+      ok: true, exit_code: 0, worker_state: 'completed', session_id: 'sess-r2', turn_id: 't-r2',
+      started_attempt_ids: ['att-r2'], preflight_event_id: 'evt-r2-ok',
+      metrics: { authorized_attempt_ids: ['att-r2'], started_attempt_ids: ['att-r2'], unknown_attempt_ids: [] },
+    },
+    verify: { ok: true, exec_ms: 4 },
+  };
+
+  // 1. Before rework: bound to r1 on delivery tree, zero air worker_infer node, single HARD_EXEC_FAIL on local_gate
+  const before = replayOf([instance(), run('ctx-run', { s: { generation: 1, rounds: [failedRound] } }), ctxFailEvt], {
+    instances: 1, runs: 1, slice_rounds: 1, started_attempts: 0, ledger_events: 1, ledger_turns: 1,
+  });
+  assert.deepEqual(before.linked.events[0].bound_round, { run_id: 'ctx-run', slice_id: 's', round_id: 'r1' });
+  assert.deepEqual(before.linked.runs.get('ctx-run').rounds[0].failure_event_ids, ['evt-ctx-miss']);
+  assert.deepEqual(before.linked.runs.get('ctx-run').rounds[0].audit_event_ids, []);
+  const beforeTree = before.snapshot.traces.find(g => g.trace_id === 'tree:i');
+  assert.equal(beforeTree.nodes.some(n => n.id === 'worker_infer:ctx-run:s:r1'), false);
+  assert.ok(beforeTree.nodes.some(n => n.id === 'event:evt-ctx-miss' && n.exec_kind === 'det'));
+  assert.deepEqual(before.snapshot.traces.flatMap(g => g.alerts.active.map(a => [a.code, a.node_id])),
+    [['HARD_EXEC_FAIL', 'local_gate:ctx-run:s:r1']]);
+  assert.equal(auditReplay(before).dual_bill_ok, true);
+
+  // 2. After rework: active alerts clear completely and r1's local_gate alert moves to closed
+  const after = replayOf([
+    instance(),
+    run('ctx-run', { s: { generation: 2, rounds: [failedRound, reworkRound] } }),
+    ctxFailEvt,
+    reworkEvt,
+  ], {
+    instances: 1, runs: 1, slice_rounds: 2, started_attempts: 1, ledger_events: 2, ledger_turns: 2,
+  });
+  assert.deepEqual(after.snapshot.traces.flatMap(g => g.alerts.active), []);
+  assert.deepEqual(after.snapshot.traces.flatMap(g => g.alerts.closed.map(a => [a.code, a.node_id])),
+    [['HARD_EXEC_FAIL', 'local_gate:ctx-run:s:r1']]);
+  assert.equal(after.snapshot.traces.find(g => g.trace_id === 'tree:i').bill.llm.input_tokens, 31);
+  assert.equal(auditReplay(after).dual_bill_ok, true);
+
+  // 3. Ambiguity guard: two rounds claiming the same preflight_event_id fail closed without binding
+  const ambig = link([
+    instance(),
+    run('ctx-run', { s: { rounds: [failedRound, { ...failedRound, round_id: 'r2' }] } }),
+    ctxFailEvt,
+  ]);
+  assert.equal(ambig.events[0].bound_round, undefined);
+});
