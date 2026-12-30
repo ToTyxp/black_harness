@@ -461,6 +461,7 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
 
     def test_128_char_locked_branch_denials_and_cli_merge_commands_e2e(self):
         from datetime import datetime, timezone
+        import shlex
         from assembly.container import record_hook_verdict
         from assembly.runtime_hook import handle_stop
         from contracts.ports.guard_contract import GuardVerdict, HostToolRequest
@@ -553,9 +554,15 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
                 "Command exited with code 0.\n\nCommand output:\n" + json.dumps(payload) + "\n"
             )
 
+        quoted_slices = shlex.quote(json.dumps(sub_spec))
+        real_submit_cli = (
+            f"~/.gemini/config/plugins/bbx-runtime/bin/bbx submit {repo} "
+            f"--branch {sub} --request-id req-cli-wrap --slices {quoted_slices}"
+        )
+
         # Coordinator conversation:
-        # - step 1: CLI bbx submit WITHOUT --run-id flag, relying SOLELY on wrapped Command output run_id/preflight_event_id!
-        # - step 2: Parallel CLI merge-branch (mixed-case OID) + MCP merge-main (uppercase OID) in one step, wrapped CLI output!
+        # - step 1: Full valid CLI bbx submit with single-quoted JSON --slices containing \n, wrapped Command output receipt!
+        # - step 2: Parallel CLI merge-branch (mixed-case OID) + CLI merge-main (uppercase OID) in one step, wrapped CLI output!
         coord_cid = "coord_" + ("y" * 119)
         self.assertEqual(len(coord_cid), 125)
         coord_transcript = self.home / ".gemini/antigravity/brain" / coord_cid / ".system_generated/logs/transcript.jsonl"
@@ -566,10 +573,10 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
                 {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
                  "input_tokens": 90, "output_tokens": 10, "content": "CLI_WRAPPED_SUBMIT_STEP",
                  "tool_calls": [{"id": "sb1", "name": "run_command", "arguments": {
-                     "CommandLine": f"bbx submit {repo} --branch {sub} --request-id req-cli-wrap --verify-cmd true",
+                     "CommandLine": real_submit_cli,
                  }}]},
                 {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "sb1",
-                 "content": wrap_cli_out({"ok": True, "run_id": "run-cli-wrap"})},
+                 "content": wrap_cli_out(sub_batch)},
                 {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": now_iso,
                  "input_tokens": 110, "output_tokens": 12, "content": "CLI_MERGE_BRANCH_STEP",
                  "tool_calls": [
@@ -589,22 +596,23 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
         }), self.runtime)
 
-        # Also exercise restricted-coordinator tool summary view for wrapped CLI submit + mixed-case CLI merge-branch & MCP merge-main
+        # Also exercise restricted-coordinator tool summary view for real single-quoted --slices CLI submit + mixed-case merges
         foreign_repo = self.tmp / "foreign-cli"
         self.init_repo(foreign_repo)
         shared_cid = "shared-cli-merge-coord"
         shared_transcript = self.home / ".gemini/antigravity/brain" / shared_cid / ".system_generated/logs/transcript.jsonl"
         shared_transcript.parent.mkdir(parents=True, exist_ok=True)
+        shared_submit_receipt = {k: v for k, v in sub_batch.items() if k not in ("preflight_event_id", "instance_id")}
         shared_transcript.write_text(
             "\n".join(json.dumps(r) for r in [
                 {"type": "USER_INPUT", "created_at": now_iso, "content": "SHARED_PRIVATE_PROMPT"},
                 {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": now_iso,
                  "input_tokens": 15, "output_tokens": 2, "content": "SHARED_WRAPPED_SUBMIT_PROSE",
                  "tool_calls": [{"id": "ss0", "name": "run_command", "arguments": {
-                     "CommandLine": f"bbx submit {repo} --branch {sub} --request-id req-cli-wrap",
+                     "CommandLine": real_submit_cli,
                  }}]},
                 {"type": "GENERIC", "created_at": now_iso, "tool_call_id": "ss0",
-                 "content": wrap_cli_out({"ok": True, "run_id": "run-cli-wrap"})},
+                 "content": wrap_cli_out(shared_submit_receipt)},
                 {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": now_iso,
                  "input_tokens": 20, "output_tokens": 2, "content": "SHARED_LOCAL_MERGE_PROSE",
                  "tool_calls": [

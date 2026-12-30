@@ -2553,18 +2553,23 @@ function cliTool(args) {
     if (Object.hasOwn(args, 'repo')) return null;
     return cwdUnverified ? attachMeta({ unverified: true }) : attachMeta({});
   }
-  if (Object.hasOwn(args, 'repo') || /[\n\\$`]/.test(line)) return attachMeta({ unverified: true });
-  const source = line.trim(), rawArgv = [];
-  const word = /[ \t]*(?:"([^"]*)"|'([^']*)'|([^ \t"']+))(?=[ \t]|$)/y;
-  while (word.lastIndex < source.length) {
-    const match = word.exec(source);
-    if (!match) return attachMeta({ unverified: true });
-    if (match[1] !== undefined && match[1].includes('!')) return attachMeta({ unverified: true });
-    if (match[3] !== undefined) {
-      const checkUnquoted = rawArgv.length === 0 && match[3].startsWith('~/') ? match[3].slice(2) : match[3];
-      if (/[;&|<>(){}*?!~#\[\]]/.test(checkUnquoted)) return attachMeta({ unverified: true });
+  if (Object.hasOwn(args, 'repo')) return attachMeta({ unverified: true });
+  const cmds = splitShellCommands(line.trim());
+  if (cmds.length !== 1) return attachMeta({ unverified: true });
+  const [singleCmd] = cmds;
+  if (!singleCmd.syntaxOk || singleCmd.separator !== '' || singleCmd.openParens > 0 ||
+      singleCmd.closeParens > 0 || singleCmd.heredocBodies.length > 0 || !singleCmd.tokens.length) {
+    return attachMeta({ unverified: true });
+  }
+  const rawArgv = [];
+  for (const [tokIdx, tok] of singleCmd.tokens.entries()) {
+    if (tok.redirect || tok.isHeredoc) return attachMeta({ unverified: true });
+    if (tokIdx > 0 && (tok.raw === '~' || tok.raw.startsWith('~/'))) {
+      return attachMeta({ unverified: true });
     }
-    rawArgv.push(match[1] ?? match[2] ?? match[3]);
+    const decoded = decodeShellWord(tok.raw);
+    if (!decoded.literal || decoded.hasGlob) return attachMeta({ unverified: true });
+    rawArgv.push(decoded.value);
   }
   let argv = rawArgv;
   const viaPython = isPythonBin(argv[0]);
