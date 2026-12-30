@@ -663,8 +663,10 @@ class StdioMcpTests(unittest.TestCase):
                 text = result["content"][0]["text"]
                 if target == incompatible:
                     self.assertTrue(result["isError"])
-                    self.assertIn(f"contract version changed (bridge {bridge}, runtime {runtime})", text)
-                    self.assertIn("Reconnect MCP", text)
+                    rejection = json.loads(text)
+                    self.assertEqual(rejection["code"], "MCP_CONTRACT_MISMATCH")
+                    self.assertIn(f"contract version changed (bridge {bridge}, runtime {runtime})", rejection["error"])
+                    self.assertIn("Reconnect MCP", rejection["error"])
                 else:
                     self.assertFalse(result["isError"])
                     self.assertEqual(json.loads(text)["snapshot"], str(target))

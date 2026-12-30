@@ -181,22 +181,6 @@ class LeaseHostExam(LeaseKernelBase):
         with patch.object(os, "kill", side_effect=ProcessLookupError):
             self.assertEqual([row.state for row in self.engine.open_leases(self.repo, "delivery")], ["UNKNOWN"] * 2)
 
-    def test_dead_submitter_cannot_change_scope_and_only_ticket_generation_can_claim(self):
-        ticket, = self.submit("handoff", spec("one", "src/**")).tickets
-        key = ticket.lease_id
-        for generation in (True, 0, -1, "1", ticket.generation + 1):
-            self.check_error("LEASE_MISMATCH", self.job, key, generation)
-        with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual(self.wait(key)["state"], "UNKNOWN")
-            self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, ticket.run_id, "one",
-                             patch={"scope": {"allowed": ["other/**"]}})
-            lease, = self.engine.open_leases(self.repo, "delivery")
-            self.assertEqual((lease.state, lease.write_scope), ("UNKNOWN", ("src/**",)))
-            self.check_error("SCOPE_CONFLICT", self.submit, "other", spec("other"))
-        self.job(key)
-        self.check_error("LEASE_MISMATCH", self.job, key)
-        self.assertEqual(self.wait(key)["state"], "ABSORBED")
-
 
 class LeasePoolExam(LiveRunnerTestBase, LeaseKernelBase):
     subprocess_app_server = False

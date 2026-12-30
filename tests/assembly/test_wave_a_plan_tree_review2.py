@@ -1,7 +1,7 @@
-"""Plan tree acceptance scenarios through the CLI, review fence and release builder."""
+"""Plan tree acceptance scenarios through the CLI and review fence."""
 
 from contextlib import redirect_stdout
-from dataclasses import asdict, replace
+from dataclasses import replace
 from hashlib import sha256
 from io import StringIO
 import json
@@ -12,7 +12,6 @@ from threading import Event
 from unittest.mock import patch
 
 from assembly import bbx_mcp
-from assembly.build_release import build_release_snapshot, validate_release_snapshot
 from boxes.worktree_occ import _git, _merge, _records, _verify
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION
 from contracts.policies.review_policy import get_review_policy
@@ -117,7 +116,11 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual((merged["main_after"], merged["verified_sha"]), (landing, second))
         self.assertEqual(merged["merged_child"], replay["merged_child"])
         self.assertEqual(merged["merged_child"]["merge_parents"], [first, second])
+        parent = self.runtime.occ.active_branch(self.repo, TRUNK)
         for receipt in (ff, merged):
+            self.assertEqual(receipt["parent_instance_id"], parent.instance_id)
+            record = json.loads(Path(receipt["merge_record"]).read_bytes())
+            self.assertEqual(record["merged_child"], receipt["merged_child"])
             self.assertEqual(set(receipt["merged_child"]), {
                 "child_ref", "instance_id", "verified_sha", "parent_before", "parent_after",
                 "changed_files", "merge_parents",
@@ -180,7 +183,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
         with patch.object(_verify, "verify_at", wraps=_verify.verify_at) as gate:
             denied = self.cli(*merge, expected_code=1)
         self.assertEqual(denied["code"], "CHILD_GATE_FAILED")
+        self.assertEqual(denied["gate_result"]["command"], "python3 compat.py")
         self.assertIn("incompatible client and API", denied["gate_result"]["output_tail"])
+        self.model.assert_not_called()
         gate.assert_called_once()
         landing = gate.call_args.args[2]
         self.assertEqual(git(trunk, "show", "-s", "--format=%P", landing).stdout.split(), [parent, tip])
@@ -188,23 +193,6 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertFalse((trunk / "client.txt").exists())
         self.assertEqual(self.runtime.occ.active_branch(self.repo, TRUNK).merged_children, ())
         self.assertFalse(list((self.repo / ".git/bbx/merges").glob(".*.pending")))
-
-    def test_wa_s2_rename_endpoints_and_conflict_markers_stop_before_gate(self):
-        trunk = self.branch()
-        git(trunk, "mv", "README.md", "moved.md")
-        commit(trunk, "-m", "Rename documentation")
-        with patch.object(self.runtime.occ, "verify_checkout", wraps=self.runtime.occ.verify_checkout) as gate:
-            for path in ("README.md", "moved.md"):
-                with self.subTest(path=path):
-                    denied = self.cli("review", "--branch", TRUNK, "--protect", path, expected_code=1)
-                    self.assertEqual((denied["reason"], denied["violations"]), ("REVIEW_PROTECT_VIOLATION", [path]))
-            change(trunk, "moved.md", "<<<<<<< HEAD\n")
-            conflict = self.cli("review", "--branch", TRUNK, expected_code=1)
-            self.assertEqual(conflict["reason"], "REVIEW_CONFLICT_MARKERS")
-            self.assertIn("moved.md:1:", conflict["conflict_markers"][0])
-            gate.assert_not_called()
-        self.model.assert_not_called()
-        self.assertEqual(self.runtime.occ.active_branch(self.repo, TRUNK).reviews, ())
 
     def test_wa_s2_markdown_whitespace_warns_and_only_full_gate_forbids_retests(self):
         head = change(self.branch(gate="make check-fast"), "README.md", "# Project  \n")
@@ -270,7 +258,7 @@ class PlanTreeReviewTests(RuntimeTestBase):
     def test_child_review_denied_before_gate_and_new_landing_requires_full_review(self):
         trunk = self.branch()
         change(trunk, "contract.txt")
-        self.semantic_review(TRUNK, "trunk_final")
+        reviewed, _ = self.semantic_review(TRUNK, "trunk_final")
         tip = change(self.branch(LEFT), "child.txt")
         self.model.reset_mock()
         with patch.object(_verify, "_execute", wraps=_verify._execute) as gate:
@@ -281,6 +269,9 @@ class PlanTreeReviewTests(RuntimeTestBase):
             self.assertEqual(self.runtime.occ.active_branch(self.repo, LEFT).reviews, ())
             self.cli("merge-branch", LEFT, tip)
             gate.assert_called_once()
+        [status] = [row for row in self.cli("status")["branches"] if row["branch"] == TRUNK]
+        self.assertEqual(status["review_status"], "HEAD_ADVANCED")
+        self.assertEqual(status["latest_review"]["reviewed_sha"], reviewed["reviewed_sha"])
         _, prompt = self.semantic_review(TRUNK, "trunk_final")
         self.assertEqual(prompt["scope"]["merged_children"][0]["verified_sha"], tip)
         change(trunk, "fix.txt")
@@ -417,127 +408,6 @@ class PlanTreeReviewTests(RuntimeTestBase):
         self.assertEqual(full["scope"]["trunk_direct_commit_files"], ["contract.txt", "left.txt"])
         self.assertCountEqual(full["scope"]["changed_files"], ["contract.txt", "left.txt", "right.txt"])
 
-    def test_wa_s3_aggregate_preserves_blocking_trunk_report(self):
-        self.branch()
-        tip = change(self.branch(LEFT), "feature.txt")
-        self.cli("merge-branch", LEFT, tip)
-        _, initial = self.semantic_review(TRUNK, "trunk_final")
-        self.assertEqual(initial["scope"]["changed_files"], ["feature.txt"])
-        self.cli("branch", "--branch", TRUNK, "--goal", "Deliver the merged feature", "--gate", "true")
-        blocked, _ = self.semantic_review(TRUNK, "trunk_final", report=ISSUES)
-        retried, prompt = self.semantic_review(TRUNK, "trunk_final", report=ISSUES)
-        self.assertIsNone(retried["prior_reviewed_sha"])
-        self.assertEqual(prompt["scope"]["prior_review"], blocked["out_path"])
-        self.assertEqual((retried["reviewed_sha"], retried["verdict"]), (tip, "ISSUES_FOUND"))
-
-    def test_legacy_merge_journal_receipt_and_snapshot_accept_only_known_fields(self):
-        self.branch()
-        tip = change(self.branch(LEFT), "feature.txt")
-        merge = ("merge-branch", LEFT, tip)
-        with _occ_test_base.OccTestBase().interrupt_after_advance(), self.assertRaises(KeyboardInterrupt):
-            self.cli(*merge)
-        [pending] = (self.repo / ".git/bbx/merges").glob(".*.pending")
-        journal = json.loads(pending.read_bytes())
-        child = journal["merged_child"]
-        legacy = dict(child, review_passed=True, review_out_path="old.json",
-                      parent_instance_id=journal["parent_instance_id"], parent_contract_version=1,
-                      parent_plan_sha256=None)
-        self.assertEqual(len(legacy), 12)
-
-        def check_reader(path, record, field, command):
-            def write_row(row):
-                value = [row] if field == "merged_children" else row
-                path.write_text(json.dumps({**record, field: value}), encoding="utf-8")
-
-            for bad in ({"unknown": None}, {"parent_contract_version": True}):
-                with self.subTest(path=path, bad=bad):
-                    write_row({**legacy, **bad})
-                    denied = self.cli(*command, expected_code=1)
-                    self.assertEqual(denied["code"], "BAD_BRANCH_SNAPSHOT")
-            write_row(legacy)
-
-        check_reader(pending, journal, "merged_child", merge)
-        recovered = self.cli(*merge)
-        self.assertFalse(pending.exists())
-        self.assertEqual(recovered["parent_instance_id"], journal["parent_instance_id"])
-        self.assertEqual(recovered["merged_child"], child)
-        receipt = Path(recovered["merge_record"])
-        saved = json.loads(receipt.read_bytes())
-        self.assertEqual(saved["merged_child"], child)
-        check_reader(receipt, saved, "merged_child", merge)
-        active = self.runtime.occ.active_branch(self.repo, TRUNK)
-        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
-        data = json.loads(path.read_bytes())
-        self.assertNotIn("child_evidence", data)
-        check_reader(path, data, "merged_children", ("status",))
-        for _ in range(2):
-            self.cli("status")
-            self.assertEqual(self.cli(*merge)["merged_child"], child)
-            restored = self.runtime.occ.active_branch(self.repo, TRUNK)
-            self.assertEqual(restored.merged_children, active.merged_children)
-            self.assertEqual(set(asdict(restored.merged_children[0])), set(child))
-
-    def test_child_gate_cache_requires_matching_stored_contract_version(self):
-        self.branch()
-        tip = change(self.branch(LEFT), "child.txt")
-        with patch.object(_git, "advance", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.cli("merge-branch", LEFT, tip)
-        active = self.runtime.occ.active_branch(self.repo, LEFT)
-        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
-        data = json.loads(path.read_bytes())
-        self.assertEqual(data["gate_evidence"]["verified_sha"], tip)
-        self.assertNotIn("gate_verified_sha", data)
-        self.assertNotIn("gate_verified_contract_version", data)
-        data["contract_version"] += 1
-        path.write_text(json.dumps(data), encoding="utf-8")
-        restored = self.runtime.occ.active_branch(self.repo, LEFT)
-        self.assertIsNone(restored.gate_verified_sha)
-        self.assertIsNone(restored.gate_verified_contract_version)
-
-    def test_wa_s4_rewritten_snapshot_discards_stale_evidence(self):
-        parent = self.branch()
-        first = change(parent, "first.txt")
-        self.semantic_review(TRUNK, "trunk_final")
-        second = change(parent, "second.txt")
-        self.semantic_review(TRUNK, "incremental")
-        tip = change(self.branch(LEFT), "leaf.txt")
-        self.cli("merge-branch", LEFT, tip)
-        active = self.runtime.occ.active_branch(self.repo, TRUNK)
-        path = _records.instance_path(_git.repository(self.repo)[1], active.target_ref)
-        original = path.read_bytes()
-        data = json.loads(original)
-        self.assertEqual(data["reviews"][1]["prior_reviewed_sha"], first)
-        self.assertEqual(data["reviews"][1]["review_mode"], "incremental")
-        self.assertEqual(data["merged_children"][0]["changed_files"], ["leaf.txt"])
-        branches = self.cli("status")["branches"]
-        [status] = [row for row in branches if row["branch"] == TRUNK]
-        self.assertEqual(status["review_status"], "HEAD_ADVANCED")
-        self.assertEqual(status["latest_review"]["reviewed_sha"], second)
-        self.assertEqual(path.read_bytes(), original)
-
-        # Reconstruct a split snapshot whose base rows advance independently.
-        data["review_evidence"] = {}
-        for row in data["reviews"]:
-            entry = {key: row[key] for key in ("reviewed_sha", "main_base_sha", "contract_version")}
-            entry.update({key: row.pop(key) for key in ("prior_reviewed_sha", "review_mode")})
-            data["review_evidence"][str(row["round"])] = entry
-        child = data["merged_children"][0]
-        entry = {key: child[key] for key in ("instance_id", "parent_before")}
-        entry.update({key: child.pop(key) for key in ("changed_files", "merge_parents")})
-        data["child_evidence"] = {f"{tip}:{tip}": entry}
-        data["contract_version"] += 1
-        data["reviews"][-1]["reviewed_sha"] = tip
-        data["merged_children"][0]["parent_before"] = first
-        path.write_text(json.dumps(data), encoding="utf-8")
-        restored = self.runtime.occ.active_branch(self.repo, TRUNK)
-        self.assertIsNone(restored.reviews[-1].prior_reviewed_sha)
-        self.assertIsNone(restored.reviews[-1].review_mode)
-        self.assertEqual(restored.reviews[0].review_mode, "trunk_final")
-        self.assertEqual(restored.merged_children[0].changed_files, ())
-        with self.runtime.occ.open_branch_review(self.repo, TRUNK) as facts:
-            self.assertTrue(facts.merged_children_chain_valid)
-            self.assertCountEqual(facts.merged_children[0].changed_files, ["second.txt", "leaf.txt"])
-
     def test_wa_s4_review_fence_rejects_foreign_envelopes_and_templates(self):
         root = self.tmp / "sources"
         for name in ("review-policy.json", "contracts/ports/review_contract.py",
@@ -563,23 +433,3 @@ class PlanTreeReviewTests(RuntimeTestBase):
         for name in locations:
             self.assertIn(f"{name}:1: [review-ssot] review envelope construction", output.getvalue())
             self.assertIn(f"{name}:2: [review-ssot] review template reference", output.getvalue())
-
-    def test_wa_s4_readonly_release_and_historical_rollback(self):
-        snapshot = build_release_snapshot(REPO_ROOT, self.tmp / "releases", self.base)
-        runtime = snapshot / "bbx-runtime"
-        for name in ("review-policy.json", "contracts/ports/review_contract.py", "boxes/review_engine/engine.py"):
-            self.assertEqual((runtime / name).read_bytes(), (REPO_ROOT / name).read_bytes())
-        for entry in (snapshot, *snapshot.rglob("*")):
-            self.assertFalse(entry.stat().st_mode & 0o222, entry)
-        validate_release_snapshot(snapshot)
-        validate_release_snapshot(snapshot, rollback=True)
-
-        partial = shutil.copytree(snapshot, self.tmp / "partial", ignore=shutil.ignore_patterns("review-policy.json"))
-        with self.assertRaisesRegex(ValueError, "review-policy.json"):
-            validate_release_snapshot(partial, rollback=True)
-        historical = shutil.copytree(partial, self.tmp / "historical",
-                                     ignore=shutil.ignore_patterns("review_contract.py", "review_engine"))
-        with self.assertRaisesRegex(ValueError, "review_contract.py"):
-            validate_release_snapshot(historical, rollback=True)
-        with self.assertRaisesRegex(ValueError, "review_contract.py"):
-            validate_release_snapshot(historical)

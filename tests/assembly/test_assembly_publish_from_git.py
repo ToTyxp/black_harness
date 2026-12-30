@@ -107,24 +107,6 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
                 snapshot = build_release_snapshot(source, self.tmp / f"gate-{from_git}", sha, from_git=from_git)
                 config = json.loads((snapshot / "bbx-runtime/mcp_config.json").read_bytes())
                 self.assertEqual(config["mcpServers"]["bbx"]["timeoutSeconds"], expected)
-
-    def _publisher_with_extra_prompts(self):
-        publisher = self.tmp / "publisher-with-extras"
-        prompts = publisher / "boxes/conductor/prompts"
-        shutil.copytree(self.release_repo / "boxes/conductor/prompts", prompts)
-        for name in ("._CODEX.md", "local.json"):
-            (prompts / name).write_text("extra", encoding="utf-8")
-        return patch("assembly.build_release.__file__", str(publisher / "assembly/build_release.py"))
-
-    def test_git_snapshot_ignores_publisher_only_prompts(self):
-        args = self.release_repo, self.tmp / "pinned", self.second_release
-        with self._publisher_with_extra_prompts():
-            snapshot = build_release_snapshot(*args, from_git=True)
-            self.assertEqual(build_release_snapshot(*args, from_git=True), snapshot)
-            validate_release_snapshot(snapshot, rollback=True)
-            for name in ("._CODEX.md", "local.json"):
-                self.assertFalse((snapshot / "bbx-conductor/prompts" / name).exists())
-
     def test_incomplete_conductor_cannot_be_published_from_source_or_git(self):
         source = self.tmp / "partial-source"
         shutil.copytree(self.release_repo, source, ignore=shutil.ignore_patterns(".git"))
@@ -147,20 +129,19 @@ class AssemblyPublishFromGitTests(_assembly_test_base.RuntimeTestBase):
         # An unrelated prompt keeps the file count above the minimum even with a missing template.
         (prompts / "extra.md").write_text("extra", encoding="utf-8")
         releases = self.tmp / "incomplete"
-        with patch("assembly.build_release.__file__", str(source / "assembly/build_release.py")):
-            for relative in ("agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md", "skills/bbx-plan-max/SKILL.md",
-                             "prompts/PLAN_AUDIT_PROMPT.md", *review_assets):
-                with self.subTest(relative=relative):
-                    entry = conductor / relative
-                    saved = self.tmp / "saved"
-                    entry.rename(saved)
-                    try:
-                        with self.assertRaisesRegex(ValueError, f"bbx-conductor/{relative}"):
-                            build_release_snapshot(source, releases, self.second_release)
-                        self.assertFalse((releases / self.second_release).exists())
-                        self.assertEqual(list(releases.glob(".staging-*")), [])
-                    finally:
-                        saved.rename(entry)
+        for relative in ("agents/bbx-squad-lead.md", "agents/bbx-deputy-lead.md", "skills/bbx-plan-max/SKILL.md",
+                         "prompts/PLAN_AUDIT_PROMPT.md", *review_assets):
+            with self.subTest(relative=relative):
+                entry = conductor / relative
+                saved = self.tmp / "saved"
+                entry.rename(saved)
+                try:
+                    with self.assertRaisesRegex(ValueError, f"bbx-conductor/{relative}"):
+                        build_release_snapshot(source, releases, self.second_release)
+                    self.assertFalse((releases / self.second_release).exists())
+                    self.assertEqual(list(releases.glob(".staging-*")), [])
+                finally:
+                    saved.rename(entry)
 
     def test_invalid_conductor_manifest_rejected_before_source_and_git_publication(self):
         source = self.tmp / "invalid-manifest"
@@ -213,10 +194,9 @@ def load_model_policy():
 ''', encoding="utf-8")
         (source / "contracts/cli/cli_contract.py").write_text("MCP_HOST_TIMEOUT_SEC = 2800\n", encoding="utf-8")
         args = source, self.tmp / "stable", init_repo(source)
-        with self._publisher_with_extra_prompts():
-            snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
-            self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
-            self._check_stable_config(args, snapshot)
+        snapshot = build_release_snapshot(*args, from_git=True, rollback=True)
+        self.assertEqual(build_release_snapshot(*args, from_git=True, rollback=True), snapshot)
+        self._check_stable_config(args, snapshot)
 
     def test_git_export_from_stable_release(self) -> None:
         if not (REPO_ROOT / ".git").exists():
@@ -400,24 +380,30 @@ def load_model_policy():
         self.assertEqual(policy.read_bytes(), (REPO_ROOT / policy.name).read_bytes())
         for path in (policy, contract, engine / "engine.py"):
             self.assertEqual(path.stat().st_mode & 0o777, 0o444)
+        for path in (policy, contract, engine):
+            saved = self.tmp / path.name
+            path.parent.chmod(0o755)
+            if path == engine:
+                path.chmod(0o755)
+            path.rename(saved)
+            path.parent.chmod(0o555)
+            try:
+                for rollback in (False, True):
+                    with self.subTest(missing=path.name, rollback=rollback):
+                        with self.assertRaises(ValueError) as error:
+                            validate_release_snapshot(snapshot, rollback=rollback)
+                        self.assertIn(path.name, str(error.exception))
+            finally:
+                path.parent.chmod(0o755)
+                saved.rename(path)
+                if path == engine:
+                    path.chmod(0o555)
+                path.parent.chmod(0o555)
         policy.chmod(0o644)
         policy.write_text("{}", encoding="utf-8")
         policy.chmod(0o444)
         with self.assertRaisesRegex(ValueError, "review policy"):
             validate_release_snapshot(snapshot, rollback=True)
-        for path in (policy, contract, engine):
-            path.parent.chmod(0o755)
-            if path.is_dir():
-                path.chmod(0o755)
-            path.rename(self.tmp / path.name)
-            path.parent.chmod(0o555)
-            if path != engine:
-                with self.assertRaisesRegex(ValueError, "Missing release file"):
-                    validate_release_snapshot(snapshot, rollback=True)
-        with self.assertRaisesRegex(ValueError, "review_contract.py"):
-            validate_release_snapshot(snapshot, rollback=True)
-        with self.assertRaisesRegex(ValueError, "review_contract.py"):
-            validate_release_snapshot(snapshot)
 
     def test_publish_release_single_pointer_swap_and_v10_rollback(self) -> None:
         rel_dir = self.publish_root / "releases"

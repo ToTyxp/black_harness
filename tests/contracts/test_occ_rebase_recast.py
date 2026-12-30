@@ -13,7 +13,9 @@ from contracts.ports.runner_contract import TurnResult
 from contracts.ports.worktree_contract import BranchContract
 from contracts.primitives.batch_edits import BatchEdit
 from tests._support.lease import LeaseKernelBase, spec
-from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, parsed_prompt
+from tests.contracts._occ_test_base import (
+    DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths, complete, interrupt_at_staged_ref, parsed_prompt,
+)
 from vocab import BbxError
 
 
@@ -757,6 +759,44 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         self.assertEqual(verified["staged_oid"], retried["pinned_oid"])
         self.assertEqual(len(turns), 2)
 
+    def test_rebase_target_replays_loose_and_packed_objects_without_dispatch(self):
+        state = self.repo_state
+        for mode, file_count in (("loose", 1), ("pack", 120)):
+            with self.subTest(mode=mode):
+                worker = Mock(side_effect=lambda request: complete(request, "src/original.txt"))
+                engine = WorktreeOccEngine(worker)
+                run = engine.batch_init(
+                    self.repo, branch=f"feat/{mode}", goal="Recover target rebase", run_id=mode,
+                    slices=[{"slice_id": "one", "intent": "Change the slice", "verify_cmd": "test -f base.txt",
+                             "scope": {"allowed": ["src/**"]}}],
+                )["run"]
+                first = self.run_and_stage(engine, "one", run_id=mode)
+                wt = Path(run["slices"]["one"]["wt_real"])
+                child = Path(run["child_wt"])
+                for index in range(file_count):
+                    (child / f"target-{index}").write_text(f"Target content {index}\n")
+                commit_paths(child, "Advance the target", ".")
+                target = _git.head(child)
+                if mode == "pack":
+                    command(self.repo, "repack", "-ad")
+                with interrupt_at_staged_ref(first["staged_ref"]), self.assertRaises(KeyboardInterrupt):
+                    engine.run_slice(self.repo, mode, "one", rebase_target=True, auto_stage=True)
+                recovered = engine.reverify_slice(self.repo, mode, "one", auto_stage=True, expect_round=2)
+                self.assertTrue(recovered["resumed_pending_stage"])
+                self.assertTrue(recovered["staged"], recovered)
+                worker.assert_called_once()
+                self.assertFalse(wt.exists())
+                self.assertEqual(_git.ref_oid(self.repo, first["staged_ref"]), recovered["staged_oid"])
+                self.assertEqual(_git.line(self.repo, "rev-parse", recovered["staged_oid"] + "^"), target)
+                item = state.run(mode)["slices"]["one"]
+                self.assertEqual((item["generation"], item["attempts_used"]), (2, 1))
+                self.assertEqual([row["base_sha"] for row in item["rounds"]], [self.base, target])
+                self.assertEqual(len(recovered["full_commits"]), 1)
+                landed = engine.land_batch(self.repo, mode)
+                self.assertEqual(_git.head(child), landed["landed_oid"])
+                self.assertEqual((child / "src/original.txt").read_text(), "one\n")
+                self.assertTrue((child / f"target-{file_count - 1}").is_file())
+
     def test_recast_uses_ledger_head_after_reset(self):
         engine = WorktreeOccEngine(self.edit_worker)
         run = self.init(engine, "damaged")
@@ -766,12 +806,20 @@ with patch.object(_lease_state, "save_run", side_effect=lambda *args: os._exit(1
         imported = _git.imported_ref("batch", "damaged")
         self.assertEqual(_git.ref_oid(self.repo, imported), completed["head_sha"])
 
+        self.assertFalse(wt.exists())
         rebuilt = engine.recast_slice(self.repo, "batch", "damaged")
+        self.assertIsNone(rebuilt["archive"])
+        self.assertEqual(rebuilt["previous_head_source"], "imported_ref")
+        self.assertEqual(rebuilt["previous_head_sha"], completed["head_sha"])
         self.assertEqual(rebuilt["head_sha"], self.base)
+        self.assertEqual(_git.ref_oid(self.repo, imported), completed["head_sha"])
+        self.assertFalse(wt.exists())
         recovered = engine.recast_slice(self.repo, "batch", "damaged")
         self.assertEqual(recovered["previous_head_sha"], self.base)
         self.assertEqual(recovered["previous_head_source"], "ledger")
+        self.assertEqual(recovered["head_sha"], self.base)
         self.assertFalse(wt.exists())
+        self.assertTrue(engine.run_slice(self.repo, "batch", "damaged")["ok"])
 
     def test_recast_rejects_a_worktree_path_mismatched_in_the_ledger(self):
         engine = WorktreeOccEngine(self.unexpected_worker)

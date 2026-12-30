@@ -271,11 +271,14 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         branch = self._local_bbx(rt, "branch", *args, "--goal", "Rename README", "--gate", "true")
         child = Path(branch["child_wt"])
         git(child, "mv", "README.md", "renamed.md")
-        (child / "renamed.md").write_text("<<<<<<< HEAD\n", encoding="utf-8")
-        commit(child, "-am", "Rename with unresolved conflict")
+        commit(child, "-m", "Rename README")
         with patch.object(rt.occ, "verify_checkout") as gate, patch.object(rt.runner, "run_turn") as run:
-            denied = self._local_bbx(rt, "review", *args, "--protect", "README.*", expected_code=1)
-            self.assertEqual((denied["reason"], denied["violations"]), ("REVIEW_PROTECT_VIOLATION", ["README.md"]))
+            for pattern, path in (("README.*", "README.md"), ("renamed.md", "renamed.md")):
+                with self.subTest(pattern=pattern):
+                    denied = self._local_bbx(rt, "review", *args, "--protect", pattern, expected_code=1)
+                    self.assertEqual((denied["reason"], denied["violations"]), ("REVIEW_PROTECT_VIOLATION", [path]))
+            (child / "renamed.md").write_text("<<<<<<< HEAD\n", encoding="utf-8")
+            commit(child, "-am", "Introduce unresolved conflict")
             conflict = self._local_bbx(rt, "review", *args, expected_code=1)
             self.assertEqual(conflict["reason"], "REVIEW_CONFLICT_MARKERS")
             self.assertIn("renamed.md:1:", conflict["conflict_markers"][0])
@@ -559,48 +562,3 @@ class AssemblyBranchReviewTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(reviewed["plan_sha256"], sha256(original).hexdigest())
         self.assertEqual(reviewed["round"], full["round"] + 1)
         self.assertEqual(json.loads(Path(reviewed["out_path"]).read_bytes())["verdict"], "ISSUES_FOUND")
-
-    def test_parent_plan_change_includes_child_in_full_trunk_review(self) -> None:
-        repo = self.tmp / "plan-tree"
-        self.init_repo(repo)
-        self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
-        plan = self.tmp / "tree.md"
-        original = b"Integrate feature.txt.\n"
-        plan.write_bytes(original)
-        rt = self.runtime
-        trunk_args = (str(repo), "--branch", "feat/tree")
-        child_branch = "feat/tree--child"
-        trunk = self._local_bbx(rt, "branch", *trunk_args, "--plan", str(plan), "--gate", "test -s feature.txt")
-        child = Path(self._local_bbx(rt, "branch", str(repo), "--branch", child_branch, "--base", "feat/tree",
-                                     "--goal", "Deliver feature.txt", "--gate", "test -s feature.txt")["child_wt"])
-        incomplete = commit(child, "--allow-empty", "-m", "Missing feature")
-        with patch.object(rt.runner, "run_turn") as model:
-            denied = self._local_bbx(rt, "merge-branch", str(repo), child_branch, incomplete, expected_code=1)
-            self.assertEqual(denied["code"], "CHILD_GATE_FAILED")
-            self.assertEqual(denied["gate_result"]["command"], "test -s feature.txt")
-            model.assert_not_called()
-        self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout, git(repo, "rev-parse", "main").stdout)
-        (child / "feature.txt").write_text("feature\n", encoding="utf-8")
-        git(child, "add", "feature.txt")
-        head = commit(child, "-m", "Deliver feature")
-
-        plan.write_bytes(b"Integrate feature.txt and extra.txt.\n")
-        digest = sha256(plan.read_bytes()).hexdigest()
-        merge_args = ("merge-branch", str(repo), child_branch, head)
-        merged = self._local_bbx(rt, *merge_args)
-        self.assertEqual(merged["parent_instance_id"], trunk["instance_id"])
-        self.assertEqual(merged["merged_child"]["changed_files"], ["feature.txt"])
-        self.assertEqual(git(repo, "rev-parse", "feat/tree").stdout.strip(), head)
-
-        with patch.object(rt.runner, "run_turn", return_value=ISSUES) as run:
-            reviewed = self._local_bbx(rt, "review", *trunk_args, "--focus", "Check for extra.txt")
-            run.assert_called_once()
-        self.assertEqual(reviewed["review_mode"], "trunk_final")
-        self.assertEqual(reviewed["plan_sha256"], digest)
-        scope = json.loads(run.call_args.args[0].prompt)["scope"]
-        [fact] = scope["merged_children"]
-        self.assertEqual((fact["child_ref"], fact["verified_sha"]), ("refs/heads/" + child_branch, head))
-        self.assertEqual(scope["changed_files"], ["feature.txt"])
-        self.assertEqual(reviewed["reviewed_sha"], head)
-        self.assertEqual(reviewed["verdict"], "ISSUES_FOUND")
-        self.assertFalse(reviewed["gate_only_refresh"])

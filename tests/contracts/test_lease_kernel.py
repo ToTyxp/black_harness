@@ -508,12 +508,21 @@ class LeaseAdmissionExam(LeaseKernelBase):
         self.check_error("LEASE_MISMATCH", self.job, ticket.lease_id)
         self.check_error("LEASE_MISMATCH", self.abort, ticket.lease_id, lambda _: StopConfirmation(True))
 
-    def test_wait_reports_lost_submitter_without_claim_grace_period(self):
-        ticket, = self.submit("handoff", spec("one")).tickets
-        with (patch.object(os, "kill", side_effect=ProcessLookupError),
-              patch("boxes.worktree_occ._leases.sleep", side_effect=AssertionError("unexpected grace period"))):
-            result = self.engine.wait_any(self.repo, branch="delivery", lease_ids=[ticket.lease_id], timeout_sec=5)
-        self.assertEqual((result["state"], result["detail"]), ("UNKNOWN", "JOB_HOST_LOST"))
+    def test_dead_submitter_cannot_change_scope_and_only_ticket_generation_can_claim(self):
+        ticket, = self.submit("handoff", spec("one", "src/**")).tickets
+        key = ticket.lease_id
+        for generation in (True, 0, -1, "1", ticket.generation + 1):
+            self.check_error("LEASE_MISMATCH", self.job, key, generation)
+        with patch.object(os, "kill", side_effect=ProcessLookupError):
+            self.assertEqual(self.wait(key)["state"], "UNKNOWN")
+            self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, ticket.run_id, "one",
+                             patch={"scope": {"allowed": ["other/**"]}})
+            lease, = self.engine.open_leases(self.repo, "delivery")
+            self.assertEqual((lease.state, lease.write_scope), ("UNKNOWN", ("src/**",)))
+            self.check_error("SCOPE_CONFLICT", self.submit, "other", spec("other"))
+        self.job(key)
+        self.check_error("LEASE_MISMATCH", self.job, key)
+        self.assertEqual(self.wait(key)["state"], "ABSORBED")
 
     def test_wait_distinguishes_expired_handoff_from_lost_claimed_host(self):
         ticket, = self.submit("lost", spec("one")).tickets
@@ -528,7 +537,9 @@ class LeaseAdmissionExam(LeaseKernelBase):
             raise BbxError("job", "INTERRUPTED")
 
         with patch.object(os, "kill", side_effect=ProcessLookupError):
-            self.assertEqual(wait(0.01)["detail"], "JOB_HOST_LOST")
+            with patch("boxes.worktree_occ._leases.sleep", side_effect=AssertionError("unexpected grace period")):
+                result = wait(5)
+            self.assertEqual((result["state"], result["detail"]), ("UNKNOWN", "JOB_HOST_LOST"))
             with patch.object(self.engine._rounds, "run", side_effect=lost_host):
                 self.check_error("INTERRUPTED", self.job, key)
         self.assertEqual(self.wait(key)["state"], "UNKNOWN")
@@ -1650,9 +1661,6 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual(self.wait()["pending"], [])
 
     def test_concurrent_waiters_claim_distinct_remaining_group_receipts(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-
         one, two, three = self.submit("claim-group", spec("one"), spec("two"), spec("three")).tickets
         for ticket in (one, two, three):
             self.job(ticket.lease_id)
@@ -1691,8 +1699,10 @@ class LeaseRecoveryExam(LeaseKernelBase):
             self.assertEqual(self.wait()["lease_id"], two.lease_id)
         self.assertEqual(self.wait()["pending"], [])
 
-    def test_single_receipt_keeps_its_own_group_head_after_later_group_lands(self):
-        one, two, three = self.submit("single-head", spec("one"), spec("two"), spec("three")).tickets
+    def test_single_receipt_keeps_its_group_head_and_new_submit_retires_unreported_members(self):
+        one, two, three, four = self.submit(
+            "single-head", spec("one"), spec("two"), spec("three"), spec("four"),
+        ).tickets
         self.job(one.lease_id)
         first = self.wait(one.lease_id)
         first_head = _git.head(self.child)
@@ -1700,13 +1710,20 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual(first["group_landed_oid"], first_head)
         self.assertEqual(first["landed_oid"], first_head)
         self.assertEqual(self.wait(one.lease_id), first)
-        for ticket in (two, three):
+        for ticket in (two, three, four):
             self.job(ticket.lease_id)
         group = self.wait(two.lease_id)
-        self.assertEqual(group["group_lease_ids"], [two.lease_id, three.lease_id])
+        self.assertEqual(group["group_lease_ids"], [two.lease_id, three.lease_id, four.lease_id])
         self.assertNotEqual(group["group_landed_oid"], first_head)
         self.assertEqual(self.wait(one.lease_id), first)
         self.assertEqual(self.wait()["lease_id"], three.lease_id)
+        items = self.repo_state.run(one.run_id)["slices"]
+        self.assertIs(items["two"]["reported"], True)
+        self.assertIs(items["four"]["reported"], False)
+        new, = self.submit("group-two", spec("five")).tickets
+        self.assertIs(self.repo_state.run(one.run_id)["slices"]["four"]["reported"], True)
+        self.assertEqual(self.wait(), {"ok": True, "timed_out": True, "pending": [new.lease_id]})
+        self.abort(new.lease_id)
 
     def test_unfiltered_wait_skips_delivered_single_ticket_without_reported_field(self):
         one, two = self.submit("single-upgrade", spec("one"), spec("two")).tickets
@@ -1721,20 +1738,6 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual(self.wait()["lease_id"], two.lease_id)
         self.assertEqual(self.wait(one.lease_id), first)
         self.assertEqual(self.wait()["pending"], [])
-
-    def test_new_submit_retires_unreported_absorbed_group_members(self):
-        one, two = self.submit("group-one", spec("one"), spec("two")).tickets
-        self.job(one.lease_id)
-        self.job(two.lease_id)
-        receipt = self.wait(one.lease_id)
-        self.assertEqual(receipt["group_lease_ids"], [one.lease_id, two.lease_id])
-        items = self.repo_state.run(one.run_id)["slices"]
-        self.assertIs(items["one"]["reported"], True)
-        self.assertIs(items["two"]["reported"], False)
-        three, = self.submit("group-two", spec("three")).tickets
-        self.assertTrue(self.repo_state.run(one.run_id)["slices"]["two"]["reported"])
-        self.assertEqual(self.wait(), {"ok": True, "timed_out": True, "pending": [three.lease_id]})
-        self.abort(three.lease_id)
 
     def test_absorb_group_conflict_truncates_prefix_and_escalates_conflicting_slice(self):
         one, two, three = self.submit(

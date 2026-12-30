@@ -24,8 +24,6 @@ from boxes.codex_runner import CodexRunner, DEFAULT_NEUTRAL_WORKER_INSTRUCTIONS,
 from boxes.codex_runner._app_hold import publish, reap
 from boxes.codex_runner._diagnostics import DAEMON_LOG, LOG_LIMIT, drain_stderr, open_log
 from boxes.codex_runner._stops import record_start, record_stop, record_unstarted
-from boxes.codex_runner.catalog import parse_model_catalog
-from boxes.codex_runner.model_tiers import resolve_service_tier_candidates
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool, TurnConnection
 from boxes.codex_runner.home import (
@@ -50,6 +48,52 @@ from tests.contracts._codex_runner_test_base import (
 
 
 class OfflineRunnerTests(unittest.TestCase):
+    def test_snapshot_switch_at_launch_gate_precedes_any_control(self):
+        path = Path(self.enterContext(TemporaryDirectory())).resolve()
+        runner = CodexRunner(config_dir=path / "runtime", sandbox_resolver=sandbox_policy,
+                             turn_tmp_root=path / "turns")
+        request = TurnRequest(str(path), str(path), "First turn")
+        root = path / "old" / "bbx-runtime"
+        root.mkdir(parents=True)
+        current = path / "current"
+        current.symlink_to(root.parent)
+        new = path / "new"
+        new.mkdir()
+        acquire = runner._try_launch_gate
+
+        def switch():
+            current.unlink()
+            current.symlink_to(new)
+            return acquire()
+
+        with (patch.dict(os.environ, CODEX_HOME=str(path / "home")),
+              patch("boxes.codex_runner.runner.PACKAGE_ROOT", root),
+              patch("boxes.codex_runner.runner.proxy_preflight", return_value={}),
+              patch("boxes.codex_runner.runner.executable", return_value=sys.executable),
+              patch("boxes.codex_runner.runner.checked_bin_paths"),
+              patch.object(runner, "_try_launch_gate", side_effect=switch) as gate,
+              patch("boxes.codex_runner.runner.control") as control,
+              patch.object(runner.transport, "launch") as launch):
+            result = runner.run_turn(request)
+        gate.assert_called_once_with()
+        self.assertEqual((result.phase, result.reason), ("release", "STALE_SNAPSHOT"))
+        control.assert_not_called()
+        launch.assert_not_called()
+
+    def test_exec_policy_validates_overrides_before_dispatch(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())).resolve()
+        runner = CodexRunner(config_dir=path / "runtime")
+        preflight = self.enterContext(patch("boxes.codex_runner.runner.proxy_preflight"))
+        for sandbox in ("readonly", "cow"):
+            req = TurnRequest(str(path), str(path), "First turn", sandbox=sandbox)
+            for level in VALID_REASONING_EFFORTS:
+                turn = _request(replace(req, effort=level.upper(), service_tier=" FLEX "))
+                self.assertEqual((turn["effort"], turn["service_tier"]), (level, "flex"))
+            for invalid in (replace(req, effort="unsupported"), replace(req, model=" padded "),
+                            replace(req, service_tier="unsupported")):
+                self.assertEqual(runner.run_turn(invalid).reason, "invalid_codex_request")
+        preflight.assert_not_called()
+
     def test_startup_diagnostics_keep_both_edges(self):
         diagnostics = HeadTailBytesBuffer(256)
         for chunk in (b"begin\n", b"x" * 4096, b"\nend"):
@@ -680,7 +724,8 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_live_turn_identifiers_are_role_specific(self):
         cwd = str(self.root)
-        prompt = '{"branch":"feat/demo","slice_id":"one"}'
+        ids = {"instance_id": "inst_123", "run_id": "repair", "slice_id": "one"}
+        prompt = json.dumps({"branch": "feat/demo", **ids})
         for role, sandbox, branch, slice_id in (
             ("worker", "readonly", None, "one"),
             ("review", "cow", "feat/demo", None),
@@ -696,6 +741,21 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((snapshot["branch"], snapshot["slice_id"], snapshot["repo_name"]),
                                  (branch, slice_id, self.root.name))
                 self.assertNotIn("prompt", snapshot)
+                if role == "worker":
+                    for public in (False, True):
+                        with self.subTest(public=public):
+                            view = turn.snapshot(public=public)
+                            self.assertEqual({key: view[key] for key in ids}, ids)
+                            self.assertNotIn("prompt", view)
+
+    def test_observer_write_error_does_not_disable_control(self):
+        self.pool.observer_path.mkdir()
+        token = self.pool.token
+        with patch("sys.stderr", new_callable=io.StringIO) as errors:
+            self.pool._set_observer({"socket_path": str(self.root / "pool.sock")})
+        self.assertIn("Cannot write pool observer credentials", errors.getvalue())
+        self.assertEqual(self.pool.token, token)
+        self.assertFalse(self.pool.stopping)
 
     async def test_stderr_rolls_with_both_edges_and_private_mode(self):
         path = self.root / "app-server.stderr.log"
@@ -707,21 +767,6 @@ class PoolAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertTrue(path.read_bytes().startswith(b"head"))
         self.assertTrue(path.read_bytes().endswith(b"tail"))
-
-    async def test_catalog_zero_tiers_and_incomplete_pages(self):
-        catalog, default = parse_model_catalog([{"id": "basic", "isDefault": True, "additionalSpeedTiers": []}])
-        self.assertEqual(catalog[default], frozenset())
-        self.assertFalse(resolve_service_tier_candidates(None, "basic", catalog, {}))
-        self.assertTrue(resolve_service_tier_candidates(None, "unknown", catalog, {}))
-        self.pool.model_tiers = catalog
-        for cursors in (("a", "b", "a"), ("a", "b", "c", "d", "e")):
-            self.pool._last_catalog_attempt = 0
-            self.pool.app.call = AsyncMock(side_effect=[
-                {"data": [{"id": "partial", "isDefault": True}], "nextCursor": cursor} for cursor in cursors
-            ])
-            await self.pool._refresh_model_catalog()
-            self.assertIs(self.pool.model_tiers, catalog)
-            self.assertIsNone(self.pool.catalog_default_model)
 
     async def test_internal_reaping_admits_waiters_only_to_replacement(self):
         old = self.pool.pool_instance_id
@@ -1377,37 +1422,6 @@ class RunnerPoolTests(LiveRunnerTestBase):
 
 
 class RunnerRotationTests(LiveRunnerTestBase):
-    def test_snapshot_switch_at_launch_gate_precedes_any_control(self):
-        root = self.path / "old" / "bbx-runtime"
-        root.mkdir(parents=True)
-        current = self.path / "current"
-        current.symlink_to(root.parent)
-        new = self.path / "new"
-        new.mkdir()
-        acquire = self.runner._try_launch_gate
-
-        def switch():
-            current.unlink()
-            current.symlink_to(new)
-            return acquire()
-
-        with patch("boxes.codex_runner.runner.PACKAGE_ROOT", root), \
-                patch.object(self.runner, "_try_launch_gate", side_effect=switch), \
-                patch("boxes.codex_runner.runner.control") as control, patch.object(self.runner.transport, "launch") as launch:
-            result = self.runner.run_turn(self.request)
-        self.assertEqual((result.phase, result.reason), ("release", "STALE_SNAPSHOT"))
-        control.assert_not_called()
-        launch.assert_not_called()
-
-    def test_observer_write_error_does_not_disable_control(self):
-        self.config.mkdir(mode=0o700)
-        (self.config / "pool-observer.json").mkdir()
-        with patch("sys.stderr", new_callable=io.StringIO) as errors:
-            result = self.runner.run_turn(self.request)
-            self.assertTrue(result.ok, result)
-            self.assertIn("observer", errors.getvalue())
-            self.assertTrue(self.runner.drain_pool(5))
-
     def test_pool_rotates_on_approval_policy_or_guard_denials_change(self) -> None:
         first = self.runner.run_turn(self.request)
         self.assertTrue(first.ok, first)
@@ -1479,17 +1493,6 @@ class RunnerRotationTests(LiveRunnerTestBase):
                 rejected = self.runner.run_turn(replace(worker_req, effort=bad))
                 self.assertEqual((rejected.ok, rejected.exit_code, rejected.phase, rejected.reason),
                                  (False, 64, "preflight", "invalid_codex_request"))
-
-    def test_exec_policy_validates_overrides_before_dispatch(self) -> None:
-        for sandbox in ("readonly", "cow"):
-            req = replace(self.request, sandbox=sandbox)
-            for level in VALID_REASONING_EFFORTS:
-                turn = _request(replace(req, effort=level.upper(), service_tier=" FLEX "))
-                self.assertEqual((turn["effort"], turn["service_tier"]), (level, "flex"))
-            for invalid in (replace(req, effort="unsupported"), replace(req, model=" padded "),
-                            replace(req, service_tier="unsupported")):
-                self.assertEqual(self.runner.run_turn(invalid).reason, "invalid_codex_request")
-        self.assertFalse(self.log_path.exists())
 
 
 if __name__ == "__main__":

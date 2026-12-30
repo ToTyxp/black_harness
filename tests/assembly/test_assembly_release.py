@@ -19,7 +19,7 @@ from vocab import BbxError
 
 
 class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
-    def test_codex_manager_survives_readonly_export_and_detects_incomplete_release(self):
+    def test_codex_manager_survives_readonly_export(self):
         self._use_local_snapshot()
         repo = self.tmp / "scoped"
         self.init_repo(repo)
@@ -29,12 +29,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             result = subprocess.run([binary, action, repo], env=env, cwd=repo, text=True,
                                     capture_output=True, check=True, timeout=15)
             self.assertEqual(json.loads(result.stdout)["enabled"], expected)
-        prompt = self.snap_a / "bbx-conductor/prompts/CODEX.md"
-        prompt.parent.chmod(0o755)
-        prompt.unlink()
-        prompt.parent.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-conductor/prompts/CODEX.md"):
-            validate_release_snapshot(self.snap_a)
 
     def _run_publisher(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -114,6 +108,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
                   if p.is_file() and not p.name.startswith("._")
                   and p.name not in {".DS_Store", ".gitkeep"} and "__pycache__" not in p.parts}
         self.assertIn(Path("agents/bbx-scout.md"), assets)
+        self.assertIn(Path("prompts/CODEX.md"), assets)
         self.assertIn(Path("plugin.json"), assets)
         required = [Path("bbx-conductor") / name for name in sorted(assets)]
         required.extend(Path("bbx-runtime") / name for name in ("plugin.json", "hooks.json", "mcp_config.json"))
@@ -196,6 +191,7 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         for relative in (
             "boxes/agy_relay/__init__.py", "bin/bbx-codex-mode", "assembly/_defaults.py",
             "contracts/policies/guard_policy.py", "contracts/policies/review_policy.py",
+            "contracts/ports/guard_contract.py", "contracts/policies/model_policy.py",
             "contracts/ports/runner_contract.py", "contracts/cli/cli_contract.py", "contracts/cli/_cli_mcp.py",
             "contracts/primitives/__init__.py", "contracts/primitives/atomic_io.py",
             "contracts/primitives/json_strict.py", "contracts/primitives/schema.py",
@@ -299,29 +295,28 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertIn("Release preparation failed: Retired post-hoc release entry: bbx-steward", rollback.stderr)
         self.assertEqual(os.readlink(self.releases_dir / "current"), str(self.snap_a))
 
-    def test_publish_rejects_rollback_to_snapshot_before_mcp(self) -> None:
+    def test_publish_rejects_rollback_to_incomplete_runtime(self) -> None:
         self._use_local_snapshot()
-        early = self._copy_shared_snapshot(STABLE_RELEASES[0])
-        runtime = early / "bbx-runtime"
-        runtime.chmod(0o755)
-        (runtime / "mcp_config.json").unlink()
-        runtime.chmod(0o555)
-
+        target = self._copy_shared_snapshot(STABLE_RELEASES[0])
         current = self.releases_dir / "current"
-        rollback_args = ("--rollback", early.name)
-        partial = self._run_publisher(*rollback_args)
-        self.assertEqual(partial.returncode, 1, partial.stderr)
-        self.assertIn("Release preparation failed: Missing release file: bbx-runtime/mcp_config.json", partial.stderr)
-        self.assertEqual(os.readlink(current), str(self.snap_a))
-
-        for entry in (runtime / "bin/bbx-mcp", runtime / "assembly/bbx_mcp.py"):
-            entry.parent.chmod(0o755)
-            entry.unlink()
-            entry.parent.chmod(0o555)
-        pre_mcp = self._run_publisher(*rollback_args)
-        self.assertEqual(pre_mcp.returncode, 1, pre_mcp.stderr)
-        self.assertIn("Release preparation failed: Missing release file: bbx-runtime/mcp_config.json", pre_mcp.stderr)
-        self.assertEqual(os.readlink(current), str(self.snap_a))
+        for relative in ("bbx-runtime/mcp_config.json", "bbx-runtime/contracts/policies/model_policy.py"):
+            with self.subTest(missing=relative):
+                entry = target / relative
+                saved = self.tmp / entry.name
+                entry.parent.chmod(0o755)
+                entry.rename(saved)
+                entry.parent.chmod(0o555)
+                try:
+                    rejected = self._run_publisher("--rollback", target.name)
+                    self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                    self.assertIn(f"Release preparation failed: Missing release file: {relative}", rejected.stderr)
+                    self.assertEqual(os.readlink(current), str(self.snap_a))
+                    with self.assertRaisesRegex(ValueError, f"Missing release file: {relative}"):
+                        build_release_snapshot(REPO_ROOT, self.releases_dir, target.name)
+                finally:
+                    entry.parent.chmod(0o755)
+                    saved.rename(entry)
+                    entry.parent.chmod(0o555)
 
     def test_release_requires_policy_in_pinned_source(self):
         releases = self.tmp / "pinned"
@@ -357,31 +352,6 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         validate_release_snapshot(self.snap_a)
         validate_release_snapshot(self.snap_a, rollback=True)
 
-    def test_guard_rollback_rejects_missing_policy(self) -> None:
-        self._use_local_snapshot()
-        runtime = self.snap_a / "bbx-runtime"
-        runtime.chmod(0o755)
-        policy = runtime / "guard-policy.json"
-        saved = self.tmp / policy.name
-        policy.rename(saved)
-        runtime.chmod(0o555)
-        contract = runtime / "contracts/ports/guard_contract.py"
-        for source in ("", "GUARD_POLICY_VERSION = 1", "def load_guard_policy(): pass"):
-            with self.subTest(source=source):
-                contract.chmod(0o644)
-                contract.write_text(source, encoding="utf-8")
-                contract.chmod(0o444)
-                with self.assertRaisesRegex(ValueError, "guard-policy.json"):
-                    validate_release_snapshot(self.snap_a, rollback=True)
-        runtime.chmod(0o755)
-        saved.rename(policy)
-        runtime.chmod(0o555)
-        contract.parent.chmod(0o755)
-        contract.unlink()
-        contract.parent.chmod(0o555)
-        with self.assertRaisesRegex(ValueError, "guard_contract.py"):
-            validate_release_snapshot(self.snap_a, rollback=True)
-
     def test_snapshot_requires_its_own_valid_model_policy(self):
         self._use_local_snapshot()
         policy = self.snap_a / "bbx-runtime/model-policy.json"
@@ -404,31 +374,20 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/model-policy.json"):
             validate_release_snapshot(self.snap_a, rollback=True)
 
-    def test_rollback_rejects_snapshot_without_either_policy_file(self) -> None:
-        self._use_local_snapshot()
-        target = self._copy_shared_snapshot(STABLE_RELEASES[0])
-        for relative in ("bbx-runtime/contracts/policies/model_policy.py", "bbx-runtime/model-policy.json"):
-            entry = target / relative
-            entry.parent.chmod(0o755)
-            entry.unlink()
-            entry.parent.chmod(0o555)
-            if relative.endswith(".py"):
-                rejected = self._run_publisher("--rollback", target.name)
-                self.assertEqual(rejected.returncode, 1, rejected.stderr)
-                self.assertIn(f"Missing release file: {relative}", rejected.stderr)
-                self.assertEqual(os.readlink(self.releases_dir / "current"), str(self.snap_a))
-
-        with self.assertRaisesRegex(ValueError, "model_policy.py"):
-            validate_release_snapshot(target, rollback=True)
-        with self.assertRaisesRegex(ValueError, "Missing release file: bbx-runtime/contracts/policies/model_policy.py"):
-            build_release_snapshot(REPO_ROOT, self.releases_dir, target.name)
-
     def test_release_build_is_idempotent(self) -> None:
         self._use_local_snapshot()
         # Reusing an existing snapshot preserves its files and permissions.
         bin_inode_before = (self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino
         rebuilt = build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
         self.assertEqual(rebuilt, self.snap_a)
+        runtime = rebuilt / "bbx-runtime"
+        for relative in (
+            "review-policy.json", "contracts/ports/review_contract.py", "boxes/review_engine/engine.py",
+        ):
+            with self.subTest(relative=relative):
+                self.assertEqual((runtime / relative).read_bytes(), (REPO_ROOT / relative).read_bytes())
+        for entry in (rebuilt, *rebuilt.rglob("*")):
+            self.assertFalse(entry.stat().st_mode & 0o222, entry)
         self.assertEqual((self.snap_a / "bbx-runtime/bin/bbx").stat().st_ino, bin_inode_before)
 
     def test_headless_parallel_occ_hooks_and_merge_without_conductor(self) -> None:
