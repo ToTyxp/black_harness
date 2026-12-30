@@ -6,10 +6,29 @@ from datetime import date
 import fcntl
 import os
 from pathlib import Path
+import re
 import stat
 from typing import BinaryIO
+from uuid import uuid4
 
 from contracts.primitives.json_strict import StrictJsonError, dumps_bytes_strict, loads_strict
+
+_LEGACY_PATH_FIELDS = ("workspace", "repo", "transcript_path")
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+_JSON_ESCAPE = re.compile(r'\\(?:u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)')
+_LEGACY_SURROGATE = re.compile(r'^\\u[dD][cC]([89a-fA-F][0-9a-fA-F])$')
+_LEGACY_BYTE_HEX = re.compile(r'[89a-f][0-9a-f]')
+
+
+def encode_local_path(value: str | None) -> str | dict[str, str] | None:
+    """Tag filesystem bytes separately so no literal UTF-8 path can alias them."""
+    if value is None:
+        return None
+    try:
+        str.encode(value, "utf-8")
+    except UnicodeEncodeError:
+        return {"fs_bytes_hex": os.fsencode(value).hex()}
+    return value
 
 
 @contextmanager
@@ -109,6 +128,84 @@ def _daily_files(dir_fd: int, *, reverse: bool) -> Iterator[str]:
             yield name
 
 
+def _rewrite_legacy_surrogates(text: str, marker: str) -> tuple[str, int]:
+    count = 0
+
+    def rewrite_string(str_match: re.Match[str]) -> str:
+        def rewrite_escape(esc_match: re.Match[str]) -> str:
+            nonlocal count
+            token = esc_match.group(0)
+            hit = _LEGACY_SURROGATE.match(token)
+            if hit is None:
+                return token
+            count += 1
+            return marker + hit.group(1).lower()
+
+        return _JSON_ESCAPE.sub(rewrite_escape, str_match.group(0))
+
+    return _JSON_STRING.sub(rewrite_string, text), count
+
+
+def _decode_marked_fs_bytes(value: str, marker: str) -> tuple[str, int] | None:
+    parts = value.split(marker)
+    raw = bytearray(parts[0].encode("utf-8"))
+    for part in parts[1:]:
+        byte_hex = part[:2]
+        if len(byte_hex) != 2 or not _LEGACY_BYTE_HEX.fullmatch(byte_hex):
+            return None
+        raw.append(int(byte_hex, 16))
+        raw.extend(part[2:].encode("utf-8"))
+    return raw.hex(), len(parts) - 1
+
+
+def _contains_marker(value: object, marker: str) -> bool:
+    if isinstance(value, str):
+        return marker in value
+    if isinstance(value, dict):
+        return any(marker in key or _contains_marker(child, marker) for key, child in value.items())
+    if isinstance(value, list):
+        return any(_contains_marker(child, marker) for child in value)
+    return False
+
+
+def _load_legacy_record(line: bytes) -> dict | None:
+    """Decode pre-upgrade surrogateescape path entries without loosening general strict JSON."""
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if "\\u" not in text:
+        return None
+    marker = f"__bbx_fs_{uuid4().hex}__"
+    while marker in text:
+        marker = f"__bbx_fs_{uuid4().hex}__"
+    rewritten, count = _rewrite_legacy_surrogates(text, marker)
+    if not count:
+        return None
+    try:
+        record = loads_strict(rewritten)
+    except StrictJsonError:
+        return None
+    if not isinstance(record, dict):
+        return None
+    local = record.get("local_only")
+    if not isinstance(local, dict):
+        return None
+    converted = 0
+    for field in _LEGACY_PATH_FIELDS:
+        value = local.get(field)
+        if isinstance(value, str) and marker in value:
+            decoded = _decode_marked_fs_bytes(value, marker)
+            if decoded is None:
+                return None
+            fs_hex, used = decoded
+            local[field] = {"fs_bytes_hex": fs_hex}
+            converted += used
+    if converted != count or _contains_marker(record, marker):
+        return None
+    return record
+
+
 def read_records(
     stream: BinaryIO, *, on_corrupt: Callable[[int], None] | None = None, end: int | None = None,
 ) -> Iterator[dict]:
@@ -121,7 +218,7 @@ def read_records(
         try:
             record = loads_strict(line)
         except StrictJsonError:
-            record = None
+            record = _load_legacy_record(line)
         if isinstance(record, dict):
             yield record
         else:

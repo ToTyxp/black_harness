@@ -26,7 +26,7 @@ COMMIT_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _SAFE_REF_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 
-def _check_identifier(raw: object, *, kind: str, pattern: re.Pattern[str], phase: str = "vocab") -> str:
+def _check_identifier(raw: object, *, kind: str, pattern: re.Pattern[str], phase: str) -> str:
     if not isinstance(raw, str) or not pattern.fullmatch(raw) or ".." in raw or raw.endswith(".lock"):
         raise BbxError(phase, f"BAD_{kind.upper()}", f"Invalid {kind}: {raw!r}")
     return raw
@@ -77,8 +77,6 @@ def parse_branch_ref(raw: object, *, forbid_main: bool = True, phase: str = "voc
         or short.startswith(("-", "/", "refs/"))
         or short.endswith(("/", ".lock", "."))
         or ".." in short
-        or "//" in short
-        or "@{" in short
         or any(not _SAFE_REF_SEGMENT_RE.fullmatch(part) or part.endswith(".lock") for part in short.split("/"))
     ):
         raise BbxError(phase, "BAD_BRANCH", f"Invalid branch name: {raw!r}")

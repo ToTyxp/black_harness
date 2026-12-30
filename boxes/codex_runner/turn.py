@@ -105,7 +105,6 @@ class Turn:
         self.identifiers = _envelope_ids(self.policy.role, request["prompt"])
         self.pool_instance_id = pool_instance_id
         self.pool_exited = False
-        self.detached = asyncio.Event()
         self.final_settled = asyncio.Event()
         self.file_changes = {}
         self.budget = BudgetEnvelope(**request["budget"]) if request.get("budget") is not None else None
@@ -145,7 +144,8 @@ class Turn:
         self.tail = bytearray()
         self.completed_steps = set()
         self.deltas: list[tuple[str, str]] = []
-        self.final = ""
+        # None means the latest eligible message completion lost its body in projection.
+        self.final: str | None = ""
 
     def _mark_tier_unsupported(self, tier: str | None) -> None:
         if tier is None or self.record_unsupported_tier is None:
@@ -272,7 +272,7 @@ class Turn:
         return {**row, "pool_instance_id": self.pool_instance_id, **usage}
 
     def result(self, status: int, reason: str = "", detail: str = "") -> dict:
-        final = self.final
+        final = self.final or ""
         metrics = self.usage.snapshot(final=True)
         if status and not final:
             final = "".join(text for key, text in self.deltas if self._eligible(key))
@@ -379,6 +379,7 @@ class Turn:
                         and should_fallback_service_tier(outcome["detail"], tier, remaining)
                     ):
                         return outcome
+                    self.final = ""
                     self.deltas.clear()
                     self.message_meta.clear()
                     self.tail.clear()
@@ -490,7 +491,7 @@ class Turn:
                     if key[:2] == (sid, tid):
                         del self.file_changes[key]
             if matches:
-                return self._completion(params.get("turn"))
+                return self._completion(params.get("turn"), oversized=oversized)
         return None
 
     def _item_event(self, sid, method, params, matches, oversized) -> bool:
@@ -503,12 +504,19 @@ class Turn:
             self.command_repeats = 0
         if params.get("delivery") == "async":
             return False
+        if matches and method == "item/agentMessage/delta":
+            key = params.get("itemId")
+            if not isinstance(key, str) or self.message_meta.get(key, (None, None))[1] == "async":
+                return False
+            if oversized:
+                self._remember_message({"id": key}, incomplete=True)
+                return False
         if matches and not oversized:
             self.usage.record_stream(method, params)
         if matches and method == "item/agentMessage/delta":
             return self._record_delta(params)
         if method in ("item/started", "item/completed"):
-            return self._record_item(sid, params, method == "item/completed", matches)
+            return self._record_item(sid, params, method == "item/completed", matches, oversized=oversized)
         return False
 
     def _record_delta(self, params: dict) -> bool:
@@ -526,16 +534,16 @@ class Turn:
         self._heartbeat()
         return False
 
-    def _completion(self, completed) -> dict | None:
+    def _completion(self, completed, *, oversized=False) -> dict | None:
         if (isinstance(completed, dict) and completed.get("id") == self.turn_id
                 and completed.get("status") != "inProgress"):
             if completed.get("status") not in TERMINAL:
                 raise RpcError("Unknown turn completion status")
             self._check_settings(completed)
-            return self.complete(completed)
+            return self.complete(completed, oversized=oversized)
         return None
 
-    def _record_item(self, sid: str, params: dict, completed: bool, matches: bool) -> bool:
+    def _record_item(self, sid: str, params: dict, completed: bool, matches: bool, *, oversized=False) -> bool:
         item = params.get("item")
         if not isinstance(item, dict):
             return False
@@ -555,7 +563,7 @@ class Turn:
         if not completed:
             return False
         if matches:
-            self.record_message(item)
+            self.record_message(item, oversized=oversized)
         return self.command_repeated(sid, item)
 
     def _snapshot_changes(self, sid, method, params, oversized):
@@ -639,32 +647,38 @@ class Turn:
         self.last_command = signature
         return self.command_repeats >= (MAX_CONSECUTIVE_CMD_FAILURES if failed else _MAX_IDENTICAL_SUCCESSES)
 
-    def _remember_message(self, item: dict) -> None:
+    def _remember_message(self, item: dict, *, incomplete=False) -> None:
         key = item.get("id")
         if isinstance(key, str):
-            phase, delivery = self.message_meta.get(key, (None, None))
-            self.message_meta[key] = (item.get("phase") or phase, item.get("delivery") or delivery)
+            phase, delivery, gap = self.message_meta.get(key, (None, None, False))
+            self.message_meta[key] = (item.get("phase") or phase, item.get("delivery") or delivery, gap or incomplete)
 
     def _eligible(self, key: str) -> bool:
-        phase, delivery = self.message_meta.get(key, (None, None))
+        phase, delivery, _ = self.message_meta.get(key, (None, None, False))
         return phase != "commentary" and delivery != "async"
 
-    def record_message(self, item) -> None:
+    def record_message(self, item, *, oversized=False) -> None:
         if not isinstance(item, dict) or item.get("type") != "agentMessage":
             return
         text, item_id = item.get("text"), item.get("id")
         if isinstance(item_id, str):
-            self._remember_message(item)
+            self._remember_message(item, incomplete=oversized)
             if not self._eligible(item_id):
                 return
             if not isinstance(text, str) or not text:
+                if self.message_meta[item_id][2]:
+                    self.final = None
+                    return
                 text = "".join(delta for key, delta in self.deltas if key == item_id)
         elif item.get("phase") == "commentary" or item.get("delivery") == "async":
+            return
+        elif oversized:
+            self.final = None
             return
         if isinstance(text, str) and text:
             self.final = text
 
-    def complete(self, turn: dict) -> dict:
+    def complete(self, turn: dict, *, oversized=False) -> dict:
         items = turn.get("items")
         if isinstance(items, list):
             for item in items:
@@ -673,6 +687,9 @@ class Turn:
             return self.result(130, "turn_interrupted")
         if turn.get("status") != "completed":
             return self.result(1, "turn_failed", clip_utf8(str(turn.get("error") or turn.get("status")), 500))
+        if self.final is None or (oversized and not self.final):
+            return self.result(1, "app_server_protocol_error",
+                               "Oversized app-server frame prevented confirmation of the complete final answer")
         return self.result(0)
 
     async def detach(self) -> None:

@@ -31,7 +31,9 @@ from .home import (
 from .model_tiers import resolve_service_tier_candidates
 from .transport import SOCKET_NAME, new_socket_path, remove_socket
 from .turn import Turn
-from .wire import MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state, valid_lease
+from .wire import (
+    MESSAGE_LIMIT, STATE, PoolProtocolError, approval_payload, decode, encode, read_state, result_frame, valid_lease,
+)
 
 
 SessionHandler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
@@ -147,7 +149,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
                 await connection.send(asdict(await self._turn_control(request)))
             elif action == "run":
                 await self.run_turn(request, connection)
-        except (OSError, ValueError, KeyError, TypeError, TimeoutError):
+        except (OSError, ValueError, KeyError, TypeError):
             pass
         finally:
             writer.close()
@@ -209,7 +211,7 @@ class Pool(PoolTurnSupervisor, PoolAdmission, PoolCatalog):
         if result is not None:
             if isinstance(entry := self.bindings.get(key), UnstartedTurn):
                 entry.mark_unconfirmed(self.config, result)
-            await connection.send({"frame_type": "result", **result})
+            await connection.send(result_frame(result))
 
     async def _run_turn(
         self, turn_request: dict, connection: TurnConnection, key: tuple[str, int] | None, pending: PendingTurn,
@@ -465,7 +467,7 @@ def main(args: list[str]) -> int:
             "config_digest": native_config_digest(cfg_path, tuple(denied_paths)),
         }
         asyncio.run(_serve_unix(Pool(cfg_path, identity, proxy, pid=os.getpid(), denied_paths=tuple(denied_paths))))
-    except (OSError, ValueError, TimeoutError) as exc:
+    except (OSError, ValueError) as exc:
         print(str(exc) or type(exc).__name__, file=sys.stderr)
         return 1
     finally:

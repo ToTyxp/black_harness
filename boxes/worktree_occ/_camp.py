@@ -14,12 +14,12 @@ from ._rounds import RoundRequest
 from ._spec import latest
 
 
-def _static_receipt(request, request_id, target, warning=None):
+def _static_receipt(request, request_id, target):
     try:
         receipt = request["receipt"]
         tickets = tuple(LeaseTicket(**{**row, "binding": TicketBinding(**row["binding"])})
                         for row in receipt["tickets"])
-        result = SubmitResult(**{**receipt, "tickets": tickets}, replayed=True, lease_index_warning=warning)
+        result = SubmitResult(**{**receipt, "tickets": tickets}, replayed=True, lease_index_warning=None)
     except (KeyError, TypeError) as exc:
         raise BbxError("submit", "INVALID_JOB_RECEIPT") from exc
     if (result.request_id != request_id or request.get("request_id") != request_id
@@ -28,8 +28,8 @@ def _static_receipt(request, request_id, target, warning=None):
     return result
 
 
-def _replay_receipt(run, request_id, warning):
-    result = _static_receipt(run["request"], request_id, run["target_ref"], warning)
+def _replay_receipt(run, request_id):
+    result = _static_receipt(run["request"], request_id, run["target_ref"])
     tickets = result.tickets
     if (result.run_id != run["run_id"]
             or [ticket.slice_id for ticket in tickets] != run["planned_slices"]
@@ -44,7 +44,7 @@ def _camp_transaction(state, receipt, *, job_pid=None, failure=None, start=False
     key = parse_run_id(receipt.run_id)
     with state.policy_lock(), state.run_lock(key), ExitStack() as stack:
         run = state.run(key)
-        if _replay_receipt(run, receipt.request_id, None).tickets != receipt.tickets:
+        if _replay_receipt(run, receipt.request_id).tickets != receipt.tickets:
             raise BbxError("submit", "INVALID_JOB_RECEIPT")
         if not failure:
             _landing._check_instance(state, run["target_ref"], run["instance_id"])
@@ -113,7 +113,7 @@ def _release(state, run_id, sid, lease_id, error):
 
 class WorkerCamp:
     def handoff_camp(self, repo, receipt, *, job_pid=None, failure=None):
-        if not ((failure is None and type(job_pid) is int and job_pid > 0)
+        if not ((failure is None and leases.is_valid_pid(job_pid))
                 or (failure == "JOB_HOST_START_FAILED" and job_pid is None)):
             raise BbxError("submit", "INVALID_JOB_RECEIPT")
         _, state = self._repository(repo)

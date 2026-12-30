@@ -397,6 +397,7 @@ class BranchReviewSnapshot:
     prior_merge_base_sha: Optional[CommitOid] = None
     prior_covered_landings: Tuple[CommitOid, ...] = ()
     base_sources: Optional[Mapping[str, str]] = None
+    started_at: str = ""
 
     def __post_init__(self):
         if self.base_sources is not None:

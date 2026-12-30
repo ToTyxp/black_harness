@@ -15,6 +15,7 @@ from . import _edits, _git as g
 from ._spec import edits_stripped, slice_base
 from .hooks.rules import (
     BLOB_LIMIT, F3_FORMAT, MAX_BLOB_BYTES, TRAILERS, body_lines, check_changes, check_path, raw_changes,
+    read_blob_sizes,
 )
 
 _DIFF = ("--no-renames", "--no-ext-diff", "--no-textconv")
@@ -73,15 +74,48 @@ def temporary_index(repo, seed, *, work_tree=None):
         yield env
 
 
+def _check_python(files, phase, code):
+    try:
+        check_python_syntax_batch(files)
+    except (SyntaxError, ValueError, OverflowError) as exc:
+        raise BbxError(phase, code, str(exc)) from exc
+
+
+def check_merged_python(repo, source, delta, *, rebase, unresolved=()):
+    """Check only new regular Python blobs, never unresolved merge markers."""
+    paths = {path: oid for path, mode, oid in delta
+             if path.endswith(".py") and path not in unresolved and mode.decode() in _edits.REGULAR}
+    if not paths:
+        return
+    original = _edits.entries(repo, source, sorted(paths))
+    merged = {path: oid for path, oid in paths.items()
+              if path not in original or original[path].oid != oid.decode()}
+    if not merged:
+        return
+    # Mixed replay returns before the normal merged-tree blob fence.
+    if unresolved:
+        blobs = {oid: path for path, oid in merged.items()}
+        try:
+            sizes = read_blob_sizes(blobs, lambda *args, **kwargs: g.output(repo, *args, **kwargs))
+        except ValueError as exc:
+            raise BbxError("rebase", "GIT_FENCE_DENY", str(exc)) from exc
+        for oid, size in sizes.items():
+            if size > MAX_BLOB_BYTES:
+                raise BbxError("rebase", "GIT_FENCE_DENY", f"Git blob exceeds {BLOB_LIMIT}: {blobs[oid]}")
+    files = {path: g.output(repo, "cat-file", "blob", oid.decode()) for path, oid in merged.items()}
+    if rebase:
+        _check_python(files, "rebase", "INVALID_EDITS")
+    else:
+        _check_python(files, "land", "BATCH_CONFLICT")
+
+
 def _tree(repo, base, edits, scope, seed):
     removed, updated = _edits.apply(repo, base, edits, scope)
     for path, (_, data) in updated.items():
         if len(data) > MAX_BLOB_BYTES:
             raise ValueError(f"Git blob exceeds {BLOB_LIMIT}: {path}")
-    try:
-        check_python_syntax_batch({e.path: updated[e.path][1] for e in edits if e.op in ("create", "replace", "edit")})
-    except (SyntaxError, ValueError, OverflowError) as exc:
-        raise BbxError("audit", "INVALID_EDITS", str(exc)) from exc
+    _check_python({e.path: updated[e.path][1] for e in edits if e.op in ("create", "replace", "edit")},
+                  "audit", "INVALID_EDITS")
     with temporary_index(repo, seed) as env:
         entries = [os.fsencode(f"0 {'0' * len(base)}\t{path}\0") for path in sorted(removed)]
         for path, (mode, data) in updated.items():
@@ -157,7 +191,8 @@ def export(repo, run, item, attempt, edits, *, tree=None):
             tree = _tree(repo, base, edits, scope, attempt.get("conflict_tree", base))
         attempt["candidate_delta"] = _delta(repo, base, tree, manifest, scope)
         identity = run["run_id"], sid, attempt["round_id"]
-        intent = " ".join((attempt["spec"].get("intent") or run["goal"] or sid).split())
+        sources = (attempt["spec"].get("intent"), attempt["spec"].get("goal"), run["goal"], sid)
+        intent = next(" ".join(value.split()) for value in sources if value and value.strip())
         title = intent[:90]
         message = (f"feat({sid}): {title}\n\nIntent: {intent}\n"
                    f"Approach: Export {len(manifest)} declared changes against {base}\n"

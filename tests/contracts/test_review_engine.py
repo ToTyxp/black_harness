@@ -166,6 +166,20 @@ class ReviewEngineExam(TestCase):
                     with self.assertRaisesRegex(ValueError, f"preflight.{field}"):
                         load_review_policy(path)
 
+    def test_preflight_details_cannot_override_status_in_result_or_envelope(self):
+        nested = {"ok": False, "exit_code": 9, "reason": "nested"}
+        for ok, code, reason in ((True, 0, None), (False, 7, "REVIEW_GATE_FAILED")):
+            with self.subTest(ok=ok):
+                details = {"ok": not ok, "exit_code": 99, "reason": "other", "gate_result": nested}
+                checks = ReviewPreflightResult(ok, details, exit_code=code, reason=reason)
+                envelope = ReviewEnvelope("trunk_final", self.review.branch, HEAD, self.review.base_ref,
+                                          BASE, self.review.diff_stat, False, checks, {}, {})
+                expected = {"ok": ok, "gate_result": nested}
+                if not ok:
+                    expected.update(exit_code=code, reason=reason)
+                self.assertEqual(checks.to_dict(), expected)
+                self.assertEqual(envelope.to_dict()["preflight_checks"], expected)
+
     def test_review_values_are_frozen_through_nested_receipt_and_envelope_fields(self):
         policy = get_review_policy()
         checks = preflight(self.occ, self.review, self.contract.gate, (), policy)
@@ -866,15 +880,21 @@ class ReviewEngineExam(TestCase):
                 self.stopped.assert_not_called()
 
     def test_turn_failure_records_event_without_archive(self):
-        self.runner.run_turn.return_value = TurnResult(False, 9, reason="timeout", preflight_event_id="runner")
-        with patch("boxes.review_engine.engine.time") as clock:
-            clock.monotonic.side_effect = (4, 4.75)
-            result, code = self.run_review()
-        self.assertEqual(result["review_llm_ms"], 750)
-        self.assertEqual(result["preflight_gate_ms"], result["preflight_checks"]["preflight_gate_ms"])
-        self.assertEqual((code, result["reason"], result["preflight_event_id"]), (9, "timeout", "runner"))
-        self.event.assert_called_once()
-        self.occ.commit_branch_review.assert_not_called()
+        for turn, expected in ((TurnResult(False, 9, reason="timeout", preflight_event_id="runner"), 9),
+                               (TurnResult(False, 0, reason="timeout", preflight_event_id="runner"), 1)):
+            with self.subTest(exit_code=turn.exit_code):
+                self.event.reset_mock()
+                self.runner.run_turn.return_value = turn
+                with patch("boxes.review_engine.engine.time") as clock:
+                    clock.monotonic.side_effect = (4, 4.75)
+                    result, code = self.run_review()
+                self.assertIs(result["ok"], False)
+                self.assertEqual((result["exit_code"], code), (expected, expected))
+                self.assertEqual(result["review_llm_ms"], 750)
+                self.assertEqual(result["preflight_gate_ms"], result["preflight_checks"]["preflight_gate_ms"])
+                self.assertEqual((result["reason"], result["preflight_event_id"]), ("timeout", "runner"))
+                self.event.assert_called_once_with(self.ledger, self.root, replace(turn, exit_code=expected), 4)
+                self.occ.commit_branch_review.assert_not_called()
 
     def test_standalone_inputs_and_guard_rejections(self):
         standalone = replace(self.review, contract=BranchContract())

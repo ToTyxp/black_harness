@@ -7,7 +7,7 @@ import shutil
 from time import time
 from unittest.mock import patch
 
-from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc
+from boxes.worktree_occ import WorktreeOccEngine, _gc, _git, _legacy_jj_gc, _records
 from boxes.worktree_occ._state import write_json
 from contracts.ports.runner_contract import StopConfirmation
 from contracts.ports.worktree_contract import BranchContract, CONSULT_ARCHIVE_DIR, STATUS_RUNS_LIMIT
@@ -290,6 +290,82 @@ class OccGcExam(OccTestBase):
         self.assertNotIn(ref, self.engine.gc(self.repo, apply=True)["removed_refs"])
         return ref, child["child_branch"], _git.head(path)
 
+    def _rename_missing_deputy(self, branch):
+        target = _records.child_ref(branch)
+        checkout = next(w.path for w in _git.worktrees(self.repo) if w.branch == target)
+        command(self.repo, "worktree", "remove", str(checkout))
+        command(self.repo, "branch", "-m", branch, "feat/renamed-deputy")
+        self.assertIsNone(_git.ref_oid(self.repo, target))
+        return target
+
+    def test_branch_discovery_shares_ownership_and_rechecks_each_deletion_under_lock(self):
+        _, first, _ = self._escalated_draft()
+        second = self.engine.open_delegation(self.repo, branch="plan", deputy_id="two", allow=["src/**"],
+                                             goal="Deliver", gate="test -f base.txt")
+        self.engine.escalate_delegation(self.repo, branch=second["child_branch"])
+        targets = {self._rename_missing_deputy(first)}
+        command(self.repo, "branch", "-m", "feat/renamed-deputy", "feat/saved-first")
+        targets.add(self._rename_missing_deputy(second["child_branch"]))
+        state = self.repo_state
+        ownership = _gc._ownership
+        scans = []
+
+        def observe(*args):
+            result = ownership(*args)
+            with try_lock_existing(state.root / POLICY_LOCK_FILE) as status:
+                locked = status == "busy"
+            scans.append(locked)
+            # Simulate a parent becoming active between discovery and deletion.
+            if not locked:
+                result[1].clear()
+            return result
+
+        inventory = {"branches": [], "removed_branches": [], "warnings": []}
+        with patch.object(_gc, "_ownership", observe):
+            _gc._branches(self.repo, state, inventory, True)
+        self.assertEqual(scans, [False, True, True])
+        self.assertEqual({row["target_ref"] for row in inventory["branches"] if row["reclaimable"]}, targets)
+        self.assertEqual(inventory["removed_branches"], [])
+        for target in targets:
+            self.assertIsNotNone(_records.lookup(state, target))
+
+    def test_full_gc_preserves_takeover_by_original_branch_after_rename(self):
+        ref, branch, tip = self._escalated_draft()
+        target = self._rename_missing_deputy(branch)
+        state = self.repo_state
+        original = _records.lookup(state, target)
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                result = self.engine.gc(self.repo, apply=apply)
+                binding = next(row for row in result["branches"] if row["target_ref"] == target)
+                draft = next(row for row in result["refs"] if row["ref"] == ref)
+                self.assertEqual(binding["instance_id"], original.child_instance_id)
+                self.assertFalse(binding["reclaimable"])
+                self.assertEqual(draft["bucket"], "active")
+                self.assertNotIn(target, result["removed_branches"])
+                self.assertNotIn(ref, result["removed_refs"])
+                self.assertEqual(_records.lookup(state, target), original)
+                self.assertEqual(_git.ref_oid(self.repo, ref), tip)
+        taken = self.engine.takeover_delegation(self.repo, branch=branch, draft_sha=tip)
+        self.assertTrue(taken["takeover_oid"])
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertIn(target, result["removed_branches"])
+        self.assertIn(ref, result["removed_refs"])
+        self.assertEqual(_git.ref_oid(self.repo, "refs/heads/feat/renamed-deputy"), tip)
+
+    def test_sealed_parent_releases_missing_deputy_and_draft(self):
+        ref, branch, _ = self._escalated_draft()
+        target = self._rename_missing_deputy(branch)
+        self.approve_delivery(self.engine, "plan")
+        receipt = self.engine.merge_main(self.repo, "plan", self.base)
+        preview = self.engine.gc(self.repo)
+        self.assertIn(receipt.instance_id, preview["sealed_instances"])
+        self.assertTrue(next(row["reclaimable"] for row in preview["branches"] if row["target_ref"] == target))
+        self.assertTrue(next(row["reclaimable"] for row in preview["refs"] if row["ref"] == ref))
+        result = self.engine.gc(self.repo, apply=True)
+        self.assertIn(target, result["removed_branches"])
+        self.assertIn(ref, result["removed_refs"])
+
     def test_taken_over_draft_is_disposed_while_parent_is_active(self):
         ref, branch, tip = self._escalated_draft()
         state = self.repo_state
@@ -459,6 +535,47 @@ class OccGcExam(OccTestBase):
         with self.assertRaises(BbxError) as invalid:
             _legacy_jj_gc.workspace_name(run, item)
         self.assertEqual(invalid.exception.code, "WORKER_GIT_DENY")
+
+    def test_legacy_graph_removal_counts_only_deleted_directories(self):
+        state = self.repo_state
+        for has_graph, has_journal in ((False, True), (True, True), (False, False)):
+            with self.subTest(graph=has_graph, journal=has_journal):
+                owner = {"instance_id": "inst_" + "a" * 32}
+                graph = _legacy_jj_gc._graph(state, owner)
+                journal = _legacy_jj_gc._journal(state, owner, create=True)
+                graph.parent.mkdir(parents=True)
+                if has_graph:
+                    command(graph.parent, "init", "--quiet", "--template=", str(graph))
+                if has_journal:
+                    write_json(journal, {"expected_op_id": "owned"})
+                with (patch.object(_legacy_jj_gc, "_check_store"),
+                      patch.object(_legacy_jj_gc, "_operation", return_value="owned"),
+                      patch.object(_legacy_jj_gc, "_workspace_names", return_value={"default"})):
+                    preview = self.engine.gc(self.repo)
+                    self.assertFalse(preview["warnings"])
+                    self.assertEqual(preview["removed_graphs"], [])
+                    self.assertEqual(graph.is_dir(), has_graph)
+                    self.assertEqual(journal.is_file(), has_journal)
+                    self.assertTrue(graph.parent.is_dir())
+                    if has_graph:
+                        with patch.object(_legacy_jj_gc, "rmtree_owned", side_effect=OSError("delete failed")):
+                            failed = self.engine.gc(self.repo, apply=True)
+                        self.assertTrue(failed["warnings"])
+                        self.assertEqual(failed["removed_graphs"], [])
+                        self.assertTrue(graph.is_dir())
+                        self.assertTrue(journal.is_file())
+                    result = self.engine.gc(self.repo, apply=True)
+                self.assertFalse(result["warnings"])
+                self.assertEqual(result["removed_graphs"], [str(graph)] if has_graph else [])
+                self.assertIn(str(graph.parent), result["removed_directories"])
+                self.assertFalse(graph.parent.exists())
+                self.assertFalse(journal.exists())
+                replay = self.engine.gc(self.repo, apply=True)
+                self.assertFalse(replay["warnings"])
+                self.assertEqual(replay["removed_graphs"], [])
+                self.assertNotIn(str(graph.parent), replay["removed_directories"])
+                self.assertFalse(graph.parent.exists())
+                self.assertFalse(journal.exists())
 
     def test_legacy_gc_checks_binding_operation_and_entire_batch_before_removal(self):
         legacy = self.repo_state.workspace_root

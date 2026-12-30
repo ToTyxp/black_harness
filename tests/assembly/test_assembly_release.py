@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from assembly._defaults import STABLE_RELEASES
 from assembly.build_release import build_release_snapshot, validate_release_snapshot
+from contracts.cli.cli_contract import MCP_HOST_TIMEOUT_SEC
 from tests.assembly import _assembly_test_base
 from tests.assembly._assembly_test_base import REPO_ROOT, review_for_merge
 from tests.assembly.fixtures import mcp_session
@@ -106,6 +107,89 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
         self.assertTrue(os.path.samestat(before, current.lstat()))
         self.assertEqual(list(self.cfg_dir.iterdir()), [])
 
+    def test_source_release_requires_every_plugin_asset_on_validation_and_reuse(self):
+        self._use_local_snapshot()
+        source = REPO_ROOT / "boxes/conductor"
+        assets = {p.relative_to(source) for p in source.rglob("*")
+                  if p.is_file() and not p.name.startswith("._")
+                  and p.name not in {".DS_Store", ".gitkeep"} and "__pycache__" not in p.parts}
+        self.assertIn(Path("agents/bbx-scout.md"), assets)
+        self.assertIn(Path("plugin.json"), assets)
+        required = [Path("bbx-conductor") / name for name in sorted(assets)]
+        required.extend(Path("bbx-runtime") / name for name in ("plugin.json", "hooks.json", "mcp_config.json"))
+        before = self.snap_a.stat()
+        for relative in required:
+            with self.subTest(relative=relative):
+                entry = self.snap_a / relative
+                saved = self.tmp / "saved-asset"
+                entry.parent.chmod(0o755)
+                entry.rename(saved)
+                entry.parent.chmod(0o555)
+                try:
+                    for rollback in (False, True):
+                        with self.assertRaises(ValueError) as error:
+                            validate_release_snapshot(self.snap_a, rollback=rollback)
+                        self.assertIn(entry.name, str(error.exception))
+                    with self.assertRaises(ValueError) as error:
+                        build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+                    self.assertIn(entry.name, str(error.exception))
+                    self.assertTrue(os.path.samestat(before, self.snap_a.stat()))
+                    self.assertFalse(os.path.lexists(entry))
+                    self.assertFalse(entry.parent.stat().st_mode & 0o222)
+                finally:
+                    entry.parent.chmod(0o755)
+                    saved.rename(entry)
+                    entry.parent.chmod(0o555)
+        validate_release_snapshot(self.snap_a)
+
+    def test_plugin_metadata_requires_nonempty_strict_objects_without_repair(self):
+        self._use_local_snapshot()
+        for relative in ("bbx-runtime/plugin.json", "bbx-runtime/hooks.json", "bbx-conductor/plugin.json"):
+            path = self.snap_a / relative
+            original = path.read_bytes()
+            before = path.stat()
+            for contents in (b'{}', b'[1]', b'null', b'{"name":', b'{"x":1,"x":2}', b'{"x":NaN}', b'\xff'):
+                with self.subTest(relative=relative, contents=contents):
+                    path.chmod(0o644)
+                    path.write_bytes(contents)
+                    path.chmod(0o444)
+                    with self.assertRaisesRegex(ValueError, relative):
+                        validate_release_snapshot(self.snap_a, rollback=True)
+                    with self.assertRaisesRegex(ValueError, relative):
+                        build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+                    self.assertTrue(os.path.samestat(before, path.stat()))
+                    self.assertEqual(path.read_bytes(), contents)
+                    self.assertFalse(path.stat().st_mode & 0o222)
+            path.chmod(0o644)
+            path.write_bytes(original)
+            path.chmod(0o444)
+        validate_release_snapshot(self.snap_a)
+
+    def test_source_release_rejects_invalid_mcp_config_without_repair(self):
+        self._use_local_snapshot()
+        path = self.snap_a / "bbx-runtime/mcp_config.json"
+        original = path.read_bytes()
+        server = json.loads(original)["mcpServers"]["bbx"]
+        self.assertEqual(server, {"command": "python3", "args": ["-B", "-u", "${PLUGIN_ROOT}/bin/bbx-mcp"],
+                                  "timeoutSeconds": MCP_HOST_TIMEOUT_SEC})
+        cases = [b"{}", b'{"mcpServers":', b"null", b'{"mcpServers":{},"mcpServers":{}}']
+        for change in ({"command": "python"}, {"args": server["args"][1:]}, {"cwd": "${PLUGIN_ROOT}"},
+                       {"timeoutSeconds": MCP_HOST_TIMEOUT_SEC + 1}, {"timeoutSeconds": float(MCP_HOST_TIMEOUT_SEC)}):
+            cases.append(json.dumps({"mcpServers": {"bbx": {**server, **change}}}).encode())
+        before = path.stat()
+        for contents in cases:
+            with self.subTest(contents=contents):
+                path.chmod(0o644)
+                path.write_bytes(contents)
+                path.chmod(0o444)
+                with self.assertRaisesRegex(ValueError, "mcp_config.json"):
+                    validate_release_snapshot(self.snap_a)
+                with self.assertRaisesRegex(ValueError, "mcp_config.json"):
+                    build_release_snapshot(REPO_ROOT, self.releases_dir, self.sha_a)
+                self.assertTrue(os.path.samestat(before, path.stat()))
+                self.assertEqual(path.read_bytes(), contents)
+                self.assertFalse(path.stat().st_mode & 0o222)
+
     def test_release_and_rollback_require_runtime_files(self):
         self._use_local_snapshot()
         runtime = self.snap_a / "bbx-runtime"
@@ -116,7 +200,8 @@ class AssemblyReleaseTests(_assembly_test_base.AssemblyTestBase):
             "contracts/primitives/__init__.py", "contracts/primitives/atomic_io.py",
             "contracts/primitives/json_strict.py", "contracts/primitives/schema.py",
             "vocab/protocol.py", "contracts/primitives/runtime_env.py",
-            "contracts/cli/receipt_contract.py",
+            "contracts/cli/receipt_contract.py", "boxes/__init__.py", "vocab/__init__.py",
+            "boxes/worktree_occ/hooks/pre-commit", "boxes/worktree_occ/hooks/commit-msg",
         ):
             entry = runtime / relative
             entry.parent.chmod(0o755)

@@ -169,7 +169,7 @@ def body_lines(message, identity, *, stamp=False, legacy=False):
         raise ValueError(f"Commit title must use slice {identity[1]}")
     expected = [f"{key}: {value}" for key, value in zip(TRAILERS, identity)]
     actual = [line for line in lines if TRAILER.match(line)]
-    if actual and (actual != expected or lines[-3:] != expected or len(lines) < 4 or lines[-4].strip()):
+    if actual and (actual != expected or lines[-3:] != expected or lines[-4].strip()):
         raise ValueError("BBX trailers must match the current round and be the final trailer block")
     if not actual and not stamp:
         raise ValueError("Missing BBX round trailers")

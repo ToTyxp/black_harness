@@ -84,7 +84,11 @@ def cow_sandbox(repo):
 
 @contextmanager
 def cow_sandbox_at(repo, head_sha, base_sha, *, base_ref=g.MAIN_REF):
-    """Yield a detached checkout with the supplied HEAD and frozen base."""
+    """Yield a detached checkout with the supplied HEAD and frozen base.
+
+    After handoff the launcher calls mark_stopped on preparation failure or
+    confirmed shutdown. An exceptional exit alone cannot establish either.
+    """
     root = resolve_cache_dir("bbx-cow")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     prefix = sandbox_prefix(".staging-cow", _config.get() or resolve_config_dir())

@@ -48,6 +48,87 @@ class FactLedgerIndexTests(unittest.TestCase):
         self.assertEqual(reopened.append_event(followup), ids[0])
         self.assertEqual(reopened.summarize_recent().total_events, 1)
 
+    def test_filesystem_byte_paths_survive_preflight_lookup_and_index_rebuild(self):
+        repo = os.fsdecode(b"/workspace/repo-\xff")
+        event = FactEventInput(
+            "codex_runner", "turn_preflight", 0, repo=repo, workspace=repo,
+            transcript_path=repo + "/turn.jsonl", preflight_event_id="byte-path-ref",
+            idempotency_key="byte-path-reserve",
+        )
+        first = self.ledger.append_event(event)
+        daily, = self.events.glob("*.jsonl")
+        index, = self.events.glob(".*.keys-v2")
+        before = daily.read_bytes()
+        self.assertTrue(self.ledger.has_preflight_event("byte-path-ref"))
+        index.unlink()
+        reopened = FactLedger(self.root)
+        self.assertTrue(reopened.has_preflight_event("byte-path-ref"))
+        self.assertTrue(reopened.has_preflight_event(first))
+        self.assertFalse(index.exists())
+        self.assertEqual(reopened.append_event(event), first)
+        self.assertTrue(index.is_file())
+        rebuilt = json.loads(index.read_bytes().split(b"\n", 1)[1])
+        self.assertEqual(rebuilt["keys"]["byte-path-reserve"], first)
+        self.assertEqual(rebuilt["refs"]["byte-path-ref"], first)
+        self.assertEqual(FactLedger(self.root).append_event(replace(event, idempotency_key=None)), first)
+        self.assertEqual(daily.read_bytes(), before)
+        self.assertEqual(reopened.summarize_recent(workspace=repo).total_events, 1)
+
+    def test_legacy_surrogate_escaped_jsonl_supports_cold_lookup_rebuild_and_replay(self):
+        self.events.mkdir(parents=True)
+        daily = self.events / "2026-01-01.jsonl"
+        repo = os.fsdecode(b"/workspace/repo-\xff")
+        legacy_id = "evt_20260101_112233445566"
+        legacy_row = {
+            "event_id": legacy_id,
+            "ts": "2026-01-01T00:00:00+00:00",
+            "ts_minute": "2026-01-01T00:00Z",
+            "repo_hash": "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12],
+            "component": "codex_runner",
+            "action": "turn_preflight",
+            "exit_code": 0,
+            "duration_ms": 5,
+            "is_anomaly": False,
+            "anomaly_type": "NONE",
+            "preflight_event_id": "legacy-byte-ref",
+            "idempotency_key": "legacy-byte-key",
+            "local_only": {
+                "workspace": repo,
+                "repo": repo,
+                "conversation_id": None,
+                "transcript_path": os.fsdecode(b"/logs/turn-\x80.jsonl"),
+                "raw_diag": None,
+            },
+        }
+        daily.write_bytes(json.dumps(legacy_row, separators=(",", ":")).encode("utf-8") + b"\n")
+        before = daily.read_bytes()
+
+        cold = FactLedger(self.root)
+        self.assertTrue(cold.has_preflight_event("legacy-byte-ref"))
+        self.assertTrue(cold.has_preflight_event(legacy_id))
+        self.assertFalse(list(self.events.glob(".*.keys-v2")))
+
+        replay = FactEventInput(
+            "codex_runner", "turn_preflight", 0, repo=repo, workspace=repo,
+            preflight_event_id="legacy-byte-ref", idempotency_key="legacy-byte-key",
+        )
+        self.assertEqual(cold.append_event(replay), legacy_id)
+        self.assertEqual(FactLedger(self.root).append_events((replay, replace(replay, idempotency_key=None))),
+                         (legacy_id, legacy_id))
+        self.assertEqual(daily.read_bytes(), before)
+        index, = self.events.glob(".*.keys-v2")
+        rebuilt = json.loads(index.read_bytes().split(b"\n", 1)[1])
+        self.assertEqual(rebuilt["keys"]["legacy-byte-key"], legacy_id)
+        self.assertEqual(rebuilt["refs"]["legacy-byte-ref"], legacy_id)
+        self.assertEqual(rebuilt["refs"][legacy_id], legacy_id)
+
+        index.unlink()
+        reopened = FactLedger(self.root)
+        self.assertTrue(reopened.has_preflight_event("legacy-byte-ref"))
+        self.assertEqual(reopened.append_event(replay), legacy_id)
+        self.assertEqual(reopened.summarize_recent(workspace=repo).total_events, 1)
+        self.assertEqual(daily.read_bytes(), before)
+
     def test_merge_session_folds_only_sha_in_pending_and_persisted_refs(self):
         prefix = "merge_sess_Team_A_"
         raw = prefix + "ABCdef012345"

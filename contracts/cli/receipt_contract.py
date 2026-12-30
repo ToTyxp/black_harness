@@ -75,7 +75,7 @@ def _frame(data: dict[str, Any]) -> bytes:
     return dumps_bytes_strict(data, ensure_ascii=False, separators=(",", ":")) + b"\n"
 
 
-def _incomplete(data: dict[str, Any], *, body: str = "") -> bytes:
+def _incomplete(data: dict[str, Any], *, body: str) -> bytes:
     committed = data.get("ok") is True and any(data.get(key) for key in _COMMIT_FIELDS)
     failure = {"ok": committed, "truncated": True, "evidence_incomplete": True}
     for key in (*_COMMIT_FIELDS, "verdict", "intent_aligned", "reviewed_sha", "instance_id", "round",

@@ -183,6 +183,49 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(duplicate.exception.code, "LEAD_ALREADY_BOUND")
             run.assert_called_once()
 
+    def contact_events(self, popen, session, recipient):
+        request = json.loads(popen.call_args.args[0][-1])
+        yield json.dumps(dict(event="init", conversation_id=session, init=dict(agent=RELAY_AGENT)))
+        lead = dict(type_name=SQUAD_AGENT, initial_prompt=request["lock"], conversation_id=recipient)
+        step = dict(state="DONE", conversation_id=session, tool_name="invoke_subagent",
+                    subagent_info=dict(subagents=[lead]))
+        yield json.dumps(dict(event="step_update", step_update=step))
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    def test_missing_agy_executable_is_unavailable_before_binding(self, popen):
+        missing = FileNotFoundError(2, "No such file or directory", "agy")
+        popen.side_effect = missing
+        with self.assertRaises(BbxError) as error:
+            self.dispatch()
+        popen.assert_called_once()
+        self.assertEqual(error.exception.code, "AGY_UNAVAILABLE")
+        self.assertIs(error.exception.__cause__, missing)
+        self.assertFalse(self.path.exists())
+
+    @patch("boxes.agy_relay.subprocess.Popen")
+    @patch("boxes.agy_relay.os.killpg", side_effect=[None, ProcessLookupError])
+    def test_missing_local_file_after_contact_preserves_binding(self, killpg, popen):
+        session, recipient = str(uuid4()), str(uuid4())
+        binding = dict(conversation=session, recipient=recipient, tier="flash", contract_version=2)
+        missing = FileNotFoundError(2, "No such file or directory", "local-state")
+
+        def on_bound():
+            self.assertEqual(json.loads(self.path.read_text()), dict(binding, primary_key=self.path.name))
+            raise missing
+
+        events = self.contact_events(popen, session, recipient)
+        with patch("boxes.agy_relay._lines", return_value=events), self.assertRaises(BbxError) as error:
+            self.relay.dispatch(self.repo, self.snapshot, "flash", conversation=None, action=None,
+                                on_bound=on_bound)
+        self.assertEqual(error.exception.code, "AGY_PROTOCOL_ERROR")
+        self.assertIs(error.exception.__cause__, missing)
+        self.assertEqual(error.exception.details, binding)
+        self.assertEqual(json.loads(self.path.read_text()), dict(binding, primary_key=self.path.name))
+        proc = popen.return_value
+        self.assertEqual(killpg.call_args_list, [call(proc.pid, signal.SIGTERM), call(proc.pid, 0)])
+        proc.wait.assert_called_once_with(timeout=5.0)
+        proc.stdout.close.assert_called_once_with()
+
     @patch("boxes.agy_relay.subprocess.Popen")
     def test_contact_replaces_binding_under_same_lock_before_result(self, popen):
         old = '{"contract_version":1}'
@@ -200,12 +243,7 @@ class DispatchTests(unittest.TestCase):
 
         def events():
             inode = self.lock.stat().st_ino
-            request = json.loads(popen.call_args.args[0][-1])
-            yield json.dumps(dict(event="init", conversation_id=session, init=dict(agent=RELAY_AGENT)))
-            lead = dict(type_name=SQUAD_AGENT, initial_prompt=request["lock"], conversation_id=recipient)
-            step = dict(state="DONE", conversation_id=session, tool_name="invoke_subagent",
-                        subagent_info=dict(subagents=[lead]))
-            yield json.dumps(dict(event="step_update", step_update=step))
+            yield from self.contact_events(popen, session, recipient)
             self.assertEqual(notifications, [recipient])
             self.assertEqual(self.lock.stat().st_ino, inode)
             self.assertEqual(previous.read(), old)

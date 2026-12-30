@@ -32,7 +32,7 @@ def _check_pins(repo, tip, row, attempt):
     _snapshots.read_pins(repo, tip, [*row["read_pins"], *attempt["dynamic_read_pins"]])
 
 
-def _validate(repo, state, run, item, row, *, mark_reported=True):
+def _validate(repo, state, run, item, row):
     sid = item["slice_id"]
     if row["state"] != "SUBMITTED":
         raise BbxError("lease", "LEASE_MISMATCH", sid)
@@ -47,8 +47,11 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
         raise BbxError("lease", "CANDIDATE_MISMATCH", sid)
     target = run["target_ref"]
     tip = g.ref_oid(repo, target)
-    if not tip or not g.ancestor(repo, run["base_sha"], tip):
+    prior = run["partial_landed"]
+    if not tip or (not prior and not g.ancestor(repo, run["base_sha"], tip)):
         raise BbxError("lease", "BRANCH_CAS_FAILED", target)
+    if prior:
+        _landing.require_landing_ancestor(repo, prior["landed_oid"], tip)
     checkout = _snapshots.registered_child(repo, state, target)
     if not checkout or str(checkout) != run["child_wt"]:
         raise BbxError("lease", "WORKTREE_MISMATCH", target)
@@ -59,7 +62,7 @@ def _validate(repo, state, run, item, row, *, mark_reported=True):
         if exc.code not in ("API_PIN_DRIFT", "CANDIDATE_REBUILD_REQUIRED"):
             raise
         leases.transition(row, "ESCALATED", exc.code)
-        item["reported"] = mark_reported
+        item["reported"] = False
         leases.save_run(state, run)
         return None
     return tip, protect
@@ -292,7 +295,7 @@ def _recheck_group(repo, state, run_snap, sids, tip, protect, drifted_sids):
         expected = {**orig, "host_released": True} if draft.get("host_released") else orig
         if draft != expected:
             raise BbxError("lease", "LEASE_MISMATCH", sid)
-        checked = _validate(repo, state, current, draft, owned, mark_reported=False)
+        checked = _validate(repo, state, current, draft, owned)
         if checked is None:
             drifted_sids[sid] = owned["lease_id"]
             continue
@@ -335,7 +338,7 @@ def _prepare_snapshot(repo, state, lease, claim, drifted_sids):
         validated, tip, protect = [], None, None
         for sid in g_sids:
             _, item, row = _owned(state, run, sid, run["slices"][sid]["lease"]["lease_id"])
-            checked = _validate(repo, state, run, item, row, mark_reported=False)
+            checked = _validate(repo, state, run, item, row)
             if checked is None:
                 drifted_sids[sid] = row["lease_id"]
                 continue

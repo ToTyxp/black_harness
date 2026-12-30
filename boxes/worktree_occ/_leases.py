@@ -1,10 +1,10 @@
 """Durable batch admission, job-host ownership and verified single-slice absorption."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, replace
-import math
 import os
+import sys
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -136,6 +136,15 @@ def _ticket(row):
     )}, binding=TicketBinding(**_binding(row)))
 
 
+def _checked_items(values, kind, error):
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes, bytearray)):
+        raise BbxError("lease", error)
+    for value in values:
+        if not isinstance(value, kind):
+            raise BbxError("lease", error)
+        yield value
+
+
 def _request_run(runs, request_id):
     for run in runs:
         if (request := run.get("request")) and request["request_id"] == request_id:
@@ -151,13 +160,22 @@ def _check_fingerprint(request, request_id, fingerprint):
 def _publish_submit(state, run, result, *, indexed=False):
     """The durable run grants launch authority even if a projection cannot be written."""
     warning = leases.project_leases(state, run) if result.replayed else leases.save_run(state, run)
+    warnings = [warning] if warning else []
+    if not result.replayed:
+        # Only a committed new batch supersedes unread successes. A failure to
+        # update an older run must not strand the newly committed tickets.
+        try:
+            leases.retire_reported_absorbed(state, run["target_ref"], run["instance_id"],
+                                            exclude_run_id=run["run_id"])
+        except (BbxError, OSError) as exc:
+            reason = exc.code if isinstance(exc, BbxError) else type(exc).__name__
+            warnings.append(f"RECEIPT_RETIRE_FAILED:{reason}")
     if not indexed:
         try:
             state.index_request(run["request"])
         except OSError as exc:
-            failure = f"REQUEST_INDEX_WRITE_FAILED:{type(exc).__name__}"
-            warning = f"{warning} {failure}" if warning else failure
-    return replace(result, lease_index_warning=warning)
+            warnings.append(f"REQUEST_INDEX_WRITE_FAILED:{type(exc).__name__}")
+    return replace(result, lease_index_warning=" ".join(warnings) or None)
 
 
 def _replay_request(state, target, request_id, fingerprint):
@@ -177,10 +195,14 @@ def _replay_request(state, target, request_id, fingerprint):
     if run is None:
         return None
     _check_fingerprint(run["request"], request_id, fingerprint)
-    _records.require_active_branch(state, target, run=run)
-    receipt = _replay_receipt(run, request_id, None)
-    if hot is None:
+    if run["target_ref"] != target:
+        raise BbxError("submit", "INVALID_JOB_RECEIPT", run["run_id"])
+    receipt = _replay_receipt(run, request_id)
+    # A previous instance's admission is historical even while its run is hot.
+    # Only the current instance can refresh live lease projections.
+    if hot is None or run["instance_id"] != _records.instance(state, target):
         return receipt
+    _records.require_active_branch(state, target, run=run)
     return _publish_submit(state, hot, receipt, indexed=indexed is not None)
 
 
@@ -251,8 +273,9 @@ class LeaseKernel(WorkerCamp):
         target = _records.child_ref(branch)
         if not isinstance(request_id, str) or not request_id.strip():
             raise BbxError("lease", "BAD_REQUEST_ID")
+        specs = [dict(s) for s in _checked_items(slices, Mapping, "INVALID_SLICES")]
         try:
-            fingerprint = leases.digest([target, run_id, slices, model, effort, max_attempts,
+            fingerprint = leases.digest([target, run_id, specs, model, effort, max_attempts,
                                          default_verify_cmd, agy_session_dir])
         except (TypeError, ValueError) as exc:
             raise BbxError("lease", "INVALID_REQUEST", str(exc)) from exc
@@ -264,9 +287,6 @@ class LeaseKernel(WorkerCamp):
             maximum = 1 if max_attempts is None else max_attempts
             if type(maximum) is not int or maximum < 1:
                 raise BbxError("lease", "INVALID_MAX_ATTEMPTS")
-            if not isinstance(slices, (tuple, list)) or not all(isinstance(s, Mapping) for s in slices):
-                raise BbxError("lease", "INVALID_SLICES")
-            specs = [dict(s) for s in slices]
             pins = [s.pop("read_pins", ()) for s in specs]
             manifest = _manifest(repo, _work_slices(specs, default_verify_cmd, agy_session_dir), run_id)
             run = self._init_run(repo, state, run_id, target, "", manifest, persist=False)
@@ -275,7 +295,6 @@ class LeaseKernel(WorkerCamp):
             receipt = {"ok": result.ok, "request_id": request_id, "run_id": run_id,
                        "tickets": [asdict(ticket) for ticket in tickets]}
             run["request"] = {"request_id": request_id, "sha256": fingerprint, "receipt": receipt}
-            leases.retire_reported_absorbed(state, target, run["instance_id"], exclude_run_id=run_id)
             return _publish_submit(state, run, result)
 
     def settle_context_leases(self, confirm_stopped):
@@ -403,11 +422,9 @@ class LeaseKernel(WorkerCamp):
     def wait_any(self, repo, *, branch, lease_ids=(), timeout_sec=DEFAULT_WAIT_TIMEOUT_SEC):
         repo, state = self._repository(repo)
         target = _records.child_ref(branch)
-        if type(timeout_sec) not in (int, float) or not math.isfinite(timeout_sec) or timeout_sec < 0:
+        if type(timeout_sec) not in (int, float) or not 0 <= timeout_sec <= sys.float_info.max:
             raise BbxError("lease", "BAD_WAIT_TIMEOUT")
-        if not isinstance(lease_ids, (tuple, list)) or not all(isinstance(key, str) for key in lease_ids):
-            raise BbxError("lease", "BAD_LEASE_IDS")
-        wanted = set(lease_ids)
+        wanted = set(_checked_items(lease_ids, str, "BAD_LEASE_IDS"))
         deadline = monotonic() + timeout_sec
 
         def claim(run, candidates, *, persist=True):
@@ -457,11 +474,18 @@ class LeaseKernel(WorkerCamp):
                     return receipt
                 continue
             with state.slice_transaction(row.run_id, row.slice_id):
-                run, item, current = _load(state, row.run_id, row.slice_id, row.lease_id)
+                run, _, current = _load(state, row.run_id, row.slice_id, row.lease_id)
                 if not delegation and _records.instance(state, target) != row.instance_id:
                     raise BbxError("lease", "BRANCH_INSTANCE_MISMATCH", target)
                 if current["state"] in ("ACTIVE", "UNKNOWN"):
-                    return wait_receipt(run, leases.projected(current))
+                    observed = leases.projected(current)
+                    if observed.state == "ACTIVE":
+                        # Claim won the race with the loss check. Rescan outside
+                        # the transaction using the original wait deadline.
+                        continue
+                    return wait_receipt(run, observed)
+                if current["state"] == "SUBMITTED":
+                    continue
                 selected = claim(run, (row.slice_id,))
                 if selected is not None:
                     return wait_receipt(run, selected)

@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -74,7 +74,7 @@ def _unique_merge_base(repo, base, head):
 
 
 def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
-    if old_base == base_sha or not g.ancestor(repo, old_base, base_sha):
+    if old_base == base_sha or not g.optional_ancestor(repo, old_base, base_sha):
         return False
     if head_sha != old_head:
         parents = g.line(repo, "rev-list", "--parents", "-n", "1", head_sha).split()
@@ -107,7 +107,7 @@ def _has_direct_runs(repo, state, snapshot, head_sha):
         if run["instance_id"] != snapshot.instance_id:
             continue
         pending = (pending_landing(run) or {}).get("landed_oid")
-        if run.get("landed") or run.get("partial_landed") or (pending and g.ancestor(repo, pending, head_sha)):
+        if run.get("landed") or run.get("partial_landed") or (pending and g.optional_ancestor(repo, pending, head_sha)):
             return True
     return False
 
@@ -119,11 +119,19 @@ def _diff_check(repo, revisions):
         raise BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or "diff --check",
                        exit_code=result.returncode)
     conflicts, warnings = [], []
-    for line in os.fsdecode(result.stdout).splitlines():
+    expect_body = False
+    for line in os.fsdecode(result.stdout).split("\n"):
+        # Only line-level whitespace errors echo the added source with a '+' prefix.
+        # A diagnostic path can itself start with '+'.
+        if expect_body and line.startswith("+"):
+            expect_body = False
+            continue
+        expect_body = False
         if re.search(r":\d+: leftover conflict marker$", line):
             conflicts.append(line)
-        elif re.search(r":\d+: ", line) and not line.startswith("+"):
+        elif re.search(r":\d+: ", line):
             warnings.append(line)
+            expect_body = not line.endswith(": new blank line at EOF.")
     return ReviewDiffCheck(tuple(conflicts), tuple(warnings))
 
 
@@ -158,7 +166,10 @@ def _trunk_facts(repo, rows, base, head, changed):
     tip = None
     valid = True
     for row in rows:
-        child, node_valid = _child_facts(repo, row)
+        if all(g.commit_exists(repo, oid) for oid in (row.parent_before, row.parent_after, row.verified_sha)):
+            child, node_valid = _child_facts(repo, row)
+        else:
+            child, node_valid = row, False
         children.append(child)
         valid &= node_valid
         if not valid:
@@ -166,12 +177,12 @@ def _trunk_facts(repo, rows, base, head, changed):
         if tip is None:
             direct.update(_interval_paths(repo, base, base, row.parent_before))
         elif tip != row.parent_before:
-            if not g.ancestor(repo, tip, row.parent_before):
+            if not g.optional_ancestor(repo, tip, row.parent_before):
                 valid = False
             else:
                 direct.update(_interval_paths(repo, base, tip, row.parent_before))
         tip = row.parent_after
-    if not valid or not g.ancestor(repo, tip, head):
+    if not valid or not g.optional_ancestor(repo, tip, head):
         return tuple(children), False, changed
     if tip != head:
         direct.update(_interval_paths(repo, base, tip, head))
@@ -200,11 +211,6 @@ def _interval_paths(repo, base, start, end):
             common = _unique_merge_base(repo, first, parent)
             paths.update(g.diff_paths(repo, common or first, parent))
     return paths
-
-
-@dataclass(frozen=True)
-class _OpenReview(BranchReviewSnapshot):
-    started_at: str = field(default_factory=utc_now, compare=False)
 
 
 @contextmanager
@@ -245,18 +251,18 @@ def open_branch_review(repo, state, target):
         check = _diff_check(checkout, revisions)
         children, valid, direct = _trunk_facts(checkout, snapshot.merged_children, base_sha, head_sha, changed)
         prior = last.reviewed_sha if last and last.contract_version == snapshot.contract_version else None
-        ancestor = bool(prior and g.ancestor(checkout, prior, head_sha))
+        ancestor = bool(prior and g.optional_ancestor(checkout, prior, head_sha))
         merge_base = _unique_merge_base(checkout, base_sha, head_sha)
         prior_base = _unique_merge_base(checkout, last.main_base_sha, prior) if ancestor else None
         covered = tuple(row.parent_after for row in children
-                        if valid and ancestor and g.ancestor(checkout, row.parent_after, prior))
+                        if valid and ancestor and g.optional_ancestor(checkout, row.parent_after, prior))
         sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
-        yield _OpenReview(
+        yield BranchReviewSnapshot(
             short_branch_name(target), target, child_wt, checkout, snapshot.instance_id,
             snapshot.contract_version, snapshot.contract, head_sha, base_sha, diff_stat,
             last.out_path if last else None, base_refresh_only, base_ref=base_ref,
-            base_sources=g.base_sources(checkout, base_sha, changed),
+            base_sources=g.base_sources(checkout, base_sha, changed), started_at=utc_now(),
             changed_files=changed, diff_check=check, reviews=snapshot.reviews, prior_reviewed_sha=prior,
             incremental_ancestor_valid=ancestor, incremental_changed_files=incremental,
             zero_overlap_sync_proven=sync, has_direct_branch_runs=direct_runs,
@@ -301,6 +307,9 @@ def commit_branch_review(repo, state, review, report, *, out, agy_session_dir, v
                          gate_only_refresh=False, frozen_objective_reviewed=False, plan_sha256=None,
                          prior_reviewed_sha=None, review_mode=None,
                          preflight_gate_ms: int | None = None, review_llm_ms: int | None = None):
+    if (not isinstance(review, BranchReviewSnapshot)
+            or not isinstance(review.started_at, str) or not review.started_at.strip()):
+        raise BbxError("review", "INVALID_REVIEW_HANDLE", "Expected a review snapshot with a start time")
     if not isinstance(report, Mapping):
         raise BbxError("review", "INVALID_REVIEW_REPORT", "Expected a JSON object")
     report = dict(report)

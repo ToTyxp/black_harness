@@ -20,34 +20,27 @@ _README = ("软件目的与设计", "核心能力", "在 Codex 项目中启用 B
            "`bbx` 子命令参数速查（自动生成）", "常用门禁与发布命令")
 _ROUTE_COLUMNS = ["域文档", "认领范围", "核心接缝", "阅读时机"]
 _HEADING = re.compile(r"^ {0,3}##\s+(.+?)(?:\s+#+)?\s*$")
-_FENCE = re.compile(r"^\s*(?:>\s*)*(?:(?:[-+*]|\d+[.)])\s+)?(`{3,}|~{3,})(.*)$")
 _PATHS = re.compile(r"`[^`]+`(?:\s*,\s*`[^`]+`)*")
 
 
 def _diagrams(file, document):
-    # rows masks fenced code. Track the outer delimiter to ignore examples inside longer fences.
-    fence = None
+    start = None
     count = 0
     for row in document:
-        if fence and row.quote < fence[2]:
-            fence = None
-        marker = _FENCE.match(row.original) if not row.text else None
-        if fence:
-            run, start, quote, mermaid = fence
-            if marker and row.quote == quote and marker[1].startswith(run) and not marker[2].strip():
-                if mermaid and row.number - start - 1 > 10:
-                    yield Finding(file, start, "Mermaid exceeds 10 lines", "shorten the topology diagram")
-                fence = None
-        elif marker:
-            mermaid = bool(re.match(r"\s*mermaid(?:\s|$)", marker[2], re.I))
-            fence = (marker[1], row.number, row.quote, mermaid)
-            if mermaid:
-                count += 1
-                if file != index.OVERVIEW or count > 1:
-                    yield Finding(file, row.number, "unexpected Mermaid diagram",
-                                  "keep at most one diagram in the overview and none in domain documents")
-    if fence and fence[3]:
-        yield Finding(file, fence[1], "unclosed Mermaid diagram", "close the code fence")
+        if start and row.quote < start.quote:
+            start = None
+        if row.fence_end and start:
+            if row.number - start.number - 1 > 10:
+                yield Finding(file, start.number, "Mermaid exceeds 10 lines", "shorten the topology diagram")
+            start = None
+        if row.fence_info is not None and re.match(r"\s*mermaid(?:\s|$)", row.fence_info, re.I):
+            start = row
+            count += 1
+            if file != index.OVERVIEW or count > 1:
+                yield Finding(file, row.number, "unexpected Mermaid diagram",
+                              "keep at most one diagram in the overview and none in domain documents")
+    if start:
+        yield Finding(file, start.number, "unclosed Mermaid diagram", "close the code fence")
 
 
 def _cells(text):
@@ -68,13 +61,13 @@ def _routes(document, start, end, domains):
     other_links = Counter()
     for row in rows[2:]:
         cells = _cells(row.text)
-        targets = [*markdown.link_targets(cells[0]), *markdown.named_links(cells[0], definitions)]
-        if len(cells) != 4 or len(targets) != 1 or cells[0].startswith("!["):
+        targets = list(markdown.link_uses(cells[0], definitions))
+        if len(cells) != 4 or len(targets) != 1:
             yield Finding(file, row.number, "invalid domain route", "link one domain in the first of four cells")
             continue
         routes[Path(targets[0]).as_posix()] += 1
         for cell in cells[1:]:
-            for target in (*markdown.link_targets(cell), *markdown.named_links(cell, definitions)):
+            for target in markdown.link_uses(cell, definitions):
                 if Path(target).parent == Path("architecture") and target.endswith(".md"):
                     other_links[Path(target).as_posix()] += 1
     expected = Counter(path.relative_to("docs").as_posix() for path in domains)

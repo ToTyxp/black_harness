@@ -10,7 +10,7 @@ from threading import Barrier
 from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import (
-    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _landing, _git, _lease_state, _state, _verify,
+    WorktreeOccEngine, _context_pack, _budget, _candidate_tree, _gc, _landing, _git, _lease_state, _state, _verify,
 )
 from boxes.worktree_occ._state import State, file_lock
 from contracts.ports.runner_contract import (
@@ -647,6 +647,39 @@ class DelegatedLeaseExam(LeaseKernelBase):
                          lease_ids=[old.lease_id], timeout_sec=0)
         self.assertNotIn("reported", self.repo_state.run(old.run_id)["slices"]["one"])
 
+    def test_reopened_delegation_replays_history_without_execution_authority(self):
+        original = self.dispatch("history", spec("one"))
+        ticket, = original.tickets
+        self.engine.abort_lease(self.repo, branch=self.branch, lease_id=ticket.lease_id)
+        self.engine.merge_branch(self.repo, self.branch, self.base, cleanup=True)
+        current = self.engine.open_delegation(self.repo, branch="delivery", deputy_id="api", allow=["src/**"],
+                                              gate=DEFAULT_VERIFY_CMD, goal="New API")
+        self.assertNotEqual(current["child_instance_id"], ticket.instance_id)
+        state = self.repo_state
+
+        def check_history():
+            replay = self.dispatch("history", spec("one"))
+            self.assertEqual(replay, replace(original, replayed=True))
+            self.check_error("REQUEST_CONFLICT", self.dispatch, "history", spec("two"))
+            self.check_error("INVALID_JOB_RECEIPT", self.engine.handoff_camp, self.repo, replay, job_pid=os.getpid())
+            self.check_error("LEASE_NOT_FOUND", self.engine.wait_any, self.repo, branch=self.branch,
+                             lease_ids=[ticket.lease_id], timeout_sec=0)
+            self.assertEqual(self.engine.open_leases(self.repo, self.branch), ())
+
+        check_history()
+        self.check_error("DELEGATION_REVOKED", self.job, ticket.lease_id)
+        state.request_path("history").unlink()
+        check_history()
+        with state.policy_lock():
+            _gc._archive_run(state, state.run(original.run_id))
+        self.assertFalse(any(run["run_id"] == original.run_id for run in state.hot_runs()))
+        check_history()
+        state.request_path("history").unlink()
+        check_history()
+        self.check_error("LEASE_NOT_FOUND", self.job, ticket.lease_id)
+        fresh, = self.dispatch("fresh", spec("one")).tickets
+        self.assertEqual(fresh.instance_id, current["child_instance_id"])
+
     def test_admission_shrink_and_late_job_fences(self):
         self.check_error("SCOPE_CONFLICT", self.submit, "parent", spec("one"))
         self.check_error("OUTSIDE_DELEGATION_SCOPE", self.dispatch, "escape", spec("one", "**"))
@@ -1191,6 +1224,57 @@ class LeaseRecoveryExam(LeaseKernelBase):
         self.assertEqual(_git.head(self.child), tip)
         self.assertFalse(self.engine.open_leases(self.repo, "delivery"))
 
+    def _interrupt_conflicted_handoff(self, interruption):
+        slices = [dict(slice_id=sid, intent="Write one file", verify_cmd=DEFAULT_VERIFY_CMD,
+                       scope={"allowed": [f"src/{sid}.txt"]}) for sid in ("one", "two")]
+        self.engine.batch_init(self.repo, run_id="batch", branch="delivery", slices=slices)
+        for sid in ("one", "two"):
+            self.run_and_stage(self.engine, sid)
+        (self.child / "src/two.txt").write_text("external\n")
+        commit_paths(self.child, "Concurrent change", "src/two.txt")
+        with interruption, self.assertRaises(KeyboardInterrupt):
+            self.engine.land_batch(self.repo, "batch", handoff=True)
+        run = self.repo_state.run("batch")
+        self.assertEqual(run["pending_f3_landing"]["conflicted_slices"], ["two"])
+        self.assertEqual([row["slice_id"] for row in run["publication_leases"]], ["one"])
+        self.check_error("SCOPE_CONFLICT", self.submit, "busy", spec("one"))
+        self.submit("other", spec("two"))
+        return run
+
+    def test_published_handoff_settles_before_rechecking_conflicted_scope(self):
+        run = self._interrupt_conflicted_handoff(self.interrupt_after_advance())
+        pending = run["pending_f3_landing"]
+        self.assertEqual(_git.head(self.child), pending["landed_oid"])
+        with patch.object(_git, "advance") as advance:
+            recovered = self.engine.land_batch(self.repo, "batch")
+            self.assertEqual(recovered["mode"], "handoff")
+            self.assertEqual(recovered["landed_oid"], pending["landed_oid"])
+            settled = self.repo_state.run("batch")
+            self.assertEqual(settled["partial_landed"], pending)
+            self.assertIsNone(settled["pending_f3_landing"])
+            self.assertNotIn("publication_leases", settled)
+            self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+            self.check_error("SCOPE_CONFLICT", self.engine.land_batch, self.repo, "batch", handoff=True)
+            advance.assert_not_called()
+        self.submit("released", spec("one"))
+
+    def test_unpublished_handoff_rechecks_conflicted_scope_after_cancellation(self):
+        run = self._interrupt_conflicted_handoff(self.interrupt_after_checkout(self.child))
+        with patch.object(_landing, "_prepare") as prepare:
+            self.check_error("SCOPE_CONFLICT", self.engine.land_batch, self.repo, "batch")
+            prepare.assert_not_called()
+        self.assertEqual(_git.head(self.child), run["pending_f3_landing"]["current_tip"])
+        self.assertFalse((self.child / "src/one.txt").exists())
+        self.assertIsNone(self.repo_state.run("batch")["pending_f3_landing"])
+        self.assertIsNone(_git.ref_oid(self.repo, _landing.prepared_ref(run)))
+
+    def test_published_handoff_requires_matching_frozen_lease(self):
+        run = self._interrupt_conflicted_handoff(self.interrupt_after_advance())
+        run["publication_leases"][0]["generation"] += 1
+        self.repo_state.save_run(run)
+        self.check_error("LEASE_MISMATCH", self.engine.land_batch, self.repo, "batch")
+        self.assertEqual(self.repo_state.run("batch")["pending_f3_landing"], run["pending_f3_landing"])
+
     def test_contract_change_before_publication_allows_withdrawing_reverified_stage(self):
         ticket, = self.submit("recover", dict(spec("one"), context_refs=["base.txt"], verify_cmd="false")).tickets
         rid = ticket.run_id
@@ -1310,6 +1394,10 @@ class LeaseRecoveryExam(LeaseKernelBase):
                                 "pool_instance_id": f"publishing-{one.run_id}"})
         self.assertEqual([r["lease_id"] for r in pending["publication_leases"]], [two.lease_id])
         self.assertNotIn("lease", pending["slices"]["two"])
+        self.assertTrue(pending["slices"]["two"]["claimed"])
+        self.check_error("LEASE_REQUIRED", self.engine.update_spec, self.repo, one.run_id, "two",
+                         patch={"intent": "Change during publication"})
+        self.assertEqual(state.run(one.run_id), pending)
         self.assertCountEqual([(r.lease_id, r.state) for r in self.engine.open_leases(self.repo, "delivery")],
                               [(one.lease_id, "SUBMITTED"), (two.lease_id, "SUBMITTED")])
         journals, found = _lease_state.pending_leases(state, pending["target_ref"], pending["instance_id"], ())

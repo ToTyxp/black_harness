@@ -12,13 +12,13 @@ import sys
 
 if __package__:
     from ._common import (
-        Finding, LAYERS, call_aliases, call_name, dynamic_modules, iter_repo_files, python_heredocs,
-        read_source, resolve_base_import, resolve_import_module, run_repository_gate,
+        Finding, INVALID_RELATIVE_IMPORT, LAYERS, call_aliases, call_name, dynamic_modules, iter_repo_files,
+        python_snippets, read_source, resolve_base_import, resolve_import_module, run_repository_gate,
     )
 else:
     from _common import (
-        Finding, LAYERS, call_aliases, call_name, dynamic_modules, iter_repo_files, python_heredocs,
-        read_source, resolve_base_import, resolve_import_module, run_repository_gate,
+        Finding, INVALID_RELATIVE_IMPORT, LAYERS, call_aliases, call_name, dynamic_modules, iter_repo_files,
+        python_snippets, read_source, resolve_base_import, resolve_import_module, run_repository_gate,
     )
 
 
@@ -189,8 +189,8 @@ def _sibling_modules(directory, *, packages):
 
 
 def _layer_import_finding(filename, line, module, layer, box_name, siblings):
-    if module == "<invalid-relative-import>":
-        return Finding(filename, line, "relative import escapes package root", "use explicit contract imports")
+    if module == INVALID_RELATIVE_IMPORT:
+        return Finding(filename, line, "relative import escapes package root", "use an absolute import within the layer rules")
     top, _, rest = module.partition(".")
     if filename.startswith("contracts/primitives/"):
         if top in sys.stdlib_module_names or top == "vocab" or module.split(".")[:2] == ["contracts", "primitives"]:
@@ -336,7 +336,7 @@ def _scan_file(root, path, sibling_modules, findings, box_imports):
             siblings = sibling_modules(box_root, packages=True)
             if path.parent != box_root:
                 siblings |= sibling_modules(path.parent, packages=False)
-        python_sources = ((source, 0),) if is_python else python_heredocs(source)
+        python_sources = python_snippets(source, is_python, is_shell)
         _check_imports(python_sources, rel, layer if check_layer_imports else "", box_name, siblings, findings,
                        box_imports if is_layer_module and box_name else None)
     return is_layer_module

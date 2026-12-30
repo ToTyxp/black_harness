@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from contextlib import ExitStack, nullcontext
+from functools import cache
 import os
 from pathlib import Path
 import re
@@ -563,6 +564,12 @@ def _archive(state, eligible, sealed, delegations, snapshots):
     _archive_bindings(state, snapshots, settled)
 
 
+def _keep_delegation(lease, parent_active):
+    # Takeover resolves the frozen draft through its original child binding.
+    return (lease.state == "ACTIVE" or lease.state == "ESCALATED" and not lease.takeover_oid
+            and parent_active(lease.parent_instance_id))
+
+
 def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
     snapshots, active, merged, delegations, before = _ownership(repo, state, runs, busy)
     if selected:
@@ -576,8 +583,7 @@ def _inventory(repo, state, runs, busy, files, fence, selected, out, apply):
             path = _journals.receipt_path(pending)
             owners[_journals.pending_merge_ref(path)] = record["instance_id"], (record["main_after"],), False
     for lease in delegations:
-        keep = (lease.state == "ACTIVE" or lease.state == "ESCALATED" and not lease.takeover_oid
-                and lease.parent_instance_id in active)
+        keep = _keep_delegation(lease, active.__contains__)
         owners[_delegations.draft_ref(lease)] = lease.child_instance_id, (lease.frozen_draft_sha,), not keep
     groups = defaultdict(list)
     settled = set()
@@ -640,7 +646,22 @@ def _branches(repo, state, out, apply):
             if row and _records.delegation_path(state, row["delegation_id"]).exists():
                 out["warnings"].append({"path": str(path), "detail": "Pending delegation registration"})
                 return
-    _journals.collect_branch_snapshots(repo, state, out, apply=apply, pending_targets=pending_targets)
+
+    def active_instances():
+        runs = leases.runs(state)
+        busy, _ = _locks(state, runs)
+        _, active, _, _, _ = _ownership(repo, state, runs, busy)
+        return active
+
+    discovered = cache(active_instances)
+
+    def keep_delegation(lease, *, recheck):
+        # Only discovery shares a scan. Deletion requires fresh ownership under the policy lock.
+        scan_active = active_instances if recheck else discovered
+        return _keep_delegation(lease, lambda identity: identity in scan_active())
+
+    _journals.collect_branch_snapshots(repo, state, out, apply=apply, pending_targets=pending_targets,
+                                       keep_delegation=keep_delegation)
 
 
 def collect(repo, fence, callback, apply, instance_ids, config_dir):

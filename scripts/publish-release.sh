@@ -153,7 +153,7 @@ def _drain_occ(cfg_dir: Path):
         os.close(fd)
 
 
-def _run_smoke_checks(plugins_dir: Path, *, mode: str = "publish") -> None:
+def _run_smoke_checks(plugins_dir: Path, *, mode: str) -> None:
     smoke_base = resolve_smoke_tmpdir()
     with TemporaryDirectory(prefix="bbx-smoke-logs-", dir=smoke_base) as smoke_logs:
         env = clean_git_env()

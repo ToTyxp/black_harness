@@ -293,10 +293,13 @@ def _manifest_literal(node, timeout):
     raise ValueError(f"unsupported manifest expression on line {node.lineno}")
 
 
-def _check_runtime(path):
-    defaults = ast.parse(path.with_name("_defaults.py").read_text(encoding="utf-8"))
-    timeout = ast.literal_eval(_assignment(defaults, "HOOK_TIMEOUT_SEC"))
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _runtime_timeout(path):
+    defaults = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    return ast.literal_eval(_assignment(defaults, "HOOK_TIMEOUT_SEC"))
+
+
+def _check_runtime(path, timeout):
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     _check_plugin(_manifest_literal(_assignment(tree, "RUNTIME_PLUGIN_JSON"), timeout), "bbx-runtime")
     _check_hooks(_manifest_literal(_assignment(tree, "RUNTIME_HOOKS_JSON"), timeout))
 
@@ -313,15 +316,28 @@ def check_plugin_manifests(root: Path) -> list[Finding]:
     # Policy-only source trees have no plugin assets. A repository or either bundle requires both manifests.
     if not any(path.exists() for path in (root / "repo-layout.json", plugin, builder, agents)):
         return []
-    checks = [(plugin, _check_conductor), (builder, _check_runtime)]
-    checks.extend((path, _check_agent) for path in sorted(agents.glob("*.md")))
     issues = []
-    for path, check in checks:
+
+    def report(path, exc):
+        issues.append(Finding(path.relative_to(root).as_posix(), getattr(exc, "lineno", None) or 1,
+                              str(exc), "repair plugin metadata against the conductor and runtime schemas"))
+
+    def check(path, validator, *args):
         try:
-            check(path)
+            validator(path, *args)
         except (OSError, ValueError, SyntaxError, RecursionError) as exc:
-            issues.append(Finding(path.relative_to(root).as_posix(), getattr(exc, "lineno", None) or 1,
-                                  str(exc), "repair plugin metadata against the conductor and runtime schemas"))
+            report(path, exc)
+
+    check(plugin, _check_conductor)
+    defaults = builder.with_name("_defaults.py")
+    try:
+        timeout = _runtime_timeout(defaults)
+    except (OSError, ValueError, SyntaxError, RecursionError) as exc:
+        report(defaults, exc)
+    else:
+        check(builder, _check_runtime, timeout)
+    for path in sorted(agents.glob("*.md")):
+        check(path, _check_agent)
     return issues
 
 

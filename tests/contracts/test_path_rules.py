@@ -4,7 +4,7 @@ import unittest
 
 from contracts.primitives.path_rules import (
     allows_path, compile_scope, conflicts_path, escape_protect_brackets, is_metadata_path, matches, matches_path_globs,
-    scope_contains, strict_shrink, write_scopes_overlap,
+    repo_path, scope_contains, strict_shrink, write_scopes_overlap,
 )
 from vocab import (
     BbxError, DELEGATION_BRANCH_SEP, HEADS_PREFIX, MAIN_REF, is_ordinary_branch,
@@ -107,6 +107,141 @@ class PathRulesTests(unittest.TestCase):
         for path in ("src", "src/long", "src/b/deeper"):
             self.assertTrue(conflicts_path(path, scope))
         self.assertFalse(conflicts_path("src/long/other", scope))
+
+    def test_overlap_witness_component_limits(self):
+        prefix = "a" * 128
+        suffix = "b" * 127
+        composed = "é" * 255
+        for first, second, expected in (
+            ("d/" + prefix + "*", "d/*" + suffix, "d/" + prefix + suffix),
+            ("d/" + "a" * 127 + "*", "d/*" + "b" * 128, "d/" + "a" * 127 + "b" * 128),
+            ("d/" + composed, "d/*", "d/" + composed),
+            (composed + "/a*", composed + "/*b", composed + "/ab"),
+            (composed, "**", composed),
+        ):
+            with self.subTest(first=first, second=second):
+                left, right = compile_scope([first]), compile_scope([second])
+                witness = write_scopes_overlap(left, right)
+                self.assertEqual(witness, expected)
+                self.assertEqual(repo_path(witness), witness)
+                self.assertTrue(allows_path(witness, left))
+                self.assertTrue(allows_path(witness, right))
+                self.assertEqual(write_scopes_overlap(right, left), witness)
+
+    def test_casefold_expansion_witnesses(self):
+        name = "a" * 254 + "ß"
+        prefix = "a" * 126 + "ß"
+        suffix = "b" * 128
+        for first, second, expected in (
+            (name, name, name),
+            (name, "**", name),
+            ("d/" + name, "d/*", "d/" + name),
+            ("d/" + name, "d/" + name[:-1] + "ẞ", "d/" + name),
+            (name + "/a*", name + "/*b", name + "/ab"),
+            (name + "/" + name, name + "/**", name + "/" + name),
+            ("d/" + prefix + "*", "d/*" + suffix, "d/" + prefix + suffix),
+            ("d/" + "x" * 254 + "ﬃ", "d/*", "d/" + "x" * 254 + "ﬃ"),
+        ):
+            with self.subTest(first=first, second=second):
+                left, right = compile_scope([first]), compile_scope([second])
+                witness = write_scopes_overlap(left, right)
+                self.assertEqual(witness, expected)
+                self.assertEqual(write_scopes_overlap(right, left), witness)
+                self.assertEqual(repo_path(witness), witness)
+                self.assertTrue(allows_path(witness, left))
+                self.assertTrue(allows_path(witness, right))
+
+    def test_ascii_wildcards_recover_unicode_witnesses(self):
+        suffix = "b" * 128
+        for folded, spelling in (("ss", "ß"), ("fi", "ﬁ"), ("ffi", "ﬃ"), ("ssfi", "ßﬁ")):
+            prefix = "a" * (127 - len(spelling))
+            left = compile_scope(["d/" + prefix + folded + "*"])
+            right = compile_scope(["d/*" + suffix])
+            expected = "d/" + prefix + spelling + suffix
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(folded=folded, first=first):
+                    witness = write_scopes_overlap(first, second)
+                    self.assertEqual(witness, expected)
+                    self.assertEqual(len(witness.split("/")[-1]), 255)
+                    self.assertEqual(repo_path(witness), witness)
+                    self.assertTrue(allows_path(witness, first))
+                    self.assertTrue(allows_path(witness, second))
+
+    def test_ascii_wildcard_contraction_must_fit_component(self):
+        left = compile_scope(["d/" + "a" * 127 + "ss*"])
+        right = compile_scope(["d/*" + "b" * 128])
+        self.assertIsNone(write_scopes_overlap(left, right))
+        self.assertIsNone(write_scopes_overlap(right, left))
+
+    def test_wildcard_search_preserves_compressible_orderings(self):
+        cases = (
+            ("d/" + "a" * 126 + "*i*", "d/*f*" + "b" * 128, "d/" + "a" * 126 + "ﬁ" + "b" * 128),
+            ("d/" + "a" * 126 + "*ff*", "d/*i*" + "b" * 128, "d/" + "a" * 126 + "ﬃ" + "b" * 128),
+            ("d/" + "a" * 126 + "*\u1161*", "d/*\u1100*" + "b" * 128, "d/" + "a" * 126 + "가" + "b" * 128),
+            ("d/" + "a" * 125 + "à\u0316*", "d/*" + "b" * 128, "d/" + "a" * 125 + "à\u0316" + "b" * 128),
+        )
+        for first_pat, second_pat, expected in cases:
+            left, right = compile_scope([first_pat]), compile_scope([second_pat])
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(first_pat=first_pat, second_pat=second_pat, swapped=first is right):
+                    witness = write_scopes_overlap(first, second)
+                    self.assertEqual(witness, expected)
+                    self.assertEqual(len(witness.split("/")[-1]), 255)
+                    self.assertEqual(repo_path(witness), witness)
+                    self.assertTrue(allows_path(witness, first))
+                    self.assertTrue(allows_path(witness, second))
+        for first_pat, second_pat in (
+            ("d/" + "a" * 127 + "*i*", "d/*f*" + "b" * 128),
+            ("d/" + "a" * 126 + "*i*", "d/*z*" + "b" * 128),
+        ):
+            left, right = compile_scope([first_pat]), compile_scope([second_pat])
+            with self.subTest(no_witness=(first_pat, second_pat)):
+                self.assertIsNone(write_scopes_overlap(left, right))
+                self.assertIsNone(write_scopes_overlap(right, left))
+        for pattern in ("d/" + "é" * 127 + "?" * 128, "d/" + "ᾂ" * 127 + "?" * 4):
+            scope = compile_scope([pattern])
+            star = compile_scope(["d/*"])
+            for first, second in ((scope, scope), (scope, star), (star, scope)):
+                with self.subTest(pattern=pattern, second=second):
+                    witness = write_scopes_overlap(first, second)
+                    self.assertIsNotNone(witness)
+                    self.assertEqual(repo_path(witness), witness)
+                    self.assertTrue(allows_path(witness, first))
+                    self.assertTrue(allows_path(witness, second))
+        left = compile_scope(["d/" + "ᾂ" * 126 + "*α*ι*"])
+        right = compile_scope(["d/" + "ᾂ" * 126 + "*xxxxx"])
+        for first, second in ((left, right), (right, left)):
+            witness = write_scopes_overlap(first, second)
+            self.assertIsNotNone(witness)
+            self.assertEqual(repo_path(witness), witness)
+            self.assertTrue(allows_path(witness, first))
+            self.assertTrue(allows_path(witness, second))
+
+    def test_expanding_directory_blocks_file_in_both_directions(self):
+        name = "a" * 254 + "ß"
+        file_scope = compile_scope(["d/*"])
+        child_scope = compile_scope(["d/" + name + "/child"])
+        for left, right in ((file_scope, child_scope), (child_scope, file_scope)):
+            witness = write_scopes_overlap(left, right)
+            self.assertEqual(witness, "d/" + name)
+            self.assertTrue(conflicts_path(witness, left))
+            self.assertTrue(conflicts_path(witness, right))
+
+    def test_overlong_leaf_intersection_has_no_witness(self):
+        extra = compile_scope(["other/file"])
+        for width in (128, 160):
+            left = compile_scope(["d/" + "a" * width + "*"])
+            right = compile_scope(["d/*" + "b" * width])
+            for first, second in ((left, right), (right, left)):
+                with self.subTest(width=width, first=first):
+                    self.assertIsNone(write_scopes_overlap(first, second))
+                    self.assertEqual(write_scopes_overlap(first + extra, second + extra), "other/file")
+
+    def test_equal_length_overlap_is_symmetric(self):
+        left = compile_scope(["d/b", "d/a"])
+        right = compile_scope(["d/a", "d/b"])
+        self.assertEqual(write_scopes_overlap(left, right), "d/a")
+        self.assertEqual(write_scopes_overlap(right, left), "d/a")
 
     def test_folded_question_marks_and_class_members(self):
         scope = compile_scope(("tests/test_??.py",))

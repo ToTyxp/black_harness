@@ -1,7 +1,10 @@
 """Exercise policy loading and turn resolution independently of the runtime."""
 
+from contextlib import redirect_stderr
+from io import StringIO
 import json
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +17,80 @@ from contracts.policies.model_policy import (
     MAX_TURN_TIMEOUT_SEC, resolve_turn_timeouts, MAX_PARALLEL_VERIFIES, get_max_parallel_verifies,
 )
 from contracts.ports.runner_contract import escalate_effort, resolve_worker_effort
+from scripts.checks import check_model_policy
+
+
+class PlanAuditExampleTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.conductor = self.root / "boxes/conductor"
+        self.skill = self.conductor / "skills/bbx-plan-max/SKILL.md"
+        self.workflows = self.conductor / "rules/WORKFLOWS.md"
+        for path in (self.skill, self.workflows):
+            path.parent.mkdir(parents=True)
+        self.model = resolve_role_turn_policy("plan_audit").model
+        self.option = f"--model {self.model}"
+        self.workflows.write_text("# Workflows\n", encoding="utf-8")
+        self.write_skill(self.option)
+
+    def write_skill(self, option, default=None):
+        self.skill.write_text(
+            f'model = "{self.model}"\n'
+            f'`{self.option if default is None else default}`\n'
+            f'bbx exec --prompt-file PLAN_AUDIT_PROMPT.md {option}\n',
+            encoding="utf-8",
+        )
+
+    def test_shell_quoted_models(self):
+        for quote in ("", "'", '"'):
+            with self.subTest(quote=quote):
+                option = f"--model {quote}{self.model}{quote}"
+                self.write_skill(option, option)
+                self.assertEqual(check_model_policy.check_plan_audit_models(self.conductor), [])
+
+    def test_invalid_cli_models(self):
+        for option in (
+            "", "--model", "--model 'wrong'", f'--model "{self.model} extra"',
+            f"{self.option} {self.option}", f"{self.option} --model", f"{self.option} --model=wrong",
+            f"--model '{self.model}", f"--note '{self.option} text'", f"# {self.option}",
+        ):
+            with self.subTest(option=option):
+                self.write_skill(option)
+                self.assertEqual(check_model_policy.check_plan_audit_models(self.conductor), [
+                    f"{self.skill}: plan_audit CLI examples require {self.option}",
+                ])
+
+    def test_wrong_inline_default(self):
+        self.write_skill(self.option, '--model "wrong"')
+        errors = check_model_policy.check_plan_audit_models(self.conductor)
+        self.assertEqual(len(errors), 1)
+        self.assertIn(f"{self.skill}: plan_audit default", errors[0])
+
+    def test_unreadable_documents_report_paths_and_fail_cli(self):
+        for path in (self.skill, self.workflows):
+            original = path.read_bytes()
+            for contents in (None, b'\xff'):
+                with self.subTest(path=path, contents=contents):
+                    if contents is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(contents)
+                    errors = check_model_policy.check_plan_audit_models(self.conductor)
+                    self.assertEqual(len(errors), 1)
+                    self.assertTrue(errors[0].startswith(f"{path}: cannot read"))
+                    stderr = StringIO()
+                    with patch.object(check_model_policy, "ROOT", self.root), redirect_stderr(stderr):
+                        self.assertEqual(check_model_policy.main(), 1)
+                    self.assertEqual(stderr.getvalue(), errors[0] + "\n")
+            path.write_bytes(original)
+
+    def test_missing_skill_does_not_hide_workflow_examples(self):
+        self.skill.unlink()
+        self.workflows.write_text(f"bbx exec {self.option} PLAN_AUDIT_PROMPT.md\n", encoding="utf-8")
+        errors = check_model_policy.check_plan_audit_models(self.conductor)
+        self.assertEqual(len(errors), 2)
+        self.assertIn(str(self.skill), errors[0])
+        self.assertIn(f"{self.workflows}: keep plan_audit CLI examples", errors[1])
 
 
 class ModelPolicyTests(unittest.TestCase):

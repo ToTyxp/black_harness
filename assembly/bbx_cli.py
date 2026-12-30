@@ -57,11 +57,12 @@ class _JsonArgumentParser(ArgumentParser):
 def _parse_expect_round(raw: str | None) -> int | None:
     if raw is None or raw == "":
         return None
-    cleaned = raw.strip()
-    if cleaned.startswith("r") and cleaned[1:].isdigit():
-        return int(cleaned[1:])
-    if cleaned.isdigit():
-        return int(cleaned)
+    digits = raw.strip().removeprefix("r")
+    if digits.isascii() and digits.isdecimal():
+        try:
+            return int(digits)
+        except ValueError as exc:
+            raise BbxError("cli", "INVALID_EXPECT_ROUND", str(exc), exit_code=2) from exc
     raise BbxError("cli", "INVALID_EXPECT_ROUND", f"Invalid --expect-round value: {raw!r}", exit_code=2)
 
 
@@ -110,20 +111,20 @@ def _read_json_file(path: Path, *, phase: str) -> Any:
         raise BbxError(phase, "INVALID_JSON_FILE", f"{path}: {exc}", exit_code=2) from exc
 
 
-def _repo_head(repo: Path) -> str:
+def _repo_head(repo: Path, *, phase: str) -> str:
     try:
         result = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
             env=clean_git_env(),
             capture_output=True, text=True, check=True,
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)
-        raise BbxError("exec", "REPO_HEAD_UNAVAILABLE", f"{repo}: {detail}", exit_code=2) from exc
-    return parse_commit_oid(result.stdout.strip(), phase="exec")
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
+        raise BbxError(phase, "REPO_HEAD_UNAVAILABLE", f"{repo}: {detail}", exit_code=2) from exc
+    return parse_commit_oid(result.stdout.strip(), phase=phase)
 
 
-def _write_exec_output(path: Path, content: str) -> None:
+def _write_exec_output(path: Path, content: str, *, phase: str = "exec") -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -148,7 +149,7 @@ def _write_exec_output(path: Path, content: str) -> None:
         finally:
             os.close(parent_fd)
     except OSError as exc:
-        raise BbxError("exec", "OUTPUT_WRITE_FAILED", f"{path}: {exc}") from exc
+        raise BbxError(phase, "OUTPUT_WRITE_FAILED", f"{path}: {exc}") from exc
 
 
 def _emit(payload: Mapping[str, Any], profile: OutputProfile) -> None:
@@ -603,23 +604,23 @@ def _handle_consult(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, An
         multi_agent=bool(args.multi_agent),
     )
     started = time.monotonic()
-    head = _repo_head(args.repo)
+    head = _repo_head(args.repo, phase=args.command)
     turn = rt.runner.run_turn(request)
-    event = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch="consult")
-    text = turn.raw_text or turn.summary
+    return _finish_turn(rt, args, turn, started, "readonly", head)
+
+
+def _archive_consult(payload: dict[str, Any], text: str) -> None:
     size = len(text.encode("utf-8"))
-    payload = _turn_receipt(turn, event, "readonly", head, _repo_head(args.repo) != head)
     payload.update(raw_text=clip_utf8(text, CONSULT_INLINE_TEXT_BYTES),
                    raw_text_truncated=size > CONSULT_INLINE_TEXT_BYTES)
-    if turn.ok or text:
+    if payload["ok"] or text:
         date = time.strftime("%Y%m%d", time.gmtime())
-        suffix = ".md" if turn.ok else ".md.partial"
+        suffix = ".md" if payload["ok"] else ".md.partial"
         path = resolve_cache_dir(CONSULT_ARCHIVE_DIR) / f"consult_{date}_{uuid4().hex}{suffix}"
-        _write_exec_output(path, text)
-        payload["out" if turn.ok else "partial_out"] = str(path)
-        if not turn.ok:
+        _write_exec_output(path, text, phase="consult")
+        payload["out" if payload["ok"] else "partial_out"] = str(path)
+        if not payload["ok"]:
             payload["partial_output_bytes"] = size
-    return payload, (0 if turn.ok else (turn.exit_code or 1))
 
 
 def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
@@ -647,7 +648,7 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
     with checkout as handle:
         audit_repo = handle.checkout if sandbox_mode == "cow" else handle
         try:
-            repo_head_sha = _repo_head(audit_repo)
+            repo_head_sha = _repo_head(audit_repo, phase=args.command)
             request = TurnRequest(
                 cwd=str(audit_repo),
                 repo=str(args.repo),
@@ -668,29 +669,61 @@ def _handle_exec(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any],
         turn = rt.runner.run_turn(request)
         if sandbox_mode == "cow" and turn.can_release_checkout:
             handle.mark_stopped()
-        head_drifted = sandbox_mode == "readonly" and _repo_head(audit_repo) != repo_head_sha
-    evt_id = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch=f"exec:{sandbox_mode}")
-    output_text = turn.raw_text or turn.summary
-    out_written: str | None = None
-    partial_out = None
-    if args.out and (turn.ok or output_text):
-        out_path = expand_host_path(args.out)
-        partial_path = expand_host_path(f"{args.out}.partial")
-        _check_host_paths(rt, "exec", {"out": args.out})
-        if turn.ok:
-            _write_exec_output(out_path, output_text)
-            try:
-                partial_path.unlink(missing_ok=True)
-            except OSError as exc:
-                raise BbxError("exec", "OUTPUT_WRITE_FAILED", f"{partial_path}: {exc}") from exc
-            out_written = str(out_path)
+    return _finish_turn(rt, args, turn, started, sandbox_mode, repo_head_sha)
+
+
+def _save_exec_output(rt: RuntimeContainer, args: Namespace, payload: dict[str, Any], text: str) -> None:
+    if not payload["ok"]:
+        payload["partial_out"] = None
+    if not args.out or not (payload["ok"] or text):
+        return
+    _check_host_paths(rt, "exec", {"out": args.out})
+    partial_path = expand_host_path(f"{args.out}.partial")
+    if not payload["ok"]:
+        _write_exec_output(partial_path, text)
+        payload["partial_out"] = str(partial_path)
+        payload["partial_output_bytes"] = len(text.encode("utf-8"))
+        return
+    out_path = expand_host_path(args.out)
+    _write_exec_output(out_path, text)
+    payload["out"] = str(out_path)
+    try:
+        partial_path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise BbxError("exec", "PARTIAL_CLEANUP_FAILED", f"{partial_path}: {exc}") from exc
+
+
+def _finish_turn(rt, args, turn, started, sandbox_mode, head):
+    branch = "consult" if args.command == "consult" else f"exec:{sandbox_mode}"
+    event = record_codex_turn_event(rt.ledger, args.repo, turn, started, branch=branch)
+    failure = None
+    drifted = False
+    if sandbox_mode == "readonly":
+        try:
+            drifted = _repo_head(args.repo, phase=args.command) != head
+        except BbxError as exc:
+            failure = exc
+    payload = _turn_receipt(turn, event, sandbox_mode, head, drifted)
+    if failure is not None:
+        payload.update(ok=False, repo_head_sha=None)
+    text = turn.raw_text or turn.summary
+    try:
+        if args.command == "consult":
+            _archive_consult(payload, text)
         else:
-            _write_exec_output(partial_path, output_text)
-            partial_out = str(partial_path)
-    payload = _turn_receipt(turn, evt_id, sandbox_mode, repo_head_sha, head_drifted)
-    payload.update(out=out_written, summary=turn.summary, raw_text=turn.raw_text)
-    if not turn.ok:
-        payload["partial_out"] = partial_out
+            payload.update(summary=turn.summary, raw_text=turn.raw_text)
+            _save_exec_output(rt, args, payload, text)
+    except BbxError as exc:
+        if failure is None:
+            failure = exc
+        else:
+            payload["output_error"] = exc.to_payload()
+    if failure is not None:
+        # The successful turn event must not deduplicate a downstream CLI failure.
+        payload.pop("preflight_event_id")
+        payload.update(ok=False, exit_code=failure.exit_code)
+        failure.details.update(payload)
+        raise failure
     return payload, (0 if turn.ok else (turn.exit_code or 1))
 
 

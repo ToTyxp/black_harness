@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -91,6 +92,15 @@ def _checkout(repo, oid, target):
             raise ValueError(f"Verification symlink escapes the checkout: {link.relative_to(target)}")
 
 
+def _cleanup_group(pid, sig):
+    try:
+        _signal_group(pid, sig)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        logging.warning("Verification group %s cleanup failed for %s: %s", pid, sig.name, exc)
+
+
 class _ProcessGroups:
     """Own the live sessions of one batch, including launches racing cancellation."""
 
@@ -102,30 +112,43 @@ class _ProcessGroups:
     def register(self, pid):
         with self.lock:
             if self.stopped:
-                _signal_group(pid, signal.SIGTERM)
-                _signal_group(pid, signal.SIGKILL)
+                _cleanup_group(pid, signal.SIGTERM)
+                _cleanup_group(pid, signal.SIGKILL)
             else:
                 self.active.add(pid)
 
     def finish(self, pid):
         with self.lock:
             if pid in self.active:
-                _signal_group(pid, signal.SIGKILL)
                 self.active.remove(pid)
+                _cleanup_group(pid, signal.SIGKILL)
 
     def cancel(self):
         with self.lock:
             self.stopped = True
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                for pid in self.active:
-                    _signal_group(pid, sig)
-            self.active.clear()
+            try:
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    for pid in self.active:
+                        _cleanup_group(pid, sig)
+            finally:
+                self.active.clear()
 
 
 _batch_groups = ContextVar("verification_groups", default=None)
 
 
-def _execute(checkout, writable, command, log):
+_VERIFY_ERRORS = (BbxError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError)
+
+
+class _LaunchFailed(RuntimeError):
+    """No verification process was started."""
+
+
+class _CheckoutChanged(ValueError):
+    """A comparison established a change to the pinned checkout."""
+
+
+def _execution_env(checkout, writable):
     home = resolve_host_home()
     env = {"LANG": os.environ.get("LANG", "en_US.UTF-8"), "PORT": "0",
            "HOME": str(writable), "TMPDIR": str(writable), "PYTHONDONTWRITEBYTECODE": "1",
@@ -139,7 +162,10 @@ def _execute(checkout, writable, command, log):
         _cache_dirs(env, resolve_cache_dir("bbx-verify"), writable)
     except OSError:
         _cache_dirs(env, writable / "cache", writable)
+    return env
 
+
+def _execute(checkout, writable, command, log):
     # Defer SIGTERM during launch until the process group is available for cleanup.
     terminated = False
     waiting = False
@@ -153,12 +179,17 @@ def _execute(checkout, writable, command, log):
 
     groups = _batch_groups.get()
     previous_sigterm = None
-    if current_thread() is main_thread():
-        previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
     try:
-        with subprocess.Popen(["/bin/sh", "-c", command], cwd=checkout, env=env,
-                              stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                              start_new_session=True) as process:
+        try:
+            env = _execution_env(checkout, writable)
+            if current_thread() is main_thread():
+                previous_sigterm = signal.signal(signal.SIGTERM, on_sigterm)
+            process = subprocess.Popen(["/bin/sh", "-c", command], cwd=checkout, env=env,
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        except _VERIFY_ERRORS as exc:
+            raise _LaunchFailed(str(exc)) from exc
+        with process:
             try:
                 if groups is not None:
                     groups.register(process.pid)
@@ -208,29 +239,68 @@ def _cache_dirs(env, cache, writable):
     env.update(overrides)
 
 
-_LOG_PATH = re.compile(r"""["']([\w./@+~\[\] -]+)["']|[\w./@+~\[\]-]+""")
+_LOG_PATH = re.compile(r""""([^"\n]*)"|'([^'\n]*)'|[\w./@+~\[\]-]+|["']""")
+_LOG_CHUNK = 64 * 1024
+# Keep both quotes and the preceding byte for a maximum-length UTF-8 path.
+_LOG_OVERLAP = 4096 * 4 + 3
+_ZERO_SUMMARY = re.compile(rb"\b(?:collected 0 items|no tests ran|No test files found|Ran 0 tests?)\b")
+_POSITIVE_SUMMARY = re.compile(rb"\b(?:[1-9]\d* passed|Ran [1-9]\d* tests?)\b")
 
 
-def _matched_paths(line, checkout, roots, continued, more):
+def _quote_at_overlap(window, quote):
+    # Advance only through bytes that leave the window. The retained suffix
+    # is scanned again with the quote state at its first byte.
+    for mark in re.finditer(rb"""["']""", window[:-_LOG_OVERLAP]):
+        if quote is None:
+            quote = mark[0]
+        elif quote == mark[0]:
+            quote = None
+    return quote
+
+
+def _matched_paths(line, checkout, roots, continued, more, quote):
+    if quote is not None:
+        # The opening quote precedes the overlap. Its contents cannot start
+        # a standalone path, even if the closing quote is several reads away.
+        _, _, line = line.partition(quote)
+        continued = False
     text = os.fsdecode(line)
     for match in _LOG_PATH.finditer(text):
-        if (continued and not match.start()) or (more and match.end() == len(text)):
+        if match[0] in ('"', "'"):
+            # A closing quote may be in the next read. Do not inspect the
+            # fragments inside a pending quoted path as standalone filenames.
+            if more:
+                break
             continue
-        token = (match[1] or match[0]).removeprefix("./").rstrip(".")
-        if (not token or len(token) > 4096
+        quoted = match[1] if match[1] is not None else match[2]
+        if quoted is None:
+            if (continued and not match.start()) or (more and match.end() == len(text)):
+                continue
+            token = match[0].rstrip(".")
+        else:
+            token = quoted
+        token = token.removeprefix("./")
+        if (not token or len(token) > 4096 or "\0" in token
                 or (not token.startswith("/") and token.partition("/")[0] not in roots)):
             continue
         path = checkout / token
         if not path.is_relative_to(checkout):
             continue
         relative = path.relative_to(checkout)
-        if ".." in relative.parts or ".git" in relative.parts:
+        if ".." in relative.parts or ".git" in relative.parts or ".jj" in relative.parts:
             continue
         try:
             if path.is_file() and path.resolve().is_relative_to(checkout):
                 yield relative.as_posix()
         except (OSError, RuntimeError):
             continue
+
+
+def _complete_summary(pattern, line, continued, more):
+    # A regex word boundary at either artificial edge is unproven. The
+    # overlapping read contains the adjacent byte for a crossing summary.
+    return any((not continued or match.start() > 0) and (not more or match.end() < len(line))
+               for match in pattern.finditer(line))
 
 
 def _log_facts(log, checkout):
@@ -241,25 +311,34 @@ def _log_facts(log, checkout):
         roots = set(os.listdir(checkout)) - {".git", ".jj"}
     newlines = 0
     overlap = b""
-    raw = log.readline(64 * 1024)
+    overlap_quote = None
+    go_ok = go_empty = False
+    raw = log.readline(_LOG_CHUNK)
     while raw:
         newlines += raw.endswith(b"\n")
         more = not raw.endswith(b"\n")
         window = overlap + raw
-        raw = log.readline(64 * 1024)
+        raw = log.readline(_LOG_CHUNK)
         more = more and bool(raw)
         line = re.sub(rb"\x1b\[[0-9;]*m", b"", window)
-        paths.update(_matched_paths(line, checkout, roots, bool(overlap), more))
-        zero_test_evidence |= bool(re.search(
-            rb"\[no test files\]|\b(?:collected 0 items|no tests ran|No test files found|Ran 0 tests?)\b", line))
-        positive_test_evidence |= bool(re.search(rb"\b[1-9]\d* passed\b|\bRan [1-9]\d* tests?\b", line))
-        if not overlap:
-            positive_test_evidence |= bool(re.match(rb"^\s*ok\s+\S+", line))
+        continued = bool(overlap)
+        paths.update(_matched_paths(line, checkout, roots, continued, more, overlap_quote))
+        zero_test_evidence |= b"[no test files]" in line or _complete_summary(
+            _ZERO_SUMMARY, line, continued, more)
+        positive_test_evidence |= _complete_summary(_POSITIVE_SUMMARY, line, continued, more)
+        if not continued:
+            go_ok = bool(re.match(rb"^\s*ok\s+\S+", line))
             if not more:
                 zero_test_evidence |= bool(re.fullmatch(rb"running 0 tests?", line.strip()))
                 positive_test_evidence |= bool(re.fullmatch(rb"running [1-9]\d* tests?", line.strip()))
-        # Retain one maximum-length UTF-8 path across reads of a long line.
-        overlap = window[-(4096 * 4 + 2):] if more else b""
+        go_empty |= b"[no tests to run]" in line
+        if not more:
+            # A Go package can report ok and still have run no tests.
+            zero_test_evidence |= go_ok and go_empty
+            positive_test_evidence |= go_ok and not go_empty
+            go_ok = go_empty = False
+        overlap_quote = _quote_at_overlap(window, overlap_quote) if more else None
+        overlap = window[-_LOG_OVERLAP:] if more else b""
     return zero_test_evidence and not positive_test_evidence, tuple(sorted(paths)), newlines
 
 
@@ -278,9 +357,6 @@ def _clone_checkout(template, target):
     shutil.copytree(template, target, symlinks=True)
 
 
-_SETUP_ERRORS = (BbxError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError)
-
-
 def _elapsed_ms(start):
     return int((time.perf_counter() - start) * 1000)
 
@@ -297,7 +373,7 @@ def _private_check(template, oid, command, groups, template_ms):
             if groups.stopped:
                 raise RuntimeError("Verification cancelled")
             result = _run_check(checkout, command, root, oid, None, start=start, template_ms=template_ms)
-    except _SETUP_ERRORS as exc:
+    except _VERIFY_ERRORS as exc:
         if result is None:
             return _setup_failed(command, exc, start, template_ms)
         logging.warning("Verification cleanup failed: %s", exc)
@@ -317,6 +393,7 @@ def _parallel_checks(template, oid, commands, workers, template_ms):
         if interrupted is None:
             interrupted = signum
 
+    results = None
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bbx-verify")
     try:
         if current_thread() is main_thread():
@@ -334,23 +411,25 @@ def _parallel_checks(template, oid, commands, workers, template_ms):
             for future in done:
                 future.result()
         if interrupted is None:
-            return {cmd: future.result() for cmd, future in futures.items()}
-    except BaseException:
-        groups.cancel()
-        raise
+            results = {cmd: future.result() for cmd, future in futures.items()}
     finally:
         try:
-            if interrupted is not None:
-                groups.cancel()
-            pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                if results is None or interrupted is not None:
+                    groups.cancel()
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
         finally:
-            for sig, handler in previous.items():
-                signal.signal(sig, handler)
-        # Include signals delivered during the last result collection or shutdown.
-        if interrupted == signal.SIGTERM:
-            raise SystemExit(128 + interrupted)
-        if interrupted == signal.SIGINT:
-            raise KeyboardInterrupt
+            try:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+            finally:
+                # The first recorded interrupt takes precedence over cleanup failures.
+                if interrupted == signal.SIGTERM:
+                    raise SystemExit(128 + interrupted)
+                if interrupted == signal.SIGINT:
+                    raise KeyboardInterrupt
+    return results
 
 
 def verify_many(repo, oid, commands, *, max_parallel=None):
@@ -370,7 +449,7 @@ def verify_many(repo, oid, commands, *, max_parallel=None):
             template.mkdir()
             _checkout(repo, oid, template)
             results = _parallel_checks(template, oid, unique, min(limit, len(unique)), _elapsed_ms(start))
-    except _SETUP_ERRORS as exc:
+    except _VERIFY_ERRORS as exc:
         if results is None:
             return {cmd: _setup_failed(cmd, exc, start) for cmd in unique}
         logging.warning("Verification template cleanup failed: %s", exc)
@@ -387,7 +466,7 @@ def verify(repo, oid, command) -> VerifyResult:
             checkout.mkdir()
             _checkout(repo, oid, checkout)
             result = _run_check(checkout, command, root, oid, None, start=start)
-    except _SETUP_ERRORS as exc:
+    except _VERIFY_ERRORS as exc:
         if result is None:
             return _setup_failed(command, exc, start)
         logging.warning("Verification cleanup failed: %s", exc)
@@ -400,40 +479,50 @@ def verify_checkout(checkout: Path, command: str) -> VerifyResult:
         head = g.head(checkout)
         main = g.ref_oid(checkout, g.MAIN_REF)
         return verify_at(checkout, command, head, g.MAIN_REF, main, start=start)
-    except _SETUP_ERRORS as exc:
+    except _VERIFY_ERRORS as exc:
         return _setup_failed(command, exc, start)
 
 
 def verify_at(checkout, command, head, base_ref, base_sha, *, start=None) -> VerifyResult:
     if start is None:
         start = time.perf_counter()
+    result = None
     try:
         with cow_sandbox_at(checkout, head, base_sha, base_ref=base_ref) as handle:
             gate_checkout = handle.checkout
-            main = base_sha if base_ref == g.MAIN_REF else g.ref_oid(gate_checkout, g.MAIN_REF)
-            result = _run_check(gate_checkout, command, gate_checkout.parent, head, main, base_ref, base_sha,
-                                start=start)
-            handle.mark_stopped()
-            return result
-    except _SETUP_ERRORS as exc:
-        return _setup_failed(command, exc, start)
+            result = _run_check(gate_checkout, command, gate_checkout.parent, head, base_sha,
+                                base_ref, base_sha, start=start, mark_stopped=handle.mark_stopped)
+    except _VERIFY_ERRORS as exc:
+        if result is None:
+            return _setup_failed(command, exc, start)
+        logging.warning("Verification cleanup failed: %s", exc)
+    return result
 
 
 def _check_pinned_checkout(checkout, head, main):
     marker = checkout / ".git"
-    if (checkout.is_symlink() or marker.is_symlink() or not marker.is_dir()
-            or (marker / "HEAD").is_symlink() or not (marker / "HEAD").is_file()
-            or (marker / "index").is_symlink() or not (marker / "index").is_file()):
-        raise ValueError("Gate replaced the checkout or its Git metadata.")
-    if (g.head(checkout) != head or g.git(checkout, "symbolic-ref", "-q", "HEAD", check=False).returncode == 0):
-        raise ValueError("Gate changed the pinned HEAD.")
+    try:
+        intact = (stat.S_ISDIR(checkout.lstat().st_mode) and stat.S_ISDIR(marker.lstat().st_mode)
+                  and stat.S_ISREG((marker / "HEAD").lstat().st_mode)
+                  and stat.S_ISREG((marker / "index").lstat().st_mode))
+    except (FileNotFoundError, NotADirectoryError):
+        intact = False
+    if not intact:
+        raise _CheckoutChanged("Gate replaced the checkout or its Git metadata.")
+    symbolic = g.git(checkout, "symbolic-ref", "-q", "HEAD", check=False)
+    if symbolic.returncode == 0:
+        raise _CheckoutChanged("Gate changed the pinned HEAD.")
+    if symbolic.returncode != 1:
+        symbolic.check_returncode()
+    if g.head(checkout) != head:
+        raise _CheckoutChanged("Gate changed the pinned HEAD.")
     if g.ref_oid(checkout, g.MAIN_REF) != main:
-        raise ValueError(f"Gate changed the pinned {g.MAIN_REF}.")
+        raise _CheckoutChanged(f"Gate changed the pinned {g.MAIN_REF}.")
     # Build outputs can stay in the disposable copy. Check tracked paths and the index.
     if next(g.hidden_tracked(checkout), None) is not None or g.output(
         checkout, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none", "--no-renames",
     ):
-        raise ValueError("Gate changed the tracked checkout or index.")
+        raise _CheckoutChanged("Gate changed the tracked checkout or index.")
 
 
 def _setup_failed(command, exc, start, template_ms=0):
@@ -449,34 +538,85 @@ def _budget_utf8_stream(log, newlines):
     return clip_utf8_edges(first, log.read(VERIFY_OUTPUT_TAIL_BYTES), length, newlines, VERIFY_OUTPUT_TAIL_BYTES)
 
 
-def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sha=None, *,
-               start=None, template_ms=0):
-    if start is None:
-        start = time.perf_counter()
-    writable = root / "tmp"
-    writable.mkdir(mode=0o700)
-    changed = False
-    with (root / "output").open("w+b") as log:
-        executing = time.perf_counter()
-        setup_ms = template_ms + int((executing - start) * 1000)
-        rc = _execute(checkout, writable, command, log)
-        checking = time.perf_counter()
-        exec_ms = int((checking - executing) * 1000)
-        try:
-            _check_pinned_checkout(checkout, head, main)
-            if base_ref != g.MAIN_REF and g.ref_oid(checkout, base_ref) != base_sha:
-                raise ValueError(f"Gate changed the pinned {base_ref}.")
-        except (BbxError, OSError, RuntimeError, ValueError) as exc:
-            changed = True
-            log.seek(0, os.SEEK_END)
-            log.write(f"\n{exc}".encode("utf-8", "replace"))
+def _postcheck(log, checkout, head, main, base_ref, base_sha):
+    reason = ""
+    diagnostics = []
+    try:
+        _check_pinned_checkout(checkout, head, main)
+        if base_ref != g.MAIN_REF and g.ref_oid(checkout, base_ref) != base_sha:
+            raise _CheckoutChanged(f"Gate changed the pinned {base_ref}.")
+    except _CheckoutChanged as exc:
+        reason = "VERIFY_CHECKOUT_CHANGED"
+        diagnostics.append(str(exc))
+    except _VERIFY_ERRORS as exc:
+        reason = "VERIFY_POSTCHECK_FAILED"
+        diagnostics.append(f"Git postcheck failed: {exc}")
+
+    try:
         log.seek(0)
         empty, paths, newlines = _log_facts(log, checkout)
-        tail = _budget_utf8_stream(log, newlines)
+    except _VERIFY_ERRORS as exc:
+        reason = "VERIFY_POSTCHECK_FAILED"
+        diagnostics.append(f"Log evidence collection failed: {exc}")
+        empty, paths = False, ()
+        # Path enumeration can fail before the log is read. The preview only
+        # needs a newline count and the bounded edges of the original output.
+        log.seek(0)
+        newlines = sum(chunk.count(b"\n") for chunk in iter(lambda: log.read(_LOG_CHUNK), b""))
+    if diagnostics:
+        data = ("\n" + "\n".join(diagnostics)).encode("utf-8", "replace")
+        try:
+            log.seek(0, os.SEEK_END)
+            log.write(data)
+            log.flush()
+            newlines += data.count(b"\n")
+        except _VERIFY_ERRORS as exc:
+            reason = "VERIFY_POSTCHECK_FAILED"
+            logging.warning("Cannot append verification diagnostics %s: %s", diagnostics, exc)
+    return reason, empty, paths, _budget_utf8_stream(log, newlines)
+
+
+def _run_check(checkout, command, root, head, main, base_ref=g.MAIN_REF, base_sha=None, *,
+               start, template_ms=0, mark_stopped=None):
+    safe_to_release = True
+    rc = None
+    paths, tail = (), ""
+    try:
+        if base_ref != g.MAIN_REF:
+            main = g.ref_oid(checkout, g.MAIN_REF)
+        writable = root / "tmp"
+        writable.mkdir(mode=0o700)
+        with (root / "output").open("w+b") as log:
+            executing = time.perf_counter()
+            setup_ms = template_ms + int((executing - start) * 1000)
+            safe_to_release = False
+            try:
+                rc = _execute(checkout, writable, command, log)
+            except _LaunchFailed:
+                safe_to_release = True
+                raise
+            # A normal return includes process-group cleanup and the final wait.
+            safe_to_release = True
+            checking = time.perf_counter()
+            exec_ms = int((checking - executing) * 1000)
+            reason, empty, paths, tail = _postcheck(log, checkout, head, main, base_ref, base_sha)
+    except _VERIFY_ERRORS as exc:
+        if not safe_to_release:
+            return VerifyResult(False, 1, command, str(exc), "VERIFY_EXECUTION_FAILED", False,
+                                setup_ms=setup_ms, exec_ms=_elapsed_ms(executing))
+        if rc is None:
+            raise
+        # Even a failed read or close after execution must not erase the exit.
+        logging.warning("Verification postcheck failed: %s", exc)
+        return VerifyResult(False, rc, command, tail or str(exc), "VERIFY_POSTCHECK_FAILED", False,
+                            paths, setup_ms, exec_ms, _elapsed_ms(checking))
+    finally:
+        if safe_to_release and mark_stopped is not None:
+            mark_stopped()
     postcheck_ms = _elapsed_ms(checking)
-    if changed:
-        return VerifyResult(False, rc or 1, command, tail, "VERIFY_CHECKOUT_CHANGED", False, paths,
-                            setup_ms, exec_ms, postcheck_ms)
+    if reason:
+        code = (rc or 1) if reason == "VERIFY_CHECKOUT_CHANGED" else rc
+        return VerifyResult(False, code, command, tail, reason, False, paths, setup_ms, exec_ms, postcheck_ms)
     vacuous = rc == 0 and empty
     if rc == TURN_TIMEOUT_EXIT_CODE:
         reason = "VERIFY_TIMEOUT"

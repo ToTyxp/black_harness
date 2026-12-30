@@ -22,7 +22,9 @@ from vocab import BbxError, EventId
 
 from ._index import WriteIndex, _reference_key, has_reference
 from .projection import anomaly_code, enum_value, to_outbound_allowlist_record
-from .storage import append_record, append_records, daily_files, events_directory, open_regular, read_records
+from .storage import (
+    append_record, append_records, daily_files, encode_local_path, events_directory, open_regular, read_records,
+)
 
 
 def _digest(value: str) -> str:
@@ -36,11 +38,10 @@ def _repo_hash(repo: str) -> str:
     return "repo_" + _digest(target)[:12]
 
 
-def _records(dir_fd: int) -> Iterator[tuple[str, dict]]:
+def _records(dir_fd: int) -> Iterator[dict]:
     for name in daily_files(dir_fd):
         with open_regular(dir_fd, name) as fd, os.fdopen(fd, "rb", closefd=False) as stream:
-            for record in read_records(stream):
-                yield name, record
+            yield from read_records(stream)
 
 
 def _record(event: FactEventInput, action: str, key: str | None) -> tuple[str, dict]:
@@ -73,10 +74,10 @@ def _record(event: FactEventInput, action: str, key: str | None) -> tuple[str, d
         }
     else:
         record["local_only"] = {
-            "workspace": event.workspace,
-            "repo": event.repo,
+            "workspace": encode_local_path(event.workspace),
+            "repo": encode_local_path(event.repo),
             "conversation_id": event.conversation_id,
-            "transcript_path": event.transcript_path,
+            "transcript_path": encode_local_path(event.transcript_path),
             "raw_diag": event.raw_diag,
         }
         if event.preflight_event_id:
@@ -159,13 +160,14 @@ class FactLedger:
         metric_totals = {"tok_per_sec": 0.0, "cache_hit_rate": 0.0}
         metric_counts = dict.fromkeys(metric_totals, 0)
         workspace_hash = _digest(workspace)
+        workspace_path = encode_local_path(workspace)
         with events_directory(self._log_dir) as dir_fd:
             if dir_fd is None:
                 return LedgerStatsSummary(0, 0)
-            for _, record in _records(dir_fd):
+            for record in _records(dir_fd):
                 local = record.get("local_only")
                 if workspace and (not isinstance(local, dict) or (
-                    local.get("workspace") != workspace and local.get("workspace_hash") != workspace_hash
+                    local.get("workspace") != workspace_path and local.get("workspace_hash") != workspace_hash
                 )):
                     continue
                 total += 1

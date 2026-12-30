@@ -148,18 +148,30 @@ def transition(row, state, detail="", **fields):
     row.update(state=state, detail=detail, updated_ts=time(), **fields)
 
 
-def projected(row, *, check_pid=True):
+def is_valid_pid(pid):
+    return type(pid) is int and 0 < pid <= 2**31 - 1
+
+
+def _host_alive(pid):
+    """An unrepresentable PID proves neither liveness nor exit."""
+    if not is_valid_pid(pid):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OverflowError:
+        return None
+    return True
+
+
+def projected(row):
     lease = ScopeLease(**{**row, "write_scope": tuple(row["write_scope"]),
                           "read_pins": tuple(ReadPin(**pin) for pin in row["read_pins"])})
-    if check_pid and lease.state == "ACTIVE":
-        try:
-            if not lease.job_pid:
-                raise ProcessLookupError
-            os.kill(lease.job_pid, 0)
-        except ProcessLookupError:
-            return replace(lease, state="UNKNOWN", detail="JOB_HOST_LOST")
-        except PermissionError:
-            pass
+    if lease.state == "ACTIVE" and not _host_alive(lease.job_pid):
+        return replace(lease, state="UNKNOWN", detail="JOB_HOST_LOST")
     return lease
 
 
@@ -183,14 +195,10 @@ def lease_binding(row):
 
 
 def host_exited(pid):
-    if type(pid) is int and pid > 0:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        except (OSError, OverflowError):
-            pass
-    return False
+    try:
+        return _host_alive(pid) is False
+    except OSError:
+        return False
 
 
 def open_for(state, target):
@@ -269,7 +277,7 @@ def pending_leases(state, target, instance_id, wanted):
             if not wanted and row["state"] not in OPEN_LEASE_STATES and not outstanding:
                 continue
             matched = True
-            if outstanding and row["state"] in ("ABSORBED", "ESCALATED"):
+            if outstanding:
                 ready.append(projected(row))
             elif row["state"] == "SUBMITTED":
                 submitted.append(projected(row))
@@ -317,8 +325,8 @@ def occupied_scopes(state, target, exclude=()) -> list[Scope]:
     return occupied
 
 
-def require_clear(state, target, phase, *, exclude_delegation=None):
-    if open_for(state, target) or _records.active_scopes(state, target, exclude_delegation):
+def require_clear(state, target, phase):
+    if open_for(state, target) or _records.active_scopes(state, target):
         raise BbxError(phase, "OPEN_LEASES", target)
 
 
@@ -387,14 +395,19 @@ def publishable(item):
 
 
 def check_publication(state, run):
-    """Reacquire write scopes under policy_lock for the staged batch CAS."""
+    """Check the frozen journal participants or reacquire all staged scopes for a new CAS."""
     _records.require_active_branch(state, run["target_ref"], run=run)
     require_manual_publication(run)
     prior = (run.get("partial_landed") or {}).get("slice_heads", {})
+    pending = _state.pending_landing(run)
+    # Journal heads are cumulative. Only the increment owns publication leases.
+    participants = pending["slice_heads"].keys() - prior.keys() if pending else None
     owned = {row["lease_id"] for row in run.get("publication_leases", ())}
     occupied = occupied_scopes(state, run["target_ref"], owned)
     reservations = {}
     for sid, item in run["slices"].items():
+        if participants is not None and sid not in participants:
+            continue
         if sid in prior or not publishable(item):
             continue
         if "request" in run and "recovery" not in item:
@@ -413,9 +426,10 @@ def check_publication(state, run):
             run["instance_id"], run["run_id"], sid, item["generation"], "SUBMITTED", tuple(scope),
             attempt_id=attempt.get("budget", {}).get("attempt_id", ""), candidate_oid=item["staged_oid"],
         )
-    if pending := _state.pending_landing(run):
-        expected = {sid: row for sid, row in reservations.items() if sid in pending["slice_heads"]}
-        if not expected or expected != {row["slice_id"]: projected(row) for row in run.get("publication_leases", ())}:
+    if participants is not None:
+        frozen = run.get("publication_leases", ())
+        if (not participants or reservations.keys() != participants or len(frozen) != len(participants)
+                or reservations != {row["slice_id"]: projected(row) for row in frozen}):
             raise BbxError("lease", "LEASE_MISMATCH", run["run_id"])
     return reservations
 

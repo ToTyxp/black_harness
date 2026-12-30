@@ -3,11 +3,12 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from random import Random
 from threading import Event
 import time
 from unittest.mock import patch
 
-from boxes.codex_runner import _stops
+from boxes.codex_runner import _stops, wire
 from boxes.codex_runner.app_server import AppServer, TurnRoute
 from boxes.codex_runner.daemon import Pool
 from boxes.codex_runner.transport import control
@@ -21,6 +22,64 @@ from tests.contracts._codex_runner_test_base import ContractFakeCodex, LiveRunne
 
 class SupervisorTests(LiveRunnerTestBase):
     subprocess_app_server = False
+
+    def test_result_budget_counts_utf8_escapes_and_newline(self):
+        result = dict(status=0, final='你"\\\n\x00' * 100, metrics={}, stop_unconfirmed=True)
+        frame = {"frame_type": "result", **result}
+        size = len(wire.encode(frame))
+        with patch.object(wire, "MESSAGE_LIMIT", size):
+            self.assertEqual(wire.result_frame(result), frame)
+        with patch.object(wire, "MESSAGE_LIMIT", size - 1):
+            failure = wire.decode(wire.encode(wire.result_frame(result)))
+        self.assertEqual(failure["reason"], "result_too_large")
+        self.assertTrue(failure["stop_unconfirmed"])
+        self.assertEqual(failure["final"], "")
+
+    def test_aggregate_result_limit_preserves_receipts_and_live_pool(self):
+        start = ContractFakeCodex.start_turn
+        chunk = 1024 * 1024
+        text = Random(313).randbytes((wire.MESSAGE_LIMIT + 1024) // 2).hex()
+
+        def stream(server, method, rid, params):
+            start(server, method, rid, params)
+            sid, tid = params["threadId"], self.log("turn/start")[-1]["turnId"]
+            item = dict(id="answer", type="agentMessage", phase="final_answer")
+            for offset in range(0, size, chunk):
+                server.notice("item/agentMessage/delta", threadId=sid, turnId=tid, itemId=item["id"],
+                              delta=text[offset:min(offset + chunk, size)])
+            server.notice("item/completed", threadId=sid, turnId=tid, item=item)
+            server.notice("turn/completed", threadId=sid, turn=dict(id=tid, status="completed"))
+
+        pool = None
+        with patch.object(ContractFakeCodex, "start_turn", stream):
+            for generation, size in enumerate((wire.MESSAGE_LIMIT - 8192, wire.MESSAGE_LIMIT + 1024, 256), 1):
+                with self.subTest(size=size):
+                    bindings = []
+                    request = replace(self.request, prompt="Idle turn", lease_id="aggregate", generation=generation,
+                                      budget=BudgetEnvelope(attempt_id="one"), on_pool_binding=bindings.append)
+                    result = self.runner.run_turn(request, request_id="request")
+                    binding, = bindings
+                    if pool is None:
+                        pool = binding.pool_instance_id
+                    self.assertEqual((result.pool_instance_id, result.session_id, result.turn_id),
+                                     (pool, binding.thread_id, binding.turn_id))
+                    self.assertEqual(result.started_attempt_ids, ("one",))
+                    self.assertTrue(result.can_release_checkout)
+                    proof = self.runner.recorded_stop("request", "one", "aggregate", generation, pool,
+                                                      result.session_id, result.turn_id)
+                    self.assertTrue(proof.confirmed, proof)
+                    if size > wire.MESSAGE_LIMIT:
+                        self.assertFalse(result.ok or result.can_retry_salvage)
+                        self.assertEqual((result.exit_code, result.reason), (70, "result_too_large"))
+                        self.assertIn(str(wire.MESSAGE_LIMIT), result.detail)
+                        self.assertEqual(result.raw_text, "")
+                        self.assertEqual(result.metrics["partial_output_bytes"], 0)
+                    else:
+                        self.assertTrue(result.ok, result.reason)
+                        self.assertEqual(result.raw_text, text[:size])
+                    live = self.runner.read_pool_live_status()
+                    self.assertTrue(live.running and not live.stopping)
+                    self.assertEqual(live.pool_instance_id, pool)
 
     def test_gc_requires_both_locks_free_and_preserves_stop_records(self):
         root = self.runner.turn_tmp_root

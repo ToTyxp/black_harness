@@ -137,6 +137,42 @@ class CleanroomFenceTests(unittest.TestCase):
                 self.assertEqual(plugin_sources.run_gate(gate, scan, ["--root", str(root)]), 1)
                 self.assertTrue(output.getvalue().startswith(f"assembly/tool.py:{line}: [{gate}] "))
 
+    def test_backdoor_fence_skips_javascript_comments_without_hiding_controls(self):
+        clean = ("// is_testing and PYTEST_CURRENT_TEST\n"
+                 "const ready = true; // BBX_SELFTEST\n"
+                 "/* unittest.mock\n   is_testing */ const value = 1; /* BBX_SELFTEST */\n"
+                 "const name = 'safe'; // unittest.mock\n")
+        controls = ("const url = 'https://example.org'; is_testing(); // BBX_SELFTEST\n"
+                    "/* PYTEST_CURRENT_TEST\n   is_testing */ const flag = process.env['BBX_SELFTEST'];\n"
+                    "const text = `// example`; PYTEST_CURRENT_TEST; // is_testing\n"
+                    "unittest./* BBX_SELFTEST */mock();\n")
+        for file in ("assembly/tool.js", "assembly/tool.mjs", "assembly/tool.cjs", "assembly/tool.ts",
+                     "assembly/hooks/pre-commit"):
+            with self.subTest(file=file):
+                header = "#!/usr/bin/env node\n" if "/hooks/" in file else ""
+                scan = check_no_test_backdoors.findings
+                self.assertFalse(list(scan(file, header + clean)))
+                issues = list(scan(file, header + controls))
+                offset = header.count("\n")
+                self.assertEqual([(i.line - offset, i.invariant) for i in issues], [
+                    (1, "production code uses is_testing"),
+                    (3, "production code uses BBX_SELFTEST"),
+                    (4, "production code uses PYTEST_CURRENT_TEST"),
+                    (5, "production code uses unittest.mock"),
+                ])
+
+    def test_backdoor_fence_scans_javascript_after_quoted_comment_delimiters(self):
+        root = self._boundary_root()
+        path = root / "assembly/tool.mjs"
+        path.write_text('const start = "/*"; BBX_SELFTEST; const end = "*/"; // is_testing\n'
+                        'const pattern = /https?:\\/\\//; is_testing(); // PYTEST_CURRENT_TEST\n',
+                        encoding="utf-8")
+        issues = plugin_sources.scan_sources(root, check_no_test_backdoors.findings)
+        self.assertEqual([(i.file, i.line, i.invariant) for i in issues], [
+            ("assembly/tool.mjs", 1, "production code uses BBX_SELFTEST"),
+            ("assembly/tool.mjs", 2, "production code uses is_testing"),
+        ])
+
     def test_hardcoding_fence_folds_literals_and_reserves_layout_without_claiming_wire_keys(self):
         file = "boxes/sample/tool.py"
         for source in (
@@ -192,6 +228,51 @@ class CleanroomFenceTests(unittest.TestCase):
         self.assertTrue(list(check_hardcoding_ssot.findings(file, "value = policy.pool or defaults")))
         self.assertTrue(list(check_hardcoding_ssot.findings(file, "if policy.get('max_depth') or 1: pass")))
         self.assertFalse(list(check_hardcoding_ssot.findings(file, "if args.pool or args.repo is None: pass")))
+
+    def test_policy_defaults_distinguish_truth_tests_from_value_selection(self):
+        file = "boxes/sample/tool.py"
+        for source in (
+            "if args.pool or args.verbose: pass",
+            "while pool or ready(): break",
+            "if args.pool or args.repo is None or args.force: pass",
+            "if not (args.pool or args.local): pass",
+            "if enabled and (args.pool or args.local): pass",
+            "mode = 'on' if args.pool or args.local else 'off'",
+            "assert args.pool or args.local",
+            "selected = [x for x in items if x.pool or x.local]",
+            "enabled = bool(args.pool or args.local)",
+        ):
+            with self.subTest(condition=source):
+                self.assertFalse(list(check_hardcoding_ssot.findings(file, source)))
+        for source, key in (
+            ("value = policy.pool or defaults", "pool"),
+            ("configure(policy['pool'] or {})", "pool"),
+            ("value = (policy.pool or defaults) if enabled else None", "pool"),
+            ("if policy.get('max_depth') or 1: pass", "max_depth"),
+            ("if policy.pool or {}: pass", "pool"),
+            ("if policy.get('pool', {}) or ready(): pass", "pool"),
+        ):
+            with self.subTest(default=source):
+                issue, = check_hardcoding_ssot.findings(file, source)
+                self.assertEqual(issue.invariant, f"hardcoded policy default for {key}")
+
+    def test_observer_diagnostic_fields_require_member_access(self):
+        file = "bbx-observer/core.mjs"
+        clean = ('const fields = ["message"];\n'
+                 "const keys = [ 'stderr' ];\n"
+                 'send(["message"], [["stderr"]]);\n'
+                 'function fieldsForError() { return ["message"]; }\n'
+                 'const labels = ok ? ["message"] : ["stderr"];\n'
+                 'if (err["message"] === "UNAVAILABLE") return ["stderr"];\n')
+        self.assertFalse(list(check_hardcoding_ssot.findings(file, clean)))
+        reads = ('return err["message"];\n'
+                 "return err?.['stderr'];\n"
+                 'return errors[0]["message"];\n'
+                 'return getError()["stderr"];\n'
+                 'return err /* detail */ [ /* field */ "message" ];\n'
+                 'return `${err.message}`;\n')
+        self.assertEqual([i.line for i in check_hardcoding_ssot.findings(file, reads)],
+                         [1, 2, 3, 4, 5, 6])
 
     def test_hardcoding_fence_rejects_silent_catches_and_raw_diagnostics(self):
         for file in ("bbx-observer/core.mjs", "bbx-observer/app.js", "bbx-observer/bin/bbx-observer"):

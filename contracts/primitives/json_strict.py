@@ -20,6 +20,7 @@ class _DuplicateKey(StrictJsonError):
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = {}
     for key, value in pairs:
+        key.encode("utf-8")
         if key in result:
             raise _DuplicateKey(f"Duplicate JSON key: {key}")
         result[key] = value
@@ -33,6 +34,17 @@ def _finite(raw: str) -> float:
     return value
 
 
+def _check_decoded_strings(value: Any) -> None:
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, dict):
+        for child in value.values():
+            _check_decoded_strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_decoded_strings(child)
+
+
 def loads_strict(raw: str | bytes | bytearray) -> Any:
     """Decode one UTF-8 document without implicit UTF-16/32 or BOM detection."""
     try:
@@ -42,7 +54,9 @@ def loads_strict(raw: str | bytes | bytearray) -> Any:
             raw.encode("utf-8")
         else:
             raise StrictJsonError("Expected JSON text or bytes")
-        return json.loads(raw, object_pairs_hook=_unique_object, parse_float=_finite, parse_constant=_finite)
+        value = json.loads(raw, object_pairs_hook=_unique_object, parse_float=_finite, parse_constant=_finite)
+        _check_decoded_strings(value)
+        return value
     except StrictJsonError:
         raise
     except (ValueError, RecursionError) as exc:
@@ -66,11 +80,33 @@ def load_json_strict(raw: str | bytes | bytearray, *, phase: str = "cli") -> Any
         raise BbxError(phase, code, str(exc), exit_code=2) from exc
 
 
+def _check_encodable(value: Any) -> None:
+    if isinstance(value, str):
+        str.encode(value, "utf-8")
+    elif isinstance(value, dict):
+        names = set()
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise StrictJsonError("JSON object keys must be strings")
+            name = str.__str__(key)
+            name.encode("utf-8")
+            if name in names:
+                raise _DuplicateKey(f"Duplicate JSON key: {name}")
+            names.add(name)
+            _check_encodable(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _check_encodable(child)
+
+
 def dumps_strict(obj: Any, *, ensure_ascii: bool = True, sort_keys: bool = False,
                  indent: int | str | None = None, separators: tuple[str, str] | None = None) -> str:
     try:
+        _check_encodable(obj)
         return json.dumps(obj, allow_nan=False, ensure_ascii=ensure_ascii, sort_keys=sort_keys,
                           indent=indent, separators=separators)
+    except StrictJsonError:
+        raise
     except (TypeError, ValueError, RecursionError) as exc:
         raise StrictJsonError(str(exc)) from exc
 

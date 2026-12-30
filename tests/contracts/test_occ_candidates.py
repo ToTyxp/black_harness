@@ -14,6 +14,36 @@ from vocab import BbxError
 
 
 class OccCandidateExam(OccTestBase):
+    def test_blank_slice_goal_is_absent_before_an_empty_spec_update(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        value = dict(slice_id="one", intent="Create one", goal=" \t\n", verify_cmd="true",
+                     scope=dict(allowed=["src/one"]))
+        run = engine.batch_init(self.repo, branch="delivery", run_id="batch", slices=[value])["run"]
+        item = run["slices"]["one"]
+        self.assertNotIn("goal", run["manifest"]["one"])
+        self.assertNotIn("goal", item["spec"])
+        updated = engine.update_spec(self.repo, "batch", "one", patch={})
+        self.assertEqual(updated["spec_version"], item["spec_version"])
+        self.assertEqual(updated["spec"], item["spec"])
+
+    def test_candidate_title_and_intent_use_first_nonblank_source(self):
+        edits = (BatchEdit("create", "src/one", new="one\n"),)
+        manifest = [dict(path="src/one", op="add", from_path=None)]
+        for intent, goal, batch_goal, expected in (
+                ("  Create\tone ", "Slice goal", "Batch goal", "Create one"),
+                (" \t", " Slice\n goal ", "Batch goal", "Slice goal"),
+                ("", "Slice goal", " \t", "Slice goal"),
+                ("", " \n", " Batch\tgoal ", "Batch goal"),
+                (" \t", " \n", " \t", "one")):
+            with self.subTest(intent=intent, goal=goal, batch_goal=batch_goal):
+                run = dict(run_id="batch", goal=batch_goal)
+                scope = dict(allowed=["src/one"], protected=[])
+                attempt = dict(base_sha=self.base, round_id="r1", turn=dict(deliverables=manifest),
+                               spec=dict(scope=scope, intent=intent, goal=goal))
+                oid = _candidate_tree.export(self.repo, run, dict(slice_id="one"), attempt, edits)
+                message = _git.output(self.repo, "show", "-s", "--format=%B", oid).decode().splitlines()
+                self.assertEqual(message[:3], [f"feat(one): {expected}", "", f"Intent: {expected}"])
+
     def test_inline_submit_never_dispatches_and_preserves_binary_and_modes(self):
         for path in ("move", "remove"):
             (self.repo / "src" / path).write_bytes(b"\xff\x00")
@@ -82,6 +112,25 @@ class OccCandidateExam(OccTestBase):
         self.assertEqual((child / "src/tool").read_bytes(), b"after\n")
         self.assertTrue((child / "src/tool").stat().st_mode & 0o100)
         self.assertEqual((child / "src/lines").read_bytes(), b"same\r\nchanged\r\ntail\r\n")
+
+    def test_python_edit_checks_the_result_before_writing_objects(self):
+        path = "src/module.py"
+        (self.repo / path).write_text("value = 1\n")
+        commit_paths(self.repo, "Python input", path)
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        self.init(engine, "one")
+        args = self.repo, "batch", "one"
+        for value in ("(", "2"):
+            engine.update_spec(*args, patch={"edits": [dict(op="edit", path=path, old="1", new=value)]})
+            with patch.object(_git, "git", wraps=_git.git) as git:
+                result = engine.run_slice(*args)
+            if value == "(":
+                self.assertEqual(result["reason"], "INVALID_EDITS")
+                self.assertNotIn("pinned_oid", result)
+                self.assertFalse(any("hash-object" in call.args for call in git.call_args_list))
+            else:
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(_git.output(self.repo, "show", result["pinned_oid"] + ":" + path), b"value = 2\n")
 
     def test_invalid_python_replacement_is_rejected_before_export(self):
         path = "src/__init__.py"

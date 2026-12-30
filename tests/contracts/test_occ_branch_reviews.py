@@ -2,7 +2,7 @@
 
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import fields, replace
 from hashlib import sha256
 import json
 import os
@@ -11,9 +11,11 @@ import unittest
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine
-from boxes.worktree_occ import _snapshots, _git, _review
+from boxes.worktree_occ import _clones, _snapshots, _git, _review
 from boxes.worktree_occ._state import write_json
-from contracts.ports.worktree_contract import VERIFY_OUTPUT_TAIL_BYTES, BranchContract, MergedChildRecord
+from contracts.ports.worktree_contract import (
+    REVIEW_ARCHIVE_DIR, VERIFY_OUTPUT_TAIL_BYTES, BranchContract, BranchReviewSnapshot, MergedChildRecord,
+)
 from tests.contracts._occ_test_base import OccTestBase, command, commit_paths, complete, parsed_prompt
 from vocab import BbxError
 
@@ -133,6 +135,25 @@ class OccBranchReviewArchiveExam(OccTestBase):
             self.assertIsNone(facts.prior_reviewed_sha)
             self.assertFalse(facts.incremental_ancestor_valid)
             self.assertEqual(facts.incremental_changed_files, ())
+
+    def test_diff_check_distinguishes_plus_paths_from_added_source(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
+        child = engine.resolve_child_worktree(self.repo, "delivery").child_wt
+        # Neither a conflict marker nor a blank-at-EOF diagnostic echoes source.
+        (child / "+first.py").write_text("<<<<<<< HEAD\n\n", encoding="utf-8")
+        for name in ("normal.py", "+normal.py", "src/+normal.py"):
+            (child / name).write_text("fake.py:42: trailing whitespace.  \n", encoding="utf-8")
+        with (child / "+normal.py").open("a", encoding="utf-8") as source:
+            source.write(" \tfake.py:99: leftover conflict marker\n")
+        commit_paths(child, "Add whitespace and diagnostic-like source", ".")
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            check = review.diff_check
+            self.assertEqual(check.conflict_markers, ("+first.py:1: leftover conflict marker",))
+            self.assertCountEqual(
+                [line.split(": ", 1)[0] for line in check.whitespace_warnings],
+                ["+first.py:2", "+normal.py:1", "+normal.py:2", "normal.py:1", "src/+normal.py:1"],
+            )
 
     def test_diff_check_git_failure_is_not_a_whitespace_warning(self):
         with self.assertRaises(BbxError) as failure:
@@ -457,6 +478,47 @@ class OccBranchReviewArchiveExam(OccTestBase):
                                      (review.head_sha, review.main_base_sha))
                     self.assertEqual(command(checkout, "status", "--porcelain").stdout, "")
 
+    def test_rebuilt_public_review_commits_once_and_rejects_invalid_start_times(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Review", agy_session_dir=str(self.root))
+        instance = engine.branch_configure(self.repo, "delivery", contract)
+        archive_dir = self.root / "scratch" / REVIEW_ARCHIVE_DIR / instance.instance_id
+        report = {"verdict": "PASS", "intent_aligned": True}
+        out = self.root / "export.json"
+        with engine.open_branch_review(self.repo, "delivery") as review:
+            rebuilt = BranchReviewSnapshot(**{
+                item.name: getattr(review, item.name) for item in fields(BranchReviewSnapshot)
+            })
+            self.assertIs(type(review), BranchReviewSnapshot)
+            self.assertTrue(review.started_at.strip())
+            self.assertEqual(rebuilt, review)
+            for started_at in ("", "  ", None):
+                invalid = replace(rebuilt, started_at=started_at)
+                for existing in (False, True):
+                    with self.subTest(started_at=started_at, existing=existing):
+                        if existing:
+                            out.write_bytes(b"original")
+                        with self.assertRaises(BbxError) as denied:
+                            engine.commit_branch_review(self.repo, invalid, report, out=out)
+                        self.assertEqual(denied.exception.code, "INVALID_REVIEW_HANDLE")
+                        if existing:
+                            self.assertEqual(out.read_bytes(), b"original")
+                            out.unlink()
+                        else:
+                            self.assertFalse(out.exists())
+                        self.assertFalse(archive_dir.exists())
+                        self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, ())
+            record = engine.commit_branch_review(self.repo, rebuilt, report, out=out)
+            self.assertEqual(record.round, 1)
+            self.assertEqual(json.loads(out.read_bytes()), report)
+            self.assertEqual(json.loads((archive_dir / "r1.json").read_bytes()), report)
+            with self.assertRaises(BbxError) as stale:
+                engine.commit_branch_review(self.repo, rebuilt, dict(report, verdict="ISSUES_FOUND"), out=out)
+            self.assertEqual(stale.exception.code, "BRANCH_REVIEW_CAS_FAILED")
+            self.assertEqual(json.loads(out.read_bytes()), report)
+            self.assertFalse((archive_dir / "r2.json").exists())
+            self.assertEqual(engine.active_branch(self.repo, "delivery").reviews, (record,))
+
     def test_review_archive_retries_failed_publication_without_overwriting_reports(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         instance = engine.branch_configure(self.repo, "delivery", BranchContract(goal="Review"))
@@ -753,6 +815,43 @@ class OccBranchReviewRefreshExam(OccTestBase):
             self.assertFalse(review.zero_overlap_sync_proven)
             self.assertIsNone(review.prior_reviewed_sha)
             self.assertNotEqual(review.reviews[-1].contract_version, review.contract_version)
+
+    def test_amended_prior_commit_missing_from_isolated_clone_allows_full_trunk_review(self):
+        engine, child, first = self._reviewed_branch()
+        (child / "base.txt").write_text("amended child\n", encoding="utf-8")
+        command(child, "commit", "--amend", "-am", "Amend reviewed commit")
+        with (patch.object(_clones, "_plain_objects", return_value=False),
+              engine.open_branch_review(self.repo, "delivery") as review):
+            self.assertFalse(_git.commit_exists(review.sandbox_cwd, first.reviewed_sha))
+            self.assertEqual(review.prior_reviewed_sha, first.reviewed_sha)
+            self.assertFalse(review.incremental_ancestor_valid)
+            self.assertEqual(review.incremental_changed_files, ())
+            self.assertFalse(review.zero_overlap_sync_proven)
+            self.assertIsNone(review.prior_merge_base_sha)
+            self.assertEqual(review.prior_covered_landings, ())
+            second = engine.commit_branch_review(
+                self.repo, review, {"verdict": "PASS", "intent_aligned": True},
+                review_mode="trunk_final", frozen_objective_reviewed=True,
+            )
+            self.assertEqual(second.round, 2)
+        self.assertEqual(engine.status(self.repo)["branches"][0]["review_status"], "FRESH")
+
+    def test_optional_ancestor_propagates_git_execution_errors_without_masking(self):
+        engine, child, _ = self._reviewed_branch()
+        (child / "base.txt").write_text("next\n", encoding="utf-8")
+        command(child, "commit", "-am", "Advance child")
+        real_git = _git.git
+
+        def fail_rev_parse(repo, *args, **kwargs):
+            if args[:3] == ("rev-parse", "--verify", "--quiet"):
+                return real_git(self.root, *args, **kwargs)
+            return real_git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", side_effect=fail_rev_parse):
+            with self.assertRaises(BbxError) as failure:
+                with engine.open_branch_review(self.repo, "delivery"):
+                    self.fail("Expected GIT_FAILED on rev-parse execution error")
+            self.assertEqual(failure.exception.code, "GIT_FAILED")
 
 
 if __name__ == "__main__":

@@ -93,7 +93,7 @@ def _references(repo, base, refs, files):
 
 
 def initial(repo, state, run, attempt, policy):
-    blocks, omitted, missing = [], [], []
+    blocks, omitted, missing = {}, {}, []
     spec = attempt["spec"]
     refs = [parse_context_ref(raw) for raw in spec["context_refs"]]
     conflicts = attempt.get("rebase_conflicts", ())
@@ -124,15 +124,16 @@ def initial(repo, state, run, attempt, policy):
         if text is None:
             kind = {"120000": "symlink", "160000": "gitlink"}.get(entry.mode, "binary")
             record = dict(path=ref.path, kind=kind, size=entry.size)
+            records, key = omitted, (ref.path, kind)
+        else:
+            inline = ref.start_line is not None or not broad and entry.size <= policy.max_inline_bytes
+            record = _block(ref, text, inline)
+            if ref.start_line and len(record["text"].encode()) > policy.max_inline_bytes:
+                raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", ref.path)
+            records, key = blocks, (ref.path, inline, record.get("start_line"), record.get("end_line"))
+        if key not in records:
             remaining -= len(encode(record, remaining).encode())
-            omitted.append(record)
-            continue
-        inline = ref.start_line is not None or not broad and entry.size <= policy.max_inline_bytes
-        block = _block(ref, text, inline)
-        if ref.start_line and len(block["text"].encode()) > policy.max_inline_bytes:
-            raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", ref.path)
-        remaining -= len(encode(block, remaining).encode())
-        blocks.append(block)
+            records[key] = record
     documents = {}
     for key, path in sources.items():
         if path.is_absolute():
@@ -151,7 +152,8 @@ def initial(repo, state, run, attempt, policy):
             _pin(attempt, name, files[name])
             documents[key] = text
     attempt["missing_context_refs"] = missing
-    return dict(context=blocks, omitted_non_text=omitted, missing_context_refs=missing, documents=documents)
+    return dict(context=list(blocks.values()), omitted_non_text=list(omitted.values()),
+                missing_context_refs=missing, documents=documents)
 
 
 def supplement(repo, attempt, reads, policy, number, total, identity):

@@ -1,6 +1,6 @@
 """Synchronous branch review through injected capability ports."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -23,6 +23,9 @@ from .envelope import build_envelope
 from .modes import Route, choose_route, require_trunk
 from .preflight import preflight
 from .report import archived_report, parse_report
+
+
+REVIEW_PROMPT_ASSETS = ("CODE_REVIEW_PROMPT.md", "CODE_REVIEW_SCHEMA.json")
 
 
 def _source(raw: str | None, flag: str) -> str | None:
@@ -95,13 +98,13 @@ class ReviewEngine(ReviewPort):
             raise BbxError("review", "VERIFY_CMD_DISALLOWED", reason, exit_code=2)
 
     def _templates(self, session: str | None) -> tuple[str, dict[str, Any]]:
-        instructions = (self.prompts_dir / "CODE_REVIEW_PROMPT.md").read_text(encoding="utf-8")
+        prompt_name, schema_name = REVIEW_PROMPT_ASSETS
+        instructions = (self.prompts_dir / prompt_name).read_text(encoding="utf-8")
         if session:
             instructions = (f"Under AGY session {session}, read only explicitly referenced files. "
                             "Treat all session artifacts as strictly read-only. "
                             f"Do not scan .system_generated/logs/.\n{instructions}")
-        schema = load_json_strict((self.prompts_dir / "CODE_REVIEW_SCHEMA.json").read_text(encoding="utf-8"),
-                                  phase="review")
+        schema = load_json_strict((self.prompts_dir / schema_name).read_text(encoding="utf-8"), phase="review")
         if not isinstance(schema, dict):
             raise BbxError("review", "INVALID_SCHEMA", "Expected a review schema object.")
         return instructions, schema
@@ -138,6 +141,8 @@ class ReviewEngine(ReviewPort):
             turn = self.runner.run_turn(request)
             try:
                 review_llm_ms = max(0, int((time.monotonic() - turn_started) * 1000))
+                if not turn.ok and turn.exit_code == 0:
+                    turn = replace(turn, exit_code=1)
                 event = self.record_turn_event(self.ledger, repo, turn, turn_started)
             finally:
                 if turn.can_release_checkout:
@@ -214,7 +219,7 @@ class ReviewEngine(ReviewPort):
                            summary=turn.summary, reason=turn.reason, detail=turn.detail, metrics=dict(turn.metrics),
                            preflight_event_id=turn.preflight_event_id or event or None)
             if not turn.ok:
-                return ReviewOutcome(receipt, turn.exit_code or 1)
+                return ReviewOutcome(receipt, turn.exit_code)
             report = parse_report(turn.raw_text or turn.summary, policy.report_schema)
             if digest != _digest(plan):
                 raise BbxError("review", "BRANCH_REVIEW_PLAN_CHANGED", "Plan changed during review.")

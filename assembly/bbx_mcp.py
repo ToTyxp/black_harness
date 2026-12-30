@@ -21,6 +21,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from assembly.container import record_rejection
+from assembly.runtime_hook import public_receipt_exit_code
 from contracts.cli.cli_contract import (
     CLI_CONTRACT_VERSION,
     MCP_CALL_TIMEOUT_SEC as _TIMEOUT_SECONDS,
@@ -206,7 +207,7 @@ def _capture(
     return code, output, stderr.text()
 
 
-def _limit_text(request_id: str | None = None) -> str:
+def _limit_text(request_id: str | None) -> str:
     payload = {"ok": False, "code": "MCP_OUTPUT_LIMIT_EXCEEDED", "evidence_incomplete": True}
     if request_id is not None:
         text = dumps_strict({**payload, "request_id": request_id}, ensure_ascii=False, separators=(",", ":"))
@@ -215,13 +216,13 @@ def _limit_text(request_id: str | None = None) -> str:
     return dumps_strict(payload)
 
 
-def _tool_result(text: str, *, failed: bool = False, request_id: str | None = None) -> dict[str, Any]:
+def _tool_result(text: str, *, failed: bool, request_id: str | None = None) -> dict[str, Any]:
     if len(text.encode("utf-8")) > _OUTPUT_LIMIT:
         text, failed = _limit_text(request_id), True
     return {"content": [{"type": "text", "text": text}], "isError": failed}
 
 
-def _output_result(code: int, stdout: str, request_id: str | None = None) -> dict[str, Any]:
+def _output_result(code: int, stdout: str, request_id: str | None) -> dict[str, Any]:
     try:
         decoded = loads_strict(stdout)
     except (ValueError, RecursionError):
@@ -231,7 +232,7 @@ def _output_result(code: int, stdout: str, request_id: str | None = None) -> dic
         if code and stdout:
             payload["output"] = clip_utf8(stdout, _PREVIEW_BYTES)
     elif code == 0 or decoded.get("exit_code") == code:
-        failed = bool(code) or decoded.get("ok") is False or decoded.get("evidence_incomplete") is True
+        failed = public_receipt_exit_code(decoded, code) != 0
         return _tool_result(stdout, failed=failed)
     else:
         decoded["exit_code"] = code

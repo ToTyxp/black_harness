@@ -9,7 +9,8 @@ from contracts.ports.worktree_contract import (
 from contracts.primitives.text_budget import clip_utf8
 from vocab import MERGES_SUBDIR, short_branch_name
 
-from . import _snapshots, _git as g, _lease_state, _records, _review
+from . import _snapshots, _git as g, _journals, _lease_state, _records, _review
+from ._state import read_json, read_json_with_mtime, scan
 
 
 def wait_receipt(run, lease):
@@ -35,15 +36,15 @@ def wait_receipt(run, lease):
             if lease.state == "ABSORBED":
                 group_ids = attempt.get("group_lease_ids")
                 group_oid = attempt.get("group_landed_oid")
-                if group_ids is None and landing and landing.get("mode") == "absorb_group" and lease.lease_id in landing.get("lease_ids", ()):
-                    group_ids = list(landing["lease_ids"])
-                    group_oid = landing["landed_oid"]
-                if group_ids is None and landing and lease.slice_id in landing.get("slice_heads", {}):
-                    group_ids = [lease.lease_id]
-                    group_oid = landing["slice_heads"][lease.slice_id]
-                if group_ids is not None:
-                    summary["group_lease_ids"] = list(group_ids)
-                    summary["group_landed_oid"] = group_oid
+                if group_ids is None:
+                    if landing.get("mode") == "absorb_group" and lease.lease_id in landing.get("lease_ids", ()):
+                        group_ids = landing["lease_ids"]
+                        group_oid = landing["landed_oid"]
+                    else:
+                        group_ids = [lease.lease_id]
+                        group_oid = summary["landed_oid"]
+                summary["group_lease_ids"] = list(group_ids)
+                summary["group_landed_oid"] = group_oid
             if lease.state == "ESCALATED":
                 if "failure_attribution" in attempt:
                     summary["failure_attribution"] = attempt["failure_attribution"]
@@ -118,6 +119,18 @@ def _delegation_summary(lease, states):
     )
 
 
+def _merged_at(path, receipt):
+    if merged_at := receipt.get("merged_at"):
+        return merged_at
+    history = read_json(path.with_suffix(".history"))
+    if not history or not all(receipt.get(key) and history.get(key)
+                              for key in ("target_ref", "instance_id", "verified_sha")):
+        return None
+    if _journals._merge_owner(history) != _journals._merge_owner(receipt):
+        return None
+    return history.get("merged_at")
+
+
 def _repository_status(repo, state):
     instances = {}
     leases = {}
@@ -149,15 +162,20 @@ def _repository_status(repo, state):
 
     def merge_summaries():
         nonlocal total_merges
-        for mtime_ns, row in state.iter_records_with_mtime(MERGES_SUBDIR):
+        for path in scan(state.subdir(MERGES_SUBDIR), "*.json"):
+            snapshot = read_json_with_mtime(path)
+            if snapshot is None:
+                continue
+            mtime_ns, row = snapshot
             if "merged_child" in row:
                 _snapshots.receipt_child(row)
             total_merges += 1
-            rank = str(row.get("merged_at") or ""), mtime_ns, str(row.get("verified_sha") or "")
+            merged_at = _merged_at(path, row)
+            rank = str(merged_at or ""), mtime_ns, str(row.get("verified_sha") or "")
             yield rank, {
                 "verified_sha": row.get("verified_sha"), "target_ref": row.get("target_ref"),
                 "dest_ref": row.get("dest_ref", g.MAIN_REF),
-                "main_after": row.get("main_after"), "merged_at": row.get("merged_at"),
+                "main_after": row.get("main_after"), "merged_at": merged_at,
                 "runs": row.get("run_ids", [])[:STATUS_SLICE_PREVIEW_LIMIT],
             }
 

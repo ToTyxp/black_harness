@@ -29,9 +29,6 @@ _TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")
 IDENTITY_CONFIG = {
     "user.name": "BBX Worker",
     "user.email": "bbx-worker@localhost",
-    "commit.gpgsign": "false",
-    "maintenance.auto": "false",
-    "gc.auto": "0",
 }
 
 
@@ -54,14 +51,18 @@ def git_command(repo, *args):
             "-c", "core.fsmonitor=false", *args]
 
 
+def _git_failure(result, command):
+    return BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or command,
+                    exit_code=result.returncode)
+
+
 def git(repo, *args, input=None, check=True, env=None):
     try:
         result = subprocess.run(git_command(repo, *args), input=input, capture_output=True, env=git_env(env))
     except OSError as exc:
         raise BbxError("git", "GIT_FAILED", str(exc)) from exc
     if check and result.returncode:
-        raise BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or args[0],
-                       exit_code=result.returncode)
+        raise _git_failure(result, args[0])
     return result
 
 
@@ -92,8 +93,23 @@ def head(repo):
     return parse_commit_oid(line(repo, "rev-parse", "--verify", "HEAD^{commit}"), phase="git")
 
 
+def commit_exists(repo, oid):
+    result = git(repo, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}", check=False)
+    if result.returncode not in (0, 1):
+        raise _git_failure(result, "rev-parse")
+    return result.returncode == 0
+
+
 def ancestor(repo, older, newer):
-    return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+    result = git(repo, "merge-base", "--is-ancestor", older, newer, check=False)
+    if result.returncode not in (0, 1):
+        raise _git_failure(result, "merge-base")
+    return result.returncode == 0
+
+
+def optional_ancestor(repo, older, newer):
+    """Check ancestry for optional historical evidence without hiding Git failures."""
+    return commit_exists(repo, older) and commit_exists(repo, newer) and ancestor(repo, older, newer)
 
 
 def merge_tree(repo, *args, replay=False):

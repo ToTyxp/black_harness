@@ -146,7 +146,7 @@ def _deputy_bindings(state, target):
             yield child.lease
 
 
-def active_scopes(state, target, exclude=None):
+def active_scopes(state, target):
     if not is_ordinary_branch(target):
         return ()
     branch = short_branch_name(target)
@@ -155,8 +155,8 @@ def active_scopes(state, target, exclude=None):
     for path in scan(state.subdir(DELEGATIONS_SUBDIR), "*.json"):
         if path.stem not in leases:
             leases[path.stem] = read_delegation(state, path.stem)
-    return tuple(lease.write_scope for key, lease in sorted(leases.items())
-                 if lease.parent_branch == branch and lease.state == "ACTIVE" and key != exclude)
+    return tuple(lease.write_scope for _, lease in sorted(leases.items())
+                 if lease.parent_branch == branch and lease.state == "ACTIVE")
 
 
 def _bound_lease(state, target, identity, contract):

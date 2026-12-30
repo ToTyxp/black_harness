@@ -721,14 +721,27 @@ class StdioMcpTests(unittest.TestCase):
                 "request_id": request_id,
             })
 
-    def test_zero_exit_cannot_mask_failure_or_incomplete_evidence(self):
+    def test_public_receipt_requires_explicit_success_and_complete_evidence(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:
-            for receipt in ({"ok": False}, {"ok": True, "evidence_incomplete": True}):
-                (self.root / "receipt.json").write_text(json.dumps(receipt))
-                session.call("bbx_status")
-                result = session.receive()["result"]
-                self.assertTrue(result["isError"])
-                self.assertEqual(json.loads(result["content"][0]["text"]), receipt)
+            for receipt, code, failed in (
+                ({}, 0, True),
+                ({"ok": None}, 0, True),
+                ({"ok": "true"}, 0, True),
+                ({"ok": 1}, 0, True),
+                ({"ok": False}, 0, True),
+                ({"ok": True, "evidence_incomplete": True}, 0, True),
+                ({"ok": True, "exit_code": 19}, 0, True),
+                ({"ok": True, "exit_code": 7}, 7, True),
+                ({"ok": True}, 0, False),
+                ({"ok": True, "evidence_incomplete": False}, 0, False),
+                ({"ok": True, "evidence_incomplete": 1}, 0, False),
+            ):
+                with self.subTest(receipt=receipt, code=code):
+                    (self.root / "receipt.json").write_text(json.dumps(receipt))
+                    session.call("bbx_status", stats=bool(code))
+                    result = session.receive()["result"]
+                    self.assertIs(result["isError"], failed)
+                    self.assertEqual(json.loads(result["content"][0]["text"]), receipt)
 
     def test_plain_error_budget_includes_escaping_and_envelope(self):
         with mcp_session(BRIDGE, self.runtime_env) as session:

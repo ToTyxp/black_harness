@@ -149,6 +149,35 @@ class CodexModeInstallTests(unittest.TestCase):
         self.assertFalse(self.hooks.exists())
         self.assertEqual(self.exclude.read_bytes(), original)
 
+    def test_exclude_round_trip_preserves_user_rule_boundaries(self):
+        self.exclude.parent.mkdir(exist_ok=True)
+        for original, appended, expected in (
+            (b"first", b"", b"first"),
+            (b"first\n", b"", b"first\n"),
+            (b"first\r\n", b"", b"first\r\n"),
+            (b"first", b"second\n", b"first\nsecond\n"),
+            (b"first\n", b"second\n", b"first\nsecond\n"),
+            (b"first", b"\nsecond", b"first\nsecond"),
+            (b"", b"second\n", b"second\n"),
+            (None, b"", None),
+            (None, b"second\n", b"second\n"),
+        ):
+            with self.subTest(original=original, appended=appended):
+                if original is None:
+                    self.exclude.unlink(missing_ok=True)
+                else:
+                    self.exclude.write_bytes(original)
+                for addition in (appended, b""):
+                    self.assertTrue(self.run_mode("enable")["changed"])
+                    if addition:
+                        with self.exclude.open("ab") as stream:
+                            stream.write(addition)
+                    self.assertTrue(self.run_mode("disable")["changed"])
+                    if expected is None:
+                        self.assertFalse(self.exclude.exists())
+                    else:
+                        self.assertEqual(self.exclude.read_bytes(), expected)
+
     def test_orphan_exclude_converges_on_enable_and_disable(self):
         self.run_mode("enable")
         self.hooks.unlink()

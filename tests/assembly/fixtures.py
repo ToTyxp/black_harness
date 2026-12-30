@@ -40,15 +40,6 @@ class LoopbackListener:
             self.sock.close()
 
 
-SCORECARD_METRICS = (
-    "batch_wall_ms",
-    "critical_path_ms",
-    "parallel_speedup_ratio",
-    "coordinator_wakeups",
-    "auto_healed_slices",
-    "loop_breakers_tripped",
-)
-
 SHARED_FILE = "src/shared.txt"
 SHARED_CONTENT = "".join(f"base line {index}\n" for index in range(40))
 

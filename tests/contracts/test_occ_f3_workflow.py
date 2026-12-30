@@ -1,6 +1,7 @@
 """Merged checks share verdicts only for an identical commit and command."""
 
 from pathlib import Path
+import threading
 from unittest.mock import patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _git, _landing, _verify
@@ -76,7 +77,130 @@ class MergedVerificationExam(OccTestBase):
         self.assertEqual((child / path).read_text().splitlines()[30], "line 30")
 
 
+class PartialLandingAncestryExam(LeaseKernelBase):
+    def partial_batch(self, *remaining):
+        first, *tickets = self.submit("history", spec("first"), *(spec(sid) for sid in remaining)).tickets
+        self.job(first.lease_id)
+        self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+        for ticket in tickets:
+            self.assertTrue(self.job(ticket.lease_id)["ok"])
+        return self.repo_state.run(first.run_id), tickets
+
+    def assert_unpublished(self, before, tip):
+        self.assertEqual(_git.head(self.child), tip)
+        after = self.repo_state.run(before["run_id"])
+        self.assertEqual(after["partial_landed"], before["partial_landed"])
+        self.assertFalse(after["landed"])
+        self.assertIsNone(after["pending_landing"])
+        self.assertIsNone(after["pending_f3_landing"])
+        for sid in before["planned_slices"][1:]:
+            item = after["slices"][sid]
+            self.assertEqual(item["lease"]["state"], "SUBMITTED")
+            self.assertNotIn("join_verify", item["rounds"][-1])
+            ref = _git.imported_ref(before["run_id"], sid)
+            self.assertEqual(_git.ref_oid(self.repo, ref), before["slices"][sid]["lease"]["candidate_oid"])
+
+    def test_rollback_and_side_branch_block_absorption_until_prior_landing_is_restored(self):
+        run, (ticket,) = self.partial_batch("next")
+        prior = run["partial_landed"]["landed_oid"]
+        _git.git(self.child, "reset", "--hard", run["base_sha"])
+        for rewrite in (False, True):
+            if rewrite:
+                _git.git(self.child, "commit", "--allow-empty", "-m", "Alternate history")
+            tip = _git.head(self.child)
+            self.assertTrue(_git.ancestor(self.repo, run["base_sha"], tip))
+            self.assertFalse(_git.ancestor(self.repo, prior, tip))
+            with patch.object(_landing, "_replay", side_effect=AssertionError("lost prior landing")):
+                self.check_error("BATCH_CONFLICT", self.wait, ticket.lease_id)
+            self.assert_unpublished(run, tip)
+        _git.git(self.child, "reset", "--hard", prior)
+        _git.git(self.child, "commit", "--allow-empty", "-m", "Fast forward")
+        advanced = _git.head(self.child)
+        self.assertEqual(self.wait(ticket.lease_id)["state"], "ABSORBED")
+        self.assertTrue(_git.ancestor(self.repo, advanced, _git.head(self.child)))
+        self.assertTrue((self.child / "src/first.txt").exists())
+        self.assertTrue((self.child / "src/next.txt").exists())
+
+    def test_group_rechecks_prior_landing_after_verification(self):
+        run, tickets = self.partial_batch("second", "third")
+        verify_many = _verify.verify_many
+
+        def rewind_after_verify(*args, **kwargs):
+            results = verify_many(*args, **kwargs)
+            _git.git(self.child, "reset", "--hard", run["base_sha"])
+            return results
+
+        with patch.object(_verify, "verify_many", side_effect=rewind_after_verify), \
+                patch.object(_git, "advance", side_effect=AssertionError("target was rewritten")):
+            self.check_error("BATCH_CONFLICT", self.wait, tickets[0].lease_id)
+        self.assert_unpublished(run, run["base_sha"])
+
+    def test_prior_ancestor_query_error_propagates_without_publication(self):
+        run, (ticket,) = self.partial_batch("next")
+        prior = run["partial_landed"]["landed_oid"]
+        git = _git.git
+
+        def missing_object(repo, *args, **kwargs):
+            if args == ("merge-base", "--is-ancestor", prior, prior):
+                return git(repo, "merge-base", "--is-ancestor", "0" * len(prior), prior, **kwargs)
+            return git(repo, *args, **kwargs)
+
+        with patch.object(_git, "git", side_effect=missing_object):
+            self.check_error("GIT_FAILED", self.wait, ticket.lease_id)
+        self.assert_unpublished(run, prior)
+
+
 class GroupFunnelAndBisectionExam(LeaseKernelBase):
+    def python_absorption(self, *, grouped, valid):
+        path = "src/function.py"
+        base = "def f(left,\n    # separate hunks\n    right):\n    pass\n"
+        (self.child / path).write_text(base)
+        (self.child / "src/untouched.py").write_text("def broken\n")
+        commit_paths(self.child, "Python inputs", "src")
+        change = dict(spec("rename", path), edits=[dict(op="edit", path=path, old="left", new="shared")])
+        slices = [spec("prefix"), change, spec("tail")] if grouped else [change]
+        tickets = self.submit("python", *slices).tickets
+        jobs = [self.job(ticket.lease_id) for ticket in tickets]
+        self.assertTrue(all(job["ok"] for job in jobs), jobs)
+        target = base.replace("right", "other" if valid else "shared")
+        (self.child / path).write_text(target)
+        commit_paths(self.child, "Concurrent argument rename", path)
+        tip = _git.head(self.child)
+        index = 1 if grouped else 0
+        ticket = tickets[index]
+        receipt = self.wait(ticket.lease_id)
+        if valid:
+            self.assertEqual(receipt["state"], "ABSORBED")
+            self.assertEqual((self.child / path).read_text(), target.replace("left", "shared"))
+            if grouped:
+                self.assertEqual(receipt["group_lease_ids"], [t.lease_id for t in tickets])
+            return
+        self.assertEqual((receipt["state"], receipt["reason"]), ("ESCALATED", "BATCH_CONFLICT"))
+        self.assertEqual((self.child / path).read_text(), target)
+        self.assertEqual(_git.ref_oid(self.repo, _git.imported_ref(ticket.run_id, "rename")), jobs[index]["pinned_oid"])
+        run = self.repo_state.run(ticket.run_id)
+        self.assertNotIn("join_verify", run["slices"]["rename"]["rounds"][-1])
+        if grouped:
+            self.assertEqual(self.wait(tickets[0].lease_id)["state"], "ABSORBED")
+            self.assertEqual(run["partial_landed"]["slice_heads"], {"prefix": _git.head(self.child)})
+            self.assertEqual(run["slices"]["tail"]["lease"]["state"], "SUBMITTED")
+            self.assertFalse((self.child / "src/tail.txt").exists())
+        else:
+            self.assertEqual(_git.head(self.child), tip)
+            self.assertIsNone(run["pending_landing"])
+
+    def test_single_absorption_rejects_invalid_python_merge(self):
+        self.python_absorption(grouped=False, valid=False)
+
+    def test_single_absorption_accepts_valid_python_merge(self):
+        self.python_absorption(grouped=False, valid=True)
+
+    def test_group_absorption_stops_before_invalid_python_merge(self):
+        self.python_absorption(grouped=True, valid=False)
+
+    def test_group_absorption_accepts_valid_python_merge(self):
+        self.python_absorption(grouped=True, valid=True)
+
     def test_fresh_four_slice_group_verifies_terminal_once_within_linear_budget(self):
         slices = [dict(spec(sid), verify_cmd=f"test -f src/{sid}.txt")
                   for sid in ("one", "two", "three", "four")]
@@ -242,6 +366,107 @@ class GroupFunnelAndBisectionExam(LeaseKernelBase):
         })
 
     def test_other_run_breaking_baseline_obligation_leaves_innocent_candidate_submitted(self):
+        self.assert_baseline_recovery()
+
+    def test_mixed_join_failure_keeps_original_ticket_until_baseline_repaired(self):
+        verify_many = _verify.verify_many
+        own = "test -f src/innocent.txt"
+        injected = []
+
+        def incomplete_join(repo, oid, commands):
+            results = verify_many(repo, oid, commands)
+            if own in commands and "test ! -f src/other.txt" in commands and not injected:
+                self.assertTrue(results[own].ok)
+                self.assertEqual(results["test ! -f src/other.txt"].reason, "VERIFY_NONZERO_EXIT")
+                results[own] = VerifyResult(False, 0, own, "missing evidence", "VERIFY_POSTCHECK_FAILED", False)
+                injected.append(oid)
+            return results
+
+        with patch.object(_verify, "verify_many", side_effect=incomplete_join):
+            self.assert_baseline_recovery()
+        self.assertEqual(len(injected), 1)
+
+    def _assert_prior_postcheck_baseline_recovery(self, fail_limit):
+        run_check = _verify._run_check
+        log_facts = _verify._log_facts
+        active_cmd = threading.local()
+        injected = []
+
+        def track_command(checkout, command, *args, **kwargs):
+            active_cmd.value = command
+            try:
+                return run_check(checkout, command, *args, **kwargs)
+            finally:
+                active_cmd.value = None
+
+        def broken_evidence(log, checkout):
+            if (getattr(active_cmd, "value", None) == "test ! -f src/other.txt"
+                    and (checkout / "src/other.txt").exists()
+                    and len(injected) < fail_limit):
+                injected.append(checkout.name)
+                raise OSError("log evidence unavailable")
+            return log_facts(log, checkout)
+
+        with patch.object(_verify, "_run_check", side_effect=track_command), \
+                patch.object(_verify, "_log_facts", side_effect=broken_evidence):
+            self.assert_baseline_recovery()
+        self.assertEqual(len(injected), fail_limit)
+
+    def test_prior_postcheck_failure_with_nonzero_exit_still_checks_baseline_and_resumes(self):
+        self._assert_prior_postcheck_baseline_recovery(1)
+
+    def test_persistent_prior_postcheck_failure_with_nonzero_exit_still_checks_baseline_and_resumes(self):
+        self._assert_prior_postcheck_baseline_recovery(2)
+
+    def test_two_slice_group_first_prefix_setup_failure_still_checks_baseline_and_resumes(self):
+        prior, first, second = self.submit(
+            "two-slice-baseline",
+            dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),
+            dict(spec("first"), verify_cmd="test -f src/first.txt"),
+            dict(spec("second"), verify_cmd="test -f src/second.txt"),
+        ).tickets
+        self.job(prior.lease_id)
+        self.assertEqual(self.wait(prior.lease_id)["state"], "ABSORBED")
+        self.assertTrue(self.job(first.lease_id)["ok"])
+        self.assertTrue(self.job(second.lease_id)["ok"])
+        other, = self.submit("advance-two", dict(spec("other"), verify_cmd="test -f src/other.txt")).tickets
+        self.job(other.lease_id)
+        self.assertEqual(self.wait(other.lease_id)["state"], "ABSORBED")
+        tip = _git.head(self.child)
+        checkout = _verify._checkout
+        injected = []
+
+        def fail_first_prefix_checkout(repo, oid, target):
+            names = set(_git.output(repo, "ls-tree", "-r", "--name-only", oid, "src").decode().splitlines())
+            if "src/first.txt" in names and "src/other.txt" in names and "src/second.txt" not in names and not injected:
+                injected.append(oid)
+                raise OSError("transient first-prefix checkout failure")
+            return checkout(repo, oid, target)
+
+        with patch.object(_verify, "_checkout", side_effect=fail_first_prefix_checkout), \
+                patch.object(_git, "advance", side_effect=AssertionError("baseline is failing")):
+            self.check_error("BASELINE_VERIFY_FAILED", self.wait, first.lease_id)
+        self.assertEqual(len(injected), 1)
+        self.assertEqual(_git.head(self.child), tip)
+        self.assertFalse((self.child / "src/first.txt").exists())
+        self.assertFalse((self.child / "src/second.txt").exists())
+        run = self.repo_state.run(first.run_id)
+        for sid in ("first", "second"):
+            item = run["slices"][sid]
+            self.assertEqual(item["lease"]["state"], "SUBMITTED")
+            self.assertFalse(item.get("reported"))
+            self.assertNotIn("failure_attribution", item["rounds"][-1])
+            self.assertNotIn("join_verify", item["rounds"][-1])
+        open_states = {(lease.lease_id, lease.state) for lease in self.engine.open_leases(self.repo, "delivery")}
+        self.assertEqual(open_states, {(first.lease_id, "SUBMITTED"), (second.lease_id, "SUBMITTED")})
+        (self.child / "src/other.txt").unlink()
+        commit_paths(self.child, "Restore prior obligation", "src/other.txt")
+        self.assertEqual(self.wait(first.lease_id)["state"], "ABSORBED")
+        self.assertEqual(self.wait(second.lease_id)["state"], "ABSORBED")
+        self.assertTrue((self.child / "src/first.txt").exists())
+        self.assertTrue((self.child / "src/second.txt").exists())
+
+    def assert_baseline_recovery(self):
         prior, innocent = self.submit(
             "original", dict(spec("prior"), verify_cmd="test ! -f src/other.txt"),
             dict(spec("innocent"), verify_cmd="test -f src/innocent.txt"),

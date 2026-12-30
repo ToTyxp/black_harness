@@ -423,6 +423,13 @@ class McpContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 derive_mcp_timeouts(turn, verify)
 
+    def test_wait_timeout_description_matches_port_default(self):
+        default = signature(WorktreeOccPort.wait_any).parameters["timeout_sec"].default
+        self.assertEqual(default, DEFAULT_WAIT_TIMEOUT_SEC)
+        wait = next(tool for tool in build_mcp_tool_schemas() if tool["name"] == "bbx_wait")
+        timeout = wait["inputSchema"]["properties"]["timeout_sec"]
+        self.assertIn(f"default {default:g}s", timeout["description"])
+
     def test_bridge_budget_fits_one_serial_round(self):
         # Review runs a gate and a model turn. Wait reserves time for merged-tree verification.
         self.assertGreater(VERIFY_TIMEOUT_SEC, 0)

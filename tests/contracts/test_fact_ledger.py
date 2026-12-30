@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from boxes.fact_ledger import FactLedger, to_outbound_allowlist_record
 from contracts.ports.ledger_contract import FactEventInput, FactLedgerPort
+from contracts.primitives.json_strict import loads_strict
 from vocab import BbxError
 
 
@@ -455,12 +456,97 @@ class FactLedgerTests(unittest.TestCase):
         expected = "repo_" + sha256(os.fsencode(real_repo.resolve())).hexdigest()[:12]
         self.assertEqual([item["repo_hash"] for item in items], [expected, expected])
 
+    def test_filesystem_paths_round_trip_and_match_only_the_original_workspace(self):
+        workspace = os.fsdecode(b"/workspace/project-\xff")
+        repo = os.fsdecode(b"/workspace/repo-\xfe")
+        transcript = os.fsdecode(b"/logs/turn-\x80.jsonl")
+        event = FactEventInput(
+            "codex_runner", "turn_failed", 1, workspace=workspace, repo=repo,
+            transcript_path=transcript, is_anomaly=True, anomaly_type="TURN_EXEC_ERROR",
+        )
+        literal = os.fsencode(workspace).hex()
+        ordinary = replace(event, workspace=literal, repo="/工作区/项目", transcript_path="/日志/🙂.jsonl")
+        delegated = FactEventInput("worktree_occ", "delegate_open", 0, workspace=workspace, repo=repo)
+        ids = self.ledger.append_events((event, ordinary, delegated))
+        rows = [loads_strict(line) for daily in sorted(self.events.glob("*.jsonl"))
+                for line in daily.read_bytes().splitlines()]
+        self.assertEqual(tuple(row["event_id"] for row in rows), ids)
+        for field in ("workspace", "repo", "transcript_path"):
+            encoded = rows[0]["local_only"][field]
+            self.assertEqual(os.fsdecode(bytes.fromhex(encoded["fs_bytes_hex"])), getattr(event, field))
+            self.assertEqual(rows[1]["local_only"][field], getattr(ordinary, field))
+        self.assertEqual(rows[2]["local_only"], {"workspace_hash": sha256(os.fsencode(workspace)).hexdigest()})
+        reopened = FactLedger(self.root)
+        self.assertEqual(reopened.summarize_recent().total_events, 3)
+        summary = reopened.summarize_recent(workspace=workspace)
+        self.assertEqual((summary.total_events, summary.anomaly_count), (2, 1))
+        self.assertEqual(summary.recent_anomalies[0]["event_id"], ids[0])
+        self.assertNotIn("local_only", summary.recent_anomalies[0])
+        self.assertEqual(reopened.summarize_recent(workspace=literal).total_events, 1)
+        self.assertEqual(reopened.summarize_recent(workspace=os.fsdecode(b"/workspace/project-\xfe")).total_events, 0)
+
     def test_repo_hash_preserves_filesystem_bytes(self):
         repo = os.fsdecode(b"/workspace/repo-\xff")
         self.ledger.append_event(FactEventInput("bbx_cli", "probe", 0, repo=repo))
         (daily,) = self.events.glob("*.jsonl")
-        self.assertEqual(json.loads(daily.read_bytes())["repo_hash"],
+        self.assertEqual(loads_strict(daily.read_bytes())["repo_hash"],
                          "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12])
+        self.assertEqual(self.ledger.summarize_recent().total_events, 1)
+
+    def test_legacy_surrogate_escaped_paths_remain_readable_without_rewriting_journal(self):
+        self.events.mkdir(parents=True)
+        daily = self.events / "2026-01-01.jsonl"
+        workspace = os.fsdecode(b"/workspace/repo-\xff-\x80/" + "中文/🙂/".encode("utf-8")) + r"\udcff"
+        repo = os.fsdecode(b"/workspace/repo-\xff")
+        transcript = os.fsdecode(b"/logs/turn-\xfe.jsonl")
+        legacy_row = {
+            "event_id": "evt_20260101_abcdef012345",
+            "ts": "2026-01-01T00:00:00+00:00",
+            "ts_minute": "2026-01-01T00:00Z",
+            "repo_hash": "repo_" + sha256(os.fsencode(repo)).hexdigest()[:12],
+            "component": "codex_runner",
+            "action": "turn_failed",
+            "exit_code": 1,
+            "duration_ms": 15,
+            "is_anomaly": True,
+            "anomaly_type": "TURN_EXEC_ERROR",
+            "local_only": {
+                "workspace": workspace,
+                "repo": repo,
+                "conversation_id": None,
+                "transcript_path": transcript,
+                "raw_diag": r"\udcff",
+            },
+        }
+        legacy_line = json.dumps(legacy_row, separators=(",", ":")).encode("utf-8") + b"\n"
+        with self.assertRaises(ValueError):
+            loads_strict(legacy_line)
+        corrupt_lines = (
+            b'{"event_id":"evt_20260101_000000000001","local_only":{"repo":"\\ud800"}}\n'
+            b'{"event_id":"evt_20260101_000000000002","local_only":{"repo":"\\udc7f"}}\n'
+            b'{"event_id":"evt_20260101_000000000003","local_only":{"raw_diag":"\\udcff"}}\n'
+            b'{"event_id":"\\udcff","local_only":{"repo":"/ok"}}\n'
+            b'{"event_id":"evt_20260101_000000000004","local_only":{"\\udcff":"/ok"}}\n'
+            b'{"event_id":"evt_20260101_000000000005","x":1,"x":2,"local_only":{"repo":"\\udcff"}}\n'
+        )
+        daily.write_bytes(legacy_line + corrupt_lines)
+        before = daily.read_bytes()
+
+        summary = self.ledger.summarize_recent()
+        self.assertEqual((summary.total_events, summary.anomaly_count), (1, 1))
+        self.assertEqual(summary.recent_anomalies[0]["event_id"], "evt_20260101_abcdef012345")
+        self.assertNotIn("local_only", summary.recent_anomalies[0])
+
+        matched = self.ledger.summarize_recent(workspace=workspace)
+        self.assertEqual((matched.total_events, matched.anomaly_count), (1, 1))
+        self.assertEqual(self.ledger.summarize_recent(workspace=os.fsencode(workspace).hex()).total_events, 0)
+        self.assertEqual(self.ledger.summarize_recent(workspace=os.fsdecode(b"/workspace/repo-\xfe")).total_events, 0)
+        self.assertEqual(daily.read_bytes(), before)
+
+        new_id = self.ledger.append_event(FactEventInput("codex_runner", "probe", 0, workspace=workspace, repo=repo))
+        self.assertNotEqual(new_id, "evt_20260101_abcdef012345")
+        self.assertEqual(self.ledger.summarize_recent(workspace=workspace).total_events, 2)
+        self.assertEqual(daily.read_bytes(), before)
 
 
 if __name__ == "__main__":

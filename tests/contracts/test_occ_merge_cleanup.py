@@ -98,10 +98,41 @@ class OccMergeCleanupExam(OccTestBase):
                 self.assert_utc_order(created, row["started_at"], row["ended_at"], stored["merged_at"])
             receipts[snapshot.instance_id] = (receipt, stored)
         self.assertEqual(len(receipts), 3)
+        self.assertEqual([row["merged_at"] for row in engine.status(self.repo)["merges"]],
+                         sorted((history["merged_at"] for _, history in receipts.values()), reverse=True))
         self.assertEqual({row["instance_id"] for row in state.records("merges")}, set(receipts))
         self.assertEqual(engine.merge_main(self.repo, "delivery", self.base, cleanup=True), receipt)
         for receipt, stored in receipts.values():
             self.assertEqual(self.merge_history(receipt), stored)
+
+    def test_status_requires_matching_merge_history_for_each_instance(self):
+        engine = WorktreeOccEngine(self.unexpected_worker)
+        contract = BranchContract(goal="Deliver", gate="test -f base.txt", agy_session_dir=str(self.root))
+        histories = []
+        for index in range(2):
+            engine.branch_configure(self.repo, "delivery", contract, reset=index > 0)
+            self.approve_delivery(engine)
+            receipt = engine.merge_main(self.repo, "delivery", self.base)
+            histories.append(self.merge_history(receipt))
+        first, second = histories
+        path = Path(receipt.merge_record).with_suffix(".history")
+
+        def times():
+            status = engine.status(self.repo)
+            self.assertEqual(status["total_merges"], 2)
+            return [row["merged_at"] for row in status["merges"]]
+
+        path.unlink()
+        self.assertEqual(times(), [first["merged_at"], None])
+        self.assertFalse(path.exists())
+        for field, value in (("instance_id", first["instance_id"]), ("target_ref", "refs/heads/feat/other"),
+                             ("verified_sha", "0" * len(self.base))):
+            with self.subTest(field=field):
+                write_json(path, {**second, field: value})
+                self.assertEqual(times(), [first["merged_at"], None])
+        earlier = "2000-01-01T00:00:00+00:00"
+        write_json(path, {**second, "merged_at": earlier})
+        self.assertEqual(times(), [first["merged_at"], earlier])
 
     def test_child_cleanup_keeps_instance_and_delegation_metadata(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
@@ -130,6 +161,9 @@ class OccMergeCleanupExam(OccTestBase):
             self.assertEqual((stored["child_wt"], stored["created_at"], stored["base_ref"], stored["delegation_id"]),
                              (str(child), created, parent.target_ref, key))
             self.assert_utc_order(created, stored["merged_at"])
+            summary, = (row for row in engine.status(self.repo)["merges"]
+                        if row["target_ref"] == receipt.target_ref)
+            self.assertEqual(summary["merged_at"], stored["merged_at"])
             if delegated:
                 closed, = state.records("delegations")
                 self.assertEqual(DelegationLease(**closed).state, "ABSORBED")

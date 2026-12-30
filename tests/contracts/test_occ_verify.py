@@ -1,14 +1,18 @@
 """Managed checkout retention and local gate cleanup."""
 
-from concurrent.futures import wait
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
+import errno
 from io import BytesIO
 import os
+from pathlib import Path
 import signal
 import subprocess
 from threading import Barrier, Event, Lock, current_thread, main_thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from boxes.worktree_occ import WorktreeOccEngine, _verify
+from contracts.ports.worktree_contract import CowHandle
 from contracts.primitives import atomic_io
 from tests.contracts._occ_test_base import DEFAULT_VERIFY_CMD, OccTestBase, command, commit_paths
 
@@ -23,6 +27,95 @@ class CowExam(OccTestBase):
         self.assertTrue(handle.checkout.is_dir())
         handle.mark_stopped()
         self.assertFalse(handle.checkout.parent.exists())
+
+    def test_cow_released_on_preparation_failure_but_retained_on_unknown_stop(self):
+        sandbox = _verify.cow_sandbox_at
+        handles = []
+
+        @contextmanager
+        def observe(*args, **kwargs):
+            with sandbox(*args, **kwargs) as handle:
+                self.addCleanup(handle.mark_stopped)
+                observed = CowHandle(handle.checkout, Mock(wraps=handle.mark_stopped))
+                handles.append(observed)
+                yield observed
+
+        with patch.object(_verify, "cow_sandbox_at", new=observe):
+            for entry, operation in (("tmp", "mkdir"), ("output", "open")):
+                original = getattr(Path, operation)
+
+                def no_space(path, *args, **kwargs):
+                    if handles and path == handles[-1].checkout.parent / entry:
+                        raise OSError(errno.ENOSPC, f"cannot prepare {entry}")
+                    return original(path, *args, **kwargs)
+
+                with self.subTest(entry=entry), patch.object(Path, operation, new=no_space), \
+                        patch.object(_verify, "_execute") as execute:
+                    before = len(handles)
+                    result = _verify.verify_checkout(self.repo, DEFAULT_VERIFY_CMD)
+                    self.assertEqual(len(handles), before + 1)
+                    execute.assert_not_called()
+                    self.assertEqual(result.reason, "VERIFY_SETUP_FAILED")
+                    self.assertIn(f"cannot prepare {entry}", result.output_tail)
+                    handles[-1].mark_stopped.assert_called_once_with()
+                    self.assertFalse(handles[-1].checkout.parent.exists())
+
+            with patch.object(_verify, "_execute", return_value=0) as execute:
+                result = _verify.verify_checkout(self.repo, DEFAULT_VERIFY_CMD)
+                execute.assert_called_once()
+            self.assertTrue(result.ok, result)
+            handles[-1].mark_stopped.assert_called_once_with()
+            self.assertFalse(handles[-1].checkout.parent.exists())
+
+            with patch.object(_verify, "_execute", side_effect=OSError("stop unconfirmed")) as execute:
+                result = _verify.verify_checkout(self.repo, DEFAULT_VERIFY_CMD)
+                execute.assert_called_once()
+            self.assertEqual(result.reason, "VERIFY_EXECUTION_FAILED")
+            handles[-1].mark_stopped.assert_not_called()
+            self.assertTrue(handles[-1].checkout.is_dir())
+            handles[-1].mark_stopped()
+            self.assertFalse(handles[-1].checkout.parent.exists())
+
+    def test_quoted_paths_match_whole_existing_files_only(self):
+        names = ("src/plain.py", "src/report(1).py", "src/two words.py", "src/[route].py")
+        (self.repo / "src").mkdir(exist_ok=True)
+        for name in names:
+            (self.repo / name).touch()
+        (self.repo / "src/escape").symlink_to(self.root / "outside")
+        (self.root / "outside").touch()
+        prefix = self.repo / "src/report"
+        for exists in (False, True):
+            if exists:
+                prefix.touch()
+            self.assertEqual(prefix.exists(), exists)
+            for quote in ('"', "'"):
+                with self.subTest(prefix=exists, quote=quote):
+                    tokens = (*names, "src/report(2).py", "src/escape", "src", "../outside")
+                    output = " ".join(f"{quote}{name}{quote}" for name in tokens)
+                    facts = _verify._log_facts(BytesIO(output.encode()), self.repo)
+                    self.assertEqual(facts, (False, tuple(sorted(names)), 0))
+                    split = b" " * (65536 - len('"src/report(')) + f"{quote}src/report(1).py{quote}".encode()
+                    self.assertEqual(_verify._log_facts(BytesIO(split), self.repo),
+                                     (False, ("src/report(1).py",), 0))
+        self.assertEqual(_verify._log_facts(BytesIO(b'"src/report(2).py"'), self.repo), (False, (), 0))
+
+    def test_log_overlap_inside_quotes_does_not_expose_path_prefixes(self):
+        (self.repo / "src").mkdir(exist_ok=True)
+        (self.repo / "src/report").touch()
+        for quote, other in ((b'"', b"'"), (b"'", b'"')):
+            with self.subTest(quote=quote):
+                # The overlap starts inside the quoted text, before src/report.
+                token = quote + b"other src/report(2).py" + quote
+                output = b" " * 49147 + token + b" " * 20000
+                self.assertEqual(_verify._log_facts(BytesIO(output), self.repo), (False, (), 0))
+
+                # An opposite quote cannot close a span across multiple reads.
+                body = quote + b"other " + other + b" " * (2 * 65536) + b"src/report(2).py"
+                output = body + quote + b"base.txt"
+                self.assertEqual(_verify._log_facts(BytesIO(output), self.repo),
+                                 (False, ("base.txt",), 0))
+                self.assertEqual(_verify._log_facts(BytesIO(body + b"\nbase.txt"), self.repo),
+                                 (False, ("base.txt",), 1))
 
     def test_candidate_only_git_view_and_route_attribution(self):
         paths = ("app/[[...slug]]/page.tsx", "src/app/[locale]/page.tsx")
@@ -181,6 +274,138 @@ class CowExam(OccTestBase):
                         os.killpg(pid, 0)
                 self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
 
+    def test_interruption_cleanup_error_matrix(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            for phase in (signal.SIGTERM, signal.SIGKILL):
+                for position in (0, 1):
+                    for failure in (PermissionError, OSError, ProcessLookupError, None):
+                        with self.subTest(sig=sig, phase=phase, position=position, failure=failure):
+                            self._check_interrupted_batch(sig, phase, position, failure)
+
+    def _check_interrupted_batch(self, sig, phase, position, failure):
+        previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+        groups = _verify._ProcessGroups()
+        ready = Barrier(3, timeout=15)
+        release = Event()
+        workers = {}
+        broadcasts = []
+        shutdown_calls = []
+        pids = {"a": 101, "b": 202}
+        errors = {PermissionError: errno.EPERM, OSError: errno.EIO, ProcessLookupError: errno.ESRCH}
+
+        def check(template, oid, cmd, registry, template_ms):
+            pid = pids[cmd]
+            registry.register(pid)
+            workers[pid] = current_thread()
+            ready.wait()
+            release.wait(15)
+            registry.finish(pid)
+
+        def interrupt(pending, **kwargs):
+            ready.wait()
+            self.assertEqual(groups.active, set(pids.values()))
+            self.assertIsNot(signal.getsignal(sig), previous[sig])
+            signal.raise_signal(sig)
+            return set(), pending
+
+        def send(pid, sent):
+            index = sum(s == sent for _, s in broadcasts)
+            broadcasts.append((pid, sent))
+            if sent == phase and index == position and failure is not None:
+                raise failure(errors[failure], "injected group failure")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            shutdown = pool.shutdown
+
+            def join(*args, **kwargs):
+                shutdown_calls.append((args, kwargs, list(broadcasts)))
+                release.set()
+                shutdown(*args, **kwargs)
+
+            noisy = failure in (PermissionError, OSError)
+            capture = self.assertLogs if noisy else self.assertNoLogs
+            expected = SystemExit if sig == signal.SIGTERM else KeyboardInterrupt
+            with patch.object(_verify, "_checkout"), \
+                    patch.object(_verify, "_ProcessGroups", return_value=groups), \
+                    patch.object(_verify, "ThreadPoolExecutor", return_value=pool), \
+                    patch.object(pool, "shutdown", new=join), \
+                    patch.object(_verify, "_private_check", new=check), \
+                    patch.object(_verify, "wait", new=interrupt), \
+                    patch.object(os, "killpg", new=send), capture(level="WARNING") as logs:
+                try:
+                    with self.assertRaises(expected) as caught:
+                        _verify.verify_many(self.repo, self.base, list(pids), max_parallel=2)
+                    if sig == signal.SIGTERM:
+                        self.assertEqual(caught.exception.code, 143)
+                    self.assertTrue(groups.stopped)
+                    self.assertFalse(groups.active)
+                    self.assertEqual(set(workers), set(pids.values()))
+                    self.assertFalse(any(thread.is_alive() for thread in workers.values()))
+                    self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
+                    order = [pid for pid, sent in broadcasts if sent == signal.SIGTERM]
+                    self.assertCountEqual(order, pids.values())
+                    sequence = [(pid, sent) for sent in (signal.SIGTERM, signal.SIGKILL) for pid in order]
+                    self.assertEqual(broadcasts, sequence)
+                    self.assertEqual(shutdown_calls, [((), {"wait": True, "cancel_futures": True}, sequence)])
+                    if noisy:
+                        self.assertEqual(len(logs.output), 1)
+                        for evidence in (str(order[position]), phase.name, "injected group failure"):
+                            self.assertIn(evidence, logs.output[0])
+                finally:
+                    # Drain even a broken implementation before removing the signal mocks.
+                    release.set()
+                    shutdown(wait=True, cancel_futures=True)
+                    for sent, handler in previous.items():
+                        signal.signal(sent, handler)
+
+    def test_finish_and_late_registration_record_each_cleanup_failure(self):
+        groups = _verify._ProcessGroups()
+        broadcasts = []
+
+        def denied(pid, sig):
+            broadcasts.append((pid, sig))
+            raise PermissionError(errno.EPERM, "group denied")
+
+        with patch.object(os, "killpg", new=denied), self.assertLogs(level="WARNING") as logs:
+            groups.register(101)
+            groups.finish(101)
+            self.assertFalse(groups.active)
+            groups.cancel()
+            groups.register(202)
+            groups.finish(202)
+            self.assertFalse(groups.active)
+        self.assertEqual(broadcasts, [(101, signal.SIGKILL), (202, signal.SIGTERM), (202, signal.SIGKILL)])
+        self.assertEqual(len(logs.output), len(broadcasts))
+        for message, (pid, sig) in zip(logs.output, broadcasts):
+            for evidence in (str(pid), sig.name, "group denied"):
+                self.assertIn(evidence, message)
+
+    def test_interrupt_survives_cancel_and_shutdown_exceptions(self):
+        for sig, expected in ((signal.SIGTERM, SystemExit), (signal.SIGINT, KeyboardInterrupt)):
+            with self.subTest(sig=sig):
+                previous = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+
+                def interrupt(pending, **kwargs):
+                    signal.raise_signal(sig)
+                    return set(), pending
+
+                with patch.object(_verify, "_checkout"), patch.object(_verify, "wait", new=interrupt), \
+                        patch.object(_verify._ProcessGroups, "cancel", side_effect=OSError("cancel")) as cancel, \
+                        patch.object(_verify, "ThreadPoolExecutor") as executor:
+                    pool = executor.return_value
+                    pool.shutdown.side_effect = OSError("shutdown")
+                    try:
+                        with self.assertRaises(expected) as caught:
+                            _verify.verify_many(self.repo, self.base, ["a", "b"], max_parallel=2)
+                        if sig == signal.SIGTERM:
+                            self.assertEqual(caught.exception.code, 143)
+                        cancel.assert_called_once_with()
+                        pool.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+                        self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
+                    finally:
+                        for sent, handler in previous.items():
+                            signal.signal(sent, handler)
+
     def test_changed_gate_evidence_has_one_preview(self):
         for change in ("echo change >base.txt", "git rm --cached base.txt",
                        "git symbolic-ref HEAD refs/heads/new", "git update-index --skip-worktree base.txt"):
@@ -205,9 +430,45 @@ class CowExam(OccTestBase):
         log = BytesIO(b" " * (65536 - 3) + b"base.txt\n" + b" " * (65536 - 5) + b"[no test files]\n")
         self.assertEqual(_verify._log_facts(log, self.repo), (True, ("base.txt",), 2))
 
+    def test_summary_requires_real_word_boundaries_across_bounded_reads(self):
+        class BoundedLog(BytesIO):
+            def readline(self, size=-1):
+                if not 0 < size <= 65536:
+                    raise AssertionError(f"unbounded log read: {size}")
+                return super().readline(size)
+
+        for summary, prior in ((b"no tests ran", b""), (b"Ran 0 tests", b""),
+                               (b"3 passed", b"no tests ran\n"), (b"Ran 1 test", b"no tests ran\n")):
+            for offset in (-1, 0, 1):
+                for suffix in (b"x" * 9, b" " * 9, b"", b"\n"):
+                    with self.subTest(summary=summary, offset=offset, suffix=suffix):
+                        padding = b" " * (65536 + offset - len(summary))
+                        output = prior + padding + summary + suffix
+                        complete = not suffix.startswith(b"x")
+                        expected = complete if not prior else not complete
+                        self.assertEqual(_verify._log_facts(BoundedLog(output), self.repo),
+                                         (expected, (), output.count(b"\n")))
+                # A retained suffix can start in the middle of a word too.
+                padding = b"x" * (65536 - _verify._LOG_OVERLAP + offset)
+                output = prior + padding + summary + b" " * (3 * 65536)
+                self.assertEqual(_verify._log_facts(BoundedLog(output), self.repo),
+                                 (bool(prior), (), prior.count(b"\n")))
+
+    def test_go_package_verdict_waits_for_the_end_of_the_line(self):
+        prefix = b"?\tpkg/a\t[no test files]\nok\tpkg/b\t0.01s "
+        for padding in (0, 65530, 3 * 65536):
+            output = prefix + b" " * padding + b"[no tests to run]"
+            with self.subTest(padding=padding):
+                self.assertEqual(_verify._log_facts(BytesIO(output), self.repo), (True, (), 1))
+                self.assertEqual(_verify._log_facts(BytesIO(output + b"\nok\tpkg/c\t0.1s"), self.repo),
+                                 (False, (), 2))
+
     def test_explicit_zero_without_any_positive_evidence(self):
         for output, vacuous in (("? pkg [no test files]", True), ("cargo check", False),
                                 ("? pkg [no test files]\nok pkg/sub 0.3s", False),
+                                ("? pkg [no test files]\nok pkg/sub 0.3s [no tests to run]", True),
+                                ("ok pkg/a 0.1s [no tests to run]\nok pkg/b (cached) [no tests to run]", True),
+                                ("ok pkg/a 0.1s\nok pkg/b 0.2s [no tests to run]\n? pkg/c [no test files]", False),
                                 ("Ran 0 tests\nRan 1 test in 0.5s", False),
                                 ("no tests ran\n3 passed", False)):
             with self.subTest(output=output):
