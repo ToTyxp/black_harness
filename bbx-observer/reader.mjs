@@ -121,7 +121,26 @@ function conversationOwners(facts, paths, primary) {
 function localReceiptIds(linked, facts, paths) {
   const instances = new Set(linked.instances.keys());
   const runs = new Set([...linked.runs].filter(([, run]) => !run.corrupt).map(([id]) => id));
-  const sessions = new Set();
+  const sessions = new Set(), leases = new Set();
+  const traceByInstance = new Map(), traceByRun = new Map(), traceByLease = new Map();
+  const duplicateLeases = new Set();
+  for (const [id, row] of linked.instances) traceByInstance.set(id, row.trace_id);
+  for (const [id, run] of linked.runs) {
+    if (run.corrupt) continue;
+    traceByRun.set(id, run.trace_id);
+    const registerLease = lid => {
+      if (!identifier(lid)) return;
+      leases.add(lid);
+      if (traceByLease.has(lid) && traceByLease.get(lid) !== run.trace_id) duplicateLeases.add(lid);
+      else traceByLease.set(lid, run.trace_id);
+    };
+    for (const item of Object.values(run.slices ?? {})) {
+      registerLease(item.lease?.lease_id);
+      registerLease(item.recovery?.lease_id);
+      for (const r of item.rounds ?? []) registerLease(r?.lease_id);
+    }
+    for (const t of run.publication_leases ?? []) registerLease(t?.lease_id);
+  }
   for (const [id, grant] of linked.grants.codex) {
     if (grant.allowedTurnIds.size) sessions.add(id);
   }
@@ -129,10 +148,15 @@ function localReceiptIds(linked, facts, paths) {
   for (const { kind, repo, payload: p } of facts) {
     if (!kind.startsWith('ledger_') || (paths.has(repo) && p.target_known !== false)) continue;
     instances.delete(p.instance_id);
+    traceByInstance.delete(p.instance_id);
     runs.delete(p.run_id);
+    traceByRun.delete(p.run_id);
     sessions.delete(p.session_id);
+    leases.delete(p.lease_id);
+    traceByLease.delete(p.lease_id);
   }
-  return { instances, runs, sessions };
+  for (const lid of duplicateLeases) traceByLease.delete(lid);
+  return { instances, runs, sessions, leases, traceByInstance, traceByRun, traceByLease };
 }
 
 function conversationReceipts(receipts, pointers) {
@@ -142,7 +166,7 @@ function conversationReceipts(receipts, pointers) {
   return result;
 }
 
-async function agySources(input, paths, cache, corrupt) {
+async function agySources(input, rollouts, paths, cache, corrupt) {
   const { owners, receipts } = conversationOwners(input.facts, paths, input.repo);
   const headers = [];
   for (const id of await names(roots().brain)) {
@@ -157,7 +181,8 @@ async function agySources(input, paths, cache, corrupt) {
   }
   if (!headers.length) return [];
   // Authenticate the lock, generation and lifetime before scanning beyond the header.
-  const preliminary = correlateFacts({ ...input, facts: [...input.facts, ...headers] });
+  const preliminary = correlateFacts({ ...input,
+    facts: [...input.facts.filter(f => f.kind !== 'ledger_agy_step'), ...rollouts, ...headers] });
   const localIds = localReceiptIds(preliminary, input.facts, paths);
   const result = [];
   for (const header of headers) {
@@ -241,10 +266,10 @@ async function build(repo, now, options = {}) {
   mark('occ');
   const input = { repo: checkout.primary, checkoutPaths: [...paths], facts: [...occ.facts.map(liveFact), ...ledger.facts] };
   occ.leases = occ.leases.map(lease => projectedLease(lease));
-  const agy = await agySources(input, paths, cache, corrupt);
-  mark('agy');
   const rollouts = await indexCodexRollouts(cache);
   mark('rollouts');
+  const agy = await agySources(input, rollouts, paths, cache, corrupt);
+  mark('agy');
   const pool = options.pool ?? await readPool();
   const linked = correlateFacts({ ...input, facts: [...input.facts, ...agy, ...rollouts],
     live_turns: pool.running ? pool.live_turns : [] });

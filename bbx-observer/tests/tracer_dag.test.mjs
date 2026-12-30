@@ -117,7 +117,7 @@ test('context continuations and tier retries use separate dimensions, children a
     turn('first', { ...worker, correlation_id: 'retry', input_tokens: 10 }),
     turn('last', { ...worker, correlation_id: 'base:ctx1', input_tokens: 20 }),
     fact('codex_turn_span', 'span', { session_id: 'session', turn_id: 'first', child_turns: [
-      { session_id: 'child', turn_id: 'c', input_tokens: 12 }] })];
+      { session_id: 'child', turn_id: 'c', input_tokens: 12, duration_ms: 45 }] })];
   const linked = link(facts), [g] = reduceTraceGraphs(linked);
   assert.equal(g.bill.llm.input_tokens, 30);
   assert.equal(g.bill.llm.tier_retries, 1);
@@ -125,6 +125,7 @@ test('context continuations and tier retries use separate dimensions, children a
   const m = g.nodes.find(n => n.kind === 'worker_infer').llm_metrics;
   assert.deepEqual(m.subturns.map(s => [s.turn_id, s.duration_ms]), [['first', 100], ['last', 100]]);
   assert.equal(m.child_turns[0].input_tokens, 12);
+  assert.equal(m.child_turns[0].duration_ms, 45);
   assert.deepEqual([...linked.grants.codex.get('child').allowedTurnIds], ['c']);
 });
 
@@ -978,4 +979,92 @@ test('only authenticated merge history contributes reviews and damaged lease ind
     assert.equal(invalid.rawCounts.history_reviews, 0);
     assert.deepEqual(correlateFacts({ repo, facts: invalid.facts }).instances.get('past').reviews, []);
   }
+});
+
+test('recast, rebase and re-stage after partial handoff keep old conflict on retired round', () => {
+  const base = '0'.repeat(40), landed1 = '1'.repeat(40), pin1 = 'a'.repeat(40), pin2 = 'b'.repeat(40);
+  const writerPin = 'c'.repeat(40);
+  const r1 = { round_id: 'r1', generation: 1, base_sha: base, expected_head_sha: base,
+    pinned_oid: pin1, head_sha: pin1, ok: true, fence_ok: true, state: 'finished', ended_at: ts(2) };
+  const r2 = { round_id: 'r2', generation: 3, base_sha: landed1, expected_head_sha: landed1,
+    pinned_oid: pin2, head_sha: pin2, ok: true, fence_ok: true, state: 'finished', ended_at: ts(6) };
+  const partial_landed = {
+    mode: 'handoff', current_tip: base, landed_oid: landed1, partial: true, advanced: true,
+    slice_heads: { writer: landed1 }, conflicted_slices: ['reader'],
+    commit_map: [{ slice_id: 'writer', source_oid: writerPin, landed_oid: landed1 }],
+    staged_checks: [['refs/bbx/staged/batch/writer', writerPin]],
+    conflict_diagnostics: { reader: { ok: false, phase: 'land', code: 'API_PIN_DRIFT', error: 'src/writer.txt' } },
+  };
+  const readerItem = {
+    generation: 3, base_sha: landed1, head_sha: pin2, staged_oid: pin2, staged_round_id: 'r2',
+    rounds: [r1, r2],
+    recasts: [{ previous_head_sha: pin1, old_staged_oid: pin1, old_staged_round_id: 'r1', reason: 'recast' }],
+    rebases: [{ old_base_sha: base, old_head_sha: base, target_tip: landed1, old_staged_oid: null, generation: 3 }],
+  };
+  const writerItem = { rounds: [{ round_id: 'r1', generation: 1, base_sha: base, pinned_oid: writerPin, ok: true, fence_ok: true }] };
+  const rawRun = { run_id: 'batch', instance_id: 'i', base_sha: base, slices: { writer: writerItem, reader: readerItem }, partial_landed };
+  assert.equal(stagedHandoff(partial_landed, 'reader', readerItem), r1);
+  assert.deepEqual(stagedVerification(rawRun, 'reader', r1, readerItem),
+    { ok: false, reason: 'API_PIN_DRIFT', output_tail: 'src/writer.txt' });
+  assert.equal(stagedVerification(rawRun, 'reader', r2, readerItem), null);
+  const replay = replayOf([instance(), fact('occ_run', 'batch', rawRun)], { instances: 1, runs: 1, slice_rounds: 3, started_attempts: 0 });
+  const [g] = replay.snapshot.traces;
+  const failedJoin = g.nodes.find(n => n.kind === 'join_gate' && n.status === 'failed');
+  assert.ok(g.edges.some(e => e.kind === 'candidate' && e.from === 'local_gate:batch:reader:r1' &&
+    e.to === failedJoin.id && e.artifact_id === pin1));
+  assert.ok(!g.edges.some(e => e.from === 'local_gate:batch:reader:r2' && e.to === failedJoin.id));
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+  // Tampering the candidate edge onto post-publication r2 must be caught independently by CLI audit.
+  const tampered = structuredClone(g);
+  for (const edge of tampered.edges) {
+    if (edge.to === failedJoin.id && edge.from === 'local_gate:batch:reader:r1') {
+      edge.from = 'local_gate:batch:reader:r2';
+      edge.artifact_id = pin2;
+    }
+  }
+  assert.throws(() => auditReplay({ ...replay, snapshot: { ...replay.snapshot, traces: [tampered] } }),
+    /JOIN_CANDIDATE_MISMATCH/);
+});
+
+test('confirmed-stopped synchronous worker remains cancelled across start, interrupt, abort and recast', () => {
+  const ticket = { instance_id: 'i', run_id: 'sync', slice_id: 's', lease_id: 'lease1', generation: 1,
+    pool_instance_id: 'pool', thread_id: 'thread', turn_id: 'unconfirmed-ctx1', attempt_id: 'base' };
+  const meteredCtx0 = turn('ctx0-event', { policy_id: 'guard:rpc_roles.worker.readonly',
+    correlation_id: 'base', session_id: 'thread', turn_id: 'ctx0', input_tokens: 19, output_tokens: 5,
+    reasoning_tokens: 3, duration_ms: 80 }, 2);
+  const startedRow = { round_id: 'r1', lease_id: 'lease1', generation: 1, state: 'started',
+    started_at: ts(1), owner_pid: 4242, budget: { attempt_id: 'base' }, context_rounds: 1,
+    attempt_states: { base: 'started' }, context_attempt_states: { 'base:ctx1': 'authorized' },
+    prior_turn_ids: { base: 'ctx0' } };
+  const inspectStage = (item, expectedStatus, expectedAlerts, canReadUnconfirmed) => {
+    const replay = replayOf([instance(), run('sync', { s: item }), meteredCtx0],
+      { instances: 1, runs: 1, slice_rounds: item.rounds.length, started_attempts: 1, ledger_events: 1, ledger_turns: 1 });
+    const [g] = replay.snapshot.traces;
+    const worker = g.nodes.find(n => n.id === 'worker_infer:sync:s:r1');
+    const gate = g.nodes.find(n => n.id === 'local_gate:sync:s:r1');
+    assert.equal(worker.status, expectedStatus);
+    assert.equal(gate.status, expectedStatus === 'in_flight' ? 'pending' : expectedStatus);
+    assert.equal(g.bill.llm.input_tokens, 19);
+    assert.deepEqual(g.alerts.active.map(a => a.code), expectedAlerts);
+    assert.equal(replay.linked.grants.codex.get('thread').allowedTurnIds.has('ctx0'), true);
+    assert.equal(replay.linked.grants.codex.get('thread').allowedTurnIds.has('unconfirmed-ctx1'), canReadUnconfirmed);
+    assert.equal(auditReplay(replay).dual_bill_ok, true);
+  };
+  // 1. Active confirmed start -> in_flight
+  inspectStage({ generation: 1, lease: { ...ticket, state: 'ACTIVE' }, rounds: [startedRow] }, 'in_flight', [], true);
+  // 2. Interrupted before pool stop proof -> unknown
+  const interruptedRow = { ...startedRow };
+  delete interruptedRow.owner_pid;
+  inspectStage({ generation: 1, lease: { ...ticket, state: 'UNKNOWN' }, rounds: [interruptedRow] },
+    'unknown', ['LEASE_UNKNOWN'], true);
+  // 3. Confirmed stopped via _finish_abort -> cancelled, historical ctx0 charge kept, unconfirmed ctx1 revoked
+  const abortedRow = { ...interruptedRow, ended_at: ts(4) };
+  inspectStage({ generation: 1, lease: { ...ticket, state: 'ABORTED' }, rounds: [abortedRow] },
+    'cancelled', [], false);
+  // 4. Recast advances generation and marks SLICE_RECAST -> stays cancelled (never flips back to in_flight)
+  const recastRow = { ...abortedRow, state: 'finished', ok: false, reason: 'SLICE_RECAST' };
+  inspectStage({ generation: 2, recast_after_round_id: 'r1',
+    recasts: [{ reason: 'clean reset', previous_head_sha: '0'.repeat(40), previous_head_source: 'ledger' }],
+    rounds: [recastRow, { round_id: 'r2', generation: 2, dispatch_kind: 'edits', ok: true, state: 'finished' }] },
+  'cancelled', [], false);
 });

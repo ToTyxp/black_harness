@@ -1,7 +1,7 @@
 import { deepStrictEqual } from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { createReaderCaches, readPool, readRepos, readTraceReplay, readTraceSnapshot } from './reader.mjs';
-import { assertTopologicalDag, count, FlowNode, handoffRound, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
+import { assertTopologicalDag, count, FlowNode, identifier, positiveCount, publicError, QueryError, rate } from './projection.mjs';
 
 const categories = { occ_instance: 'instances', occ_merge: 'merges', occ_run: 'runs',
   occ_delegation: 'delegations', ledger_turn: 'ledger_turns', ledger_agy_step: 'agy_steps',
@@ -87,14 +87,88 @@ function auditFacts({ snapshot, facts }, owners) {
     connection_rate: owners.size / facts.length };
 }
 
+function auditHandoffCandidate(runId, pub, laterOids, sid, diagnostic, item) {
+  const rounds = Array.isArray(item?.rounds) ? item.rounds : [];
+  const cutoff = Date.parse(pub.landed_at ?? pub.ended_at);
+  const postBases = new Set(laterOids.filter(oid => identifier(oid) && oid !== pub.current_tip));
+  if (identifier(pub.landed_oid) && pub.landed_oid !== pub.current_tip) postBases.add(pub.landed_oid);
+  const rebases = [...(Array.isArray(item?.rebases) ? item.rebases : []),
+    item?.pending_rebase, item?.pending_f3_rebase].filter(Boolean);
+  const postGens = rebases.filter(r => postBases.has(r.target_tip) && positiveCount(r.generation)).map(r => r.generation);
+  const minPostGen = postGens.length ? Math.min(...postGens) : Infinity;
+  let boundary = rounds.length;
+  for (let i = 0; i < rounds.length; i++) {
+    const r = rounds[i];
+    if ((Number.isFinite(cutoff) && Date.parse(r?.started_at ?? r?.ended_at) > cutoff) ||
+        postBases.has(r?.base_sha) || postBases.has(r?.expected_head_sha) ||
+        (positiveCount(r?.generation) && r.generation >= minPostGen)) {
+      boundary = i;
+      break;
+    }
+  }
+  const forbidden = new Set(rounds.slice(boundary).map((_, offset) => `local_gate:${runId}:${sid}:r${boundary + offset + 1}`));
+  const source = diagnostic.source_oid ?? diagnostic.pinned_oid;
+  const pre = rounds.slice(0, boundary);
+  const candidates = pre.filter(r => identifier(r?.pinned_oid) && r.ok !== false && r.fence_ok !== false &&
+    (r.local_verify ?? r.verify)?.ok !== false && (source == null || source === r.pinned_oid) &&
+    (diagnostic.lease_id == null || diagnostic.lease_id === r.lease_id) &&
+    (diagnostic.generation == null || diagnostic.generation === r.generation) &&
+    (diagnostic.round_id == null || diagnostic.round_id === r.round_id) &&
+    !(Date.parse(r.ended_at ?? r.started_at) > cutoff));
+  if (!candidates.length) return { row: undefined, forbidden };
+  if ((source != null || diagnostic.round_id != null) && candidates.length === 1) return { row: candidates[0], forbidden };
+  const staged = new Set();
+  const currentPre = item?.staged_round_id != null && pre.some(r => r?.round_id === item.staged_round_id);
+  if (item?.staged_round_id != null && identifier(item.staged_oid)) {
+    for (const r of candidates) if (r.round_id === item.staged_round_id && r.pinned_oid === item.staged_oid) staged.add(r);
+    if (currentPre && !staged.size && source == null && !Number.isFinite(cutoff)) return { row: undefined, forbidden };
+  }
+  for (const entry of [...(Array.isArray(item?.recasts) ? item.recasts : []), item?.pending_recast].filter(Boolean)) {
+    if (!identifier(entry?.old_staged_oid)) continue;
+    for (const r of candidates) {
+      if (r.pinned_oid === entry.old_staged_oid &&
+          (entry.old_staged_round_id == null || r.round_id === entry.old_staged_round_id)) staged.add(r);
+    }
+  }
+  for (const entry of rebases) {
+    if (!identifier(entry?.old_staged_oid)) continue;
+    for (const r of candidates) {
+      if (r.pinned_oid !== entry.old_staged_oid) continue;
+      if (identifier(entry.old_base_sha) && identifier(r.base_sha) && r.base_sha !== entry.old_base_sha) continue;
+      if (positiveCount(entry.generation) && positiveCount(r.generation) && r.generation >= entry.generation) continue;
+      staged.add(r);
+    }
+  }
+  if (identifier(pub.landed_oid)) {
+    const direct = rebases.filter(r => r.target_tip === pub.landed_oid && identifier(r.old_staged_oid));
+    if (direct.length === 1) {
+      const exact = [...staged].filter(r => r.pinned_oid === direct[0].old_staged_oid &&
+        (!identifier(direct[0].old_base_sha) || !identifier(r.base_sha) || r.base_sha === direct[0].old_base_sha) &&
+        (!positiveCount(direct[0].generation) || !positiveCount(r.generation) || r.generation < direct[0].generation));
+      if (exact.length === 1) return { row: exact[0], forbidden };
+    }
+  }
+  if (staged.size === 1) return { row: [...staged][0], forbidden };
+  if (staged.size > 1 && source == null && !Number.isFinite(cutoff)) return { row: undefined, forbidden };
+  if (candidates.length === 1) return { row: candidates[0], forbidden };
+  if (Number.isFinite(cutoff) && candidates.every(r => Number.isFinite(Date.parse(r.ended_at)))) {
+    const latest = Math.max(...candidates.map(r => Date.parse(r.ended_at)));
+    const matches = candidates.filter(r => Date.parse(r.ended_at) === latest);
+    if (matches.length === 1) return { row: matches[0], forbidden };
+  }
+  const unsettled = candidates.filter(r => !r.join_verify && !r.failure_attribution);
+  return { row: unsettled.length === 1 ? unsettled[0] : undefined, forbidden };
+}
+
 // Audit raw settlement evidence against the actual candidate edges. Equal or
 // absent timings alone cannot distinguish two consecutive manual publications.
 function auditJoins(run, nodes, merge) {
   const expected = new Map(), settled = new Set(), accepted = new Map();
   const landing = run.landed ?? run.partial_landed;
-  function include(batch, sid, row, verify, failed = false, reason = null, attribution = row?.failure_attribution) {
-    if (!expected.has(batch)) expected.set(batch, { inputs: new Map(), checks: new Map(), failed, reason });
+  function include(batch, sid, row, verify, failed = false, reason = null, attribution = row?.failure_attribution, forbidden = null) {
+    if (!expected.has(batch)) expected.set(batch, { inputs: new Map(), checks: new Map(), failed, reason, forbidden: new Set() });
     const entry = expected.get(batch);
+    if (forbidden) for (const id of forbidden) entry.forbidden.add(id);
     const round = row ? run.slices[sid].rounds.indexOf(row) + 1 : undefined;
     const input = row ? `local_gate:${run.run_id}:${sid}:r${round}` : `wave_dispatch:${run.run_id}`;
     entry.inputs.set(input, identifier(row?.pinned_oid));
@@ -114,7 +188,9 @@ function auditJoins(run, nodes, merge) {
     if (probe) record(probe.verify, probe.tree_oid);
   }
   if (!(run.pending_landing != null && run.pending_f3_landing != null)) {
-    for (const pub of run.publications ?? (landing ? [landing] : [])) {
+    const pubs = (run.publications ?? (landing ? [landing] : [])).filter(Boolean);
+    for (const [pubIndex, pub] of pubs.entries()) {
+      const laterOids = pubs.slice(pubIndex).map(p => p?.landed_oid).filter(identifier);
       const failure = pub.first_failure, failed = failure?.slice_id ?? failure;
       const commits = (pub.commit_map ?? []).filter(c => identifier(c.landed_oid) &&
         (!pub.slice_heads || pub.slice_heads[c.slice_id] === c.landed_oid));
@@ -145,11 +221,11 @@ function auditJoins(run, nodes, merge) {
         if (!conflict && diagnostic?.verify?.ok !== false) continue;
         diagnosed.add(sid);
         const item = run.slices[sid];
-        const row = handoffRound(pub, sid, item);
+        const { row, forbidden } = auditHandoffCandidate(run.run_id, pub, laterOids, sid, diagnostic, item);
         if (row && settled.has(row)) continue;
         const identity = row ? item.rounds.indexOf(row) : `publication:${expected.size}`;
         include(`failure:${sid}:${identity}`, sid, row, diagnostic.verify ?? { ok: false, reason: diagnostic.code },
-          true, conflict ? diagnostic.code : null, row?.failure_attribution ?? diagnostic.failure_attribution);
+          true, conflict ? diagnostic.code : null, row?.failure_attribution ?? diagnostic.failure_attribution, forbidden);
       }
       const row = run.slices[failed]?.rounds.at(-1);
       if (failed && row && !settled.has(row) && !diagnosed.has(failed)) {
@@ -183,10 +259,15 @@ function auditJoins(run, nodes, merge) {
   }
   check(nodes.length === expected.size, 'JOIN_COUNT_MISMATCH');
   const remaining = [...nodes];
-  for (const { inputs, checks, failed, reason, sid, round, verify } of expected.values()) {
+  for (const { inputs, checks, failed, reason, sid, round, verify, forbidden } of expected.values()) {
+    for (const { node, edges } of remaining) {
+      if (failed && node.status === 'failed' && node.slice_id === sid) {
+        check(!edges.some(e => forbidden.has(e.from)), 'JOIN_CANDIDATE_MISMATCH');
+      }
+    }
     const index = remaining.findIndex(({ node, edges }) => node.status === (failed ? 'failed' : 'absorbed') &&
       edges.length === inputs.size && new Set(edges.map(e => e.from)).size === inputs.size &&
-      edges.every(e => inputs.has(e.from) && inputs.get(e.from) === e.artifact_id));
+      edges.every(e => !forbidden.has(e.from) && inputs.has(e.from) && inputs.get(e.from) === e.artifact_id));
     check(index >= 0, 'JOIN_CANDIDATE_MISMATCH');
     const [{ node, edges, alerts }] = remaining.splice(index, 1);
     if (reason) {

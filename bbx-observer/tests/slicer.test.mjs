@@ -523,29 +523,41 @@ test('AGY boundaries stay on the header and cannot authorize prose or summaries'
   assert.deepEqual(result.steps, []);
 });
 
-test('shared AGY summaries validate ticketed wait, timeout and the uniquely bound review', async t => {
+test('shared AGY summaries validate ticketed wait, real pending timeout, multi-batch wait and gate-failed review', async t => {
   const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
   const path = join(dir, '.gemini/antigravity/brain/tickets/.system_generated/logs/transcript.jsonl');
   const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
-  const planner = (step_index, tool) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: at(step_index),
-    content: 'private conversation', tool_calls: [{ name: 'call_mcp_tool', arguments: {
-      ServerName: '"bbx"', ToolName: JSON.stringify(tool) } }] });
+  const call = (id, tool) => ({ id, name: 'call_mcp_tool', arguments: {
+    ServerName: '"bbx"', ToolName: JSON.stringify(tool) } });
+  const planner = (step_index, ...tools) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: at(step_index),
+    content: 'private conversation', tool_calls: tools });
   const ticket = { instance_id: 'i', run_id: 'run', slice_id: 's', lease_id: 'l1', generation: 1 };
+  const ticket2 = { instance_id: 'i', run_id: 'run2', slice_id: 's2', lease_id: 'l2', generation: 1 };
   const wait = { ok: true, ...ticket, preflight_event_id: 'wait', timed_out: false };
-  const timeout = { ok: true, ...ticket, preflight_event_id: 'timeout', timed_out: true, pending: ['l1'] };
+  const timeout = { ok: true, preflight_event_id: 'timeout', timed_out: true, pending: ['l1', 'l2'] };
+  const gateFailed = { ok: false, instance_id: 'i', reason: 'REVIEW_GATE_FAILED', preflight_event_id: 'gate-fail' };
   const reviewed_sha = 'a'.repeat(40);
   const reviewed = { instance_id: 'i', session_id: 'reviewer', preflight_event_id: 'pf',
     reviewed_sha, round: 1, contract_version: 1, verdict: 'PASS', gate_only_refresh: false };
   save(path, jsonl([{ type: 'USER_INPUT', created_at: ts, content: 'prelude' },
-    planner(1, 'bbx_wait'), { type: 'GENERIC', content: JSON.stringify(wait) },
-    planner(2, 'bbx_review'), { type: 'GENERIC', content: JSON.stringify(reviewed) },
-    planner(3, 'bbx_wait'), { type: 'GENERIC', content: JSON.stringify(timeout) }]));
-  const facts = await ingestAgySteps('tickets', { repo, stepRepos: new Map([[1, repo], [2, repo], [3, repo], [4, '/other']]),
-    receipts: new Map([['wait', true], ['pf', true], ['timeout', true]]) }, caches);
+    planner(1, call('c1', 'bbx_wait')), { type: 'GENERIC', tool_call_id: 'c1', content: JSON.stringify(wait) },
+    planner(2, call('c2', 'bbx_review')), { type: 'GENERIC', tool_call_id: 'c2', content: JSON.stringify(reviewed) },
+    planner(3, call('c3', 'bbx_wait')), { type: 'GENERIC', tool_call_id: 'c3', content: JSON.stringify(timeout) },
+    planner(4, call('c4a', 'bbx_wait'), call('c4b', 'bbx_wait')),
+    { type: 'GENERIC', tool_call_id: 'c4a', content: JSON.stringify({ ...wait, preflight_event_id: 'wait-a' }) },
+    { type: 'GENERIC', tool_call_id: 'c4b', content: JSON.stringify({ ok: true, ...ticket2, preflight_event_id: 'wait-b', timed_out: false }) },
+    planner(5, call('c5', 'bbx_review')), { type: 'GENERIC', tool_call_id: 'c5', content: JSON.stringify(gateFailed) }]));
+  const receipts = new Map([['wait', true], ['pf', true], ['timeout', true],
+    ['wait-a', true], ['wait-b', true], ['gate-fail', true]]);
+  const stepRepos = new Map([[1, repo], [2, repo], [3, repo], [4, repo], [5, repo], [6, '/other']]);
+  const facts = await ingestAgySteps('tickets', { repo, stepRepos, receipts }, caches);
+  assert.deepEqual(await ingestAgySteps('tickets', { repo, stepRepos, receipts }, caches), facts);
   assert.equal(facts[1].payload.lease_id, 'l1');
   assert.equal(facts[2].payload.reviewed_sha, reviewed_sha);
-  assert.deepEqual(facts[3].payload.pending, ['l1']);
+  assert.deepEqual(facts[3].payload.pending, ['l1', 'l2']);
+  assert.equal(facts[3].payload.instance_id, undefined);
   assert.equal(facts[3].payload.timed_out, true);
+  assert.equal(facts[5].payload.reason, 'REVIEW_GATE_FAILED');
   function add(kind, payload, n) {
     facts.push({ kind, payload, repo, ts: at(n), source: 'fixture', fact_id: `receipt${facts.length}` });
   }
@@ -553,25 +565,149 @@ test('shared AGY summaries validate ticketed wait, timeout and the uniquely boun
     { round: 1, reviewed_sha, verdict: 'PASS', intent_aligned: true, started_at: at(1), ended_at: at(3) }] }, 0);
   add('occ_run', { run_id: 'run', instance_id: 'i', created_at: ts, slices: { s: {
     generation: 1, lease: { ...ticket, state: 'ABORTED' }, rounds: [] } } }, 0);
-  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'wait', lease_id: 'l1' }, 1);
-  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'timeout',
-    timed_out: true, pending: ['l1'] }, 3);
+  add('occ_run', { run_id: 'run2', instance_id: 'i', created_at: ts, slices: { s2: {
+    generation: 1, lease: { ...ticket2, state: 'ACTIVE' }, rounds: [] } } }, 0);
+  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'wait' }, 1);
+  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'timeout' }, 3);
+  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'wait-a' }, 4);
+  add('ledger_occ_op', { component: 'worktree_occ', action: 'wait', event_id: 'wait-b' }, 4);
+  add('ledger_occ_op', { component: 'bbx_cli', action: 'review_gate_failed', event_id: 'gate-fail',
+    instance_id: 'i', exit_code: 1 }, 5);
   add('ledger_turn', { provider: 'codex', action: 'turn_complete', event_id: 'reviewed', preflight_event_id: 'pf',
     policy_id: 'guard:rpc_roles.review', branch: 'ui', session_id: 'reviewer', turn_id: 't', turn_started: true,
     exit_code: 0, metrics: { input_tokens: 11, output_tokens: 4 } }, 2);
-  for (const index of [1, 2, 3]) add('ledger_agy_step', { event_id: `step${index}`, provider: 'agy',
-    action: 'agy_response', step_index: index, conv_id: 'tickets', step_ts: at(index) }, index);
+  for (const index of [1, 2, 3, 4, 5]) add('ledger_agy_step', { event_id: `step${index}`, provider: 'agy',
+    action: 'agy_response', step_index: index, conv_id: 'tickets', step_ts: at(index),
+    metrics: { input_tokens: 10 } }, index);
   const linked = correlateFacts({ repo, facts });
   const grant = linked.grants.agy.get('tickets');
-  assert.deepEqual(grant, { full: false, allowedSteps: new Set([1, 2, 3]) });
+  assert.deepEqual(grant, { full: false, allowedSteps: new Set([1, 2, 3, 4, 5]) });
+  assert.deepEqual(linked.steps.map(s => [s.step_index, s.trace_id]), [1, 2, 3, 4, 5].map(i => [i, 'tree:i']));
   const detail = await sliceAgyTrajectory('tickets', grant, caches);
-  assert.deepEqual(detail.steps.map(s => s.summary), ['bbx_wait', 'bbx_review', 'bbx_wait']);
+  assert.deepEqual(detail.steps.map(s => s.summary),
+    ['bbx_wait', 'bbx_review', 'bbx_wait', 'bbx_wait', 'bbx_wait', 'bbx_review']);
   assert.equal(JSON.stringify(detail).includes('private conversation'), false);
   const wrong = structuredClone(facts);
   wrong[1].payload.generation = 2;
   wrong[2].payload.reviewed_sha = 'b'.repeat(40);
   wrong[3].payload.pending = ['different'];
-  assert.deepEqual(correlateFacts({ repo, facts: wrong }).grants.agy.get('tickets').allowedSteps, new Set());
+  wrong[4].payload.bbx_calls[1].lease_id = 'missing';
+  wrong[5].payload.verdict = 'PASS';
+  const rejected = correlateFacts({ repo, facts: wrong });
+  assert.deepEqual(rejected.grants.agy.get('tickets').allowedSteps, new Set());
+  // Cross-tree pending tickets must split to unbound_stream rather than picking either tree.
+  const crossTree = structuredClone(facts);
+  crossTree.push({ kind: 'occ_instance', source: 'fixture', fact_id: 'inst-j', repo, ts,
+    payload: { instance_id: 'j', created_at: ts, target_ref: 'refs/heads/feat/other', reviews: [] } });
+  crossTree.push({ kind: 'occ_run', source: 'fixture', fact_id: 'run-j', repo, ts,
+    payload: { run_id: 'runj', instance_id: 'j', created_at: ts, slices: { sj: {
+      generation: 1, lease: { instance_id: 'j', run_id: 'runj', slice_id: 'sj', lease_id: 'lj', generation: 1, state: 'ACTIVE' },
+      rounds: [] } } } });
+  crossTree[3].payload.pending = ['l1', 'lj'];
+  const split = correlateFacts({ repo, facts: crossTree });
+  assert.equal(split.grants.agy.get('tickets').allowedSteps.has(3), false);
+  assert.equal(split.steps.find(s => s.step_index === 3).trace_id, 'unbound_stream');
+});
+
+test('forked Codex 0.179.0 subagent rollouts skip inherited pre-fork history and link SubAgentActivity', async t => {
+  const { dir, save, repo } = fixture(t), caches = createTraceCaches();
+  save(rollout(dir, 'root0179'), jsonl([
+    { ordinal: 0, timestamp: '2026-01-01T00:00:00.000Z', ...meta('root0179') },
+    { ordinal: 1, timestamp: '2026-01-01T00:00:01.000Z',
+      ...msg('task_started', 'parent-turn', { root_turn_id: 'parent-turn',
+        turn_attribution: { turn_id: 'parent-turn', parent_turn_id: null, root_turn_id: 'parent-turn' } }) },
+    { ordinal: 2, timestamp: '2026-01-01T00:00:02.000Z', ...msg('item_completed', 'parent-turn', {
+      item: { type: 'SubAgentActivity', id: 'call_spawn_1', kind: 'started',
+        agent_thread_id: 'child0179', agent_path: '/root/dag' } }) },
+    { ordinal: 3, timestamp: '2026-01-01T00:00:05.000Z', ...msg('item_completed', 'parent-turn', {
+      item: { type: 'SubAgentActivity', id: 'subagent-completed-child-turn', kind: 'completed',
+        agent_thread_id: 'child0179', agent_path: '/root/dag' } }) },
+    { ordinal: 4, timestamp: '2026-01-01T00:00:06.000Z', ...msg('task_complete', 'parent-turn') },
+  ]));
+  save(rollout(dir, 'child0179'), jsonl([
+    { ordinal: 0, timestamp: '2026-01-01T00:00:02.000Z', type: 'session_meta', payload: {
+      id: 'child0179', session_id: 'root0179', forked_from_id: 'root0179', parent_thread_id: 'root0179',
+      cwd: '/repo', cli_version: '0.179.0', subagent_history_start_ordinal: 4,
+      source: { subagent: { thread_spawn: { parent_thread_id: 'root0179', depth: 1, agent_path: '/root/dag' } } } } },
+    { ordinal: 1, timestamp: '2026-01-01T00:00:00.000Z', ...meta('root0179') },
+    { ordinal: 2, timestamp: '2026-01-01T00:00:01.000Z', ...msg('task_started', 'parent-turn', { root_turn_id: 'parent-turn' }) },
+    { ordinal: 3, timestamp: '2026-01-01T00:00:02.000Z', ...msg('turn_aborted', 'parent-turn', { reason: 'interrupted' }) },
+    { ordinal: 4, timestamp: '2026-01-01T00:00:02.100Z', ...msg('task_started', 'child-turn', {
+      root_turn_id: 'parent-turn',
+      turn_attribution: { turn_id: 'child-turn', parent_turn_id: 'parent-turn', root_turn_id: 'parent-turn' } }) },
+    { ordinal: 5, timestamp: '2026-01-01T00:00:03.000Z', type: 'token_usage_record', payload: {
+      thread_id: 'child0179', turn_id: 'child-turn', root_turn_id: 'parent-turn', response_id: 'resp_1',
+      usage: { input_tokens: 120, cached_input_tokens: 80, output_tokens: 15, reasoning_output_tokens: 6 } } },
+    { ordinal: 6, timestamp: '2026-01-01T00:00:04.600Z', ...msg('task_complete', 'child-turn', {
+      root_turn_id: 'parent-turn', last_agent_message: 'done' }) },
+  ]));
+  const cold = await indexCodexRollouts(caches);
+  const warm = await indexCodexRollouts(caches);
+  assert.deepEqual(warm, cold);
+  const parentSpan = cold.find(f => f.kind === 'codex_turn_span' && f.payload.session_id === 'root0179');
+  assert.deepEqual(parentSpan.payload.child_turns, [{
+    session_id: 'child0179', turn_id: 'child-turn',
+    input_tokens: 120, cached_input_tokens: 80, output_tokens: 15, reasoning_tokens: 6, duration_ms: 2500,
+  }]);
+  const childSpans = cold.filter(f => f.kind === 'codex_turn_span' && f.payload.session_id === 'child0179');
+  assert.deepEqual(childSpans.map(f => f.payload.turn_id), ['child-turn']);
+  const linked = correlateFacts({ repo, facts: cold, live_turns: [{ repo, session_id: 'root0179', turn_id: 'parent-turn' }] });
+  assert.deepEqual([...linked.grants.codex.get('child0179').allowedTurnIds], ['child-turn']);
+  const sliced = await sliceCodexTrajectory('child0179', null, linked.grants.codex.get('child0179'), caches);
+  assert.equal(sliced.unattributed_steps, 0);
+  assert.deepEqual(sliced.steps.map(s => [s.kind, s.turn_id]), [
+    ['task_started', 'child-turn'], ['token_usage_record', 'child-turn'], ['task_complete', 'child-turn'],
+  ]);
+});
+
+test('locked squad lead keeps lock billing after compound host commands and unverified BBX shell lines', async t => {
+  const { dir, save, repo, ts } = fixture(t), caches = createTraceCaches();
+  const at = n => new Date(Date.parse(ts) + n * 1000).toISOString();
+  const path = join(dir, '.gemini/antigravity/brain/lead/.system_generated/logs/transcript.jsonl');
+  const lockRow = { type: 'USER_INPUT', created_at: ts, content: `[SUBAGENT_LOCK role=squad_lead branch=feat/ui repo=${repo}]` };
+  const cmd = (step_index, line) => ({ type: 'PLANNER_RESPONSE', step_index, created_at: at(step_index),
+    content: 'lead note', tool_calls: [{ name: 'run_command', args: { CommandLine: line } }] });
+  const planStep = step_index => ({ type: 'PLANNER_RESPONSE', step_index, created_at: at(step_index),
+    content: 'lead follow-up', tool_calls: [] });
+  const baseFacts = (...indices) => [
+    { kind: 'occ_instance', source: 'occ', fact_id: 'inst', repo, ts, payload: {
+      instance_id: 'i', created_at: ts, target_ref: 'refs/heads/feat/ui', reviews: [] } },
+    ...indices.map(index => ({ kind: 'ledger_agy_step', source: 'ledger', fact_id: `s${index}`, repo, ts: at(index),
+      payload: { event_id: `e${index}`, provider: 'agy', action: 'agy_response', conv_id: 'lead',
+        step_index: index, step_ts: at(index), metrics: { input_tokens: 10 } } })),
+  ];
+  // 1. Ordinary compound host command allowed by security_guard (cd inside && cat ../local.txt)
+  save(path, jsonl([lockRow, cmd(1, 'cd inside && cat ../local.txt'), planStep(2)]));
+  const ordinary = await ingestAgySteps('lead', { repo, singleRepo: true,
+    stepRepos: new Map([[1, repo], [2, repo]]) }, caches);
+  assert.equal(ordinary[0].payload.single_repo, true);
+  assert.equal(ordinary[0].payload.boundary_steps, undefined);
+  const linkedOrdinary = correlateFacts({ repo, facts: [...ordinary, ...baseFacts(1, 2)] });
+  assert.equal(linkedOrdinary.grants.agy.get('lead').full, true);
+  assert.deepEqual(linkedOrdinary.steps.map(s => [s.step_index, s.trace_id, s.lead]), [
+    [1, 'tree:i', true], [2, 'tree:i', true],
+  ]);
+  // 2. Insufficient body auth (bbx status without literal repo) withholds prose, keeps lock for step 2
+  save(path, jsonl([lockRow, cmd(1, 'bbx status'), planStep(2)]));
+  const unverified = await ingestAgySteps('lead', { repo, singleRepo: true,
+    stepRepos: new Map([[1, repo], [2, repo]]) }, caches);
+  assert.equal(unverified[0].payload.single_repo, false);
+  assert.deepEqual(unverified[0].payload.boundary_steps, [1]);
+  assert.equal(unverified[0].payload.conflict_steps, undefined);
+  const linkedUnverified = correlateFacts({ repo, facts: [...unverified, ...baseFacts(1, 2)] });
+  assert.equal(linkedUnverified.grants.agy.get('lead').full, false);
+  assert.deepEqual(linkedUnverified.steps.map(s => [s.step_index, s.trace_id, s.lead]), [
+    [1, 'unbound_stream', false], [2, 'tree:i', true],
+  ]);
+  // 3. Proven cross-repo conflict revokes the lock from that step onward
+  save(path, jsonl([lockRow, cmd(1, 'bbx status /foreign'), planStep(2)]));
+  const conflicted = await ingestAgySteps('lead', { repo, singleRepo: true,
+    stepRepos: new Map([[1, repo], [2, repo]]) }, caches);
+  assert.deepEqual(conflicted[0].payload.conflict_steps, [1]);
+  const linkedConflict = correlateFacts({ repo, facts: [...conflicted, ...baseFacts(1, 2)] });
+  assert.deepEqual(linkedConflict.steps.map(s => [s.step_index, s.trace_id, s.lead]), [
+    [1, 'unbound_stream', false], [2, 'unbound_stream', false],
+  ]);
 });
 
 test('review detail validates both roots, pending links and verdict identity', async t => {

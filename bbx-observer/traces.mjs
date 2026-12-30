@@ -17,7 +17,8 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 // The reader owns these caches. A standalone query has no process-wide state.
 export function createTraceCaches() {
   return { rollouts: new ByteBudgetLru(ROLLOUT_INDEX_MAX_BYTES),
-    headers: new ByteBudgetLru(AGY_HEADER_CACHE_MAX_BYTES) };
+    headers: new ByteBudgetLru(AGY_HEADER_CACHE_MAX_BYTES),
+    transcripts: new ByteBudgetLru(ROLLOUT_INDEX_MAX_BYTES) };
 }
 
 function fact(kind, id, payload, ts, repo = null) {
@@ -83,10 +84,16 @@ function sessionMeta(row) {
   if (row?.type !== 'session_meta' || !detailId(p?.id)) return null;
   const spawn = p.source?.subagent?.thread_spawn;
   return { session_id: p.id, cwd: localPath(p.cwd) ?? null, created_at: stamp(p.timestamp ?? row.timestamp),
-    parent_thread_id: detailId(spawn?.parent_thread_id) ?? null, depth: count(spawn?.depth) ?? null,
-    agent_nickname: shortText(spawn?.agent_nickname) ?? null, agent_role: shortText(spawn?.agent_role) ?? null,
+    parent_thread_id: detailId(spawn?.parent_thread_id ?? (spawn ? p.parent_thread_id : null)) ?? null,
+    history_start_ordinal: count(p.subagent_history_start_ordinal) ?? null,
+    depth: count(spawn?.depth) ?? null,
+    agent_nickname: shortText(spawn?.agent_nickname ?? p.agent_nickname) ?? null,
+    agent_role: shortText(spawn?.agent_role ?? p.agent_role) ?? null,
     root_turn_id: detailId(spawn?.root_turn_id ?? p.root_turn_id) ?? null };
 }
+
+const preForkLine = (meta, row, ordinal) => ordinal > 1 && meta?.history_start_ordinal != null &&
+  count(row?.ordinal) != null && row.ordinal < meta.history_start_ordinal;
 
 function event(row) {
   if (!object(row?.payload)) return null;
@@ -100,9 +107,16 @@ function event(row) {
 function callEvidence(p) {
   const item = p.type === 'item_completed' ? p.item : p;
   if (!object(item)) return [];
+  if (item.type === 'SubAgentActivity') {
+    if (item.kind != null && !['started', 'interacted'].includes(item.kind)) return [];
+    const session_id = detailId(item.agent_thread_id);
+    return session_id ? [{ session_id, turn_id: detailId(item.receiver_turn_id ?? item.child_turn_id) ?? null,
+      call_id: detailId(item.call_id ?? item.id) ?? null, tool: item.type }] : [];
+  }
   const tool = item.tool ?? item.tool_name ?? item.type;
-  if (!['spawnAgent', 'sendInput', 'spawn_agent', 'send_input'].includes(tool)) return [];
-  const receivers = item.receiver_thread_ids ?? item.receiverThreadIds ?? [item.receiver_thread_id ?? item.child_thread_id];
+  if (!['spawnAgent', 'sendInput', 'followupTask', 'spawn_agent', 'send_input', 'followup_task'].includes(tool)) return [];
+  const receivers = item.receiver_thread_ids ?? item.receiverThreadIds ??
+    [item.receiver_thread_id ?? item.child_thread_id ?? item.agent_thread_id];
   return list(receivers).filter(detailId).map(session_id => ({ session_id,
     turn_id: detailId(item.receiver_turn_id ?? item.child_turn_id) ?? null,
     call_id: detailId(item.call_id ?? item.id) ?? null, tool }));
@@ -217,7 +231,7 @@ function rootReasoning(index, span) {
 function indexLine(index, { value: row, ordinal, error }) {
   if (error) index[error]++;
   if (ordinal === 1) index.meta = sessionMeta(row);
-  if (!index.meta) return;
+  if (!index.meta || preForkLine(index.meta, row, ordinal)) return;
   if (ordinal > 1 && row?.type === 'session_meta') {
     index.meta = null;
     return;
@@ -234,6 +248,7 @@ function indexLine(index, { value: row, ordinal, error }) {
     if (!id) return;
     const span = { session_id: index.meta.session_id, turn_id: id, start_ordinal: ordinal,
       end_ordinal: null, started_at: stamp(row.timestamp), ended_at: null,
+      parent_turn_id: detailId(p.turn_attribution?.parent_turn_id ?? p.parent_turn_id) ?? null,
       root_turn_id: detailId(p.root_turn_id) ?? index.meta.root_turn_id,
       call_id: detailId(p.call_id ?? p.parent_call_id) ?? null, ambiguous: false };
     index.spans.push(span);
@@ -318,9 +333,10 @@ function childLinks(files) {
       const span = parents.get(call.parent);
       if (!span || call.session_id !== index.meta.session_id || (call.implicit && !contains(span, call.ordinal))) continue;
       const matches = children.filter(child => {
+        if (child.parent_turn_id && child.parent_turn_id !== span.turn_id) return false;
         if (call.turn_id) return child.turn_id === call.turn_id && (!child.call_id || !call.call_id || child.call_id === call.call_id);
         if (child.call_id && call.call_id) return child.call_id === call.call_id;
-        return child.root_turn_id === span.turn_id;
+        return (child.parent_turn_id ?? child.root_turn_id) === span.turn_id;
       });
       if (matches.length !== 1) continue;
       const child = matches[0];
@@ -343,7 +359,7 @@ export async function indexCodexRollouts(caches = createTraceCaches()) {
   const links = childLinks(files), facts = [];
   for (const [id, file] of files) {
     if (!file) continue;
-    const { meta, oversized_line, invalid_json } = file.index;
+    const { meta: { history_start_ordinal, ...meta }, oversized_line, invalid_json } = file.index;
     facts.push(fact('codex_session_meta', id, { ...meta, oversized_line, invalid_json }, meta.created_at));
     for (const span of uniqueSpans(file.index).values()) {
       if (span) facts.push(fact('codex_turn_span', id + ':' + span.turn_id,
@@ -406,6 +422,7 @@ export async function sliceCodexTrajectory(session_id, turn_id, authGrant, cache
   let current = null, next = 0, unattributed_steps = 0;
   await cursor.scan(file.path, ({ value: row, ordinal }) => {
     if (ordinal === 1 && sessionMeta(row)?.session_id !== session_id) throw unavailable();
+    if (preForkLine(index.meta, row, ordinal)) return;
     if (index.spans[next]?.start_ordinal === ordinal) current = index.spans[next++];
     const p = event(row);
     if (!p) return;
@@ -512,37 +529,38 @@ function operand(input, keys, absent) {
 }
 
 const bbxServer = name => typeof name === 'string' && (name === 'bbx' || name.endsWith('_bbx'));
+const mentionsBbx = line => /(?:^|[^A-Za-z0-9_.-])bbx(?:$|[^A-Za-z0-9_.-])|bbx_runtime_bin/i.test(line);
 
-// Only a single literal argv can establish a CLI target. Never evaluate shell
-// syntax, expand paths, or infer the target from the command's working directory.
+// Only a single literal argv can establish a CLI target. Ordinary host commands
+// without a BBX token stay neutral; unparseable BBX shell lines withhold body auth.
 function cliTool(args) {
   const line = unquote(operand(args, ['CommandLine', 'commandLine', 'command_line', 'command']));
-  if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0a-\x1f\x7f\\$`;&|<>(){}*?!~#\[\]]/.test(line)) return null;
-  if (!/bbx/i.test(line)) return {};
-  if (Object.hasOwn(args, 'repo')) return null;
+  if (typeof line !== 'string' || !line.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(line)) return null;
+  if (!mentionsBbx(line)) return Object.hasOwn(args, 'repo') ? null : {};
+  if (Object.hasOwn(args, 'repo') || /[\n\\$`;&|<>(){}*?!~#\[\]]/.test(line)) return { unverified: true };
   const source = line.trim(), argv = [];
   const word = /[ \t]*(?:"([^"']*)"|'([^"']*)'|([^ \t"']+))(?=[ \t]|$)/y;
   while (word.lastIndex < source.length) {
     const match = word.exec(source);
-    if (!match) return null;
+    if (!match) return { unverified: true };
     argv.push(match[1] ?? match[2] ?? match[3]);
   }
   const [program, verb] = argv;
-  if (!/(?:^|\/)bbx$/.test(program) || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return null;
+  if (!/(?:^|\/)bbx$/.test(program) || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return { unverified: true };
   let next = 2;
   if (argv[next] === '--repo') next++;
   const repo = argv[next++]?.replace(/^--repo=/, '');
-  if (!localPath(repo) || resolve(repo) !== repo) return null;
-  if (verb === 'status' && next !== argv.length) return null;
+  if (!localPath(repo) || resolve(repo) !== repo) return { unverified: true };
+  if (verb === 'status' && next !== argv.length) return { unverified: true };
   const params = { repo };
   while (next < argv.length) {
     const option = argv[next++];
-    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option) || /^--repo(?:=|$)/.test(option)) return null;
+    if (!/^--[a-z][a-z0-9_-]*(?:=.*)?$/.test(option) || /^--repo(?:=|$)/.test(option)) return { unverified: true };
     const equal = option.indexOf('=');
     const value = equal >= 0 ? option.slice(equal + 1)
       : next < argv.length && !argv[next].startsWith('-') ? argv[next++] : null;
     if (option.split('=', 1)[0] === '--plan') {
-      if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) return null;
+      if (Object.hasOwn(params, 'plan') || !localPath(value) || resolve(value) !== value) return { unverified: true };
       params.plan = value;
     }
   }
@@ -554,6 +572,7 @@ function cliTool(args) {
 function tools(row) {
   if (row.tool_calls != null && !Array.isArray(row.tool_calls)) return null;
   const items = [], bbx = [];
+  let unverified = false;
   for (const call of list(row.tool_calls)) {
     const raw = unquote(call?.name);
     if (typeof raw !== 'string' || !raw.trim()) return null;
@@ -569,6 +588,7 @@ function tools(row) {
     if (cli) {
       const parsed = cliTool(args);
       if (!parsed) return null;
+      if (parsed.unverified) { unverified = true; continue; }
       if (!parsed.tool) continue;
       tool = parsed.tool;
       args = parsed.params;
@@ -594,7 +614,7 @@ function tools(row) {
     }
     items.push(item);
   }
-  return { items, bbx };
+  return unverified ? { unverified: true, items, bbx } : { items, bbx };
 }
 
 function receipt(row, tool) {
@@ -608,7 +628,7 @@ function receipt(row, tool) {
   // Ticket and review fields belong to their respective receipt types.
   if (tool === 'bbx_wait' || tool === 'bbx_review') {
     const wait = tool === 'bbx_wait';
-    for (const key of wait ? ['lease_id', 'slice_id'] : ['verdict']) {
+    for (const key of wait ? ['lease_id', 'slice_id'] : ['verdict', 'reason']) {
       if (data?.[key] == null) continue;
       if (!identifier(data[key])) return null;
       result[key] = data[key];
@@ -655,9 +675,92 @@ function receiptMatch(step, receipts, localIds) {
   if (step.preflight_event_id != null) return receipts.get(step.preflight_event_id);
   if (!step.repo || !localIds) return undefined;
   const ids = [[step.instance_id, localIds.instances], [step.run_id, localIds.runs],
-    [step.session_id, localIds.sessions]].filter(([id]) => id != null);
-  if (!ids.length) return undefined;
-  return ids.every(([id, known]) => known instanceof Set && known.has(id));
+    [step.session_id, localIds.sessions], [step.lease_id, localIds.leases]].filter(([id]) => id != null);
+  const pendingOk = Array.isArray(step.pending) && step.pending.length > 0
+    ? localIds.leases instanceof Set && step.pending.every(id => localIds.leases.has(id)) : null;
+  if (!ids.length && pendingOk === null) return undefined;
+  return (pendingOk ?? true) && ids.every(([id, known]) => known instanceof Set && known.has(id));
+}
+
+function newTranscriptIndex() {
+  return { valid: true, steps: new Map(), calls: new Map(), rejected: new Map(), previous: null, bytes: 256 };
+}
+
+function indexTranscriptLine(index, conv_id, { value: row, error }) {
+  if (error) index.valid = false;
+  if (row?.type === 'PLANNER_RESPONSE') {
+    index.previous = null;
+    const step_index = count(row.step_index);
+    if (step_index == null || index.steps.has(step_index) || index.rejected.has(step_index)) {
+      index.valid = false;
+      if (step_index != null) {
+        index.steps.delete(step_index);
+        index.rejected.set(step_index, { duplicate: true, bbxRepos: [] });
+      }
+      return;
+    }
+    const parsed = tools(row);
+    const bbxRepos = parsed ? parsed.bbx.filter(item => Object.hasOwn(item, 'repo')).map(item => item.repo) : [];
+    if (!parsed || parsed.unverified) {
+      index.rejected.set(step_index, { malformed: !parsed, unverified: Boolean(parsed?.unverified), bbxRepos });
+      return;
+    }
+    const { items, bbx } = parsed;
+    const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
+      ...tokens(row.token_usage ?? row), tools: items.map(item => ({ ...item })) };
+    if (bbx.length === 1) Object.assign(step, bbx[0]);
+    if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
+    index.steps.set(step_index, step);
+    index.bytes += Buffer.byteLength(JSON.stringify(step)) + 64;
+    for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
+      const binding = { step, item, bbxRepos };
+      if (item.call_id) {
+        const other = index.calls.get(item.call_id);
+        if (index.calls.has(item.call_id)) {
+          if (other?.step.bbx_calls) {
+            index.steps.delete(other.step.step_index);
+            index.rejected.set(other.step.step_index, { malformed: true, bbxRepos: other.bbxRepos });
+          }
+          if (step.bbx_calls) {
+            index.steps.delete(step_index);
+            index.rejected.set(step_index, { malformed: true, bbxRepos });
+          }
+          index.calls.set(item.call_id, null);
+        } else index.calls.set(item.call_id, binding);
+      } else if (step.bbx_calls) {
+        index.steps.delete(step_index);
+        index.rejected.set(step_index, { malformed: true, bbxRepos });
+      }
+      if (list(row.tool_calls).length === 1 && bbx.length === 1) index.previous = binding;
+    }
+    return;
+  }
+  if (row?.type === 'GENERIC') {
+    const binding = row.tool_call_id != null ? index.calls.get(row.tool_call_id) : index.previous;
+    if (binding?.item.tool_name && index.steps.has(binding.step.step_index)) {
+      const { step, item, bbxRepos } = binding;
+      const fields = receipt(row, item.tool_name);
+      if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
+        index.steps.delete(step.step_index);
+        index.rejected.set(step.step_index, { malformed: true, bbxRepos });
+      } else {
+        Object.assign(item, fields);
+        index.bytes += Buffer.byteLength(JSON.stringify(fields));
+      }
+    }
+  }
+  index.previous = null;
+}
+
+async function indexTranscript(conv_id, cache) {
+  const path = transcript(conv_id);
+  const previous = cache?.get(path);
+  cache?.delete(path);
+  const cursor = previous?.cursor ?? new JsonlTailCursor();
+  let index = previous?.index;
+  await cursor.scan(path, line => indexTranscriptLine(index, conv_id, line), () => { index = newTranscriptIndex(); });
+  cache?.set(path, { cursor, index, checkpoint: cursor.checkpoint }, index.bytes + Buffer.byteLength(path));
+  return index;
 }
 
 // The caller supplies independently established ledger ownership by physical step. Never
@@ -670,73 +773,57 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
   const locked = auth?.kind === 'locked' && auth.lock.repo === repo;
   const anchored = anchoredHint === true || [...stepRepos.values()].includes(repo) || [...receipts.values()].includes(true);
   if (!locked && !(auth?.kind === 'coordinator' && anchored)) throw invalid();
-  const steps = new Map(), calls = new Map(), boundaries = new Set();
-  let previous = null, complete = true;
-  function reject(index) {
+  const indexed = await indexTranscript(conv_id, caches.transcripts);
+  const boundaries = new Set(), conflicts = new Set();
+  let complete = indexed.valid;
+  function reject(index, conflict = false) {
     complete = false;
     boundaries.add(index);
-    steps.set(index, null);
+    if (conflict) conflicts.add(index);
   }
-  const cursor = new JsonlTailCursor();
-  await cursor.scan(transcript(conv_id), ({ value: row, error }) => {
-    if (error) complete = false;
-    if (row?.type === 'PLANNER_RESPONSE') {
-      previous = null;
-      const step_index = count(row.step_index);
-      if (step_index == null || steps.has(step_index)) {
-        complete = false;
-        if (step_index != null) steps.set(step_index, null);
-        return;
-      }
-      const owner = stepRepos.get(step_index) ?? (locked ? repo : null);
-      if (owner !== repo) complete = false;
-      const parsed = tools(row);
-      if (!parsed || parsed.bbx.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) {
-        reject(step_index);
-        return;
-      }
-      const { items, bbx } = parsed;
-      const step = { conv_id, step_index, created_at: stamp(row.created_at), model: shortText(row.model) ?? null,
-        ...tokens(row.token_usage ?? row), tools: items };
-      if (bbx.length === 1) Object.assign(step, bbx[0]);
-      if (bbx.length > 1) step.bbx_calls = bbx.map(item => ({ ...item }));
-      steps.set(step_index, step);
-      for (const item of step.bbx_calls ?? (bbx.length ? [step] : [])) {
-        const binding = { step, item };
-        if (item.call_id) {
-          const other = calls.get(item.call_id);
-          if (calls.has(item.call_id)) {
-            if (other?.step.bbx_calls) reject(other.step.step_index);
-            if (step.bbx_calls) reject(step_index);
-            calls.set(item.call_id, null);
-          } else calls.set(item.call_id, binding);
-        } else if (step.bbx_calls) reject(step_index);
-        if (list(row.tool_calls).length === 1 && bbx.length === 1) previous = binding;
-      }
-      return;
+  for (const [step_index, info] of indexed.rejected) {
+    if (info.duplicate) {
+      complete = false;
+      continue;
     }
-    if (row?.type === 'GENERIC') {
-      const binding = row.tool_call_id != null ? calls.get(row.tool_call_id) : previous;
-      if (binding?.item.tool_name) {
-        const { step, item } = binding;
-        const fields = receipt(row, item.tool_name);
-        if (!fields || Object.keys(fields).some(k => item[k] != null && item[k] !== fields[k])) {
-          reject(step.step_index);
-        } else Object.assign(item, fields);
-      }
-    }
-    previous = null;
-  });
+    const foreignCall = info.bbxRepos.some(target => !paths.has(target));
+    reject(step_index, foreignCall);
+  }
   const facts = [];
-  for (const step of steps.values()) {
-    if (!step) continue;
+  for (const rawStep of indexed.steps.values()) {
+    const step = { ...rawStep, tools: rawStep.tools.map(item => ({ ...item })),
+      ...(rawStep.bbx_calls ? { bbx_calls: rawStep.bbx_calls.map(item => ({ ...item })) } : {}),
+      ...(rawStep.pending ? { pending: [...rawStep.pending] } : {}) };
+    const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
+    if (owner !== repo) complete = false;
+    const bbxCalls = step.bbx_calls ?? (step.tool_name ? [step] : []);
+    if (bbxCalls.some(item => Object.hasOwn(item, 'repo') && !paths.has(item.repo))) {
+      reject(step.step_index, true);
+      continue;
+    }
     if (step.bbx_calls) {
-      const group = step.bbx_calls, first = group[0];
-      const sameTarget = (first.instance_id || first.run_id) && group.every(call =>
-        (call.repo ?? repo) === (first.repo ?? repo) && call.instance_id === first.instance_id &&
-        call.run_id === first.run_id && receiptMatch(call, receipts, localIds) === true);
+      const group = step.bbx_calls;
+      const targetOf = call => {
+        if (call.instance_id) return localIds?.traceByInstance?.get(call.instance_id) ?? `inst:${call.instance_id}`;
+        if (call.run_id && localIds?.traceByRun?.has(call.run_id)) return localIds.traceByRun.get(call.run_id);
+        if (call.lease_id && localIds?.traceByLease?.has(call.lease_id)) return localIds.traceByLease.get(call.lease_id);
+        if (call.pending?.length && localIds?.traceByLease) {
+          const trees = new Set(call.pending.map(id => localIds.traceByLease.get(id)));
+          if (trees.size === 1 && !trees.has(undefined)) return [...trees][0];
+        }
+        return null;
+      };
+      const matches = group.map(call => receiptMatch(call, receipts, localIds));
+      const foreignReceipt = matches.includes(false);
+      const explicitTargets = new Set(group.map(targetOf).filter(Boolean));
+      const hasCarrier = group.every(call => Boolean(call.instance_id || call.run_id || call.lease_id ||
+        call.pending?.length || call.preflight_event_id));
+      const sameRepo = group.every((call, i) => (call.repo ?? repo) === (group[0].repo ?? repo) && matches[i] === true);
       const ids = group.map(call => call.preflight_event_id).filter(Boolean);
-      if (!sameTarget || new Set(ids).size !== ids.length) { reject(step.step_index); continue; }
+      if (!hasCarrier || !sameRepo || explicitTargets.size > 1 || new Set(ids).size !== ids.length) {
+        reject(step.step_index, foreignReceipt);
+        continue;
+      }
       facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
       continue;
     }
@@ -745,15 +832,18 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, singleRepo = fa
     // A missing target needs an independently matched receipt for this exact call.
     const implicit = step.tools.some(item => item.server_name === 'bbx' && !item.repo);
     if (match === false || (implicit && !(step.tool_name && match === true))) complete = false;
-    const owner = stepRepos.get(step.step_index) ?? (locked ? repo : null);
+    if (match === false) reject(step.step_index, true);
     if (match === false || (owner !== repo && match !== true)) continue;
     facts.push(fact('agy_step_meta', conv_id + ':' + step.step_index, step, step.created_at, repo));
   }
-  const single_repo = singleRepo === true && complete && steps.size > 0 &&
+  const totalSteps = indexed.steps.size + [...indexed.rejected.values()].filter(info => !info.duplicate).length;
+  const single_repo = singleRepo === true && complete && totalSteps > 0 &&
     [...stepRepos.values()].every(owner => owner === repo);
   const boundary_steps = [...boundaries].sort((a, b) => a - b);
+  const conflict_steps = [...conflicts].sort((a, b) => a - b);
   return [fact('agy_header', conv_id, { ...auth, single_repo,
-    ...(boundary_steps.length ? { boundary_steps } : {}) }, header.ts, repo), ...facts];
+    ...(boundary_steps.length ? { boundary_steps } : {}),
+    ...(conflict_steps.length ? { conflict_steps } : {}) }, header.ts, repo), ...facts];
 }
 
 export async function sliceAgyTrajectory(conv_id, authGrant, caches = createTraceCaches()) {

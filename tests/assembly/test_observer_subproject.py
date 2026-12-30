@@ -1420,3 +1420,70 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             console.log(JSON.stringify(inputs));
         """
         self.assertEqual(self.node(script), [2])
+
+    def test_handoff_recast_restage_and_aborted_sync_recast_e2e(self):
+        repo = self.tmp / "repo"
+        self.init_repo(repo)
+        (repo / "writer.txt").write_text("old\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "writer.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@e.org",
+                        "-c", "commit.gpgsign=false", "commit", "-q", "-m", "seed"], check=True)
+        branch = "feat/handoff-recast"
+        common = (str(repo), "--branch", branch)
+        self._local_bbx(self.runtime, "branch", *common, "--goal", "Handoff recast", "--gate", "true", "--max-attempts", "4")
+        specs = [
+            {"slice_id": "writer", "intent": "Write writer", "scope": {"allowed": ["writer.txt"]}, "verify_cmd": "true"},
+            {"slice_id": "reader", "intent": "Read writer and write reader", "scope": {"allowed": ["reader.txt"]},
+             "context_refs": ["writer.txt"], "verify_cmd": "true"},
+            {"slice_id": "aborted", "intent": "Interrupt then recast", "scope": {"allowed": ["aborted.txt"]}, "verify_cmd": "true"},
+        ]
+        self.runtime.occ.batch_init(repo, branch=branch, goal="Handoff recast", run_id="handoff", slices=specs)
+
+        def edit_worker(request, *, request_id):
+            sid = json.loads(request.prompt)["slice_id"]
+            request.confirm_start(request.budget.attempt_id)
+            dest = f"{sid}.txt"
+            return complete(request, dest, contents={dest: f"{sid}\n"}, session_id=f"sess-{sid}")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=edit_worker):
+            for sid in ("writer", "reader"):
+                self._local_bbx(self.runtime, "run", str(repo), "handoff", sid, "--auto-stage", "--max-attempts", "2")
+        partial = self._local_bbx(self.runtime, "land-batch", str(repo), "handoff", "--handoff")
+        self.assertEqual(partial["conflicted_slices"], ["reader"])
+        self._local_bbx(self.runtime, "recast", str(repo), "handoff", "reader", "--reason", "pin drift")
+        with patch.object(self.runtime.runner, "run_turn", side_effect=edit_worker):
+            self._local_bbx(self.runtime, "run", str(repo), "handoff", "reader", "--rebase-target",
+                            "--auto-stage", "--max-attempts", "2")
+        # Between first and second handoff publication: r1 owns API_PIN_DRIFT; rebased r2 has null join_verify.
+        mid_snap, (r1_detail, r2_detail) = self.trace(repo, "slice:handoff/reader/1", "slice:handoff/reader/2")
+        self.assertEqual(r1_detail["join_verify"]["reason"], "API_PIN_DRIFT")
+        self.assertIsNone(r2_detail["join_verify"])
+        mid_graph, = (g for g in mid_snap["traces"] if any(n.get("run_id") == "handoff" for n in g["nodes"]))
+        failed_join, = (n for n in mid_graph["nodes"] if n["kind"] == "join_gate" and n["status"] == "failed")
+        self.assert_edge(mid_graph, "local_gate:handoff:reader:r1", failed_join["id"], "candidate")
+        self.assertFalse(any(e["from"] == "local_gate:handoff:reader:r2" and e["to"] == failed_join["id"]
+                             for e in mid_graph["edges"]))
+        self.verify_trace(repo, mid_snap, instances=1, runs=1, slice_rounds=3, started_attempts=3)
+
+        # Synchronous worker confirms start, gets interrupted, confirms stop via abort, then recasts.
+        def crash_after_start(request, *, request_id):
+            request.on_pool_binding(PoolBinding("pool", "sync-sess", "sync-turn", request.lease_id, request.generation))
+            request.confirm_start(request.budget.attempt_id)
+            raise KeyboardInterrupt("simulated sync interrupt")
+
+        with patch.object(self.runtime.runner, "run_turn", side_effect=crash_after_start):
+            with self.assertRaises(KeyboardInterrupt):
+                self.runtime.occ.run_slice(repo, "handoff", "aborted", max_attempts=2)
+        raw_run = json.loads((repo / ".git/bbx/runs/handoff.json").read_text(encoding="utf-8"))
+        aborted_lease = raw_run["slices"]["aborted"]["lease"]
+        self.assertEqual(aborted_lease["state"], "UNKNOWN")
+        proof = StopConfirmation(True, pool_instance_id="pool", thread_id="sync-sess", turn_id="sync-turn")
+        with patch.object(self.runtime.runner, "recorded_stop", return_value=proof):
+            self._local_bbx(self.runtime, "abort", *common, "--lease-id", aborted_lease["lease_id"])
+        self._local_bbx(self.runtime, "recast", str(repo), "handoff", "aborted", "--reason", "reset stopped sync worker")
+        after_recast, _ = self.trace(repo)
+        recast_graph, = (g for g in after_recast["traces"] if any(n.get("run_id") == "handoff" for n in g["nodes"]))
+        recast_nodes = {n["id"]: n for n in recast_graph["nodes"]}
+        self.assertEqual(recast_nodes["worker_infer:handoff:aborted:r1"]["status"], "cancelled")
+        self.assertEqual(recast_nodes["local_gate:handoff:aborted:r1"]["status"], "cancelled")
+        self.verify_trace(repo, after_recast, instances=1, runs=1, slice_rounds=4, started_attempts=4)

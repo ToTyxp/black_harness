@@ -44,8 +44,9 @@ function inference(parts, children, provider = 'codex') {
       const id = turnKey(child);
       if (seen.has(id)) continue;
       seen.add(id);
-      child_turns.push({ session_id: child.session_id, turn_id: child.turn_id,
-        ...totals([child], [...tokens, ...latency], counters) });
+      child_turns.push(clean({ session_id: child.session_id, turn_id: child.turn_id,
+        duration_ms: rate(child.duration_ms) ?? null,
+        ...totals([child], [...tokens, ...latency], counters) }));
     }
   }
   return { provider, ...sums, subturns, child_turns, model: shortText(last.model) ?? null,
@@ -127,15 +128,20 @@ function reviewNodes(g, row, children) {
   return result;
 }
 
-function roundOutcome(row, unknown, lease) {
-  if (lease?.state === 'ABORTED' && row.lease_id != null && row.generation != null &&
-      row.lease_id === lease.lease_id && row.generation === lease.generation &&
-      row.ended_at != null && row.turn == null) return 'cancelled';
+function roundOutcome(row, unknown, lease, superseded = false) {
+  if (row.turn == null && !unknown && (
+    ['SLICE_RECAST', 'SUPERSEDED_LEGACY_CANDIDATE'].includes(row.reason) ||
+    (row.ended_at != null && ((lease?.state === 'ABORTED' && row.lease_id != null &&
+      row.generation != null && row.lease_id === lease.lease_id && row.generation === lease.generation) ||
+      (row.state === 'started' && row.owner_pid == null && (!lease || lease.state === 'ABORTED')))) ||
+    (superseded && row.state === 'started' && row.ended_at == null && row.ok == null))) {
+    return 'cancelled';
+  }
   if (unknown) return 'unknown';
   if (row.turn?.exit_code === 130 && !row.pinned_oid) return 'cancelled';
   const verify = row.local_verify ?? row.verify;
   const settled = row.state === 'finished' || row.state === 'failed' || row.ended_at != null ||
-    (row.state == null && row.ok != null);
+    (row.state == null && row.ok != null) || superseded;
   if (row.fence_ok === false || verify?.ok === false || row.turn?.ok === false ||
       [row.reason, row.turn?.reason].some(v => v?.toUpperCase?.() === 'TURN_LOOP_BREAKER')) return 'failed';
   if (settled && row.ok === false && (row.worker_state ?? row.turn?.worker_state) === 'blocked') return 'blocked';
@@ -157,7 +163,7 @@ function materializeRounds(g, run, wave, owner, children) {
     const fields = { instance_id: run.instance_id, run_id: run.run_id, slice_id, round,
       started_at: at(row.started_at), ended_at: unknown ? null : at(row.ended_at),
       detail_key: `slice:${run.run_id}/${slice_id}/${round}` };
-    const status = roundOutcome(row, unknown, part.lease);
+    const status = roundOutcome(row, unknown, part.lease, part.superseded === true);
     const previous = gates.get(slice_id);
     let origin = previous ?? wave, label = previous ? 'rework_r1' : 'map_slice';
     if (part.infer) {
@@ -166,7 +172,8 @@ function materializeRounds(g, run, wave, owner, children) {
       metrics.tier_retries = part.tier_retries;
       const infer = g.add('worker_infer', 'worker_infer:' + suffix, { ...fields,
         session_id: identifier(last?.session_id), turn_id: identifier(last?.turn_id),
-        status: ['unknown', 'blocked', 'cancelled'].includes(status) ? status : row.turn ? 'finished' : 'in_flight',
+        status: ['unknown', 'blocked', 'cancelled'].includes(status) ? status :
+          row.turn ? 'finished' : status === 'pending' ? 'in_flight' : status,
         fact_ids: part.events.map(e => e.fact_id) }, metrics);
       g.edge(origin, infer, label);
       origin = infer;
@@ -224,11 +231,15 @@ function replayFailure(part) {
   return ticket;
 }
 
-function publicationFailure(pub, sid, item) {
+function publicationBases(pubs, index) {
+  return pubs.slice(index).map(p => p?.landed_oid).filter(identifier);
+}
+
+function publicationFailure(pub, sid, item, postBases = []) {
   const diagnostic = handoffDiagnostic(pub, sid);
   const first = pub.first_failure;
   if (diagnostic) {
-    const row = handoffRound(pub, sid, item);
+    const row = handoffRound(pub, sid, item, postBases);
     const verify = diagnostic.verify ?? { ok: false, reason: diagnostic.code,
       output_tail: typeof diagnostic.error === 'string' ? diagnostic.error : '' };
     return { failed: sid, handoff: true, attribution: diagnostic.failure_attribution ?? row?.failure_attribution,
@@ -245,13 +256,13 @@ function publicationFailure(pub, sid, item) {
 // detail projection after checking the repository and slice grant.
 export function joinVerification(run, sid, row, item) {
   if (!row) return null;
-  const pubs = run.publications ?? [run.landed ?? run.partial_landed];
+  const pubs = (run.publications ?? [run.landed ?? run.partial_landed]).filter(Boolean);
   const latest = row === item.rounds.at(-1) &&
     (!row.lease_id || !item.lease || row.lease_id === item.lease.lease_id) &&
     (row.generation == null || !item.lease || row.generation === item.lease.generation);
-  for (const pub of [...pubs].reverse()) {
-    if (!pub) continue;
-    const failure = publicationFailure(pub, sid, item);
+  for (let i = pubs.length - 1; i >= 0; i--) {
+    const pub = pubs[i];
+    const failure = publicationFailure(pub, sid, item, publicationBases(pubs, i));
     if (failure?.members[0].row === row && (latest || failure.handoff)) {
       return failure.members[0].verify;
     }
@@ -270,7 +281,8 @@ export function joinVerification(run, sid, row, item) {
 function publications(run) {
   const batches = [], failures = new Set(), absorbed = new Set();
   const landing = run.landed ?? run.partial_landed;
-  for (const pub of run.publications ?? (landing ? [landing] : [])) {
+  const pubs = (run.publications ?? (landing ? [landing] : [])).filter(Boolean);
+  for (const [pubIndex, pub] of pubs.entries()) {
     const heads = new Map(Object.entries(pub.slice_heads ?? {}));
     const commits = list(pub.commit_map).filter(c => identifier(c.landed_oid) &&
       (!pub.slice_heads || heads.get(c.slice_id) === c.landed_oid));
@@ -305,8 +317,9 @@ function publications(run) {
     batches.push(...groups.values());
     const failedSlices = new Set(Object.keys(pub.conflict_diagnostics ?? {}));
     if (failed) failedSlices.add(failed);
+    const postBases = publicationBases(pubs, pubIndex);
     for (const sid of failedSlices) {
-      const failure = publicationFailure(pub, sid, run.slices[sid]);
+      const failure = publicationFailure(pub, sid, run.slices[sid], postBases);
       if (!failure) continue;
       const { row } = failure.members[0];
       if (row && (failures.has(row) || absorbed.has(row))) continue;

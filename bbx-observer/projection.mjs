@@ -422,12 +422,17 @@ const factEnvelope = exact({
   ts: nullable(timestamp), payload: scalar(object),
 }, ['fact_id', 'source', 'kind', 'payload']);
 
+const verifiedFacts = new WeakSet();
+
 export function CanonicalFact(input) {
+  if (verifiedFacts.has(input)) return input;
   const fact = factEnvelope(input);
   requireIR(fact);
   const identity = factIdentity[fact.kind];
   requireIR(record(identity, Object.keys(identity))(fact.payload));
-  return immutable(fact);
+  const frozen = immutable(fact);
+  verifiedFacts.add(frozen);
+  return frozen;
 }
 
 const llmTotals = {
@@ -449,13 +454,32 @@ export function handoffDiagnostic(pub, sid) {
       ['API_PIN_DRIFT', 'BATCH_CONFLICT', 'EMPTY_DELTA'].includes(d.code))) return d;
 }
 
-export function handoffRound(pub, sid, itemOrRounds) {
+export function handoffRound(pub, sid, itemOrRounds, extraPostBases = []) {
   const diagnostic = handoffDiagnostic(pub, sid);
   const item = Array.isArray(itemOrRounds) ? { rounds: itemOrRounds } : itemOrRounds;
   if (!diagnostic || !Array.isArray(item?.rounds)) return;
   const source = diagnostic.source_oid ?? diagnostic.pinned_oid;
   const cutoff = Date.parse(pub.landed_at ?? pub.ended_at);
-  const candidates = item.rounds.filter(row => {
+  const postBases = new Set((Array.isArray(extraPostBases) ? extraPostBases : [])
+    .filter(oid => identifier(oid) && oid !== pub.current_tip));
+  if (identifier(pub.landed_oid) && pub.landed_oid !== pub.current_tip) postBases.add(pub.landed_oid);
+  const rebases = [...(Array.isArray(item.rebases) ? item.rebases : []),
+    item.pending_rebase, item.pending_f3_rebase].filter(Boolean);
+  const postGens = rebases.filter(r => postBases.has(r.target_tip) && positiveCount(r.generation))
+    .map(r => r.generation);
+  const minPostGen = postGens.length ? Math.min(...postGens) : Infinity;
+  let end = item.rounds.length;
+  for (let i = 0; i < item.rounds.length; i++) {
+    const row = item.rounds[i];
+    if ((Number.isFinite(cutoff) && Date.parse(row?.started_at ?? row?.ended_at) > cutoff) ||
+        postBases.has(row?.base_sha) || postBases.has(row?.expected_head_sha) ||
+        (positiveCount(row?.generation) && row.generation >= minPostGen)) {
+      end = i;
+      break;
+    }
+  }
+  const preRounds = item.rounds.slice(0, end);
+  const candidates = preRounds.filter(row => {
     if (!identifier(row?.pinned_oid) || row.ok === false || row.fence_ok === false ||
         (row.local_verify ?? row.verify)?.ok === false || (source != null && source !== row.pinned_oid)) return false;
     if (diagnostic.lease_id != null && diagnostic.lease_id !== row.lease_id) return false;
@@ -463,11 +487,45 @@ export function handoffRound(pub, sid, itemOrRounds) {
     if (diagnostic.round_id != null && diagnostic.round_id !== row.round_id) return false;
     return !(Date.parse(row.ended_at ?? row.started_at) > cutoff);
   });
+  if (!candidates.length) return;
+  if ((source != null || diagnostic.round_id != null) && candidates.length === 1) return candidates[0];
+  const stagedMatches = new Set();
+  const currentInPre = item.staged_round_id != null && preRounds.some(r => r?.round_id === item.staged_round_id);
   if (item.staged_round_id != null && identifier(item.staged_oid)) {
-    const staged = candidates.filter(row => row.round_id === item.staged_round_id && row.pinned_oid === item.staged_oid);
-    if (staged.length === 1) return staged[0];
-    if (source == null && !Number.isFinite(cutoff)) return;
+    for (const row of candidates) {
+      if (row.round_id === item.staged_round_id && row.pinned_oid === item.staged_oid) stagedMatches.add(row);
+    }
+    if (currentInPre && !stagedMatches.size && source == null && !Number.isFinite(cutoff)) return;
   }
+  const recasts = [...(Array.isArray(item.recasts) ? item.recasts : []), item.pending_recast].filter(Boolean);
+  for (const entry of recasts) {
+    if (!identifier(entry?.old_staged_oid)) continue;
+    for (const row of candidates) {
+      if (row.pinned_oid !== entry.old_staged_oid) continue;
+      if (entry.old_staged_round_id != null && row.round_id !== entry.old_staged_round_id) continue;
+      stagedMatches.add(row);
+    }
+  }
+  for (const entry of rebases) {
+    if (!identifier(entry?.old_staged_oid)) continue;
+    for (const row of candidates) {
+      if (row.pinned_oid !== entry.old_staged_oid) continue;
+      if (identifier(entry.old_base_sha) && identifier(row.base_sha) && row.base_sha !== entry.old_base_sha) continue;
+      if (positiveCount(entry.generation) && positiveCount(row.generation) && row.generation >= entry.generation) continue;
+      stagedMatches.add(row);
+    }
+  }
+  if (identifier(pub.landed_oid)) {
+    const direct = rebases.filter(r => r.target_tip === pub.landed_oid && identifier(r.old_staged_oid));
+    if (direct.length === 1) {
+      const exact = [...stagedMatches].filter(row => row.pinned_oid === direct[0].old_staged_oid &&
+        (!identifier(direct[0].old_base_sha) || !identifier(row.base_sha) || row.base_sha === direct[0].old_base_sha) &&
+        (!positiveCount(direct[0].generation) || !positiveCount(row.generation) || row.generation < direct[0].generation));
+      if (exact.length === 1) return exact[0];
+    }
+  }
+  if (stagedMatches.size === 1) return [...stagedMatches][0];
+  if (stagedMatches.size > 1 && source == null && !Number.isFinite(cutoff)) return;
   if (candidates.length === 1) return candidates[0];
   if (Number.isFinite(cutoff) && candidates.every(row => Number.isFinite(Date.parse(row.ended_at)))) {
     const latest = Math.max(...candidates.map(row => Date.parse(row.ended_at)));
