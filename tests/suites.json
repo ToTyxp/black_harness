@@ -7,114 +7,176 @@
   "suites": {
     "security-guard": {
       "domain": "security-guard",
-      "summary": "安全守卫、宿主认证、分支锁、委派、沙箱与 RPC 审批",
+      "summary": "凭据红线、宿主认证、分支锁、委派、沙箱与 RPC 审批单盒契约",
       "patterns": [
-        "tests/contracts/test_s*.py",
-        "tests/contracts/test_codex_guard*.py",
-        "tests/contracts/test_relay*.py"
+        "tests/contracts/test_security_guard*.py",
+        "tests/contracts/test_codex_guard.py",
+        "tests/contracts/test_relay_guard.py"
       ]
     },
-    "conductor": {
+    "conductor-and-observer": {
       "domain": "security-guard",
-      "summary": "编排规则、宿主确认与观测边界",
-      "patterns": ["tests/contracts/test_co[!d]*.py"]
+      "summary": "编排规则、AGY 计量与中继控制契约",
+      "patterns": [
+        "tests/contracts/test_conductor_and_observer.py",
+        "tests/contracts/test_agy_meter.py",
+        "tests/contracts/test_agy_relay.py"
+      ]
     },
     "codex-runner": {
-      "domain": "execution-occ",
-      "summary": "Codex 协议、回合、热池准入、路由与生命周期",
+      "domain": "codex-runner",
+      "summary": "Codex 协议、模型策略、热池准入、回合、流复用与生命周期契约",
       "patterns": [
         "tests/contracts/test_codex_runner*.py",
-        "tests/contracts/test_codex_[!gr]*.py"
+        "tests/contracts/test_codex_protocol_schema.py",
+        "tests/contracts/test_model_policy.py"
       ]
     },
     "lease-kernel": {
       "domain": "execution-occ",
-      "summary": "租约准入、互斥、授权与中断恢复",
-      "patterns": ["tests/contracts/test_l*.py"]
-    },
-    "worktree-occ": {
-      "domain": "execution-occ",
-      "summary": "工作树、候选合成、计划树、分支审查、合流与回收",
+      "summary": "租约准入、互斥、授权、宿主看门与中断恢复契约",
       "patterns": [
-        "tests/contracts/test_o*.py",
-        "tests/contracts/test_occ_rebase_recast*.py",
-        "tests/contracts/test_occ_gc*.py",
-        "tests/contracts/test_occ_branch_reviews*.py",
+        "tests/contracts/test_lease_kernel*.py",
+        "tests/contracts/test_occ_leases.py",
+        "tests/contracts/test_job_host.py"
+      ]
+    },
+    "occ-core": {
+      "domain": "execution-occ",
+      "summary": "工作树、快照、上下文、候选合成、变基重铸、验测与恢复契约",
+      "patterns": [
+        "tests/contracts/test_worktree_occ.py",
+        "tests/contracts/test_worktree_control_contracts.py",
+        "tests/contracts/test_occ_branch_binding.py",
+        "tests/contracts/test_occ_branch_snapshot.py",
+        "tests/contracts/test_occ_budget.py",
+        "tests/contracts/test_occ_candidates.py",
         "tests/contracts/test_occ_context*.py",
-        "tests/contracts/test_w*.py"
+        "tests/contracts/test_occ_coordinator.py",
+        "tests/contracts/test_occ_f3_workflow.py",
+        "tests/contracts/test_occ_handoff.py",
+        "tests/contracts/test_occ_journals.py",
+        "tests/contracts/test_occ_parallel_rounds.py",
+        "tests/contracts/test_occ_rebase_recast*.py",
+        "tests/contracts/test_occ_recovery.py",
+        "tests/contracts/test_occ_reverify.py",
+        "tests/contracts/test_occ_rounds.py",
+        "tests/contracts/test_occ_stage_recovery.py",
+        "tests/contracts/test_occ_verifier.py",
+        "tests/contracts/test_occ_verify.py",
+        "tests/contracts/test_batch_edits.py"
+      ]
+    },
+    "occ-gc": {
+      "domain": "execution-occ",
+      "summary": "OCC 四桶引用、干跑零造锁、活跃委派保护与冷归档回收契约",
+      "patterns": [
+        "tests/contracts/test_occ_gc*.py"
+      ]
+    },
+    "occ-plan-tree": {
+      "domain": "review-delivery",
+      "summary": "计划树、委派生命周期、分支合流与清理契约",
+      "patterns": [
+        "tests/contracts/test_occ_plan_tree*.py",
+        "tests/contracts/test_occ_delivery_merge.py",
+        "tests/contracts/test_occ_merge_cleanup.py"
       ]
     },
     "review-engine": {
       "domain": "review-delivery",
-      "summary": "审查预检、信封、模式选择与报告裁决",
+      "summary": "审查预检、模式选择、归档与刷新契约",
       "patterns": [
         "tests/contracts/test_review_engine*.py",
-        "tests/contracts/test_rev*.py"
+        "tests/contracts/test_occ_branch_reviews*.py"
       ]
     },
-    "cli-mcp": {
+    "cli-and-protocol": {
       "domain": "runtime-surface",
-      "summary": "命令语法、MCP 桥接、回执与接口投影",
+      "summary": "命令语法、MCP 桥接、回执、事实账本、端口、语汇与原语契约",
       "patterns": [
-        "tests/contracts/test_b*.py",
         "tests/contracts/test_cli_contract*.py",
-        "tests/contracts/test_cli*.py",
-        "tests/contracts/test_re[!lv]*.py"
+        "tests/contracts/test_cli_mcp.py",
+        "tests/contracts/test_mcp_schemas.py",
+        "tests/contracts/test_receipt_contract.py",
+        "tests/contracts/test_fact_ledger*.py",
+        "tests/contracts/test_port_conformance.py",
+        "tests/contracts/test_vocab_protocol.py",
+        "tests/contracts/test_primitives*.py",
+        "tests/contracts/test_path_rules.py",
+        "tests/contracts/test_runtime_env.py"
       ]
     },
-    "fact-ledger": {
+    "repo-fences": {
       "domain": "runtime-surface",
-      "summary": "事实账本、事件追加与观测数据",
-      "patterns": ["tests/contracts/test_f*.py"]
-    },
-    "cleanroom-fences": {
-      "domain": "runtime-surface",
-      "summary": "隔离规则、静态围栏与架构文档",
+      "summary": "洁净室静态围栏、架构文档、并行测试运行器与套件索引自测",
       "patterns": [
         "tests/contracts/test_cleanroom_fences*.py",
-        "tests/contracts/test_cl[!i]*.py",
-        "tests/contracts/test_architecture*.py"
-      ]
-    },
-    "test-runner": {
-      "domain": "runtime-surface",
-      "summary": "测试调度、套件索引与执行门禁",
-      "patterns": [
-        "tests/contracts/test_test_*.py",
-        "tests/contracts/test_t*.py"
-      ]
-    },
-    "shared-contracts": {
-      "domain": "runtime-surface",
-      "summary": "公共端口、原语、策略、宿主环境及语汇协议",
-      "patterns": [
-        "tests/contracts/test_[!abcflorstw]*.py",
-        "tests/contracts/test_a[!r]*.py",
-        "tests/contracts/test_r[!e]*.py"
+        "tests/contracts/test_architecture_docs.py",
+        "tests/contracts/test_test_*.py"
       ]
     },
     "dirty-rollback": {
       "domain": "execution-occ",
       "summary": "M2 与 HEAD 双向脏态回滚、切流与前滚对账验收",
-      "patterns": ["tests/assembly/test_assembly_dirty_rollback*.py"]
-    },
-    "assembly-release": {
-      "domain": "runtime-surface",
-      "summary": "总装快照、发布、切流与运行时冒烟",
-      "patterns": ["tests/assembly/test_assembly_[!d]*.py"]
-    },
-    "assembly-integration": {
-      "domain": "runtime-surface",
-      "summary": "AGY 计量钩子、跨盒交接完整性、观测子项目与集成场景",
       "patterns": [
+        "tests/assembly/test_assembly_dirty_rollback*.py"
+      ]
+    },
+    "assembly-release-smoke": {
+      "domain": "runtime-surface",
+      "summary": "发布快照构建、切流、运行时端口与端到端冒烟总装验收",
+      "patterns": [
+        "tests/assembly/test_assembly_release*.py",
+        "tests/assembly/test_assembly_publish_from_git.py",
+        "tests/assembly/test_v10_assembly_smoke.py",
+        "tests/assembly/test_runtime_ports.py"
+      ]
+    },
+    "assembly-mcp-and-hooks": {
+      "domain": "runtime-surface",
+      "summary": "MCP 桥接、宿主钩子、Codex 确认安装与跨语言观测子项目总装验收",
+      "patterns": [
+        "tests/assembly/test_bbx_mcp.py",
+        "tests/assembly/test_assembly_mcp_snapshot.py",
+        "tests/assembly/test_assembly_hooks_and_observer.py",
+        "tests/assembly/test_assembly_observer_ledger.py",
+        "tests/assembly/test_observer_subproject.py",
         "tests/assembly/test_agy_meter_hooks.py",
-        "tests/assembly/test_[!a]*.py"
+        "tests/assembly/test_codex_confirmation.py",
+        "tests/assembly/test_codex_hook.py",
+        "tests/assembly/test_codex_mode_install.py"
+      ]
+    },
+    "assembly-occ-delivery": {
+      "domain": "execution-occ",
+      "summary": "分支交付、租约宿主、异步派工、委派、审查刷新与交接完整性总装验收",
+      "patterns": [
+        "tests/assembly/test_assembly_batch_smoke.py",
+        "tests/assembly/test_assembly_blocked_recovery.py",
+        "tests/assembly/test_assembly_branch_delivery.py",
+        "tests/assembly/test_assembly_branch_protection.py",
+        "tests/assembly/test_assembly_branch_review.py",
+        "tests/assembly/test_assembly_handoff.py",
+        "tests/assembly/test_handoff_integrity_scenarios.py",
+        "tests/assembly/test_lead.py",
+        "tests/assembly/test_lease_host.py",
+        "tests/assembly/test_occ_review_refresh.py",
+        "tests/assembly/test_phase2_deputy_scenarios.py",
+        "tests/assembly/test_runner_occ.py",
+        "tests/assembly/test_wave1a_budget_ledger_scenarios.py",
+        "tests/assembly/test_wave1a_occ_scenarios.py",
+        "tests/assembly/test_wave1b_async_scenarios.py",
+        "tests/assembly/test_wave1c_guard_scenarios.py",
+        "tests/assembly/test_wave_a_plan_tree_review2.py"
       ]
     },
     "observer-node": {
       "domain": "runtime-surface",
       "summary": "顶层 bbx-observer Node.js 只读读取器、时间轴与服务测试",
-      "patterns": ["bbx-observer/tests/*.test.mjs"]
+      "patterns": [
+        "bbx-observer/tests/*.test.mjs"
+      ]
     }
   }
 }
