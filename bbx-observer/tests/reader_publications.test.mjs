@@ -485,4 +485,3 @@ test('long AGY details keep head and tail steps with elision marker, report goal
     .find(n => n.id === 'local_gate:dyn-inherit:s:r3');
   assert.equal(rebasedGate.det_metrics.dynamic_read_pins_count, Object.keys(rebasedSlice.dynamic_read_pins).length);
 });
-

@@ -133,4 +133,3 @@ export function mockEndpoint(t, dir) {
   });
   return endpoint;
 }
-

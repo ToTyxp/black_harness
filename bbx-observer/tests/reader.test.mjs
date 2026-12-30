@@ -537,4 +537,3 @@ test('AGY direct lock binds only the target branch and requires steps for body a
   assert.deepEqual((await readDetail(repo, 'agy:direct')).steps, []);
   await assert.rejects(readDetail(repo, 'agy:foreign'), /INVALID_DETAIL/);
 });
-

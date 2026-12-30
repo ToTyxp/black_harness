@@ -570,4 +570,3 @@ test('confirmed-stopped synchronous worker remains cancelled across start, inter
     rounds: [recastRow, { round_id: 'r2', generation: 2, dispatch_kind: 'edits', ok: true, state: 'finished' }] },
   'cancelled', [], false);
 });
-

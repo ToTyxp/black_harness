@@ -492,4 +492,3 @@ test('host denials aggregate distinct events across traces without granting tran
     assert.deepEqual(alerts(all).map(a => [a.code, a.node_id]), [['SECURITY_DENY', 'event:e']]);
   }
 });
-

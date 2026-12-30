@@ -514,4 +514,3 @@ test('repo named bbx preserves squad lead and single-repo prose across git -C an
   assert.doesNotMatch(JSON.stringify(mixedDetail),
     /MULTI_WS_USER_PROMPT_WITH_B_CONTEXT|MIXED_STEP1_BRANCH_PROSE|MIXED_STEP2_FOREIGN_READ_PROSE|REPO_B_SECRET_KEY|hunter2|SUMMARIZED_HUNTER2/);
 });
-

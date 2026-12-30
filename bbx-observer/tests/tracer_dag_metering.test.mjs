@@ -568,4 +568,3 @@ test('ordinary plan sub-branches join trunk tree before and after bbx_merge_bran
   assert.equal(ambigLinked.instances.get('inst-left').parent_instance_id, undefined);
   assert.equal(ambigLinked.instances.get('inst-left').trace_id, 'tree:inst-left');
 });
-

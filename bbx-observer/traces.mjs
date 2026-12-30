@@ -954,7 +954,7 @@ const fileTestFlags = new Set(['-e', '-f', '-d', '-r', '-w', '-x', '-s', '-L', '
 const fileCompareFlags = new Set(['-nt', '-ot', '-ef']);
 const writeOnlyCommands = new Set(['rm', 'mkdir', 'rmdir', 'touch', 'chmod', 'tee']);
 const copyMoveCommands = new Set(['cp', 'mv', 'ln', 'install']);
-const buildRunnerCommands = new Set(['make', 'npm', 'npx', 'pnpm', 'yarn', 'cargo']);
+const buildRunnerCommands = new Set(['make', 'gmake', 'npm', 'npx', 'pnpm', 'yarn', 'cargo']);
 const validDelegateActions = new Set(['open', 'shrink', 'escalate', 'takeover', 'abort']);
 
 function decodeShellWord(raw, { delimiter = false } = {}) {
@@ -978,12 +978,13 @@ function decodeShellWord(raw, { delimiter = false } = {}) {
       value += piece;
     }
   }
-  if (delimiter) return { value, literal: true, hasGlob: false, globDir: null };
+  if (delimiter) return { value, literal: true, hasGlob: false, globDir: null, multiLevelGlob: false };
   if (raw.startsWith('~') && raw !== '~' && !raw.startsWith('~/')) literal = false;
   if (raw.startsWith('=')) literal = false;
-  let globDir = null;
+  let globDir = null, multiLevelGlob = false;
   if (hasGlob) {
     const suffix = value.slice(firstGlobIndex);
+    multiLevelGlob = suffix.includes('/');
     if (/(?:^|\/)\.\.(?:\/|$)/.test(suffix) || value.includes('{')) literal = false;
     else {
       const prefix = value.slice(0, firstGlobIndex);
@@ -991,7 +992,7 @@ function decodeShellWord(raw, { delimiter = false } = {}) {
       globDir = slash < 0 ? '.' : (slash === 0 ? '/' : prefix.slice(0, slash));
     }
   }
-  return { value, literal, hasGlob, globDir };
+  return { value, literal, hasGlob, globDir, multiLevelGlob };
 }
 
 function splitShellCommands(source) {
@@ -1135,8 +1136,16 @@ function inspectShellSegments(line) {
       }
       if (wordInfo.hasGlob) {
         if (wordInfo.globDir) {
-          if (recursive || val.includes('**')) seg.recursiveReadOps.push(wordInfo.globDir);
-          else seg.globDirs.push(wordInfo.globDir);
+          const isDeepGlob = Boolean(recursive || wordInfo.multiLevelGlob || val.includes('**'));
+          if (write) {
+            seg.writeOps.push(wordInfo.globDir);
+            if (isDeepGlob) (seg.recursiveWriteOps ??= []).push(wordInfo.globDir);
+            else (seg.writeGlobDirs ??= []).push(wordInfo.globDir);
+          } else if (isDeepGlob) {
+            seg.recursiveReadOps.push(wordInfo.globDir);
+          } else {
+            seg.globDirs.push(wordInfo.globDir);
+          }
         } else unverified = true;
         return;
       }
@@ -2031,43 +2040,98 @@ function inspectShellSegments(line) {
       continue;
     }
     if (buildRunnerCommands.has(execBase)) {
-      seg.needsCwd = true;
+      seg.isBuild = true;
+      seg.buildTool = execBase;
+      seg.buildDirs = [];
+      seg.buildVarPaths = [];
       if (execBase === 'npx') unverified = true;
+      const buildDirFlags = new Set(['-C', '--directory', '--prefix', '--cwd', '--dir']);
+      const buildWriteFlags = new Set(['--manifest-path', '--target-dir', '--out-dir', '--cache', '--store-dir', '--modules-folder', '-w', '--workspace']);
+      const buildReadFlags = new Set(['-f', '--file', '--makefile', '-I', '--include-dir', '-o', '--old-file', '--assume-old', '-W', '--what-if', '--new-file', '--assume-new']);
+      let afterDashDash = false;
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
-        if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
+        if (!arg.literal) {
+          unverified = true;
+          collectEmbeddedPaths(arg.value, seg.readOps);
+          if (!afterDashDash) seg.buildDirs.push({ unverified: true });
+          continue;
+        }
         const v = arg.value;
-        if (['-C', '--directory', '--prefix', '--cwd'].includes(v)) {
-          const next = args[++m];
-          if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
-          else seg.writeOps.push(next.value);
-          continue;
+        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
+        if (!afterDashDash) {
+          if (['npm', 'pnpm', 'yarn'].includes(execBase) &&
+              (v === '-g' || v === '--global' || v === '--location=global')) {
+            unverified = true;
+            continue;
+          }
+          if (v === '--userconfig' || v === '--globalconfig' ||
+              v.startsWith('--userconfig=') || v.startsWith('--globalconfig=')) {
+            unverified = true;
+            continue;
+          }
+          if (buildDirFlags.has(v)) {
+            const next = args[++m];
+            if (!next || !next.literal || next.hasGlob || !next.value) {
+              unverified = true;
+              if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
+              seg.buildDirs.push({ unverified: true });
+            } else {
+              seg.buildDirs.push({ path: next.value });
+            }
+            continue;
+          }
+          if (v.startsWith('-C') && v.length > 2 && !v.startsWith('--')) {
+            if (arg.hasGlob) {
+              unverified = true;
+              seg.buildDirs.push({ unverified: true });
+            } else {
+              seg.buildDirs.push({ path: v.slice(2) });
+            }
+            continue;
+          }
+          if (buildWriteFlags.has(v) || buildReadFlags.has(v)) {
+            const isWriteOpt = buildWriteFlags.has(v);
+            const next = args[++m];
+            if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
+            else addOperand(next, isWriteOpt);
+            continue;
+          }
+          if ((v.startsWith('-f') || v.startsWith('-I') || v.startsWith('-o') || v.startsWith('-W')) &&
+              v.length > 2 && !v.startsWith('--')) {
+            if (arg.hasGlob) unverified = true;
+            else addOperand({ ...arg, value: v.slice(2) }, false);
+            continue;
+          }
+          if (v.startsWith('-')) {
+            const eq = v.indexOf('=');
+            if (eq > 0) {
+              const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
+              if (buildDirFlags.has(flagKey)) {
+                if (arg.hasGlob || !rhs) {
+                  unverified = true;
+                  seg.buildDirs.push({ unverified: true });
+                } else {
+                  seg.buildDirs.push({ path: rhs });
+                }
+              } else if (buildWriteFlags.has(flagKey) || buildReadFlags.has(flagKey)) {
+                if (arg.hasGlob || !rhs) unverified = true;
+                else addOperand({ ...arg, value: rhs }, buildWriteFlags.has(flagKey));
+              } else if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
+                addOperand({ ...arg, value: rhs }, false);
+              }
+            }
+            continue;
+          }
         }
-        if (['-f', '--file', '--makefile', '--manifest-path', '-I', '--include-dir'].includes(v)) {
-          const next = args[++m];
-          if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
-          else addOperand(next, false);
-          continue;
-        }
-        if (v.startsWith('-C') && v.length > 2) {
-          if (arg.hasGlob) unverified = true;
-          else seg.writeOps.push(v.slice(2));
-          continue;
-        }
-        if ((v.startsWith('-f') || v.startsWith('-I')) && v.length > 2) {
-          addOperand({ ...arg, value: v.slice(2) }, false);
-          continue;
-        }
-        if (v.startsWith('-')) {
-          const eq = v.indexOf('=');
-          if (eq > 0 && isPathLikeArg(v.slice(eq + 1))) {
-            const flagKey = v.slice(0, eq);
-            const targetBucket = ['--directory', '--prefix', '--cwd'].includes(flagKey);
-            addOperand({ ...arg, value: v.slice(eq + 1) }, targetBucket);
+        if ((execBase === 'make' || execBase === 'gmake') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
+          const rhs = v.slice(v.indexOf('=') + 1);
+          if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
+            seg.buildVarPaths.push(rhs);
           }
           continue;
         }
-        if (isPathLikeArg(v)) addOperand(arg, false);
+        if (arg.hasGlob || isPathLikeArg(v)) addOperand(arg, false);
       }
       segments.push(seg);
       continue;
@@ -2806,6 +2870,42 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
       const altCwd = resolvedWorkTree && gitCwd && resolvedWorkTree !== gitCwd ? resolvedWorkTree : null;
       return { cmdCwd, altCwd };
     };
+    const resolveBuildExecutionContext = async (seg, segCwd) => {
+      if (!segCwd) unverified = true;
+      else applyCheck(await verifyTargetPath(segCwd, false));
+      let buildCwd = segCwd;
+      const isMake = seg.buildTool === 'make' || seg.buildTool === 'gmake';
+      const dirs = seg.buildDirs ?? [];
+      if (!isMake && dirs.length > 1) unverified = true;
+      for (const d of dirs) {
+        if (d.unverified) {
+          unverified = true;
+          buildCwd = null;
+          continue;
+        }
+        if (isMake) {
+          buildCwd = await advancePhysicalDir(d.path, buildCwd);
+        } else {
+          const fromInitial = await advancePhysicalDir(d.path, segCwd);
+          if (buildCwd && buildCwd !== segCwd) {
+            await advancePhysicalDir(d.path, buildCwd);
+          }
+          buildCwd = fromInitial;
+        }
+      }
+      if (!buildCwd) unverified = true;
+      for (const rhs of seg.buildVarPaths ?? []) {
+        for (const base of new Set([segCwd, buildCwd])) {
+          const r = resolveShellOperand(rhs, base);
+          if (r.unverified) unverified = true;
+          else if (!r.skip) applyCheck(await verifyTargetPath(r.path, false));
+        }
+      }
+      return {
+        cmdCwd: buildCwd,
+        altCwd: !isMake && segCwd && buildCwd && segCwd !== buildCwd ? segCwd : null,
+      };
+    };
     for (const call of shellCalls) {
       if (call.unverified || call.explicitCwdUnverified) unverified = true;
       let currentCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
@@ -2857,6 +2957,8 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
           let cmdCwd = segCwd, altCwd = null;
           if (seg.isGit) {
             ({ cmdCwd, altCwd } = await resolveGitExecutionContext(seg, segCwd));
+          } else if (seg.isBuild) {
+            ({ cmdCwd, altCwd } = await resolveBuildExecutionContext(seg, segCwd));
           } else if (seg.needsCwd) {
             if (!cmdCwd) unverified = true;
             else applyCheck(await verifyTargetPath(cmdCwd, false));
@@ -2890,6 +2992,19 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
               else if (!r.skip) applyCheck(await verifyTargetPath(r.path, false));
             }
           }
+          for (const op of seg.recursiveWriteOps ?? []) {
+            for (const base of basesForOp()) {
+              const r = resolveShellOperand(op, base);
+              if (r.unverified) unverified = true;
+              else if (!r.skip) {
+                const scopeOutcome = await verifyRecursiveDirectoryScope(
+                  r.path, t => ownsTarget(t, false), t => ownsTarget(t, false), pathMemo,
+                );
+                if (scopeOutcome.conflict) conflict = true;
+                else if (!scopeOutcome.ok) unverified = true;
+              }
+            }
+          }
           for (const gDirRaw of seg.globDirs ?? []) {
             for (const base of basesForOp()) {
               const r = resolveShellOperand(gDirRaw, base);
@@ -2898,6 +3013,19 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
                 const checked = await verifyTargetPath(r.path, true);
                 applyCheck(checked);
                 if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, true), pathMemo)) {
+                  conflict = true;
+                }
+              }
+            }
+          }
+          for (const gDirRaw of seg.writeGlobDirs ?? []) {
+            for (const base of basesForOp()) {
+              const r = resolveShellOperand(gDirRaw, base);
+              if (r.unverified) unverified = true;
+              else if (!r.skip) {
+                const checked = await verifyTargetPath(r.path, false);
+                applyCheck(checked);
+                if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, false), pathMemo)) {
                   conflict = true;
                 }
               }

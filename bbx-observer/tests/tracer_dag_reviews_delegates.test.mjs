@@ -494,4 +494,15 @@ test('same-step multi-tree parallel calls bill once in unbound_stream, emit non_
   assert.ok(directGraph.edges.some(e =>
     e.from === 'branch_open:inst-alpha--direct' && e.to === 'merge_commit:inst-alpha--direct' &&
     e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-sub'));
+
+  // Direct-commit trunk entering review without batches keeps traceable branch_open -> review_preflight:r1 edge
+  const directReviewedTrunk = instance('inst-direct-trunk', {
+    target_ref: 'refs/heads/feat/direct-trunk', created_at: ts(0), contract: { base_ref: 'refs/heads/main' },
+    reviews: [review(1, 6, 'sha-direct-trunk', 'PASS')],
+  });
+  const directTrunkReplay = replayFor([directReviewedTrunk], { instances: 1, reviews: 1 });
+  const directTrunkGraph = directTrunkReplay.snapshot.traces.find(g => g.trace_id === 'tree:inst-direct-trunk');
+  assert.ok(directTrunkGraph.edges.some(e =>
+    e.from === 'branch_open:inst-direct-trunk' && e.to === 'review_preflight:inst-direct-trunk:r1' &&
+    e.kind === 'reduce_join' && e.artifact_id === 'sha-direct-trunk'));
 });

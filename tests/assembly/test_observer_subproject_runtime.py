@@ -110,7 +110,7 @@ class ObserverSubprojectRuntimeTests(_ObserverSubprojectBase):
         self.init_repo(repo)
         common = (str(repo), "--branch", "feat/scout")
         opened = self._local_bbx(self.runtime, "branch", *common, "--goal", "Inspect changes", "--gate", "true")
-        change(Path(opened["child_wt"]), "feature.txt")
+        direct_tip = change(Path(opened["child_wt"]), "feature.txt")
         session, child = "review-session", "scout-session"
         policy = next(iter(get_guard_policy().rpc_roles["review"].values())).policy_id
         result = replace(PASS, session_id=session, turn_id="review-turn", metrics={
@@ -129,6 +129,9 @@ class ObserverSubprojectRuntimeTests(_ObserverSubprojectBase):
         snapshot, (detail,) = self.trace(repo, f"codex:{child}/scout-turn")
         self.assertEqual(detail["steps"][-1]["summary"], "Inspected")
         graph, = (g for g in snapshot["traces"] if g["reviews"])
+        inst_id = opened["instance_id"]
+        direct_edge = self.assert_edge(graph, f"branch_open:{inst_id}", f"review_preflight:{inst_id}:r1", "reduce_join")
+        self.assertEqual(direct_edge["artifact_id"], direct_tip)
         review, = (n for n in graph["nodes"] if n["kind"] == "review_infer")
         self.assertEqual((review["session_id"], review["turn_id"]), (session, "review-turn"))
         derived, = review["llm_metrics"]["child_turns"]
