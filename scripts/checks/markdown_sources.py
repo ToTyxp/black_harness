@@ -45,6 +45,7 @@ class Row:
     fence_info: str | None = None
     fence_end: bool = False
     budget_text: str | None = None
+    fenced: bool = False
 
 
 def _comment_end(lines, start):
@@ -78,7 +79,7 @@ def rows(source):
                            and len(marker["run"]) >= fence[1] and not marker["tail"].strip())
                 if closing:
                     fence = None
-                yield Row(number, "", original[number - 1], quote, fence_end=closing)
+                yield Row(number, "", original[number - 1], quote, fence_end=closing, fenced=not closing)
                 continue
         if marker and not comment_end and not (marker["run"][0] == "\x60" and "\x60" in marker["tail"]):
             fence = (marker["run"][0], len(marker["run"]), quote)
@@ -103,11 +104,14 @@ def rows(source):
         yield Row(number, _COMMENT.sub(_blank, text), original[number - 1], quote, budget_text=budget_text)
 
 
-def _local_destination(raw):
+def _local_destination(raw, *, with_fragment=False):
     raw = raw[1:-1] if raw.startswith("<") else raw
-    path = unquote(raw.split("#", 1)[0].split("?", 1)[0])
+    target, _, fragment = raw.partition("#")
+    path = unquote(target.split("?", 1)[0])
     path = re.sub(r"\\([!-/:-@\[-\x60{-~])", r"\1", path)
-    return path if path and not path.startswith("/") and not _SCHEME.match(path) else None
+    if not path or path.startswith("/") or _SCHEME.match(path):
+        return None
+    return (path, unquote(fragment)) if with_fragment else path
 
 
 def _reference_label(label):
@@ -131,11 +135,11 @@ def named_links(text, definitions, *, include_images=True):
                 yield path
 
 
-def _direct_links(text, *, include_images):
+def _direct_links(text, *, include_images, with_fragment=False):
     for match in _LINK.finditer(text):
         if not include_images and match.start() and text[match.start() - 1] == "!":
             continue
-        if path := _local_destination(match[1]):
+        if path := _local_destination(match[1], with_fragment=with_fragment):
             yield path
 
 
@@ -143,6 +147,24 @@ def link_uses(text, definitions):
     """Yield local hyperlinks, excluding images and reference declarations."""
     yield from _direct_links(_INLINE_CODE.sub(_blank, text), include_images=False)
     yield from named_links(text, definitions, include_images=False)
+
+
+def local_links_with_fragments(document):
+    """Yield (use line, local path, fragment) for actual hyperlinks only."""
+    definitions = {}
+    for row in document:
+        if match := _REFERENCE.match(row.text):
+            # The first definition wins, including when it points outside the repository.
+            definitions.setdefault(_reference_label(match[1]),
+                                   _local_destination(match[2], with_fragment=True))
+    for row in document:
+        text = _INLINE_CODE.sub(_blank, row.text)
+        if _REFERENCE.match(text):
+            continue
+        for path, fragment in _direct_links(text, include_images=False, with_fragment=True):
+            yield row.number, path, fragment
+        for path, fragment in named_links(text, definitions, include_images=False):
+            yield row.number, path, fragment
 
 
 def link_targets(text):

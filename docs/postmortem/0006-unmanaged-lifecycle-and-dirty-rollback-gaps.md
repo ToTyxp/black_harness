@@ -7,5 +7,5 @@
 ## Guardrails
 
 - [原语所有权围栏](../../scripts/checks/check_primitives_ssot.py)限制临时目录、进程与锁的创建位置，阻止新增无归属入口。
-- [OCC 回收测试](../../tests/contracts/test_occ_gc.py)验证干跑零造锁、四桶引用、定向清理、活跃委派保护、CoW 出生锁和冷归档边界。
-- [双向回滚测试](../../tests/assembly/test_assembly_dirty_rollback.py)用稳定版处理未知租约并重放请求与钩子，再前滚检查索引追赶、去重、孤儿清理和墓碑保留。
+- [OCC 回收测试](../../tests/suites.json#occ-gc)验证干跑零造锁、四桶引用、定向清理、活跃委派保护、CoW 出生锁和冷归档边界。
+- [双向回滚测试](../../tests/suites.json#dirty-rollback)用稳定版处理未知租约并重放请求与钩子，再前滚检查索引追赶、去重、孤儿清理和墓碑保留。

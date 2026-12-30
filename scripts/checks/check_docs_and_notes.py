@@ -9,11 +9,12 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import docs_history, markdown_sources as markdown
+    from . import docs_history, markdown_sources as markdown, test_suites
     from ._common import ARCHIVED_NOTES_DIR, BASE_IGNORED_DIRS, Finding, LOCAL_NOTES, NOTES_DIR
 else:
     import docs_history
     import markdown_sources as markdown
+    import test_suites
     from _common import ARCHIVED_NOTES_DIR, BASE_IGNORED_DIRS, Finding, LOCAL_NOTES, NOTES_DIR
 
 
@@ -25,6 +26,12 @@ _STATUS = re.compile(r"^\s*(?:[-*+]\s+)?Status\s*:\s*(\S.*?)\s*$", re.I)
 _SECTION = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*(?:\s+#+)?$")
 _NOTE_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})-.+\.md")
 _POSTMORTEM = re.compile(r"docs/postmortem/\d{4}-[^/]+\.md")
+_SUITE_INDEX = "tests/suites.json"
+_TEST_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"(?:bbx-observer/)?tests/(?:[\w.@+-]+/)*[\w.@+-]+\.(?:py|test\.mjs)(?![A-Za-z0-9_*-])"
+    r"|tests\.(?:contracts|assembly)\.test_\w+(?![\w*?\[]))"
+)
 _WORDS = re.compile(r"[\u3400-\u9fff]|(?:(?![\u3400-\u9fff])[^\W_])+", re.UNICODE)
 _TERMS = {
     "response shape": "name the exact JSON fields or return value",
@@ -151,14 +158,74 @@ def _is_guard(root, path):
     if path is None or not path.is_file():
         return False
     relative = path.relative_to(root)
-    if relative.parts[-2:-1] == ("hooks",) and not path.suffix:
-        return True
-    return (path.suffix.lower() in _GUARD_SUFFIXES and
-            (any(part in {"guards", "security_guard", "checks", "tests", "test", "__tests__"} for part in relative.parts[:-1])
-             or path.name.startswith(("test_", "check_")) or ".test." in path.name or ".spec." in path.name))
+    if relative.parts[:2] == ("scripts", "checks"):
+        return path.suffix.lower() in _GUARD_SUFFIXES
+    return relative.parts[0] == "hooks" and (not path.suffix or path.suffix.lower() in _GUARD_SUFFIXES)
 
 
-def _postmortem_findings(root, file, document, sections):
+class _SuiteAnchors:
+    """Share one lazy index snapshot across all documents in a fast check."""
+
+    def __init__(self, root):
+        self.root = root
+        self.suites = None
+        self.error = None
+
+    def problem(self, fragment):
+        if not fragment:
+            return "missing suite id"
+        if self.suites is None and self.error is None:
+            try:
+                if _local_path(self.root, self.root / _SUITE_INDEX) is None:
+                    raise ValueError(f"missing or out-of-tree {_SUITE_INDEX}")
+                self.suites = test_suites.load_suites(self.root).suites
+            except (OSError, ValueError) as exc:
+                self.error = str(exc)
+        if self.error is not None:
+            return self.error
+        if fragment not in self.suites:
+            return f"unknown suite id {fragment!r}"
+        if not self.suites[fragment].files:
+            return f"suite {fragment!r} has no test files"
+        return None
+
+
+def _test_references(root, file, document, anchors, guard_lines):
+    directory = (root / file).parent
+    sources = set()
+    for line, target, fragment in markdown.local_links_with_fragments(document):
+        candidate = directory / target
+        path = _local_path(root, candidate)
+        relative = os.path.relpath(candidate, root)
+        if path is not None:
+            relative = path.relative_to(root).as_posix()
+        if relative == _SUITE_INDEX:
+            problem = anchors.problem(fragment)
+            if problem is None:
+                guard_lines.add(line)
+            else:
+                yield _issue("test-suite-anchor", file, line, f"{_SUITE_INDEX}: {problem}",
+                             "link to tests/suites.json#<suite-id> using a populated suite")
+        elif test_suites.is_test_source_path(relative) or test_suites.is_test_module_name(target):
+            sources.add((line, relative))
+        elif _is_guard(root, path):
+            guard_lines.add(line)
+    for row in document:
+        text = row.original if row.fenced else markdown.prose(row.text)
+        for match in _TEST_TOKEN.finditer(text):
+            token = match[0]
+            if test_suites.is_test_source_path(token) or test_suites.is_test_module_name(token):
+                sources.add((row.number, token))
+        for target in markdown.inline_paths(row.text, root, directory):
+            relative = os.path.relpath(directory / target, root)
+            if test_suites.is_test_source_path(relative):
+                sources.add((row.number, relative))
+    for line, source in sorted(sources):
+        yield _issue("test-doc-link", file, line, f"direct test source reference: {source}",
+                     "link to tests/suites.json#<suite-id> or run the suite with --suite")
+
+
+def _postmortem_findings(root, file, document, sections, guard_lines):
     if not _POSTMORTEM.fullmatch(file):
         return
     headings = {title: line for level, title, line in sections if level == 2}
@@ -168,19 +235,10 @@ def _postmortem_findings(root, file, document, sections):
     first = headings.get("Guardrails")
     if first:
         end = next((line for level, _, line in sections if level <= 2 and line > first), len(document) + 1)
-        directory = (root / file).parent
-        definitions = dict(entry for row in document if (entry := markdown.definition(row.text)))
-        for row in document:
-            if not first < row.number < end:
-                continue
-            links = [*markdown.link_targets(row.text), *markdown.named_links(row.text, definitions)]
-            paths = [directory / link for link in links]
-            for target in markdown.inline_paths(row.text, root, directory):
-                paths.extend([directory / target, root / target])
-            if any(_is_guard(root, _local_path(root, path)) for path in paths):
-                return
-    yield _issue("postmortem", file, first or 1, "## Guardrails must point to an existing guard or test",
-                 "link to the repository guard or test that prevents a recurrence")
+        if any(first < line < end for line in guard_lines):
+            return
+    yield _issue("postmortem", file, first or 1, "## Guardrails must link to an existing guard or test suite",
+                 "link to a guard in scripts/checks/ or hooks/ or to tests/suites.json#<suite-id>")
 
 
 def _references(root, file, document, named_files):
@@ -221,6 +279,7 @@ def _fast_findings(root):
     paths = {p.relative_to(root).as_posix() for p in
              [*root.glob("*.md"), *_walk(root / "docs"), *_walk(root / NOTES_DIR), *_walk(root / _CONDUCTOR)]
              if p.suffix.lower() == ".md" and p.name not in LOCAL_NOTES}
+    anchors = _SuiteAnchors(root)
     for file in sorted(paths | budgets.keys()):
         if file == "CLAUDE.md" and os.path.lexists(claude):
             continue
@@ -241,7 +300,11 @@ def _fast_findings(root):
         yield from _note_findings(file, document, sections)
         if file.startswith(ARCHIVED_NOTES_DIR + "/"):
             continue
-        yield from _postmortem_findings(root, file, document, sections)
+        if file in {"README.md", "AGENTS.md"} or file.startswith(
+                ("docs/", NOTES_DIR + "/implemented/", NOTES_DIR + "/rejected/")):
+            guard_lines = set()
+            yield from _test_references(root, file, document, anchors, guard_lines)
+            yield from _postmortem_findings(root, file, document, sections, guard_lines)
         yield from _references(root, file, document, names)
         for line in markdown.wrapped_lines(document):
             yield _issue("md-wrap", file, line, "prose paragraph spans physical lines",
