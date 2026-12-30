@@ -680,18 +680,257 @@ const embeddedPathRe = /(?:^|[\s'"`(,=])((?:file:\/\/\/|~\/|\/|\.\.?\/)[^'"`\s()
 const systemBinPrefixRe = /^\/(?:usr\/(?:local\/)?s?bin|s?bin|opt\/homebrew\/bin)\//;
 const safePseudoDevices = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/stdin']);
 const pureNoFileCommands = new Set([
-  'true', 'false', 'pwd', 'uptime', 'uname', 'whoami', 'id', 'date', 'echo', 'printf', 'sleep',
-]);
-const readFileCommands = new Set([
-  'cat', 'head', 'tail', 'less', 'more', 'nl', 'od', 'xxd', 'hexdump', 'strings', 'base64',
-  'shasum', 'sha256sum', 'md5', 'wc', 'sort', 'uniq', 'cut', 'paste', 'tr', 'stat', 'file',
-  'readlink', 'realpath', 'ls', 'diff', 'cmp', 'comm', 'dirname', 'basename',
+  'true', 'false', 'pwd', 'uptime', 'uname', 'whoami', 'id', 'date', 'echo', 'printf', 'sleep', 'tr',
 ]);
 const searchFileCommands = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack']);
-const readFlagValueOpts = new Set([
-  '-n', '-c', '-U', '-L', '-d', '-f', '-t', '-k', '-A', '-B', '-C', '-m', '--max-count',
-  '--context', '--after-context', '--before-context', '--color', '--label',
-]);
+const colorValues = new Set(['never', 'auto', 'always', 'ansi']);
+const nlStyleRe = /^(?:[atn]|p.+)$/;
+const nlFormatRe = /^(?:ln|rn|rz)$/;
+const numericCountRe = /^[+-]?\d+[bkmGTPEZY0-9]*$/i;
+const hexOrIntCountRe = /^[+-]?(?:0x[0-9a-f]+|\d+)[bkm]*$/i;
+
+const readCommandSpecs = {
+  cat: {
+    boolShort: 'AbeEnstTuv',
+    boolLong: new Set([
+      '--number', '--number-nonblank', '--show-all', '--show-ends',
+      '--show-nonprinting', '--show-tabs', '--squeeze-blank',
+    ]),
+  },
+  nl: {
+    boolShort: 'p',
+    boolLong: new Set(['--no-renumber']),
+    valueOpts: new Map([
+      ['-b', nlStyleRe], ['--body-numbering', nlStyleRe],
+      ['-f', nlStyleRe], ['--footer-numbering', nlStyleRe],
+      ['-h', nlStyleRe], ['--header-numbering', nlStyleRe],
+      ['-n', nlFormatRe], ['--number-format', nlFormatRe],
+      ['-i', /^-?\d+$/], ['--line-increment', /^-?\d+$/],
+      ['-l', /^\d+$/], ['--join-blank-lines', /^\d+$/],
+      ['-v', /^-?\d+$/], ['--starting-line-number', /^-?\d+$/],
+      ['-w', /^\d+$/], ['--number-width', /^\d+$/],
+      ['-d', /^.{1,2}$/], ['--section-delimiter', /^.{1,2}$/],
+      ['-s', val => !isPathLikeArg(val)], ['--number-separator', val => !isPathLikeArg(val)],
+    ]),
+  },
+  head: {
+    boolShort: 'qvz',
+    boolLong: new Set(['--quiet', '--silent', '--verbose', '--zero-terminated']),
+    legacyCount: true,
+    valueOpts: new Map([
+      ['-n', numericCountRe], ['--lines', numericCountRe],
+      ['-c', numericCountRe], ['--bytes', numericCountRe],
+    ]),
+  },
+  tail: {
+    boolShort: 'fFqrvz',
+    boolLong: new Set(['--follow', '--quiet', '--retry', '--silent', '--verbose', '--zero-terminated']),
+    legacyCount: true,
+    valueOpts: new Map([
+      ['-n', numericCountRe], ['--lines', numericCountRe],
+      ['-c', numericCountRe], ['--bytes', numericCountRe],
+      ['-s', /^\d+(?:\.\d+)?$/], ['--sleep-interval', /^\d+(?:\.\d+)?$/],
+    ]),
+  },
+  wc: {
+    boolShort: 'bclLmw',
+    boolLong: new Set(['--bytes', '--chars', '--lines', '--max-line-length', '--words']),
+  },
+  ls: {
+    boolShort: '1AaBbCcdFfGgHhikLlmnOoPpQqRrSsTtUuVvWwXxZ@e',
+    boolLong: new Set([
+      '--all', '--almost-all', '--author', '--classify', '--directory', '--dired',
+      '--escape', '--file-type', '--full-time', '--group-directories-first',
+      '--human-readable', '--inode', '--kibibytes', '--literal', '--no-group',
+      '--numeric-uid-gid', '--quote-name', '--recursive', '--reverse', '--si', '--size',
+    ]),
+    optionalColor: true,
+    valueOpts: new Map([
+      ['-w', /^\d+$/], ['--width', /^\d+$/],
+      ['-I', val => !isPathLikeArg(val)], ['--ignore', val => !isPathLikeArg(val)],
+      ['--format', /^[a-z-]+$/], ['--quoting-style', /^[a-z-]+$/],
+      ['--sort', /^[a-z]+$/], ['--time', /^[a-z]+$/], ['--time-style', val => !isPathLikeArg(val)],
+    ]),
+  },
+  less: {
+    boolShort: 'ceEFgiIJKLmMnNqQrRsSuUvVwWX~',
+    boolLong: new Set([
+      '--chop-long-lines', '--IGNORE-CASE', '--ignore-case', '--LINE-NUMBERS',
+      '--line-numbers', '--no-init', '--quit-if-one-screen', '--RAW-CONTROL-CHARS', '--raw-control-chars',
+    ]),
+    valueOpts: new Map([['-x', /^\d+(?:,\d+)*$/], ['-j', /^-?\d+$/], ['-z', /^-?\d+$/]]),
+    writeFileOpts: new Set(['-o', '-O', '--log-file', '--LOG-FILE']),
+    readFileOpts: new Set(['-k', '--lesskey-file']),
+  },
+  more: {
+    boolShort: 'cdflpSu',
+    legacyCount: true,
+    valueOpts: new Map([['-n', /^\d+$/], ['--lines', /^\d+$/]]),
+  },
+  readlink: {
+    boolShort: 'femnqsvz',
+    boolLong: new Set([
+      '--canonicalize', '--canonicalize-existing', '--canonicalize-missing',
+      '--no-newline', '--quiet', '--silent', '--verbose', '--zero',
+    ]),
+  },
+  realpath: {
+    boolShort: 'emnqPszL',
+    boolLong: new Set([
+      '--canonicalize-existing', '--canonicalize-missing', '--logical',
+      '--no-symlinks', '--physical', '--quiet', '--strip', '--zero',
+    ]),
+  },
+  dirname: { boolShort: 'z', boolLong: new Set(['--zero']) },
+  basename: {
+    boolShort: 'az',
+    boolLong: new Set(['--multiple', '--zero']),
+    valueOpts: new Map([['-s', val => !isPathLikeArg(val)], ['--suffix', val => !isPathLikeArg(val)]]),
+  },
+  file: {
+    boolShort: 'bhiIkLnNpPrsvz0',
+    boolLong: new Set([
+      '--brief', '--dereference', '--keep-going', '--mime', '--mime-encoding',
+      '--mime-type', '--no-dereference', '--no-pad', '--preserve-date', '--raw', '--uncompress',
+    ]),
+    readFileOpts: new Set(['-m', '--magic-file']),
+    valueOpts: new Map([['-F', val => !isPathLikeArg(val)], ['--separator', val => !isPathLikeArg(val)]]),
+  },
+  stat: {
+    boolShort: 'Llt',
+    boolLong: new Set(['--dereference', '--file-system', '--terse']),
+    valueOpts: new Map([
+      ['-c', val => !isPathLikeArg(val)], ['--format', val => !isPathLikeArg(val)],
+      ['--printf', val => !isPathLikeArg(val)],
+    ]),
+  },
+  shasum: {
+    boolShort: 'bcpqstUw0',
+    boolLong: new Set(['--binary', '--check', '--portable', '--quiet', '--status', '--text', '--universal', '--warn', '--01']),
+    valueOpts: new Map([['-a', /^(?:1|224|256|384|512|512224|512256)$/], ['--algorithm', /^(?:1|224|256|384|512|512224|512256)$/]]),
+  },
+  sha256sum: {
+    boolShort: 'bcqtwz',
+    boolLong: new Set(['--binary', '--check', '--quiet', '--status', '--tag', '--text', '--warn', '--zero']),
+  },
+  md5: { boolShort: 'qprtx' },
+  strings: {
+    boolShort: 'afovw',
+    boolLong: new Set(['--all', '--print-file-name']),
+    valueOpts: new Map([
+      ['-n', /^\d+$/], ['--bytes', /^\d+$/],
+      ['-t', /^[dox]$/], ['--radix', /^[dox]$/],
+      ['-e', /^[sSblBL]$/], ['--encoding', /^[sSblBL]$/],
+    ]),
+  },
+  base64: {
+    boolShort: 'dDi',
+    boolLong: new Set(['--decode', '--ignore-garbage']),
+    valueOpts: new Map([['-b', /^\d+$/], ['-w', /^\d+$/], ['--wrap', /^\d+$/]]),
+    readFileOpts: new Set(['--input']),
+    writeFileOpts: new Set(['-o', '--output']),
+  },
+  od: {
+    boolShort: 'bcdfhilovx',
+    valueOpts: new Map([
+      ['-A', /^[doxn]$/], ['--address-radix', /^[doxn]$/],
+      ['-j', hexOrIntCountRe], ['--skip-bytes', hexOrIntCountRe],
+      ['-N', hexOrIntCountRe], ['--read-bytes', hexOrIntCountRe],
+      ['-t', /^[acdfouxzL0-9]+$/], ['--format', /^[acdfouxzL0-9]+$/],
+      ['-w', /^\d+$/], ['--width', /^\d+$/],
+    ]),
+  },
+  xxd: {
+    boolShort: 'abceEhilpruR',
+    valueOpts: new Map([
+      ['-c', /^\d+$/], ['-g', /^\d+$/], ['-l', hexOrIntCountRe],
+      ['-o', hexOrIntCountRe], ['-s', hexOrIntCountRe],
+    ]),
+  },
+  hexdump: {
+    boolShort: 'bcCdovx',
+    valueOpts: new Map([
+      ['-n', hexOrIntCountRe], ['--length', hexOrIntCountRe],
+      ['-s', hexOrIntCountRe], ['--skip', hexOrIntCountRe],
+      ['-e', val => val.includes('%') && !isPathLikeArg(val)],
+    ]),
+    readFileOpts: new Set(['-f']),
+  },
+  cut: {
+    boolShort: 'nsz',
+    boolLong: new Set(['--complement', '--only-delimited', '--zero-terminated']),
+    valueOpts: new Map([
+      ['-b', /^[\d,-]+$/], ['--bytes', /^[\d,-]+$/],
+      ['-c', /^[\d,-]+$/], ['--characters', /^[\d,-]+$/],
+      ['-f', /^[\d,-]+$/], ['--fields', /^[\d,-]+$/],
+      ['-d', val => val.length <= 2 && !isPathLikeArg(val)], ['--delimiter', val => val.length <= 2 && !isPathLikeArg(val)],
+    ]),
+  },
+  paste: {
+    boolShort: 'sz',
+    boolLong: new Set(['--serial', '--zero-terminated']),
+    valueOpts: new Map([
+      ['-d', val => !isPathLikeArg(val)], ['--delimiters', val => !isPathLikeArg(val)],
+    ]),
+  },
+  sort: {
+    boolShort: 'bcCdfghiMmnRrsuVz',
+    boolLong: new Set([
+      '--check', '--dictionary-order', '--fold-case', '--general-numeric-sort',
+      '--human-numeric-sort', '--ignore-leading-blanks', '--ignore-nonprinting',
+      '--merge', '--month-sort', '--numeric-sort', '--random-sort', '--reverse',
+      '--stable', '--unique', '--version-sort', '--zero-terminated',
+    ]),
+    valueOpts: new Map([
+      ['-k', /^\d/], ['--key', /^\d/],
+      ['-t', val => val.length <= 2 && !isPathLikeArg(val)], ['--field-separator', val => val.length <= 2 && !isPathLikeArg(val)],
+      ['-S', /^\d+[bKMGTP%]?$/i], ['--buffer-size', /^\d+[bKMGTP%]?$/i],
+    ]),
+    writeFileOpts: new Set(['-o', '--output', '-T', '--temporary-directory']),
+  },
+  uniq: {
+    boolShort: 'cdDiuwz',
+    boolLong: new Set(['--count', '--ignore-case', '--repeated', '--unique', '--zero-terminated']),
+    secondPositionalIsWrite: true,
+    valueOpts: new Map([
+      ['-f', /^\d+$/], ['--skip-fields', /^\d+$/],
+      ['-s', /^\d+$/], ['--skip-chars', /^\d+$/],
+      ['-w', /^\d+$/], ['--check-chars', /^\d+$/],
+    ]),
+  },
+  diff: {
+    boolShort: 'abBcdHiIlNnpqrsStTuvwWy',
+    boolLong: new Set([
+      '--brief', '--context', '--ignore-all-space', '--ignore-blank-lines', '--ignore-case',
+      '--ignore-space-change', '--minimal', '--new-file', '--no-dereference', '--recursive',
+      '--report-identical-files', '--show-c-function', '--side-by-side', '--text', '--unified',
+    ]),
+    optionalColor: true,
+    valueOpts: new Map([
+      ['-U', /^\d+$/], ['--unified', /^\d+$/],
+      ['-C', /^\d+$/], ['--context', /^\d+$/],
+      ['-W', /^\d+$/], ['--width', /^\d+$/],
+      ['-L', val => !isPathLikeArg(val)], ['--label', val => !isPathLikeArg(val)],
+      ['-I', val => !isPathLikeArg(val)], ['--ignore-matching-lines', val => !isPathLikeArg(val)],
+      ['-x', val => !isPathLikeArg(val)], ['--exclude', val => !isPathLikeArg(val)],
+      ['-F', val => !isPathLikeArg(val)], ['--show-function-line', val => !isPathLikeArg(val)],
+    ]),
+    readFileOpts: new Set(['-X', '--exclude-from', '--from-file', '--to-file']),
+  },
+  cmp: {
+    boolShort: 'blsv',
+    boolLong: new Set(['--bytes', '--print-bytes', '--quiet', '--silent', '--verbose']),
+    valueOpts: new Map([
+      ['-i', /^\d+(?::\d+)?$/], ['--ignore-initial', /^\d+(?::\d+)?$/],
+      ['-n', numericCountRe], ['--bytes', numericCountRe],
+    ]),
+  },
+  comm: {
+    boolShort: '123z',
+    boolLong: new Set(['--check-order', '--nocheck-order', '--total', '--zero-terminated']),
+    valueOpts: new Map([['--output-delimiter', val => !isPathLikeArg(val)]]),
+  },
+};
 const fileTestFlags = new Set(['-e', '-f', '-d', '-r', '-w', '-x', '-s', '-L', '-h', '-O', '-G', '-S', '-p', '-b', '-c']);
 const fileCompareFlags = new Set(['-nt', '-ot', '-ef']);
 const writeOnlyCommands = new Set(['rm', 'mkdir', 'rmdir', 'touch', 'chmod', 'tee']);
@@ -1203,7 +1442,39 @@ function inspectShellSegments(line) {
     }
     if (searchFileCommands.has(execBase)) {
       seg.needsCwd = true;
-      let explicitPattern = false, afterDashDash = false;
+      const isRg = execBase === 'rg', isAgAck = execBase === 'ag' || execBase === 'ack';
+      const boolShort = isRg ? '0abcFHhIilNnoPpqSsuVvwx' : isAgAck ? '0aciFGHhlLnoQsSuvVw' : 'abcEFGHhIiLlnoPqrsTUuVvwxZz';
+      const symlinkFollowShort = isRg ? 'L' : isAgAck ? 'f' : 'R';
+      const boolLong = new Set([
+        '--line-number', '--no-line-number', '--column', '--no-column', '--byte-offset',
+        '--count', '--count-matches', '--files-with-matches', '--files-without-match',
+        '--fixed-strings', '--extended-regexp', '--basic-regexp', '--perl-regexp',
+        '--ignore-case', '--no-ignore-case', '--case-sensitive', '--smart-case',
+        '--invert-match', '--word-regexp', '--line-regexp', '--with-filename', '--no-filename',
+        '--only-matching', '--passthru', '--pretty', '--quiet', '--silent', '--no-messages',
+        '--text', '--binary', '--unix-byte-offsets', '--null', '--null-data', '--initial-tab',
+        '--recursive', '--line-buffered', '--hidden', '--no-ignore', '--no-ignore-vcs',
+        '--no-ignore-dot', '--no-ignore-global', '--no-ignore-parent', '--no-heading',
+        '--heading', '--json', '--vimgrep', '--multiline', '--multiline-dotall', '--pcre2',
+        '--no-config', '--one-file-system', '--stats', '--trim', '--no-unicode',
+      ]);
+      const numericOpts = new Set([
+        '-A', '-B', '-C', '-m', '--after-context', '--before-context', '--context', '--max-count',
+        ...(isRg ? ['-d', '-j', '-M', '--max-depth', '--maxdepth', '--threads', '--max-columns'] : []),
+      ]);
+      const nonFileOpts = new Set(isRg
+        ? ['-g', '--glob', '--iglob', '-t', '--type', '-T', '--type-not', '--type-add', '--type-clear',
+           '-E', '--encoding', '--engine', '-r', '--replace', '--colors', '--path-separator',
+           '--field-context-separator', '--field-match-separator', '--context-separator', '--sort', '--sortr']
+        : isAgAck
+          ? ['-G', '--ignore', '--ignore-dir']
+          : ['--include', '--exclude', '--exclude-dir', '--label', '--binary-files', '-d', '--directories', '-D', '--devices']);
+      const fileOpts = new Set(isRg
+        ? ['-f', '--file', '--ignore-file']
+        : isAgAck
+          ? []
+          : ['-f', '--file', '--exclude-from']);
+      let explicitPattern = false, noPatternPositional = false, afterDashDash = false;
       const positionals = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
@@ -1211,28 +1482,80 @@ function inspectShellSegments(line) {
         const v = arg.value;
         if (afterDashDash) { positionals.push(arg); continue; }
         if (v === '--') { afterDashDash = true; continue; }
-        if (v === '-e' || v === '--regexp') { explicitPattern = true; m++; continue; }
-        if (v.startsWith('--regexp=') || (v.startsWith('-e') && v.length > 2)) { explicitPattern = true; continue; }
-        if (v === '-f' || v === '--file') {
+        if (v === '--files' || v === '--type-list') { noPatternPositional = true; continue; }
+        if (v === '--follow' || v === '--dereference-recursive' || v === '--pre' || v.startsWith('--pre=')) {
+          unverified = true;
+          if (v === '--pre' && args[m + 1] && !args[m + 1].value.startsWith('-')) m++;
+          continue;
+        }
+        if (v === '--color' || v === '--colour') {
+          if (args[m + 1]?.literal && colorValues.has(args[m + 1].value)) m++;
+          continue;
+        }
+        if (v.startsWith('--color=') || v.startsWith('--colour=')) {
+          if (!colorValues.has(v.slice(v.indexOf('=') + 1))) unverified = true;
+          continue;
+        }
+        if (v === '-e' || v === '--regexp') {
           explicitPattern = true;
+          if (args[m + 1]) m++;
+          else unverified = true;
+          continue;
+        }
+        if (v.startsWith('--regexp=') || (v.startsWith('-e') && v.length > 2)) { explicitPattern = true; continue; }
+        if (fileOpts.has(v)) {
+          if (v === '-f' || v === '--file') explicitPattern = true;
           if (args[m + 1]) addOperand(args[++m], false);
           else unverified = true;
           continue;
         }
-        if (v.startsWith('--file=')) {
-          explicitPattern = true;
-          addOperand({ ...arg, value: v.slice('--file='.length) }, false);
+        if (numericOpts.has(v)) {
+          if (args[m + 1]?.literal && /^\d+$/.test(args[m + 1].value)) m++;
+          else unverified = true;
           continue;
         }
-        if (['-g', '--glob', '-t', '--type', '-T', '--type-not', '--iglob', '--max-depth', '--maxdepth'].includes(v) ||
-            readFlagValueOpts.has(v)) {
-          m++;
+        if (nonFileOpts.has(v)) {
+          if (args[m + 1]) m++;
+          else unverified = true;
           continue;
         }
-        if (v.startsWith('-')) continue;
+        if (v.startsWith('--')) {
+          const eq = v.indexOf('=');
+          if (eq > 0) {
+            const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
+            if (fileOpts.has(flagKey)) {
+              if (flagKey === '--file') explicitPattern = true;
+              addOperand({ ...arg, value: rhs }, false);
+            } else if (numericOpts.has(flagKey)) {
+              if (!/^\d+$/.test(rhs)) unverified = true;
+            } else if (!nonFileOpts.has(flagKey)) {
+              unverified = true;
+              if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+            }
+          } else if (!boolLong.has(v)) {
+            unverified = true;
+          }
+          continue;
+        }
+        if (v.startsWith('-') && v.length > 1) {
+          if (numericOpts.has(v.slice(0, 2)) && /^\d+$/.test(v.slice(2))) continue;
+          if (isRg && (v.startsWith('-g') || v.startsWith('-t') || v.startsWith('-T') || v.startsWith('-E') || v.startsWith('-r')) && v.length > 2) {
+            continue;
+          }
+          if (!isAgAck && v.startsWith('-f') && v.length > 2) {
+            explicitPattern = true;
+            addOperand({ ...arg, value: v.slice(2) }, false);
+            continue;
+          }
+          for (const ch of v.slice(1)) {
+            if (ch === symlinkFollowShort) unverified = true;
+            else if (!boolShort.includes(ch)) unverified = true;
+          }
+          continue;
+        }
         positionals.push(arg);
       }
-      const fileArgs = explicitPattern ? positionals : positionals.slice(1);
+      const fileArgs = (explicitPattern || noPatternPositional) ? positionals : positionals.slice(1);
       for (const fArg of fileArgs) addOperand(fArg, false);
       segments.push(seg);
       continue;
@@ -1300,22 +1623,80 @@ function inspectShellSegments(line) {
       segments.push(seg);
       continue;
     }
-    if (readFileCommands.has(execBase)) {
+    if (Object.hasOwn(readCommandSpecs, execBase)) {
       seg.needsCwd = true;
+      const spec = readCommandSpecs[execBase];
+      const boolShort = spec.boolShort ?? '';
+      const boolLong = spec.boolLong ?? new Set();
+      const valueOpts = spec.valueOpts ?? new Map();
+      const readFileOpts = spec.readFileOpts ?? new Set();
+      const writeFileOpts = spec.writeFileOpts ?? new Set();
+      const matchesVal = (rule, val) => (typeof rule === 'function' ? rule(val) : rule.test(val));
       let afterDashDash = false;
+      const positionals = [];
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
         if (!arg.literal) { unverified = true; collectEmbeddedPaths(arg.value, seg.readOps); continue; }
         const v = arg.value;
-        if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
-        if (!afterDashDash && readFlagValueOpts.has(v)) { m++; continue; }
-        if (!afterDashDash && v.startsWith('-') && v !== '-') {
-          const eq = v.indexOf('=');
-          if (eq > 0 && isPathLikeArg(v.slice(eq + 1))) seg.readOps.push(v.slice(eq + 1));
+        if (afterDashDash || !v.startsWith('-') || v === '-') {
+          positionals.push(arg);
           continue;
         }
-        addOperand(arg, false);
+        if (v === '--') { afterDashDash = true; continue; }
+        if (spec.legacyCount && /^-[+-]?\d+[bkmGTPEZY0-9]*$/i.test(v)) continue;
+        if (spec.optionalColor && (v === '--color' || v === '--colour')) {
+          if (args[m + 1]?.literal && colorValues.has(args[m + 1].value)) m++;
+          continue;
+        }
+        if (spec.optionalColor && (v.startsWith('--color=') || v.startsWith('--colour='))) {
+          if (!colorValues.has(v.slice(v.indexOf('=') + 1))) unverified = true;
+          continue;
+        }
+        if (readFileOpts.has(v) || writeFileOpts.has(v)) {
+          const isW = writeFileOpts.has(v);
+          if (args[m + 1]) addOperand(args[++m], isW);
+          else unverified = true;
+          continue;
+        }
+        if (valueOpts.has(v)) {
+          const rule = valueOpts.get(v);
+          const next = args[m + 1];
+          if (next?.literal && !next.hasGlob && matchesVal(rule, next.value)) m++;
+          else unverified = true;
+          continue;
+        }
+        if (v.startsWith('--')) {
+          const eq = v.indexOf('=');
+          if (eq > 0) {
+            const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
+            if (readFileOpts.has(flagKey)) addOperand({ ...arg, value: rhs }, false);
+            else if (writeFileOpts.has(flagKey)) addOperand({ ...arg, value: rhs }, true);
+            else if (valueOpts.has(flagKey)) {
+              if (!matchesVal(valueOpts.get(flagKey), rhs)) unverified = true;
+            } else {
+              unverified = true;
+              if (isPathLikeArg(rhs)) seg.readOps.push(rhs);
+            }
+          } else if (!boolLong.has(v)) {
+            unverified = true;
+          }
+          continue;
+        }
+        const shortHead = v.slice(0, 2), shortTail = v.slice(2);
+        if (shortTail && (readFileOpts.has(shortHead) || writeFileOpts.has(shortHead))) {
+          addOperand({ ...arg, value: shortTail }, writeFileOpts.has(shortHead));
+          continue;
+        }
+        if (shortTail && valueOpts.has(shortHead) && matchesVal(valueOpts.get(shortHead), shortTail)) {
+          continue;
+        }
+        for (const ch of v.slice(1)) {
+          if (!boolShort.includes(ch)) unverified = true;
+        }
       }
+      positionals.forEach((pArg, idx) => {
+        addOperand(pArg, Boolean(spec.secondPositionalIsWrite && idx === 1));
+      });
       segments.push(seg);
       continue;
     }

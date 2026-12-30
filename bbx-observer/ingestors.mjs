@@ -302,7 +302,7 @@ export async function ingestOcc({ primary, root }, cache = new ByteBudgetLru(OCC
   await scan('runs', 'runs', (row, source, updated, name) => {
     check(name === row.run_id + '.json');
     const { rounds, attempts } = countRun(row);
-    emit('occ_run', source, row, row.created_at ?? row.ended_at ?? updated);
+    emit('occ_run', source, row, row.ended_at ?? updated);
     rawCounts.runs++;
     rawCounts.slice_rounds += rounds;
     rawCounts.started_attempts += attempts;

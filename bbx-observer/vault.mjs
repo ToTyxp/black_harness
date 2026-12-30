@@ -401,13 +401,34 @@ export async function readAncestors(common, tips, artifacts, cache) {
     const found = result.get(tip) ?? new Set();
     result.set(tip, found);
     // A boundary may itself be a wanted parent. Never open it or walk past it.
-    const seen = new Set(query.stops ?? []), queue = [tip];
+    // Interleave stop ancestry expansion so diverged main_base_sha stops overtake at the fork base.
+    const stopVisited = new Set([...(query.stops ?? [])].filter(gitOid));
+    const stopQueue = [...stopVisited];
+    const tipVisited = new Set(), tipQueue = [tip];
     const remaining = new Set(wanted);
     remaining.delete(tip);
-    for (const oid of queue) {
-      if (!remaining.size) break;
-      if (seen.has(oid)) continue;
-      seen.add(oid);
+    let tipIdx = 0, stopIdx = 0;
+    const expandStopStep = async () => {
+      if (stopIdx >= stopQueue.length) return;
+      const stopOid = stopQueue[stopIdx++];
+      let stopParents;
+      try {
+        stopParents = await parentIds(stopOid);
+      } catch (error) {
+        if (!(error instanceof QueryError) && !['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+        return;
+      }
+      for (const sp of stopParents) {
+        if (!stopVisited.has(sp)) {
+          stopVisited.add(sp);
+          stopQueue.push(sp);
+        }
+      }
+    };
+    while (tipIdx < tipQueue.length && remaining.size > 0) {
+      const oid = tipQueue[tipIdx++];
+      if (tipVisited.has(oid) || stopVisited.has(oid)) continue;
+      tipVisited.add(oid);
       let ids;
       try {
         ids = await parentIds(oid);
@@ -418,7 +439,11 @@ export async function readAncestors(common, tips, artifacts, cache) {
       }
       for (const parent of ids) {
         if (remaining.delete(parent)) found.add(parent);
-        if (!seen.has(parent)) queue.push(parent);
+        if (!tipVisited.has(parent) && !stopVisited.has(parent)) tipQueue.push(parent);
+      }
+      if (tipIdx < tipQueue.length && remaining.size > 0) {
+        await expandStopStep();
+        await expandStopStep();
       }
     }
   }

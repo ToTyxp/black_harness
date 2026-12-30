@@ -402,15 +402,16 @@ function indexTurns(events) {
 export async function reviewAncestors(common, { instances, runs, delegations }, cache) {
   const scopes = new Map();
   function scope(id) {
-    if (!scopes.has(id)) scopes.set(id, { wanted: new Set(), stops: new Set() });
+    if (!scopes.has(id)) scopes.set(id, { wanted: new Set(), stops: new Set(), bases: new Set() });
     return scopes.get(id);
   }
   function add(set, ...oids) {
     for (const oid of oids) if (isOid(oid)) set.add(oid);
   }
   for (const row of instances.values()) {
-    const { wanted, stops } = scope(row.instance_id);
+    const { wanted, stops, bases } = scope(row.instance_id);
     add(stops, row.main_base_sha, row.base_sha, row.merge?.history?.main_base_sha, row.merge?.history?.base_sha);
+    add(bases, row.contract?.base_sha);
     for (const r of row.reviews ?? []) add(stops, r.main_base_sha, r.base_sha);
     add(wanted, row.merge?.verified_sha, row.merge?.main_after);
     if (row.parent_instance_id) {
@@ -418,12 +419,15 @@ export async function reviewAncestors(common, { instances, runs, delegations }, 
     }
   }
   for (const d of delegations) {
-    add(scope(d.parent_instance_id).wanted, d.merged_oid, d.takeover_oid);
+    const parentScope = scope(d.parent_instance_id);
+    add(parentScope.wanted, d.merged_oid, d.takeover_oid);
+    add(parentScope.bases, d.base_sha);
   }
   for (const run of runs.values()) {
     if (run.corrupt) continue;
     // A batch freezes the preceding tip, which can itself cover earlier publications.
-    const { wanted } = scope(run.instance_id);
+    const { wanted, bases } = scope(run.instance_id);
+    add(bases, run.base_sha);
     add(wanted, run.landed_oid);
     for (const pub of run.publications ?? [run.landed, run.partial_landed]) {
       if (!pub) continue;
@@ -440,8 +444,9 @@ export async function reviewAncestors(common, { instances, runs, delegations }, 
   for (const row of instances.values()) {
     for (const review of row.reviews) {
       const id = review.instance_id ?? row.instance_id;
-      const { wanted, stops } = scope(id);
+      const { wanted, stops, bases } = scope(id);
       const boundaries = new Set(stops);
+      for (const baseOid of bases) if (!wanted.has(baseOid)) boundaries.add(baseOid);
       add(boundaries, review.main_base_sha);
       if (!id) allArtifacts ??= new Set([...scopes.values()].flatMap(s => [...s.wanted]));
       queries.push({ tip: review.reviewed_sha, wanted: id ? wanted : allArtifacts, stops: boundaries });

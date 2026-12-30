@@ -2269,12 +2269,12 @@ test('end-to-end squad lead preserves prose across published release symlink and
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(3), step_index: 3, content: 'LEAD_POST_DELEGATE_LOCAL_SHELL_PROSE',
       tool_calls: [{ id: 'ls3', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'cd sub && cat note.txt && cd .. && cat README.md',
+        CommandLine: 'cd sub && cat -n note.txt && cd .. && grep -n repo README.md && rg -n repo README.md',
       }) }] },
-    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: 'local note\n# repo A' },
+    { type: 'GENERIC', created_at: at(3), tool_call_id: 'ls3', content: '1\tlocal note\n1:# repo A' },
   ]));
 
-  // 2. Coordinator running ordinary shell command reading sibling repo-b file via relative cd + cat
+  // 2. Coordinator running cat -n / grep -n / rg -n reading sibling repo-b file from repo A
   const shellCoordId = 'c0000000-0000-4000-8000-000000000402';
   const shellCoordPath = join(dir, `.gemini/antigravity/brain/${shellCoordId}/.system_generated/logs/transcript.jsonl`);
   save(shellCoordPath, jsonl([
@@ -2287,10 +2287,16 @@ test('end-to-end squad lead preserves prose across published release symlink and
       ok: true, branch: 'feat/ui', target_ref: branch.target_ref, instance_id: branch.instance_id, contract_version: 1,
     }) },
     { type: 'PLANNER_RESPONSE', created_at: at(2), step_index: 2, content: 'SHELL_COORD_READ_B_PROSE',
-      tool_calls: [{ id: 'sc2', name: 'run_command', arguments: JSON.stringify({
-        CommandLine: 'cd ../repo-b && cat secret.txt',
-      }) }] },
-    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2', content: 'SIBLING_SHELL_SECRET_BODY' },
+      tool_calls: [
+        { id: 'sc2a', name: 'run_command', arguments: JSON.stringify({
+          CommandLine: `cat -n "${join(foreignRepo, 'secret.txt')}"`,
+        }) },
+        { id: 'sc2b', name: 'run_command', arguments: JSON.stringify({
+          CommandLine: `rg -n SECRET "${join(foreignRepo, 'secret.txt')}"`,
+        }) },
+      ] },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2a', content: '1\tSIBLING_SHELL_SECRET_BODY' },
+    { type: 'GENERIC', created_at: at(2), tool_call_id: 'sc2b', content: '1:SIBLING_SHELL_SECRET_BODY' },
   ]));
 
   // 3. Coordinator reading independent nested Git repo A/vendor/nested-b
@@ -2314,10 +2320,11 @@ test('end-to-end squad lead preserves prose across published release symlink and
 
   const workspaceHash = createHash('sha256').update(repo).digest('hex');
   const repoDigest = workspaceHash.slice(0, 12);
+  // Exact production fact_ledger delegate_open shape omits correlation_id and retains only workspace_hash
   save(journal, jsonl([
     { event_id: 'evt_real_del_open', ts: at(2), ts_minute: at(2).slice(0, 16) + 'Z',
       repo_hash: 'repo_' + repoDigest, component: 'worktree_occ', action: 'delegate_open',
-      correlation_id: delegationId, exit_code: 0, duration_ms: 11, is_anomaly: false, anomaly_type: 'NONE',
+      exit_code: 0, duration_ms: 11, is_anomaly: false, anomaly_type: 'NONE',
       local_only: { workspace_hash: workspaceHash } },
     { event_id: 'evt_lead_ptr', ts: at(2), component: 'runtime_hook', action: 'post_tool_bbx',
       idempotency_key: `sess_ptr_${leadId}_${repoDigest}`, exit_code: 0, is_anomaly: false, anomaly_type: 'NONE',
@@ -2358,4 +2365,59 @@ test('end-to-end squad lead preserves prose across published release symlink and
   const nestedDetail = await readDetail(repo, `agy:${nestedCoordId}`);
   assert.deepEqual(nestedDetail.steps.map(s => [s.step_index, s.summary]), [[1, 'bbx_branch']]);
   assert.doesNotMatch(JSON.stringify(nestedDetail), /NESTED_COORD_PRIVATE_PROMPT|NESTED_COORD_READ_VENDOR_PROSE|NESTED_GIT_VENDOR_SECRET/);
+});
+
+test('delayed land-batch more than 6h after batch creation preserves active branch visibility via file mtime while keeping DAG created_at', async t => {
+  const f = fixture(t);
+  const { repo, root, journal, save, branch } = f;
+  const nowMs = Date.now();
+  const createdTs = new Date(nowMs - 8 * 3600 * 1000).toISOString();
+  const workerEndTs = new Date(nowMs - 7.5 * 3600 * 1000).toISOString();
+  const landedTs = new Date(nowMs - 60 * 1000).toISOString();
+
+  save(join(repo, '.git/refs/heads/feat/ui'), 'a'.repeat(40));
+  save(join(root, 'instances/ui.json'), {
+    ...branch,
+    gate_evidence: { instance_id: branch.instance_id, created_at: createdTs },
+  });
+  const runPath = join(root, 'runs/delayed-land.json');
+  save(runPath, {
+    run_id: 'delayed-land', instance_id: branch.instance_id, target_ref: branch.target_ref,
+    created_at: createdTs, goal: 'delayed publication', planned_slices: ['s1'],
+    slices: {
+      s1: {
+        rounds: [{
+          round_id: 'r1', generation: 1, dispatch_kind: 'worker', state: 'finished', ok: true, fence_ok: true,
+          started_at: createdTs, ended_at: workerEndTs, pinned_oid: 'a'.repeat(40),
+          verify: { ok: true, exec_ms: 4 },
+        }],
+      },
+    },
+    landed: {
+      mode: 'full', landed_oid: 'a'.repeat(40), landed_at: landedTs,
+      slice_heads: { s1: 'a'.repeat(40) },
+    },
+  });
+  const landedDate = new Date(landedTs);
+  utimesSync(runPath, landedDate, landedDate);
+  // Production land-batch ledger event carries no instance_id
+  save(journal, jsonl([
+    { event_id: 'evt_land_delayed', ts: landedTs, component: 'worktree_occ', action: 'land_batch',
+      exit_code: 0, duration_ms: 15, is_anomaly: false, anomaly_type: 'NONE',
+      local_only: { repo, workspace: repo }, metrics: { run_id: 'delayed-land' } },
+  ]));
+
+  const status = await readStatus(repo, nowMs);
+  const runSummary = status.runs.find(r => r.run_id === 'delayed-land');
+  assert.ok(runSummary);
+  assert.equal(runSummary.updated_at, landedTs);
+  assert.equal(runSummary.last_event, 'batch_landed');
+
+  const ref = { repo, repo_name: basename(repo), updated_at: landedTs };
+  const view = sessions([{ ref, status }], null, nowMs, nowMs);
+  assert.equal(view.repos.length, 1);
+  assert.ok(view.repos[0].leads.some(l => l.name === 'feat/ui'), 'recently landed branch must stay visible in timeline');
+
+  const replay = await readTraceReplay(repo, nowMs);
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
 });

@@ -1202,17 +1202,17 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     }),
   };
 
-  // Positive: local shell reads, relative cd within repo, ordinary subdir, same-repo registered worktree, and published release symlink
+  // Positive: local shell reads (including line-number options cat -n, grep -n, rg -n), relative cd, ordinary subdir, same-repo registered worktree, and published release symlink
   save(transcriptPath, jsonl([
     { type: 'USER_INPUT', created_at: ts, content: 'LOCAL_INSPECTION' },
     localBranchStep, localBranchReceipt,
     { type: 'PLANNER_RESPONSE', step_index: 2, created_at: at(2), content: 'LOCAL_CHECKS',
       tool_calls: [
         { id: 'c1', name: 'run_command', arguments: {
-          CommandLine: 'cd packages/sub && cat index.mjs && cd ../.. && head -n 5 README.md && test -f README.md && echo EXISTS',
+          CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n -C 2 export packages/sub/index.mjs && test -f README.md && echo EXISTS',
         } },
         { id: 'c2', name: 'run_command', arguments: {
-          CommandLine: `git -C "${sameRepoWt}" status --short && cat "${pluginWorkflowsLink}"`,
+          CommandLine: `git -C "${sameRepoWt}" status --short && cat -nb "${pluginWorkflowsLink}"`,
         } },
         { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'packages/sub/index.mjs') } },
         { id: 'r2', name: 'read_file', arguments: { Path: join(sameRepoWt, 'child-file.mjs') } },
@@ -1229,9 +1229,17 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   assert.equal(okFacts[0].payload.conflict_steps, undefined);
   assert.doesNotMatch(JSON.stringify(okFacts.slice(1)), /host_shells|WORKFLOWS|child-file/);
 
-  // Negative matrix: foreign shell operands, relative cd escape, bare symlink read, nested independent .git repo, retired release, rogue plugin symlink
+  // Negative matrix: line-number options (cat -n, grep -n, rg -n, rg --files), foreign shell operands, relative cd escape, bare symlink read, nested independent .git repo, retired release, rogue plugin symlink
   for (const [badCall, expectConflict] of [
     [{ name: 'run_command', arguments: { CommandLine: `cat "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `cat -n "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat -nb ../foreign-repo/secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `grep -n SECRET "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'grep -rn SECRET ../foreign-repo' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `rg -n SECRET "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `rg --line-number -C 2 SECRET "${join(foreign, 'secret.txt')}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: `rg --files "${foreign}"` } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cat --unknown-arity-flag README.md' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'cat ../foreign-repo/secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cd ../foreign-repo && cat secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: `cat < "${join(foreign, 'secret.txt')}"` } }, true],
@@ -1259,4 +1267,36 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     assert.deepEqual(badFacts[0].payload.boundary_steps, [2], JSON.stringify(badCall));
     assert.deepEqual(badFacts[0].payload.conflict_steps, expectConflict ? [2] : undefined, JSON.stringify(badCall));
   }
+});
+
+test('readAncestors halts diverged stop walks at the fork base without traversing pre-fork root history', async t => {
+  const { repo } = fixture(t);
+  const common = join(repo, '.git');
+  const writeCommit = (label, parents = []) => {
+    const body = `tree ${'0'.repeat(40)}\n` + parents.map(p => `parent ${p}\n`).join('') + `\n${label}\n`;
+    const header = `commit ${Buffer.byteLength(body)}\0`;
+    const full = Buffer.concat([Buffer.from(header), Buffer.from(body)]);
+    const oid = createHash('sha1').update(full).digest('hex');
+    const dir = join(common, 'objects', oid.slice(0, 2));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, oid.slice(2)), deflateSync(full));
+    return oid;
+  };
+  // Build 40 pre-fork commits H0 -> ... -> H39 -> forkBase
+  let prev = null;
+  for (let i = 0; i < 40; i++) prev = writeCommit(`hist-${i}`, prev ? [prev] : []);
+  const forkBase = writeCommit('fork-base', [prev]);
+  // Main advances 2 commits past forkBase: forkBase -> M1 -> M2
+  const m1 = writeCommit('main-1', [forkBase]);
+  const m2 = writeCommit('main-2', [m1]);
+  // Feature branch commits forkBase -> C1 -> C2, while C3 is a later unreachable artifact
+  const c1 = writeCommit('feat-1', [forkBase]);
+  const c2 = writeCommit('feat-2', [c1]);
+  const c3 = writeCommit('feat-3-later', [c2]);
+
+  const cache = new Map();
+  const res = await readAncestors(common, [{ tip: c2, wanted: new Set([c1, c3]), stops: new Set([m2]) }], undefined, cache);
+  assert.deepEqual(res.get(c2), new Set([c1]));
+  // Interleaved stop overtake stops near forkBase rather than opening all 40 pre-fork commits
+  assert.ok(cache.size <= 10, `expected bounded traversal <= 10 commits, got ${cache.size}`);
 });
