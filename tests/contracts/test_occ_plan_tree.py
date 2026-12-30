@@ -734,15 +734,22 @@ class OccPlanTreeExam(OccTestBase):
         write_json(path, data)
         self.assertEqual(self.engine.active_branch(self.repo, "plan").merged_children[0].changed_files, ("leaf.txt",))
         entry["changed_files"] = ["stale"]
-        data["child_evidence"] = {f"{tip}:{self.base}": entry}
-        write_json(path, data)
-        stale = path.read_bytes()
-        [stored] = self.engine.active_branch(self.repo, "plan").merged_children
-        self.assertEqual(stored.changed_files, ())
-        with self.engine.open_branch_review(self.repo, "plan") as facts:
-            self.assertTrue(facts.merged_children_chain_valid)
-            self.assertEqual(facts.merged_children[0].changed_files, ("leaf.txt",))
-        self.assertEqual(path.read_bytes(), stale)
+        self.assertNotEqual(row["parent_before"], tip)
+        for mismatch, key, evidence in (
+            ("index_key", f"{tip}:{self.base}", entry),
+            ("parent_before", f"{tip}:{tip}", {**entry, "parent_before": tip}),
+        ):
+            with self.subTest(mismatch=mismatch):
+                data["child_evidence"] = {key: evidence}
+                write_json(path, data)
+                stale = path.read_bytes()
+                [stored] = self.engine.active_branch(self.repo, "plan").merged_children
+                self.assertEqual(stored.changed_files, ())
+                self.assertEqual(path.read_bytes(), stale)
+                with self.engine.open_branch_review(self.repo, "plan") as facts:
+                    self.assertTrue(facts.merged_children_chain_valid)
+                    self.assertEqual(facts.merged_children[0].changed_files, ("leaf.txt",))
+                self.assertEqual(path.read_bytes(), stale)
 
     def test_child_protection_and_directory_file_merge_conflict(self):
         self.child_contract = replace(self.child_contract, protect=("**/private",))
