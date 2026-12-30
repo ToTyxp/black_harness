@@ -73,16 +73,48 @@ def _unique_merge_base(repo, base, head):
     return os.fsdecode(bases[0]) if not result.returncode and len(bases) == 1 else None
 
 
-def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha):
-    if old_base == base_sha or not g.optional_ancestor(repo, old_base, base_sha):
+class _ReviewGitCache:
+    """Request-local memo for immutable commit-OID queries inside one frozen CoW checkout."""
+
+    def __init__(self, checkout):
+        self.checkout = checkout
+        self._exists = {}
+        self._ancestors = {}
+        self._merge_bases = {}
+
+    def commit_exists(self, oid):
+        if oid not in self._exists:
+            self._exists[oid] = g.commit_exists(self.checkout, oid)
+        return self._exists[oid]
+
+    def ancestor(self, older, newer):
+        key = (older, newer)
+        if key not in self._ancestors:
+            self._ancestors[key] = g.ancestor(self.checkout, older, newer)
+        return self._ancestors[key]
+
+    def optional_ancestor(self, older, newer):
+        return self.commit_exists(older) and self.commit_exists(newer) and self.ancestor(older, newer)
+
+    def unique_merge_base(self, base, head):
+        key = (base, head) if base <= head else (head, base)
+        if key not in self._merge_bases:
+            self._merge_bases[key] = _unique_merge_base(self.checkout, base, head)
+        return self._merge_bases[key]
+
+
+def _is_zero_overlap_sync(repo, old_base, old_head, base_sha, head_sha, *, cache=None):
+    opt_anc = cache.optional_ancestor if cache else (lambda a, b: g.optional_ancestor(repo, a, b))
+    umb = cache.unique_merge_base if cache else (lambda a, b: _unique_merge_base(repo, a, b))
+    if old_base == base_sha or not opt_anc(old_base, base_sha):
         return False
     if head_sha != old_head:
         parents = g.line(repo, "rev-list", "--parents", "-n", "1", head_sha).split()
         if parents != [head_sha, old_head, base_sha]:
             return False
-    prior_base = _unique_merge_base(repo, old_base, old_head)
-    current_base = _unique_merge_base(repo, base_sha, head_sha)
-    if not prior_base or not current_base or not _unique_merge_base(repo, old_head, base_sha):
+    prior_base = umb(old_base, old_head)
+    current_base = umb(base_sha, head_sha)
+    if not prior_base or not current_base or not umb(old_head, base_sha):
         return False
 
     # Treat a rename as a deletion and an addition so both paths enter the comparison.
@@ -135,11 +167,13 @@ def _diff_check(repo, revisions):
     return ReviewDiffCheck(tuple(conflicts), tuple(warnings))
 
 
-def _child_facts(repo, row):
+def _child_facts(repo, row, *, cache=None):
+    anc = cache.ancestor if cache else (lambda a, b: g.ancestor(repo, a, b))
+    umb = cache.unique_merge_base if cache else (lambda a, b: _unique_merge_base(repo, a, b))
     before, after, source = row.parent_before, row.parent_after, row.verified_sha
-    if not g.ancestor(repo, before, after) or not g.ancestor(repo, source, after):
+    if not anc(before, after) or not anc(source, after):
         return row, False
-    base = _unique_merge_base(repo, before, source)
+    base = umb(before, source)
     if not base:
         return row, False
     files = g.diff_paths(repo, base, source)
@@ -158,16 +192,18 @@ def _child_facts(repo, row):
     return replace(row, changed_files=files, merge_parents=parents), valid
 
 
-def _trunk_facts(repo, rows, base, head, changed):
+def _trunk_facts(repo, rows, base, head, changed, *, cache=None):
     if not rows:
-        return (), False, tuple(sorted(_interval_paths(repo, base, base, head)))
+        return (), False, tuple(sorted(_interval_paths(repo, base, base, head, cache=cache)))
+    exists = cache.commit_exists if cache else (lambda oid: g.commit_exists(repo, oid))
+    opt_anc = cache.optional_ancestor if cache else (lambda a, b: g.optional_ancestor(repo, a, b))
     children = []
     direct = set()
     tip = None
     valid = True
     for row in rows:
-        if all(g.commit_exists(repo, oid) for oid in (row.parent_before, row.parent_after, row.verified_sha)):
-            child, node_valid = _child_facts(repo, row)
+        if all(exists(oid) for oid in (row.parent_before, row.parent_after, row.verified_sha)):
+            child, node_valid = _child_facts(repo, row, cache=cache)
         else:
             child, node_valid = row, False
         children.append(child)
@@ -175,23 +211,25 @@ def _trunk_facts(repo, rows, base, head, changed):
         if not valid:
             continue
         if tip is None:
-            direct.update(_interval_paths(repo, base, base, row.parent_before))
+            direct.update(_interval_paths(repo, base, base, row.parent_before, cache=cache))
         elif tip != row.parent_before:
-            if not g.optional_ancestor(repo, tip, row.parent_before):
+            if not opt_anc(tip, row.parent_before):
                 valid = False
             else:
-                direct.update(_interval_paths(repo, base, tip, row.parent_before))
+                direct.update(_interval_paths(repo, base, tip, row.parent_before, cache=cache))
         tip = row.parent_after
-    if not valid or not g.optional_ancestor(repo, tip, head):
+    if not valid or not opt_anc(tip, head):
         return tuple(children), False, changed
     if tip != head:
-        direct.update(_interval_paths(repo, base, tip, head))
+        direct.update(_interval_paths(repo, base, tip, head, cache=cache))
     return tuple(children), True, tuple(sorted(direct))
 
 
-def _interval_paths(repo, base, start, end):
+def _interval_paths(repo, base, start, end, *, cache=None):
     if start == end:
         return set()
+    anc = cache.ancestor if cache else (lambda a, b: g.ancestor(repo, a, b))
+    umb = cache.unique_merge_base if cache else (lambda a, b: _unique_merge_base(repo, a, b))
     # A sync and a later direct edit can cancel in the endpoint diff. Collect
     # ordinary commits in one walk, excluding history already on the base.
     revisions = (end, f"^{start}", f"^{base}", "--")
@@ -200,15 +238,15 @@ def _interval_paths(repo, base, start, end):
     paths = {os.fsdecode(path) for path in names.split(b"\0") if path}
     for line in g.line(repo, "rev-list", "--merges", "--parents", *revisions).splitlines():
         commit, first, *others = line.split()
-        upstream = [parent for parent in others if g.ancestor(repo, parent, base)]
+        upstream = [parent for parent in others if anc(parent, base)]
         if len(others) == 1 and upstream:
-            common = _unique_merge_base(repo, first, upstream[0])
-            if common and _is_zero_overlap_sync(repo, common, first, upstream[0], commit):
+            common = umb(first, upstream[0])
+            if common and _is_zero_overlap_sync(repo, common, first, upstream[0], commit, cache=cache):
                 continue
         paths.update(g.diff_paths(repo, first, commit))
         # A manual resolution can discard upstream changes without changing the first parent.
         for parent in upstream:
-            common = _unique_merge_base(repo, first, parent)
+            common = umb(first, parent)
             paths.update(g.diff_paths(repo, common or first, parent))
     return paths
 
@@ -245,18 +283,23 @@ def open_branch_review(repo, state, target):
         # Only synchronous Git reads and isolated preflight checks use this snapshot.
         checkout = handle.checkout
         cleanup.callback(handle.mark_stopped)
+        git_cache = _ReviewGitCache(checkout)
         revisions = f"{base_sha}...{head_sha}"
         diff_stat = g.line(checkout, "diff", "--no-ext-diff", "--shortstat", revisions).strip()
         changed = g.diff_paths(checkout, revisions)
         check = _diff_check(checkout, revisions)
-        children, valid, direct = _trunk_facts(checkout, snapshot.merged_children, base_sha, head_sha, changed)
+        children, valid, direct = _trunk_facts(
+            checkout, snapshot.merged_children, base_sha, head_sha, changed, cache=git_cache,
+        )
         prior = last.reviewed_sha if last and last.contract_version == snapshot.contract_version else None
-        ancestor = bool(prior and g.optional_ancestor(checkout, prior, head_sha))
-        merge_base = _unique_merge_base(checkout, base_sha, head_sha)
-        prior_base = _unique_merge_base(checkout, last.main_base_sha, prior) if ancestor else None
+        ancestor = bool(prior and git_cache.optional_ancestor(prior, head_sha))
+        merge_base = git_cache.unique_merge_base(base_sha, head_sha)
+        prior_base = git_cache.unique_merge_base(last.main_base_sha, prior) if ancestor else None
         covered = tuple(row.parent_after for row in children
-                        if valid and ancestor and g.optional_ancestor(checkout, row.parent_after, prior))
-        sync = bool(ancestor and _is_zero_overlap_sync(checkout, last.main_base_sha, prior, base_sha, head_sha))
+                        if valid and ancestor and git_cache.optional_ancestor(row.parent_after, prior))
+        sync = bool(ancestor and _is_zero_overlap_sync(
+            checkout, last.main_base_sha, prior, base_sha, head_sha, cache=git_cache,
+        ))
         incremental = g.diff_paths(checkout, prior, head_sha) if ancestor else ()
         yield BranchReviewSnapshot(
             short_branch_name(target), target, child_wt, checkout, snapshot.instance_id,

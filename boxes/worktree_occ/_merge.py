@@ -19,8 +19,8 @@ from ._snapshots import (
     merge_receipts, qualified_merge_key, read_pins, registered_child, save_branch_snapshot,
 )
 from ._journals import (
-    _branch_runs, _check_composite, _finish_merge, _included_pending_merges, _merge_owner,
-    _unsealed_branch, discard_stale, pending_merge_ref,
+    _check_composite, _finish_merge, _included_pending_merges, _merge_owner,
+    _unsealed_branch, discard_stale, finish_included_merges, pending_merge_ref,
 )
 from ._landing import _finish_landing
 from ._records import child_ref
@@ -75,12 +75,15 @@ def _parent_scope_owner(state, delegation, previous):
     return owner
 
 
-def _require_parent_clear(state, dest, delegation):
+def _require_parent_clear(state, dest, delegation, *, hot_runs=None):
+    def for_branch(branch_ref):
+        return None if hot_runs is None else hot_runs.get(branch_ref, {}).values()
+
     if not delegation:
-        leases.require_clear(state, dest, "merge")
+        leases.require_clear(state, dest, "merge", runs=for_branch(dest))
         return
     # Publication and replay both require disjoint, known sibling scopes.
-    if leases.open_for(state, dest):
+    if leases.open_for(state, dest, runs=for_branch(dest)):
         raise BbxError("merge", "OPEN_LEASES", dest)
     for sibling in _records.for_parent(state, dest):
         if sibling.state != "ACTIVE" or sibling.delegation_id == delegation.delegation_id:
@@ -89,7 +92,8 @@ def _require_parent_clear(state, dest, delegation):
                 or sibling.parent_contract_version != delegation.parent_contract_version
                 or leases.scope_conflict(delegation.write_scope, sibling.write_scope)
                 or any(row.instance_id == sibling.child_instance_id and row.state == "UNKNOWN"
-                       for row in leases.open_for(state, child_ref(sibling.child_branch)))):
+                       for row in leases.open_for(state, child_ref(sibling.child_branch),
+                                                  runs=for_branch(child_ref(sibling.child_branch))))):
             raise BbxError("merge", "OPEN_LEASES", dest)
 
 
@@ -133,17 +137,18 @@ def _merge_branch_to_base(repo, state, branch, verified_sha, *, cleanup, subbran
             # Finish included child journals before taking their parent as a source or destination.
             pending = list(_included_pending_merges(repo, state, {dest}, destinations={target, dest}))
             needed = {parse_run_id(owner, phase="merge") for _, _, row in pending for owner in row["run_ids"]}
+            all_runs, hot_runs = state.runs_by_target()
             if subbranch:
-                needed.update(_branch_runs(state, dest))
-            runs = _branch_runs(state, target)
+                needed.update(all_runs.get(dest, ()))
+            runs = dict(all_runs.get(target, ()))
             for run_id in sorted(runs.keys() | needed):
                 locks.enter_context(state.run_lock(run_id))
-            for path, pending_path, row in pending:
-                if pending_path != paths[1]:
-                    _finish_merge(repo, state, path, pending_path, row)
-            leases.require_clear(state, target, "merge")
+            if recovered := finish_included_merges(repo, state, pending, skip_pending=paths[1]):
+                state.refresh_runs_by_target(all_runs, hot_runs, recovered)
+                runs = dict(all_runs.get(target, ()))
+            leases.require_clear(state, target, "merge", runs=hot_runs.get(target, {}).values())
             if subbranch:
-                _require_parent_clear(state, dest, _parent_scope_owner(state, delegation, paths[2]))
+                _require_parent_clear(state, dest, _parent_scope_owner(state, delegation, paths[2]), hot_runs=hot_runs)
             snapshot = load_branch_snapshot(state, target)
             if approved is not None and approved != snapshot:
                 raise BbxError("merge", "MERGE_CONFIRMATION_STALE", target)

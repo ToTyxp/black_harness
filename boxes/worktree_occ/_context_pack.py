@@ -1,6 +1,7 @@
 """Bounded, one-based context from a frozen base and explicit objective documents."""
 
 import ast
+from contextlib import ExitStack, contextmanager
 from io import StringIO
 from pathlib import Path
 import re
@@ -20,15 +21,64 @@ def encode(payload, limit):
     return prompt
 
 
+def _decode_text(data):
+    if b"\0" not in data:
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return None
+
+
 def text_blob(repo, entry):
     if entry.mode in _edits.REGULAR:
-        data = g.output(repo, "cat-file", "blob", entry.oid)
-        if b"\0" not in data:
-            try:
-                return data.decode("utf-8")
-            except UnicodeDecodeError:
-                return None
+        return _decode_text(g.output(repo, "cat-file", "blob", entry.oid))
     return None
+
+
+def _read_exact(stream, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise BbxError("git", "GIT_FAILED", "Incomplete blob")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+@contextmanager
+def _blob_reader(repo, regular_count):
+    """Stream one blob at a time over cat-file --batch when reading multiple regular blobs."""
+    if regular_count <= 1:
+        yield lambda entry: text_blob(repo, entry)
+        return
+    with ExitStack() as stack:
+        process = None
+
+        def read(entry):
+            nonlocal process
+            if entry.mode not in _edits.REGULAR:
+                return None
+            if process is None:
+                process = stack.enter_context(g.blob_batch(repo))
+            oid = entry.oid.encode("ascii")
+            expected = oid + b" blob " + str(entry.size).encode("ascii") + b"\n"
+            try:
+                process.stdin.write(oid + b"\n")
+                process.stdin.flush()
+                header = process.stdout.readline(len(expected) + 64)
+                if header != expected:
+                    raise BbxError("git", "GIT_FAILED", "Unexpected blob header")
+                data = _read_exact(process.stdout, entry.size)
+                if process.stdout.read(1) != b"\n":
+                    raise BbxError("git", "GIT_FAILED", "Incomplete blob")
+            except OSError as exc:
+                raise g._git_io_error(exc) from exc
+            return _decode_text(data)
+
+        yield read
 
 
 def _symbols(path, text, lines):
@@ -110,47 +160,54 @@ def initial(repo, state, run, attempt, policy):
              *(str(path) for path in sources.values() if not path.is_absolute())}
     base = attempt["base_sha"]
     files = _edits.entries(repo, base, sorted(paths))
-    for conflict in conflicts:
-        path = conflict["path"]
-        _pin(attempt, path, files[path])
+    staged_pins = [(conflict["path"], files[conflict["path"]]) for conflict in conflicts]
     remaining = policy.max_initial_bytes
-    for ref, entry, broad in dict.fromkeys(_references(repo, base, refs, files)):
-        if entry is None:
-            missing.append(ref.path)
-            continue
-        text = text_blob(repo, entry)
-        if entry.mode != "160000":
-            _pin(attempt, ref.path, entry)
-        if text is None:
-            kind = {"120000": "symlink", "160000": "gitlink"}.get(entry.mode, "binary")
-            record = dict(path=ref.path, kind=kind, size=entry.size)
-            records, key = omitted, (ref.path, kind)
-        else:
-            inline = ref.start_line is not None or not broad and entry.size <= policy.max_inline_bytes
-            record = _block(ref, text, inline)
-            if ref.start_line and len(record["text"].encode()) > policy.max_inline_bytes:
-                raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", ref.path)
-            records, key = blocks, (ref.path, inline, record.get("start_line"), record.get("end_line"))
-        if key not in records:
-            remaining -= len(encode(record, remaining).encode())
-            records[key] = record
+    items = list(dict.fromkeys(_references(repo, base, refs, files)))
+    regular_count = sum(1 for _, entry, _ in items if entry is not None and entry.mode in _edits.REGULAR)
+    regular_count += sum(
+        1 for path in sources.values()
+        if not path.is_absolute() and (entry := files.get(str(path))) is not None and entry.mode in _edits.REGULAR
+    )
     documents = {}
-    for key, path in sources.items():
-        if path.is_absolute():
-            if (path.is_symlink() or not path.is_file() or path.resolve().is_relative_to(repo)
-                    or path.resolve().is_relative_to(state.workspace_root)):
-                raise BbxError("context", "INVALID_CONTEXT_SOURCE", str(path))
-            with path.open("rb") as stream:
-                data = stream.read(policy.max_initial_bytes + 1)
-            if len(data) > policy.max_initial_bytes:
-                raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", key)
-            documents[key] = data.decode()
-        else:
-            name = str(path)
-            if name not in files or (text := text_blob(repo, files[name])) is None:
-                raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
-            _pin(attempt, name, files[name])
-            documents[key] = text
+    with _blob_reader(repo, regular_count) as read_text:
+        for ref, entry, broad in items:
+            if entry is None:
+                missing.append(ref.path)
+                continue
+            text = read_text(entry)
+            if entry.mode != "160000":
+                staged_pins.append((ref.path, entry))
+            if text is None:
+                kind = {"120000": "symlink", "160000": "gitlink"}.get(entry.mode, "binary")
+                record = dict(path=ref.path, kind=kind, size=entry.size)
+                records, key = omitted, (ref.path, kind)
+            else:
+                inline = ref.start_line is not None or not broad and entry.size <= policy.max_inline_bytes
+                record = _block(ref, text, inline)
+                if ref.start_line and len(record["text"].encode()) > policy.max_inline_bytes:
+                    raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", ref.path)
+                records, key = blocks, (ref.path, inline, record.get("start_line"), record.get("end_line"))
+            if key not in records:
+                remaining -= len(encode(record, remaining).encode())
+                records[key] = record
+        for key, path in sources.items():
+            if path.is_absolute():
+                if (path.is_symlink() or not path.is_file() or path.resolve().is_relative_to(repo)
+                        or path.resolve().is_relative_to(state.workspace_root)):
+                    raise BbxError("context", "INVALID_CONTEXT_SOURCE", str(path))
+                with path.open("rb") as stream:
+                    data = stream.read(policy.max_initial_bytes + 1)
+                if len(data) > policy.max_initial_bytes:
+                    raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED", key)
+                documents[key] = data.decode()
+            else:
+                name = str(path)
+                if name not in files or (text := read_text(files[name])) is None:
+                    raise BbxError("context", "INVALID_CONTEXT_SOURCE", name)
+                staged_pins.append((name, files[name]))
+                documents[key] = text
+    for path, entry in staged_pins:
+        _pin(attempt, path, entry)
     attempt["missing_context_refs"] = missing
     return dict(context=list(blocks.values()), omitted_non_text=list(omitted.values()),
                 missing_context_refs=missing, documents=documents)
@@ -161,15 +218,22 @@ def supplement(repo, attempt, reads, policy, number, total, identity):
         raise BbxError("context", "CONTEXT_ROUNDS_EXCEEDED")
     base = attempt["base_sha"]
     files = _edits.entries(repo, base, sorted({read.path for read in reads}))
-    blocks = []
-    for read in reads:
-        entry = files.get(read.path)
-        if entry is None:
-            blocks.append(dict(path=read.path, missing=True))
-            continue
-        if (text := text_blob(repo, entry)) is None:
-            raise BbxError("context", "CONTEXT_NOT_TEXT", read.path)
-        blocks.append(_block(read, text, clamp_end=True))
-        _pin(attempt, read.path, entry)
+    regular_count = sum(
+        1 for read in reads if (entry := files.get(read.path)) is not None and entry.mode in _edits.REGULAR
+    )
+    blocks, staged_pins = [], []
+    with _blob_reader(repo, regular_count) as read_text:
+        for read in reads:
+            entry = files.get(read.path)
+            if entry is None:
+                blocks.append(dict(path=read.path, missing=True))
+                continue
+            if (text := read_text(entry)) is None:
+                raise BbxError("context", "CONTEXT_NOT_TEXT", read.path)
+            blocks.append(_block(read, text, clamp_end=True))
+            staged_pins.append((read.path, entry))
     limit = min(policy.max_read_bytes_per_round, policy.max_total_read_bytes - total)
-    return encode(dict(identity, context=blocks), limit)
+    encoded = encode(dict(identity, context=blocks), limit)
+    for path, entry in staged_pins:
+        _pin(attempt, path, entry)
+    return encoded

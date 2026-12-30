@@ -165,7 +165,7 @@ def _with_cleanup_failure(code, detail, diagnostic):
     return 1, diagnostic + detail
 
 
-def _run(target, suite_scratch, extra_env):
+def _run(target, suite_scratch, extra_env, *, keep_pass_output=True):
     start = perf_counter()
     result = None
     try:
@@ -176,6 +176,8 @@ def _run(target, suite_scratch, extra_env):
             raise
         diagnostic = f"Scratch directory cleanup failed for {target}: {type(exc).__name__}: {exc}\n"
         result = _with_cleanup_failure(*result, diagnostic)
+    if not keep_pass_output and result[0] == 0:
+        result = (0, "")
     return *result, perf_counter() - start
 
 
@@ -241,11 +243,14 @@ def _print_failures(failures):
 def _run_tasks(tasks, suite_scratch, extra_env, granularity, max_workers):
     failures = []
     with ThreadPoolExecutor(max_workers=min(len(tasks), max_workers)) as pool:
-        pending = {pool.submit(_run, task, suite_scratch, extra_env): task for task in tasks}
+        pending = {
+            pool.submit(_run, task, suite_scratch, extra_env, keep_pass_output=False): task
+            for task in tasks
+        }
         for future in as_completed(pending):
+            task = pending.pop(future)
             code, output, elapsed = future.result()
             status = "FAIL" if code else "PASS"
-            task = pending[future]
             print(f"{status} {task} ({elapsed:.2f}s)", flush=True)
             if code:
                 print(output.rstrip(), flush=True)

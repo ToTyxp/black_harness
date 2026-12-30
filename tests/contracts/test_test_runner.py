@@ -597,3 +597,30 @@ class Shared(RuntimeTestBase):
         self.assertEqual(header, "=== FAILED SUMMARY (30 failed) ===")
         self.assertTrue(lines)
         self.assertEqual(lines, failures[:len(lines)])
+
+    def test_scheduled_passing_tasks_release_output_while_preserving_failures(self):
+        self.write_module("noisy", _case("LoudPass", 0, "print('x' * 65536)")
+                          + _case("Broken", 0, "print('failure marker'); self.fail('boom')"))
+        loud = "tests.sample.test_noisy.LoudPass"
+        broken = "tests.sample.test_noisy.Broken"
+        returned = {}
+        real_run = runner._run
+
+        def spy_run(target, suite_scratch, extra_env, *, keep_pass_output=True):
+            result = real_run(target, suite_scratch, extra_env, keep_pass_output=keep_pass_output)
+            returned[target] = (keep_pass_output, result[0], result[1])
+            return result
+
+        with (patch.object(runner, "ROOT", self.root),
+              patch.object(runner, "_run", side_effect=spy_run),
+              redirect_stdout(StringIO()) as stream):
+            status = runner._run_tasks([loud, broken], self.root, {}, "class", 2)
+        self.assertEqual(status, 1)
+        self.assertEqual(returned[loud], (False, 0, ""))
+        self.assertEqual(returned[broken][:2], (False, 1))
+        self.assertIn("failure marker", returned[broken][2])
+        self.assertIn("AssertionError: boom", returned[broken][2])
+        output = stream.getvalue()
+        self.assertIn(f"PASS {loud} (", output)
+        self.assertIn(f"FAIL {broken} (", output)
+        self.assertIn("=== FAILED SUMMARY (1 failed) ===", output)

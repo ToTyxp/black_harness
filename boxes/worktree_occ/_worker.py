@@ -58,14 +58,19 @@ def _prompt(repo, state, run, item, attempt, policy):
         and run["goal"] != frozen_spec.get("intent")
     ):
         payload["goal"] = run["goal"]
-    payload.update(_context_pack.initial(repo, state, run, attempt, policy))
+    staged = {**attempt, "dynamic_read_pins": list(attempt["dynamic_read_pins"])}
+    payload.update(_context_pack.initial(repo, state, run, staged, policy))
     if "rebase_conflicts" in attempt:
         payload.pop("edits", None)
         payload["rebase_conflicts"] = attempt["rebase_conflicts"]
     # Keep shared inputs ahead of slice-specific fields for prompt caching.
     shared = ("instance_id", "base_sha", "branch_goal", "plan_role", "documents")
     prefix = {key: payload[key] for key in shared if key in payload}
-    return _context_pack.encode(prefix | payload, policy.max_initial_bytes)
+    prompt = _context_pack.encode(prefix | payload, policy.max_initial_bytes)
+    attempt["dynamic_read_pins"] = staged["dynamic_read_pins"]
+    if "missing_context_refs" in staged:
+        attempt["missing_context_refs"] = staged["missing_context_refs"]
+    return prompt
 
 
 def _turn(rounds, repo, state, run, item, attempt, prompt, session, number, previous, policy):

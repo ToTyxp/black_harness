@@ -2,12 +2,13 @@
 
 from hashlib import sha256
 from io import BytesIO
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
+import tempfile
 from typing import NamedTuple
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ from . import _locators
 from ._state import State, directory, read_json, scan, sync_directory, write_bytes_atomic, write_json
 
 REF_ROOT = "refs/bbx/v10"
+_MAX_BATCH_STDERR_BYTES = 65536
 _WORKER_PATHS = (".", ":(top,exclude).task-tmp", ":(top,exclude).jj")
 _TRACKED_DIFF = ("--no-ext-diff", "--ignore-submodules=none")
 IDENTITY_CONFIG = {
@@ -51,6 +53,15 @@ def git_command(repo, *args):
             "-c", "core.fsmonitor=false", *args]
 
 
+def _git_io_error(exc):
+    return BbxError("git", "GIT_FAILED", str(exc))
+
+
+def _require_git_success(command, code, stderr):
+    if code:
+        raise BbxError("git", "GIT_FAILED", os.fsdecode(stderr).strip() or command, exit_code=code)
+
+
 def _git_failure(result, command):
     return BbxError("git", "GIT_FAILED", os.fsdecode(result.stderr).strip() or command,
                     exit_code=result.returncode)
@@ -60,10 +71,70 @@ def git(repo, *args, input=None, check=True, env=None):
     try:
         result = subprocess.run(git_command(repo, *args), input=input, capture_output=True, env=git_env(env))
     except OSError as exc:
-        raise BbxError("git", "GIT_FAILED", str(exc)) from exc
-    if check and result.returncode:
-        raise _git_failure(result, args[0])
+        raise _git_io_error(exc) from exc
+    if check:
+        _require_git_success(args[0], result.returncode, result.stderr)
     return result
+
+
+def _check_batch_exit(process, diagnostics):
+    if process.returncode:
+        try:
+            diagnostics.seek(0)
+            stderr = diagnostics.read(_MAX_BATCH_STDERR_BYTES)
+        except OSError as exc:
+            raise _git_io_error(exc) from exc
+        _require_git_success("cat-file", process.returncode, stderr)
+
+
+def _close_batch_process(process, *, abort=False):
+    try:
+        if process.stdin is not None:
+            with suppress(OSError):
+                process.stdin.close()
+        if abort and process.stdout is not None:
+            with suppress(OSError):
+                process.stdout.close()
+        if process.poll() is None:
+            if not abort:
+                process.wait()
+            else:
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    with suppress(OSError):
+                        process.kill()
+                    process.wait()
+    finally:
+        if process.stdout is not None:
+            with suppress(OSError):
+                process.stdout.close()
+
+
+@contextmanager
+def blob_batch(repo):
+    """Stream frozen Git blobs from one cat-file --batch process with isolated stderr diagnostics."""
+    with ExitStack() as files:
+        try:
+            diagnostics = files.enter_context(tempfile.TemporaryFile())
+            process = subprocess.Popen(
+                git_command(repo, "cat-file", "--batch"), env=git_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+            )
+        except OSError as exc:
+            raise _git_io_error(exc) from exc
+        try:
+            yield process
+        except BaseException as exc:
+            _close_batch_process(process, abort=True)
+            if isinstance(exc, BrokenPipeError):
+                _check_batch_exit(process, diagnostics)
+                raise _git_io_error(exc) from exc
+            if isinstance(exc, BbxError) and exc.phase == "git" and exc.code == "GIT_FAILED":
+                _check_batch_exit(process, diagnostics)
+            raise
+        _close_batch_process(process)
+        _check_batch_exit(process, diagnostics)
 
 
 def output(repo, *args, **kwargs):
