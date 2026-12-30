@@ -135,12 +135,6 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.assertEqual(codes, [0, 0], receipts)
         return receipts
 
-    def test_parallel_children_review_sync_merge_and_gc(self) -> None:
-        self._deliver_tree(cleanup=False)
-
-    def test_merge_cleanup_collects_children(self):
-        self._deliver_tree(cleanup=True)
-
     def test_replay_cleanup_collects_sealed_children(self):
         repo = self.tmp / "replay"
         head = self.init_repo(repo)
@@ -163,7 +157,7 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
         self.cli("merge-main", str(repo), "feat/tree", head, "--cleanup")
         self.assertFalse(worker.exists())
 
-    def _deliver_tree(self, cleanup):
+    def test_parallel_children_review_sync_merge_and_gc(self) -> None:
         repo = self.tmp / "plan-tree"
         main_sha = self.init_repo(repo)
         self.enterContext(patch("tempfile.tempdir", str(self.tmp)))
@@ -334,18 +328,25 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
             }},
         })
         self.assertEqual(approval["decision"], "force_ask")
-        merged = self.cli("merge-main", str(repo), trunk, final_head, *(["--cleanup"] if cleanup else []))
+        merge_args = ("merge-main", str(repo), trunk, final_head)
+        merged = self.cli(*merge_args)
         self.assertEqual(merged["dest_ref"], "refs/heads/main")
-        self.assertEqual(trunk_wt.exists(), not cleanup)
+        self.assertTrue(trunk_wt.exists())
         self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final_head)
         self.assertEqual(self.cli("status", str(repo))["branches"], [])
-        if not cleanup:
-            collected = self.cli("gc", str(repo), "--apply")
-            self.assertEqual(collected["removed_clones"], [])
-            self.assertEqual(collected["removed_graphs"], [])
+        collected = self.cli("gc", str(repo), "--apply")
+        self.assertEqual(collected["removed_clones"], [])
+        self.assertEqual(collected["removed_graphs"], [])
         self.assertFalse(any(path.exists() for path in workers | graphs | journals))
         actions = [row["action"] for row in ledger_rows(self.log_dir) if row["action"].startswith("merge_")]
         self.assertEqual(actions, ["merge_branch", "merge_branch", "merge_main"])
+        self.assertTrue(trunk_wt.exists())
+        replay = self.cli(*merge_args, "--cleanup")
+        self.assertEqual(replay["dest_ref"], "refs/heads/main")
+        self.assertFalse(trunk_wt.exists())
+        self.assertFalse(any(path.exists() for path in workers | graphs | journals))
+        self.assertEqual(git(repo, "rev-parse", "HEAD").stdout.strip(), final_head)
+        self.assertEqual(self.cli("status", str(repo))["branches"], [])
 
     def test_merge_blocks_child_changes_to_trunk_protected_path(self) -> None:
         repo = self.tmp / "protected-tree"
@@ -393,6 +394,14 @@ class AssemblyPlanTreeTests(_assembly_test_base.RuntimeTestBase):
                     with patch.object(self.runtime.runner, "run_turn", return_value=ISSUES):
                         blocked = self.cli("review", *trunk_args, "--focus", "Inspect integration")
                     self.assertEqual(blocked["verdict"], "ISSUES_FOUND")
+                    with patch.object(self.runtime.runner, "run_turn", return_value=ISSUES) as model:
+                        retried = self.cli("review", *trunk_args)
+                        model.assert_called_once()
+                    scope = json.loads(model.call_args.args[0].prompt)["scope"]
+                    self.assertEqual(scope["prior_review"], blocked["out_path"])
+                    self.assertIsNone(retried["prior_reviewed_sha"])
+                    self.assertEqual(retried["review_mode"], "trunk_final")
+                    self.assertEqual((retried["reviewed_sha"], retried["verdict"]), (child_head, "ISSUES_FOUND"))
                     with patch.object(self.runtime.runner, "run_turn", return_value=PASS) as model:
                         alternate = self.cli("review", *trunk_args, "--plan", str(alternate_plan))
                         model.assert_called_once()

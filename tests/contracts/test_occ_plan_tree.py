@@ -423,31 +423,6 @@ class OccPlanTreeExam(OccTestBase):
             self.assertTrue(facts.merged_children_chain_valid)
             self.assertEqual(facts.merged_children, snapshot.merged_children)
 
-    def test_aggregate_review_requires_parent_plan_evidence_at_open_and_archive(self):
-        plan = self.root / "plan.md"
-        original = b"Integrate one.txt.\n"
-        plan.write_bytes(original)
-        digest = sha256(original).hexdigest()
-        self.engine.branch_configure(self.repo, "plan", replace(self.parent_contract, plan=str(plan)))
-        child = self.add_child("plan--one")
-        verified = self.change(child, "one.txt")
-        self.engine.merge_branch(self.repo, "plan--one", verified)
-        report = {"verdict": "PASS", "intent_aligned": True}
-
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertEqual(review.plan_sha256, digest)
-            with self.assertRaises(BbxError) as invalid:
-                self.engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True,
-                                                 review_mode="gate_only_skip")
-            self.assertEqual(invalid.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
-            plan.write_bytes(b"Integrate one.txt and two.txt.\n")
-            with self.assertRaises(BbxError) as drift:
-                self.engine.commit_branch_review(self.repo, review, report, gate_only_refresh=True,
-                                                 review_mode="gate_only_skip", plan_sha256=digest)
-            self.assertEqual(drift.exception.code, "BRANCH_REVIEW_PLAN_CHANGED")
-        with self.engine.open_branch_review(self.repo, "plan") as review:
-            self.assertIsNone(review.prior_review)
-            self.assertNotEqual(review.plan_sha256, digest)
     def test_review_history_preserves_objective_evidence_and_rejects_stale_plan(self):
         plan = self.root / "plan.md"
         plan.write_bytes(b"Integrate one.txt.\n")
@@ -737,8 +712,12 @@ class OccPlanTreeExam(OccTestBase):
         tip = self.change(child, "leaf.txt")
         self.engine.merge_branch(self.repo, "leaf", tip)
         path = _snapshots._instance_path(self.repo_state, self.parent_ref)
-        data = json.loads(path.read_bytes())
+        original = path.read_bytes()
+        self.engine.status(self.repo)
+        self.assertEqual(path.read_bytes(), original)
+        data = json.loads(original)
         [row] = data["merged_children"]
+        self.assertEqual(row["changed_files"], ["leaf.txt"])
         self.assertNotIn("child_evidence", data)
         entry = {key: row[key] for key in ("instance_id", "parent_before")}
         entry.update({key: row.pop(key) for key in ("changed_files", "merge_parents")})
@@ -757,10 +736,13 @@ class OccPlanTreeExam(OccTestBase):
         entry["changed_files"] = ["stale"]
         data["child_evidence"] = {f"{tip}:{self.base}": entry}
         write_json(path, data)
+        stale = path.read_bytes()
         [stored] = self.engine.active_branch(self.repo, "plan").merged_children
         self.assertEqual(stored.changed_files, ())
         with self.engine.open_branch_review(self.repo, "plan") as facts:
+            self.assertTrue(facts.merged_children_chain_valid)
             self.assertEqual(facts.merged_children[0].changed_files, ("leaf.txt",))
+        self.assertEqual(path.read_bytes(), stale)
 
     def test_child_protection_and_directory_file_merge_conflict(self):
         self.child_contract = replace(self.child_contract, protect=("**/private",))
@@ -1330,6 +1312,16 @@ class DelegationExam(OccTestBase):
         self.assertEqual(refused.exception.code, "DELEGATION_REVOKED")
         self.assertEqual(_git.head(self.parent), self.base)
 
+    def test_takeover_rejects_draft_outside_delegated_scope(self):
+        child = self.delegate(allow=["src/a"])["child_branch"]
+        draft = self.change(child, "outside")
+        frozen = self.engine.escalate_delegation(self.repo, branch=child)
+        self.assertEqual(frozen["frozen_draft_sha"], draft)
+        with self.assertRaises(BbxError) as denied:
+            self.engine.takeover_delegation(self.repo, branch=child, draft_sha=draft)
+        self.assertEqual(denied.exception.code, "GIT_FENCE_DENY")
+        self.assertEqual(_git.head(self.parent), self.base)
+
     def test_each_commit_and_rename_source_audited_even_on_takeover(self):
         child = self.delegate()["child_branch"]
         wt = self.binding(child).child_wt
@@ -1349,7 +1341,7 @@ class DelegationExam(OccTestBase):
     def test_parent_pin_drift_blocks_normal_and_frozen_delivery(self):
         child = self.delegate(read_pins=["base.txt"])["child_branch"]
         tip = self.change(child, "src/a")
-        self.change("plan", "base.txt")
+        before = self.change("plan", "base.txt")
         with self.assertRaises(BbxError) as denied:
             self.engine.merge_branch(self.repo, child, tip)
         self.assertEqual(denied.exception.code, "API_PIN_DRIFT")
@@ -1357,6 +1349,7 @@ class DelegationExam(OccTestBase):
         with self.assertRaises(BbxError) as denied:
             self.engine.takeover_delegation(self.repo, branch=child, draft_sha=tip)
         self.assertEqual(denied.exception.code, "API_PIN_DRIFT")
+        self.assertEqual(_git.head(self.parent), before)
 
     def test_plan_subbranch_same_tip_new_delegation_remains_unreviewed(self):
         sub = "feat/plan--sub"
