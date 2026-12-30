@@ -287,6 +287,8 @@ class LeaseAdmissionExam(LeaseKernelBase):
             self.assertEqual(self.wait(key), result)
         self.assertEqual(_git.line(self.child, "rev-parse", "HEAD^"), tip)
 
+
+class LeaseContentionExam(LeaseKernelBase):
     def test_stop_requires_matching_bound_evidence_and_keeps_unknown_exclusive(self):
         ticket, = self.submit("stop", spec("one", "src/**")).tickets
         key = ticket.lease_id
