@@ -1,7 +1,7 @@
 import { basename, join } from 'node:path';
 import { ACTIVE_WINDOW_HOURS, LEDGER_CACHE_MAX_BYTES, OCC_JSON_CACHE_MAX_BYTES, RETENTION_DAYS,
   DETAIL_TEXT_BUDGET_BYTES, VERIFY_TAIL_MAX_BYTES } from './config.mjs';
-import { CanonicalFact, QueryError, agyDetailId, boolean, count, detailId, goalSummary, identifier, positiveCount,
+import { CanonicalFact, QueryError, agyDetailId, boolean, commitOid, count, detailId, goalSummary, identifier, positiveCount,
   publicError, rate, signedInt, mergeHistoryFields, ObserverBranch, ObserverMerge, ObserverRun, ObserverReadTurn,
   projectObserverStatus } from './projection.mjs';
 import { ByteBudgetLru, checkoutPaths, childPath, hash, inspect, isOid, names, probePid,
@@ -253,7 +253,23 @@ function localReceiptIds(linked, facts, paths, delegateEvents = new Map()) {
   }
   for (const [did, info] of delegations) if (!info) delegations.delete(did);
   for (const lid of duplicateLeases) traceByLease.delete(lid);
-  return { instances, runs, sessions, leases, delegations, delegateEvents, traceByInstance, traceByRun, traceByLease };
+  const refreshReviews = new Map();
+  for (const [id, row] of linked.instances) {
+    if (!instances.has(id)) continue;
+    for (const r of row.reviews ?? []) {
+      const sha = commitOid(r?.reviewed_sha);
+      if ((r?.gate_only_refresh === true || r?.mode === 'gate_only_skip') && positiveCount(r.round) && sha) {
+        refreshReviews.set(`${id}:${r.round}`, {
+          reviewed_sha: sha,
+          verdict: r.verdict ?? null,
+          intent_aligned: r.intent_aligned ?? null,
+          contract_version: r.contract_version ?? null,
+          branch: short(row.target_ref),
+        });
+      }
+    }
+  }
+  return { instances, runs, sessions, leases, delegations, delegateEvents, refreshReviews, traceByInstance, traceByRun, traceByLease };
 }
 
 function conversationReceipts(receipts, pointers) {

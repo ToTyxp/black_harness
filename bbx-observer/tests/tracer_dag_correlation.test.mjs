@@ -570,3 +570,99 @@ test('confirmed-stopped synchronous worker remains cancelled across start, inter
     rounds: [recastRow, { round_id: 'r2', generation: 2, dispatch_kind: 'edits', ok: true, state: 'finished' }] },
   'cancelled', [], false);
 });
+
+test('gate_only_skip review refresh pairs its anonymous hook, keeps intermediate coordinator billing, and guards spoofs', () => {
+  const sha = 'e'.repeat(40);
+  const inst = fact('occ_instance', 'inst', {
+    instance_id: 'i', target_ref: 'refs/heads/feat/i', contract_version: 1, created_at: ts(0),
+    reviews: [
+      { ...review(1, 1, 'a'.repeat(40)), contract_version: 1, gate_only_refresh: false, review_mode: 'trunk_final' },
+      { ...review(2, 3, sha), contract_version: 1, gate_only_refresh: true, review_mode: 'gate_only_skip' },
+    ],
+  }, 0);
+  const mergeFact = fact('occ_merge', 'merge', {
+    instance_id: 'i', target_ref: 'refs/heads/feat/i', dest_ref: 'refs/heads/main',
+    verified_sha: sha, main_after: sha, merged_at: ts(10),
+  }, 10);
+  const hdr = fact('agy_header', 'hdr', { conv_id: 'coord', kind: 'coordinator', single_repo: false }, 0);
+  const refreshCall = (patch = {}, stepIndex = 1, n = 4) => fact('agy_step_meta', `refresh-${stepIndex}`,
+    Object.fromEntries(Object.entries({
+      conv_id: 'coord', step_index: stepIndex, created_at: ts(n), tool_name: 'bbx_review',
+      instance_id: 'i', call_branch: 'feat/i', round: 2, contract_version: 1, reviewed_sha: sha,
+      verdict: 'PASS', intent_aligned: true, gate_only_refresh: true, ok: true, ...patch,
+    }).filter(([, v]) => v !== undefined)), n);
+  const anonHook = (id, n) => fact('ledger_hook', id, {
+    event_id: id, component: 'runtime_hook', provider: 'agy', action: 'post_tool_bbx',
+    conv_id: 'coord', workspace: repo, exit_code: 0,
+  }, n);
+  const mergeOp = fact('ledger_occ_op', 'merge-op', {
+    event_id: 'merge-evt', component: 'worktree_occ', action: 'merge_main',
+    verified_sha: sha, branch: 'feat/i', exit_code: 0,
+  }, 9);
+  const mergeCall = fact('agy_step_meta', 'merge-call', {
+    conv_id: 'coord', step_index: 3, created_at: ts(9), tool_name: 'bbx_merge_main',
+    preflight_event_id: 'merge-evt', instance_id: 'i', call_branch: 'feat/i',
+    target_ref: 'refs/heads/feat/i', dest_ref: 'refs/heads/main', verified_sha: sha, ok: true,
+  }, 9);
+  const agyStep = (idx, n, tokens) => fact('ledger_agy_step', `step-${idx}`, {
+    event_id: `step-${idx}`, provider: 'agy', action: 'agy_response',
+    conv_id: 'coord', step_index: idx, step_ts: ts(n), metrics: { input_tokens: tokens, output_tokens: 2 },
+  }, n);
+
+  const physicalFacts = [
+    inst, mergeFact,
+    anonHook('anon-refresh', 5),
+    agyStep(1, 4, 11),
+    agyStep(2, 7, 23),
+    mergeOp, agyStep(3, 9, 19),
+  ];
+  const baseFacts = [...physicalFacts, hdr, refreshCall(), mergeCall];
+  const linked = link(baseFacts);
+  const counts = {
+    instances: 1, merges: 1, reviews: 2, history_reviews: 0, runs: 0, delegations: 0,
+    slice_rounds: 0, started_attempts: 0, ledger_events: 5, ledger_turns: 0, agy_steps: 3, hooks: 1, occ_ops: 1,
+  };
+  const replay = {
+    facts: physicalFacts,
+    linked,
+    snapshot: {
+      traces: reduceTraceGraphs(linked), raw_counts: counts, accounted_counts: counts,
+      orphan_facts: linked.orphan_facts,
+    },
+  };
+  assert.deepEqual(replay.linked.steps.map(s => [s.step_index, s.trace_id]), [
+    [1, 'tree:i'], [2, 'tree:i'], [3, 'tree:i'],
+  ]);
+  assert.deepEqual(replay.linked.grants.agy.get('coord').allowedSteps, new Set([1, 3]));
+  const tree = replay.snapshot.traces.find(g => g.trace_id === 'tree:i');
+  assert.equal(tree.bill.llm.input_tokens, 11 + 23 + 19);
+  assert.equal(replay.snapshot.traces.find(g => g.trace_id === 'unbound_stream')?.bill.llm.input_tokens ?? null, null);
+  assert.equal(auditReplay(replay).dual_bill_ok, true);
+
+  // Multi-hook ambiguity after a single refresh call breaks interval billing onto unbound_stream.
+  const twoHooks = link([...baseFacts, anonHook('anon-extra', 6)]);
+  assert.equal(twoHooks.steps.find(s => s.step_index === 2).trace_id, 'unbound_stream');
+
+  // Every required refresh corroboration field and single-claim invariant must hold.
+  for (const invalidPatch of [
+    { instance_id: 'other' },
+    { round: 1 },
+    { round: 3 },
+    { reviewed_sha: 'f'.repeat(40) },
+    { gate_only_refresh: false },
+    { gate_only_refresh: undefined },
+    { verdict: 'ISSUES_FOUND' },
+    { call_branch: 'feat/other' },
+    { ok: false },
+  ]) {
+    const bad = link([
+      inst, mergeFact, hdr, refreshCall(invalidPatch), anonHook('anon-refresh', 5),
+      agyStep(1, 4, 11), agyStep(2, 7, 23), mergeOp, mergeCall, agyStep(3, 9, 19),
+    ]);
+    assert.equal(bad.grants.agy.get('coord').allowedSteps.has(1), false);
+    assert.equal(bad.steps.find(s => s.step_index === 2).trace_id, 'unbound_stream');
+  }
+  const duplicateClaim = link([...baseFacts, refreshCall({}, 4, 8)]);
+  assert.equal(duplicateClaim.grants.agy.get('coord').allowedSteps.has(1), false);
+  assert.equal(duplicateClaim.grants.agy.get('coord').allowedSteps.has(4), false);
+});

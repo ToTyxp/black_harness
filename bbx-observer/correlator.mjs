@@ -1,6 +1,7 @@
 import { CanonicalFact, OrphanFact, QueryError, agyDetailId, commitOid, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
 
 const mergeOid = value => commitOid(value) ?? value;
+const reviewOid = value => commitOid(value) ?? identifier(value);
 
 const time = value => Date.parse(value);
 const short = value => value?.replace(/^refs\/heads\//, '');
@@ -104,6 +105,8 @@ function instanceRows(facts, orphan) {
       const valid = proof && ['reviewed_sha', 'main_base_sha', 'contract_version'].every(k => proof[k] === review[k]);
       const bound = valid ? proof : {};
       const entry = { ...review, instance_id: id,
+        ...(review.gate_only_refresh == null && bound.gate_only_refresh != null
+          ? { gate_only_refresh: bound.gate_only_refresh } : {}),
         prior_reviewed_sha: review.prior_reviewed_sha ?? bound.prior_reviewed_sha ?? null,
         mode: review.mode ?? review.review_mode ?? bound.review_mode ??
           (review.gate_only_refresh || bound.gate_only_refresh ? 'gate_only_skip' : 'trunk_final'),
@@ -522,47 +525,56 @@ function recoverPlans(instances, runs, calls) {
   }
 }
 
-// An anonymous successful branch or subbranch-merge hook follows the planner call.
+// An anonymous successful post_tool_bbx hook follows a verified preflight-less BBX call.
 // Pair hooks only within a single verified step group when count <= group size.
-function physicalCalls(list) {
+function physicalCalls(list, blocked = null) {
   const bound = new Set(list.filter(c => c.transcript && c.row && c.receipt_id).map(c => c.receipt_id));
   const ordered = list.filter(c => !c.hook || c.row || !bound.has(c.receipt_id))
     .sort((a, b) => time(a.ts) - time(b.ts) ||
       ((a.step_index ?? Infinity) - (b.step_index ?? Infinity)) ||
       Number(b.transcript) - Number(a.transcript));
+  const boundaryTimes = blocked
+    ? [...blocked.values()].map(time).filter(Number.isFinite)
+    : [];
   const groups = [];
-  let current = null, lastTranscriptTs = null;
+  let current = null, lastTranscriptTs = null, lastPreflightStep = null;
   for (const call of ordered) {
     if (call.transcript) {
-      const eligible = Boolean((call.opening || call.merging) && call.verified &&
-        !call.preflight_event_id && call.row?.trace_id);
-      const sameStepGroup = current && !current.hooks.length && eligible &&
-        call.step_index != null && current.step_index === call.step_index;
-      if (sameStepGroup) {
-        current.calls.push(call);
-      } else if (!eligible) {
-        if (current && !current.hooks.length && lastTranscriptTs !== null && time(call.ts) === lastTranscriptTs) {
+      const tsMs = time(call.ts);
+      const eligible = Boolean(call.verified && !call.preflight_event_id && call.row?.trace_id);
+      const verifiedPreflightSibling = Boolean(call.verified && call.preflight_event_id && call.step_index != null);
+      const sameVerifiedStep = call.step_index != null && lastPreflightStep === call.step_index && tsMs === lastTranscriptTs;
+      if (eligible) {
+        if (current && !current.hooks.length && call.step_index != null && current.step_index === call.step_index) {
+          current.calls.push(call);
+        } else {
+          const tiedWithPrior = lastTranscriptTs !== null && tsMs === lastTranscriptTs && !sameVerifiedStep;
+          if (tiedWithPrior && current && !current.hooks.length) current.invalid = true;
+          current = {
+            calls: [call],
+            hooks: [],
+            step_index: call.step_index ?? null,
+            trace_id: call.row.trace_id,
+            tsMs,
+            invalid: tiedWithPrior,
+          };
+          groups.push(current);
+        }
+      } else if (!(verifiedPreflightSibling && current && !current.hooks.length && current.step_index === call.step_index)) {
+        if (current && !current.hooks.length && lastTranscriptTs !== null && tsMs === lastTranscriptTs) {
           current.invalid = true;
         }
         current = null;
-      } else {
-        const tiedWithPrior = lastTranscriptTs !== null && time(call.ts) === lastTranscriptTs;
-        if (tiedWithPrior && current && !current.hooks.length) current.invalid = true;
-        current = {
-          calls: [call],
-          hooks: [],
-          step_index: call.step_index ?? null,
-          trace_id: call.row.trace_id,
-          tsMs: time(call.ts),
-          invalid: tiedWithPrior,
-        };
-        groups.push(current);
       }
-      lastTranscriptTs = time(call.ts);
+      lastTranscriptTs = tsMs;
+      lastPreflightStep = verifiedPreflightSibling ? call.step_index : null;
       continue;
     }
-    if (!call.branch_hook || !current || current.invalid) continue;
-    if (!(current.tsMs <= time(call.ts)) ||
+    if (!call.anon_hook || !current || current.invalid) continue;
+    const hookTs = time(call.ts);
+    if (!(current.tsMs <= hookTs) ||
+        (call.tool_name && !current.calls.some(c => c.tool_name === call.tool_name)) ||
+        boundaryTimes.some(at => at > current.tsMs && at <= hookTs) ||
         (call.step_index != null && (current.step_index == null || call.step_index !== current.step_index))) {
       continue;
     }
@@ -678,6 +690,21 @@ function resolveWaitTarget(p, event, row, run, instances, leasesById) {
   return { ok: true, row: resolvedRow, run: resolvedRun };
 }
 
+function matchRefreshReview(p, row) {
+  if (p.tool_name !== 'bbx_review' || p.preflight_event_id || !row) return null;
+  if (!p.instance_id || p.instance_id !== row.instance_id) return null;
+  if (p.ok === false || (p.exit_code != null && p.exit_code !== 0)) return null;
+  if (p.gate_only_refresh !== true || !positiveCount(p.round)) return null;
+  const sha = reviewOid(p.reviewed_sha);
+  if (!sha || (p.call_branch && reviewBranch(p.call_branch) !== short(row.target_ref))) return null;
+  return only((row.reviews ?? []).filter(r =>
+    r.round === p.round &&
+    (r.gate_only_refresh === true || r.mode === 'gate_only_skip') &&
+    reviewOid(r.reviewed_sha) === sha &&
+    ['verdict', 'intent_aligned', 'contract_version'].every(k =>
+      p[k] == null || r[k] == null || p[k] === r[k])));
+}
+
 // Only compatible calls compete for an original event. Both ledger IDs refer
 // to the same physical event, so aliases cannot authenticate two calls.
 function transcriptClaims(all, originals) {
@@ -771,7 +798,8 @@ function corroborateReceipt(p, original, row, run, instances, leasesById, delega
     if (original.kind === 'ledger_occ_op' && gateFailure(event)) {
       const eventInstanceId = event.instance_id ?? event.correlation_id;
       const targetRow = row ?? instances.get(eventInstanceId);
-      if (!targetRow || !eventInstanceId || targetRow.instance_id !== eventInstanceId || !active(targetRow, event.ts)) {
+      if (!targetRow || !eventInstanceId || targetRow.instance_id !== eventInstanceId || !active(targetRow, event.ts) ||
+          (p.call_branch && reviewBranch(p.call_branch) !== short(targetRow.target_ref))) {
         return null;
       }
       return { ok: true, row: targetRow, run };
@@ -781,15 +809,17 @@ function corroborateReceipt(p, original, row, run, instances, leasesById, delega
           p.intent_aligned != null) return null;
       const targetRow = row ?? (event.instance_id ? instances.get(event.instance_id) : null) ??
         (event.branch ? only([...instances.values()].filter(r => short(r.target_ref) === reviewBranch(event.branch) && active(r, event.ts))) : null);
-      if (!targetRow || !active(targetRow, event.ts) || (p.instance_id && p.instance_id !== targetRow.instance_id)) return null;
+      if (!targetRow || !active(targetRow, event.ts) || (p.instance_id && p.instance_id !== targetRow.instance_id) ||
+          (p.call_branch && reviewBranch(p.call_branch) !== short(targetRow.target_ref))) return null;
       return { ok: true, row: targetRow, run };
     }
+    if (row && p.call_branch && reviewBranch(p.call_branch) !== short(row.target_ref)) return null;
     if (p.instance_id || p.reviewed_sha || p.round != null || p.verdict || p.intent_aligned != null) {
       if (!row) return null;
       const review = only(row.reviews.filter(r => r.event?.event_id === event.event_id));
-      if (!review || ['round', 'reviewed_sha', 'verdict', 'intent_aligned', 'contract_version', 'gate_only_refresh'].some(k =>
+      if (!review || ['round', 'verdict', 'intent_aligned', 'contract_version', 'gate_only_refresh'].some(k =>
         p[k] != null && review[k] != null && p[k] !== review[k])) return null;
-      if (p.reviewed_sha != null && review.reviewed_sha !== p.reviewed_sha) return null;
+      if (p.reviewed_sha != null && reviewOid(review.reviewed_sha) !== reviewOid(p.reviewed_sha)) return null;
     }
   }
   return { ok: true, row, run };
@@ -861,6 +891,13 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
   }
   const expanded = all.flatMap(expand);
   const claims = transcriptClaims(expanded, originals);
+  const refreshClaims = new Map();
+  for (const { kind, payload: p } of expanded) {
+    if (kind !== 'agy_step_meta' || p.boundary || p.preflight_event_id || p.tool_name !== 'bbx_review') continue;
+    const targetRow = instances.get(p.instance_id);
+    const matched = matchRefreshReview(p, targetRow);
+    if (matched) append(refreshClaims, key(targetRow.instance_id, matched.round), p);
+  }
   for (const f of expanded) {
     if (!local.paths.has(f.repo)) continue;
     const p = f.payload;
@@ -930,11 +967,29 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
         if (['bbx_wait', 'bbx_review', 'bbx_exec', 'bbx_consult', 'bbx_delegate'].includes(p.tool_name)) row = undefined;
         else if ((p.run_id && !run) || (p.instance_id && !row)) continue;
       }
-    } else if (transcript && p.tool_name === 'bbx_wait' && (p.lease_id || p.pending?.length)) {
-      const waitTarget = resolveWaitTarget(p, null, row, run, instances, leasesById);
-      if (!waitTarget.ok) continue;
-      row = waitTarget.row;
-      run = waitTarget.run;
+    } else if (transcript) {
+      if (p.tool_name === 'bbx_status' || p.tool_name === 'bbx_help') {
+        row = undefined;
+        run = undefined;
+      } else if (['bbx_exec', 'bbx_consult', 'bbx_delegate'].includes(p.tool_name)) {
+        continue;
+      } else if (p.tool_name === 'bbx_wait') {
+        if (!(p.lease_id || p.pending?.length)) continue;
+        const waitTarget = resolveWaitTarget(p, null, row, run, instances, leasesById);
+        if (!waitTarget.ok) continue;
+        row = waitTarget.row;
+        run = waitTarget.run;
+      } else if (p.tool_name === 'bbx_review') {
+        const matchedRefresh = matchRefreshReview(p, row);
+        const refreshing = Boolean(matchedRefresh &&
+          only(refreshClaims.get(key(row.instance_id, matchedRefresh.round))) === p);
+        if (!refreshing) continue;
+      } else if (['bbx_run', 'bbx_reverify', 'bbx_update_spec', 'bbx_recast', 'bbx_lead'].includes(p.tool_name)) {
+        if (p.ok === false || (p.exit_code != null && p.exit_code !== 0) || !row ||
+            (p.run_id && (!run || (p.slice_id && !Object.hasOwn(run.slices ?? {}, p.slice_id))))) {
+          continue;
+        }
+      }
     }
     if (transcript && !row && (p.tool_name === 'bbx_merge_branch' || p.tool_name === 'bbx_merge_main') &&
         !p.instance_id && (p.target_ref || p.call_branch) && p.verified_sha) {
@@ -962,13 +1017,13 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
     if (transcript && verified && (p.multi_call || p.preflight_event_id)) {
       append(verifiedCalls, key(id, p.step_index), { row, run });
     }
-    const branch_hook = hook && !row && !p.instance_id && !p.run_id && !p.preflight_event_id &&
+    const anon_hook = hook && !row && !p.instance_id && !p.run_id && !p.preflight_event_id &&
       p.exit_code === 0 && p.target_known !== false &&
-      (!p.tool_name || ['bbx_branch', 'bbx_merge_branch'].includes(p.tool_name));
+      (!p.tool_name || !['bbx_status', 'bbx_help'].includes(p.tool_name));
     const callTs = p.step_ts ?? p.created_at ?? f.ts;
     append(calls, id, { row, ts: callTs, tsMs: time(callTs), step_index: p.step_index,
-      verified, plan: p.plan ?? p.plan_path, transcript, opening, merging, branch_hook, hook,
-      contract_version: p.contract_version, preflight_event_id: p.preflight_event_id,
+      verified, plan: p.plan ?? p.plan_path, transcript, opening, merging, anon_hook, hook,
+      tool_name: p.tool_name, contract_version: p.contract_version, preflight_event_id: p.preflight_event_id,
       receipt_id: receipt?.length === 1 ? p.preflight_event_id : null });
   }
   for (const [physical, requests] of expected) {
@@ -984,7 +1039,7 @@ function bindAgy(all, local, instances, links, runs, agy, orphan) {
   }
   for (const [id, list] of calls) {
     const blocked = boundaries.get(id);
-    calls.set(id, physicalCalls(list.filter(c => !blocked?.has(c.step_index))));
+    calls.set(id, physicalCalls(list.filter(c => !blocked?.has(c.step_index)), blocked));
   }
   recoverPlans(instances, runs, calls);
   for (const [id, list] of headers) {

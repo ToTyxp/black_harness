@@ -2680,7 +2680,7 @@ function cliTool(args) {
         return attachMeta({ unverified: true, repo });
       }
       params.delegate_action = value;
-    } else if (verb === 'delegate' && optName === '--branch') {
+    } else if ((verb === 'delegate' || verb === 'review') && optName === '--branch') {
       if (Object.hasOwn(params, 'call_branch') || !shortText(value)) {
         return attachMeta({ unverified: true, repo });
       }
@@ -2786,6 +2786,14 @@ function tools(row) {
           item.call_branch = rawBranch;
         }
       }
+      if (tool === 'bbx_review') {
+        const rawBranch = Object.hasOwn(params, 'call_branch') ? params.call_branch
+          : (Object.hasOwn(params, 'branch') ? unquote(params.branch) : undefined);
+        if (rawBranch !== undefined) {
+          if (!shortText(rawBranch)) return null;
+          item.call_branch = rawBranch;
+        }
+      }
       if (tool === 'bbx_merge_branch' || tool === 'bbx_merge_main') {
         const rawBranch = Object.hasOwn(params, 'call_branch') ? params.call_branch
           : (Object.hasOwn(params, 'branch') ? unquote(params.branch) : undefined);
@@ -2875,9 +2883,9 @@ function receipt(row, tool, viaCli = false) {
       result.pending = data.pending;
     }
     if (!wait && data?.reviewed_sha != null) {
-      const isOid = value => typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
-      if (!isOid(data.reviewed_sha)) return null;
-      result.reviewed_sha = data.reviewed_sha;
+      const sha = commitOid(data.reviewed_sha);
+      if (!sha) return null;
+      result.reviewed_sha = sha;
     }
   }
   if (tool === 'bbx_delegate' && data) {
@@ -2972,6 +2980,24 @@ function receiptMatch(step, receipts, localIds, delegateAuth = null) {
   }
   if (step.preflight_event_id != null) return receipts.get(step.preflight_event_id);
   if (!step.repo || !localIds) return undefined;
+  if (step.tool_name === 'bbx_status' || step.tool_name === 'bbx_help') return undefined;
+  if (step.tool_name === 'bbx_review') {
+    const sha = commitOid(step.reviewed_sha);
+    if (step.ok === false || step.gate_only_refresh !== true || !identifier(step.instance_id) ||
+        !localIds.instances?.has(step.instance_id) || !positiveCount(step.round) || !sha) {
+      return undefined;
+    }
+    if (localIds.refreshReviews instanceof Map) {
+      const rev = localIds.refreshReviews.get(`${step.instance_id}:${step.round}`);
+      if (!rev || rev.reviewed_sha !== sha ||
+          (step.call_branch && normBranchName(step.call_branch) !== rev.branch) ||
+          ['verdict', 'intent_aligned', 'contract_version'].some(k =>
+            step[k] != null && rev[k] != null && step[k] !== rev[k])) {
+        return undefined;
+      }
+    }
+    return true;
+  }
   const ids = [[step.instance_id, localIds.instances], [step.run_id, localIds.runs],
     [step.session_id, localIds.sessions], [step.lease_id, localIds.leases]].filter(([id]) => id != null);
   const pendingOk = Array.isArray(step.pending) && step.pending.length > 0

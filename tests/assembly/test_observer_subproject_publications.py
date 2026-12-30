@@ -350,3 +350,126 @@ class ObserverSubprojectPublicationTests(_ObserverSubprojectBase):
                               if a["code"] in ("SECURITY_DENY", "HARD_EXEC_FAIL")], [("SECURITY_DENY", gate_id)])
         self.assertNotIn(audit["event_id"], json.dumps(snapshot["orphan_facts"]))
         self.verify_trace(repo, snapshot, instances=1, runs=1, slice_rounds=2, started_attempts=2)
+
+    def test_gate_only_skip_review_refresh_anonymous_hook_keeps_tree_billing_e2e(self):
+        from datetime import timezone
+        from assembly.runtime_hook import handle_post_tool_use, handle_stop
+
+        repo = self.tmp / "refresh-repo"
+        self.init_repo(repo)
+        (repo / "Makefile").write_text("check:\n\t@test -f feature.txt\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "Makefile"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "chore:add gate makefile"], check=True, capture_output=True)
+
+        coord_cid = "coord-refresh-e2e"
+        coord_transcript = self.home / ".gemini/antigravity/brain" / coord_cid / ".system_generated/logs/transcript.jsonl"
+        coord_transcript.parent.mkdir(parents=True, exist_ok=True)
+        branch = "feat/refresh-skip"
+        opened = self._local_bbx(
+            self.runtime, "branch", str(repo), "--branch", branch,
+            "--goal", "Verify gate_only_skip anonymous hook billing", "--gate", "make check",
+        )
+        child_wt = Path(opened["child_wt"])
+        (child_wt / "feature.txt").write_text("ready\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(child_wt), "add", "feature.txt"], check=True)
+        subprocess.run(["git", "-C", str(child_wt), "commit", "-m", "feat:add feature"], check=True, capture_output=True)
+
+        t_user = datetime.now(timezone.utc).isoformat()
+
+        # Round 1: full trunk review PASS (with LLM turn & preflight_event_id).
+        t_step1 = datetime.now(timezone.utc).isoformat()
+        real_pass = replace(PASS, session_id="rev-sess-1",
+                            metrics={"policy_id": "guard:rpc_roles.review.cow", "input_tokens": 21, "output_tokens": 5})
+        with patch.object(self.runtime.runner, "run_turn", return_value=real_pass):
+            rev1 = self._local_bbx(self.runtime, "review", str(repo), "--branch", branch, "--agy-session", coord_cid)
+        self.assertIs(rev1["gate_only_refresh"], False)
+        self.assertTrue(rev1.get("preflight_event_id"))
+        handle_post_tool_use(json.dumps({
+            "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
+            "toolCall": {"name": "bbx_review", "args": {"repo": str(repo), "branch": branch}},
+            "toolResult": json.dumps(rev1),
+        }), self.runtime)
+
+        # Advance main on a zero-overlap file and sync child_wt so round 2 takes the real gate_only_skip route.
+        (repo / "main_advance.txt").write_text("main\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "main_advance.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "chore:advance main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(child_wt), "merge", "--no-edit", "refs/heads/main"],
+                       check=True, capture_output=True)
+
+        t_step2 = datetime.now(timezone.utc).isoformat()
+        with patch.object(self.runtime.runner, "run_turn", side_effect=AssertionError("gate_only_skip must skip LLM")):
+            rev2 = self._local_bbx(self.runtime, "review", str(repo), "--branch", branch, "--agy-session", coord_cid)
+        self.assertIs(rev2["gate_only_refresh"], True)
+        self.assertIs(rev2.get("skipped_llm"), True)
+        self.assertNotIn("preflight_event_id", rev2)
+        handle_post_tool_use(json.dumps({
+            "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
+            "toolCall": {"name": "bbx_review", "args": {"repo": str(repo), "branch": branch}},
+            "toolResult": json.dumps(rev2),
+        }), self.runtime)
+        anon_hooks = [
+            e for e in self.ledger_events()
+            if e.get("action") == "post_tool_bbx"
+            and not e.get("preflight_event_id")
+            and not str(e.get("idempotency_key") or "").startswith("sess_ptr_")
+        ]
+        self.assertEqual(len(anon_hooks), 1)
+        time.sleep(0.01)
+        t_step3 = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.01)
+        t_step4 = datetime.now(timezone.utc).isoformat()
+
+        head_sha = subprocess.check_output(["git", "-C", str(child_wt), "rev-parse", "HEAD"], text=True).strip()
+        with patch("assembly.bbx_cli.confirm_merge", return_value=None):
+            merged = self._local_bbx(self.runtime, "merge-main", str(repo), branch, head_sha, "--cleanup")
+        handle_post_tool_use(json.dumps({
+            "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
+            "toolCall": {"name": "bbx_merge_main", "args": {"repo": str(repo), "branch": branch, "verified_sha": head_sha}},
+            "toolResult": json.dumps(merged),
+        }), self.runtime)
+        t_step5 = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+
+        foreign_repo = self.tmp / "foreign-refresh"
+        self.init_repo(foreign_repo)
+        coord_transcript.write_text(
+            "\n".join(json.dumps(r) for r in [
+                {"type": "USER_INPUT", "created_at": t_user, "content": "DELIVER_REFRESH_BRANCH"},
+                {"type": "PLANNER_RESPONSE", "step_index": 1, "created_at": t_step1,
+                 "input_tokens": 30, "output_tokens": 3, "content": "STEP1_INITIAL_REVIEW",
+                 "tool_calls": [{"id": "r1", "name": "bbx_review", "arguments": {"repo": str(repo), "branch": branch}}]},
+                {"type": "GENERIC", "created_at": t_step1, "tool_call_id": "r1", "content": json.dumps(rev1)},
+                {"type": "PLANNER_RESPONSE", "step_index": 2, "created_at": t_step2,
+                 "input_tokens": 40, "output_tokens": 4, "content": "STEP2_GATE_ONLY_REFRESH",
+                 "tool_calls": [{"id": "r2", "name": "bbx_review", "arguments": {"repo": str(repo), "branch": branch}}]},
+                {"type": "GENERIC", "created_at": t_step2, "tool_call_id": "r2", "content": json.dumps(rev2)},
+                {"type": "PLANNER_RESPONSE", "step_index": 3, "created_at": t_step3,
+                 "input_tokens": 55, "output_tokens": 5, "content": "STEP3_PR_SUMMARY_REASONING", "tool_calls": []},
+                {"type": "PLANNER_RESPONSE", "step_index": 4, "created_at": t_step4,
+                 "input_tokens": 65, "output_tokens": 6, "content": "STEP4_MERGE_MAIN",
+                 "tool_calls": [{"id": "m4", "name": "bbx_merge_main", "arguments": {
+                     "repo": str(repo), "branch": branch, "verified_sha": head_sha, "cleanup": True,
+                 }}]},
+                {"type": "GENERIC", "created_at": t_step4, "tool_call_id": "m4", "content": json.dumps(merged)},
+                {"type": "PLANNER_RESPONSE", "step_index": 5, "created_at": t_step5,
+                 "input_tokens": 17, "output_tokens": 2, "content": "STEP5_FOREIGN_STATUS",
+                 "tool_calls": [{"id": "s5", "name": "bbx_status", "arguments": {"repo": str(foreign_repo)}}]},
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        handle_stop(json.dumps({
+            "conversationId": coord_cid, "transcriptPath": str(coord_transcript), "cwd": str(repo),
+        }), self.runtime)
+
+        snap, (coord_detail,) = self.trace(repo, f"agy:{coord_cid}")
+        tree_graph, = (g for g in snap["traces"] if g["trace_id"] == f"tree:{opened['instance_id']}")
+        review_tokens = rev1["metrics"]["input_tokens"]
+        # Steps 1..4 (30 + 40 + 55 + 65) + round-1 Codex review turn all bill to the delivery tree; only foreign step 5 (17) is unbound!
+        self.assertEqual(tree_graph["bill"]["llm"]["input_tokens"], review_tokens + 30 + 40 + 55 + 65)
+        unbound_graph, = (g for g in snap["traces"] if g["trace_id"] == "unbound_stream")
+        self.assertEqual(unbound_graph["bill"]["llm"]["input_tokens"], 17)
+        self.assertEqual(
+            [(s["step_index"], s["summary"]) for s in coord_detail["steps"]],
+            [(1, "bbx_review"), (2, "bbx_review"), (4, "bbx_merge_main")],
+        )
+        self.verify_trace(repo, snap, instances=0, merges=1, history_reviews=2, runs=0, slice_rounds=0, started_attempts=0)
