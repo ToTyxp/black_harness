@@ -917,10 +917,12 @@ export async function compileHostPathChecker({
     return expectedCommonKeys.has(norm(enclosing));
   };
   const checkResolvedPath = async (resolvedTarget, existingAnc) => {
-    if (matchesExact(resolvedTarget)) return true;
-    if (matchesSet(resolvedTarget, otherRootKeys)) return true;
-    if (matchesSet(resolvedTarget, brainRootKeys)) return validEnclosingGit(existingAnc);
-    if (matchesSet(resolvedTarget, repoRootKeys)) return validEnclosingGit(existingAnc);
+    if (matchesExact(resolvedTarget) ||
+        matchesSet(resolvedTarget, otherRootKeys) ||
+        matchesSet(resolvedTarget, brainRootKeys) ||
+        matchesSet(resolvedTarget, repoRootKeys)) {
+      return validEnclosingGit(existingAnc);
+    }
     return false;
   };
   return async target => {

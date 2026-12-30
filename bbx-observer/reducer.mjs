@@ -533,22 +533,34 @@ export function reduceTraceGraphs(linked, { ancestors = new Map(), corrupt_runs 
   }
   for (const state of branches.values()) {
     const { row, g, open, reviews, outputs, merge, leads } = state;
+    const coveredReviews = new Set();
     for (const output of outputs) {
       const match = covered(output, reviews, ancestors);
-      if (match) g.edge(output.node, match.pre, 'reduce_join', { artifact_id: match.oid });
-      else if (merge && !reviews.length) g.edge(output.node, merge, 'reduce_join', { artifact_id: output.oid });
+      if (match) {
+        coveredReviews.add(match.pre);
+        g.edge(output.node, match.pre, 'reduce_join', { artifact_id: match.oid });
+      } else if (merge && !reviews.length) {
+        g.edge(output.node, merge, 'reduce_join', { artifact_id: output.oid });
+      }
     }
-    if (!outputs.length) {
-      if (reviews.length) {
-        const first = reviews[0];
-        const lead = leads.filter(n => first.r.started_at == null || time(n.started_at) <= time(first.r.started_at))
+    if (reviews.length) {
+      const first = reviews[0];
+      const firstStart = time(first.r.started_at);
+      const hasPriorOutput = outputs.some(output => {
+        const landed = time(output.landed_at);
+        return Number.isFinite(landed) && Number.isFinite(firstStart)
+          ? landed < firstStart
+          : !coveredReviews.size;
+      });
+      if (!coveredReviews.has(first.pre) && !hasPriorOutput) {
+        const lead = leads.filter(n => first.r.started_at == null || time(n.started_at) <= firstStart)
           .sort((a, b) => time(b.started_at) - time(a.started_at))[0];
         g.edge(lead ?? open, first.pre, 'reduce_join', { artifact_id: identifier(first.r.reviewed_sha) });
-      } else if (merge) {
-        const lead = leads.filter(n => row.merged_at == null || time(n.started_at) <= time(row.merged_at))
-          .sort((a, b) => time(b.started_at) - time(a.started_at))[0];
-        g.edge(lead ?? open, merge, 'reduce_join', { artifact_id: identifier(row.merge.verified_sha) });
       }
+    } else if (merge && !outputs.length) {
+      const lead = leads.filter(n => row.merged_at == null || time(n.started_at) <= time(row.merged_at))
+        .sort((a, b) => time(b.started_at) - time(a.started_at))[0];
+      g.edge(lead ?? open, merge, 'reduce_join', { artifact_id: identifier(row.merge.verified_sha) });
     }
   }
   for (const e of events) {

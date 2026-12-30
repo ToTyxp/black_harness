@@ -1096,6 +1096,51 @@ const isPathLikeArg = val => typeof val === 'string' && (
   val.startsWith('./') || val.startsWith('../') || val.startsWith('file://')
 );
 
+function makeShellOpScope() {
+  return {
+    readOps: [],
+    recursiveReadOps: [],
+    writeOps: [],
+    recursiveWriteOps: [],
+    globDirs: [],
+    writeGlobDirs: [],
+  };
+}
+
+function shellOpScopeHasEntries(scope) {
+  return Boolean(
+    scope.readOps.length || scope.recursiveReadOps.length ||
+    scope.writeOps.length || scope.recursiveWriteOps.length ||
+    scope.globDirs.length || scope.writeGlobDirs.length,
+  );
+}
+
+const gitSafeGlobalBoolFlags = new Set([
+  '-p', '--paginate', '-P', '--no-pager', '--no-replace-objects', '--bare',
+  '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs',
+  '--no-optional-locks', '--no-lazy-fetch', '--no-advice',
+]);
+const gitDangerousConfigKeyRe = /^(?:core\.(?:worktree|gitproxy|sshcommand|hookspath|excludesfile|attributesfile|fsmonitor)|include\.|includeif\.|alias\.|credential\.|protocol\.|safe\.)/i;
+const makeBoolShort = 'bBdeiknpqrRsStvw';
+const makeBoolLong = new Set([
+  '--always-make', '--check-symlink-times', '--debug', '--dry-run', '--just-print', '--recon',
+  '--environment-overrides', '--ignore-errors', '--keep-going', '--no-keep-going', '--stop',
+  '--no-builtin-rules', '--no-builtin-variables', '--no-print-directory', '--print-data-base',
+  '--print-directory', '--question', '--quiet', '--silent', '--touch', '--trace', '--version',
+  '--warn-undefined-variables',
+]);
+const pkgBoolLong = new Set([
+  '--silent', '--quiet', '--verbose', '--json', '--yes', '--force', '--if-present',
+  '--workspaces', '--no-workspaces', '--frozen-lockfile', '--immutable', '--offline',
+  '--prefer-offline', '--prod', '--production', '--dev', '--no-optional', '--ignore-scripts',
+  '--release', '--all-targets', '--all-features', '--no-default-features', '--lib', '--bins',
+  '--tests', '--benches', '--examples', '--locked', '--nocapture', '--no-fail-fast',
+]);
+const pkgScalarValueFlags = new Set([
+  '--loglevel', '--color', '--reporter', '--package', '-p', '--bin', '--test',
+  '--example', '--bench', '--features', '--jobs', '-j', '--profile',
+]);
+
 function inspectShellSegments(line) {
   let hasBbx = false, unverified = false;
   const segments = [];
@@ -1107,51 +1152,56 @@ function inspectShellSegments(line) {
     const piped = prevPiped || cmd.separator === '|';
     prevPiped = cmd.separator === '|';
     let hasStdinRedirect = false;
+    const shellOps = makeShellOpScope();
+    const cmdOps = makeShellOpScope();
     const seg = {
       openParens: cmd.openParens,
       closeParens: cmd.closeParens,
+      separator: cmd.separator ?? '',
       piped,
       isCd: false,
       cdTarget: null,
       cdUnknown: false,
-      segChdirs: [],
+      shellOps,
+      wrapperSteps: [],
       gitDirs: [],
-      readOps: [],
-      recursiveReadOps: [],
-      writeOps: [],
-      globDirs: [],
+      ...cmdOps,
       needsCwd: false,
     };
     for (const body of cmd.heredocBodies) {
       if (!body.quoted && /[$`]/.test(body.text)) unverified = true;
-      collectEmbeddedPaths(body.text, seg.readOps);
+      collectEmbeddedPaths(body.text, shellOps.readOps);
     }
-    const addOperand = (wordInfo, write = false, recursive = false) => {
+    const addOperandToScope = (scope, wordInfo, write = false, recursive = false) => {
       const val = wordInfo.value;
       if (!val || val === '-' || safePseudoDevices.has(val)) return;
       if (!wordInfo.literal) {
         unverified = true;
-        collectEmbeddedPaths(val, write ? seg.writeOps : seg.readOps);
+        collectEmbeddedPaths(val, write ? scope.writeOps : scope.readOps);
         return;
       }
       if (wordInfo.hasGlob) {
         if (wordInfo.globDir) {
           const isDeepGlob = Boolean(recursive || wordInfo.multiLevelGlob || val.includes('**'));
           if (write) {
-            seg.writeOps.push(wordInfo.globDir);
-            if (isDeepGlob) (seg.recursiveWriteOps ??= []).push(wordInfo.globDir);
-            else (seg.writeGlobDirs ??= []).push(wordInfo.globDir);
+            scope.writeOps.push(wordInfo.globDir);
+            if (isDeepGlob) scope.recursiveWriteOps.push(wordInfo.globDir);
+            else scope.writeGlobDirs.push(wordInfo.globDir);
           } else if (isDeepGlob) {
-            seg.recursiveReadOps.push(wordInfo.globDir);
+            scope.recursiveReadOps.push(wordInfo.globDir);
           } else {
-            seg.globDirs.push(wordInfo.globDir);
+            scope.globDirs.push(wordInfo.globDir);
           }
         } else unverified = true;
         return;
       }
       if (/^https?:\/\//i.test(val)) return;
-      (write ? seg.writeOps : (recursive ? seg.recursiveReadOps : seg.readOps)).push(val);
+      (write ? scope.writeOps : (recursive ? scope.recursiveReadOps : scope.readOps)).push(val);
     };
+    const addShellOperand = (wordInfo, write = false, recursive = false) =>
+      addOperandToScope(shellOps, wordInfo, write, recursive);
+    const addOperand = (wordInfo, write = false, recursive = false) =>
+      addOperandToScope(seg, wordInfo, write, recursive);
     const words = [];
     for (const tok of cmd.tokens) {
       const decoded = decodeShellWord(tok.raw, { delimiter: tok.isHeredoc });
@@ -1161,28 +1211,27 @@ function inspectShellSegments(line) {
         if (op === '<<<') {
           hasStdinRedirect = true;
           if (!decoded.literal) unverified = true;
-          collectEmbeddedPaths(decoded.value, seg.readOps);
+          collectEmbeddedPaths(decoded.value, shellOps.readOps);
         } else if (op === '<&' || op === '>&') {
           if (op === '<&') hasStdinRedirect = true;
           if (!/^(?:\d+|-)$/.test(decoded.value) || !decoded.literal) unverified = true;
         } else if (op === '<') {
           hasStdinRedirect = true;
-          addOperand(decoded, false);
+          addShellOperand(decoded, false);
         } else {
-          addOperand(decoded, true);
+          addShellOperand(decoded, true);
         }
       } else {
         words.push({ ...decoded, raw: tok.raw });
       }
     }
     if (!words.length) {
-      if (seg.openParens || seg.closeParens || seg.readOps.length ||
-          seg.recursiveReadOps.length || seg.writeOps.length || seg.globDirs.length) {
+      if (seg.openParens || seg.closeParens || shellOpScopeHasEntries(shellOps) || shellOpScopeHasEntries(seg)) {
         segments.push(seg);
       }
       continue;
     }
-    const recordEnvAssignment = (varName, rhs, isLiteral) => {
+    const recordEnvAssignment = (varName, rhs, isLiteral, scope, fromWrapper = false) => {
       const upper = varName.toUpperCase();
       if (upper === 'BBX_RUNTIME_BIN') hasBbx = true;
       if (!isLiteral) unverified = true;
@@ -1190,19 +1239,23 @@ function inspectShellSegments(line) {
           'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'].includes(upper)) {
         if (!isLiteral || !rhs) unverified = true;
         else {
-          seg.writeOps.push(rhs);
+          scope.writeOps.push(rhs);
           if (upper === 'GIT_DIR' || upper === 'GIT_WORK_TREE') {
-            (seg.gitEnvDirs ??= []).push({ flag: upper === 'GIT_DIR' ? '--git-dir' : '--work-tree', path: rhs });
+            (seg.gitEnvDirs ??= []).push({
+              flag: upper === 'GIT_DIR' ? '--git-dir' : '--work-tree',
+              path: rhs,
+              atWrapperEnd: fromWrapper,
+            });
           }
         }
         return;
       }
       if (upper === 'GIT_ALTERNATE_OBJECT_DIRECTORIES') {
         if (!isLiteral || !rhs) unverified = true;
-        else for (const part of rhs.split(':')) if (part) seg.readOps.push(part);
+        else for (const part of rhs.split(':')) if (part) scope.readOps.push(part);
         return;
       }
-      if (upper !== 'PATH' && isPathLikeArg(rhs)) seg.readOps.push(rhs);
+      if (upper !== 'PATH' && isPathLikeArg(rhs)) scope.readOps.push(rhs);
     };
     let k = 0;
     while (k < words.length) {
@@ -1211,7 +1264,7 @@ function inspectShellSegments(line) {
       if (eq <= 0 || !/^[A-Za-z_][A-Za-z0-9_]*=/.test(cleanRaw)) break;
       const varName = words[k].value.slice(0, eq);
       const rhs = words[k].value.slice(eq + 1);
-      recordEnvAssignment(varName, rhs, words[k].literal);
+      recordEnvAssignment(varName, rhs, words[k].literal, shellOps, false);
       k++;
     }
     let commandLookupOnly = false;
@@ -1221,32 +1274,95 @@ function inspectShellSegments(line) {
       const isEnv = progBase === 'env', isCommand = progBase === 'command';
       k++;
       while (k < words.length) {
-        const flag = words[k].value;
+        const flagTok = words[k];
+        const flag = flagTok.value;
         if (flag === '--') { k++; break; }
-        if (!flag.startsWith('-')) break;
+        if (!flag.startsWith('-') || flag === '-') break;
         k++;
-        if (isEnv && (flag === '-u' || flag === '--unset')) {
-          k++;
-        } else if (isEnv && (flag === '-C' || flag === '--chdir')) {
-          const dirWord = words[k++];
-          if (!dirWord || !dirWord.literal || dirWord.hasGlob || !dirWord.value) unverified = true;
-          else seg.segChdirs.push(dirWord.value);
-        } else if (isEnv && flag.startsWith('--chdir=')) {
-          const dirVal = flag.slice('--chdir='.length);
-          if (!words[k - 1].literal || !dirVal) unverified = true;
-          else seg.segChdirs.push(dirVal);
-        } else if (isCommand && (flag === '-v' || flag === '-V')) {
-          commandLookupOnly = true;
+        if (!flagTok.literal) {
+          unverified = true;
+          if (isEnv) seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+          continue;
+        }
+        if (isEnv) {
+          if (flag === '-u' || flag === '--unset') {
+            if (!words[k++]?.literal) unverified = true;
+          } else if (flag.startsWith('--unset=')) {
+            if (!flag.slice('--unset='.length)) unverified = true;
+          } else if (flag === '-C' || flag === '--chdir') {
+            const dirWord = words[k++];
+            if (!dirWord || !dirWord.literal || dirWord.hasGlob || !dirWord.value) {
+              unverified = true;
+              seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+            } else {
+              seg.wrapperSteps.push({ kind: 'chdir', path: dirWord.value });
+            }
+          } else if (flag.startsWith('--chdir=')) {
+            const dirVal = flag.slice('--chdir='.length);
+            if (flagTok.hasGlob || !dirVal) {
+              unverified = true;
+              seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+            } else {
+              seg.wrapperSteps.push({ kind: 'chdir', path: dirVal });
+            }
+          } else if (flag === '--ignore-environment' || flag === '--null') {
+            // known boolean env long flags
+          } else if (!flag.startsWith('--') && flag.length > 1) {
+            for (let idx = 1; idx < flag.length; idx++) {
+              const ch = flag[idx];
+              if (ch === 'i' || ch === '0') continue;
+              const tail = flag.slice(idx + 1);
+              if (ch === 'u') {
+                if (!tail && !words[k++]?.literal) unverified = true;
+                break;
+              }
+              if (ch === 'C') {
+                if (tail) {
+                  if (flagTok.hasGlob) {
+                    unverified = true;
+                    seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+                  } else {
+                    seg.wrapperSteps.push({ kind: 'chdir', path: tail });
+                  }
+                } else {
+                  const dirWord = words[k++];
+                  if (!dirWord || !dirWord.literal || dirWord.hasGlob || !dirWord.value) {
+                    unverified = true;
+                    seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+                  } else {
+                    seg.wrapperSteps.push({ kind: 'chdir', path: dirWord.value });
+                  }
+                }
+                break;
+              }
+              unverified = true;
+              seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+              break;
+            }
+          } else {
+            unverified = true;
+            seg.wrapperSteps.push({ kind: 'chdir', unverified: true });
+          }
+        } else if (isCommand) {
+          if (flag === '-v' || flag === '-V' || /^-[pVv]+$/.test(flag)) {
+            if (flag.includes('v') || flag.includes('V')) commandLookupOnly = true;
+          } else {
+            unverified = true;
+          }
+        } else {
+          unverified = true;
         }
       }
       if (isEnv) {
+        const wrapperOps = makeShellOpScope();
         while (k < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k].value)) {
           const eq = words[k].value.indexOf('=');
           const varName = words[k].value.slice(0, eq);
           const rhs = words[k].value.slice(eq + 1);
-          recordEnvAssignment(varName, rhs, words[k].literal);
+          recordEnvAssignment(varName, rhs, words[k].literal, wrapperOps, true);
           k++;
         }
+        if (shellOpScopeHasEntries(wrapperOps)) seg.wrapperSteps.push({ kind: 'ops', ops: wrapperOps });
       }
       if (commandLookupOnly) break;
     }
@@ -1347,18 +1463,35 @@ function inspectShellSegments(line) {
           }
           continue;
         }
-        if (val === '-c' || val === '--config-env' || val === '--namespace' || val === '--super-prefix') {
+        if (val === '-c' || (val.startsWith('-c') && val.length > 2 && !val.startsWith('--'))) {
+          const cfgVal = val === '-c' ? args[m++] : { literal: true, value: val.slice(2) };
+          if (!cfgVal || !cfgVal.literal || !cfgVal.value) {
+            unverified = true;
+          } else {
+            const eq = cfgVal.value.indexOf('=');
+            const cfgKey = (eq >= 0 ? cfgVal.value.slice(0, eq) : cfgVal.value).trim();
+            const cfgRhs = eq >= 0 ? cfgVal.value.slice(eq + 1) : '';
+            if (gitDangerousConfigKeyRe.test(cfgKey)) unverified = true;
+            if (cfgRhs && isPathLikeArg(cfgRhs)) seg.readOps.push(cfgRhs);
+          }
+          continue;
+        }
+        if (val === '--namespace' || val === '--super-prefix') {
           const next = args[m++];
           if (!next || !next.literal) unverified = true;
           continue;
         }
-        if (val.startsWith('--exec-path') || val.startsWith('--attr-source')) {
+        if (val === '--config-env' || val.startsWith('--config-env=') ||
+            val.startsWith('--exec-path') || val.startsWith('--attr-source')) {
           unverified = true;
           continue;
         }
         if (val.startsWith('-')) {
-          const eq = val.indexOf('=');
-          if (eq > 0 && isPathLikeArg(val.slice(eq + 1))) seg.readOps.push(val.slice(eq + 1));
+          if (!gitSafeGlobalBoolFlags.has(val)) {
+            unverified = true;
+            const eq = val.indexOf('=');
+            if (eq > 0 && isPathLikeArg(val.slice(eq + 1))) seg.readOps.push(val.slice(eq + 1));
+          }
           continue;
         }
         sawSubcmd = true;
@@ -2044,10 +2177,18 @@ function inspectShellSegments(line) {
       seg.buildTool = execBase;
       seg.buildDirs = [];
       seg.buildVarPaths = [];
+      const isMake = execBase === 'make' || execBase === 'gmake';
+      const isCargo = execBase === 'cargo';
       if (execBase === 'npx') unverified = true;
       const buildDirFlags = new Set(['-C', '--directory', '--prefix', '--cwd', '--dir']);
-      const buildWriteFlags = new Set(['--manifest-path', '--target-dir', '--out-dir', '--cache', '--store-dir', '--modules-folder', '-w', '--workspace']);
-      const buildReadFlags = new Set(['-f', '--file', '--makefile', '-I', '--include-dir', '-o', '--old-file', '--assume-old', '-W', '--what-if', '--new-file', '--assume-new']);
+      const buildWriteFlags = new Set([
+        '--manifest-path', '--target-dir', '--out-dir', '--cache', '--store-dir',
+        '--modules-folder', '-w', '--workspace', '--filter',
+      ]);
+      const buildReadFlags = new Set([
+        '-f', '--file', '--makefile', '-I', '--include-dir', '-o', '--old-file',
+        '--assume-old', '-W', '--what-if', '--new-file', '--assume-new',
+      ]);
       let afterDashDash = false;
       for (let m = 0; m < args.length; m++) {
         const arg = args[m];
@@ -2059,17 +2200,7 @@ function inspectShellSegments(line) {
         }
         const v = arg.value;
         if (!afterDashDash && v === '--') { afterDashDash = true; continue; }
-        if (!afterDashDash) {
-          if (['npm', 'pnpm', 'yarn'].includes(execBase) &&
-              (v === '-g' || v === '--global' || v === '--location=global')) {
-            unverified = true;
-            continue;
-          }
-          if (v === '--userconfig' || v === '--globalconfig' ||
-              v.startsWith('--userconfig=') || v.startsWith('--globalconfig=')) {
-            unverified = true;
-            continue;
-          }
+        if (!afterDashDash && v.startsWith('-') && v !== '-') {
           if (buildDirFlags.has(v)) {
             const next = args[++m];
             if (!next || !next.literal || next.hasGlob || !next.value) {
@@ -2081,29 +2212,30 @@ function inspectShellSegments(line) {
             }
             continue;
           }
-          if (v.startsWith('-C') && v.length > 2 && !v.startsWith('--')) {
-            if (arg.hasGlob) {
-              unverified = true;
-              seg.buildDirs.push({ unverified: true });
-            } else {
-              seg.buildDirs.push({ path: v.slice(2) });
-            }
-            continue;
-          }
-          if (buildWriteFlags.has(v) || buildReadFlags.has(v)) {
+          if (buildWriteFlags.has(v) || (isMake && buildReadFlags.has(v))) {
             const isWriteOpt = buildWriteFlags.has(v);
             const next = args[++m];
             if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
             else addOperand(next, isWriteOpt);
             continue;
           }
-          if ((v.startsWith('-f') || v.startsWith('-I') || v.startsWith('-o') || v.startsWith('-W')) &&
-              v.length > 2 && !v.startsWith('--')) {
-            if (arg.hasGlob) unverified = true;
-            else addOperand({ ...arg, value: v.slice(2) }, false);
+          if (!isMake && pkgScalarValueFlags.has(v)) {
+            const next = args[++m];
+            if (!next || !next.literal || isPathLikeArg(next.value)) {
+              unverified = true;
+              if (next) addOperand(next, false);
+            }
             continue;
           }
-          if (v.startsWith('-')) {
+          if (isMake && (v === '--jobs' || v === '--load-average' || v === '--max-load')) {
+            if (args[m + 1]?.literal && /^\d+(?:\.\d+)?$/.test(args[m + 1].value)) m++;
+            continue;
+          }
+          if (isMake && v === '--output-sync') {
+            if (args[m + 1]?.literal && /^(?:none|line|target|recurse)$/.test(args[m + 1].value)) m++;
+            continue;
+          }
+          if (v.startsWith('--')) {
             const eq = v.indexOf('=');
             if (eq > 0) {
               const flagKey = v.slice(0, eq), rhs = v.slice(eq + 1);
@@ -2114,24 +2246,106 @@ function inspectShellSegments(line) {
                 } else {
                   seg.buildDirs.push({ path: rhs });
                 }
-              } else if (buildWriteFlags.has(flagKey) || buildReadFlags.has(flagKey)) {
+              } else if (buildWriteFlags.has(flagKey) || (isMake && buildReadFlags.has(flagKey))) {
                 if (arg.hasGlob || !rhs) unverified = true;
                 else addOperand({ ...arg, value: rhs }, buildWriteFlags.has(flagKey));
-              } else if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
-                addOperand({ ...arg, value: rhs }, false);
+              } else if (isMake && (flagKey === '--jobs' || flagKey === '--load-average' || flagKey === '--max-load')) {
+                if (rhs && !/^\d+(?:\.\d+)?$/.test(rhs)) unverified = true;
+              } else if (isMake && flagKey === '--output-sync') {
+                if (rhs && !/^(?:none|line|target|recurse)$/.test(rhs)) unverified = true;
+              } else if (isMake && flagKey === '--debug') {
+                if (!/^[a-z,]*$/i.test(rhs)) unverified = true;
+              } else if (!isMake && pkgScalarValueFlags.has(flagKey)) {
+                if (!rhs || isPathLikeArg(rhs)) {
+                  unverified = true;
+                  if (rhs) addOperand({ ...arg, value: rhs }, false);
+                }
+              } else {
+                unverified = true;
+                if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
+                  addOperand({ ...arg, value: rhs }, false);
+                }
               }
+            } else if (!(isMake ? makeBoolLong.has(v) : pkgBoolLong.has(v))) {
+              unverified = true;
             }
             continue;
           }
+          // Short option bundle (-sC vendor, -sCvendor, -j4, -sf Makefile, etc.)
+          const allowedShort = isMake ? makeBoolShort : (isCargo ? 'qvfr' : 'sSqdvyf');
+          for (let idx = 1; idx < v.length; idx++) {
+            const ch = v[idx];
+            if (allowedShort.includes(ch)) continue;
+            const tail = v.slice(idx + 1);
+            if (ch === 'C') {
+              if (tail) {
+                if (arg.hasGlob) {
+                  unverified = true;
+                  seg.buildDirs.push({ unverified: true });
+                } else {
+                  seg.buildDirs.push({ path: tail });
+                }
+              } else {
+                const next = args[++m];
+                if (!next || !next.literal || next.hasGlob || !next.value) {
+                  unverified = true;
+                  if (next && !next.literal) collectEmbeddedPaths(next.value, seg.readOps);
+                  seg.buildDirs.push({ unverified: true });
+                } else {
+                  seg.buildDirs.push({ path: next.value });
+                }
+              }
+              break;
+            }
+            if (isMake && 'fIoW'.includes(ch)) {
+              if (tail) {
+                if (arg.hasGlob) unverified = true;
+                else addOperand({ ...arg, value: tail }, false);
+              } else {
+                const next = args[++m];
+                if (!next || !next.literal || next.hasGlob || !next.value) unverified = true;
+                else addOperand(next, false);
+              }
+              break;
+            }
+            if (isMake && (ch === 'j' || ch === 'l')) {
+              if (tail) {
+                if (!/^\d+(?:\.\d+)?$/.test(tail)) unverified = true;
+              } else if (args[m + 1]?.literal && /^\d+(?:\.\d+)?$/.test(args[m + 1].value)) {
+                m++;
+              }
+              break;
+            }
+            if (isMake && ch === 'O') {
+              if (tail && !/^(?:none|line|target|recurse)$/.test(tail)) unverified = true;
+              break;
+            }
+            if (!isMake && !isCargo && (ch === 'w' || ch === 'F')) {
+              const targetVal = tail ? { ...arg, value: tail } : args[++m];
+              if (!targetVal || !targetVal.literal || targetVal.hasGlob || !targetVal.value) unverified = true;
+              else addOperand(targetVal, true);
+              break;
+            }
+            if (!isMake && isCargo && (ch === 'p' || ch === 'j' || ch === 'F')) {
+              const nextVal = tail || args[++m]?.value;
+              if (!nextVal || isPathLikeArg(nextVal)) unverified = true;
+              break;
+            }
+            unverified = true;
+            break;
+          }
+          continue;
         }
-        if ((execBase === 'make' || execBase === 'gmake') && /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
+        if (isMake && /^[A-Za-z_][A-Za-z0-9_]*=/.test(v)) {
           const rhs = v.slice(v.indexOf('=') + 1);
           if (rhs && (isPathLikeArg(rhs) || (!arg.hasGlob && rhs.length <= 255 && !/[\s:@^{}]/.test(rhs)))) {
             seg.buildVarPaths.push(rhs);
           }
           continue;
         }
-        if (arg.hasGlob || isPathLikeArg(v)) addOperand(arg, false);
+        if (arg.hasGlob || isPathLikeArg(v) || (!v.startsWith('-') && v.length <= 255 && !/[\s:@^{}]/.test(v))) {
+          addOperand(arg, false);
+        }
       }
       segments.push(seg);
       continue;
@@ -2906,135 +3120,200 @@ export async function ingestAgySteps(conv_id, { repo, stepRepos, stepWorkspaces 
         altCwd: !isMake && segCwd && buildCwd && segCwd !== buildCwd ? segCwd : null,
       };
     };
+      const verifyOpScope = async (scope, bases) => {
+        for (const op of scope.readOps ?? []) {
+          for (const base of bases) {
+            const r = resolveShellOperand(op, base);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) applyCheck(await verifyTargetPath(r.path, true));
+          }
+        }
+        for (const op of scope.recursiveReadOps ?? []) {
+          for (const base of bases) {
+            const r = resolveShellOperand(op, base);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) {
+              const cachePrefix = r.path.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);
+              const scopeOutcome = await verifyRecursiveDirectoryScope(
+                r.path, t => ownsTarget(t, true), t => ownsTarget(t, false), pathMemo, { cachePrefix },
+              );
+              if (scopeOutcome.conflict) conflict = true;
+              else if (!scopeOutcome.ok) unverified = true;
+            }
+          }
+        }
+        for (const op of scope.writeOps ?? []) {
+          for (const base of bases) {
+            const r = resolveShellOperand(op, base);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) applyCheck(await verifyTargetPath(r.path, false));
+          }
+        }
+        for (const op of scope.recursiveWriteOps ?? []) {
+          for (const base of bases) {
+            const r = resolveShellOperand(op, base);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) {
+              const scopeOutcome = await verifyRecursiveDirectoryScope(
+                r.path, t => ownsTarget(t, false), t => ownsTarget(t, false), pathMemo,
+              );
+              if (scopeOutcome.conflict) conflict = true;
+              else if (!scopeOutcome.ok) unverified = true;
+            }
+          }
+        }
+        for (const gDirRaw of scope.globDirs ?? []) {
+          for (const base of bases) {
+            const r = resolveShellOperand(gDirRaw, base);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) {
+              const checked = await verifyTargetPath(r.path, true);
+              applyCheck(checked);
+              if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, true), pathMemo)) {
+                conflict = true;
+              }
+            }
+          }
+        }
+        for (const gDirRaw of scope.writeGlobDirs ?? []) {
+          for (const base of bases) {
+            const r = resolveShellOperand(gDirRaw, base);
+            if (r.unverified) unverified = true;
+            else if (!r.skip) {
+              const checked = await verifyTargetPath(r.path, false);
+              applyCheck(checked);
+              if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, false), pathMemo)) {
+                conflict = true;
+              }
+            }
+          }
+        }
+      };
+      const dedupCwds = list => {
+        const uniq = [...new Set(list)];
+        if (uniq.length > 8) {
+          unverified = true;
+          return [null];
+        }
+        return uniq.length ? uniq : [null];
+      };
     for (const call of shellCalls) {
       if (call.unverified || call.explicitCwdUnverified) unverified = true;
-      let currentCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
+      const initialCwd = call.explicitCwd ?? defaultBaseCwd ?? null;
       if (call.explicitCwd) {
         applyCheck(await verifyTargetPath(call.explicitCwd, false));
-      } else if (currentCwd) {
-        applyCheck(await verifyTargetPath(currentCwd, false));
+      } else if (initialCwd) {
+        applyCheck(await verifyTargetPath(initialCwd, false));
       }
+      let activeCwds = [initialCwd];
+      let orFallbackCwds = [];
       const cwdStack = [];
       for (const seg of call.segments ?? []) {
-        for (let p = 0; p < (seg.openParens ?? 0); p++) cwdStack.push(currentCwd);
-        let segCwd = currentCwd;
-        for (const chdirRaw of seg.segChdirs ?? []) {
-          segCwd = await advancePhysicalDir(chdirRaw, segCwd);
+        for (let p = 0; p < (seg.openParens ?? 0); p++) {
+          cwdStack.push({ activeCwds: [...activeCwds], orFallbackCwds: [...orFallbackCwds] });
         }
-        if (seg.cdUnknown) {
-          unverified = true;
-          if (!seg.piped) currentCwd = null;
-        } else if (seg.isCd) {
-          if (seg.cdPhysical) {
-            const nextCwd = await advancePhysicalDir(seg.cdTarget, segCwd);
-            if (!seg.piped) currentCwd = nextCwd;
-          } else {
-            const r = resolveShellOperand(seg.cdTarget, segCwd);
-            if (r.unverified || r.skip) {
-              unverified = true;
-              if (!seg.piped) currentCwd = null;
-            } else {
-              const phys = await verifyTargetPath(r.path, false);
-              applyCheck(phys);
-              let nextCwd = phys.ok ? r.path : null;
-              if (segCwd && /(?:^|\/)\.\.(?:\/|$)/.test(seg.cdTarget)) {
-                const logicalFolded = resolve(segCwd, seg.cdTarget);
-                const logCheck = await verifyTargetPath(logicalFolded, false);
-                applyCheck(logCheck);
-                if (!logCheck.ok) {
-                  nextCwd = null;
-                } else if (phys.ok && logCheck.physicalPath !== phys.physicalPath) {
-                  unverified = true;
-                  nextCwd = null;
-                } else {
-                  nextCwd = logCheck.physicalPath;
-                }
-              }
-              if (!seg.piped) currentCwd = nextCwd;
+        const preSegCwds = [...activeCwds];
+        const nextActiveCwds = [];
+        for (const shellCwd of preSegCwds) {
+          if ( seg.shellOps && shellOpScopeHasEntries(seg.shellOps)) {
+            await verifyOpScope(seg.shellOps, [shellCwd]);
+          }
+          let segCwd = shellCwd;
+          for (const wStep of seg.wrapperSteps ?? []) {
+            if (wStep.kind === 'chdir') {
+              if (wStep.unverified) { unverified = true; segCwd = null; }
+              else segCwd = await advancePhysicalDir(wStep.path, segCwd);
+            } else if (wStep.kind === 'ops') {
+              await verifyOpScope(wStep.ops, [segCwd]);
             }
           }
-        } else {
-          let cmdCwd = segCwd, altCwd = null;
-          if (seg.isGit) {
-            ({ cmdCwd, altCwd } = await resolveGitExecutionContext(seg, segCwd));
-          } else if (seg.isBuild) {
-            ({ cmdCwd, altCwd } = await resolveBuildExecutionContext(seg, segCwd));
-          } else if (seg.needsCwd) {
-            if (!cmdCwd) unverified = true;
-            else applyCheck(await verifyTargetPath(cmdCwd, false));
-          }
-          const basesForOp = () => altCwd ? [cmdCwd, altCwd] : [cmdCwd];
-          for (const op of seg.readOps ?? []) {
-            for (const base of basesForOp()) {
-              const r = resolveShellOperand(op, base);
-              if (r.unverified) unverified = true;
-              else if (!r.skip) applyCheck(await verifyTargetPath(r.path, true));
-            }
-          }
-          for (const op of seg.recursiveReadOps ?? []) {
-            for (const base of basesForOp()) {
-              const r = resolveShellOperand(op, base);
-              if (r.unverified) unverified = true;
-              else if (!r.skip) {
-                const cachePrefix = r.path.startsWith(runtimeRoots.brain + '/') ? `${repo}:${conv_id}` : String(expectedCommon ?? repo);
-                const scopeOutcome = await verifyRecursiveDirectoryScope(
-                  r.path, t => ownsTarget(t, true), t => ownsTarget(t, false), pathMemo, { cachePrefix },
-                );
-                if (scopeOutcome.conflict) conflict = true;
-                else if (!scopeOutcome.ok) unverified = true;
-              }
-            }
-          }
-          for (const op of seg.writeOps ?? []) {
-            for (const base of basesForOp()) {
-              const r = resolveShellOperand(op, base);
-              if (r.unverified) unverified = true;
-              else if (!r.skip) applyCheck(await verifyTargetPath(r.path, false));
-            }
-          }
-          for (const op of seg.recursiveWriteOps ?? []) {
-            for (const base of basesForOp()) {
-              const r = resolveShellOperand(op, base);
-              if (r.unverified) unverified = true;
-              else if (!r.skip) {
-                const scopeOutcome = await verifyRecursiveDirectoryScope(
-                  r.path, t => ownsTarget(t, false), t => ownsTarget(t, false), pathMemo,
-                );
-                if (scopeOutcome.conflict) conflict = true;
-                else if (!scopeOutcome.ok) unverified = true;
-              }
-            }
-          }
-          for (const gDirRaw of seg.globDirs ?? []) {
-            for (const base of basesForOp()) {
-              const r = resolveShellOperand(gDirRaw, base);
-              if (r.unverified) unverified = true;
-              else if (!r.skip) {
-                const checked = await verifyTargetPath(r.path, true);
-                applyCheck(checked);
-                if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, true), pathMemo)) {
-                  conflict = true;
-                }
-              }
-            }
-          }
-          for (const gDirRaw of seg.writeGlobDirs ?? []) {
-            for (const base of basesForOp()) {
-              const r = resolveShellOperand(gDirRaw, base);
-              if (r.unverified) unverified = true;
-              else if (!r.skip) {
+          if (seg.cdUnknown) {
+            unverified = true;
+            if (!seg.piped) nextActiveCwds.push(null);
+          } else if (seg.isCd) {
+            let nextCwd = null, targetMissing = false;
+            if (seg.cdPhysical) {
+              const r = resolveShellOperand(seg.cdTarget, segCwd);
+              if (r.unverified || r.skip) {
+                unverified = true;
+              } else {
                 const checked = await verifyTargetPath(r.path, false);
                 applyCheck(checked);
-                if (checked.ok && await directoryHasEscapingSymlink(checked.physicalPath, t => ownsTarget(t, false), pathMemo)) {
-                  conflict = true;
+                if (checked.ok) {
+                  nextCwd = checked.physicalPath;
+                  targetMissing = Boolean(checked.missing);
+                }
+              }
+            } else {
+              const r = resolveShellOperand(seg.cdTarget, segCwd);
+              if (r.unverified || r.skip) {
+                unverified = true;
+              } else {
+                const phys = await verifyTargetPath(r.path, false);
+                applyCheck(phys);
+                nextCwd = phys.ok ? r.path : null;
+                targetMissing = Boolean(phys.missing);
+                if (segCwd && /(?:^|\/)\.\.(?:\/|$)/.test(seg.cdTarget)) {
+                  const logicalFolded = resolve(segCwd, seg.cdTarget);
+                  const logCheck = await verifyTargetPath(logicalFolded, false);
+                  applyCheck(logCheck);
+                  if (!logCheck.ok) {
+                    nextCwd = null;
+                  } else if (phys.ok && logCheck.physicalPath !== phys.physicalPath) {
+                    unverified = true;
+                    nextCwd = null;
+                  } else {
+                    nextCwd = logCheck.physicalPath;
+                    targetMissing = Boolean(logCheck.missing);
+                  }
                 }
               }
             }
+            if (!seg.piped) {
+              nextActiveCwds.push(nextCwd);
+              if (targetMissing && seg.separator !== '&&') nextActiveCwds.push(shellCwd);
+            }
+          } else {
+            let cmdCwd = segCwd, altCwd = null;
+            if (seg.isGit) {
+              ({ cmdCwd, altCwd } = await resolveGitExecutionContext(seg, segCwd));
+            } else if (seg.isBuild) {
+              ({ cmdCwd, altCwd } = await resolveBuildExecutionContext(seg, segCwd));
+            } else if (seg.needsCwd) {
+              if (!cmdCwd) unverified = true;
+              else applyCheck(await verifyTargetPath(cmdCwd, false));
+            }
+            await verifyOpScope(seg, altCwd ? [cmdCwd, altCwd] : [cmdCwd]);
+            if (!seg.piped) nextActiveCwds.push(shellCwd);
           }
         }
+        if (!seg.piped) {
+          activeCwds = dedupCwds(nextActiveCwds);
+        }
         for (let p = 0; p < (seg.closeParens ?? 0); p++) {
-          if (!cwdStack.length) { unverified = true; currentCwd = null; }
-          else currentCwd = cwdStack.pop();
+          if (!cwdStack.length) {
+            unverified = true;
+            activeCwds = [null];
+            orFallbackCwds = [];
+          } else {
+            const popped = cwdStack.pop();
+            activeCwds = popped.activeCwds;
+            orFallbackCwds = popped.orFallbackCwds;
+          }
+        }
+        if (seg.separator === '&&') {
+          if (seg.isCd || seg.cdUnknown) {
+            orFallbackCwds = dedupCwds([...orFallbackCwds, ...preSegCwds]);
+          }
+        } else if (seg.separator === '||') {
+          if (seg.isCd) {
+            activeCwds = dedupCwds([...preSegCwds, ...orFallbackCwds]);
+          } else {
+            activeCwds = dedupCwds([...activeCwds, ...orFallbackCwds]);
+          }
+          orFallbackCwds = [...activeCwds];
+        } else if (seg.separator !== '|') {
+          orFallbackCwds = [];
         }
       }
     }

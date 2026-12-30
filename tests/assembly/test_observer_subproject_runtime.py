@@ -296,9 +296,11 @@ with patch.object(runtime.runner, 'run_turn', side_effect=lambda *a, **kw: os._e
             const graphs = reduceTraceGraphs(correlateFacts({ repo, facts }));
             const inputs = graphs.flatMap(g => g.edges.filter(e => e.kind === 'reduce_join' &&
                 e.from === 'join_gate:batch:pub1').map(e => g.nodes.find(n => n.id === e.to).round));
-            console.log(JSON.stringify(inputs));
+            const r1Sources = graphs.flatMap(g => g.edges.filter(e => e.kind === 'reduce_join' &&
+                e.to === 'review_preflight:i:r1').map(e => [e.from, e.to, e.artifact_id]));
+            console.log(JSON.stringify([inputs, r1Sources]));
         """
-        self.assertEqual(self.node(script), [2])
+        self.assertEqual(self.node(script), [[2], [["branch_open:i", "review_preflight:i:r1", "before"]]])
 
     def test_handoff_recast_restage_and_aborted_sync_recast_e2e(self):
         repo = self.tmp / "repo"

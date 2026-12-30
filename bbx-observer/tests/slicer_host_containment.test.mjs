@@ -228,6 +228,12 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
   mkdirSync(join(dir, '.gemini/config/plugins'), { recursive: true });
   symlinkSync(join(releasesDir, 'current/bbx-conductor'), join(dir, '.gemini/config/plugins/bbx-conductor'));
   symlinkSync(foreign, join(dir, '.gemini/config/plugins/evil-plugin'));
+  const directGitPluginDir = join(dir, '.gemini/config/plugins/git-checkout-plugin');
+  mkdirSync(join(directGitPluginDir, '.git/objects'), { recursive: true });
+  mkdirSync(join(directGitPluginDir, '.git/refs'), { recursive: true });
+  save(join(directGitPluginDir, '.git/HEAD'), 'ref: refs/heads/main');
+  const directGitPluginSkill = join(directGitPluginDir, 'skills/SKILL.md');
+  save(directGitPluginSkill, '# Independent Git Checkout Plugin');
   const pluginWorkflowsLink = join(dir, '.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md');
   const roguePluginLink = join(dir, '.gemini/config/plugins/evil-plugin/secret.txt');
 
@@ -251,7 +257,7 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
           CommandLine: 'cd packages/sub && cat -n index.mjs && cd ../.. && head -n 5 README.md && grep -rn export packages/sub && rg -n export vendor/clean-lib && rg -n export worktrees-nested && rg -n -C 2 export packages/sub/index.mjs && jq -rf filter.jq data.json && sed -n -e "1p" README.md && test -f README.md && echo EXISTS',
         } },
         { id: 'c2', name: 'run_command', arguments: {
-          CommandLine: `git -C "${sameRepoWt}" status --short && git -C packages -C sub status --short && git -C worktrees-nested -C child status --short && git -C packages/sub -C ../../vendor/clean-lib status --short && git diff --no-index packages/sub vendor/clean-lib && git diff --no-index -- packages/sub vendor/clean-lib && cat packages/*/*.mjs && make -C packages -C sub test && npm --prefix=packages/sub test && cat links-box/clean-link/../clean-lib/helper.mjs && cat -nb "${pluginWorkflowsLink}"`,
+          CommandLine: `git -C "${sameRepoWt}" status --short && git -C packages -C sub status --short && git -C worktrees-nested -C child status --short && git -C packages/sub -C ../../vendor/clean-lib status --short && git diff --no-index packages/sub vendor/clean-lib && git diff --no-index -- packages/sub vendor/clean-lib && git -C packages/sub stripspace < packages/sub/index.mjs && (cd packages/sub || cat README.md) && cat packages/*/*.mjs && make -sC packages -C sub test && make -j2 -sCpackages/sub test && npm --prefix=packages/sub test && cat links-box/clean-link/../clean-lib/helper.mjs && cat -nb "${pluginWorkflowsLink}"`,
         } },
         { id: 'r0', name: 'grep_search', arguments: { Cwd: repo, SearchPath: 'vendor/clean-lib', Query: 'helper' } },
         { id: 'r1', name: 'read_file', arguments: { Path: join(repo, 'packages/sub/index.mjs') } },
@@ -307,11 +313,19 @@ test('AGY shell file operands, relative cd, nested independent git repos and pub
     [{ name: 'run_command', arguments: { CommandLine: 'cat */*/*.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'head -n 5 oversized-tree/*/*.txt' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'make -C vendor -C subrepo test' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'make -sC vendor -C subrepo test' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'make -sCvendor -Csubrepo test' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'make --eval="all:" test' } }, false],
     [{ name: 'run_command', arguments: { CommandLine: 'make --directory=vendor --directory=subrepo -f Makefile' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'make -C vendor -f subrepo/Makefile' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'git -C packages/sub stripspace < vendor/subrepo/nested-secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'make -C packages/sub test < vendor/subrepo/nested-secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cd packages/sub || cat vendor/subrepo/nested-secret.txt' } }, true],
+    [{ name: 'run_command', arguments: { CommandLine: 'cd packages/sub && false || cat vendor/subrepo/nested-secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cd vendor && npm --prefix=subrepo test' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cd vendor && yarn --cwd=subrepo test' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'make -C "$UNKNOWN_DIR" -C packages/sub test' } }, false],
+    [{ name: 'read_file', arguments: { Path: directGitPluginSkill } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat links-box/foreign-dir-link/../secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cat links-box/clean-link/../subrepo/nested-secret.txt' } }, true],
     [{ name: 'run_command', arguments: { CommandLine: 'cd links-box/clean-link && cat ../subrepo/nested-secret.txt' } }, true],
