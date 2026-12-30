@@ -16,7 +16,7 @@
 | 仓库 · [状态](../boxes/worktree_occ/_state.py) | `.git/bbx/leases/` 开放索引、`.git/bbx/locks/runs/` 批次锁与 `.git/bbx/locks/slices/` 切片锁 | 租约与文件锁 | 结清撤索引，操作后释锁 | 忙锁保留，兼查旧锁 | 仅收失活索引与归属已清的空闲零字节锁 |
 | 宿主 · [CoW](../boxes/worktree_occ/_clones.py) 与[运行器](../boxes/codex_runner/runner.py) | `bbx-cow/bbx-cow-*`、`bbx-turn-tmp/turn-*` | 出生锁与池私有活跃集 | 未派发或确认停止后删除 | 未确认停止时隔离，后台收割仍占用 | 全量巡检复核身份后删除失活目录，停止凭据永久保留 |
 | 宿主 · [守卫](../boxes/security_guard/_git_policy.py) | `bbx-guard/bbx-merge-probe-*` | 合并探测进程 | 退出删除临时对象库 | 中断可残留 | GC 仅收超过一小时的冷残留 |
-| 宿主 · [验测](../boxes/worktree_occ/_verify.py) | `<cache_dir>/bbx-verify/` 工具链缓存 | 验测进程共享 | 跨次复用 | 不可写时用本次临时缓存 | 临时缓存随验测释放，共享缓存不随批次删除 |
+| 宿主 · [验测](../boxes/worktree_occ/_verify.py) | `<cache_dir>/bbx-verify/` 工具链缓存、`<config_dir>/gate-slots/slot-*.lock` 分支门禁槽 | 进程共享缓存，门禁独占槽锁 | 门禁结束释锁 | 进程退出释锁，缓存不可写时用临时缓存 | 临时缓存随验测释放，共享缓存与锁文件跨批复用 |
 | 宿主 · [热池](../boxes/codex_runner/daemon.py) | 池、线程、应用进程与配置根下的观测和诊断文件 | 池锁、`<config_dir>/app-hold.lock`、池实例和回合绑定 | 排空并收割进程组 | 孤儿进程持锁时保留沙箱 | `<config_dir>/pool-observer.json` 仅供观测，`<config_dir>/app-server.stderr.log` 与 `<config_dir>/pool-daemon.stderr.log` 限幅滚动 |
 | 宿主 · [运行器](../boxes/codex_runner/runner.py) | 配置根下的 `turn-starts/*.json` 与 `codex-home/logs_2.sqlite*` | 离线 GC 依次非阻塞持有 `<config_dir>/.pool-launch.lock`、`<config_dir>/pool.lock`、`<config_dir>/app-hold.lock` | 仅收同名 `turn-stops/*.json` 证明停止且七项身份一致的启动记录 | 锁忙或身份不明时保留 | 主库、`-wal` 与 `-shm` 合计达到 128 MiB 时冷轮转，下次起池重建。永久保留 `<config_dir>/codex-home/sessions/`、`state_5.sqlite*` 与 `thread_history_1.sqlite*` |
 | 宿主 · [只读咨询](../assembly/bbx_cli.py) | 缓存根下 `bbx-consults/consult_<UTC日期>_<随机串>.md` 与 `.md.partial` | 原子改名发布，以文件修改时间判冷 | 成功保留全文，失败保留已抢救正文 | 跳过在途临时文件、符号链接与热文件 | 全量 GC 仅收至少 14 天未改的归档常规文件，预览不建目录或锁 |
