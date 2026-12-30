@@ -6,7 +6,7 @@
 
 ## Guardrails
 
-- [导入边界检查](../../scripts/checks/check_box_boundaries.py)用 Tarjan 算法识别盒内循环依赖，单独拒绝函数内延迟导入。[围栏回归测试](../../tests/contracts/test_cleanroom_fences.py)植入循环与延迟导入，核对报错模块和行号。
+- [导入边界检查](../../scripts/checks/check_box_boundaries.py)用 Tarjan 算法识别盒内循环依赖，单独拒绝函数内延迟导入。[围栏回归测试](../../tests/suites.json#repo-fences)植入循环与延迟导入，核对报错模块和行号。
 - [原语归属检查](../../scripts/checks/check_primitives_ssot.py)约束严格 JSON、原子写、路径和宿主环境的实现归属。[交接契约检查](../../scripts/checks/check_handoff_contracts.py)核对总装调用与端口签名，拒绝把强类型回执当字典重新校验。
-- [回执契约测试](../../tests/contracts/test_receipt_contract.py)把转义和末尾换行计入字节预算，验证票据去重保留额外字段。[MCP 入口测试](../../tests/assembly/test_bbx_mcp.py)验证控制证据不完整时，即使子进程退出码为零也不能报告成功。
-- 顶层 `bbx-observer/` 独立于两件套快照。[读取器测试](../../bbx-observer/tests/reader.test.mjs)检查数据归属与异常输入。`make check` 通过 `tests.assembly.test_observer_subproject` 核对 Python 落盘事实与 Node.js 读取结果，防止两端各自通过单测却遗漏字段。[硬编码检查](../../scripts/checks/check_hardcoding_ssot.py)拒绝空 `catch` 和未经脱敏的诊断，折叠常量表达式以识别重复协议值，并拦截为必填策略项私设默认值的读取。
+- [回执契约测试](../../tests/suites.json#cli-and-protocol)把转义和末尾换行计入字节预算，验证票据去重保留额外字段。[MCP 入口测试](../../tests/suites.json#assembly-mcp-and-hooks)验证控制证据不完整时，即使子进程退出码为零也不能报告成功。
+- 顶层 `bbx-observer/` 独立于两件套快照。[读取器测试](../../tests/suites.json#observer-node)检查数据归属与异常输入。`make check` 通过[跨语言总装测试](../../tests/suites.json#assembly-mcp-and-hooks)核对 Python 落盘事实与 Node.js 读取结果，防止两端各自通过单测却遗漏字段。[硬编码检查](../../scripts/checks/check_hardcoding_ssot.py)拒绝空 `catch` 和未经脱敏的诊断，折叠常量表达式以识别重复协议值，并拦截为必填策略项私设默认值的读取。

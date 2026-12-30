@@ -69,6 +69,7 @@ flowchart LR
 | `scripts/checks/check_primitives_ssot.py` | Enforce primitive ownership and restrict stateful operations to designated modules. |
 | `scripts/checks/check_repo_layout.py` | Check the layout and local artifacts of a working tree or exported snapshot. |
 | `scripts/checks/check_review_ssot.py` | Keep review routing, templates and envelope construction in review_engine. |
+| `scripts/checks/check_test_suites.py` | Check test suite ownership, file sizes and OCC/Lease class sizes. |
 <!-- END GENERATED: bbx-architecture-index -->
 
 ## 4. 全局架构红线

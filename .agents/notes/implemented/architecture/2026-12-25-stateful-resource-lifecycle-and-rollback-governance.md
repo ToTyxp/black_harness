@@ -10,7 +10,7 @@ Status: implemented
 
 事实账本与钩子从源头消除冗余锁竞争和写放大。`assembly/runtime_hook.py` 统一归一化合流会话 SHA 并在锁外解析 `Stop` 事件后交 `FactLedgerPort.append_events` 单锁按日批量幂等追加；`boxes/fact_ledger/_index.py` 在不触碰历史 `.keys-v1` 的前提下维护两逻辑域（显式幂等键 `keys` 与引用别名 `refs`）`.keys-v2` 侧车索引，分离 `has_preflight_event` 目标日定位及倒序短路与 `preflight_event_id` 最早回执匹配语义，只读路径遇并发 `os.replace` 导致 `st_nlink == 0` 或侧车损坏时无锁静默退回权威按日 JSONL 后缀扫描。[账本索引](../../../../boxes/fact_ledger/_index.py)
 
-发布切流与回滚由 `assembly/_defaults.py` 的单一真源 `STABLE_RELEASES`（现锁定为 `M2`）管辖。`scripts/publish-release.sh` 在切流前持发布事务锁排空热池与 OCC 写者，裁剪策略仅保留 `current`、紧邻上一版 `prev` 与 `STABLE_RELEASES`（回滚目标缺盘时从本地 Git 自动导出快照并由目标快照自身解释器自检）。历史兼容严格分治：不可达远古快照的布局分支随稳定基线换代立即删除，服务永驻墓碑读取的剥离表（如 `boxes/worktree_occ/_snapshots.py` 的 `_strip_retired`）随磁盘墓碑长期保留，并由 `tests/assembly/test_assembly_dirty_rollback.py` 遍历 `STABLE_RELEASES` 执行真实四域脏态双向回滚验收。[回滚规范](../../../../docs/rollback.md)
+发布切流与回滚由 `assembly/_defaults.py` 的单一真源 `STABLE_RELEASES`（现锁定为 `M2`）管辖。`scripts/publish-release.sh` 在切流前持发布事务锁排空热池与 OCC 写者，裁剪策略仅保留 `current`、紧邻上一版 `prev` 与 `STABLE_RELEASES`（回滚目标缺盘时从本地 Git 自动导出快照并由目标快照自身解释器自检）。历史兼容严格分治：不可达远古快照的布局分支随稳定基线换代立即删除，服务永驻墓碑读取的剥离表（如 `boxes/worktree_occ/_snapshots.py` 的 `_strip_retired`）随磁盘墓碑长期保留，并由 [脏态回滚测试套件](../../../../tests/suites.json#dirty-rollback) 遍历 `STABLE_RELEASES` 执行真实四域脏态双向回滚验收。[回滚规范](../../../../docs/rollback.md)
 
 ## Alternatives considered
 

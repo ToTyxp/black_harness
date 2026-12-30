@@ -310,6 +310,8 @@ class OccBranchSnapshotExam(OccTestBase):
         self.assertEqual((row["branch"], row["delegation_id"], row["delegation_state"]),
                          (child, opened["delegation_id"], "ESCALATED"))
 
+
+class OccBranchExecutionExam(OccTestBase):
     def test_rollback_cannot_register_or_merge_delegations_and_upgrade_restores_binding(self):
         engine = WorktreeOccEngine(self.unexpected_worker)
         parent = engine.branch_configure(self.repo, "plan", BranchContract(goal="Plan", gate="test -f base.txt"))
