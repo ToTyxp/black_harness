@@ -188,7 +188,7 @@ func (a absorption) recheck(s absorbSnapshot, ids []string) (map[string]any, err
 			return nil, nil
 		}
 	}
-	if hasOtherLanding(run) || !reflect.DeepEqual(run["partial_landed"], s.run["partial_landed"]) || run["target_ref"] != s.run["target_ref"] || len(absorbMap(run["landed"])) > 0 {
+	if hasOtherLanding(run) || !reflect.DeepEqual(run["partial_landed"], s.run["partial_landed"]) || run["target_ref"] != s.run["target_ref"] || hasLandingEvidence(run["landed"]) {
 		return nil, absorbMismatch(ids[0])
 	}
 	if err := a.confirmDrifted(run); err != nil {

@@ -376,6 +376,14 @@ func TestAbsorptionRechecks(t *testing.T) {
 		t.Error("mixed tips accepted")
 	}
 	ids := []string{"one"}
+	for _, landed := range []any{true, map[string]any{"landed_oid": run["base_sha"]}} {
+		run["landed"] = landed
+		saveAbsorption(t, a, run)
+		_, err = a.recheck(*s, ids)
+		requireAbsorbCode(t, err, "LEASE_MISMATCH")
+	}
+	run["landed"] = nil
+	saveAbsorption(t, a, run)
 	stale := *s
 	stale.run = maps.Clone(s.run)
 	stale.run["target_ref"] = "other"
