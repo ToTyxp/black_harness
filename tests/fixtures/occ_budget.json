@@ -1,0 +1,8 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {"model":"fixed","deterministic":false,"requested":4,"attempts_used":2,"want":{"frozen_model":"fixed","max_effort":"medium","max_attempts":1,"max_parallel":2,"deadline_ts":null,"attempt_id":"I:R:S:4:2"}},
+    {"model":"fixed","deterministic":true,"requested":4,"attempts_used":2,"want":{"frozen_model":"fixed","max_effort":"medium","max_attempts":4,"max_parallel":2,"deadline_ts":null,"attempt_id":"I:R:S:4:2"}},
+    {"model":"other","deterministic":false,"requested":4,"attempts_used":2,"error":"BUDGET_MODEL_MISMATCH"}
+  ]
+}

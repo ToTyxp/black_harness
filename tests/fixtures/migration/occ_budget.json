@@ -1,0 +1,10 @@
+{
+  "package": "boxes/worktree_occ",
+  "suite": "occ-core",
+  "source": [
+    "boxes/worktree_occ/_budget.py"
+  ],
+  "fixture": "tests/fixtures/occ_budget.json",
+  "contract": "TestOCCBudgetContract",
+  "integration": "tests/integration/occ_budget_test.go"
+}
