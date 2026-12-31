@@ -1,0 +1,137 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "616263",
+      "limit": -1,
+      "clip": "",
+      "error": "Expected a nonnegative byte limit"
+    },
+    {
+      "raw": "616263",
+      "limit": 0,
+      "clip": "",
+      "stream": "",
+      "size": 3,
+      "lines": 0,
+      "edges": ""
+    },
+    {
+      "raw": "e5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5b0be",
+      "limit": 6,
+      "clip": "头",
+      "stream": "头",
+      "size": 83,
+      "lines": 10,
+      "edges": "头"
+    },
+    {
+      "raw": "e5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5a4b4f09f99820ae5b0be",
+      "limit": 72,
+      "clip": "头🙂\n\n[... elided 775 bytes / 96 lines ...]\n\n头🙂\n头🙂\n尾",
+      "stream": "头🙂\n\n[... elided 775 bytes / 96 lines ...]\n\n头🙂\n头🙂\n尾",
+      "size": 803,
+      "lines": 100,
+      "edges": "头🙂\n\n[... elided 775 bytes / 96 lines ...]\n\n头🙂\n头🙂\n尾"
+    },
+    {
+      "raw": "6162630a78",
+      "limit": 5,
+      "clip": "abc\nx",
+      "stream": "abc\nx",
+      "size": 5,
+      "lines": 1,
+      "edges": "abc\nx"
+    },
+    {
+      "raw": "616161616161616161616161616161616161616161616161616161616161626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262620a63636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363",
+      "limit": 138,
+      "clip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n[... elided 101 bytes / 1 lines ...]\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "stream": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n[... elided 101 bytes / 1 lines ...]\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 201,
+      "lines": 1,
+      "edges": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n[... elided 101 bytes / 1 lines ...]\ncccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "raw": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "limit": 38,
+      "clip": "\n[... elided 100 bytes / 0 lines ...]\n",
+      "stream": "\n[... elided 100 bytes / 0 lines ...]\n",
+      "size": 100,
+      "lines": 0,
+      "edges": "\n[... elided 100 bytes / 0 lines ...]\n"
+    },
+    {
+      "raw": "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161",
+      "limit": 39,
+      "clip": "\n[... elided 99 bytes / 0 lines ...]\na",
+      "stream": "\n[... elided 99 bytes / 0 lines ...]\na",
+      "size": 100,
+      "lines": 0,
+      "edges": "\n[... elided 99 bytes / 0 lines ...]\na"
+    },
+    {
+      "raw": "e282ff62",
+      "limit": 10,
+      "clip": "��b",
+      "stream": "��b",
+      "size": 4,
+      "lines": 0,
+      "edges": "��b"
+    },
+    {
+      "raw": "f09f92",
+      "limit": 3,
+      "clip": "�",
+      "stream": "�",
+      "size": 3,
+      "lines": 0,
+      "edges": "�"
+    },
+    {
+      "raw": "61ff62",
+      "limit": 3,
+      "clip": "a",
+      "stream": "a",
+      "size": 3,
+      "lines": 0,
+      "edges": "a"
+    },
+    {
+      "raw": "eda080",
+      "limit": 8,
+      "clip": "��",
+      "stream": "��",
+      "size": 3,
+      "lines": 0,
+      "edges": "��"
+    },
+    {
+      "raw": "efbfbdff",
+      "limit": 3,
+      "clip": "�",
+      "stream": "�",
+      "size": 4,
+      "lines": 0,
+      "edges": "�"
+    },
+    {
+      "raw": "61ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff6261ff62",
+      "limit": 62,
+      "clip": "a�ba\n[... elided 178 bytes / 0 lines ...]\nba�ba�ba�b",
+      "stream": "ababa\n[... elided 104 bytes / 0 lines ...]\nbababababab",
+      "size": 120,
+      "lines": 0,
+      "edges": "ababa\n[... elided 104 bytes / 0 lines ...]\nbababababab"
+    },
+    {
+      "raw": "",
+      "limit": 1,
+      "clip": "",
+      "stream": "",
+      "size": 0,
+      "lines": 0,
+      "edges": ""
+    }
+  ]
+}

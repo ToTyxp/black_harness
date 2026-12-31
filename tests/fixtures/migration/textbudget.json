@@ -1,0 +1,8 @@
+{
+  "package": "contracts/primitives/textbudget",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/primitives/text_budget.py"],
+  "fixture": "tests/fixtures/textbudget.json",
+  "contract": "TestTextBudgetContract",
+  "integration": "tests/integration/textbudget_test.go"
+}
