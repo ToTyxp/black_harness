@@ -1,0 +1,114 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "patch": {
+        "intent": "improve"
+      },
+      "result": {
+        "run_id": "batch1",
+        "slice_id": "first",
+        "spec_version": 2,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/**"
+            ],
+            "protected": []
+          },
+          "intent": "improve",
+          "verify_cmd": "go test",
+          "context_refs": [],
+          "instance_id": "$INSTANCE",
+          "contract_version": 1
+        },
+        "missing": []
+      }
+    },
+    {
+      "patch": {
+        "intent": "improve"
+      },
+      "result": {
+        "run_id": "batch1",
+        "slice_id": "first",
+        "spec_version": 2,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/**"
+            ],
+            "protected": []
+          },
+          "intent": "improve",
+          "verify_cmd": "go test",
+          "context_refs": [],
+          "instance_id": "$INSTANCE",
+          "contract_version": 1
+        },
+        "missing": []
+      }
+    },
+    {
+      "patch": {
+        "scope": {
+          "allowed": [
+            "src/new"
+          ],
+          "protected": [
+            "docs"
+          ]
+        }
+      },
+      "result": {
+        "run_id": "batch1",
+        "slice_id": "first",
+        "spec_version": 3,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/new"
+            ],
+            "protected": [
+              "docs"
+            ]
+          },
+          "intent": "improve",
+          "verify_cmd": "go test",
+          "context_refs": [],
+          "instance_id": "$INSTANCE",
+          "contract_version": 1
+        },
+        "missing": []
+      }
+    },
+    {
+      "patch": {
+        "verify_cmd": "  "
+      },
+      "result": {
+        "run_id": "batch1",
+        "slice_id": "first",
+        "spec_version": 4,
+        "spec": {
+          "scope": {
+            "allowed": [
+              "src/new"
+            ],
+            "protected": [
+              "docs"
+            ]
+          },
+          "intent": "improve",
+          "verify_cmd": "",
+          "context_refs": [],
+          "instance_id": "$INSTANCE",
+          "contract_version": 1
+        },
+        "missing": [
+          "verify_cmd"
+        ]
+      }
+    }
+  ]
+}
