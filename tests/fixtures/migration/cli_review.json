@@ -1,0 +1,8 @@
+{
+  "package": "assembly/cli",
+  "suite": "assembly-occ-delivery",
+  "source": ["assembly/bbx_cli.py"],
+  "fixture": "tests/fixtures/cli_review.json",
+  "contract": "TestCLIReviewContract",
+  "integration": "tests/integration/cli_review_test.go"
+}

@@ -1,0 +1,265 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "args": {
+        "agy_session": null,
+        "branch": "feat/demo",
+        "effort": "high",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": null,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      },
+      "command": "review",
+      "event_id": "",
+      "expected": {
+        "receipt": {
+          "intent_aligned": true,
+          "ok": true,
+          "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "verdict": "PASS"
+        },
+        "exit": 0,
+        "event": null,
+        "request": {
+          "repo": "/repo",
+          "branch": "feat/demo",
+          "gate": null,
+          "plan": null,
+          "prior_review": null,
+          "focus": null,
+          "protect": [],
+          "out": null,
+          "agy_session": null,
+          "model": null,
+          "effort": "high",
+          "multi_agent": null
+        }
+      },
+      "port": {
+        "intent_aligned": true,
+        "ok": true,
+        "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "verdict": "PASS"
+      },
+      "port_exit": 0
+    },
+    {
+      "args": {
+        "agy_session": "session",
+        "branch": "feat/demo",
+        "effort": "high",
+        "focus": "check seam",
+        "gate": "make check",
+        "model": "custom",
+        "multi_agent": false,
+        "out": "/audit.json",
+        "plan": "/plan.md",
+        "prior_review": "/prior.json",
+        "protect": [
+          "docs/**",
+          "src/api/**"
+        ],
+        "repo": "/repo"
+      },
+      "command": "review",
+      "event_id": "gate-event",
+      "expected": {
+        "receipt": {
+          "exit_code": -9,
+          "gate_result": {
+            "exit_code": -9,
+            "reason": "VERIFY_NONZERO_EXIT"
+          },
+          "instance_id": "i",
+          "ok": false,
+          "reason": "REVIEW_GATE_FAILED",
+          "preflight_event_id": "gate-event"
+        },
+        "exit": -9,
+        "event": {
+          "component": "bbx_cli",
+          "action": "verify_failed",
+          "exit_code": -9,
+          "is_anomaly": true,
+          "anomaly_type": "VERIFY_CMD_FAILED",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "REVIEW_GATE_FAILED",
+          "duration_ms": 0,
+          "metrics": {
+            "instance_id": "i",
+            "gate_reason": "VERIFY_NONZERO_EXIT"
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": {
+          "repo": "/repo",
+          "branch": "feat/demo",
+          "gate": "make check",
+          "plan": "/plan.md",
+          "prior_review": "/prior.json",
+          "focus": "check seam",
+          "protect": [
+            "docs/**",
+            "src/api/**"
+          ],
+          "out": "/audit.json",
+          "agy_session": "session",
+          "model": "custom",
+          "effort": "high",
+          "multi_agent": false
+        }
+      },
+      "port": {
+        "exit_code": -9,
+        "gate_result": {
+          "exit_code": -9,
+          "reason": "VERIFY_NONZERO_EXIT"
+        },
+        "instance_id": "i",
+        "ok": false,
+        "reason": "REVIEW_GATE_FAILED"
+      },
+      "port_exit": -9
+    },
+    {
+      "args": {
+        "agy_session": null,
+        "branch": "feat/demo",
+        "effort": "high",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": null,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      },
+      "command": "review",
+      "event_id": "",
+      "expected": {
+        "receipt": {
+          "exit_code": -9,
+          "gate_result": {
+            "exit_code": -9,
+            "reason": "VERIFY_NONZERO_EXIT"
+          },
+          "instance_id": "i",
+          "ok": false,
+          "reason": "REVIEW_GATE_FAILED"
+        },
+        "exit": -9,
+        "event": {
+          "component": "bbx_cli",
+          "action": "verify_failed",
+          "exit_code": -9,
+          "is_anomaly": true,
+          "anomaly_type": "VERIFY_CMD_FAILED",
+          "workspace": "/repo",
+          "repo": "/repo",
+          "conversation_id": "",
+          "transcript_path": "",
+          "raw_diag": "REVIEW_GATE_FAILED",
+          "duration_ms": 0,
+          "metrics": {
+            "instance_id": "i",
+            "gate_reason": "VERIFY_NONZERO_EXIT"
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": null
+        },
+        "request": {
+          "repo": "/repo",
+          "branch": "feat/demo",
+          "gate": null,
+          "plan": null,
+          "prior_review": null,
+          "focus": null,
+          "protect": [],
+          "out": null,
+          "agy_session": null,
+          "model": null,
+          "effort": "high",
+          "multi_agent": null
+        }
+      },
+      "port": {
+        "exit_code": -9,
+        "gate_result": {
+          "exit_code": -9,
+          "reason": "VERIFY_NONZERO_EXIT"
+        },
+        "instance_id": "i",
+        "ok": false,
+        "reason": "REVIEW_GATE_FAILED"
+      },
+      "port_exit": -9
+    },
+    {
+      "args": {
+        "agy_session": null,
+        "branch": "feat/demo",
+        "effort": "high",
+        "focus": null,
+        "gate": null,
+        "model": null,
+        "multi_agent": null,
+        "out": null,
+        "plan": null,
+        "prior_review": null,
+        "protect": null,
+        "repo": "/repo"
+      },
+      "command": "review",
+      "event_id": "",
+      "expected": {
+        "receipt": {
+          "ok": false,
+          "preflight_event_id": "runner",
+          "reason": "turn_timeout"
+        },
+        "exit": 75,
+        "event": null,
+        "request": {
+          "repo": "/repo",
+          "branch": "feat/demo",
+          "gate": null,
+          "plan": null,
+          "prior_review": null,
+          "focus": null,
+          "protect": [],
+          "out": null,
+          "agy_session": null,
+          "model": null,
+          "effort": "high",
+          "multi_agent": null
+        }
+      },
+      "port": {
+        "ok": false,
+        "preflight_event_id": "runner",
+        "reason": "turn_timeout"
+      },
+      "port_exit": 75
+    }
+  ],
+  "source": "assembly.bbx_cli handler via frozen ports (duration_ms normalized separately)"
+}
