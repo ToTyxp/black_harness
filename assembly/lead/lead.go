@@ -8,5 +8,10 @@ import (
 
 // New binds relay state to this workspace's configuration directory.
 func New(configDir string) lead.LeadPort {
-	return agyrelay.New(configDir)
+	return NewWithDone(configDir, nil)
+}
+
+// NewWithDone passes only the invocation's cancellation signal to the relay.
+func NewWithDone(configDir string, done <-chan struct{}) lead.LeadPort {
+	return agyrelay.NewWithDone(configDir, done)
 }

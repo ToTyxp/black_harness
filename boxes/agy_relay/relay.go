@@ -2,6 +2,7 @@
 package agyrelay
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -20,12 +21,18 @@ import (
 
 type AgyRelay struct {
 	directory string
+	done      <-chan struct{}
 }
 
 var _ lead.LeadPort = (*AgyRelay)(nil)
 
 func New(configDir string) *AgyRelay {
-	return &AgyRelay{directory: filepath.Join(configDir, "leads")}
+	return NewWithDone(configDir, nil)
+}
+
+// NewWithDone binds cancellation to one invocation. A nil channel disables it.
+func NewWithDone(configDir string, done <-chan struct{}) *AgyRelay {
+	return &AgyRelay{directory: filepath.Join(configDir, "leads"), done: done}
 }
 
 func lockField(value string) (string, error) {
@@ -126,7 +133,7 @@ func (r *AgyRelay) Dispatch(repo string, branch snapshot.BranchInstanceSnapshot,
 	if conversation != nil {
 		session = *conversation
 	}
-	return r.dispatch(repo, branch, req, session, onBound, run)
+	return r.dispatch(repo, branch, req, session, onBound, r.run)
 }
 
 type launch func(repo string, events *stream) (lead.LeadReply, error)
@@ -136,7 +143,9 @@ func (r *AgyRelay) dispatch(repo string, branch snapshot.BranchInstanceSnapshot,
 	defer func() {
 		if err != nil {
 			reply = lead.LeadReply{}
-			err = failure(err, binding)
+			if r.done == nil || !errors.Is(err, context.Canceled) {
+				err = failure(err, binding)
+			}
 		}
 	}()
 	if err = os.MkdirAll(r.directory, 0700); err != nil {
