@@ -8,5 +8,6 @@ export {
 export {
   headerAt,
   ingestAgySteps,
+  isTruncatedIssuesReview,
   sliceAgyTrajectory,
 } from './agy_traces.mjs';

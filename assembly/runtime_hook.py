@@ -17,18 +17,24 @@ from typing import Any, Literal, Mapping, Sequence
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from assembly.container import (
-    AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key,
-    record_hook_verdict, record_merge_session, safe_append_event, safe_append_events,
-)
-from boxes.fact_ledger import iter_agy_events
-from contracts.cli.cli_contract import (
-    MCP_OUTPUT_LIMIT_BYTES, bind_mcp_workspace, mcp_tool_name, normalize_host_mcp_tool,
-)
-from contracts.ports.guard_contract import HostToolRequest
-from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
-from contracts.ports.ledger_contract import FactEventInput
+from assembly.egress import emit_hook_json
+from contracts.primitives.json_strict import load_json_strict, loads_strict
 from vocab import BbxError
+
+_BOOT_ERROR: str | None = None
+try:
+    from assembly.container import (
+        AGY_SESSION_ID_RE, RuntimeContainer, build_runtime, find_agy_session, merge_receipt_key,
+        record_hook_verdict, record_merge_session, safe_append_event, safe_append_events,
+    )
+    from boxes.fact_ledger import iter_agy_events
+    from contracts.cli.cli_contract import (
+        MCP_OUTPUT_LIMIT_BYTES, bind_mcp_workspace, mcp_tool_name, normalize_host_mcp_tool,
+    )
+    from contracts.ports.guard_contract import HostToolRequest
+    from contracts.ports.ledger_contract import FactEventInput
+except Exception as exc:
+    _BOOT_ERROR = f"runtime import failed ({type(exc).__name__})"
 
 HookEvent = Literal["PreToolUse", "PostToolUse", "Stop"]
 
@@ -454,32 +460,45 @@ def handle_stop(raw_stdin: str, rt: RuntimeContainer) -> None:
     )
 
 
+class _HookParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+def _deny(reason: str) -> int:
+    emit_hook_json({"decision": "deny", "reason": f"HOOK_FAIL_CLOSED: {reason}"}, ensure_ascii=True)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None, *, stdin_text: str | None = None, container: RuntimeContainer | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _HookParser(description=__doc__, add_help=False, allow_abbrev=False)
     parser.add_argument("--event", required=True, choices=("PreToolUse", "PostToolUse", "Stop"))
     try:
         args = parser.parse_args(argv)
-    except SystemExit:
-        sys.stdout.write(dumps_strict({"decision": "deny", "reason": "HOOK_FAIL_CLOSED: missing --event"}) + "\n")
-        return 0
+    except ValueError as exc:
+        return _deny(str(exc))
 
-    rt = container or build_runtime()
-    raw = sys.stdin.read() if stdin_text is None else stdin_text
+    if _BOOT_ERROR is not None:
+        return _deny(_BOOT_ERROR)
     event: HookEvent = args.event
-    if event == "PreToolUse":
-        decision = handle_pre_tool_use(raw, rt)
-        sys.stdout.write(dumps_strict(decision, ensure_ascii=True) + "\n")
-        sys.stdout.flush()
-        return 0
-    if event == "PostToolUse":
-        handle_post_tool_use(raw, rt)
-        return 0
-    if event == "Stop":
-        try:
+    try:
+        rt = container or build_runtime()
+        raw = sys.stdin.read() if stdin_text is None else stdin_text
+        if event == "PostToolUse":
+            handle_post_tool_use(raw, rt)
+            return 0
+        if event == "Stop":
             handle_stop(raw, rt)
-        except Exception:
-            pass
-        return 0
+            return 0
+        decision = handle_pre_tool_use(raw, rt)
+    except Exception as exc:
+        if event == "Stop":
+            return 0
+        if event == "PostToolUse":
+            raise
+        return _deny(f"{event} failed ({type(exc).__name__})")
+    emit_hook_json(decision, ensure_ascii=True)
+    return 0
 
 
 if __name__ == "__main__":

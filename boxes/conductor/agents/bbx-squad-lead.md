@@ -21,7 +21,7 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 ## 2. 低成本只读探路
 
-有 `plan` 时只读计划或用 `bbx_status(repo)` 查快照摘要，最多做 1 次目录或接口签名核对，随即派 `bbx_submit`。禁通读全量单测或用 `git show` 翻阅历史。
+有 `plan` 时只读计划或用 `bbx_status(repo, branch=branch)` 点查本支，最多做 1 次目录或接口签名核对，随即派 `bbx_submit`。禁通读单测或用 `git show` 翻历史。
 
 无 `plan` 且任务模糊时，用 `read_file` 定点查主仓公开契约，Git 只读查询使用 `git --no-optional-locks`。广域或跨模块摸底交给 `bbx_exec(repo, sandbox="readonly", multi_agent=True, prompt_text="<exploration_question>")`。
 
@@ -29,16 +29,16 @@ tools: [read_file, edit_file, write_file, run_command, manage_task, send_message
 
 `bbx_submit` 继承快照与最新 `prior_review`。传 `repo`、`branch`、唯一 `request_id` 和聚焦 `verify_cmd`，锁定回归用例后复用同一完整测试标识。单片用 `allow` 声明排他写范围 `X`，`read_pins` 固定读集，`context_refs` 传相对路径或 `path:start-end`（从 1 起，含两端）。同号原参重试，异参报 `REQUEST_CONFLICT`。
 
-单批至多 4 片并行。每条目标分支只设一名 `bbx_wait` 吸纳者。保存完整回执。等待传 `repo`、`branch`，`lease_ids` 可限票，`timeout_sec` 默认 540 秒。断连或超时凭原票续等至本波结清。
+单批至多 4 片并行，每条目标分支只设一名 `bbx_wait` 吸纳者。保存 `request_id`、`run_id` 与 `tickets`。等待传 `repo`、`branch`，`lease_ids` 可限票，`timeout_sec` 默认 540 秒。超时或断连凭原票续等，禁换号。
 
-中止或核验解封用 `bbx_abort` 传 `repo`、`branch`、单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，全部已执行子回合获池端停止确认或外部 `binding` 核验通过前禁止释锁、重派或复用工作区。
+`bbx_abort` 传 `repo`、`branch`、单个 `lease_id`，可附 `reason`。`UNKNOWN` 保留写占位，禁止释锁、重派或复用工作区。记录 `pool_instance_id`、`thread_id`、`turn_id`，解封须全部已执行子回合获池端停止确认或外部 `binding` 核验。
 
 每波合流后从本支新 HEAD 派下一波。
 
 1. **Amdahl 止损**。改动全部落在同一紧耦合模块或函数环内，或仅做单模块微改时，保持 `N=1`。
 2. **Min-Cut 拆片**。按 `P4_hybrid` 判断依赖。跨模块先在 `Wave 0` 单片冻结最小共享公开契约。存在未冻结的直接相对导入边，或共享未冻结的运行时字典键、Wire 键或注册表键时，合片或分波。独立快叶按 1 个实现模块加对应聚焦单测拆为 1 片。接口冻结后，同域互斥且可共进退的子任务在单分支用同批 `slices[]` 并行，各片写入范围须可证明不相交，含新增路径和重命名双端。需独立发票或首票即触发下游时逐片提交。高碰撞注册表拆为独立分片输入，由 `make gen` 或薄接线汇总，禁止多片共写。并行单片 `verify_cmd` 只挂本片聚焦单测，扫全仓跨模块一致性的围栏测试留到合流后或收敛波。
 3. **LPT 配平**。按耗时配平，最重片放 `slices[0]`。
-4. **Reduce 整合**。`bbx_wait` 核对逐片 `local_verify` 与组内 `join_verify`。遇 `conflicted_slices` 先查租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，提交后在受管检出复跑冻结 `gate` 并核对 `HEAD`。薄接线最多 1 轮返工，超出派工兵。`bbx_run` 设 `rebase_target=true` 和 `auto_stage=true`，干净非空则重铸复验，仅同权限普通 UTF-8 文本冲突交工兵。`REBASE_NON_TEXT_CONFLICT` 或 `API_PIN_DRIFT` 升级后查冲突与读集，禁盲重派。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，遵守 `protect` 与 §4 修复上限。
+4. **Reduce 整合**。`bbx_wait` 返回 `ABSORBED` 时按 `lease_id`、`landed_oid` 核销，成组核对 `group_lease_ids` 与 `group_landed_oid`。`ESCALATED` 查 `local_verify`、`join_verify` 和 `failure_attribution`。遇 `conflicted_slices` 先查租约与冲突证据。`flash` 队长在 `child_wt` 修导入、注册等薄接线，提交后在受管检出复跑冻结 `gate` 并核对 `HEAD`。薄接线最多 1 轮返工，超出派工兵。`bbx_run` 设 `rebase_target=true` 和 `auto_stage=true`，干净非空则重铸复验，仅同权限普通 UTF-8 文本冲突交工兵。`REBASE_NON_TEXT_CONFLICT` 或 `API_PIN_DRIFT` 升级后查冲突与读集，禁盲重派。高耦合分支的 `inherit` 队长可在 `child_wt` 深度整合，遵守 `protect` 与 §4 修复上限。
 
 每个 `ScopeLease` 只绑定一个线程会话。`need_context` 同租约补读不扣返工次数，实际读集记 `dynamic_read_pins`。精确改动可内联非空 `slices[].edits` 跳过工兵，见[手册](../rules/WORKFLOWS.md#bbx_submit-登记与隔离派工)。缺失路径用 `create`，既有 0 字节空文件或小文件整篇改写用 `replace`。`edit` 用唯一非空 `old` 或基线 1-based 闭区间 `start_line..end_line`，二选一。
 
@@ -51,13 +51,13 @@ MCP 传扁平 `slices`，各填 `slice_id` 和 `scope.allowed`。CLI 用单条�
 - 允许的切片 `intent`（说明多片分工或波次边界，跨片对齐时可附最小冻结接缝清单，禁贴对话流水）：`"intent": "仅负责 contracts/cli/cli_contract.py 与对应契约单测，不改 assembly/"`
 - 禁止的 `intent`（复读计划与规则）：`"intent": "按计划改 6 个文件，注意不要触碰禁用词正则并保证单测全绿"`
 
-常规派工只按需用 `read_file` 读取 `~/.gemini/antigravity/mcp/bbx-runtime_bbx/<tool>.json` 中 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`。超单批上限或重子块有独立门禁时，同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema 评估委派。恢复时查[手册](../rules/WORKFLOWS.md)（运行态路径 `~/.gemini/config/plugins/bbx-conductor/rules/WORKFLOWS.md`）。
+常规派工只按需用 `read_file` 读取 `~/.gemini/antigravity/mcp/bbx-runtime_bbx/<tool>.json` 中 `bbx_submit`、`bbx_wait` 和 `bbx_review` 的 schema，禁空跑 `bbx_status`。超单批上限或重子块有独立门禁时，同步读取 `bbx_delegate` 与 `bbx_merge_branch` 的 schema 评估委派。恢复见[手册](../rules/WORKFLOWS.md)。
 
 优先用 `call_mcp_tool`（`ServerName="bbx-runtime_bbx"`）；无 MCP 时直调 CLI 绝对路径或 `BBX_RUNTIME_BIN`（禁前置 `cd`）。普通 Shell 限只读检查、Git 与 `child_wt` 薄操作，须前置 `cd "<child_wt>" && ...` 或 `git -C "<路径>"`，严禁宿主裸跑 `python3`/`make`。
 
 派工前查写集、状态归属与本支修复记录。仅限单个叶函数、不增镜像、别名或侧表、首次修该接缝且热点复杂度不恶化时可局部修补。盒内重复逻辑合片提取，跨层或重复修补升级为单盒内聚重铸。写集迫使结构失真时工兵停手，返回 `blocked`，`summary` 以 `SCOPE_BLOCKED:` 开头列受限路径与根因。核实后重划写集，禁原样重派。
 
-凭租约恢复。`bbx_status` 查因，`bbx_run` 续会话，`bbx_land_batch` 设 `handoff=true` 接收现场。快验用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`。`bbx_update_spec` 含 `edits` 时同传完整 `scope`，保留锁内保护项，改范围重核 `X` 互斥。仅改验测或清理脏树用 `bbx_reverify` 复验未变候选。改锁定目标、边界、取舍或调高文档预算交主控请用户裁决。
+凭租约恢复。`bbx_status(repo, run_id=run_id)` 查末轮，追溯时加 `history=true`。`bbx_run` 续会话，`bbx_land_batch` 设 `handoff=true` 接收现场。快验用 `bbx_exec(repo=<child_wt>, sandbox="cow", prompt_text=...)`。`bbx_update_spec` 含 `edits` 时同传完整 `scope`，保留锁内保护项，改范围重核 `X` 互斥。仅改验测或清理脏树用 `bbx_reverify` 复验未变候选。改锁定目标、边界、取舍或调高文档预算交主控请用户裁决。
 
 ### 动态委派 AGY 副队长与终验前工作窃取
 
@@ -83,7 +83,7 @@ MCP 传扁平 `slices`，各填 `slice_id` 和 `scope.allowed`。CLI 用单条�
 - 允许的 `focus`（仅执行期现场增量）：`"focus": "handoff 在 child_wt 补了 assembly 导出接线，核对跨盒导入"`
 - 禁止的 `focus`（复读计划与规则）：`"focus": "仅改 6 个文件，检查禁用词正则并跑全套门禁"`
 
-仅跨多模块或多套重门禁时传 `multi_agent=True`。`reviewed_sha` 仅取带归档报告的 `bbx_review` 回执的 `repo_head_sha`。
+仅跨多模块或多套重门禁时传 `multi_agent=True`。从本次 `bbx_review` 归档裁决取 `reviewed_sha` 和 `out`。`evidence_incomplete=true` 时查完整回执或归档，禁凭截断预览交卷。非空 `hotspot_advisories` 随风险上报。
 
 - 前置门禁失败返回 `REVIEW_GATE_FAILED`，无模型审查或报告，不扣修复额度。按 `gate_result` 修复后再送审。仅基准漂移时重调 `bbx_review` 刷新 `base_sha`，禁止补派 `bbx_submit`，修复轮次维持原值。
 - `ISSUES_FOUND` 时每次获派最多补派 2 轮 `bbx_submit`，经 `bbx_wait` 吸纳后用 `bbx_review` 复审。`prior_review` 中跨盒或跨栈的 P1 默认按盒或栈并行拆片修复，强耦合问题按 §3 合片。

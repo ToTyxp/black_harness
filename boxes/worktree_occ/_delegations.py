@@ -224,10 +224,10 @@ class Delegations:
             if current != require_active_branch(state, target):
                 raise BbxError("delegate", "DELEGATION_MISMATCH", target)
             if remaining := leases.open_for(state, target):
-                details = {"open_child_leases": [asdict(row) for row in remaining]}
+                details = {**asdict(current), "open_child_leases": [asdict(row) for row in remaining]}
                 if outcome == "ESCALATED":
                     raise BbxError("delegate", "OPEN_CHILD_LEASES", target, details=details)
-                return {"ok": False, **asdict(current), "code": "OPEN_CHILD_LEASES", **details}
+                return {"ok": False, "code": "OPEN_CHILD_LEASES", **details}
             _cancel_unpublished(repo, state, current)
             draft, dirty = None, ()
             if outcome == "ESCALATED":

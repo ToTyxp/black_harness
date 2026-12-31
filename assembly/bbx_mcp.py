@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
 from functools import partial
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any, Callable
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly import egress
 from assembly.container import record_rejection
 from assembly.runtime_hook import public_receipt_exit_code
 from contracts.cli.cli_contract import (
@@ -36,7 +38,7 @@ from contracts.cli.cli_contract import (
     subcommand_from_mcp_tool,
 )
 from contracts.policies.model_policy import get_pool_policy
-from contracts.primitives.json_strict import dumps_strict, load_json_strict, loads_strict
+from contracts.primitives.json_strict import load_json_strict, loads_strict
 from contracts.primitives.runtime_env import (
     anchor_runtime_paths, expand_host_path, resolve_releases_dir, resolve_runtime_bin_override,
 )
@@ -130,6 +132,13 @@ class _OutputLimitExceeded(Exception):
     pass
 
 
+@contextmanager
+def _capture_pipe():
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        yield reader, writer
+
+
 def _capture(
     target: Path, argv: list[str], payload: str | None, cancelled: Event, deadline: float,
 ) -> tuple[int, str, str]:
@@ -141,17 +150,20 @@ def _capture(
     pending = memoryview(payload.encode("utf-8") if payload is not None else b"")
     stdout = bytearray()
     stderr = HeadTailBytesBuffer(_OUTPUT_LIMIT)
-    with subprocess.Popen(
+    with _capture_pipe() as (output_reader, output_writer), _capture_pipe() as (diag_reader, diag_writer), subprocess.Popen(
         [*command, *argv],
         stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=output_writer,
+        stderr=diag_writer,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "BBX_OUTPUT_PROFILE": "mcp"},
         start_new_session=True,
     ) as child, selectors.DefaultSelector() as selector:
         try:
-            selector.register(child.stdout, selectors.EVENT_READ, stdout)
-            selector.register(child.stderr, selectors.EVENT_READ, stderr)
+            # Only the child may keep the write ends open while we wait for EOF.
+            output_writer.close()
+            diag_writer.close()
+            selector.register(output_reader, selectors.EVENT_READ, stdout)
+            selector.register(diag_reader, selectors.EVENT_READ, stderr)
             if child.stdin is not None:
                 if pending:
                     os.set_blocking(child.stdin.fileno(), False)
@@ -207,19 +219,12 @@ def _capture(
     return code, output, stderr.text()
 
 
-def _limit_text(request_id: str | None) -> str:
-    payload = {"ok": False, "code": "MCP_OUTPUT_LIMIT_EXCEEDED", "evidence_incomplete": True}
-    if request_id is not None:
-        text = dumps_strict({**payload, "request_id": request_id}, ensure_ascii=False, separators=(",", ":"))
-        if len(text.encode("utf-8")) <= _OUTPUT_LIMIT:
-            return text
-    return dumps_strict(payload)
-
-
-def _tool_result(text: str, *, failed: bool, request_id: str | None = None) -> dict[str, Any]:
-    if len(text.encode("utf-8")) > _OUTPUT_LIMIT:
-        text, failed = _limit_text(request_id), True
+def _tool_result(text: str, *, failed: bool) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": failed}
+
+
+def _tool_error(payload: dict[str, Any]) -> dict[str, Any]:
+    return _tool_result(egress.encode_mcp_error(payload), failed=True)
 
 
 def _output_result(code: int, stdout: str, request_id: str | None) -> dict[str, Any]:
@@ -228,17 +233,16 @@ def _output_result(code: int, stdout: str, request_id: str | None) -> dict[str, 
     except (ValueError, RecursionError):
         decoded = None
     if not isinstance(decoded, dict):
-        payload = {"ok": False, "exit_code": code, "evidence_incomplete": True}
+        payload = {"ok": False, "exit_code": code, "evidence_incomplete": True, "request_id": request_id}
         if code and stdout:
             payload["output"] = clip_utf8(stdout, _PREVIEW_BYTES)
-    elif code == 0 or decoded.get("exit_code") == code:
-        failed = public_receipt_exit_code(decoded, code) != 0
-        return _tool_result(stdout, failed=failed)
-    else:
-        decoded["exit_code"] = code
-        payload = decoded
-    text = dumps_strict(payload, ensure_ascii=False, separators=(",", ":"))
-    return _tool_result(text, failed=True, request_id=request_id)
+        return _tool_error(payload)
+    if code == 0 or (type(decoded.get("exit_code")) is int and decoded["exit_code"] == code):
+        return _tool_result(stdout, failed=public_receipt_exit_code(decoded, code) != 0)
+    decoded.update(ok=False, exit_code=code)
+    if request_id is not None:
+        decoded["request_id"] = request_id
+    return _tool_error(decoded)
 
 
 def _response(request_id: Any, **body: Any) -> dict[str, Any]:
@@ -253,7 +257,7 @@ def _rejected(code: str, message: str) -> dict:
     payload = {"ok": False, "code": code, "error": message}
     if event_id := record_rejection(code):
         payload["preflight_event_id"] = event_id
-    return _tool_result(dumps_strict(payload), failed=True)
+    return _tool_error(payload)
 
 
 class _Bridge:
@@ -273,13 +277,11 @@ class _Bridge:
     def _send(self, response: dict[str, Any] | list[dict[str, Any]] | None) -> None:
         if response is None:
             return
-        line = dumps_strict(response)
         with self._write_lock:
             if self.stopping.is_set():
                 return
             try:
-                sys.stdout.write(line + "\n")
-                sys.stdout.flush()
+                egress.emit_mcp_frame(response)
             except OSError:
                 self.stopping.set()
 
@@ -292,7 +294,7 @@ class _Bridge:
         if version is None:
             _, output, diagnostic = _capture(target, ["status", "--probe"], None, cancelled, deadline)
             if diagnostic:
-                print(diagnostic, file=sys.stderr)
+                egress.emit_diag_stderr(diagnostic)
             try:
                 status = loads_strict(output)
                 version = status.get("contract_version") if isinstance(status, dict) else None
@@ -328,12 +330,15 @@ class _Bridge:
                 )
             code, stdout, stderr = _capture(target, argv, payload, cancelled, deadline)
             if stderr:
-                print(stderr, file=sys.stderr)
+                egress.emit_diag_stderr(stderr)
             return _output_result(code, stdout, request_id)
         except _OutputLimitExceeded:
-            return _tool_result(_limit_text(request_id), failed=True)
+            return _tool_error({
+                "ok": False, "code": "MCP_OUTPUT_LIMIT_EXCEEDED", "evidence_incomplete": True,
+                "request_id": request_id,
+            })
         except Exception as exc:
-            return _tool_result(dumps_strict({"ok": False, "error": str(exc)}), failed=True)
+            return _tool_error({"ok": False, "error": str(exc), "request_id": request_id})
 
     def _run_call(
         self, key: tuple[type, Any], params: dict[str, Any], cancelled: Event,
@@ -464,8 +469,7 @@ def _try_handover(bridge: _Bridge) -> None:
                     or _read_contract_version(target) != CLI_CONTRACT_VERSION
                     or not _supports_bridge_handover(entry)):
                 return
-            sys.stdout.flush()
-            sys.stderr.flush()
+            egress.flush_stdio()
             os.execv(sys.executable, [
                 sys.executable, "-B", "-u", str(entry), f"--protocol-version={bridge._protocol_version}",
             ])
@@ -524,8 +528,14 @@ def _serve(bridge):
                 draining = False
 
 
+class _BridgeParser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        if message:
+            egress.emit_diag_stderr(message, flush=True)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = _BridgeParser()
     parser.add_argument("--protocol-version", choices=_PROTOCOL_VERSIONS, default=_PROTOCOL_VERSIONS[0])
     args = parser.parse_args()
     bridge = _Bridge()

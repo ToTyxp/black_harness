@@ -131,17 +131,15 @@ def _merged_at(path, receipt):
     return history.get("merged_at")
 
 
-def _repository_status(repo, state):
+def _repository_history(repo, state, collect_leases):
     instances = {}
-    leases = {}
     total_merges = 0
     total_runs, recent = state.recent_runs(STATUS_RUNS_LIMIT)
 
     def run_summaries():
         for mtime_ns, run in recent:
             run_id, target = run["run_id"], run["target_ref"]
-            for lease in _lease_state.open_in_run(run):
-                leases.setdefault(target, []).append(asdict(lease))
+            collect_leases(run)
             if not run.get("merged_verified_sha") and target not in instances:
                 instances[target] = _live_instance(repo, state, target)
             current_instance = instances.get(target)
@@ -181,18 +179,59 @@ def _repository_status(repo, state):
 
     runs = [row for _, row in nlargest(STATUS_RUNS_LIMIT, run_summaries(), key=lambda entry: entry[0])]
     merges = [row for _, row in nlargest(STATUS_RUNS_LIMIT, merge_summaries(), key=lambda entry: entry[0])]
+    return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges}
+
+
+def _active_branches(repo, state, branch):
+    if branch is None:
+        snapshots = _snapshots.branch_snapshots(state)
+    else:
+        snapshots = (_snapshots.load_branch_snapshot(state, _records.child_ref(branch)),)
+    for snapshot in snapshots:
+        if snapshot is None or snapshot.merged_verified_sha:
+            continue
+        head = g.ref_oid(repo, snapshot.target_ref)
+        if head is not None:
+            yield snapshot, head
+
+
+def _repository_status(repo, state, *, branch=None, include_history=True):
+    active = list(_active_branches(repo, state, branch))
     branches = []
+    result = {"branches": branches}
+    if not active and not include_history:
+        return result
+
+    # A parent-only query still needs the open leases of its delegated children.
+    leases = {(snapshot.target_ref, snapshot.instance_id): [] for snapshot, _ in active}
+    parents = {snapshot.instance_id for snapshot, _ in active}
+    deputies = [lease for lease in _records.effective_delegations(state)
+                if lease.parent_instance_id in parents] if active else []
+    for lease in deputies:
+        leases.setdefault((_records.child_ref(lease.child_branch), lease.child_instance_id), [])
+
+    def collect_leases(run):
+        rows = leases.get((run["target_ref"], run.get("instance_id")))
+        if rows is not None:
+            rows.extend(asdict(lease) for lease in _lease_state.open_in_run(run))
+
+    if include_history:
+        result.update(_repository_history(repo, state, collect_leases))
+    else:
+        for run in state.hot_runs():
+            collect_leases(run)
+    if not active:
+        return result
+
     delegations = {}
-    for lease in _records.effective_delegations(state):
-        children = leases.get(_records.child_ref(lease.child_branch), ())
+    for lease in deputies:
+        children = leases[_records.child_ref(lease.child_branch), lease.child_instance_id]
         delegations.setdefault(lease.parent_instance_id, []).append(asdict(_delegation_summary(
-            lease, [row["state"] for row in children if row["instance_id"] == lease.child_instance_id],
+            lease, [row["state"] for row in children],
         )))
     main = g.ref_oid(repo, g.MAIN_REF)
-    for snapshot in _snapshots.branch_snapshots(state):
+    for snapshot, head in active:
         target = snapshot.target_ref
-        if snapshot.merged_verified_sha or (head := g.ref_oid(repo, target)) is None:
-            continue
         contract = snapshot.contract
         delegation = {}
         if contract.delegation_id:
@@ -202,7 +241,7 @@ def _repository_status(repo, state):
         branches.append({
             "branch": short_branch_name(target), "target_ref": target,
             "instance_id": snapshot.instance_id, "contract_version": snapshot.contract_version,
-            "coordinator": snapshot.coordinator, "open_leases": leases.get(target, []),
+            "coordinator": snapshot.coordinator, "open_leases": leases[target, snapshot.instance_id],
             "delegations": delegations.get(snapshot.instance_id, []), **delegation,
             "frozen_model": contract.frozen_model, "max_effort": contract.max_effort,
             "max_attempts": contract.max_attempts, "max_parallel": contract.max_parallel,
@@ -213,5 +252,4 @@ def _repository_status(repo, state):
             "review_status": _review.review_status(repo, snapshot, head, base),
             "latest_review": asdict(snapshot.reviews[-1]) if snapshot.reviews else None,
         })
-    return {"runs": runs, "total_runs": total_runs, "merges": merges, "total_merges": total_merges,
-            "branches": branches}
+    return result

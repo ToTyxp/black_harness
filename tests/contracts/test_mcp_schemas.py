@@ -101,15 +101,23 @@ class DelegateSchemaTests(unittest.TestCase):
         variants["takeover"]["required"].remove("draft_sha")
         self.assertTrue(check_tool_schemas(tools))
 
+    def test_status_schema_exposes_branch_and_history(self):
+        tool = next(item for item in build_mcp_tool_schemas() if item["name"] == "bbx_status")
+        schema = tool["inputSchema"]
+        for name, kind in (("branch", "string"), ("history", "boolean")):
+            field = schema["properties"][name]
+            self.assertEqual(field["type"], kind)
+            self.assertTrue(field["description"].strip())
+            self.assertNotIn(name, schema.get("required", ()))
+
     def test_large_receipt_preserves_delegation_evidence(self):
         evidence = dict(ok=True, delegation_id="d1", generation=2, state="ESCALATED",
                         child_branch="feat/a--dep-b", lock_header="role=deputy",
-                        frozen_draft_sha="a" * 40, merged_oid=None, takeover_oid="b" * 40)
-        output = encode_cli_receipt({"details": "x" * MCP_OUTPUT_LIMIT_BYTES, **evidence}, "mcp")
+                        frozen_draft_sha="a" * 40, takeover_oid="b" * 40)
+        output = encode_cli_receipt({"details": "x" * MCP_OUTPUT_LIMIT_BYTES, "merged_oid": None, **evidence},
+                                    "mcp", command="delegate")
         self.assertLessEqual(len(output), MCP_OUTPUT_LIMIT_BYTES)
-        payload = json.loads(output)
-        self.assertTrue(payload["truncated"])
-        self.assertEqual({key: payload[key] for key in evidence}, evidence)
+        self.assertEqual(json.loads(output), evidence)
 
 
 class DelegateHandoffTests(unittest.TestCase):
@@ -147,9 +155,10 @@ class DelegateHandoffTests(unittest.TestCase):
     def test_output_profile_is_consumed_before_dispatch_and_applies_once(self):
         details = "三" * MCP_OUTPUT_LIMIT_BYTES
 
-        def status(*args):
+        def status(*args, branch, include_history):
             self.assertNotIn("BBX_OUTPUT_PROFILE", os.environ)
-            return {"details": details, "future_control": "keep"}
+            self.assertIsNone(branch)
+            return {"branches": [], "details": details, "future_control": "keep"}
 
         self.rt.occ.status.side_effect = status
         with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"):
@@ -158,13 +167,25 @@ class DelegateHandoffTests(unittest.TestCase):
                     self.assertEqual(self.cli.main(["status", str(self.repo)], container=self.rt), 0)
                 frame = output.getvalue()
                 payload = json.loads(frame)
-                self.assertEqual(payload["future_control"], "keep")
+                self.assertEqual(payload["branches"], [])
+                self.assertEqual(self.rt.occ.status.call_args.kwargs,
+                                 {"branch": None, "include_history": not bounded})
                 if bounded:
                     self.assertLessEqual(len(frame.encode()), MCP_OUTPUT_LIMIT_BYTES)
-                    self.assertTrue(payload["truncated"])
-                    self.assertNotIn("details", payload)
+                    self.assertTrue({"truncated", "details", "future_control"}.isdisjoint(payload))
                 else:
+                    self.assertEqual(payload["future_control"], "keep")
                     self.assertEqual(payload["details"], details)
+
+    def test_mcp_status_forwards_branch_and_explicit_history(self):
+        self.rt.occ.status.return_value = {"branches": [{"branch": "feat/a"}]}
+        for history in (False, True):
+            argv, stdin = mcp_args_to_cli_argv("status", dict(repo=str(self.repo), branch="feat/a", history=history))
+            self.assertIsNone(stdin)
+            with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"), redirect_stdout(StringIO()) as output:
+                self.assertEqual(self.cli.main(argv, container=self.rt), 0)
+            self.assertEqual(self.rt.occ.status.call_args.kwargs, {"branch": "feat/a", "include_history": history})
+            self.assertEqual(json.loads(output.getvalue())["branches"], [{"branch": "feat/a"}])
 
     def test_action_dispatch_and_redacted_event(self):
         cases = {
@@ -182,7 +203,10 @@ class DelegateHandoffTests(unittest.TestCase):
                 method.return_value = {"ok": action != "abort", "delegation_id": "d1", "lock_header": "private"}
                 code, payload = self.invoke(action, **options)
                 self.assertEqual(code, int(action == "abort"), payload)
-                self.assertEqual(payload, {**method.return_value, "preflight_event_id": "event-id"})
+                expected_payload = {**method.return_value, "preflight_event_id": "event-id"}
+                if code:
+                    expected_payload["exit_code"] = code
+                self.assertEqual(payload, expected_payload)
                 expected = {key: tuple(v) if isinstance(v, list) else v for key, v in options.items()}
                 if action in ("escalate", "abort"):
                     expected["confirm_stopped"] = self.rt.confirm_stopped
@@ -199,7 +223,7 @@ class DelegateHandoffTests(unittest.TestCase):
     def test_gate_denial_precedes_open(self):
         self.rt.guard.validate_verify_command.return_value = "denied"
         code, payload = self.invoke("open", deputy_id="b", allow=["src/**"], goal="work", gate="false")
-        self.assertEqual((code, payload["code"]), (2, "VERIFY_CMD_DISALLOWED"))
+        self.assertEqual((code, payload["code"], payload["exit_code"]), (2, "VERIFY_CMD_DISALLOWED", 2))
         self.rt.occ.open_delegation.assert_not_called()
 
     def test_hook_forwards_complete_occ_snapshot(self):

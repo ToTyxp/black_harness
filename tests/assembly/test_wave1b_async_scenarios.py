@@ -442,16 +442,27 @@ raise SystemExit(bbx_cli.main())
                             slices=[{"slice_id": path, "scope": {"allowed": [path]},
                                      "intent": f"METERED HOLD={self.tmp} SLICE_TARGET={path}"}
                                     for path in ("one", "two")])
+            self.assertCountEqual([ticket["slice_id"] for ticket in job["tickets"]], ["one", "two"])
+            for ticket in job["tickets"]:
+                self.assertEqual(set(ticket), {"lease_id", "slice_id", "branch", "instance_id", "state"})
+                self.assertEqual((ticket["branch"], ticket["instance_id"]), (self.branch, branch["instance_id"]))
             self.ready(2)
+            attempts = []
 
             def starts_confirmed():
                 # Binding the turn and confirming its start are separate writes to the run.
                 slices = self.runtime.occ.status(self.repo, job["run_id"])["run"]["slices"]
+                confirmed = []
                 for ticket in job["tickets"]:
                     item = slices[ticket["slice_id"]]
-                    if (not item["lease"]["turn_id"]
-                            or item["rounds"][-1]["attempt_states"][ticket["attempt_id"]] != "started"):
+                    lease = item["lease"]
+                    self.assertEqual(lease["lease_id"], ticket["lease_id"])
+                    attempt_id = lease["attempt_id"]
+                    if (not lease["turn_id"]
+                            or item["rounds"][-1]["attempt_states"][attempt_id] != "started"):
                         return False
+                    confirmed.append(attempt_id)
+                attempts.extend(confirmed)
                 return True
 
             self.until(starts_confirmed)
@@ -483,7 +494,7 @@ raise SystemExit(bbx_cli.main())
                 late = self.submit("late")
                 (review_dir / "release").touch()
                 self.assertEqual(review.result()["code"], "OPEN_LEASES")
-            self.assertIsNone(self.call(session, "status")["branches"][0]["latest_review"])
+            self.assertNotIn("latest_review", self.call(session, "status")["branches"][0])
             self.ready_for_wait(late)
             self.wait(late["tickets"][0])
             self.assertFalse(self.leases())
@@ -513,7 +524,7 @@ raise SystemExit(bbx_cli.main())
         self.assertEqual(agy["metrics"], {"input_tokens": 101, "cached_input_tokens": 73, "output_tokens": 9,
                                           "reasoning_tokens": None, "response_duration_ms": None, "created_at": created})
         turns = [row for row in rows if row.get("provider") == "codex" and row["action"] == "turn_complete"]
-        attempts = [ticket["attempt_id"] for ticket in job["tickets"] + late["tickets"]]
+        attempts.extend(ticket["attempt_id"] for ticket in late["tickets"])
         self.assertCountEqual([row["correlation_id"] for row in rows if row["action"] == "turn_preflight"
                                and row.get("provider") == "codex"], attempts)
         self.assertCountEqual([row.get("correlation_id") for row in turns], [*attempts, None, None])

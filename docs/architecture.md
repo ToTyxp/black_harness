@@ -46,7 +46,7 @@ flowchart LR
 | `boxes/review_engine/` | Python 运行盒 |
 | `boxes/security_guard/` | Python 运行盒 |
 | `boxes/worktree_occ/` | Python 运行盒 |
-| `assembly/` | `_defaults.py`、`bbx_cli.py`、`bbx_job_host.py`、`bbx_mcp.py`、`build_release.py`、`codex_hook.py`、`codex_project.py`、`confirmation.py`、`container.py`、`runtime_hook.py` |
+| `assembly/` | `_defaults.py`、`bbx_cli.py`、`bbx_job_host.py`、`bbx_mcp.py`、`build_release.py`、`codex_hook.py`、`codex_project.py`、`confirmation.py`、`container.py`、`egress.py`、`runtime_hook.py` |
 
 | 策略真源与静态门禁 | 类型或说明 |
 | --- | --- |
@@ -66,6 +66,7 @@ flowchart LR
 | `scripts/checks/check_mcp_schemas.py` | Verify MCP tool schemas stay compatible with Antigravity's linear-time regex validator. |
 | `scripts/checks/check_model_policy.py` | Check the plan audit examples against the runtime model policy. |
 | `scripts/checks/check_no_test_backdoors.py` | Keep test controls out of production plugin code. |
+| `scripts/checks/check_output_ssot.py` | Enforce output ownership, explicit receipt encoding and command projection boundaries. |
 | `scripts/checks/check_primitives_ssot.py` | Enforce primitive ownership and restrict stateful operations to designated modules. |
 | `scripts/checks/check_repo_layout.py` | Check the layout and local artifacts of a working tree or exported snapshot. |
 | `scripts/checks/check_review_ssot.py` | Keep review routing, templates and envelope construction in review_engine. |

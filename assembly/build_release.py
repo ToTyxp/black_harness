@@ -28,7 +28,7 @@ BUNDLES = ("bbx-runtime", "bbx-conductor")
 RUNTIME_BOXES = ("security_guard", "worktree_occ", "codex_runner", "fact_ledger", "review_engine", "agy_relay")
 RUNTIME_MODULES = (
     "__init__.py", "container.py", "bbx_cli.py", "bbx_mcp.py", "bbx_job_host.py", "runtime_hook.py",
-    "_defaults.py", "confirmation.py", "codex_project.py", "codex_hook.py",
+    "_defaults.py", "confirmation.py", "codex_project.py", "codex_hook.py", "egress.py",
 )
 RUNTIME_EXECUTABLES = (
     "bin/bbx-codex-mode", "bin/bbx", "bin/bbx-mcp", "runtime/runtime_hook.py",
@@ -98,13 +98,31 @@ if __name__ == "__main__":
 """
 
 MCP_WRAPPER = CLI_WRAPPER.replace("assembly.bbx_cli", "assembly.bbx_mcp")
-HOOK_WRAPPER = CLI_WRAPPER.replace("from assembly.bbx_cli import main", """try:
+_HOOK_IMPORT = """try:
     from assembly.runtime_hook import main
 except Exception:
     if sys.argv[1:] not in (["--event", "PreToolUse"], ["--event=PreToolUse"]):
         raise
-    print('{"decision":"deny","reason":"HOOK_FAIL_CLOSED: runtime import failed"}')
-    raise SystemExit(0)""")
+    deny = '{"decision":"deny","reason":"HOOK_FAIL_CLOSED: runtime import failed"}'
+    {emit}
+    raise SystemExit(0)"""
+HOOK_WRAPPER = CLI_WRAPPER.replace("from assembly.bbx_cli import main", _HOOK_IMPORT.replace(
+    "{emit}", "from assembly.egress import emit_hook_json\n    emit_hook_json(deny, ensure_ascii=True)",
+))
+# Only targets predating egress need a standalone bootstrap denial.
+_LEGACY_HOOK_WRAPPER = CLI_WRAPPER.replace("from assembly.bbx_cli import main", _HOOK_IMPORT.replace(
+    "{emit}", 'import os\n    os.write(1, (deny + "\\n").encode("ascii"))',
+))
+
+
+def _runtime_modules(root: Path, *, use_target: bool) -> tuple[str, ...]:
+    if not use_target or os.path.lexists(root / "assembly/egress.py"):
+        return RUNTIME_MODULES
+    # A damaged current snapshot must not qualify as a pre-egress tree on reuse.
+    for entry in (root / "assembly/bbx_cli.py", root / "runtime/runtime_hook.py"):
+        if entry.is_file() and b"egress" in entry.read_bytes():
+            return RUNTIME_MODULES
+    return tuple(mod for mod in RUNTIME_MODULES if mod != "egress.py")
 
 
 def _runtime_mcp_config(host_timeout: int) -> dict:
@@ -164,17 +182,18 @@ def _pipeline_process(argv: list[str], **options):
 def _extract_archive(repo_root: Path, oid: str, dest: Path, env: dict[str, str]) -> None:
     # Neither producer nor consumer may block on diagnostics while the tar stream is live.
     with TemporaryFile() as git_errors, TemporaryFile() as tar_errors:
-        with _pipeline_process(
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer, _pipeline_process(
             ["git", "-C", str(repo_root), "archive", "--format=tar", oid],
-            stdout=subprocess.PIPE, stderr=git_errors, env=env,
+            stdout=writer, stderr=git_errors, env=env,
         ) as archive:
-            assert archive.stdout is not None
+            writer.close()
             with _pipeline_process(
-                ["tar", "-xf", "-", "-C", str(dest)], stdin=archive.stdout,
+                ["tar", "-xf", "-", "-C", str(dest)], stdin=reader,
                 stdout=subprocess.DEVNULL, stderr=tar_errors,
             ) as untar:
                 # An early tar exit must leave no reader in the parent.
-                archive.stdout.close()
+                reader.close()
                 tar_status = untar.wait()
                 git_status = archive.wait()
         if git_status or tar_status:
@@ -190,12 +209,14 @@ def _extract_archive(repo_root: Path, oid: str, dest: Path, env: dict[str, str])
 
 def _extract_git_commit_tree(repo_root: Path, oid: str, dest: Path) -> Path:
     env = clean_git_env()
-    verify = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{oid}^{{commit}}"],
-        capture_output=True, env=env,
-        text=True,
-    )
-    if verify.returncode != 0 or verify.stdout.strip().lower() != oid.lower():
+    try:
+        resolved = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{oid}^{{commit}}"],
+            stderr=subprocess.DEVNULL, env=env, text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise BbxError("release", "COMMIT_NOT_FOUND", f"Commit {oid} does not exist in {repo_root}") from exc
+    if resolved.strip().lower() != oid.lower():
         raise BbxError("release", "COMMIT_NOT_FOUND", f"Commit {oid} does not exist in {repo_root}")
     _extract_archive(repo_root, oid, dest, env)
     if not (dest / "assembly" / "bbx_cli.py").is_file():
@@ -275,7 +296,8 @@ def build_release_snapshot(
                 for box in RUNTIME_BOXES:
                     _copy_clean_tree(src_root / "boxes" / box, rt_dir / "boxes" / box)
                 (rt_dir / "assembly").mkdir(parents=True, exist_ok=True)
-                for mod in RUNTIME_MODULES:
+                modules = _runtime_modules(src_root, use_target=from_git or rollback)
+                for mod in modules:
                     if not (src_root / "assembly" / mod).is_file():
                         raise BbxError("release", "MISSING_SOURCE_FILE", f"Missing assembly/{mod} in {oid}")
                     shutil.copyfile(src_root / "assembly" / mod, rt_dir / "assembly" / mod)
@@ -292,7 +314,8 @@ def build_release_snapshot(
                 installed = rt_dir / "bin" / "bbx-codex-mode"
                 shutil.copyfile(manager, installed)
                 hook_entry = rt_dir / "runtime" / "runtime_hook.py"
-                hook_entry.write_text(HOOK_WRAPPER, encoding="utf-8")
+                wrapper = HOOK_WRAPPER if "egress.py" in modules else _LEGACY_HOOK_WRAPPER
+                hook_entry.write_text(wrapper, encoding="utf-8")
                 executables = {(rt_dir / relative).resolve() for relative in RUNTIME_EXECUTABLES}
 
                 cd_dir = staging_dir / "bbx-conductor"
@@ -340,12 +363,18 @@ import sys
 sys.path.insert(0, ".")
 from vocab.protocol import ARCHIVE_SUBDIR, WORKSPACE_ID_FILE
 """
-    result = subprocess.run(
-        [sys.executable, "-I", "-B", "-S", "-c", prelude + script], cwd=runtime, capture_output=True, text=True,
-    )
-    if result.returncode:
-        raise ValueError(f"Target policy validation failed: {result.stderr.strip()}")
-    return result.stdout
+    with TemporaryFile() as output, TemporaryFile() as errors:
+        fd = output.fileno()
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-S", "-c", prelude + script, str(fd)], cwd=runtime,
+            pass_fds=(fd,), stdout=subprocess.DEVNULL, stderr=errors,
+        )
+        if result.returncode:
+            errors.seek(0)
+            detail = errors.read().decode("utf-8", "replace").strip()
+            raise ValueError(f"Target policy validation failed: {detail}")
+        output.seek(0)
+        return output.read().decode("utf-8")
 
 
 def _target_policy(runtime: Path) -> _TargetPolicy:
@@ -364,8 +393,9 @@ if hasattr(model, "max_turn_sec"):
     timeout = {"host_timeout": MCP_HOST_TIMEOUT_SEC}
 else:
     timeout = {"turn_sec": model.timeouts["turn_sec"]}
-print(dumps_strict({**timeout, "has_worker_context": hasattr(model, "worker_context"),
-                    "release_rule_files": guard.host_confirmation.release_rule_files}))
+with open(int(sys.argv[1]), "w", encoding="utf-8") as output:
+    output.write(dumps_strict({**timeout, "has_worker_context": hasattr(model, "worker_context"),
+                               "release_rule_files": guard.host_confirmation.release_rule_files}))
 """
     data = loads_strict(_probe_runtime(runtime, script))
     key = "host_timeout" if "host_timeout" in data else "turn_sec"
@@ -484,7 +514,7 @@ def validate_release_snapshot(release_dir: Path, *, rollback: bool = False, from
             "ports/worktree_contract.py", "cli/cli_contract.py", "cli/_cli_grammar.py",
             "cli/_cli_options.py", "cli/_cli_mcp.py", "cli/receipt_contract.py",
         )),
-        *(f"bbx-runtime/assembly/{mod}" for mod in RUNTIME_MODULES),
+        *(f"bbx-runtime/assembly/{mod}" for mod in _runtime_modules(runtime, use_target=rollback or from_git)),
         *(f"bbx-runtime/boxes/{box}/__init__.py" for box in RUNTIME_BOXES),
         "bbx-runtime/boxes/review_engine/engine.py",
     ):

@@ -10,6 +10,9 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly import egress
+from contracts.primitives.json_strict import load_strict
+
 _ENTRY = Path(__file__).resolve()
 _CURRENT = _ENTRY.parents[3] / "current"
 _ROOT_STARTS = frozenset({"startup", "resume", "compact", "clear", "fork"})
@@ -92,27 +95,25 @@ def _handle(event: str, repo: Path, payload: dict) -> dict:
     return _deny(reason)
 
 
+class _HookParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _HookParser(description=__doc__, add_help=False, allow_abbrev=False)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--event", required=True, choices=("SessionStart", "PreToolUse"))
-    args = parser.parse_args()
+    event = None
     try:
-        from contracts.primitives.json_strict import dumps_strict, load_strict
-
-        output = dumps_strict(_handle(args.event, args.repo, load_strict(sys.stdin.buffer)))
+        args = parser.parse_args()
+        event = args.event
+        output = _handle(event, args.repo, load_strict(sys.stdin.buffer))
+        egress.emit_hook_json(output, ensure_ascii=True)
     except Exception:
-        # Loading the codec can itself fail when snapshot policies are corrupt.
-        if args.event == "PreToolUse":
-            output = (
-                '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny",'
-                '"permissionDecisionReason":"BBX could not verify the project hook. '
-                'Check the active release and project registration."}}'
-            )
-        else:
-            output = ('{"systemMessage":"BBX could not verify the project hook. '
-                      'Check the active release and project registration."}')
-    print(output)
+        reason = "BBX could not verify the project hook. Check the active release and project registration."
+        output = {"systemMessage": reason} if event == "SessionStart" else _deny(reason)
+        egress.emit_hook_json(output, ensure_ascii=True)
     return 0
 
 

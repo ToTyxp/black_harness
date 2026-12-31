@@ -4,12 +4,11 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, fields, replace
 import math
 import os
 from pathlib import Path
-from stat import S_ISREG
 import signal
 import subprocess
 import sys
@@ -21,6 +20,7 @@ from uuid import uuid4
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from assembly import egress
 from assembly.bbx_job_host import launch_jobs
 from assembly.confirmation import confirm_merge
 from assembly.container import (
@@ -33,7 +33,6 @@ from contracts.cli.cli_contract import (
     build_bbx_parser, decode_bbx_namespace,
     extract_mcp_verify_cmds, validate_bbx_decoded_options,
 )
-from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.primitives.json_strict import load_json_strict, loads_strict
 from contracts.primitives.runtime_env import (
     OutputProfile, clean_git_env, consume_output_profile, expand_host_path, resolve_cache_dir,
@@ -50,6 +49,10 @@ from vocab import MAIN_REF, BbxError, parse_commit_oid, short_branch_name
 
 
 class _JsonArgumentParser(ArgumentParser):
+    def _print_message(self, message: str | None, file: Any = None) -> None:
+        if message:
+            egress.emit_hook_json(message)
+
     def error(self, message: str) -> None:
         raise BbxError("cli", "INVALID_ARGUMENTS", message, exit_code=2)
 
@@ -113,49 +116,16 @@ def _read_json_file(path: Path, *, phase: str) -> Any:
 
 def _repo_head(repo: Path, *, phase: str) -> str:
     try:
-        result = subprocess.run(
+        process = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
-            env=clean_git_env(),
-            capture_output=True, text=True, check=True,
+            env=clean_git_env(), capture_output=True, text=True,
         )
-    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
-        detail = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
-        raise BbxError(phase, "REPO_HEAD_UNAVAILABLE", f"{repo}: {detail}", exit_code=2) from exc
-    return parse_commit_oid(result.stdout.strip(), phase=phase)
-
-
-def _write_exec_output(path: Path, content: str, *, phase: str = "exec") -> None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            try:
-                current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                current = None
-            if current is not None and not S_ISREG(current.st_mode):
-                raise OSError("Output path must be a regular file")
-            temp_name = f".bbx-out-{uuid4().hex}"
-            temp_fd = os.open(
-                temp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd,
-            )
-            try:
-                with os.fdopen(temp_fd, "w", encoding="utf-8") as stream:
-                    stream.write(content)
-                os.replace(temp_name, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            except BaseException:
-                os.unlink(temp_name, dir_fd=parent_fd)
-                raise
-        finally:
-            os.close(parent_fd)
-    except OSError as exc:
-        raise BbxError(phase, "OUTPUT_WRITE_FAILED", f"{path}: {exc}") from exc
-
-
-def _emit(payload: Mapping[str, Any], profile: OutputProfile) -> None:
-    frame = encode_cli_receipt(payload, profile)
-    sys.stdout.write(frame.decode("utf-8"))
-    sys.stdout.flush()
+    except (OSError, UnicodeError) as exc:
+        raise BbxError(phase, "REPO_HEAD_UNAVAILABLE", f"{repo}: {exc}", exit_code=2) from exc
+    if process.returncode:
+        detail = process.stderr.strip() or f"git rev-parse exited with status {process.returncode}"
+        raise BbxError(phase, "REPO_HEAD_UNAVAILABLE", f"{repo}: {detail}", exit_code=2)
+    return parse_commit_oid(process.stdout.strip(), phase=phase)
 
 
 def _resolve_agy_session(raw: str | None) -> str | None:
@@ -617,7 +587,7 @@ def _archive_consult(payload: dict[str, Any], text: str) -> None:
         date = time.strftime("%Y%m%d", time.gmtime())
         suffix = ".md" if payload["ok"] else ".md.partial"
         path = resolve_cache_dir(CONSULT_ARCHIVE_DIR) / f"consult_{date}_{uuid4().hex}{suffix}"
-        _write_exec_output(path, text, phase="consult")
+        egress.write_output_file(path, text, phase="consult")
         payload["out" if payload["ok"] else "partial_out"] = str(path)
         if not payload["ok"]:
             payload["partial_output_bytes"] = size
@@ -680,12 +650,12 @@ def _save_exec_output(rt: RuntimeContainer, args: Namespace, payload: dict[str, 
     _check_host_paths(rt, "exec", {"out": args.out})
     partial_path = expand_host_path(f"{args.out}.partial")
     if not payload["ok"]:
-        _write_exec_output(partial_path, text)
+        egress.write_output_file(partial_path, text)
         payload["partial_out"] = str(partial_path)
         payload["partial_output_bytes"] = len(text.encode("utf-8"))
         return
     out_path = expand_host_path(args.out)
-    _write_exec_output(out_path, text)
+    egress.write_output_file(out_path, text)
     payload["out"] = str(out_path)
     try:
         partial_path.unlink(missing_ok=True)
@@ -800,6 +770,7 @@ def _public_pool(pool: PoolLiveSnapshot) -> dict[str, Any]:
 
 
 def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any], int]:
+    include_history = args.output_profile == "cli" or bool(args.history)
     payload: dict[str, Any] = {"ok": True, "contract_version": CLI_CONTRACT_VERSION}
     if args.probe or args.stats:
         snap = rt.runner.probe()
@@ -807,10 +778,12 @@ def _handle_status(rt: RuntimeContainer, args: Namespace) -> tuple[dict[str, Any
         if snap.pool is not None:
             payload["pool"] = _public_pool(snap.pool)
         if args.stats:
-            payload["ledger_stats"] = asdict(rt.ledger.summarize_recent())
+            payload["ledger_stats"] = asdict(rt.ledger.summarize_recent(limit=50 if include_history else 5))
         return payload, (0 if snap.ok else 1)
     if args.repo is not None:
-        payload.update(rt.occ.status(args.repo, args.run_id, args.slice_id))
+        payload.update(rt.occ.status(
+            args.repo, args.run_id, args.slice_id, branch=args.branch, include_history=include_history,
+        ))
     if args.pool or args.repo is None:
         payload["pool"] = _public_pool(rt.runner.read_pool_live_status())
     return payload, 0
@@ -876,13 +849,16 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
         resolve_repo=False,
     )
     profile: OutputProfile = "cli"
+    command = "error"
     rt = container
     args = None
     try:
         profile = consume_output_profile()
         parsed = parser.parse_args(argv)
+        command = parsed.command
         try:
             args = decode_bbx_namespace(parsed)
+            args.output_profile = profile
         except ValueError as exc:
             if isinstance(exc.__cause__, BbxError):
                 raise exc.__cause__
@@ -907,13 +883,10 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
     except Exception as exc:
         payload = {"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)}
         code = 1
-    try:
-        _emit(payload, profile)
-    except BrokenPipeError:
-        with suppress(OSError), open(os.devnull, "wb") as sink:
-            os.dup2(sink.fileno(), sys.stdout.fileno())
-        return 141
-    return code
+    # POSIX exposes only the low byte. A failure must never wrap to success.
+    if code:
+        code = (code & 0xFF) or 1
+    return code if egress.emit_cli_receipt(payload, profile, command=command, exit_code=code) else 141
 
 
 if __name__ == "__main__":

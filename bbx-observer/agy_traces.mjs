@@ -268,15 +268,27 @@ function cliTool(args) {
   if (!validEntry || !/^[a-z][a-z0-9_-]*$/.test(verb ?? '')) return attachMeta({ unverified: true });
   if (verb === 'status') {
     const pos = [];
+    let selectedBranch, probeOrStats = false;
     for (let i = 2; i < argv.length; i++) {
       const arg = argv[i];
-      if (['--pool', '--probe', '--stats'].includes(arg)) continue;
+      if (arg === '--pool' || arg === '--history') continue;
+      if (arg === '--probe' || arg === '--stats') {
+        probeOrStats = true;
+        continue;
+      }
+      if (arg === '--branch' || arg.startsWith('--branch=')) {
+        const value = arg === '--branch' ? argv[++i] : arg.slice('--branch='.length);
+        if (selectedBranch || !branch(value)) return attachMeta({ unverified: true });
+        selectedBranch = value;
+        continue;
+      }
       if (arg.startsWith('-')) return attachMeta({ unverified: true });
       pos.push(arg);
     }
     const [repo, runId, sliceId, ...extra] = pos;
     if (!repo || !localPath(repo) || resolve(repo) !== repo) return attachMeta({ unverified: true });
-    if (extra.length || (runId !== undefined && !identifier(runId)) ||
+    if ((selectedBranch && (probeOrStats || runId !== undefined)) ||
+        extra.length || (runId !== undefined && !identifier(runId)) ||
         (sliceId !== undefined && !identifier(sliceId))) {
       return attachMeta({ unverified: true, repo });
     }
@@ -499,6 +511,10 @@ function tools(row) {
     hostRepos, hostCwds, hostReads, hostRecursiveReads, hostWrites, hostShells };
 }
 
+// An incomplete error frame can identify an archived issues verdict without proving a pass.
+export const isTruncatedIssuesReview = p => p?.ok === false && p.truncated === true &&
+  p.evidence_incomplete === true && p.verdict === 'ISSUES_FOUND';
+
 function receipt(row, tool, viaCli = false) {
   const truncatedContent = Array.isArray(row.truncated_fields) && row.truncated_fields.includes('content');
   let contentData = truncatedContent ? null : argumentObject(row.content);
@@ -527,12 +543,18 @@ function receipt(row, tool, viaCli = false) {
         if (typeof data.ok !== 'boolean') return null;
         result.ok = data.ok;
       }
+      const incompleteReview = isTruncatedIssuesReview(data);
+      if (incompleteReview) {
+        result.truncated = data.truncated;
+        result.evidence_incomplete = data.evidence_incomplete;
+        if (row.isError === true || data.isError === true) result.isError = true;
+      }
       if (data?.verdict != null) {
-        if (!['PASS', 'ISSUES_FOUND'].includes(data.verdict) || data.ok === false) return null;
+        if (!['PASS', 'ISSUES_FOUND'].includes(data.verdict) || (data.ok === false && !incompleteReview)) return null;
         result.verdict = data.verdict;
       }
       if (data?.intent_aligned != null) {
-        if (typeof data.intent_aligned !== 'boolean' || data.ok === false) return null;
+        if (typeof data.intent_aligned !== 'boolean' || (data.ok === false && !incompleteReview)) return null;
         result.intent_aligned = data.intent_aligned;
       }
       if (data?.reason != null) {

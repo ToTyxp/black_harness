@@ -1,5 +1,5 @@
 import { CanonicalFact, OrphanFact, QueryError, agyDetailId, commitOid, detailId, identifier, localPath, positiveCount, rate } from './projection.mjs';
-
+import { isTruncatedIssuesReview } from './traces.mjs';
 const mergeOid = value => commitOid(value) ?? value;
 const reviewOid = value => commitOid(value) ?? identifier(value);
 
@@ -804,7 +804,7 @@ function corroborateReceipt(p, original, row, run, instances, leasesById, delega
       }
       return { ok: true, row: targetRow, run };
     }
-    if (p.ok === false || event.action !== 'turn_complete') {
+    if ((p.ok === false && !isTruncatedIssuesReview(p)) || event.action !== 'turn_complete') {
       if (p.verdict != null || p.round != null || p.reviewed_sha != null || p.gate_only_refresh != null ||
           p.intent_aligned != null) return null;
       const targetRow = row ?? (event.instance_id ? instances.get(event.instance_id) : null) ??

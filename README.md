@@ -52,7 +52,7 @@ Agent 先读 [AGENTS.md](AGENTS.md) 和[架构总览](docs/architecture.md)，�
 | `consult` | `<repo>` | `--effort <low\|medium\|high\|xhigh\|max>`, `--multi-agent`, `--prompt <path>` or `--prompt-text <value>` |
 | `merge-main` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
 | `merge-branch` | `<repo>` `<branch>` `<verified_sha>` | `--cleanup` |
-| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats` |
+| `status` | `[repo]` `[run_id]` `[slice_id]` | `--pool`, `--probe`, `--stats`, `--branch <value>`, `--history` |
 | `run` | `<repo>` `<run_id>` `<slice_id>` | `--model <value>`, `--effort <low\|medium\|high>`, `--auto-stage`, `--continue`, `--note <value>` (default ``), `--findings <value>`, `--expect-round <value>`, `--max-attempts <value>`, `--fresh-session`, `--rebase-target` |
 | `reverify` | `<repo>` `<run_id>` `<slice_id>` | `--auto-stage`, `--expect-round <value>`, `--note <value>` (default ``) |
 | `update-spec` | `<repo>` `<run_id>` `<slice_id>` | `--patch <value>` (required) |

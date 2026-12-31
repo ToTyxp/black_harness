@@ -72,9 +72,6 @@ MCP_CHILD_TERM_GRACE_SEC = DETACH_TIMEOUT_SEC + 4.0
 # Workers need time after SIGKILL to reap children and flush cancellation responses.
 MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
 MCP_IO_POLL_SEC = 0.1
-MCP_OUTPUT_LIMIT_BYTES = 1_048_576
-MCP_PREVIEW_BYTES = 16_384
-CONSULT_INLINE_TEXT_BYTES = MCP_PREVIEW_BYTES
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean temporary checkout with a minimal private .git containing only the candidate commit, "
@@ -111,6 +108,11 @@ _CONTEXT_REFS_DESCRIPTION = (
 )
 _INHERITED_SESSION_DESCRIPTION = "Omit by default (inherited from the branch snapshot or inferred from plan)."
 _MCP_OPTION_DESCRIPTIONS = {
+    "status": {
+        "--branch": "Filter active branches by delivery branch name. Requires repo and excludes run_id, probe and stats.",
+        "--history": 'Set "history" to true to include run and merge history, earlier slice rounds or extended stats. '
+                     'Defaults to false. Requires repo or stats.',
+    },
     "delegate": {
         "--branch": (f"Ordinary parent feat/<slug> without {DELEGATION_BRANCH_SEP} for open, "
                      f"delegated child feat/<slug>{DELEGATION_BRANCH_SEP}<id> for all other actions."),

@@ -14,7 +14,7 @@ from unittest.mock import patch
 from assembly import bbx_job_host, runtime_hook
 from boxes.codex_runner.transport import LOCK
 from boxes.worktree_occ import _git, _snapshots
-from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, encode_cli_receipt
+from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, MCP_OUTPUT_LIMIT_BYTES, encode_cli_receipt
 from contracts.ports.lead_contract import SQUAD_AGENT
 from contracts.ports.runner_contract import PoolLiveSnapshot
 from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding
@@ -62,7 +62,8 @@ class _HandoffBase(RuntimeTestBase):
         return prompt
 
     def trunk_status(self):
-        trunk, = [row for row in self.cli("status")["branches"] if row["branch"] == TRUNK]
+        trunk, = self.cli("status", "--branch", TRUNK)["branches"]
+        self.assertEqual(trunk["branch"], TRUNK)
         return trunk["review_status"]
 
 
@@ -236,6 +237,11 @@ class WorkerAndTransportScenarios(_HandoffBase):
     def run_launched_job(self, host, branch, submitted):
         ticket, = submitted["tickets"]
         self.assertEqual(submitted["run_id"], ticket["run_id"])
+        projected = json.loads(encode_cli_receipt(submitted, "mcp", command="submit"))
+        self.assertEqual(projected["run_id"], ticket["run_id"])
+        self.assertEqual(projected["tickets"], [{key: ticket[key] for key in (
+            "lease_id", "slice_id", "branch", "instance_id", "state",
+        )}])
         host.Popen.assert_called_once()
         with (patch.object(bbx_job_host, "build_runtime", return_value=self.runtime),
               patch.object(bbx_job_host, "_await_go", return_value=True)):
@@ -371,56 +377,99 @@ class WorkerAndTransportScenarios(_HandoffBase):
         request_id = "retry-" + "x" * (8 * 1024)
         submit = {**branch, "request_id": request_id}
         tip, landing = "a" * 40, "b" * 40
-        identities = [{"lease_id": f"l{i}", "run_id": "r", "slice_id": f"s{i}", "generation": 1, "state": "ACTIVE"}
-                      for i in range(100)]
-        cases = [
-            ("review", branch, {"verdict": "ISSUES_FOUND", "intent_aligned": False, "review_mode": "trunk_final",
-                                "repo_head_sha": tip, "reviewed_sha": tip, "out_path": "/report", "round": 2}),
-            ("submit", submit, {"tickets": identities, "lease_index_warning": "PermissionError",
-                                "job_host_diag_warning": "JOB_HOST_DIAG_UNAVAILABLE",
-                                "request_id": request_id, "replayed": True}),
-            ("merge_branch", {**branch, "verified_sha": tip},
-             {"verified_sha": tip, "main_after": landing, "parent_after": landing}),
-            ("exec", {"prompt_text": "inspect"}, {"head_drifted": True, "repo_head_sha": tip, "out": "/output"}),
-            ("wait", branch, {"state": "ABSORBED", "landed_oid": landing, "request_id": request_id}),
-        ]
+        large = "x" * MCP_OUTPUT_LIMIT_BYTES
+        ticket = {"lease_id": "l1", "slice_id": "s1", "branch": TRUNK, "instance_id": "instance", "state": "ACTIVE"}
         with mcp_session(BRIDGE, env) as session:
-            def transmit(command, args, receipt, *, incomplete):
-                self.assertGreater(len(json.dumps(receipt)), 1 << 20)
-                frame = encode_cli_receipt(receipt, "mcp")
-                self.assertLessEqual(len(frame), 1 << 20)
+            def transmit(command, args, receipt, *, truncated=False, incomplete=False):
+                self.assertGreater(len(encode_cli_receipt(receipt, command=command)), MCP_OUTPUT_LIMIT_BYTES)
+                frame = encode_cli_receipt(receipt, "mcp", command=command)
+                self.assertTrue(frame.endswith(b"\n"))
+                self.assertLessEqual(len(frame), MCP_OUTPUT_LIMIT_BYTES)
                 (self.tmp / "receipt.json").write_bytes(frame)
-                session.call("bbx_" + command, repo=str(self.repo), **args)
+                session.call("bbx_" + command.replace("-", "_"), repo=str(self.repo), **args)
                 result = session.receive()["result"]
                 body = result["content"][0]["text"]
-                self.assertLessEqual(len(body.encode()), 1 << 20)
+                self.assertLessEqual(len(body.encode()), MCP_OUTPUT_LIMIT_BYTES)
                 data = json.loads(body)
-                self.assertIs(data["truncated"], True)
+                self.assertEqual(data, json.loads(frame))
+                self.assertIs(data.get("truncated", False), truncated)
                 self.assertIs(result["isError"], incomplete)
                 self.assertIs(data["ok"], not incomplete)
                 self.assertIs(data.get("evidence_incomplete", False), incomplete)
                 return data
 
-            for command, args, fields in cases:
-                with self.subTest(command=command):
-                    expected = {**fields, "instance_id": "instance", "contract_version": CLI_CONTRACT_VERSION}
-                    receipt = {"ok": True, "details": {"verdict": "PASS", "text": "x" * (1 << 20)}, **expected}
-                    if command == "merge_branch":
-                        receipt["merged_child"] = {"parent_after": landing, "merge_parents": [self.base, tip]}
-                    data = transmit(command, args, receipt, incomplete=command == "review")
-                    if command == "review":
-                        self.assertEqual(data["out_path"], fields["out_path"])
-                        self.assertEqual(data["verdict"], fields["verdict"])
-                    else:
-                        self.assertEqual({key: data[key] for key in expected}, expected)
+            # Private fields and saved exec text disappear before the frame budget applies.
+            controls = {"ok": True, "request_id": request_id, "run_id": "r", "replayed": True,
+                        "lease_index_warning": "PermissionError", "job_host_diag_warning": "JOB_HOST_DIAG_UNAVAILABLE"}
+            submitted = transmit("submit", submit, {
+                **controls, "tickets": [{**ticket, "run_id": "r", "generation": 1, "binding": {"text": large}}],
+            })
+            self.assertEqual(submitted, {**controls, "tickets": [ticket]})
+            merged = {"ok": True, "verified_sha": tip, "main_after": landing, "parent_after": landing,
+                      "merged_child": {"parent_after": landing, "merge_parents": [self.base, tip]}}
+            self.assertEqual(transmit("merge-branch", {**branch, "verified_sha": tip}, {
+                **merged, "merged_child": {**merged["merged_child"], "changed_files": [large]},
+            }), merged)
+            saved = {"ok": True, "head_drifted": True, "repo_head_sha": tip, "out": "/output"}
+            self.assertEqual(transmit("exec", {"prompt_text": "inspect"}, {
+                **saved, "raw_text": large, "summary": large,
+            }), saved)
 
-            oversized = {"ok": True, "request_id": request_id, "future_control": "x" * (1 << 20)}
-            data = transmit("submit", submit, oversized, incomplete=True)
-            self.assertEqual(data["request_id"], request_id)
-            self.assertNotIn("future_control", data)
+            # Oversized public evidence reaches the reducer. A landing remains committed.
+            waited = transmit("wait", branch, {
+                "ok": True, "state": "ABSORBED", "landed_oid": landing, "lease_id": "l1",
+                "summary": large, "verify": {"ok": True}, "request_id": request_id,
+            }, truncated=True)
+            self.assertEqual((waited["state"], waited["landed_oid"], waited["lease_id"]), ("ABSORBED", landing, "l1"))
+            self.assertNotIn("verify", waited)
+            self.assertNotIn("request_id", waited)
+            review = {"verdict": "ISSUES_FOUND", "intent_aligned": False, "review_mode": "trunk_final",
+                      "reviewed_sha": tip, "out": "/report", "round": 2, "instance_id": "instance", "contract_version": 1}
+            failed = transmit("review", branch, {
+                **review, "ok": True, "summary": large, "repo_head_sha": tip, "main_base_sha": self.base,
+                "out_path": "/report",
+            }, truncated=True, incomplete=True)
+            self.assertEqual({key: failed[key] for key in review}, review)
+            self.assertFalse({"out_path", "main_base_sha", "repo_head_sha"} & failed.keys())
+            oversized = transmit("submit", submit, {
+                **controls, "tickets": [{**ticket, "lease_id": large}],
+            }, truncated=True, incomplete=True)
+            self.assertEqual(oversized["request_id"], request_id)
+            self.assertNotIn("tickets", oversized)
 
 
 class StatusAndReleaseScenarios(_HandoffBase):
+    def test_status_history_defaults_and_branch_projection(self):
+        self.branch()
+        self.branch(LEFT)
+        self.review("trunk_final")
+        full = self.cli("status")
+        self.assertEqual(CLI_CONTRACT_VERSION, "16.0")
+        self.assertEqual(full["contract_version"], CLI_CONTRACT_VERSION)
+        self.assertCountEqual([row["branch"] for row in full["branches"]], [TRUNK, LEFT])
+        history = {"runs", "total_runs", "merges", "total_merges"}
+        self.assertLessEqual(history, full.keys())
+        with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"):
+            current = self.cli("status", "--branch", TRUNK)
+        self.assertFalse(history & current.keys())
+        self.assertEqual(current["contract_version"], CLI_CONTRACT_VERSION)
+        trunk, = current["branches"]
+        self.assertEqual(trunk["branch"], TRUNK)
+        latest = trunk["latest_review"]
+        self.assertEqual(set(latest), {"round", "verdict", "intent_aligned", "reviewed_sha", "out_path"})
+        self.assertEqual((latest["verdict"], latest["reviewed_sha"]), ("PASS", self.base))
+        self.assertTrue(Path(latest["out_path"]).is_file())
+        with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"):
+            historical = self.cli("status", "--history")
+        self.assertEqual({key: historical[key] for key in history}, {key: full[key] for key in history})
+
+    def test_mcp_parse_error_keeps_exit_code_and_diagnostic(self):
+        with patch.dict(os.environ, BBX_OUTPUT_PROFILE="mcp"):
+            failed = self.cli("status", "--invalid-option", expected_code=2)
+        self.assertIs(failed["ok"], False)
+        self.assertEqual((failed["phase"], failed["code"], failed["exit_code"]), ("cli", "INVALID_ARGUMENTS", 2))
+        self.assertIn("--invalid-option", failed["error"])
+
     def test_pool_exposes_only_public_turn_fields_and_reachability(self):
         snapshot = PoolLiveSnapshot(
             running=True, pid=123, snapshot_root="/private", error="secret", active_turns=1,

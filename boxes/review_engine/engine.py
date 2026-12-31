@@ -171,6 +171,8 @@ class ReviewEngine(ReviewPort):
             if not checks.ok:
                 return ReviewOutcome({**receipt, **checks.to_dict()}, checks.exit_code)
             receipt.update(preflight_checks=checks.to_dict(), preflight_gate_ms=checks.details["preflight_gate_ms"])
+            if advisories := checks.details["hotspot_advisories"]:
+                receipt["hotspot_advisories"] = advisories
             frozen = bool(review.contract.plan or (goal and not plan))
             previous = None
             if last and raw_prior == last.out_path:
