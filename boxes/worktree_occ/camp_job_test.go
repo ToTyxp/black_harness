@@ -146,7 +146,7 @@ func TestOCCBlankLeaseIdentifiers(t *testing.T) {
 		leaseCode(t, err, "LEASE_MISMATCH")
 		_, err = submitFingerprint("refs/heads/feat/test", worktree.SubmitOptions{RequestID: id})
 		leaseCode(t, err, "BAD_REQUEST_ID")
-		if blankLeaseID(id + "X") {
+		if blankLeaseField(id + "X") {
 			t.Errorf("nonempty ID rejected at %U", r)
 		}
 	}

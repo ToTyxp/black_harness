@@ -106,3 +106,16 @@ func TestDeputyAdmission(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestOCCDelegationASCIIWhitespace(t *testing.T) {
+	e := &WorktreeOccEngine{}
+	for r := rune(0x1c); r <= 0x1f; r++ {
+		blank := " \t" + string(r) + "\u3000"
+		opts := worktree.OpenDelegationOptions{Allow: []string{"src/**"}, Goal: blank, Gate: "true"}
+		_, err := e.delegationScope("repo", opts)
+		leaseCode(t, err, "INVALID_DELEGATION")
+		opts.Goal, opts.Gate = "valid", blank
+		_, err = e.delegationScope("repo", opts)
+		leaseCode(t, err, "VERIFY_CMD_DISALLOWED")
+	}
+}

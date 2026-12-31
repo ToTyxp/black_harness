@@ -19,12 +19,12 @@ func leaseOptional[T any](v *T) any {
 }
 
 // The reference's str.strip also recognizes the four ASCII separators.
-func blankLeaseID(value string) bool {
+func blankLeaseField(value string) bool {
 	return strings.TrimFunc(value, func(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f }) == ""
 }
 
 func submitFingerprint(target string, options worktree.SubmitOptions) (string, error) {
-	if blankLeaseID(options.RequestID) {
+	if blankLeaseField(options.RequestID) {
 		return "", vocab.NewError("lease", "BAD_REQUEST_ID", "")
 	}
 	for _, row := range options.Slices {

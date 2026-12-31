@@ -109,7 +109,7 @@ func (j campJob) execute(dispatch func(RoundRequest) (map[string]any, error), ev
 }
 
 func (e *WorktreeOccEngine) RunJob(repo, id string, generation int) (map[string]any, error) {
-	if blankLeaseID(id) || generation < 1 {
+	if blankLeaseField(id) || generation < 1 {
 		return nil, vocab.NewError("lease", "LEASE_MISMATCH", "")
 	}
 	repo, s, err := e.repository(repo)

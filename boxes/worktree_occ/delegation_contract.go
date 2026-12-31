@@ -84,10 +84,10 @@ func (e *WorktreeOccEngine) delegationScope(repo string, opts worktree.OpenDeleg
 	if _, err := pathrules.CompileScope(scope, true); err != nil {
 		return nil, vocab.NewError("delegate", "INVALID_SCOPE", err.Error())
 	}
-	if len(scope) == 0 || strings.TrimSpace(opts.Goal) == "" {
+	if len(scope) == 0 || blankLeaseField(opts.Goal) {
 		return nil, vocab.NewError("delegate", "INVALID_DELEGATION", "")
 	}
-	if strings.TrimSpace(opts.Gate) == "" || strings.IndexByte(opts.Gate, 0) >= 0 {
+	if blankLeaseField(opts.Gate) || strings.IndexByte(opts.Gate, 0) >= 0 {
 		return nil, vocab.NewError("delegate", "VERIFY_CMD_DISALLOWED", "")
 	}
 	if e.ValidateVerifyCommand != nil {
