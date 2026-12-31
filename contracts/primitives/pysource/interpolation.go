@@ -4,14 +4,22 @@ import "strings"
 
 // replacement receives the text after a single opening brace. Ignore literal
 // formatting instructions, but visit replacement expressions nested in them.
-func replacement(chars []rune, line int) (int, int, *SyntaxError) {
+func replacement(chars []rune, line int, mode literalMode) (int, int, *SyntaxError) {
 	depth := 0
 	end := -1
 	cc := 0
 	for i := 0; i < len(chars); i++ {
 		c := chars[i]
+		if end >= 0 && c == '\\' {
+			n := mode.escapeWidth(chars[i+1:])
+			if n < 0 {
+				return 0, 0, invalid(line, "invalid string escape")
+			}
+			i += n
+			continue
+		}
 		if end >= 0 && c == '{' {
-			n, child, err := replacement(chars[i+1:], line)
+			n, child, err := replacement(chars[i+1:], line, mode)
 			if err != nil {
 				return 0, 0, err
 			}
@@ -24,7 +32,9 @@ func replacement(chars []rune, line int) (int, int, *SyntaxError) {
 		}
 		switch c {
 		case '\'', '"':
-			n, _, _, err := quoted(chars[i:], line, false)
+			// Only skip the quoted span here. The expression scan below sees
+			// the original prefix and applies its escape rules exactly once.
+			n, _, _, err := quoted(chars[i:], line, literalMode{raw: true})
 			if err != nil {
 				return 0, 0, err
 			}

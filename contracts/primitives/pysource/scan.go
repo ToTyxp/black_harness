@@ -86,7 +86,11 @@ func checkLiteralGroups(tokens []token) *SyntaxError {
 	return nil
 }
 
-func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError) {
+type literalMode struct {
+	raw, binary, formatted bool
+}
+
+func quoted(chars []rune, line int, mode literalMode) (int, int, int, *SyntaxError) {
 	q := chars[0]
 	triple := len(chars) >= 3 && chars[1] == q && chars[2] == q
 	start := line
@@ -98,7 +102,7 @@ func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError
 	for ; i < len(chars); i++ {
 		switch chars[i] {
 		case '{', '}':
-			if !formatted {
+			if !mode.formatted {
 				continue
 			}
 			if i+1 < len(chars) && chars[i+1] == chars[i] {
@@ -108,7 +112,7 @@ func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError
 			if chars[i] == '}' {
 				return 0, line, 0, invalid(line, "unmatched '}'")
 			}
-			n, decisions, err := replacement(chars[i+1:], line)
+			n, decisions, err := replacement(chars[i+1:], line, mode)
 			if err != nil {
 				return 0, line, 0, err
 			}
@@ -116,8 +120,12 @@ func quoted(chars []rune, line int, formatted bool) (int, int, int, *SyntaxError
 			line += strings.Count(string(chars[i+1:i+1+n]), "\n")
 			i += n
 		case '\\':
-			i++
-			if i < len(chars) && chars[i] == '\n' {
+			n := mode.escapeWidth(chars[i+1:])
+			if n < 0 {
+				return 0, line, 0, invalid(start, "invalid string escape")
+			}
+			i += n
+			if n == 1 && chars[i] == '\n' {
 				line++
 			}
 		case '\n':
@@ -205,21 +213,21 @@ func scan(source string) ([]statement, *SyntaxError) {
 		t := token{line: line, depth: len(stack)}
 		switch {
 		case c == '\'' || c == '"':
-			formatted := false
+			var mode literalMode
 			if n := len(current.tokens); n > 0 && namePart(chars[start-1]) {
 				// Only an adjacent literal prefix is part of the same atom.
 				prefix := strings.ToLower(current.tokens[n-1].text)
 				switch prefix {
-				case "r", "u", "b", "rb", "br":
+				case "r", "u", "b", "rb", "br", "f", "fr", "rf", "t", "tr", "rt":
 					current.tokens = current.tokens[:n-1]
-					t.bytesLiteral = strings.Contains(prefix, "b")
-				case "f", "fr", "rf", "t", "tr", "rt":
-					current.tokens = current.tokens[:n-1]
-					formatted = true
+					mode.raw = strings.Contains(prefix, "r")
+					mode.binary = strings.Contains(prefix, "b")
+					mode.formatted = strings.ContainsAny(prefix, "ft")
 					t.templateLiteral = strings.Contains(prefix, "t")
 				}
 			}
-			n, end, cc, err := quoted(chars[start:], line, formatted)
+			t.bytesLiteral = mode.binary
+			n, end, cc, err := quoted(chars[start:], line, mode)
 			if err != nil {
 				return nil, err
 			}

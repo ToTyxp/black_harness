@@ -3683,6 +3683,184 @@
       "line": 3,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "src/strings_bytes_incomplete.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"\\x7\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_bytes_badhex.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return b\"\\xZZ\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_slash_quote.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"a\\\"b\\\\c\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_slash_unknown.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\q\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_slash_badhex.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\xg2\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_unicode_short.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\u20ac\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_unicode_incomplete.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\u123\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_unicode_invalid.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\u0j00\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_unicode_long.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\U0001F980\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_unicode_range.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\U00110000\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_unicode_raw.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return r\"\\uZZZZ\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_raw.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return rf\"\\uZZZZ{x}\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_badhex.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"\\x1{x}\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_format_braces.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{{{x}}}\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_debug.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x=}\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_spec.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x = !r:>{width}}\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_twice.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x!r!s}\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_format_empty.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{}\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_format_bool.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x and width}\"\n",
+      "valid": true,
+      "cc": 3,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_width.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x:>{width if x else 8}}\"\n",
+      "valid": true,
+      "cc": 3,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_quotes.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{x if x else \"none\"}\"\n",
+      "valid": true,
+      "cc": 3,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_nested.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"{f'{x or 0}'}\"\n",
+      "valid": true,
+      "cc": 3,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_multiline.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"\"\"row:\n{x if x else 0}\"\"\"\n",
+      "valid": true,
+      "cc": 3,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_format_badclose.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"value: {x}}\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
     }
   ],
   "oracle": [
