@@ -8,6 +8,7 @@ from contracts.cli.cli_contract import (
     BBX_SUBCOMMANDS, CONSULT_INLINE_TEXT_BYTES, MCP_OUTPUT_LIMIT_BYTES, MCP_PREVIEW_BYTES,
     OUTPUT_FAMILIES, RECEIPT_SPECS, compact_submit_result, encode_cli_receipt, restore_submit_result,
 )
+from contracts.ports.runner_contract import PoolLiveSnapshot
 from contracts.ports.worktree_contract import LeaseTicket, SubmitResult, TicketBinding, VerifyResult
 from contracts.primitives.json_strict import StrictJsonError, loads_strict
 
@@ -65,6 +66,27 @@ class ReceiptTests(unittest.TestCase):
         }]})
         self.assertEqual(self.mcp("status", {"proxy_ok": False, "pool": {"running": False}}),
                          {"proxy_ok": False, "pool": {"running": False}})
+
+    def test_pool_live_turn_identity_survives_status_projection(self):
+        turn = {"session_id": "session-1", "turn_id": "turn-1", "step_count": 3}
+        snapshot = PoolLiveSnapshot(running=True, active_turns=1, pool_instance_id="private",
+                                    live_turns=({**turn, "thread_id": "private"},))
+        pool = snapshot.to_public()
+        for value in (pool, asdict(pool)):
+            with self.subTest(record=type(value).__name__):
+                receipt = self.mcp("status", {"pool": value})
+                self.assertEqual(receipt["pool"], {"running": True, "active_turns": 1, "live_turns": [turn]})
+
+    def test_lease_bindings_are_only_visible_for_unknown_state(self):
+        binding = {"pool_instance_id": "pool", "thread_id": "thread", "turn_id": "turn"}
+        for state in ("ACTIVE", "UNKNOWN"):
+            lease = {"lease_id": "lease", "state": state, **binding}
+            expected = lease if state == "UNKNOWN" else {"lease_id": "lease", "state": state}
+            status = self.mcp("status", {"branches": [{"open_leases": [lease]}]})
+            self.assertEqual(status["branches"][0]["open_leases"], [expected])
+            for command in ("wait", "abort"):
+                with self.subTest(command=command, state=state):
+                    self.assertEqual(self.mcp(command, {"ok": False, **lease}), {"ok": False, **expected})
 
     def test_dynamic_slice_identifiers_and_nested_verification(self):
         heads = {name: "a" * 40 for name in ("metrics", "verify", "out_path")}

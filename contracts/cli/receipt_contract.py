@@ -227,7 +227,8 @@ def _project(value: Any, rule: Any, *, command: str = "") -> Any:
     for key, child in rule.items():
         if key in ("raw_text", "summary") and isinstance(saved, str) and saved.strip():
             continue
-        if key in ("pool_instance_id", "thread_id", "turn_id") and _read(value, "state") != "UNKNOWN":
+        if ((rule is _LEASE or command in ("wait", "abort"))
+                and key in ("pool_instance_id", "thread_id", "turn_id") and _read(value, "state") != "UNKNOWN"):
             continue
         item = _read(value, key)
         if item is None or (item is False and key not in SEMANTIC_BOOLEANS):
