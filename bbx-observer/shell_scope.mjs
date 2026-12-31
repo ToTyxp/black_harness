@@ -327,7 +327,6 @@ export async function evaluateShellCalls({
     if (!path || safePseudoDevices.has(path)) { unverified = true; return null; }
     const checked = await verifyTargetPath(path, false);
     const ok = apply(checked);
-    if (checked.missing) unverified = true;
     if (!git && /(?:^|\/)\.\.(?:\/|$)/.test(value)) {
       const logical = await verifyTargetPath(resolve(path), false);
       if (!apply(logical) || !ok) return null;
