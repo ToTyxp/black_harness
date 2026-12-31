@@ -1,0 +1,21 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "rules": [
+        "GEMINI.md",
+        "WORKFLOWS.md",
+        "REPO_HYGIENE.md"
+      ],
+      "limits": [
+        15,
+        1048576,
+        1048576,
+        2,
+        5,
+        32,
+        32
+      ]
+    }
+  ]
+}
