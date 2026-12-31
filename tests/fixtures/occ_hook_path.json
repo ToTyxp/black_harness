@@ -1,0 +1,39 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "path": "src/\u00df.txt",
+      "scope": {
+        "allowed": [
+          "src/??.txt"
+        ],
+        "protected": [
+          "private/"
+        ]
+      },
+      "result": null
+    },
+    {
+      "path": "app/[id].go",
+      "scope": {
+        "allowed": [
+          "app/[id].*"
+        ],
+        "protected": [
+          "app/other.*"
+        ]
+      },
+      "result": null
+    },
+    {
+      "path": "src/\u00c9.md",
+      "scope": {
+        "allowed": [
+          "src/e\u0301.*"
+        ],
+        "protected": []
+      },
+      "result": null
+    }
+  ]
+}
