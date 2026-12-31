@@ -1,0 +1,8 @@
+{
+ "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+ "entry":"boxes.worktree_occ._absorb.publication_prefix",
+ "cases":[
+  {"lease_ids":["la"],"first_failure":{"slice_id":"b","lease_id":"lb"},"prefix":[{"slice_id":"a","lease_id":"la"}]},
+  {"lease_ids":["la","la"],"error":"LEASE_MISMATCH"}
+ ]
+}

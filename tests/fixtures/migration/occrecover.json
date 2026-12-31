@@ -1,0 +1,8 @@
+{
+ "package":"boxes/worktree_occ",
+ "suite":"lease-kernel",
+ "source":["boxes/worktree_occ/_absorb.py"],
+ "fixture":"tests/fixtures/occrecover.json",
+ "contract":"TestAbsorbJournalContract",
+ "integration":"tests/integration/occrecover_test.go"
+}
