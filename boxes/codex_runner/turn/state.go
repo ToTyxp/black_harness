@@ -60,6 +60,9 @@ type Turn struct {
 	prepared                 *runner.PoolBinding
 	started                  []string
 	poolExited, startUnknown bool
+	output                   outputState
+	lastLiveness             time.Time
+	progress                 bool
 }
 
 func text(v any) string { s, _ := v.(string); return s }
@@ -141,6 +144,8 @@ func New(app RPC, request Message, options TurnOptions) (*Turn, error) {
 		model = text(request["model"])
 	}
 	t.usage = protocol.NewTurnUsage(effort, func() map[string]bool { return t.route.Snapshot().Children }, tier, optional(model), &policy.Sandbox, policy.PolicyID)
+	t.output.meta = make(map[string]messageInfo)
+	t.lastLiveness = t.usage.Started
 	return t, nil
 }
 

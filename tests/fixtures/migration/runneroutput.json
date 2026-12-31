@@ -1,0 +1,10 @@
+{
+  "package": "boxes/codex_runner/turn",
+  "suite": "codex-runner",
+  "source": [
+    "boxes/codex_runner/turn.py"
+  ],
+  "fixture": "tests/fixtures/runneroutput.json",
+  "contract": "TestTurnOutput",
+  "integration": "tests/integration/runneroutput_test.go"
+}

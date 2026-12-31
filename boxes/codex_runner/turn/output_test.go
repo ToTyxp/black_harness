@@ -1,0 +1,96 @@
+package turn
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"bbx-go/contracts/primitives/jsonstrict"
+)
+
+func trial(t *testing.T) *Turn {
+	t.Helper()
+	tr, err := New(nil, request(t), TurnOptions{})
+	must(t, err)
+	return tr
+}
+
+func TestTurnOutput(t *testing.T) {
+	data, err := os.ReadFile("../../../tests/fixtures/runneroutput.json")
+	must(t, err)
+	doc, err := jsonstrict.Decode(data)
+	must(t, err)
+	cases := doc.(Message)["cases"].([]any)
+	if len(cases) != 3 {
+		t.Fatal("missing frozen output cases")
+	}
+	for _, raw := range cases {
+		tr := trial(t)
+		tc := raw.(Message)
+		if steps, ok := tc["steps"].([]any); ok {
+			for i, want := range steps {
+				if got := tr.CommandRepeated("s", tc["item"].(Message)); got != want {
+					t.Errorf("step %d: %t", i, got)
+				}
+			}
+			continue
+		}
+		r := tr.Complete(tc["turn"].(Message), false)
+		for _, k := range []string{"final", "status", "reason", "detail"} {
+			if expected, ok := tc[k]; ok && r[k] != expected {
+				t.Errorf("%s got %v, want %v", k, r[k], expected)
+			}
+		}
+		if expected, ok := tc["bytes"]; ok && r["metrics"].(Message)["partial_output_bytes"] != expected {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestPartialOutput(t *testing.T) {
+	tr := trial(t)
+	tr.RecordMessage(Message{"type": "agentMessage", "phase": "commentary", "id": "note", "text": "ignore"}, false)
+	tr.RecordMessage(Message{"type": "agentMessage", "delivery": "async", "text": "ignore"}, false)
+	tr.RecordMessage(Message{"type": "agentMessage", "id": "background", "delivery": "async", "text": "ignore"}, false)
+	if tr.Result(0, "", "")["final"] != "" {
+		t.Fatal("async content entered the answer")
+	}
+	if tr.recordDelta(Message{"itemId": "note", "delta": "bad"}) || tr.recordDelta(Message{"itemId": "answer", "delta": "答"}) {
+		t.Fatal("unexpected loop")
+	}
+	tr.RecordMessage(Message{"type": "agentMessage", "id": "answer"}, false)
+	if got := tr.Result(1, "failed", ""); got["final"] != "答" || got["metrics"].(Message)["partial_output_bytes"] != 3 {
+		t.Fatal(got)
+	}
+	tr.RecordMessage(Message{"type": "agentMessage", "id": "answer"}, true)
+	tr.RecordMessage(Message{"type": "agentMessage"}, true)
+	if got := tr.Complete(Message{"status": "completed"}, true); got["reason"] != "app_server_protocol_error" || got["final"] != "答" {
+		t.Fatal(got)
+	}
+	if tr.Complete(Message{"status": "turn_aborted"}, false)["status"] != 130 {
+		t.Fatal("interrupt")
+	}
+	if tr.Complete(Message{"status": "failed"}, false)["detail"] != "failed" {
+		t.Fatal("missing failure text")
+	}
+	tr.RecordMessage(Message{"type": "commandExecution"}, false)
+}
+
+func TestRepeatedOutput(t *testing.T) {
+	tr := trial(t)
+	if !tr.recordDelta(Message{"itemId": "a", "delta": strings.Repeat("ab", tailBytes/2)}) {
+		t.Fatal("periodic output not stopped")
+	}
+	if tr.CommandRepeated("p", Message{}) {
+		t.Fatal("noncommand")
+	}
+	ok := Message{"type": "commandExecution", "command": "list", "exitCode": 0, "aggregatedOutput": "ok"}
+	for i := 1; i <= maxIdenticalSuccesses; i++ {
+		if tr.CommandRepeated("p", ok) != (i == maxIdenticalSuccesses) {
+			t.Errorf("success %d", i)
+		}
+	}
+	if tr.CommandRepeated("other", ok) {
+		t.Fatal("cross-thread count")
+	}
+}

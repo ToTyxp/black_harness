@@ -1,0 +1,50 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "turn": {
+        "status": "completed",
+        "items": [
+          {
+            "id": "x",
+            "type": "agentMessage",
+            "text": "analysis",
+            "phase": "commentary"
+          },
+          {
+            "id": "answer",
+            "type": "agentMessage",
+            "text": "delivered",
+            "phase": "final_answer"
+          }
+        ]
+      },
+      "final": "delivered",
+      "status": 0,
+      "reason": "",
+      "bytes": 9
+    },
+    {
+      "turn": {
+        "status": "failed",
+        "error": "rejected"
+      },
+      "status": 1,
+      "reason": "turn_failed",
+      "detail": "rejected"
+    },
+    {
+      "item": {
+        "type": "commandExecution",
+        "command": "go test",
+        "exitCode": 1
+      },
+      "steps": [
+        false,
+        false,
+        false,
+        true
+      ]
+    }
+  ]
+}
