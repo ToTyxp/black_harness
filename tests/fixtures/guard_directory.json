@@ -1,0 +1,47 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "source": "/repo/f",
+      "link": "ok",
+      "destination": "/repo/new",
+      "reject": false,
+      "denial": ""
+    },
+    {
+      "source": "/repo/f",
+      "link": "../outside",
+      "destination": "/repo/new",
+      "reject": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "source": "/repo/f",
+      "link": "locked/a",
+      "destination": "/repo/new",
+      "reject": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "source": "/repo/f",
+      "link": "ok",
+      "destination": "/repo/new",
+      "reject": true,
+      "denial": "Command writes to a path protected by the branch lock."
+    },
+    {
+      "source": "/repo/.bbx-worktrees-a/wt-1",
+      "link": "x",
+      "destination": "",
+      "reject": false,
+      "denial": "BBX slice worktrees are read-only for the coordinator and squad leads. Use bbx run, bbx recast, or bbx gc, and edit only child_wt (children/)."
+    },
+    {
+      "source": "/repo/wt-a",
+      "link": "x",
+      "destination": "",
+      "reject": false,
+      "denial": "Command writes to a path protected by the branch lock."
+    }
+  ]
+}
