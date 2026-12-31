@@ -1,0 +1,129 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "policy": {
+        "profile_name": "worker:p",
+        "policy_id": "w",
+        "role": "worker",
+        "sandbox": "readonly",
+        "cwd": "/r",
+        "repo": "/r",
+        "turn_tmp": null,
+        "filesystem": {
+          "/r": "read"
+        },
+        "writable_roots": [],
+        "denied_roots": [
+          "/private"
+        ],
+        "network_access": false,
+        "env_set": {},
+        "git_dir_access": "none",
+        "allow_git_write": false,
+        "allow_jj": false
+      },
+      "status": {
+        "child_wt": "/child",
+        "registered": true,
+        "protect": [],
+        "base_ref": "refs/heads/main",
+        "delegation_id": "",
+        "delegation_generation": 0,
+        "delegation_state": "",
+        "delegation_parent_ref": "",
+        "allowed_scope": [],
+        "active_delegation_scopes": [],
+        "active_worker_scopes": []
+      },
+      "lock": {
+        "role": "deputy",
+        "repo": "",
+        "branch": "",
+        "protect": [],
+        "delegation_id": "",
+        "generation": 0,
+        "parent_branch": ""
+      },
+      "host": {
+        "tool_name": "probe",
+        "args": {},
+        "cwd": "",
+        "workspace": "",
+        "transcript_path": "",
+        "last_user_input": "",
+        "conversation_id": "",
+        "subagent": false
+      },
+      "rpc": {
+        "method": "item/commandExecution/requestApproval",
+        "params": {},
+        "cwd": "",
+        "repo": "",
+        "readonly": true,
+        "config_dir": "",
+        "role": "exec",
+        "sandbox": "readonly",
+        "turn_tmp": "",
+        "sandbox_policy": null
+      },
+      "command": {
+        "subcommand": "probe",
+        "options": {},
+        "positionals": [],
+        "repo_path": ""
+      },
+      "methods": [
+        "item/commandExecution/requestApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval"
+      ]
+    },
+    {
+      "policy": {
+        "profile_name": "exec:p",
+        "policy_id": "e",
+        "role": "exec",
+        "sandbox": "cow",
+        "cwd": "/r",
+        "repo": "/r",
+        "turn_tmp": "/tmp/test",
+        "filesystem": {
+          "/r": "write"
+        },
+        "writable_roots": [
+          "/r"
+        ],
+        "denied_roots": [
+          "/private"
+        ],
+        "network_access": true,
+        "env_set": {
+          "K": "V"
+        },
+        "git_dir_access": "write",
+        "allow_git_write": true,
+        "allow_jj": false
+      }
+    },
+    {
+      "policy": {
+        "profile_name": "review:p",
+        "policy_id": "r",
+        "role": "review",
+        "sandbox": "readonly",
+        "cwd": "/r",
+        "repo": "/r",
+        "turn_tmp": null,
+        "filesystem": {},
+        "writable_roots": [],
+        "denied_roots": [],
+        "network_access": false,
+        "env_set": {},
+        "git_dir_access": "read",
+        "allow_git_write": false,
+        "allow_jj": false
+      }
+    }
+  ]
+}

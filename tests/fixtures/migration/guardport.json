@@ -1,0 +1,10 @@
+{
+  "package": "contracts/ports/guard",
+  "suite": "cli-and-protocol",
+  "source": [
+    "contracts/ports/guard_contract.py"
+  ],
+  "fixture": "tests/fixtures/guardport.json",
+  "contract": "TestGuardPortContract",
+  "integration": "tests/integration/guardport_test.go"
+}
