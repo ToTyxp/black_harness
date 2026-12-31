@@ -1,0 +1,81 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "name": "pending",
+      "pending": [
+        "child"
+      ],
+      "active": [],
+      "done": [
+        [
+          "child",
+          "new"
+        ],
+        [
+          "child",
+          "old"
+        ],
+        [
+          "child",
+          "running"
+        ]
+      ],
+      "revision": 4
+    },
+    {
+      "name": "settled",
+      "pending": [],
+      "active": [],
+      "done": [
+        [
+          "child",
+          "another"
+        ],
+        [
+          "child",
+          "new"
+        ],
+        [
+          "child",
+          "old"
+        ],
+        [
+          "child",
+          "running"
+        ]
+      ],
+      "revision": 4
+    },
+    {
+      "name": "child",
+      "params": {
+        "thread": {
+          "id": "child",
+          "source": {
+            "subAgent": {
+              "thread_spawn": {
+                "parent_thread_id": "parent"
+              }
+            }
+          }
+        }
+      },
+      "sid": "child",
+      "parent": "parent"
+    },
+    {
+      "name": "direct",
+      "params": {
+        "thread": {
+          "id": "nested",
+          "parentThreadId": "direct",
+          "parent_thread_id": "other"
+        },
+        "conversationId": "legacy"
+      },
+      "sid": "legacy",
+      "parent": "direct"
+    }
+  ]
+}
