@@ -81,6 +81,9 @@ func (w workspace) checkIndex(rev string, record bool) error {
 		if err := w.static(dir, policy, true); err != nil {
 			return err
 		}
+		if err := w.transitions(dir, rev, parent); err != nil {
+			return err
+		}
 		return w.delta(dir, tree, parent)
 	})
 	if err == nil && record {
