@@ -422,7 +422,8 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     { type: 'GENERIC', created_at: at(2), tool_call_id: 'ld2', content: 'LOCAL_DIR_DIFF_STDOUT_OK' },
   ]));
 
-  // Isolate each unsupported command so another boundary cannot mask a regression.
+  // Isolate each boundary so failures cannot mask one another.
+  symlinkSync(join(foreignRepo, 'secret.txt'), join(repo, 'escape-link.txt'));
   save(join(repo, 'sub/filter.jq'), '.ok');
   save(join(repo, 'data.json'), '{"ok":true}');
   const unsupported = [
@@ -439,6 +440,12 @@ test('sequential git -C revokes nested-repo GENERIC prose and dual-tree parallel
     'make -w -sC sub -C inner check',
     'npm --prefix=sub/inner test',
     'cat --unknown sub/inner/local.txt',
+    'cd missing-dir; cat escape-link.txt',
+    'cd missing-dir\ncat escape-link.txt',
+    'cd data.json; cat escape-link.txt',
+    'cd data.json\ncat escape-link.txt',
+    'cd missing-dir && true; cat escape-link.txt',
+    'cd missing-dir && true\ncat escape-link.txt',
   ].map((CommandLine, i) => {
     const id = `c0000000-0000-4000-8000-000000000${600 + i}`;
     const path = join(dir, `.gemini/antigravity/brain/${id}/.system_generated/logs/transcript.jsonl`);
