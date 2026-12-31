@@ -49,6 +49,7 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 		if strings.HasPrefix(text, "\uFEFF") && name != "utf-8" {
 			return "", invalid(1, "encoding conflicts with UTF-8 BOM")
 		}
+		var table []rune
 		switch name {
 		case "utf-8", "utf8", "u8", "cp65001":
 			return text, nil
@@ -58,20 +59,17 @@ func decodeSource(raw []byte) (string, *SyntaxError) {
 			}
 			return text, nil
 		case "latin-1", "latin1", "iso-8859-1", "iso-latin-1", "iso8859-1":
-			var decoded strings.Builder
-			for _, b := range raw {
-				decoded.WriteRune(rune(b))
+			// Latin-1 maps each byte directly to the same scalar.
+		default:
+			table = []rune(sourcePage(name))
+			if len(table) == 0 {
+				return "", invalid(0, "unsupported source encoding: "+match[1])
 			}
-			return decoded.String(), nil
-		}
-		table := []rune(sourcePage(name))
-		if len(table) == 0 {
-			return "", invalid(0, "unsupported source encoding: "+match[1])
 		}
 		var decoded strings.Builder
 		for _, b := range raw {
 			r := rune(b)
-			if b >= 128 {
+			if b >= 128 && table != nil {
 				r = table[b-128]
 			}
 			if r == '\uFFFD' {
