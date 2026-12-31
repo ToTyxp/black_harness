@@ -1,0 +1,70 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "active-1",
+      "valid": true,
+      "found": "$HOME/.gemini/antigravity/brain/active-1"
+    },
+    {
+      "raw": "missing",
+      "valid": true,
+      "found": ""
+    },
+    {
+      "raw": "soft",
+      "valid": true,
+      "found": ""
+    },
+    {
+      "raw": "plain",
+      "valid": true,
+      "found": ""
+    },
+    {
+      "raw": "",
+      "valid": false,
+      "found": ""
+    },
+    {
+      "raw": "..",
+      "valid": false,
+      "found": ""
+    },
+    {
+      "raw": "../active-1",
+      "valid": false,
+      "found": ""
+    },
+    {
+      "raw": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true,
+      "found": ""
+    },
+    {
+      "raw": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false,
+      "found": ""
+    },
+    {
+      "raw": "\u5934",
+      "valid": false,
+      "found": ""
+    },
+    {
+      "raw": "$HOME/.gemini/antigravity/brain/active-1",
+      "valid": false,
+      "found": "$HOME/.gemini/antigravity/brain/active-1"
+    },
+    {
+      "raw": "$HOME/.gemini/antigravity/brain/ignored/../active-1",
+      "valid": false,
+      "found": ""
+    },
+    {
+      "raw": "$HOME/active-1",
+      "valid": false,
+      "found": ""
+    }
+  ]
+}

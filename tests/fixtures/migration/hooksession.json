@@ -1,0 +1,10 @@
+{
+  "package": "assembly/container",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/container.py"
+  ],
+  "fixture": "tests/fixtures/hooksession.json",
+  "contract": "TestHookSessionContract",
+  "integration": "tests/integration/hooksession_test.go"
+}
