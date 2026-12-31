@@ -7,5 +7,27 @@
       "sessions": [],
       "waiting": []
     }
+  ],
+  "initialize_source": "Isolated app-server stdio capture, user agent, home, host identifiers and timestamp replaced",
+  "initialize_frames": [
+    {
+      "id": 1,
+      "result": {
+        "userAgent": "fixture/1.0.0",
+        "codexHome": "/fixture/home",
+        "platformFamily": "unix",
+        "platformOs": "macos"
+      }
+    },
+    {
+      "method": "remoteControl/status/changed",
+      "params": {
+        "status": "disabled",
+        "serverName": "fixture",
+        "installationId": "fixture-installation",
+        "environmentId": null
+      },
+      "emittedAtMs": 1700000000000
+    }
   ]
 }

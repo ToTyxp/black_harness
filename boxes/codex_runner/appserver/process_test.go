@@ -12,25 +12,29 @@ import (
 	"testing"
 
 	"bbx-go/boxes/codex_runner/apphold"
+	"bbx-go/boxes/codex_runner/defaults"
 )
 
-// This standalone fixed peer accepts only a handshake and a probe. It has
-// neither a model client nor any network or subprocess capability.
+// Replay the recorded handshake before a synthetic catalog page. This peer
+// has neither a model client nor any network or subprocess capability.
 const fixedPeer = `package main
 import ("encoding/json"; "os"; "fmt"; "strings"; "io"; "time")
 func main() {
 	if _,err:=os.Stat("ignore-eof");err==nil{time.Sleep(30*time.Second);return}
 	if strings.Join(os.Args[1:]," ")!="--no-daemon app-server --stdio"{os.Exit(13)}
-	var m struct{ID int;Method string;Params map[string]any}
+	type request struct{ID *int;Method string;Params map[string]any}
+	var m,ready,list request
 	in:=json.NewDecoder(os.Stdin)
 	out:=json.NewEncoder(os.Stdout)
-	if in.Decode(&m)!=nil || m.Method!="initialize" || m.ID!=1{return}
+	if in.Decode(&m)!=nil || m.Method!="initialize" || m.ID==nil || *m.ID!=1{return}
 	if m.Params["clientInfo"].(map[string]any)["name"]!="bbx-runner" || m.Params["capabilities"].(map[string]any)["experimentalApi"]!=true{return}
 	fmt.Fprint(os.Stderr,"peer")
-	out.Encode(map[string]any{"id":1,"result":map[string]any{}})
-	if in.Decode(&m)!=nil || m.Method!="initialized"{return}
-	if in.Decode(&m)!=nil || m.Method!="probe"{return}
-	out.Encode(map[string]any{"id":m.ID,"result":map[string]any{"reply":m.ID}})
+	raw,err:=os.ReadFile("initialize.jsonl")
+	if err!=nil{return}
+	if _,err=os.Stdout.Write(raw);err!=nil{return}
+	if in.Decode(&ready)!=nil || ready.Method!="initialized" || ready.ID!=nil{return}
+	if in.Decode(&list)!=nil || list.Method!="model/list" || list.ID==nil || *list.ID!=*m.ID+1{return}
+	out.Encode(map[string]any{"id":*list.ID,"result":map[string]any{"data":[]any{map[string]any{"model":"fixed"}},"nextCursor":nil}})
 	io.Copy(io.Discard,os.Stdin)
 }`
 
@@ -54,7 +58,8 @@ func TestAppServerProcess(t *testing.T) {
 	data, err := os.ReadFile("../../../tests/fixtures/runnerprocess.json")
 	check(t, err)
 	var fixture struct {
-		Cases []struct {
+		InitializeFrames []json.RawMessage `json:"initialize_frames"`
+		Cases            []struct {
 			First int `json:"first_request_id"`
 			PID   *int
 		}
@@ -67,12 +72,32 @@ func TestAppServerProcess(t *testing.T) {
 		t.Fatal("new app must be offline")
 	}
 	binary := peerBinary(t)
+	if len(fixture.InitializeFrames) != 2 {
+		t.Fatal("missing initialization reply or asynchronous notification")
+	}
+	var hello struct{ ID int }
+	var notice map[string]any
+	check(t, json.Unmarshal(fixture.InitializeFrames[0], &hello))
+	check(t, json.Unmarshal(fixture.InitializeFrames[1], &notice))
+	if _, request := notice["id"]; request || hello.ID != fixture.Cases[0].First || notice["method"] != "remoteControl/status/changed" {
+		t.Fatal("handshake must include a notification without a request ID")
+	}
+	dir := t.TempDir()
+	var frames strings.Builder
+	enc := json.NewEncoder(&frames)
+	for _, frame := range fixture.InitializeFrames {
+		check(t, enc.Encode(frame))
+	}
+	check(t, os.WriteFile(filepath.Join(dir, "initialize.jsonl"), []byte(frames.String()), 0600))
 	t.Cleanup(func() { a.Close(context.Background()) })
-	check(t, a.Start(t.Context(), binary, t.TempDir(), nil))
-	reply, err := a.Call(t.Context(), "probe", Message{})
+	check(t, a.Start(t.Context(), binary, dir, nil))
+	ctx, cancel := context.WithTimeout(t.Context(), defaults.AppRPCTimeout)
+	defer cancel()
+	reply, err := a.Call(ctx, "model/list", Message{"includeHidden": true, "limit": defaults.ModelCatalogPageSize})
 	check(t, err)
-	if a.PID() <= 0 || reply["reply"] != fixture.Cases[0].First+1 {
-		t.Fatalf("probe %+v", reply)
+	rows, ok := reply["data"].([]any)
+	if a.PID() <= 0 || !ok || len(rows) != 1 || rows[0].(Message)["model"] != "fixed" {
+		t.Fatalf("notification interfered with the catalog request: %+v", reply)
 	}
 	if !a.Close(t.Context()) {
 		t.Fatal("shutdown not confirmed")
