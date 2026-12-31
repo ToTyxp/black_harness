@@ -883,6 +883,9 @@ def main(argv: Sequence[str] | None = None, *, container: RuntimeContainer | Non
     except Exception as exc:
         payload = {"ok": False, "phase": "internal", "code": "UNHANDLED_ERROR", "error": str(exc)}
         code = 1
+    # POSIX exposes only the low byte. A failure must never wrap to success.
+    if code:
+        code = (code & 0xFF) or 1
     return code if egress.emit_cli_receipt(payload, profile, command=command, exit_code=code) else 141
 
 

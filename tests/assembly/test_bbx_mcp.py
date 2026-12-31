@@ -15,7 +15,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
-from assembly import bbx_mcp, egress
+from assembly import bbx_cli, bbx_mcp, egress
 from contracts.cli.cli_contract import CLI_CONTRACT_VERSION, OUTPUT_FAMILIES, RECEIPT_SPECS, derive_mcp_timeouts
 from contracts.primitives.text_budget import clip_utf8
 from contracts.ports.worktree_contract import STATUS_RUNS_LIMIT
@@ -116,6 +116,30 @@ class BridgeShutdownTests(unittest.TestCase):
                 result = bbx_mcp._output_result(code, frame, None)
                 self.assertIs(result["isError"], failed)
                 self.assertEqual(result["content"][0]["text"], frame)
+
+    def test_review_gate_exit_preserves_diagnostics(self):
+        rt = Mock()
+        outcome = rt.review.run_review.return_value
+        for raw, expected in ((-9, 247), (256, 1), (-256, 1)):
+            receipt = {
+                "ok": False, "reason": "REVIEW_GATE_FAILED", "exit_code": raw,
+                "repo_head_sha": "a" * 40, "instance_id": "i",
+                "gate_result": {"exit_code": raw, "reason": "failed"},
+                "child_attribution": {"status": "matched"},
+            }
+            outcome.exit_code = raw
+            outcome.to_dict.return_value = receipt.copy()
+            with (self.subTest(raw=raw), redirect_stdout(StringIO()) as stream,
+                  patch.object(bbx_cli, "consume_output_profile", return_value="mcp"),
+                  patch.object(bbx_cli, "occ_writer"),
+                  patch.object(bbx_cli, "safe_append_event", return_value=None)):
+                code = bbx_cli.main(["review", str(REPO_ROOT), "--branch", "feat/a"], container=rt)
+                self.assertEqual(code, expected)
+                frame = stream.getvalue()
+                result = bbx_mcp._output_result(code, frame, None)
+                self.assertTrue(result["isError"])
+                self.assertEqual(result["content"][0]["text"], frame)
+                self.assertEqual(json.loads(frame), {**receipt, "exit_code": expected})
 
     def test_exit_mismatch_uses_error_projection_and_request_identity(self):
         frame = '{"ok":true,"exit_code":3,"request_id":"spoof","metrics":42}'
