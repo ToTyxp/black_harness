@@ -14,8 +14,8 @@ from contracts.cli.cli_contract import (
 )
 from contracts.cli.receipt_contract import encode_cli_receipt
 from contracts.ports.guard_contract import BranchWorktreeStatus, GuardVerdict
-from contracts.ports.ledger_contract import FactEventInput
-from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA
+from contracts.ports.ledger_contract import FactEventInput, LedgerStatsSummary
+from contracts.ports.runner_contract import WORKER_RECEIPT_SCHEMA, ProbeSnapshot
 from contracts.ports.worktree_contract import WorktreeOccPort
 from scripts.checks.check_mcp_schemas import Finding, check_tool_schemas
 
@@ -186,6 +186,26 @@ class DelegateHandoffTests(unittest.TestCase):
                 self.assertEqual(self.cli.main(argv, container=self.rt), 0)
             self.assertEqual(self.rt.occ.status.call_args.kwargs, {"branch": "feat/a", "include_history": history})
             self.assertEqual(json.loads(output.getvalue())["branches"], [{"branch": "feat/a"}])
+
+    def test_status_stats_forwards_ledger_limit(self):
+        self.rt.runner.probe.return_value = ProbeSnapshot(ok=True, proxy_ok=True)
+        summarize = self.rt.ledger.summarize_recent
+        summarize.return_value = LedgerStatsSummary(total_events=0, anomaly_count=0)
+        cases = (
+            ("mcp", [], 5),
+            ("mcp", ["--history"], 50),
+            ("cli", [], 50),
+        )
+        for profile, flags, limit in cases:
+            with self.subTest(profile=profile, flags=flags), patch.dict(os.environ):
+                if profile == "mcp":
+                    os.environ["BBX_OUTPUT_PROFILE"] = "mcp"
+                else:
+                    os.environ.pop("BBX_OUTPUT_PROFILE", None)
+                summarize.reset_mock()
+                with redirect_stdout(StringIO()):
+                    self.assertEqual(self.cli.main(["status", "--stats", *flags], container=self.rt), 0)
+                summarize.assert_called_once_with(limit=limit)
 
     def test_action_dispatch_and_redacted_event(self):
         cases = {
