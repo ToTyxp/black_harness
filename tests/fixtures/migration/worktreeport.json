@@ -1,0 +1,8 @@
+{
+  "package": "contracts/ports/worktree",
+  "suite": "cli-and-protocol",
+  "source": ["contracts/ports/worktree_contract.py"],
+  "fixture": "tests/fixtures/worktreeport.json",
+  "contract": "TestWorktreePortContract",
+  "integration": "tests/integration/worktreeport_test.go"
+}

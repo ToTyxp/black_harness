@@ -1,0 +1,128 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "fields": [
+    "agy_session_dir",
+    "context_refs",
+    "edits",
+    "effort",
+    "goal",
+    "intent",
+    "plan",
+    "prior_review",
+    "scope",
+    "verify_cmd"
+  ],
+  "coordinators": [
+    "agy",
+    "codex"
+  ],
+  "open": [
+    "ACTIVE",
+    "SUBMITTED",
+    "UNKNOWN"
+  ],
+  "healable": [
+    "CLONE_DIRTY",
+    "NO_COMMITS",
+    "VERIFY_NONZERO_EXIT",
+    "VERIFY_VACUOUS"
+  ],
+  "cases": [
+    {
+      "receipt": {
+        "request_id": "r",
+        "run_id": "u",
+        "tickets": [
+          {
+            "lease_id": "l",
+            "request_id": "r",
+            "branch": "branch",
+            "instance_id": "i",
+            "run_id": "u",
+            "slice_id": "s",
+            "generation": 1,
+            "state": "SUBMITTED",
+            "attempt_id": "a",
+            "binding": {
+              "request_id": "r",
+              "lease_id": "l",
+              "generation": 1,
+              "instance_id": "i",
+              "run_id": "u",
+              "slice_id": "s",
+              "attempt_id": "a",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": false,
+        "lease_index_warning": null,
+        "ok": true
+      },
+      "verify": {
+        "ok": true,
+        "exit_code": 0,
+        "command": "run",
+        "output_tail": "out",
+        "reason": "",
+        "vacuous": false,
+        "matched_repo_paths": [],
+        "setup_ms": 0,
+        "exec_ms": 0,
+        "postcheck_ms": 0,
+        "queue_wait_ms": 0
+      }
+    },
+    {
+      "receipt": {
+        "request_id": "r",
+        "run_id": "u",
+        "tickets": [
+          {
+            "lease_id": "l",
+            "request_id": "r",
+            "branch": "branch",
+            "instance_id": "i",
+            "run_id": "u",
+            "slice_id": "s",
+            "generation": 1,
+            "state": "SUBMITTED",
+            "attempt_id": "a",
+            "binding": {
+              "request_id": "r",
+              "lease_id": "l",
+              "generation": 1,
+              "instance_id": "i",
+              "run_id": "u",
+              "slice_id": "s",
+              "attempt_id": "a",
+              "pool_instance_id": null,
+              "thread_id": null,
+              "turn_id": null
+            }
+          }
+        ],
+        "replayed": true,
+        "lease_index_warning": "index warning",
+        "ok": true
+      },
+      "verify": {
+        "ok": false,
+        "exit_code": 1,
+        "command": "run",
+        "output_tail": "bad",
+        "reason": "VERIFY_NONZERO_EXIT",
+        "vacuous": false,
+        "matched_repo_paths": [
+          "src/f"
+        ],
+        "setup_ms": 1,
+        "exec_ms": 2,
+        "postcheck_ms": 3,
+        "queue_wait_ms": 4
+      }
+    }
+  ]
+}
