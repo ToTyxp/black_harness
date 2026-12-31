@@ -45,8 +45,8 @@ type function struct {
 }
 
 type scope struct {
-	fn               *function
-	inFunction, loop bool
+	fn                      *function
+	inFunction, loop, async bool
 }
 
 type analyzer struct {
@@ -96,7 +96,12 @@ func (p *analyzer) block(s scope, indent, depth int) *SyntaxError {
 			return invalid(line, "unexpected clause")
 		}
 		level = declarationLevel(depth, level, previous, kind)
-		previous, last = kind, line
+		if kind == "else" && previous == "except" {
+			previous = "try-else"
+		} else {
+			previous = kind
+		}
+		last = line
 		if kind == "" || kind == "@" {
 			if err := p.simple(s, tokens); err != nil {
 				return err
@@ -155,7 +160,7 @@ func follows(previous, kind string) bool {
 	case "except":
 		return previous == "except"
 	case "finally":
-		return previous == "except" || previous == "else"
+		return previous == "except" || previous == "try-else"
 	}
 	return true
 }
@@ -181,7 +186,11 @@ func header(tokens []token) (string, int) {
 
 func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxError) {
 	line := head[0].line
-	if head[0].text == "async" {
+	async := head[0].text == "async"
+	if async {
+		if kind != "def" && (kind != "for" && kind != "with" || p.compile && !s.async) {
+			return s, invalid(line, "invalid async statement")
+		}
 		head = head[1:]
 	}
 	args := head[1:]
@@ -192,12 +201,12 @@ func (p *analyzer) enter(s scope, kind string, head []token) (scope, *SyntaxErro
 		}
 		fn := &function{name: args[0].text, cc: 1}
 		p.functions = append(p.functions, fn)
-		return scope{fn: fn, inFunction: true}, nil
+		return scope{fn: fn, inFunction: true, async: async}, nil
 	case "class":
 		if len(args) == 0 || !identifier(args[0].text) {
 			return s, invalid(line, "expected class name")
 		}
-		s.inFunction, s.loop = false, false
+		s.inFunction, s.loop, s.async = false, false, false
 	case "else", "try", "finally":
 		if len(args) != 0 {
 			return s, invalid(line, "unexpected text before ':'")
@@ -361,6 +370,13 @@ func (p *analyzer) simple(s scope, tokens []token) *SyntaxError {
 
 func checkSimple(stmt []token, s scope, compile bool) *SyntaxError {
 	first, last := stmt[0], stmt[len(stmt)-1]
+	if compile && !s.async {
+		for _, t := range stmt {
+			if t.text == "await" {
+				return invalid(t.line, "'await' outside async function")
+			}
+		}
+	}
 	switch first.text {
 	case "return", "yield":
 		if compile && !s.inFunction {

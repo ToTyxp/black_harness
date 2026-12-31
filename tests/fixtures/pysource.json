@@ -422,6 +422,119 @@
       "valid": true,
       "cc": 3,
       "function": "f"
+    },
+    {
+      "path": "src/extra18.py",
+      "source": "if True:\n    pass\nelse:\n    pass\nfinally:\n    pass",
+      "valid": false,
+      "line": 5,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra38.py",
+      "source": "async def f(): await g()",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra39.py",
+      "source": "await f()",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra40.py",
+      "source": "async for x in xs: pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra41.py",
+      "source": "async with ctx(): pass",
+      "valid": false,
+      "line": 1,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra42.py",
+      "source": "def f(): await call()",
+      "valid": false,
+      "line": 1,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra43.py",
+      "source": "async def f():\n    async for i in xs:\n        await call(i)",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra44.py",
+      "source": "async def f():\n    async with x:\n        pass",
+      "valid": true,
+      "cc": 1,
+      "function": "f"
+    },
+    {
+      "path": "src/extra45.py",
+      "source": "def f():\n    if x:\n        return True\n    return False\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra46.py",
+      "source": "def f():\n    if x: break",
+      "valid": false,
+      "line": 2,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra47.py",
+      "source": "if True:\n    pass\n    continue",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/extra48.py",
+      "source": "def f():\n    while True:\n        def g(): break",
+      "valid": false,
+      "line": 3,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra49.py",
+      "source": "def f():\n    return a and not b",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra66.py",
+      "source": "def f():\n    try: return 1\n    except* E: pass\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
+    },
+    {
+      "path": "src/extra67.py",
+      "source": "def f():\n    try: return 1\n    except: pass\n    else: return 2\n    finally: pass\n",
+      "valid": true,
+      "cc": 2,
+      "function": "f"
     }
   ],
   "oracle": [
