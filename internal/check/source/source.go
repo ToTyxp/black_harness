@@ -4,6 +4,7 @@ package source
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -41,7 +42,8 @@ func Check(root string, policy []byte) error {
 		return fmt.Errorf("check-policy.json: incomplete source policy")
 	}
 	tree := os.DirFS(root)
-	return fs.WalkDir(tree, ".", func(name string, entry fs.DirEntry, err error) error {
+	assets := 0
+	err := fs.WalkDir(tree, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -57,11 +59,22 @@ func Check(root string, policy []byte) error {
 		if err := r.checkFile(tree, name); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
+		if isConductorPath(name) {
+			assets++
+		}
 		return nil
 	})
+	// Historical trees may predate the plugin. Never admit a partial snapshot.
+	if err == nil && assets != 0 && assets != len(conductorAssets) {
+		return fmt.Errorf("boxes/conductor: incomplete snapshot (%d/%d files)", assets, len(conductorAssets))
+	}
+	return err
 }
 
 func (r rules) allowedPath(name string) bool {
+	if isConductorPath(name) {
+		return conductorAssets[name] != ""
+	}
 	if path.Ext(name) == ".go" {
 		for _, root := range r.GoRoots {
 			if strings.HasPrefix(name, root+"/") {
@@ -97,6 +110,9 @@ func (r rules) checkFile(tree fs.FS, name string) error {
 	}
 	if !utf8.Valid(src) || bytes.IndexByte(src, 0) >= 0 || hasShebang(string(src)) {
 		return fmt.Errorf("binary or script content")
+	}
+	if want, ok := conductorAssets[name]; ok && fmt.Sprintf("%x", sha256.Sum256(src)) != want {
+		return fmt.Errorf("content differs from frozen Conductor asset")
 	}
 	switch path.Ext(name) {
 	case ".go":
