@@ -47,7 +47,13 @@ class AssemblyBatchSmokeTests(_assembly_test_base.AssemblyTestBase):
             self.assertFalse(waited["isError"], waited)
             result = json.loads(waited["content"][0]["text"])
         self.assertEqual(result["state"], "ABSORBED")
-        self.assertTrue(result["local_verify"]["ok"] and result["join_verify"]["ok"])
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["lease_id"], ticket["lease_id"])
+        self.assertEqual(result["run_id"], receipt["run_id"])
+        self.assertEqual(result["slice_id"], ticket["slice_id"])
+        self.assertNotIn("local_verify", result)
+        self.assertNotIn("join_verify", result)
+        self.assertNotIn("verify", result)
         run = self.runtime.occ.status(repo, receipt["run_id"])["run"]
         item = run["slices"]["direct"]
         self.assertEqual(item["attempts_used"], 0)
