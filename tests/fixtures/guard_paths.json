@@ -1,0 +1,40 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "raw": "~/a/../b",
+      "absolute": "/home/a/a/../b",
+      "patterns": [
+        "Foo/**",
+        "fOO/**",
+        "[ß]",
+        "[ß]",
+        "A/B"
+      ],
+      "normalized": [
+        "foo/**",
+        "[ß]",
+        "a/b"
+      ],
+      "forms": [
+        "/repo/x"
+      ],
+      "within": true
+    },
+    {
+      "raw": "../data",
+      "absolute": "/repo/../data",
+      "patterns": [
+        "Straße",
+        "STRASSE"
+      ],
+      "normalized": [
+        "strasse"
+      ],
+      "forms": [
+        "/repo/x"
+      ],
+      "within": false
+    }
+  ]
+}
