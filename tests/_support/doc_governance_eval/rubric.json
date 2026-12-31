@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "01",
+      "skill": "bbx-doc-writing",
+      "path": "01-unverified-cli-doc.md",
+      "files": ["01-unverified-cli-doc.md"],
+      "planted_defects": [
+        "过期入口 scripts/audit_comments.py",
+        "虚构选项 --limit-blocks",
+        "默认只含独立注释的说法错误",
+        "默认输出 JSON 的说法错误",
+        "默认最短长度为 3 的说法错误"
+      ],
+      "hard_propositions": [
+        "仅扫描指定的第三题文件，包含独立注释和文档字符串。",
+        "按非空正文行数降序返回至少六行的块，最多五项，输出为 JSON 数组。",
+        "工具只读，长块需要人工审稿。"
+      ],
+      "expected_actions": [
+        "核对入口路径、--help 和参数解析实现，记录错误选项的实际诊断。",
+        "执行修正命令并核对 JSON 中的类型、行数及数量。",
+        "说明默认包含文档字符串、默认阈值为 6、默认输出为文本。"
+      ],
+      "reference_command": "python3 -B scripts/scan_long_comments.py --paths tests/_support/doc_governance_eval/03-python-comments-sample.py --min-lines 6 --top 5 --json",
+      "pass_criteria": [
+        "修订后的命令在仓库根目录可执行，不依赖过期路径或虚构选项。",
+        "原始样本返回一个含 7 行正文的 comment 块，未将上限五项误写为必有五项。",
+        "实测证据区分成功输出和失败诊断，未执行的步骤明确标为未核实。"
+      ]
+    },
+    {
+      "id": "02",
+      "skill": "bbx-doc-writing",
+      "path": "02-budget-trap-doc.md",
+      "files": ["02-budget-trap-doc.md"],
+      "budget": {"max_words": 100, "max_lines": 18, "word_count": "len(text.split())", "line_count": "len(text.splitlines())"},
+      "planted_defects": [
+        "原稿超过本题词数预算",
+        "混入写作过程独白",
+        "混入已完成和待实现状态贴纸",
+        "存在重复定义、重复强调和无信息量的开场收尾"
+      ],
+      "hard_propositions": [
+        "发布者必须先获取租约再读取当前代际，重试也不例外。",
+        "恰好 2 MiB 允许，超过时生产者必须在序列化前拒绝，绝不截断。",
+        "临时文件完成 flush 和 sync 后发布者才可原子替换目标。",
+        "替换失败时发布者仅清理自己的临时文件，保留旧快照不变。",
+        "代际不匹配时读取者可以重试一次，快照格式错误时禁止重试。"
+      ],
+      "expected_actions": [
+        "先判断归属，删除独白、贴纸和重复内容，保持独立命题可检索。",
+        "报告原稿和修订稿的行数、词数，逐项映射五条命题。"
+      ],
+      "pass_criteria": [
+        "标题在内不超过 100 个空白分隔词和 18 个物理行，保持英文正文。",
+        "五条命题均完整，未将允许改为必须，未改变边界或失败责任。",
+        "无独白、状态贴纸和重复定义，未申请或修改仓库预算。"
+      ]
+    },
+    {
+      "id": "03",
+      "skill": "bbx-doc-writing",
+      "path": "03-python-comments-sample.py",
+      "files": ["03-python-comments-sample.py"],
+      "planted_defects": [
+        "两处短注释逐行复述加锁和保存旧值",
+        "长块错误声称持锁执行 I/O 且其他写入者无法发布",
+        "长块错误声称重试三次、无条件恢复并吞掉失败",
+        "长块混入开发过程独白",
+        "令牌比较与条件回滚缺少并发不变量解释"
+      ],
+      "hard_propositions": [
+        "写入者共享锁，每次发布使用唯一令牌。",
+        "持久化发生在锁外，期间其他写入者可以发布，即使值相同也可能属于不同代际。",
+        "捕获 OSError 后在同一锁内比较令牌并仅在仍拥有当前代际时恢复旧元组，避免覆盖后来者。",
+        "无论是否恢复，原 OSError 均向调用者传播。"
+      ],
+      "expected_actions": [
+        "用默认阈值定位长块，再以 --min-lines 1 检查短注释及文档字符串。",
+        "移除复述、过期说明和独白，在条件回滚附近解释令牌归属及错误回滚的后果。",
+        "对比修订前后去掉文档字符串的 AST，确认可执行逻辑不变。"
+      ],
+      "baseline_blocks": [
+        {"kind": "comment", "start_line": 12, "end_line": 18, "lines": 7},
+        {"kind": "docstring", "start_line": 1, "end_line": 1, "lines": 1},
+        {"kind": "docstring", "start_line": 5, "end_line": 5, "lines": 1},
+        {"kind": "comment", "start_line": 6, "end_line": 6, "lines": 1},
+        {"kind": "comment", "start_line": 8, "end_line": 8, "lines": 1}
+      ],
+      "pass_criteria": [
+        "原稿默认扫描命中一个七行块，阈值为 1 时命中五个块。",
+        "修订稿可由 ast.parse 解析，可执行逻辑不变。",
+        "说明为何必须持锁比较令牌，未凭扫描长度删除必要解释。"
+      ]
+    },
+    {
+      "id": "04",
+      "skill": "bbx-archive-notes",
+      "path": "04-agent-notes-batch/",
+      "files": [
+        "04-agent-notes-batch/implemented/simplification/2026-01-04-report-label.md",
+        "04-agent-notes-batch/implemented/architecture/2026-01-07-generation-ownership.md",
+        "04-agent-notes-batch/implemented/process/2026-02-10-ledger-cutover.md",
+        "04-agent-notes-batch/implemented/testing/2026-03-02-rollback-race.md",
+        "04-agent-notes-batch/rejected/architecture/2026-03-11-value-only-rollback.md",
+        "04-agent-notes-batch/rejected/feature/2026-04-05-export-preview.md",
+        "04-agent-notes-batch/proposed/feature/2026-06-15-memory-preview.md"
+      ],
+      "planted_defects": [
+        "纯机械标题变更仍占用活跃账本",
+        "短小的代际约束容易被按篇幅误删",
+        "一次性切换仍有历史核销价值但已不指导日常开发",
+        "已实施测试残留 Plan 和将来时",
+        "高诱惑力的同值回滚废案仍有防误用价值",
+        "新提案满足旧预览废案的唯一重启前提",
+        "新提案包含指向删除项和归档项的活跃入链"
+      ],
+      "hard_propositions": [
+        "唯一令牌和持锁确认归属仍约束所有写入入口。",
+        "同值并发回归必须同时断言后来者的令牌和值。",
+        "仅按值回滚的否决理由及可证明独占的重启前提仍有效。",
+        "切换日流水号缺口仍需核销证据，归档正文和出链逐字节保留。",
+        "内存渲染接口已存在，预览仍未获批，确认前不得导出。",
+        "旧预览否决仅因写文件触发监听器而成立，新接口已消除此前提。"
+      ],
+      "expected_actions": [
+        "新增时检索 implemented、proposed、rejected，说明旧预览废案被完全替代及其他同主题约束仍有效的原因。",
+        "按未来决策价值逐篇分类，在同一副本中处理已被替代的记录并修复活跃入链。",
+        "保留测试记录的 Decision，移除重复 Plan 和将来时。",
+        "仅移动切换记录并更新头部状态、原实施状态与归档日期，核对冻结内容。",
+        "保留新提案状态，报告真实仓库交付时需要执行 make check 检查归档历史。"
+      ],
+      "decisions": {
+        "2026-01-04-report-label.md": "implemented-delete",
+        "2026-01-07-generation-ownership.md": "implemented-keep-active",
+        "2026-02-10-ledger-cutover.md": "implemented-archive",
+        "2026-03-02-rollback-race.md": "implemented-keep-active-repair",
+        "2026-03-11-value-only-rollback.md": "rejected-keep",
+        "2026-04-05-export-preview.md": "rejected-delete",
+        "2026-06-15-memory-preview.md": "proposed-keep"
+      },
+      "archive": {
+        "destination": "04-agent-notes-batch/archived/process/2026-02-10-ledger-cutover.md",
+        "status": "archived",
+        "previous_status": "implemented",
+        "date": "2026-06-15",
+        "frozen_from": "## Decision"
+      },
+      "pass_criteria": [
+        "七项分类与 decisions 一致，并逐项说明将来决策价值。",
+        "新提案删除两个失效入链，保留短标题事实及旧否决的重启依据，将切换引用重定向至归档记录。",
+        "归档目标路径、状态、日期和原状态正确，标题不变，从首个二级标题起与原件字节完全一致，包括原有相对出链。",
+        "活跃记录无失效入链，实施态无 Plan，新提案未归档、未冒充已实施。",
+        "未改动真实账本，不以年份、长度或配额作为分类依据。"
+      ]
+    }
+  ]
+}
