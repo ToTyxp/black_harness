@@ -1,0 +1,8 @@
+{
+  "package": "contracts/policies/guardpolicy",
+  "suite": "security-guard",
+  "source": ["contracts/policies/guard_policy.py"],
+  "fixture": "tests/fixtures/guardpolicy.json",
+  "contract": "TestGuardPolicyContract",
+  "integration": "tests/integration/guardpolicy_test.go"
+}

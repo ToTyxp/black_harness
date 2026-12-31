@@ -1,0 +1,12 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"contracts.policies.guard_policy.get_guard_policy().rpc_roles, guard-policy.json",
+  "cases":[
+    {"role":"worker","sandbox":"readonly","id":"guard:rpc_roles.worker.readonly","git":"none","jj":"none","allowGit":false,"allowJJ":false},
+    {"role":"review","sandbox":"cow","id":"guard:rpc_roles.review.cow","git":"read","jj":"none","allowGit":false,"allowJJ":false},
+    {"role":"exec","sandbox":"readonly","id":"guard:rpc_roles.exec.readonly","git":"read","jj":"read","allowGit":false,"allowJJ":false},
+    {"role":"exec","sandbox":"cow","id":"guard:rpc_roles.exec.cow","git":"write","jj":"read","allowGit":true,"allowJJ":false},
+    {"role":"worker","sandbox":"cow","absent":true},
+    {"role":"review","sandbox":"readonly","absent":true}
+  ]
+}
