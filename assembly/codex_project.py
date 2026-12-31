@@ -109,18 +109,15 @@ def is_enabled(repo: Path, current: Path) -> bool:
 
 
 def _git(repo, *args, optional=False):
-    with subprocess.Popen(["git", "--no-optional-locks", "-C", repo, *args],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_git_env()) as proc:
-        try:
-            output, diagnostic = proc.communicate(timeout=HOOK_TIMEOUT_SEC)
-        except BaseException:
-            proc.kill()
-            raise
-        if proc.returncode == 1 and optional:
-            return None
-        if proc.returncode:
-            raise ValueError(os.fsdecode(diagnostic).strip())
-    return os.fsdecode(output).rstrip("\n")
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "-C", repo, *args],
+        capture_output=True, env=clean_git_env(), timeout=HOOK_TIMEOUT_SEC,
+    )
+    if proc.returncode == 1 and optional:
+        return None
+    if proc.returncode:
+        raise ValueError(os.fsdecode(proc.stderr).strip())
+    return os.fsdecode(proc.stdout).rstrip("\n")
 
 
 def _read(path):

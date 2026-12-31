@@ -116,17 +116,16 @@ def _read_json_file(path: Path, *, phase: str) -> Any:
 
 def _repo_head(repo: Path, *, phase: str) -> str:
     try:
-        with subprocess.Popen(
+        process = subprocess.run(
             ["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
-            env=clean_git_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as process:
-            output, diagnostic = process.communicate()
+            env=clean_git_env(), capture_output=True, text=True,
+        )
     except (OSError, UnicodeError) as exc:
         raise BbxError(phase, "REPO_HEAD_UNAVAILABLE", f"{repo}: {exc}", exit_code=2) from exc
     if process.returncode:
-        detail = diagnostic.strip() or f"git rev-parse exited with status {process.returncode}"
+        detail = process.stderr.strip() or f"git rev-parse exited with status {process.returncode}"
         raise BbxError(phase, "REPO_HEAD_UNAVAILABLE", f"{repo}: {detail}", exit_code=2)
-    return parse_commit_oid(output.strip(), phase=phase)
+    return parse_commit_oid(process.stdout.strip(), phase=phase)
 
 
 def _resolve_agy_session(raw: str | None) -> str | None:
