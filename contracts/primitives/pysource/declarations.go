@@ -41,16 +41,52 @@ func (s scope) recordTargets(kind string, tokens []token) {
 			continue
 		}
 		previous := tokens[i-1].text
-		if previous == "as" || previous == "import" || (kind == "import" || kind == "from") && previous == "," {
+		if previous == "as" || previous == "import" || (kind == "import" || kind == "from") && previous == "," || i+1 < len(tokens) && tokens[i+1].text == ":=" {
 			s.bound[t.name] = true
 		}
 	}
 }
 
+// Only names in destructuring targets bind variables. In xs[i] and obj.x
+// every name is read from an existing binding.
 func (s scope) recordTuple(tokens []token) {
-	for i, t := range tokens {
-		if identifier(t.text) && (i == 0 || tokens[i-1].text != ".") && (i+1 == len(tokens) || tokens[i+1].text != ".") {
-			s.bound[t.name] = true
+	for len(tokens) > 0 {
+		n := atDepth(tokens, tokens[0].depth, ",")
+		if n < 0 {
+			n = len(tokens)
+		}
+		target := tokens[:n]
+		tokens = tokens[min(n+1, len(tokens)):]
+		if len(target) > 0 && target[0].text == "*" {
+			target = target[1:]
+		}
+		if len(target) == 1 && identifier(target[0].text) {
+			s.bound[target[0].name] = true
+		} else if len(target) >= 2 && (target[0].text == "(" || target[0].text == "[") {
+			s.recordTuple(target[1 : len(target)-1])
+		}
+	}
+}
+
+func (s scope) recordAssignments(stmt []token) {
+	if stmt[0].text == "del" {
+		s.recordTuple(stmt[1:])
+		return
+	}
+	start := 0
+	for i, t := range stmt {
+		if t.depth != 0 {
+			continue
+		}
+		switch t.text {
+		case "lambda":
+			return
+		case ":", "=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "@=":
+			s.recordTuple(stmt[start:i])
+			start = i + 1
+			if t.text != "=" {
+				return
+			}
 		}
 	}
 }
@@ -90,11 +126,7 @@ func (p *analyzer) declaration(s scope, stmt []token) *SyntaxError {
 			}
 		}
 	default:
-		if len(stmt) > 1 && identifier(first.text) && stmt[1].text == ":" {
-			s.bound[first.name] = true
-		} else if n := atDepth(stmt, 0, "="); n > 0 {
-			s.recordTuple(stmt[:n])
-		}
+		s.recordAssignments(stmt)
 		s.recordTargets(first.text, stmt)
 	}
 	return nil
