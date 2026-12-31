@@ -10,6 +10,7 @@ import (
 type layerRun func(string, []string, string, io.Writer) error
 
 var layers = map[string]layerRun{
+	"system":      suite.System,
 	"integration": suite.Integration,
 }
 

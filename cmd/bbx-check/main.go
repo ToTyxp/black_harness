@@ -92,7 +92,7 @@ func (w workspace) command(args []string) error {
 			return w.install(os.Executable())
 		}
 	}
-	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install | integration")
+	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install | integration | system")
 }
 
 func (w workspace) fast(dir string) error {
