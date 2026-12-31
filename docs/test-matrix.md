@@ -40,6 +40,7 @@ git grep -n '^func TestBBXMCPRuntime(' HEAD -- 'tests/system/*_test.go'
 | [真实命令行](../tests/system/bbx_cli_test.go) | `TestBBXCLIProcess` | 对照冻结的帮助和输入错误，核验 stdout、stderr、退出码和拒绝事件。业务执行看下面的工作流。 |
 | [MCP 协议](../tests/system/bbx_mcp_test.go) | `TestBBXMCPProcess` | 比对 15 个工具、握手、参数和 stdin、超限和恢复。这里的命令端只回显输入。 |
 | [MCP 到真实 CLI 与作业主机](../tests/system/bbx_mcp_runtime_test.go) | `TestBBXMCPRuntime` | 保护路径拒绝不留运行。内联登记后断桥重连，同请求同票据、同主机，改参报冲突。等待吸收只产生一轮，尝试数为零。主工作区不动，状态对应实际提交，主机与验测进程退出。 |
+| [安装快照的桥接续](../tests/system/bbx_mcp_current_darwin_test.go) | `TestBBXMCPCurrent` | Darwin 下不设 `BBX_RUNTIME_BIN`，只对测试子进程订阅 `NOTE_EXEC`。契约不符拒绝调用，不支持接续时保持原桥，调用未结束时不得换代。确认半帧已发出且管道无未读字节，再切换 `current` 并补完帧。核对同一 PID 在空闲和帧边界换代、协议保持与连续批帧顺序。CLI 为固定 Go 对端。 |
 | [分支与内联修复](../tests/system/bbx_workflow_test.go) | `TestBBXWorkflow` | 核对建支更新、历史投影、脏区拒绝、修复后复验、暂存和重铸。拒绝时保留未跟踪文件及旧候选。 |
 | [并行交付](../tests/system/bbx_concurrency_test.go)及[验测清理](../tests/system/bbx_concurrency_gate_test.go) | `TestBBXConcurrency`、`TestBBXVerifierEarlyExit` | 跨分支同名路径独立，同一请求至多一次登记。验测中目标漂移拒绝，主机被中断时保留未知状态。早退后锁、验测进程和独占目录均释放。 |
 | [普通子分支](../tests/system/bbx_branch_merge_test.go)和[委派](../tests/system/bbx_delegation_test.go) | `TestBBXOrdinaryBranchMerge`、`TestBBXDelegation` | 旧 SHA 拒绝不改状态。合法交付检查父树文件、分支实例、委派状态、工作区清理、冷历史及永久记录。普通子分支合入不能证明主干确认成功。 |
@@ -114,7 +115,7 @@ git grep -n '^func TestBBXMCPRuntime(' HEAD -- 'tests/system/*_test.go'
 | `dirty-rollback` 混合套件 | `TestOCCDirtyPort`、`TestJobHostRestoresOriginalBatch` | `TestLeaseRecoveryHandoff`、`TestOCCWorkspacePort` | 仅退役 M2 与 HEAD 之间的回滚、跨版本前滚对账及兼容状态。保留脏区不得覆盖、路径搬迁防冒领、已扣预算、首次主机启动唯一、批量失败不可半结算和正常版本内中断恢复。 |
 | `assembly-release-smoke` 构建与切换 | `TestReleaseContract`、`TestRejectAdditionalReleaseFiles`、`TestOCCWriterSnapshotHandoff`、`TestPublishCutover` | `TestPublishedReleaseSurvivesClosedPipe`、`TestReleasePolicyCommand` | 跨代稳定名单退役。比较 Git 固定树和源码构建的真实资产，验证只读权限、命令可执行、策略与超时一致。写者未排空时不可切换，失败时原有效实例仍可用。 |
 | 同组，实际安装冒烟 | `TestReleaseSmoke`、`TestSmokeRejectsBadReplies`、`TestReleasePolicyHandoff` | `TestReleasePolicyCommand`、`TestBBXCLIProcess` | 在独立安装目录使用同一版本二进制，核对状态、钩子决定和工具清单。切换前后的桥都要记录真实可执行路径和版本，不能让旧桥代验新版本。 |
-| `assembly-mcp-and-hooks` stdio 与进程生命周期 | `TestMCPBridgeSession`、`TestMCPMainHandover`、`TestGroupCancellation` | `TestBBXMCPProcess`、`TestBBXMCPRuntime` | 初始化、工具调用、批帧、超限、重号、撤销、断管和快照切换逐一留帧。核对响应顺序、原 stdin、退出及后代进程释放。 |
+| `assembly-mcp-and-hooks` stdio 与进程生命周期 | `TestMCPBridgeSession`、`TestMCPMainHandover`、`TestGroupCancellation` | `TestBBXMCPProcess`、`TestBBXMCPRuntime`、`TestBBXMCPCurrent` | 初始化、工具调用、批帧、超限、重号、撤销、断管和快照切换逐一留帧。核对响应顺序、原 stdin、退出及后代进程释放。 |
 | 同组，宿主事件、确认与安装 | `TestPreToolDenyReceipt`、`TestHookPostFailureDeduplication`、`TestHookStopUsageAndPlan`、`TestMCPMergeDecision` | `TestCodexActiveRelease`、`TestCodexModeBinary`、`TestCodexHookProfileOwnership` | 核对角色、确认文案和合入前目标。拒绝、取消、超时和不可用时引用不变。确认替身只证明判定分支，真实宿主入口、安装失败还原和正式交互须另验。 |
 | 同组，观测事件所有权 | `TestRejectionEvidence`、`TestLedgerProjectionInputs` | `TestObserverProjection` | 检查运行状态、计量和审查归档之间的引用。一条调用只有一次计费。跨工作区、越权身份或缺证据时，不展示私有内容。 |
 | `assembly-occ-delivery` 分支交付 | `TestCleanupEventAfterMerge`、`TestOCCWriterSnapshotHandoff` | `TestBranchHandlerContractPort`、`TestSubmitContractPort`、`TestWaitContractPort`、`TestCLIReviewEvidence`、`TestCLILandEvidence` | 串行验证建支、派工、等待、修复、审查、合入、再开及清理。比对每步 Git 树、回执、票据和引用。真实进程须能从新的 CLI 或 MCP 会话恢复。 |
