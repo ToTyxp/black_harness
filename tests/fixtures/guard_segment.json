@@ -1,0 +1,533 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "home": "/example/home",
+  "cwd": "/example",
+  "cases": [
+    {
+      "source": "git --literal-pathspecs -C child status --short",
+      "program": "git",
+      "words": [
+        "git",
+        "--literal-pathspecs",
+        "-C",
+        "child",
+        "status",
+        "--short"
+      ],
+      "args": [
+        "--literal-pathspecs",
+        "-C",
+        "child",
+        "status",
+        "--short"
+      ],
+      "command_cwd": "/example",
+      "git": "status",
+      "git_options": [
+        "--literal-pathspecs",
+        "-C",
+        "child"
+      ],
+      "git_args": [
+        "--short"
+      ],
+      "shell_argv": [],
+      "script": [
+        "git",
+        "--literal-pathspecs",
+        "-C",
+        "child",
+        "status",
+        "--short"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": true,
+      "nested": false,
+      "operands": [
+        "/example/--literal-pathspecs",
+        "/example/-C",
+        "/example/child",
+        "/example/git",
+        "/example/git/--short",
+        "/example/status"
+      ]
+    },
+    {
+      "source": "env -C /example/sub git -C shift show HEAD:file",
+      "program": "git",
+      "words": [
+        "git",
+        "-C",
+        "shift",
+        "show",
+        "HEAD:file"
+      ],
+      "args": [
+        "-C",
+        "shift",
+        "show",
+        "HEAD:file"
+      ],
+      "command_cwd": "/example/sub",
+      "git": "show",
+      "git_options": [
+        "-C",
+        "shift"
+      ],
+      "git_args": [
+        "HEAD:file"
+      ],
+      "shell_argv": [],
+      "script": [
+        "git",
+        "-C",
+        "shift",
+        "show",
+        "HEAD:file"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/-C",
+        "/example/env",
+        "/example/git/HEAD:file",
+        "/example/sub",
+        "/example/sub/-C",
+        "/example/sub/git",
+        "/example/sub/shift",
+        "/example/sub/show"
+      ]
+    },
+    {
+      "source": "command -- git --no-pager diff -- docs",
+      "program": "git",
+      "words": [
+        "git",
+        "--no-pager",
+        "diff",
+        "--",
+        "docs"
+      ],
+      "args": [
+        "--no-pager",
+        "diff",
+        "--",
+        "docs"
+      ],
+      "command_cwd": "/example",
+      "git": "diff",
+      "git_options": [
+        "--no-pager"
+      ],
+      "git_args": [
+        "--",
+        "docs"
+      ],
+      "shell_argv": [],
+      "script": [
+        "git",
+        "--no-pager",
+        "diff",
+        "--",
+        "docs"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/--",
+        "/example/--no-pager",
+        "/example/command",
+        "/example/diff",
+        "/example/git",
+        "/example/git/--",
+        "/example/git/docs"
+      ]
+    },
+    {
+      "source": "sh -ec 'echo value'",
+      "program": "sh",
+      "words": [
+        "sh",
+        "-ec",
+        "echo value"
+      ],
+      "args": [
+        "-ec",
+        "echo value"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [
+        "echo value"
+      ],
+      "script": [
+        "echo value"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": true,
+      "operands": [
+        "/example/-ec",
+        "/example/echo value",
+        "/example/sh"
+      ]
+    },
+    {
+      "source": "zsh script",
+      "program": "zsh",
+      "words": [
+        "zsh",
+        "script"
+      ],
+      "args": [
+        "script"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [
+        "script"
+      ],
+      "script": [
+        "script"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/script",
+        "/example/zsh"
+      ]
+    },
+    {
+      "source": "bbx status /example",
+      "program": "bbx",
+      "words": [
+        "bbx",
+        "status",
+        "/example"
+      ],
+      "args": [
+        "status",
+        "/example"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "bbx",
+        "status",
+        "/example"
+      ],
+      "bbx": true,
+      "bbx_subcommand": "status",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example",
+        "/example/bbx",
+        "/example/status"
+      ]
+    },
+    {
+      "source": "bbx",
+      "program": "bbx",
+      "words": [
+        "bbx"
+      ],
+      "args": [],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "bbx"
+      ],
+      "bbx": true,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/bbx"
+      ]
+    },
+    {
+      "source": "python3 -B -m assembly.bbx_cli status",
+      "program": "python3",
+      "words": [
+        "python3",
+        "-B",
+        "-m",
+        "assembly.bbx_cli",
+        "status"
+      ],
+      "args": [
+        "-B",
+        "-m",
+        "assembly.bbx_cli",
+        "status"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "bbx_cli.py",
+        "status"
+      ],
+      "bbx": true,
+      "bbx_subcommand": "status",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/-B",
+        "/example/-m",
+        "/example/assembly.bbx_cli",
+        "/example/python3",
+        "/example/status"
+      ]
+    },
+    {
+      "source": "python3 -S -- bbx.py review",
+      "program": "python3",
+      "words": [
+        "python3",
+        "-S",
+        "--",
+        "bbx.py",
+        "review"
+      ],
+      "args": [
+        "-S",
+        "--",
+        "bbx.py",
+        "review"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "bbx.py",
+        "review"
+      ],
+      "bbx": true,
+      "bbx_subcommand": "review",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/--",
+        "/example/-S",
+        "/example/bbx.py",
+        "/example/python3",
+        "/example/review"
+      ]
+    },
+    {
+      "source": "printf --file=../test",
+      "program": "printf",
+      "words": [
+        "printf",
+        "--file=../test"
+      ],
+      "args": [
+        "--file=../test"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "printf",
+        "--file=../test"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/--file=../test",
+        "/example/../test",
+        "/example/printf"
+      ]
+    },
+    {
+      "source": "echo ~/docs",
+      "program": "echo",
+      "words": [
+        "echo",
+        "/example/home/docs"
+      ],
+      "args": [
+        "/example/home/docs"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "echo",
+        "/example/home/docs"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/echo",
+        "/example/home/docs"
+      ]
+    },
+    {
+      "source": "echo 'file:///example/space%20name'",
+      "program": "echo",
+      "words": [
+        "echo",
+        "file:///example/space%20name"
+      ],
+      "args": [
+        "file:///example/space%20name"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "echo",
+        "file:///example/space%20name"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/echo",
+        "/example/file:///example/space%20name",
+        "/example/space name"
+      ]
+    },
+    {
+      "source": "echo '/example/{one,two}/leaf'",
+      "program": "echo",
+      "words": [
+        "echo",
+        "/example/{one,two}/leaf"
+      ],
+      "args": [
+        "/example/{one,two}/leaf"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "echo",
+        "/example/{one,two}/leaf"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/echo",
+        "/example/one/leaf",
+        "/example/two/leaf",
+        "/example/{one",
+        "/example/{one,two}/leaf"
+      ]
+    },
+    {
+      "source": "cat 'list ../a,~/b;/root'",
+      "program": "cat",
+      "words": [
+        "cat",
+        "list ../a,~/b;/root"
+      ],
+      "args": [
+        "list ../a,~/b;/root"
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "cat",
+        "list ../a,~/b;/root"
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/../a",
+        "/example/cat",
+        "/example/home/b",
+        "/example/list ../a,~/b;/root"
+      ]
+    },
+    {
+      "source": "echo ''",
+      "program": "echo",
+      "words": [
+        "echo",
+        ""
+      ],
+      "args": [
+        ""
+      ],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [
+        "echo",
+        ""
+      ],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": [
+        "/example/echo"
+      ]
+    },
+    {
+      "source": "",
+      "program": "",
+      "words": [],
+      "args": [],
+      "command_cwd": "/example",
+      "git": "",
+      "git_options": [],
+      "git_args": [],
+      "shell_argv": [],
+      "script": [],
+      "bbx": false,
+      "bbx_subcommand": "",
+      "literal": false,
+      "nested": false,
+      "operands": []
+    }
+  ]
+}

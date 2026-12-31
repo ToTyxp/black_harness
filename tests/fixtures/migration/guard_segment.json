@@ -1,0 +1,8 @@
+{
+  "package": "boxes/security_guard",
+  "suite": "security-guard",
+  "source": ["boxes/security_guard/_segment.py", "boxes/security_guard/shell_guard.py"],
+  "fixture": "tests/fixtures/guard_segment.json",
+  "contract": "TestGuardSegmentContract",
+  "integration": "tests/integration/guard_segment_test.go"
+}
