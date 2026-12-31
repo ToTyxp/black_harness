@@ -72,9 +72,6 @@ MCP_CHILD_TERM_GRACE_SEC = DETACH_TIMEOUT_SEC + 4.0
 # Workers need time after SIGKILL to reap children and flush cancellation responses.
 MCP_SHUTDOWN_GRACE_SEC = ceil(MCP_CHILD_TERM_GRACE_SEC) + 5
 MCP_IO_POLL_SEC = 0.1
-MCP_OUTPUT_LIMIT_BYTES = 1_048_576
-MCP_PREVIEW_BYTES = 16_384
-CONSULT_INLINE_TEXT_BYTES = MCP_PREVIEW_BYTES
 
 _MCP_VERIFY_CMD_DESCRIPTION = (
     "Runs in a clean temporary checkout with a minimal private .git containing only the candidate commit, "
