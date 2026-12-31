@@ -1,0 +1,211 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "run": {
+    "run_id": "run",
+    "target_ref": "refs/heads/topic",
+    "slices": {
+      "one": {
+        "lease": {
+          "lease_id": "one",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "one",
+          "generation": 1,
+          "state": "ACTIVE",
+          "write_scope": [
+            "src/one"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A"
+        },
+        "reported": false
+      },
+      "two": {
+        "lease": {
+          "lease_id": "two",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "two",
+          "generation": 1,
+          "state": "SUBMITTED",
+          "write_scope": [
+            "src/two"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A"
+        },
+        "reported": false
+      },
+      "three": {
+        "lease": {
+          "lease_id": "three",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "three",
+          "generation": 1,
+          "state": "ABSORBED",
+          "write_scope": [
+            "src/three"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A"
+        },
+        "reported": false
+      },
+      "four": {
+        "lease": {
+          "lease_id": "four",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "four",
+          "generation": 1,
+          "state": "ESCALATED",
+          "write_scope": [
+            "src/four"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A"
+        },
+        "reported": false
+      },
+      "five": {
+        "lease": {
+          "lease_id": "five",
+          "request_id": "R",
+          "branch": "topic",
+          "instance_id": "I",
+          "run_id": "run",
+          "slice_id": "five",
+          "generation": 1,
+          "state": "ABORTED",
+          "write_scope": [
+            "src/five"
+          ],
+          "read_pins": [],
+          "job_pid": null,
+          "attempt_id": "A"
+        },
+        "reported": false
+      }
+    },
+    "request": {},
+    "instance_id": "I",
+    "planned_slices": [
+      "one",
+      "two",
+      "three",
+      "four",
+      "five"
+    ],
+    "partial_landed": {
+      "lease_id": "two",
+      "first_failure": "fail"
+    }
+  },
+  "cases": [
+    {
+      "wanted": [],
+      "journals": [
+        "run"
+      ],
+      "order": [
+        [
+          "three",
+          "ABSORBED"
+        ],
+        [
+          "four",
+          "ESCALATED"
+        ],
+        [
+          "two",
+          "SUBMITTED"
+        ],
+        [
+          "one",
+          "UNKNOWN"
+        ]
+      ]
+    },
+    {
+      "wanted": [
+        "one"
+      ],
+      "journals": [
+        "run"
+      ],
+      "order": [
+        [
+          "one",
+          "UNKNOWN"
+        ]
+      ]
+    },
+    {
+      "wanted": [
+        "two"
+      ],
+      "journals": [
+        "run"
+      ],
+      "order": [
+        [
+          "two",
+          "SUBMITTED"
+        ]
+      ]
+    },
+    {
+      "wanted": [
+        "three",
+        "four"
+      ],
+      "journals": [
+        "run"
+      ],
+      "order": [
+        [
+          "three",
+          "ABSORBED"
+        ],
+        [
+          "four",
+          "ESCALATED"
+        ]
+      ]
+    },
+    {
+      "wanted": [
+        "five"
+      ],
+      "journals": [
+        "run"
+      ],
+      "order": [
+        [
+          "five",
+          "ABORTED"
+        ]
+      ]
+    },
+    {
+      "wanted": [
+        "absent"
+      ],
+      "journals": [],
+      "order": []
+    }
+  ]
+}
