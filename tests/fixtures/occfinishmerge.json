@@ -1,0 +1,242 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "cases": [
+    {
+      "record": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "delegation_generation": 1,
+        "instance_id": "inst_dep_demo",
+        "parent_instance_id": "p",
+        "main_after": "1111111111111111111111111111111111111111",
+        "takeover": false,
+        "verified_sha": "0000000000000000000000000000000000000000"
+      },
+      "input": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "parent_branch": "feat/task",
+        "parent_instance_id": "p",
+        "parent_contract_version": 1,
+        "child_branch": "feat/task--dep-x",
+        "child_instance_id": "inst_dep_demo",
+        "base_sha": "abc",
+        "generation": 1,
+        "state": "ACTIVE",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "protect": [],
+        "gate": "gate",
+        "goal": "goal",
+        "created_ts": 1.0,
+        "updated_ts": 2.0,
+        "frozen_draft_sha": null,
+        "dirty_paths": [],
+        "merged_oid": null,
+        "takeover_oid": null,
+        "reason": ""
+      },
+      "state": "ABSORBED",
+      "merged": "1111111111111111111111111111111111111111",
+      "takeover": null
+    },
+    {
+      "record": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "delegation_generation": 1,
+        "instance_id": "inst_dep_demo",
+        "parent_instance_id": "p",
+        "main_after": "1111111111111111111111111111111111111111",
+        "takeover": false,
+        "verified_sha": "0000000000000000000000000000000000000000"
+      },
+      "input": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "parent_branch": "feat/task",
+        "parent_instance_id": "p",
+        "parent_contract_version": 1,
+        "child_branch": "feat/task--dep-x",
+        "child_instance_id": "inst_dep_demo",
+        "base_sha": "abc",
+        "generation": 1,
+        "state": "ABSORBED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "protect": [],
+        "gate": "gate",
+        "goal": "goal",
+        "created_ts": 1.0,
+        "updated_ts": 2.0,
+        "frozen_draft_sha": null,
+        "dirty_paths": [],
+        "merged_oid": null,
+        "takeover_oid": null,
+        "reason": ""
+      },
+      "state": "ABSORBED",
+      "merged": "1111111111111111111111111111111111111111",
+      "takeover": null
+    },
+    {
+      "record": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "delegation_generation": 2,
+        "instance_id": "inst_dep_demo",
+        "parent_instance_id": "p",
+        "main_after": "1111111111111111111111111111111111111111",
+        "takeover": false,
+        "verified_sha": "0000000000000000000000000000000000000000"
+      },
+      "input": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "parent_branch": "feat/task",
+        "parent_instance_id": "p",
+        "parent_contract_version": 1,
+        "child_branch": "feat/task--dep-x",
+        "child_instance_id": "inst_dep_demo",
+        "base_sha": "abc",
+        "generation": 2,
+        "state": "ESCALATED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "protect": [],
+        "gate": "gate",
+        "goal": "goal",
+        "created_ts": 1.0,
+        "updated_ts": 2.0,
+        "frozen_draft_sha": "0000000000000000000000000000000000000000",
+        "dirty_paths": [],
+        "merged_oid": null,
+        "takeover_oid": null,
+        "reason": ""
+      },
+      "error": "DELEGATION_REVOKED",
+      "state": "ESCALATED",
+      "merged": null,
+      "takeover": null
+    },
+    {
+      "record": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "delegation_generation": 2,
+        "instance_id": "inst_dep_demo",
+        "parent_instance_id": "p",
+        "main_after": "1111111111111111111111111111111111111111",
+        "takeover": true,
+        "verified_sha": "0000000000000000000000000000000000000000"
+      },
+      "input": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "parent_branch": "feat/task",
+        "parent_instance_id": "p",
+        "parent_contract_version": 1,
+        "child_branch": "feat/task--dep-x",
+        "child_instance_id": "inst_dep_demo",
+        "base_sha": "abc",
+        "generation": 2,
+        "state": "ESCALATED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "protect": [],
+        "gate": "gate",
+        "goal": "goal",
+        "created_ts": 1.0,
+        "updated_ts": 2.0,
+        "frozen_draft_sha": "0000000000000000000000000000000000000000",
+        "dirty_paths": [],
+        "merged_oid": null,
+        "takeover_oid": null,
+        "reason": ""
+      },
+      "state": "ESCALATED",
+      "merged": null,
+      "takeover": "1111111111111111111111111111111111111111"
+    },
+    {
+      "record": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "delegation_generation": 2,
+        "instance_id": "inst_dep_demo",
+        "parent_instance_id": "p",
+        "main_after": "1111111111111111111111111111111111111111",
+        "takeover": true,
+        "verified_sha": "0000000000000000000000000000000000000000"
+      },
+      "input": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "parent_branch": "feat/task",
+        "parent_instance_id": "p",
+        "parent_contract_version": 1,
+        "child_branch": "feat/task--dep-x",
+        "child_instance_id": "inst_dep_demo",
+        "base_sha": "abc",
+        "generation": 2,
+        "state": "ABORTED",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "protect": [],
+        "gate": "gate",
+        "goal": "goal",
+        "created_ts": 1.0,
+        "updated_ts": 2.0,
+        "frozen_draft_sha": null,
+        "dirty_paths": [],
+        "merged_oid": null,
+        "takeover_oid": null,
+        "reason": ""
+      },
+      "error": "DRAFT_MISMATCH",
+      "state": "ABORTED",
+      "merged": null,
+      "takeover": null
+    },
+    {
+      "record": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "delegation_generation": 2,
+        "instance_id": "inst_dep_demo",
+        "parent_instance_id": "p",
+        "main_after": "1111111111111111111111111111111111111111",
+        "takeover": false,
+        "verified_sha": "0000000000000000000000000000000000000000"
+      },
+      "input": {
+        "delegation_id": "c5fb34263679be87bfa06616415c54a0",
+        "parent_branch": "feat/task",
+        "parent_instance_id": "p",
+        "parent_contract_version": 1,
+        "child_branch": "feat/task--dep-x",
+        "child_instance_id": "inst_dep_demo",
+        "base_sha": "abc",
+        "generation": 1,
+        "state": "ACTIVE",
+        "write_scope": [
+          "src/**"
+        ],
+        "read_pins": [],
+        "protect": [],
+        "gate": "gate",
+        "goal": "goal",
+        "created_ts": 1.0,
+        "updated_ts": 2.0,
+        "frozen_draft_sha": null,
+        "dirty_paths": [],
+        "merged_oid": null,
+        "takeover_oid": null,
+        "reason": ""
+      },
+      "error": "DELEGATION_MISMATCH",
+      "state": "ACTIVE",
+      "merged": null,
+      "takeover": null
+    }
+  ]
+}
