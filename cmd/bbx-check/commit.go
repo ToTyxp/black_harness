@@ -10,6 +10,7 @@ import (
 	"bbx-go/internal/check/affected"
 	"bbx-go/internal/check/candidate"
 	"bbx-go/internal/check/inventory"
+	"bbx-go/internal/check/receipt"
 )
 
 func (w workspace) git(args ...string) ([]byte, error) {
@@ -58,7 +59,13 @@ func (w workspace) delta(dir, tree, parent string) error {
 }
 
 func (w workspace) commit(rev string) error {
-	return candidate.Check(w.root, w.indexEnv(), rev, func(dir, tree, parent string) error {
+	return w.checkIndex(rev, false)
+}
+
+func (w workspace) checkIndex(rev string, record bool) error {
+	var checkedTree, checkedParent string
+	err := candidate.Check(w.root, w.indexEnv(), rev, func(dir, tree, parent string) error {
+		checkedTree, checkedParent = tree, parent
 		fmt.Fprintf(w.out, "commit %s tree %s parent %s\n", rev, tree, parent)
 		policy, err := os.ReadFile(filepath.Join(dir, policyFile))
 		if err != nil {
@@ -72,4 +79,8 @@ func (w workspace) commit(rev string) error {
 		}
 		return w.delta(dir, tree, parent)
 	})
+	if err == nil && record {
+		return receipt.Record(w.root, checkedTree, checkedParent)
+	}
+	return err
 }

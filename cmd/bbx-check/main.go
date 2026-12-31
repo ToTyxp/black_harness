@@ -67,7 +67,7 @@ func run(root string, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return w.command(args[1:])
+	return w.dispatch(args)
 }
 
 func (w workspace) command(args []string) error {
@@ -85,9 +85,11 @@ func (w workspace) command(args []string) error {
 			return w.units("")
 		case "commit":
 			return w.commit("")
+		case "install":
+			return w.install(os.Executable())
 		}
 	}
-	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交]")
+	return fmt.Errorf("用法 bbx-check fast | unit [包导入路径] | commit [提交] | install")
 }
 
 func (w workspace) fast(dir string) error {
