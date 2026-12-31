@@ -1,0 +1,10 @@
+{
+  "package": "assembly/runtimehook",
+  "suite": "assembly-mcp-and-hooks",
+  "source": [
+    "assembly/runtime_hook.py"
+  ],
+  "fixture": "tests/fixtures/hookstop.json",
+  "contract": "TestStopContract",
+  "integration": "tests/integration/hookstop_test.go"
+}

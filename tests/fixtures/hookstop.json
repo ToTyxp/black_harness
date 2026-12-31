@@ -1,0 +1,477 @@
+{
+  "baseline": "34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "row": {
+    "type": "PLANNER_RESPONSE",
+    "created_at": "2026-12-15T01:15:07Z",
+    "step_index": 0
+  },
+  "cases": [
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "/plan"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/trace.json",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "start /grill-me!"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/trace.json",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "请 /bbx-plan-max 方案"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/trace.json",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "/plan测试"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "/planning"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "x/plan"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "\u001c/plan!"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/trace.json",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/transcript.jsonl",
+        "workspace": "repo"
+      },
+      "batch": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-15T01:15:07Z",
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:conv-A:2026-12-15T01:15:07Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 1,
+          "is_anomaly": true,
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/transcript.jsonl",
+          "raw_diag": "agy_meter corrupt_records=1",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/transcript_full.jsonl",
+        "workspace": "repo",
+        "lastUserInput": "/plan",
+        "artifactDirectoryPath": "  /plan-folder "
+      },
+      "batch": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/transcript_full.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-15T01:15:07Z",
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:conv-A:2026-12-15T01:15:07Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/transcript_full.jsonl",
+          "raw_diag": "/plan-folder",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/missing/transcript.jsonl",
+        "workspace": "repo"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 1,
+          "is_anomaly": true,
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/missing/transcript.jsonl",
+          "raw_diag": "agy_meter failed: FileNotFoundError",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/.system_generated/logs/trace.json",
+        "workspace": "repo",
+        "lastUserInput": "/plan"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/.system_generated/logs/trace.json",
+          "raw_diag": "$ROOT",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": "../bad",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "",
+        "workspace": "repo"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "",
+        "lastUserInput": "/plan"
+      },
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "",
+        "cwd": "repo",
+        "lastUserInput": "/plan"
+      },
+      "batch": [],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "repo",
+          "repo": "repo",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/trace.json",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "plan_sess_conv-A",
+          "correlation_id": null,
+          "provider": null
+        }
+      ]
+    },
+    {
+      "payload": {
+        "conversationId": false,
+        "transcriptPath": "$ROOT/trace.json",
+        "workspace": "repo"
+      },
+      "error": "Field 'conversationId' must be a string when provided",
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": false,
+        "workspace": "repo"
+      },
+      "error": "Field 'transcriptPath' must be a string when provided",
+      "batch": [],
+      "events": []
+    },
+    {
+      "payload": {
+        "conversationId": "conv-A",
+        "transcriptPath": "$ROOT/transcript.jsonl",
+        "workspace": ""
+      },
+      "batch": [
+        {
+          "component": "other",
+          "action": "agy_response",
+          "exit_code": 0,
+          "is_anomaly": false,
+          "anomaly_type": "NONE",
+          "workspace": "",
+          "repo": "",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/transcript.jsonl",
+          "raw_diag": "",
+          "duration_ms": 0,
+          "metrics": {
+            "created_at": "2026-12-15T01:15:07Z",
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "output_tokens": null,
+            "reasoning_tokens": null,
+            "response_duration_ms": null
+          },
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": "agy:conv-A:2026-12-15T01:15:07Z:0",
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ],
+      "events": [
+        {
+          "component": "runtime_hook",
+          "action": "stop_check",
+          "exit_code": 1,
+          "is_anomaly": true,
+          "anomaly_type": "TOOL_EXEC_ERROR",
+          "workspace": "",
+          "repo": "",
+          "conversation_id": "conv-A",
+          "transcript_path": "$ROOT/transcript.jsonl",
+          "raw_diag": "agy_meter corrupt_records=1",
+          "duration_ms": 0,
+          "metrics": null,
+          "preflight_event_id": null,
+          "merge_telemetry": null,
+          "idempotency_key": null,
+          "correlation_id": null,
+          "provider": "agy"
+        }
+      ]
+    }
+  ]
+}
