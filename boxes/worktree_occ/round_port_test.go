@@ -35,6 +35,7 @@ func inlineRound(t *testing.T) (*WorktreeOccEngine, string, string, map[string]a
 }
 
 func TestOCCRoundPortContract(t *testing.T) {
+	t.Run("inline phase", testInlinePhase)
 	f, err := ReadJSON("../../tests/fixtures/occroundport.json")
 	stateMust(t, err)
 	_, repo, _, first, next := inlineRound(t)
@@ -69,6 +70,57 @@ func TestOCCRoundPortContract(t *testing.T) {
 				t.Fatalf("round %d %s got %s want %s", i, key, actual, expected)
 			}
 		}
+	}
+}
+
+// The original status and reverify receipts keep turn.phase even when
+// verification fails. Recasting must not replace that historical evidence.
+func testInlinePhase(t *testing.T) {
+	for _, tc := range []struct{ run, verify string }{
+		{"example", "test -s result"}, {"repair", "test -s missing"},
+	} {
+		t.Run(tc.run, func(t *testing.T) {
+			init, repo := engineRepo(t)
+			e := NewWorktreeOccEngine(nil, EngineOptions{ConfigDir: init.ConfigDir})
+			sid := "direct"
+			_, err := e.BatchInit(repo, worktree.BatchInitOptions{Branch: "feat/workflow", Goal: "Write result", RunID: &tc.run, Slices: []map[string]any{{
+				"slice_id": sid, "intent": "Create result", "verify_cmd": tc.verify,
+				"scope": map[string]any{"allowed": []string{"result"}},
+				"edits": []any{map[string]any{"op": "create", "path": "result", "new": "done\n"}},
+			}}})
+			stateMust(t, err)
+			checkStatus := func(expected ...bool) {
+				t.Helper()
+				view, err := e.Status(repo, worktree.StatusOptions{RunID: &tc.run, SliceID: &sid})
+				stateMust(t, err)
+				rounds := sliceRounds(rowMap(rowMap(rowMap(view["run"])["slices"])[sid]))
+				if len(rounds) != len(expected) {
+					t.Fatalf("got %d rounds, want %d", len(rounds), len(expected))
+				}
+				for i, raw := range rounds {
+					r := rowMap(raw)
+					if phase := rowMap(r["turn"])["phase"]; phase != "turn" || r["ok"] != expected[i] {
+						t.Errorf("status %s %s %v: turn.phase=%q ok=%v, want turn/%v", tc.run, sid, r["round_id"], phase, r["ok"], expected[i])
+					}
+				}
+			}
+			_, err = e.RunSlice(repo, tc.run, sid, worktree.RunSliceOptions{})
+			stateMust(t, err)
+			checkStatus(tc.run == "example")
+			if tc.run == "example" {
+				return
+			}
+			_, err = e.UpdateSpec(repo, tc.run, sid, map[string]any{"verify_cmd": "test -s result"})
+			stateMust(t, err)
+			reverified, err := e.ReverifySlice(repo, tc.run, sid, worktree.ReverifySliceOptions{AutoStage: true, ExpectRound: requestedRound("1")})
+			stateMust(t, err)
+			if phase := rowMap(reverified["turn"])["phase"]; phase != "turn" || reverified["staged"] != true {
+				t.Errorf("reverify turn.phase=%q staged=%v", phase, reverified["staged"])
+			}
+			_, err = e.RecastSlice(repo, tc.run, sid, "replace approach")
+			stateMust(t, err)
+			checkStatus(false, true)
+		})
 	}
 }
 

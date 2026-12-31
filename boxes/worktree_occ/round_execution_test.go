@@ -250,16 +250,17 @@ func TestOCCRoundExecInterruptedRecovery(t *testing.T) {
 		t.Fatalf("interrupted: %+v %v", x.attempt, err)
 	}
 	first := roundObject(x.item["rounds"].([]any)[0])
-	if first["state"] != "finished" || first["reason"] != "ROUND_INTERRUPTED" {
+	if first["state"] != "finished" || first["reason"] != "ROUND_INTERRUPTED" || roundObject(first["turn"])["phase"] != "turn" {
 		t.Fatal(first)
 	}
 	x = roundTestExecution(t)
 	x.attempt["pinned_oid"] = "prior"
+	x.attempt["turn"] = map[string]any{"phase": "git_fence"}
 	x.item["rounds"] = []any{x.attempt}
 	x.ops.importCandidate = func(string, map[string]any, map[string]any, map[string]any) (map[string]any, error) {
 		return nil, vocab.NewError("audit", "DENIED", "no")
 	}
-	if err := x.recover(x.attempt); err != nil || roundObject(Latest(x.item)["recovery_error"])["code"] != "DENIED" {
+	if err := x.recover(x.attempt); err != nil || roundObject(Latest(x.item)["recovery_error"])["code"] != "DENIED" || roundObject(Latest(x.item)["turn"])["phase"] != "git_fence" {
 		t.Fatalf("audit persistence %v", err)
 	}
 	x.item["pending_rebase"] = map[string]any{"target_tip": "rebasing"}
@@ -308,8 +309,8 @@ func TestOCCRoundExecAuditFail(t *testing.T) {
 	}
 	x = roundTestExecution(t)
 	x.attempt["replay_tree"] = "tree"
-	if turn, err := x.dispatchTurn(); err != nil || !turn.OK {
-		t.Fatal("replay tried worker")
+	if turn, err := x.dispatchTurn(); err != nil || !turn.OK || turn.Phase != "turn" {
+		t.Fatalf("replay phase=%q ok=%v err=%v", turn.Phase, turn.OK, err)
 	}
 	x.attempt["turn"] = map[string]any{"start_unknown": true}
 	roundFailure(t, x.verifyCandidate(runner.TurnResult{}), "RESULT_UNKNOWN")

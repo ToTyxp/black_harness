@@ -72,13 +72,23 @@ func (x *roundExecution) audit(attempt map[string]any) (map[string]any, error) {
 	return x.ops.importCandidate(x.Repo, x.run, x.item, attempt)
 }
 
-func (x *roundExecution) recover(prev map[string]any) error {
+// Settle the interrupted import before deciding whether a turn must be
+// synthesized. An existing worker receipt is already authoritative.
+func (x *roundExecution) interruptedTurn(prev map[string]any) (map[string]any, error) {
 	if err := x.ops.settleImport(x.Repo, x.State, x.run, x.item, prev); err != nil {
-		return err
+		return nil, err
 	}
-	turn := roundObject(prev["turn"])
-	if turn == nil {
-		turn = roundTurnData(runner.TurnResult{ExitCode: vocab.TempFailureExitCode, SessionID: roundOption(prev["session_id"])})
+	if turn := roundObject(prev["turn"]); turn != nil {
+		return turn, nil
+	}
+	turn, err := runner.NewTurnResult(runner.TurnResult{ExitCode: vocab.TempFailureExitCode, SessionID: roundOption(prev["session_id"])})
+	return roundTurnData(turn), err
+}
+
+func (x *roundExecution) recover(prev map[string]any) error {
+	turn, err := x.interruptedTurn(prev)
+	if err != nil {
+		return err
 	}
 	recovered := maps.Clone(prev)
 	maps.Copy(recovered, map[string]any{"turn": turn, "state": "finished", "ok": false, "head_sha": x.item["head_sha"], "reason": "ROUND_INTERRUPTED"})
@@ -100,11 +110,14 @@ func (x *roundExecution) recover(prev map[string]any) error {
 func (x *roundExecution) dispatchTurn() (runner.TurnResult, error) {
 	completed := "completed"
 	if _, replay := x.attempt["replay_tree"]; x.Reverify || replay {
-		return runner.TurnResult{OK: true, SessionID: roundOption(x.attempt["session_id"]), WorkerState: &completed}, nil
+		return runner.NewTurnResult(runner.TurnResult{OK: true, SessionID: roundOption(x.attempt["session_id"]), WorkerState: &completed})
 	}
 	if edits, inline := roundObject(x.attempt["spec"])["edits"]; inline && x.attempt["rebase_conflicts"] == nil {
 		batch, err := batchedits.ParseBatchEdits(edits, false)
-		return runner.TurnResult{OK: true, WorkerState: &completed, Edits: batch}, err
+		if err != nil {
+			return runner.TurnResult{}, err
+		}
+		return runner.NewTurnResult(runner.TurnResult{OK: true, WorkerState: &completed, Edits: batch})
 	}
 	dispatch := workerDispatch{rounds: x.SliceRounds, repo: x.Repo, state: x.State, run: x.run, item: x.item, attempt: x.attempt,
 		save: func(previous *runner.TurnResult) error {
