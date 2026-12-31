@@ -1,6 +1,7 @@
 package pysource
 
 import (
+	"slices"
 	"strconv"
 	"unicode/utf8"
 )
@@ -23,6 +24,16 @@ func (mode literalMode) escapeWidth(tail []rune) int {
 		digits = 4
 	case !mode.binary && tail[0] == 'U':
 		digits = 8
+	case !mode.binary && tail[0] == 'N':
+		// The braces belong to the named character, even inside an f-string.
+		// Never take a closing brace from a later literal.
+		close := slices.IndexFunc(tail, func(r rune) bool {
+			return r == '}' || r == '\n' || r == '\'' || r == '"'
+		})
+		if close < 3 || tail[1] != '{' || tail[close] != '}' {
+			return -1
+		}
+		return close + 1
 	default:
 		return 1
 	}

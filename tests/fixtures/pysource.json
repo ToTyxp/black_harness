@@ -3861,6 +3861,28 @@
       "line": 3,
       "cc": 0,
       "function": ""
+    },
+    {
+      "path": "src/strings_unicode_named.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\N{SNOWMAN}\"\n",
+      "valid": true,
+      "cc": 2,
+      "function": "render"
+    },
+    {
+      "path": "src/strings_unicode_unclosed.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return \"\\N{SNOWMAN\"\n",
+      "valid": false,
+      "line": 3,
+      "cc": 0,
+      "function": ""
+    },
+    {
+      "path": "src/strings_format_named.py",
+      "source": "def render(x, width=8):\n    if x is None: return None\n    return f\"\\N{SNOWMAN}={x or 0}\"\n",
+      "valid": true,
+      "cc": 3,
+      "function": "render"
     }
   ],
   "oracle": [

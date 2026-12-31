@@ -20,6 +20,9 @@ func TestPythonFormatEscapes(t *testing.T) {
 		{`f"{r'\xg2'}"`, true, 2},
 		{`f"\{x}"`, true, 2},
 		{`rf"\{x}"`, true, 2},
+		{`f"\N{LATIN SMALL LETTER A}: {x}"`, true, 2},
+		{`f"{x:\N{SPACE}>3}"`, true, 2},
+		{`"\N{BAD" "}"`, false, 0},
 	} {
 		body := "def render(x, width=8):\n    if x is None: return None\n    return " + c.literal + "\n"
 		err := pysource.CheckPythonSyntaxBatch(map[string][]byte{"src/format.py": []byte(body)})
