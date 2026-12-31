@@ -1,3 +1,7 @@
+---
+description: "调整授权或排查拒绝时，核对身份、分支锁与沙箱边界。"
+kind: "architecture-domain"
+---
 # 安全守卫与宿主授权
 
 - Domain: security-guard
@@ -23,7 +27,7 @@
 
 - Codex 在启用项目的主工作树核验快照和钩子对。`SessionStart` 仅向根会话注入[主控规程](../../boxes/conductor/prompts/CODEX.md)。双宿主 `PreToolUse` 将子会话信号（如 AGY `rootConversationId != conversationId`）译为布尔 `HostToolRequest.subagent`，空、错型或半残载荷一律 Fail-Closed 拒止。
 - `BranchBindingLookup` 从 OCC 获取 `child_wt`、保护范围、委派身份和活跃写集。恢复核对实例，写入禁侵活跃写集。
-- `_auth.py` 扫描转录前 15 行至首个 `PLANNER_RESPONSE`，系统信封优先于同窗口普通 `USER_INPUT`，锁头支持引号与平衡方括号。当 `HostToolRequest.subagent` 为真时，无锁普通 `USER_INPUT` 在分类源头直接定性为 `subagent`，不构造 `coordinator`；合法锁仍判 `locked`，坏锁、伪造信封或空输入仍判 `untrusted`。
+- `_auth.py` 扫描转录前 15 行至首个 `PLANNER_RESPONSE`，系统信封优先于同窗口普通 `USER_INPUT`，锁头支持引号与平衡方括号。`HostToolRequest.subagent` 为真时，无锁普通 `USER_INPUT` 直接归为 `subagent`，不构造 `coordinator`。合法锁仍判 `locked`，坏锁、伪造信封或空输入仍判 `untrusted`。
 
 | 身份 | 权限边界 |
 | --- | --- |

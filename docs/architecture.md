@@ -1,3 +1,7 @@
+---
+description: "修改模块边界或公开契约前，查阅四层依赖、各域职责与全局架构红线。"
+kind: "architecture-overview"
+---
 # ARCHITECTURE — BBX 四层黑盒协同总览
 
 ## 1. 分层拓扑

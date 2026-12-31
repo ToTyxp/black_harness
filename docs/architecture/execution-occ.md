@@ -1,3 +1,7 @@
+---
+description: "调整派工或合流时，核对租约、候选验测与吸纳条件。"
+kind: "architecture-domain"
+---
 # 执行与并发控制
 
 - Domain: execution-occ
@@ -6,7 +10,7 @@
 
 ## 1. 边界与职责
 
-- `container.py` 装配端口与回调。`agy_relay` 经 AGY CLI 绑定并核验分支会话，经 `LeadPort` 返回 `LeadReply` 和用量。队长派工验收。
+- `container.py` 装配端口与回调。`agy_relay` 用 AGY CLI 绑定、核验分支会话，经 `LeadPort` 返回 `LeadReply` 和用量。队长派工验收。
 - `worktree_occ` 管锁、虚拟切片、候选、验测与合流。`WorktreeOccPort` 提供 Git 事实、CoW 检出与报告归档。
 - `bbx_job_host.py` 独立于 MCP stdio 托管作业。`codex_runner` 按 `TurnRequest → TurnResult` 预检代理、隔离 `CODEX_HOME`、维护热池、验权、转发审批并清理临时目录。
 
@@ -31,7 +35,7 @@
 
 1. `bbx_wait` 经 `wait_any` 对账，按 `planned_slices` 顺序取同一 `run_id` 全部就绪的 `SUBMITTED` 片。逐片隔离 `local_verify`，组验期间新就绪片归下组。
 2. 锁内验读集。锁外按 `histogram` 顺序重放，不动引用，再将本组及同批已吸纳片的 `verify_cmd` 去重排序，对组终态调用一次 `verify_many`。
-3. 同提交多命令在单次 `verify_many` 内共用单提交模板，各用私有 CoW 副本，`max_parallel_verifies` 限并发。`.git` 仅含候选、树和文件。复核跟踪文件、索引和引用，允许未跟踪产物。成功日志报零测试且无执行证据才判空测。
+3. 单次 `verify_many` 内，同提交的命令共用单提交模板，各用私有 CoW 副本，`max_parallel_verifies` 限并发。`.git` 仅含候选、树和文件。复核跟踪文件、索引和引用，允许未跟踪产物。成功日志报零测试且无执行证据才判空测。
 4. 按 `(tree_oid, cmd)` 缓存成败，按命令字典序报首败。保序二分验明相邻前缀一过一败，原子发布健康前缀。首败片在组前基线上单独重放一次归因，转 `ESCALATED`，后续片保持 `SUBMITTED`。
 5. 复锁验实例、代次、租约、规约、保护、读集和尖端。单片写 `pending_landing`，多片写 `pending_f3_landing`（`mode="absorb_group"`、`lease_ids`、逐片 `group_verifies`），由 `publication_leases` 占位。单次 CAS 验各源引用并推进分支，全组转 `ABSORBED`，逐片记 `join_verify`。
 6. 首票附 `group_lease_ids`、`group_landed_oid`，续等取余票。同支新批将已吸纳旧票标为已报。
