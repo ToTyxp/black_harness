@@ -1,0 +1,8 @@
+{
+  "package":"assembly/defaults",
+  "suite":"assembly-release-smoke",
+  "source":["assembly/_defaults.py"],
+  "fixture":"tests/fixtures/assemblydefaults.json",
+  "contract":"TestAssemblyDefaults",
+  "integration":"tests/integration/assemblydefaults_test.go"
+}

@@ -1,0 +1,5 @@
+{
+  "baseline":"34b70c13aa33e8052f001f2d97695b91aea87f88",
+  "source":"assembly._defaults",
+  "cases":[{"hook":10,"confirm":90,"guard":110,"config":"~/.config/bbx-runtime","log":"~/.gemini-codex-runs/logs","runs":".gemini-codex-runs","shutdown":14,"terminate":9.0,"poll":0.1}]
+}
